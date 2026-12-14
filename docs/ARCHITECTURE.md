@@ -1,0 +1,250 @@
+# Kerframe — Архитектура и технические контракты
+
+> Профильный документ к [`AGENTS.md`](../AGENTS.md). Читать перед работой над Cargo workspace, `kerframe-core`, `kerframe-media`, `kerframe-render`, `kerframe-audio`, `kerframe-ui`, `kerframe-mcp` и `kerframe-cli`.
+>
+> Документ фиксирует видение продукта, стек, границы крейтов и инженерные контракты, которые обязаны соблюдаться до написания первой строки кода. Детали модели данных — в [`CORE_SCHEMA.md`](CORE_SCHEMA.md), медиа и рендера — в [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md), UI — в [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md), MCP — в [`MCP_SPEC.md`](MCP_SPEC.md), порядок работ — в [`ROADMAP.md`](ROADMAP.md).
+
+---
+
+## 1. Видение продукта и границы скоупа
+
+### 1.1. Цель
+
+Создать **Kerframe** — быстрый, отзывчивый, кроссплатформенный десктопный видеоредактор (NLE) по принципу Парето (20% ключевых функций, закрывающих 80% реального монтажа), спроектированный одновременно для **человека (GUI)** и **ИИ-агента (MCP)** в едином рабочем пространстве.
+
+**Позиционирование:** нативный, агент-ориентированный NLE с отзывчивостью и строгостью современного редактора кода (UX-ориентир — Zed Editor), без визуальной перегрузки и веб-прослоек.
+
+### 1.2. Ключевые принципы
+
+1. **Единое пространство человек + агент:** нет отдельных «режимов» или вкладок для агента. Человек и агент редактируют один и тот же таймлайн; любое действие (и от кнопки UI, и от MCP-вызова) проходит через единую шину атомарных транзакций (`Undo/Redo`).
+2. **Один процесс = один проект:** мультипроектность внутри одного окна не реализуется. Работа с несколькими проектами решается запуском нескольких независимых экземпляров процесса (у каждого свой пул потоков, память, GUI и порт MCP).
+3. **100% WYSIWYG (Preview == Export):** превью в окне и финальный рендер используют один и тот же GPU-композитор на `wgpu` (WGSL; WESL-компоновка подключается в Фазе 3).
+4. **Техническая прозрачность:** пользователь видит и контролирует стек рендера (GPU backend, декодер, энкодер, разрешение превью, VRAM-кэш, точное время кадра по стадиям, реальный ETA и итоговые флаги кодирования).
+5. **Нативная производительность:** ноль веб-технологий (без Electron, WebView, JS/HTML).
+6. **IDE-grade UI и темизация:** строгий серо-чёрный `shadcn`-стиль по умолчанию (`Shadcn Zinc`), управление через Command Palette (`Ctrl+K`) и полноценная движковая смена тем через JSON (уровня Zed / VS Code: `Catppuccin`, `Tokyo Night`, `Gruvbox`, пользовательские темы).
+
+### 1.3. Строгие Non-Goals (НЕ реализовывать)
+
+Агенту **запрещено** добавлять или закладывать архитектуру под следующие функции:
+
+- Захват экрана, вебкамеры или системного звука.
+- Встроенный OCR, встроенный Whisper / ASR (транскрибация делается внешними CLI/сервисами, редактор только импортирует `.srt`/`.ass`/JSON).
+- Встроенная генерация голоса / дубляж / локальные ML-модели.
+- Встроенный 3D-движок (3D-графика из Blender импортируется как обычное видео с альфа-каналом или секвенция PNG).
+- Повторение 100% функций Vegas Pro / After Effects / DaVinci Fusion (сложные нодовые композиторы, 3D-трекинг камеры и т.д.).
+
+---
+
+## 2. Целевые платформы и железо
+
+- **Приоритет 1 (основная платформа):** Windows 10 / 11 (x86_64) с дискретными потребительскими GPU (NVIDIA GTX 1650S / RTX 2060 / 3050 Ti / 40xx / 5060, AMD Radeon RX, Intel Arc). Графический API: `DX12` / `Vulkan`.
+- **Приоритет 2 (поддержка по умолчанию за счёт стека):** macOS (Apple Silicon / Intel, `Metal`) и Linux (Arch / Ubuntu / Debian, `Vulkan`).
+- **Fallback:** CPU software-рендеринг (`wgpu` software adapter: WARP на Windows / llvmpipe на Linux) и software-кодеки LGPL-сборки (`libopenh264`/`libsvtav1`) при отсутствии совместимого GPU; `libx264`/`libx265` используются только в локальной/отдельной GPLv3-сборке FFmpeg и не входят в официальные релизы.
+
+---
+
+## 3. Технологический стек
+
+| Слой | Технология / Крейт | Роль |
+| :--- | :--- | :--- |
+| **Язык** | Rust (Edition 2024, stable) | Вся кодовая база |
+| **GUI** | `iced` (0.14+, `iced_wgpu`) | Интерфейс, кастомный `Canvas` для таймлайна, zero-copy `shader::Primitive` для плеера |
+| **Дизайн и темы** | `serde_json` + `directories` + опц. `notify` | Семантические JSON-темы, пользовательские конфиги, hot-reload тем; шрифты `Geist` / `Inter` + `Geist Mono` / `JetBrains Mono` |
+| **GPU-композитор** | `wgpu` + `WGSL` (WESL-компоновка — с Фазы 3) | Многодорожечный композитинг, YUV→RGB, эффекты, трансформы, текст, превью и экспорт |
+| **Медиа (Гибрид)** | `rsmpeg` (FFmpeg C API) + `ffmpeg`/`ffprobe` CLI | `rsmpeg`: покадровый декод, HW-декод, аудио-декод в `f32` PCM-блоки (по `stream_index`), `.peaks`; весь FFI/`unsafe` — только в `kerframe-media`. CLI: быстрая lossless-обрезка (`-c copy`), прокси, probe, экспорт на MVP |
+| **Аудио-движок** | `rubato` + `cpal` + `rtrb` (+ готовые PCM-блоки из `kerframe-media`) | Детерминированный DSP-микшер (`f32` PCM), ресемплинг/varispeed, микширование, real-time вывод и offline-микс; без `rsmpeg` |
+| **Текст и вектор** | `cosmic-text` + `tiny-skia` (или `vello`) | Рендер субтитров и текстовых плашек в кэшированные `wgpu::Texture` |
+| **Сериализация** | `serde`, `serde_json` | Человекочитаемый формат проекта (`.kerframe.json`), команд и тем |
+| **MCP (Фаза 4; headless — Фаза 5)** | `rmcp` (официальный Rust MCP SDK) | Live-мост к запущенному процессу редактора (IPC / localhost HTTP); поднимается `kerframe-cli` через `McpHost` |
+| **Асинхронность** | `tokio` + `rayon` | `tokio` для фоновых задач, IPC/MCP и CLI; `rayon` / выделенные OS-треды для декода и DSP |
+
+---
+
+## 4. Структура Cargo Workspace и правила зависимостей
+
+Проект организован как строгий направленный ациклический граф (DAG) крейтов. **Нарушение границ зависимостей запрещено.**
+
+### 4.1. Целевая структура
+
+```text
+kerframe/
+├── AGENTS.md
+├── Cargo.toml
+├── LICENSE                  # MIT (лицензия проекта)
+├── README.md
+├── shaders/                 # Исходники WGSL-шейдеров (WESL-компоновка — с Фазы 3)
+├── assets/
+│   ├── fonts/               # Встраиваемые шрифты (Geist / Geist Mono)
+│   └── themes/              # Встроенные JSON-темы (shadcn-zinc, catppuccin-mocha и др.)
+├── scripts/
+│   └── setup-ffmpeg-win.ps1 # Подготовка FFmpeg/pkg-config окружения на Windows (см. 5.2)
+├── docs/                    # Профильные документы (этот каталог)
+└── crates/
+    ├── kerframe-core/            # Модель проекта, таймлайн, кейфреймы, CommandBus, Undo/Redo
+    ├── kerframe-media/           # rsmpeg (видео/аудио → f32 PCM), HW-детект, LRU-кэш, ffprobe, прокси, .peaks; весь FFI/unsafe
+    ├── kerframe-render/          # wgpu композитор, граф эффектов, рендер текста, пайплайн экспорта
+    ├── kerframe-audio/           # f32 DSP-микшер, rubato ресемплер, cpal playback, offline-экспорт
+    ├── kerframe-ui/              # Iced GUI: плеер, таймлайн, инспектор, экспорт, HUD телеметрии, theme/style, Command Palette
+    ├── kerframe-mcp/             # rmcp сервер + async trait McpHost (зависит только от kerframe-core)
+    └── kerframe-cli/             # Composition root: бинарник `kerframe`, проводка UI/MCP/экспорта, McpHost, сабкоманды
+```
+
+### 4.2. Матрица допустимых зависимостей
+
+- `kerframe-core` → **нет внутренних зависимостей** (0 зависимостей от GPU, FFmpeg, Iced, MCP).
+- `kerframe-media` → `kerframe-core`.
+- `kerframe-audio` → `kerframe-core`, `kerframe-media`.
+- `kerframe-render` → `kerframe-core`, `kerframe-media`.
+- `kerframe-mcp` → **только** `kerframe-core`: сервер `rmcp` и async trait `McpHost`; без `kerframe-render`, `kerframe-media`, `kerframe-audio`, `kerframe-ui`, `wgpu`, FFmpeg и `iced`.
+- `kerframe-ui` → `kerframe-core`, `kerframe-media`, `kerframe-render`, `kerframe-audio`; **без** `kerframe-mcp` и `rmcp`.
+- `kerframe-cli` → все крейты (composition root: сборка приложения, инициализация журналирования и аргументов CLI, реализация `McpHost`, проводка каналов и оркестрация экспорта).
+
+### 4.3. Правила соблюдения границ
+
+- Разрешены только зависимости по стрелкам; транзитивный обход графа (например, `kerframe-core → kerframe-render`, `kerframe-ui → kerframe-mcp` или `kerframe-mcp → kerframe-ui`) запрещён.
+- `kerframe-core` не знает о GPU, FFmpeg, Iced, MCP, файловой системе и потоках выполнения: это чистые данные, валидация, транзакции и общие сериализуемые DTO.
+- **Изоляция FFI:** весь `rsmpeg` и `unsafe` FFI сосредоточены строго в `kerframe-media`. `kerframe-audio` не зависит от `rsmpeg`: он получает готовые декодированные `f32` PCM-блоки от `kerframe-media` через API/канал и отвечает только за `rubato`, микширование и `cpal`/`rtrb`.
+- `kerframe-render` и `kerframe-audio` не зависят друг от друга. В превью и playback их связывают только `ProjectSnapshot` и общий `playhead_us`; в экспорте — абстрактный `AudioSampleSource`, адаптер к `kerframe-audio` создаётся верхним слоем (`kerframe-cli`), см. 4.4.
+- `kerframe-mcp` не получает доступа к `Project`, `kerframe-ui`, GPU, медиа- или аудио-крейтам. Все зависящие от хоста операции инструментов (`apply_edits`, импорт, `render_frame`, экспорт, энкодеры, peaks) выполняются через async trait `McpHost`, реализованный в `kerframe-cli`; транзакции агента попадают в `ProjectEngine::apply(Transaction)` через канал управляющего контура (см. 4.4, 5.5 и [`MCP_SPEC.md`](MCP_SPEC.md)).
+- `kerframe-ui` не знает о `kerframe-mcp` и `rmcp`: UI получает входящие транзакции/запросы через канал управляющего контура, переданный из `kerframe-cli`, а статус/порт MCP — через события для HUD телеметрии.
+- Единственный бинарник — `kerframe` в `kerframe-cli`; библиотечные крейты не запускают собственных процессов и не содержат `main`.
+
+### 4.4. Проводка крейтов: `McpHost` и оркестрация экспорта
+
+`kerframe-cli` — единственное место, где сходятся все крейты. Библиотечные крейты не знают о существовании друг друга сверх разрешённого DAG.
+
+**Общие DTO (`kerframe-core`):**
+
+- `ExportConfig`, `ExportCommand`, `ExportStatus`, `EncoderInfo` (модуль `kerframe_core::export`) и `AudioPeaks` (модуль `kerframe_core::media`) — чистые сериализуемые DTO, определённые **один раз в `kerframe-core`** (полный перечень — [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 3.7). Их используют `kerframe-ui`, `kerframe-cli::ExportService`, `kerframe-render`, `kerframe-media` и `kerframe-mcp`; дублирование этих структур в других крейтах запрещено.
+- `McpHost`, каналы `kerframe-ui` ↔ `kerframe-cli` и `ExportService` передают именно эти типы; JSON-схемы MCP-инструментов строятся из них же (вместе с `EditCommand`/`PropertyChange`/`AnimatedProperty`).
+
+**MCP-мост:**
+
+- `kerframe-cli` запускает сервер `kerframe-mcp` в фоновой задаче `tokio` (в GUI-режиме и в headless-режиме) и передаёт ему реализацию async trait `McpHost`.
+- `McpHost` определяется в `kerframe-mcp` и оперирует типами `kerframe-core` (включая DTO `ExportConfig`, `ExportStatus`, `EncoderInfo`, `AudioPeaks`) и сериализуемыми JSON-ответами; сигнатуры trait не содержат `wgpu`, FFmpeg, `cpal`, `iced` или типов `kerframe-ui`. Возврат кадра — это байты изображения (JPEG/PNG), а не GPU-текстура.
+- Реализация `McpHost` живёт в `kerframe-cli`: она держит handle управляющего контура (`kerframe-ui` в GUI или собственный цикл в headless), отправляет `Transaction` с `EditSource::Agent` в очередь `ProjectEngine` и получает результат через response-канал; для `render_frame`, импорта, peaks, энкодеров и экспорта вызывает сервисы-обёртки над `kerframe-render`, `kerframe-media` и `kerframe-cli::ExportService`.
+- `kerframe-ui` не зависит от `kerframe-mcp`: `kerframe-cli` прокидывает в UI приёмный конец `tokio::sync::mpsc`-канала управляющего контура (входящие `Transaction`/запросы + response-каналы) и события статуса MCP (порт, подключение) для HUD телеметрии.
+- В headless-режиме (Фаза 5) `kerframe-cli` сам владеет управляющим контуром с `ProjectEngine` и реализует `McpHost` напрямую, используя те же контракты инструментов.
+
+**Оркестрация экспорта:**
+
+- `kerframe-render` определяет объект-безопасный trait `AudioSampleSource` (источник блоков `f32` PCM в частоте/канальности проекта, синхронный с таймлайном экспорта) и принимает его в API экспорта как `Option<Box<dyn AudioSampleSource>>`. `kerframe-render` ничего не знает о `kerframe-audio` и не зависит от него.
+- `kerframe-cli::ExportService` — верхний слой оркестрации для GUI и headless: он создаёт адаптер над offline-микшером `kerframe-audio`, реализующий `AudioSampleSource`, и передаёт его в `kerframe-render`; статус и прогресс экспорта идут в UI (`ExportStatus`) и MCP (`McpHost`).
+- **Запуск экспорта из GUI:** `kerframe-cli` прокидывает в `kerframe-ui` handle экспорта — `tokio::sync::mpsc`-канал команд (симметрично каналу MCP). UI отправляет через него `StartExport(ExportConfig)` и `CancelExport` (`ExportCommand` из `kerframe-core::export`), не зная о `kerframe-cli`. `ExportService` принимает команды, запускает или отменяет фоновую задачу и возвращает `ExportStatus` в UI по каналу событий (и в MCP через `McpHost::export_status`). `kerframe-ui` зависит только от DTO `kerframe-core` и переданного handle/канала.
+- В Фазе 1 `kerframe-audio` ещё не существует: `ExportService` передаёт `None`, и экспорт является **видео-экспортом без аудио-микса**. Подключение аудио через `AudioSampleSource` выполняется в Фазе 2.
+- `kerframe-audio` не зависит от `kerframe-render`: offline-микшер лишь выдаёт PCM-блоки по запросу адаптера.
+
+---
+
+## 5. Технические контракты и инварианты реализации
+
+Этот раздел закрывает инженерные пробелы, на которых агент может принять несовместимые решения при стыковке крейтов. Все пункты обязательны к исполнению.
+
+### 5.1. Синхронизация версий `wgpu`, `iced_wgpu` и offscreen-рендер
+
+- **Единая версия `wgpu`:** `kerframe-render`, `kerframe-ui`/`iced_wgpu` и offscreen-рендер используют одну и ту же версию `wgpu` из `[workspace.dependencies]`, зафиксированную ровно под `iced_wgpu` (либо `wgpu` реэкспортируется через `iced_wgpu`). `kerframe-render` не добавляет собственную несовместимую версию `wgpu`; иначе типы `wgpu::Device`/`Queue`/`Texture` и zero-copy текстура для `iced::widget::Shader` не совместимы.
+- **Ограничение `iced 0.14`:** `iced_wgpu` предоставляет `wgpu::Device`/`Queue` только внутри рендер-коллбэков `shader::Primitive`. Эти `Device`/`Queue` нельзя свободно передавать в фоновые задачи `tokio` (экспорт, MCP `render_frame`) или хранить как общий глобальный контекст.
+- **Режимы и владение устройством:**
+  - **GUI-превью:** `kerframe-render::Compositor` вызывается на `wgpu::Device`/`Queue` из `iced_wgpu` внутри рендер-коллбэка и передаёт готовую текстуру в `iced::widget::Shader` без копирования.
+  - **Фоновый экспорт в GUI и MCP `render_frame`:** `kerframe-render` создаёт и использует отдельное **offscreen-устройство** `wgpu::Device` (+ `Queue`) на том же GPU-адаптере и бэкенде (`DX12`/`Vulkan`/`Metal`), что и `iced_wgpu`. Фоновые задачи не обращаются к `Device` из `iced_wgpu`; `render_frame` выполняется на этом же offscreen-устройстве.
+  - **Headless-режим и golden-frame тесты:** используется тот же offscreen-путь `kerframe-render` на выбранном адаптере.
+- **WYSIWYG:** гарантируется единым кодом `kerframe-render::Compositor`, общими WGSL-шейдерами и единым цветовым/альфа-пайплайном (5.4), а не общим `wgpu::Device`. Результат превью и offscreen-рендера на одном адаптере должен совпадать в пределах golden-frame допусков.
+- **Контракт `Compositor`:** принимает `wgpu::Device` и `wgpu::Queue` снаружи и не создаёт собственный глобальный контекст; offscreen-устройство создаётся сервисом рендера `kerframe-render` (используется `kerframe-cli`) и переиспользуется между фоновым экспортом и `render_frame`.
+- **Проверка при обновлении:** перед обновлением `iced` или `wgpu` проверяется единство версии в графе зависимостей (`cargo tree`); расхождение версий — блокирующая ошибка, а не повод для локального патча.
+
+### 5.2. Сборка `rsmpeg` / FFmpeg и лицензирование
+
+- **Способ подключения:** динамическая линковка к системному или локальному FFmpeg (7.x / 8.x) через `pkg-config` на Linux/macOS. На Windows используется `FFMPEG_PKG_CONFIG_PATH` и скрипт `scripts/setup-ffmpeg-win.ps1`, который скачивает prebuilt shared-архив (BtbN/Gyan) и настраивает окружение.
+- **Требования окружения:** для `bindgen`/`ffmpeg-sys-next` должны быть доступны `libclang` и заголовки, соответствующие версии библиотек; `rsmpeg` линкуется с теми же shared-библиотеками, что и `ffmpeg`/`ffprobe` CLI. Ошибка поиска FFmpeg должна проявляться на раннем этапе сборки с понятным сообщением, а не серией случайных правок.
+- **CLI-утилиты:** `ffmpeg` и `ffprobe` для probe, прокси, fast lossless и MVP-экспорта берутся из того же окружения FFmpeg; выбранные версии фиксируются в диагностическом журнале.
+- **Лицензия проекта:** исходный код и документация Kerframe распространяются по лицензии **MIT** (полный текст — в `LICENSE` в корне репозитория).
+- **Политика FFmpeg в релизах:** официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (доступны HW-энкодеры: NVENC, AMF, QSV, VideoToolbox, VAAPI, а также software-кодеки `libsvtav1`/`libopenh264`). В LGPL-сборке `libx264`/`libx265` отсутствуют и не считаются доступными энкодерами. GPLv3-сборка FFmpeg с `libx264`/`libx265` в официальные MIT-релизы не включается и допустима только как локальная/отдельная конфигурация сборки при соблюдении GPLv3 для этой сборки FFmpeg. Набор кодеков в релизном бандле и заявленная лицензия должны совпадать.
+
+### 5.3. Система координат и масштабирование
+
+- **База координат (`kerframe-core`):** все позиции слоёв (`position.x`, `position.y`) хранятся в **нормализованных координатах относительно центра холста**:
+  - `(0.0, 0.0)` — центр кадра;
+  - видимый холст занимает диапазон от `(-1.0, -1.0)` (верхний левый угол) до `(+1.0, +1.0)` (нижний правый угол);
+  - ось `+x` направлена вправо, ось `+y` — вниз;
+  - **`position` не ограничен диапазоном `[-1.0; 1.0]`** (unclamped `f32` в этих нормализованных единицах): `[-1.0; 1.0]` — только границы видимого холста, значения за ними допустимы (например, для выхода текстовых и графических слоёв за пределы кадра) и не клампятся.
+- **Якорь (`anchor`):** хранится в долях локальных границ слоя `[0.0; 1.0]` по каждой оси; значение по умолчанию — центр `(0.5, 0.5)`.
+- **Кроп (`crop`):** хранится в долях `[0.0; 1.0]` для каждой стороны (лево / право / верх / низ) нетрансформированного логического слоя.
+- **Масштаб (`scale`):** безразмерный множитель, где `1.0` = 100%. Базовая посадка слоя при `scale = 1.0` — вписывание исходника в холст проекта по принципу `contain` (без искажения пропорций, с полями по свободной оси). Логический размер слоя определяется геометрией исходника и холста и **не зависит** от разрешения прокси или масштаба превью.
+- **Применение:** рендерер пересчитывает нормализованные величины в пиксели конкретного фреймбуфера (`preview_scale`, размер экспорта или `max_width` в `render_frame`). Текстовые клипы и субтитры используют ту же систему координат.
+- **Следствия:**
+  - переключение превью (`100% / 50% / 25% / 12.5%` или кастомный масштаб) никогда не меняет `kerframe-core` и не сдвигает кроп/кейфреймы;
+  - подмена исходника на 720p-прокси меняет только источник декодирования: рендерер раскладывает прокси-кадр в тот же логический слой, поэтому кроп, якорь, масштаб и кейфреймы остаются неизменными;
+  - при смене соотношения сторон холста (`16:9 → 9:16` и т.п.) сохранённые нормализованные значения не переписываются, а пересчитываются относительно нового холста.
+
+### 5.4. Цветовой и альфа-пайплайн (`kerframe-render`)
+
+- **Рабочее пространство композитора:** `Rgba16Float` в **линейном свете (linear light)** с **premultiplied alpha**. Все проходы композитинга, включая блюр и тени, работают в этом пространстве.
+- **Входной конвертер (GPU):**
+  - видео `NV12` / `YUV420P` / `P010` конвертируется в линейный RGB с учётом метаданных потока из `ffprobe`/`AVFrame`: матрица `BT.709` (fallback для HD) или `BT.601` (SD) и диапазон `Limited (16–235)` vs `Full (0–255)`. Для превью `swscale` на CPU не используется;
+  - входящие PNG и альфа-видео (прямая, straight alpha) переводятся в premultiplied на входе в композитор: `rgb *= a` (без двойного премультиплицирования);
+  - смешивание слоёв выполняется в premultiplied linear (source-over: `One` / `OneMinusSrcAlpha`), что исключает тёмные ореолы на границах прозрачности, PNG и Kawase Blur.
+- **Выходной проход:**
+  - в превью (`Iced`): линейный `RGBA16F` → sRGB (с учётом формата swapchain `Bgra8UnormSrgb`, без двойного гамма-преобразования);
+  - в экспорт: линейный `RGBA16F` → `BT.709` OETF → `NV12` (Limited range по умолчанию) на GPU перед async readback. Full range допускается только при явной настройке, и метаданные контейнера должны совпадать с фактическим преобразованием;
+  - для `NV12` альфа-канал не кодируется: перед конвертацией композит сводится в непрозрачный кадр (фон холста / чёрный). Для `RGBA8`-экспорта premultiplied alpha на выходе переводится обратно в straight.
+
+### 5.5. Модель потоков, владение состоянием и A/V sync
+
+- **Владелец состояния:** `ProjectEngine` живёт в единственном управляющем контуре (`kerframe-ui` для GUI, `kerframe-cli` для headless) и монопольно владеет `Project`, историей `Undo/Redo` и ревизией. Прямой доступ воркеров к `Project` запрещён; `Arc<Mutex<Project>>` запрещён.
+- **Снэпшоты:** после каждой применённой `Transaction` движок публикует иммутабельный `Arc<ProjectSnapshot>` и `ProjectEvent`. Воркеры и подписчики работают только со снэпшотами и результатными сообщениями.
+- **Внешние команды (MCP):** `kerframe-cli` передаёт в управляющий контур `kerframe-ui` handle с каналом входящих запросов; адаптер `McpHost` в `kerframe-cli` отправляет туда `Transaction` с `EditSource::Agent` и получает ответ через response-канал. `kerframe-ui` не импортирует `kerframe-mcp`/`rmcp`.
+- **Мастер-клок:** `kerframe-audio` обновляет `Arc<AtomicI64>` (`playhead_us`) по реальному числу воспроизведённых сэмплов в `cpal`. Видео-рендер и UI читают этот атомик без блокировок; во время воспроизведения видео выбирает кадр по `playhead_us` и не управляет временем. В паузе и при скраббинге позицию задаёт управляющий контур.
+- **Каналы:** `crossbeam-channel` / `flume` — для синхронных медиа-воркеров (`kerframe-media`); `rtrb` — lock-free буфер между микшером и `cpal` callback; `tokio::sync::mpsc` — для IPC/MCP, очереди запросов к управляющему контуру и фоновых асинхронных задач. Ограничения callback: только чтение из заранее выделенного `rtrb` и запись атомарного `playhead_us`; без аллокаций, мьютексов, системных вызовов и логирования. При недостатке сэмплов callback выдаёт тишину и не блокируется.
+
+```text
+kerframe-cli — composition root (единственное место сборки всех крейтов)
+  ├── kerframe-ui (GUI control loop) / headless control loop (Фаза 5)
+  │     └── ProjectEngine — единственный владелец Project, revision, Undo/Redo
+  │           │ apply(Transaction) → ProjectEvent + Arc<ProjectSnapshot>
+  │           ├──► crossbeam-channel / flume ──► kerframe-media workers (probe, decode video/audio → f32 PCM, proxy, .peaks)
+  │           ├──► kerframe-audio mixer (rubato, микширование) ◄── f32 PCM ── kerframe-media
+  │           │        └──► rtrb ──► cpal callback ──► Arc<AtomicI64> playhead_us (мастер-клок)
+  │           └──► kerframe-render: превью на Device/Queue из iced_wgpu; render_frame на offscreen-Device
+  ├── kerframe-mcp (rmcp-сервер; зависит только от kerframe-core)
+  │     └── McpHost (реализация в kerframe-cli)
+  │           ├── apply_edits → Transaction (EditSource::Agent) ──► очередь ProjectEngine (mpsc)
+  │           ├── render_frame / import / peaks / encoders ──► сервисы kerframe-cli (render/media)
+  │           └── start_export / get_export_status ──► kerframe-cli::ExportService
+  ├── kerframe-cli::ExportService ◄── StartExport(ExportConfig) / CancelExport ── kerframe-ui (handle, mpsc)
+  │     ├── ExportStatus ──► kerframe-ui (канал событий) и MCP (через McpHost)
+  │     └── kerframe-render Export (offscreen-Device; AudioSampleSource: адаптер над kerframe-audio или None в Фазе 1)
+  └── события статуса MCP (порт, подключение) ──► kerframe-ui (HUD телеметрии)
+```
+
+### 5.6. Версионирование `.kerframe.json` и ассеты
+
+- В корне файла проекта обязательно поле `"schema_version": 1`. Для файлов тем действует та же схема версионирования (`"schema_version": 1`).
+- Пути к ассетам хранятся как `relative_path` (относительно директории, содержащей `.kerframe.json`) + `fallback_absolute_path`.
+- Если файл не найден на диске, проект обязан открываться без паники: ассет получает runtime-статус `MissingMedia` (не сериализуется в `.kerframe.json`), его клипы остаются в модели, `kerframe-render` рендерит диагональную заглушку (одинаково в превью, экспорте и `render_frame`), а в UI доступна кнопка `Relink Asset`. Агент видит статус через `get_project_state`.
+- Неподдерживаемая `schema_version` или структурно некорректный файл проекта дают явную ошибку загрузки без паники и без порчи существующего состояния. Детали полей и команд — в [`CORE_SCHEMA.md`](CORE_SCHEMA.md).
+
+### 5.7. Ошибки, линты и тесты
+
+- **Ошибки:** `thiserror` во всех библиотечных крейтах; `anyhow` допустим только в `kerframe-cli`. `unwrap()` / `expect()` запрещены в парсинге, декодере, обработке медиа-путей и пользовательских JSON-темах; ошибка записывается в диагностический журнал, а на экране/в кадре отображается placeholder.
+- **Линты:** workspace-линты включают `clippy::all` как ошибки; обязательные гейты — `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+- **Тесты `kerframe-core`:** unit-тесты транзакций, `Undo/Redo`, интерполяции кейфреймов и сериализации/десериализации `.kerframe.json` (включая `MissingMedia`, runtime-статус `Asset.status` и несовместимую `schema_version`) обязательны с Фазы 1.
+- **Тесты `kerframe-render`:** headless golden-frame тесты (синтетические 2 слоя + альфа + кроп + трансформ) с проверкой PSNR / попиксельного порога; обновление эталонов — только при осознанном изменении пайплайна. `render_frame(project, time_us)` детерминирован: одинаковый `Project` и `time_us` дают идентичный результат в превью, экспорте и MCP.
+
+### 5.8. Критерии производительности и регрессии
+
+- **Регрессионные тесты `kerframe-render`:** golden-frame тесты из 5.7 запускаются в CI на headless-адаптере.
+- **Целевой бюджет кадра превью (1080p @ 50% на GTX 1650S / RTX 2060):**
+  - композитинг GPU (`wgpu`): `< 2.0 ms`;
+  - UI-проход (`iced`): `< 1.5 ms`;
+  - холодный старт окна: `< 200 ms`.
+- Значения таймингов и бюджетов отражаются в HUD телеметрии (см. [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md)); деградация сверх бюджета считается регрессией.
+
+---
+
+## 6. Связанные документы
+
+- [`CORE_SCHEMA.md`](CORE_SCHEMA.md) — модель `kerframe-core`, `.kerframe.json`, `EditCommand`, `Transaction`, `Undo/Redo`.
+- [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) — декодер, прокси, GPU-композитор, шейдеры, экспорт, аудио.
+- [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) — `Shadcn Zinc`, `ThemeTokens`, темизация, компоновка, HUD телеметрии.
+- [`MCP_SPEC.md`](MCP_SPEC.md) — MCP-мост и контракты инструментов.
+- [`ROADMAP.md`](ROADMAP.md) — фазы, чеклисты и Definition of Done.

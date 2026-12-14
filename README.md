@@ -1,0 +1,49 @@
+# Kerframe
+
+**Kerframe** — нативный кроссплатформенный видеоредактор (NLE) на Rust, спроектированный одновременно для человека (GUI) и ИИ-агента (MCP) на едином таймлайне. Ориентир по интерфейсу и отзывчивости — Zed Editor: строгий интерфейс, максимальная отзывчивость и полная прозрачность стека рендера.
+
+> **Статус:** проектная спецификация. Исходный код Cargo workspace ещё не инициализирован; каталог содержит только документацию и текст лицензии.
+
+## Ключевые свойства
+
+- **Единое пространство человек + агент:** все правки — и из UI, и из MCP — проходят через атомарные транзакции `ProjectEngine::apply(Transaction)` с общим `Undo/Redo`.
+- **100% WYSIWYG:** превью, экспорт и MCP-инструмент `render_frame` используют один и тот же GPU-композитор `kerframe-render::Compositor`.
+- **Нативный стек:** Rust (Edition 2024), `iced` + `iced_wgpu`, `wgpu` + WGSL (WESL-компоновка подключается в Фазе 3), `rsmpeg`/FFmpeg, `cpal` + `rtrb` + `rubato`, `rmcp`. Без Electron, WebView и JavaScript.
+- **Дизайн-система:** `Shadcn Zinc` по умолчанию, data-driven темы через JSON (`ThemeTokens`), нейтральная подложка плеера (`lock_viewport_neutral`), HUD с телеметрией рендера.
+- **Один процесс = один проект:** несколько проектов открываются независимыми экземплярами `kerframe`.
+
+## Документация
+
+| Документ | Содержание |
+| :--- | :--- |
+| [`AGENTS.md`](AGENTS.md) | Корневая карта проекта: DAG крейтов, Non-Goals, инварианты, команды проверки |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Видение, стек, структура workspace и технические контракты (wgpu, FFmpeg, координаты, цвет, потоки, версионирование) |
+| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | Модель данных `kerframe-core`, `.kerframe.json`, `EditCommand`, `Transaction`, `Undo/Redo` |
+| [`docs/MEDIA_AND_RENDER.md`](docs/MEDIA_AND_RENDER.md) | Декодер, прокси, `wgpu`-композитор и шейдеры, экспорт, аудио-движок |
+| [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | `Shadcn Zinc`, `ThemeTokens`, компоновка окна, темизация, HUD телеметрии |
+| [`docs/MCP_SPEC.md`](docs/MCP_SPEC.md) | Транспорт и инструменты MCP-моста для ИИ-агентов |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Поэтапный план работ и Definition of Done |
+
+`CLAUDE.md` — символическая ссылка на `AGENTS.md` для Claude Code.
+
+## Целевые платформы
+
+- **Приоритет 1:** Windows 10/11 (x86_64), GPU NVIDIA / AMD / Intel, `DX12` / `Vulkan`.
+- **Приоритет 2:** macOS (`Metal`) и Linux (`Vulkan`).
+- **Fallback:** программный рендеринг (`wgpu` software adapter) и software-кодеки LGPL-сборки (`libopenh264`/`libsvtav1`); `libx264`/`libx265` в официальные бинарные релизы не входят (допустимы только в локальной GPLv3-сборке FFmpeg).
+
+## Дорожная карта
+
+1. **Фаза 1:** фундамент и headless-рендер (`kerframe-core` + `kerframe-media` + `kerframe-render`, видео-экспорт через pipe в `ffmpeg`; аудио-микс подключается в Фазе 2).
+2. **Фаза 2:** аудио-движок и GUI-редактор на `iced` с дизайн-системой и темами.
+3. **Фаза 3:** эффекты, кейфреймы, субтитры, прокси и пакет тем.
+4. **Фаза 4:** Live MCP-мост для совместного монтажа человека и агента.
+5. **Фаза 5:** полировка, headless MCP и релиз v1.0.
+
+Подробности и чеклисты — в [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
+## Лицензия
+
+Исходный код и документация Kerframe распространяются по лицензии **MIT** — полный текст в [`LICENSE`](LICENSE).
+
+Официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (`libopenh264`/`libsvtav1`, без `libx264`/`libx265`). GPLv3-сборка FFmpeg с `libx264`/`libx265` в официальные релизы не включается. Подробности — в [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (раздел 5.2). Уведомления сторонних компонентов (шрифты `Geist`/`Inter`/`JetBrains Mono` под SIL OFL 1.1, LGPL FFmpeg и др.) включаются в `THIRD_PARTY_LICENSES` релизного архива.
