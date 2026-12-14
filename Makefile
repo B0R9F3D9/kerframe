@@ -10,11 +10,11 @@ export PATH := $(FFMPEG8_PREFIX)/bin:$(PATH)
 endif
 
 .PHONY: help verify verify-full fmt fmt-check lint lint-default lint-release test test-fast test-release \
-	check-dag check-wgpu deny lint-deps bench profile-build clean clean-stale
+	check-dag check-wgpu deny lint-deps deslop bench profile-build clean clean-stale
 
 ##@ Verify
 
-verify: fmt-check check-dag check-wgpu lint-default lint test deny lint-deps ## Full verification gate (soft-runs deny/machete if installed)
+verify: fmt-check check-dag check-wgpu lint-default lint test deny lint-deps deslop ## Full verification gate (soft-runs deny/machete/deslop if installed)
 
 verify-full: verify lint-release test-release ## Verification gate including release clippy and tests
 
@@ -99,6 +99,13 @@ lint-deps: ## cargo-machete unused dependency check (soft: skipped when cargo-ma
 		cargo machete; \
 	else \
 		echo "cargo-machete not installed; skipping"; \
+	fi
+
+deslop: ## deslop-please architectural lint (soft: skipped when deslop-please is absent)
+	@if command -v deslop-please >/dev/null 2>&1; then \
+		deslop-please; \
+	else \
+		echo "deslop-please not installed; skipping"; \
 	fi
 
 ##@ Develop
