@@ -1,3 +1,4 @@
-#![forbid(unsafe_code)]
+//! MCP server and async `McpHost` boundary (Phase 4). Depends only on `kerframe-core`;
+//! all host operations are delegated through `McpHost` implemented in `kerframe-cli`.
 
-//! MCP server and `McpHost` boundary (Phase 4).
+#![forbid(unsafe_code)]

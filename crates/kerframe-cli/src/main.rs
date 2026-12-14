@@ -1,3 +1,5 @@
+//! `kerframe` command-line composition root: global allocator, tracing setup, CLI subcommands
+//! (`render`, `probe`, `encoders`), export orchestration and (later) GUI/MCP wiring.
 use mimalloc::MiMalloc;
 
 #[global_allocator]
