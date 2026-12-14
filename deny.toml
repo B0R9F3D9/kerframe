@@ -1,0 +1,46 @@
+# cargo-deny policy for Kerframe (project code is MIT; official FFmpeg is LGPL shared).
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+ignore = []
+
+[licenses]
+# Only MIT-compatible licenses for Rust crates.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+# GPL/AGPL/LGPL are not in `allow`, so they are denied automatically
+# (cargo-deny removed the separate `deny` list in favour of the allow-list).
+confidence-threshold = 0.8
+# The allow-list is a policy catalog; not every license must appear in every build graph.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+# Workspace-inherited dependencies (`foo.workspace = true`) are reported as wildcard
+# by cargo-deny; actual wgpu version unification is enforced by `make check-wgpu`.
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

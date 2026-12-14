@@ -1,0 +1,13 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+
+cognitive-complexity-threshold = 25
+too-many-lines-threshold = 150
+too-many-arguments-threshold = 12
+max-fn-params-bools = 3
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic serialized maps or rustc_hash::FxHashMap for hot caches" },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic serialized sets or rustc_hash::FxHashSet for hot caches" },
+]
