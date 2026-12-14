@@ -1,0 +1,580 @@
+//! `ProjectEngine`: single owner of the project, revision counter, undo/redo stacks, snapshots
+//! and event subscribers.
+//!
+//! Transactions are validated atomically on a working copy: commands may pass through
+//! temporarily invalid intermediate states (for example swapping two clips), but the final
+//! state must be valid or nothing changes. Removed identifiers are retired and cannot be
+//! reused by later transactions.
+//!
+//! ```
+//! use kerframe_core::{
+//!     EditCommand, EditSource, Project, ProjectEngine, Track, TrackId, TrackKind, Transaction,
+//! };
+//!
+//! let mut engine = ProjectEngine::new(Project::new(Default::default()))?;
+//! let tx = Transaction::new(
+//!     "add track",
+//!     EditSource::Human,
+//!     vec![EditCommand::AddTrack {
+//!         track: Track::new(TrackId::from("t1"), TrackKind::Video, "V1"),
+//!     }],
+//! );
+//! engine.apply(tx)?;
+//! let snapshot = engine.undo()?.snapshot;
+//! assert!(snapshot.timeline.tracks.is_empty());
+//! # Ok::<(), kerframe_core::CoreError>(())
+//! ```
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use serde::{Deserialize, Serialize};
+
+use crate::command::{
+    EditCommand, EditSource, RetiredIds, Transaction, UndoOp, apply_command, apply_undo_op,
+};
+use crate::error::CoreError;
+use crate::ids::{AssetId, ClipId, EffectId, TrackId};
+use crate::model::{Clip, Project, Track};
+
+/// IDs of entities touched by a transaction, used for UI highlighting and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ChangedEntities {
+    #[serde(default)]
+    pub assets: Vec<AssetId>,
+    #[serde(default)]
+    pub tracks: Vec<TrackId>,
+    #[serde(default)]
+    pub clips: Vec<ClipId>,
+    #[serde(default)]
+    pub effects: Vec<EffectId>,
+}
+
+/// Events published after every committed state change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ProjectEvent {
+    TransactionApplied {
+        revision: u64,
+        label: String,
+        source: EditSource,
+        changed_entities: ChangedEntities,
+    },
+    Undone {
+        revision: u64,
+        label: String,
+        source: EditSource,
+        changed_entities: ChangedEntities,
+    },
+    Redone {
+        revision: u64,
+        label: String,
+        source: EditSource,
+        changed_entities: ChangedEntities,
+    },
+    ProjectLoaded {
+        revision: u64,
+    },
+}
+
+impl ProjectEvent {
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::TransactionApplied { revision, .. }
+            | Self::Undone { revision, .. }
+            | Self::Redone { revision, .. }
+            | Self::ProjectLoaded { revision } => *revision,
+        }
+    }
+}
+
+/// Immutable project state at a specific revision, shared with subscribers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSnapshot {
+    revision: u64,
+    project: Project,
+}
+
+impl ProjectSnapshot {
+    pub fn new(revision: u64, project: Project) -> Self {
+        Self { revision, project }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+}
+
+impl Deref for ProjectSnapshot {
+    type Target = Project;
+
+    fn deref(&self) -> &Self::Target {
+        &self.project
+    }
+}
+
+/// Result of a committed `apply`, `undo` or `redo`.
+#[derive(Debug, Clone)]
+pub struct ApplyOutcome {
+    pub revision: u64,
+    pub event: ProjectEvent,
+    pub snapshot: Arc<ProjectSnapshot>,
+}
+
+/// Notification delivered to subscribers after a committed change.
+#[derive(Debug, Clone)]
+pub struct EngineNotification {
+    pub event: ProjectEvent,
+    pub snapshot: Arc<ProjectSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    transaction: Transaction,
+    inverse: Vec<UndoOp>,
+}
+
+#[derive(Debug, Default)]
+struct ActiveIds {
+    assets: BTreeSet<AssetId>,
+    tracks: BTreeSet<TrackId>,
+    clips: BTreeSet<ClipId>,
+    effects: BTreeSet<EffectId>,
+}
+
+/// Single owner of `Project`, revision counter and `Undo/Redo` history.
+#[derive(Debug)]
+pub struct ProjectEngine {
+    project: Project,
+    revision: u64,
+    undo_stack: Vec<HistoryEntry>,
+    redo_stack: Vec<HistoryEntry>,
+    retired: RetiredIds,
+    subscribers: Vec<Sender<EngineNotification>>,
+    snapshot: Arc<ProjectSnapshot>,
+}
+
+impl ProjectEngine {
+    pub fn new(project: Project) -> Result<Self, CoreError> {
+        project.validate()?;
+        let snapshot = Arc::new(ProjectSnapshot::new(0, project.clone()));
+        Ok(Self {
+            project,
+            revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            retired: RetiredIds::default(),
+            subscribers: Vec::new(),
+            snapshot,
+        })
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn snapshot(&self) -> Arc<ProjectSnapshot> {
+        Arc::clone(&self.snapshot)
+    }
+
+    pub fn subscribe(&mut self) -> Receiver<EngineNotification> {
+        let (sender, receiver) = channel();
+        self.subscribers.push(sender);
+        receiver
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo_stack
+            .last()
+            .map(|entry| entry.transaction.label.as_str())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo_stack
+            .last()
+            .map(|entry| entry.transaction.label.as_str())
+    }
+
+    /// Atomically validates and applies a transaction.
+    pub fn apply(&mut self, transaction: Transaction) -> Result<ApplyOutcome, CoreError> {
+        validate_transaction(&transaction)?;
+        let (working, inverse) =
+            execute_commands(&self.project, &transaction.commands, &self.retired)?;
+        ensure_no_retired_ids_introduced(&self.retired, &self.project, &working)?;
+        let changed_entities = diff_entities(&self.project, &working);
+        update_retired(&mut self.retired, &self.project, &working);
+        let entry = HistoryEntry {
+            transaction: transaction.clone(),
+            inverse,
+        };
+        self.project = working;
+        self.revision = self.revision.saturating_add(1);
+        self.undo_stack.push(entry);
+        self.redo_stack.clear();
+        let event = ProjectEvent::TransactionApplied {
+            revision: self.revision,
+            label: transaction.label,
+            source: transaction.source,
+            changed_entities,
+        };
+        let snapshot = self.publish(event.clone());
+        Ok(ApplyOutcome {
+            revision: self.revision,
+            event,
+            snapshot,
+        })
+    }
+
+    /// Undoes the top history entry as one atomic step.
+    pub fn undo(&mut self) -> Result<ApplyOutcome, CoreError> {
+        let Some(entry) = self.undo_stack.pop() else {
+            return Err(CoreError::NothingToUndo);
+        };
+        let working = match execute_undo_ops(&self.project, &entry.inverse) {
+            Ok(working) => working,
+            Err(error) => {
+                self.undo_stack.push(entry);
+                return Err(error);
+            }
+        };
+        let changed_entities = diff_entities(&self.project, &working);
+        unretire_active(&mut self.retired, &working);
+        self.project = working;
+        self.revision = self.revision.saturating_add(1);
+        let event = ProjectEvent::Undone {
+            revision: self.revision,
+            label: entry.transaction.label.clone(),
+            source: entry.transaction.source,
+            changed_entities,
+        };
+        self.redo_stack.push(entry);
+        let snapshot = self.publish(event.clone());
+        Ok(ApplyOutcome {
+            revision: self.revision,
+            event,
+            snapshot,
+        })
+    }
+
+    /// Re-applies the last undone transaction as one atomic step.
+    pub fn redo(&mut self) -> Result<ApplyOutcome, CoreError> {
+        let Some(entry) = self.redo_stack.pop() else {
+            return Err(CoreError::NothingToRedo);
+        };
+        let working =
+            match execute_commands(&self.project, &entry.transaction.commands, &self.retired) {
+                Ok((working, _)) => working,
+                Err(error) => {
+                    self.redo_stack.push(entry);
+                    return Err(error);
+                }
+            };
+        let changed_entities = diff_entities(&self.project, &working);
+        update_retired(&mut self.retired, &self.project, &working);
+        self.project = working;
+        self.revision = self.revision.saturating_add(1);
+        let event = ProjectEvent::Redone {
+            revision: self.revision,
+            label: entry.transaction.label.clone(),
+            source: entry.transaction.source,
+            changed_entities,
+        };
+        self.undo_stack.push(entry);
+        let snapshot = self.publish(event.clone());
+        Ok(ApplyOutcome {
+            revision: self.revision,
+            event,
+            snapshot,
+        })
+    }
+
+    /// Replaces the whole project (e.g. after opening a file), clears history and publishes `ProjectLoaded`.
+    pub fn load_project(&mut self, project: Project) -> Result<Arc<ProjectSnapshot>, CoreError> {
+        project.validate()?;
+        self.project = project;
+        self.revision = self.revision.saturating_add(1);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.retired = RetiredIds::default();
+        let event = ProjectEvent::ProjectLoaded {
+            revision: self.revision,
+        };
+        Ok(self.publish(event))
+    }
+
+    fn publish(&mut self, event: ProjectEvent) -> Arc<ProjectSnapshot> {
+        self.snapshot = Arc::new(ProjectSnapshot::new(self.revision, self.project.clone()));
+        let snapshot = Arc::clone(&self.snapshot);
+        self.subscribers.retain(|sender| {
+            sender
+                .send(EngineNotification {
+                    event: event.clone(),
+                    snapshot: Arc::clone(&snapshot),
+                })
+                .is_ok()
+        });
+        snapshot
+    }
+}
+
+fn validate_transaction(transaction: &Transaction) -> Result<(), CoreError> {
+    if transaction.label.trim().is_empty() {
+        return Err(CoreError::EmptyLabel);
+    }
+    if transaction.commands.is_empty() {
+        return Err(CoreError::EmptyCommands);
+    }
+    Ok(())
+}
+
+/// Applies commands to a clone of `base` and validates the final state once, allowing
+/// multi-step transactions with temporarily invalid intermediate states (e.g. clip swaps).
+fn execute_commands(
+    base: &Project,
+    commands: &[EditCommand],
+    retired: &RetiredIds,
+) -> Result<(Project, Vec<UndoOp>), CoreError> {
+    let mut working = base.clone();
+    let mut inverse_groups: Vec<Vec<UndoOp>> = Vec::with_capacity(commands.len());
+    for command in commands {
+        let inverse = apply_command(&mut working, command, retired)?;
+        inverse_groups.push(inverse);
+    }
+    working.validate()?;
+    let inverse = inverse_groups.into_iter().rev().flatten().collect();
+    Ok((working, inverse))
+}
+
+fn execute_undo_ops(base: &Project, ops: &[UndoOp]) -> Result<Project, CoreError> {
+    let mut working = base.clone();
+    for op in ops {
+        apply_undo_op(&mut working, op)?;
+    }
+    working.validate()?;
+    Ok(working)
+}
+
+fn collect_active_ids(project: &Project) -> ActiveIds {
+    let mut ids = ActiveIds {
+        assets: project.assets.keys().cloned().collect(),
+        ..ActiveIds::default()
+    };
+    for track in &project.timeline.tracks {
+        ids.tracks.insert(track.id.clone());
+        for clip in &track.clips {
+            ids.clips.insert(clip.id.clone());
+            for effect in &clip.effects {
+                ids.effects.insert(effect.id.clone());
+            }
+        }
+    }
+    ids
+}
+
+fn ensure_no_retired_ids_introduced(
+    retired: &RetiredIds,
+    before: &Project,
+    after: &Project,
+) -> Result<(), CoreError> {
+    let old = collect_active_ids(before);
+    let new = collect_active_ids(after);
+    for id in new.assets.difference(&old.assets) {
+        if retired.assets.contains(id) {
+            return Err(CoreError::DuplicateId {
+                kind: "asset",
+                id: id.to_string(),
+            });
+        }
+    }
+    for id in new.tracks.difference(&old.tracks) {
+        if retired.tracks.contains(id) {
+            return Err(CoreError::DuplicateId {
+                kind: "track",
+                id: id.to_string(),
+            });
+        }
+    }
+    for id in new.clips.difference(&old.clips) {
+        if retired.clips.contains(id) {
+            return Err(CoreError::DuplicateId {
+                kind: "clip",
+                id: id.to_string(),
+            });
+        }
+    }
+    for id in new.effects.difference(&old.effects) {
+        if retired.effects.contains(id) {
+            return Err(CoreError::DuplicateId {
+                kind: "effect",
+                id: id.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn update_retired(retired: &mut RetiredIds, before: &Project, after: &Project) {
+    let old = collect_active_ids(before);
+    let new = collect_active_ids(after);
+    retired
+        .assets
+        .extend(old.assets.difference(&new.assets).cloned());
+    retired
+        .tracks
+        .extend(old.tracks.difference(&new.tracks).cloned());
+    retired
+        .clips
+        .extend(old.clips.difference(&new.clips).cloned());
+    retired
+        .effects
+        .extend(old.effects.difference(&new.effects).cloned());
+    unretire_active(retired, after);
+}
+
+/// Entities restored by undo become active again and leave the retired set. Entities removed by
+/// undo were created by the undone transaction, so they are not retired and may be regenerated.
+fn unretire_active(retired: &mut RetiredIds, project: &Project) {
+    let active = collect_active_ids(project);
+    for id in &active.assets {
+        retired.assets.remove(id);
+    }
+    for id in &active.tracks {
+        retired.tracks.remove(id);
+    }
+    for id in &active.clips {
+        retired.clips.remove(id);
+    }
+    for id in &active.effects {
+        retired.effects.remove(id);
+    }
+}
+
+fn diff_entities(before: &Project, after: &Project) -> ChangedEntities {
+    let assets = diff_assets(before, after);
+    let (tracks, clips) = diff_tracks_and_clips(before, after);
+    let effects = diff_effects(before, after);
+    ChangedEntities {
+        assets,
+        tracks,
+        clips,
+        effects,
+    }
+}
+
+fn diff_assets(before: &Project, after: &Project) -> Vec<AssetId> {
+    let mut changed = BTreeSet::new();
+    for asset_id in before.assets.keys().chain(after.assets.keys()) {
+        if before.assets.get(asset_id) != after.assets.get(asset_id) {
+            changed.insert(asset_id.clone());
+        }
+    }
+    changed.into_iter().collect()
+}
+
+fn diff_tracks_and_clips(before: &Project, after: &Project) -> (Vec<TrackId>, Vec<ClipId>) {
+    let mut changed_tracks = BTreeSet::new();
+    let mut track_ids = BTreeSet::new();
+    for track in &before.timeline.tracks {
+        track_ids.insert(track.id.clone());
+    }
+    for track in &after.timeline.tracks {
+        track_ids.insert(track.id.clone());
+    }
+    for track_id in track_ids {
+        let old = before.find_track(&track_id);
+        let new = after.find_track(&track_id);
+        let changed = match (old, new) {
+            (Some((old_index, old_track)), Some((new_index, new_track))) => {
+                old_index != new_index || !track_meta_equal(old_track, new_track)
+            }
+            _ => true,
+        };
+        if changed {
+            changed_tracks.insert(track_id);
+        }
+    }
+
+    let before_clips = clip_contexts(before);
+    let after_clips = clip_contexts(after);
+    let mut clip_ids = BTreeSet::new();
+    for clip_id in before_clips.keys().chain(after_clips.keys()) {
+        if before_clips.get(clip_id) != after_clips.get(clip_id) {
+            clip_ids.insert(clip_id.clone());
+        }
+    }
+    (
+        changed_tracks.into_iter().collect(),
+        clip_ids.into_iter().collect(),
+    )
+}
+
+fn track_meta_equal(old: &Track, new: &Track) -> bool {
+    old.kind == new.kind
+        && old.name == new.name
+        && old.mute == new.mute
+        && old.solo == new.solo
+        && old
+            .clips
+            .iter()
+            .map(|clip| &clip.id)
+            .eq(new.clips.iter().map(|clip| &clip.id))
+}
+
+fn clip_contexts(project: &Project) -> BTreeMap<ClipId, (TrackId, &Clip)> {
+    let mut map = BTreeMap::new();
+    for track in &project.timeline.tracks {
+        for clip in &track.clips {
+            map.insert(clip.id.clone(), (track.id.clone(), clip));
+        }
+    }
+    map
+}
+
+fn diff_effects(before: &Project, after: &Project) -> Vec<EffectId> {
+    let before_effects = effect_map(before);
+    let after_effects = effect_map(after);
+    let mut changed = BTreeSet::new();
+    for effect_id in before_effects.keys().chain(after_effects.keys()) {
+        if before_effects.get(effect_id) != after_effects.get(effect_id) {
+            changed.insert(effect_id.clone());
+        }
+    }
+    changed.into_iter().collect()
+}
+
+fn effect_map(project: &Project) -> BTreeMap<EffectId, (&ClipId, usize, &crate::effects::Effect)> {
+    let mut map = BTreeMap::new();
+    for track in &project.timeline.tracks {
+        for clip in &track.clips {
+            for (index, effect) in clip.effects.iter().enumerate() {
+                map.insert(effect.id.clone(), (&clip.id, index, effect));
+            }
+        }
+    }
+    map
+}

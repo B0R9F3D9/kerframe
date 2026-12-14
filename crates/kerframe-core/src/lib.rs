@@ -1,3 +1,84 @@
+//! Core data model, edit transactions, undo/redo engine, persistence helpers and shared DTOs
+//! for Kerframe.
+//!
+//! `kerframe-core` has no internal crate dependencies and performs no GPU, FFmpeg, network or
+//! audio-device work. The only filesystem code lives in [`persistence`] and is limited to
+//! loading and atomically saving `.kerframe.json`; [`ProjectEngine::apply`] is pure.
+//!
+//! # Quick start
+//!
+//! ```
+//! use kerframe_core::{
+//!     CanvasSettings, ColorSpace, EditCommand, EditSource, Project, ProjectEngine, Rational,
+//!     Track, TrackId, TrackKind, Transaction,
+//! };
+//!
+//! let canvas = CanvasSettings {
+//!     width: 640,
+//!     height: 360,
+//!     fps: Rational::new(30, 1),
+//!     sample_rate: 48_000,
+//!     color_space: ColorSpace::Bt709,
+//! };
+//! let mut engine = ProjectEngine::new(Project::new(canvas))?;
+//! engine.apply(Transaction::new(
+//!     "add video track",
+//!     EditSource::Human,
+//!     vec![EditCommand::AddTrack {
+//!         track: Track::new(TrackId::from("t1"), TrackKind::Video, "Video 1"),
+//!     }],
+//! ))?;
+//! assert_eq!(engine.revision(), 1);
+//! assert!(engine.can_undo());
+//! # Ok::<(), kerframe_core::CoreError>(())
+//! ```
+//!
+//! Key modules:
+//! - [`model`] — [`Project`], [`Clip`], [`Asset`], [`Track`] and validation rules;
+//! - [`geometry`] — normalized coordinates, [`Animated`] properties and easing curves;
+//! - [`command`] — serializable [`EditCommand`] values and internal undo operations;
+//! - [`engine`] — [`ProjectEngine`] with atomic transactions, history and snapshots;
+//! - [`export`] / [`media`] — shared serializable DTOs used by all crates.
+
 #![forbid(unsafe_code)]
 
-//! Core data model, transactions and project engine for Kerframe.
+pub mod animation;
+pub mod command;
+pub mod effects;
+pub mod engine;
+pub mod error;
+pub mod export;
+pub mod geometry;
+pub mod ids;
+pub mod media;
+pub mod model;
+pub mod persistence;
+pub mod time;
+
+pub use animation::{split_animated, trim_animated_end, trim_animated_start};
+pub use command::{
+    AnimatedProperty, EditCommand, EditSource, PropertyChange, Transaction, TrimEdge,
+};
+pub use effects::{Effect, EffectKind, EffectParam};
+pub use engine::{
+    ApplyOutcome, ChangedEntities, EngineNotification, ProjectEngine, ProjectEvent, ProjectSnapshot,
+};
+pub use error::CoreError;
+pub use export::*;
+pub use geometry::{
+    Animatable, Animated, AnimatedValue, BlendMode, Crop, Interpolation, Keyframe, LayerParam,
+    LayerParams, Rgba, SampledLayerParams, SampledTransform, Transform, Vec2,
+};
+pub use ids::{AssetId, ClipId, EffectId, TrackId};
+pub use media::*;
+pub use model::{
+    Asset, AssetKind, AssetMetadata, AssetStatus, AudioParams, AudioStreamInfo, CanvasSettings,
+    Clip, ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange, ColorSpace, MAX_CLIP_SPEED,
+    PixelFormat, Project, ProjectMetadata, SCHEMA_VERSION, TextAlign, TextClipData, TextStyle,
+    Timeline, Track, TrackKind, TransferFunction, WordTiming, online_asset, vec2,
+};
+pub use persistence::{
+    from_json_str, load_project_file, refresh_asset_statuses, resolve_asset_path,
+    save_project_atomic, to_json_string,
+};
+pub use time::{Rational, TimeUs, scale_time_us, seconds_to_us};

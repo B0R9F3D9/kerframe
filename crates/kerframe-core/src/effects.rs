@@ -1,0 +1,315 @@
+//! Typed post-processing effects (`Effect`, `EffectKind`, `EffectParam`) attached to clips.
+//!
+//! Effect parameters are `Animated<f32>` values so they support keyframes from day one; effect
+//! kinds validate their own parameter ranges and expose typed getter/setter access for
+//! `SetProperty` and `AddKeyframe`/`RemoveKeyframe`.
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::geometry::{Animated, Rgba, finite_in_range};
+use crate::ids::EffectId;
+use crate::time::TimeUs;
+
+/// Parameters that can be changed on an existing effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectParam {
+    Radius,
+    OffsetX,
+    OffsetY,
+    Blur,
+    Opacity,
+    Exposure,
+    Contrast,
+    Saturation,
+    Temperature,
+    Similarity,
+    Smoothness,
+    Spill,
+}
+
+/// Typed post-processing effect attached to a clip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EffectKind {
+    DualKawaseBlur {
+        #[serde(default = "static_three")]
+        radius: Animated<f32>,
+    },
+    DropShadow {
+        #[serde(default = "static_four")]
+        offset_x: Animated<f32>,
+        #[serde(default = "static_four")]
+        offset_y: Animated<f32>,
+        #[serde(default = "static_eight")]
+        blur: Animated<f32>,
+        #[serde(default = "static_half")]
+        opacity: Animated<f32>,
+    },
+    ColorGrade {
+        #[serde(default = "static_zero")]
+        exposure: Animated<f32>,
+        #[serde(default = "static_one")]
+        contrast: Animated<f32>,
+        #[serde(default = "static_one")]
+        saturation: Animated<f32>,
+        #[serde(default = "static_zero")]
+        temperature: Animated<f32>,
+        #[serde(default)]
+        lut_path: Option<String>,
+    },
+    ChromaKey {
+        #[serde(default = "default_key_color")]
+        key_color: Rgba,
+        #[serde(default = "static_one_tenth")]
+        similarity: Animated<f32>,
+        #[serde(default = "static_one_tenth")]
+        smoothness: Animated<f32>,
+        #[serde(default = "static_half")]
+        spill: Animated<f32>,
+    },
+}
+
+fn static_zero() -> Animated<f32> {
+    Animated::Static(0.0)
+}
+fn static_one() -> Animated<f32> {
+    Animated::Static(1.0)
+}
+fn static_three() -> Animated<f32> {
+    Animated::Static(3.0)
+}
+fn static_four() -> Animated<f32> {
+    Animated::Static(4.0)
+}
+fn static_eight() -> Animated<f32> {
+    Animated::Static(8.0)
+}
+fn static_half() -> Animated<f32> {
+    Animated::Static(0.5)
+}
+fn static_one_tenth() -> Animated<f32> {
+    Animated::Static(0.1)
+}
+fn default_key_color() -> Rgba {
+    Rgba::new(0.0, 1.0, 0.0, 1.0)
+}
+
+impl EffectKind {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::DualKawaseBlur { .. } => "dual_kawase_blur",
+            Self::DropShadow { .. } => "drop_shadow",
+            Self::ColorGrade { .. } => "color_grade",
+            Self::ChromaKey { .. } => "chroma_key",
+        }
+    }
+
+    pub fn supports_param(&self, param: EffectParam) -> bool {
+        matches!(
+            (self, param),
+            (Self::DualKawaseBlur { .. }, EffectParam::Radius)
+                | (
+                    Self::DropShadow { .. },
+                    EffectParam::OffsetX
+                        | EffectParam::OffsetY
+                        | EffectParam::Blur
+                        | EffectParam::Opacity
+                )
+                | (
+                    Self::ColorGrade { .. },
+                    EffectParam::Exposure
+                        | EffectParam::Contrast
+                        | EffectParam::Saturation
+                        | EffectParam::Temperature
+                )
+                | (
+                    Self::ChromaKey { .. },
+                    EffectParam::Similarity | EffectParam::Smoothness | EffectParam::Spill
+                )
+        )
+    }
+
+    pub fn param(&self, param: EffectParam) -> Result<&Animated<f32>, CoreError> {
+        let type_name = self.type_name();
+        match (self, param) {
+            (Self::DualKawaseBlur { radius }, EffectParam::Radius) => Ok(radius),
+            (Self::DropShadow { offset_x, .. }, EffectParam::OffsetX) => Ok(offset_x),
+            (Self::DropShadow { offset_y, .. }, EffectParam::OffsetY) => Ok(offset_y),
+            (Self::DropShadow { blur, .. }, EffectParam::Blur) => Ok(blur),
+            (Self::DropShadow { opacity, .. }, EffectParam::Opacity) => Ok(opacity),
+            (Self::ColorGrade { exposure, .. }, EffectParam::Exposure) => Ok(exposure),
+            (Self::ColorGrade { contrast, .. }, EffectParam::Contrast) => Ok(contrast),
+            (Self::ColorGrade { saturation, .. }, EffectParam::Saturation) => Ok(saturation),
+            (Self::ColorGrade { temperature, .. }, EffectParam::Temperature) => Ok(temperature),
+            (Self::ChromaKey { similarity, .. }, EffectParam::Similarity) => Ok(similarity),
+            (Self::ChromaKey { smoothness, .. }, EffectParam::Smoothness) => Ok(smoothness),
+            (Self::ChromaKey { spill, .. }, EffectParam::Spill) => Ok(spill),
+            _ => Err(CoreError::validation(format!(
+                "effect {type_name} does not support parameter {param:?}"
+            ))),
+        }
+    }
+
+    pub fn param_mut(&mut self, param: EffectParam) -> Result<&mut Animated<f32>, CoreError> {
+        let type_name = self.type_name();
+        match (self, param) {
+            (Self::DualKawaseBlur { radius }, EffectParam::Radius) => Ok(radius),
+            (Self::DropShadow { offset_x, .. }, EffectParam::OffsetX) => Ok(offset_x),
+            (Self::DropShadow { offset_y, .. }, EffectParam::OffsetY) => Ok(offset_y),
+            (Self::DropShadow { blur, .. }, EffectParam::Blur) => Ok(blur),
+            (Self::DropShadow { opacity, .. }, EffectParam::Opacity) => Ok(opacity),
+            (Self::ColorGrade { exposure, .. }, EffectParam::Exposure) => Ok(exposure),
+            (Self::ColorGrade { contrast, .. }, EffectParam::Contrast) => Ok(contrast),
+            (Self::ColorGrade { saturation, .. }, EffectParam::Saturation) => Ok(saturation),
+            (Self::ColorGrade { temperature, .. }, EffectParam::Temperature) => Ok(temperature),
+            (Self::ChromaKey { similarity, .. }, EffectParam::Similarity) => Ok(similarity),
+            (Self::ChromaKey { smoothness, .. }, EffectParam::Smoothness) => Ok(smoothness),
+            (Self::ChromaKey { spill, .. }, EffectParam::Spill) => Ok(spill),
+            _ => Err(CoreError::validation(format!(
+                "effect {type_name} does not support parameter {param:?}"
+            ))),
+        }
+    }
+
+    /// Applies a transformation to every animated numeric parameter of the effect.
+    pub(crate) fn map_f32_params(&mut self, transform: &mut impl FnMut(&mut Animated<f32>)) {
+        match self {
+            Self::DualKawaseBlur { radius } => transform(radius),
+            Self::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                opacity,
+            } => {
+                transform(offset_x);
+                transform(offset_y);
+                transform(blur);
+                transform(opacity);
+            }
+            Self::ColorGrade {
+                exposure,
+                contrast,
+                saturation,
+                temperature,
+                ..
+            } => {
+                transform(exposure);
+                transform(contrast);
+                transform(saturation);
+                transform(temperature);
+            }
+            Self::ChromaKey {
+                similarity,
+                smoothness,
+                spill,
+                ..
+            } => {
+                transform(similarity);
+                transform(smoothness);
+                transform(spill);
+            }
+        }
+    }
+
+    pub fn validate(&self, duration_us: TimeUs) -> Result<(), CoreError> {
+        match self {
+            Self::DualKawaseBlur { radius } => {
+                radius.validate_with(duration_us, |value| {
+                    finite_in_range(*value, 0.0, 256.0, "radius")
+                })?;
+            }
+            Self::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                opacity,
+            } => {
+                offset_x.validate_with(duration_us, |value| {
+                    finite_in_range(*value, -1024.0, 1024.0, "offset_x")
+                })?;
+                offset_y.validate_with(duration_us, |value| {
+                    finite_in_range(*value, -1024.0, 1024.0, "offset_y")
+                })?;
+                blur.validate_with(duration_us, |value| {
+                    finite_in_range(*value, 0.0, 256.0, "blur")
+                })?;
+                opacity.validate_with(duration_us, |value| {
+                    finite_in_range(*value, 0.0, 1.0, "opacity")
+                })?;
+            }
+            Self::ColorGrade {
+                exposure,
+                contrast,
+                saturation,
+                temperature,
+                ..
+            } => {
+                exposure.validate_with(duration_us, |value| {
+                    finite_in_range(*value, -10.0, 10.0, "exposure")
+                })?;
+                contrast.validate_with(duration_us, |value| {
+                    finite_in_range(*value, 0.0, 4.0, "contrast")
+                })?;
+                saturation.validate_with(duration_us, |value| {
+                    finite_in_range(*value, 0.0, 4.0, "saturation")
+                })?;
+                temperature.validate_with(duration_us, |value| {
+                    finite_in_range(*value, -1.0, 1.0, "temperature")
+                })?;
+            }
+            Self::ChromaKey {
+                key_color,
+                similarity,
+                smoothness,
+                spill,
+            } => {
+                if !key_color.is_valid() {
+                    return Err(CoreError::validation(
+                        "chroma key color channels must be within [0.0; 1.0]",
+                    ));
+                }
+                similarity.validate_with(duration_us, |value| {
+                    finite_in_range(*value, 0.0, 1.0, "similarity")
+                })?;
+                smoothness.validate_with(duration_us, |value| {
+                    finite_in_range(*value, 0.0, 1.0, "smoothness")
+                })?;
+                spill.validate_with(duration_us, |value| {
+                    finite_in_range(*value, 0.0, 1.0, "spill")
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An effect instance on a clip. The list order determines render pass order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Effect {
+    pub id: EffectId,
+    pub kind: EffectKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Effect {
+    pub fn new(id: EffectId, kind: EffectKind) -> Self {
+        Self {
+            id,
+            kind,
+            enabled: true,
+        }
+    }
+
+    pub fn validate(&self, duration_us: TimeUs) -> Result<(), CoreError> {
+        if self.id.as_str().is_empty() {
+            return Err(CoreError::validation("effect id must not be empty"));
+        }
+        self.kind.validate(duration_us)
+    }
+}

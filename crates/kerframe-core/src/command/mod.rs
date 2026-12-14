@@ -1,0 +1,487 @@
+//! Public edit command model (`EditCommand`, `PropertyChange`, `AnimatedProperty`,
+//! `Transaction`, `EditSource`, `TrimEdge`) and the command dispatcher.
+//!
+//! Public commands are strictly typed, serializable and always produce deterministic inverse
+//! operations. Internal undo operations (`UndoOp`) are kept private so helpers such as asset
+//! restoration or clip snapshot replacement never leak into the MCP/JSON command schema.
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::effects::{Effect, EffectParam};
+use crate::error::CoreError;
+use crate::geometry::{BlendMode, Crop, LayerParam, Rgba, Vec2};
+use crate::ids::{AssetId, ClipId, EffectId, TrackId};
+use crate::model::{Asset, AssetMetadata, CanvasSettings, Clip, ProjectMetadata, TextClipData};
+use crate::time::TimeUs;
+
+mod asset_track;
+mod clip;
+mod keyframe;
+mod property;
+
+pub(crate) use clip::apply_replace_clip;
+
+/// Origin of a transaction, shown in history as `[UI]` / `[MCP]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EditSource {
+    #[default]
+    Human,
+    Agent,
+}
+
+/// Atomic unit of undo/redo: one transaction equals one history step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Transaction {
+    pub label: String,
+    #[serde(default)]
+    pub source: EditSource,
+    pub commands: Vec<EditCommand>,
+}
+
+impl Transaction {
+    pub fn new(label: impl Into<String>, source: EditSource, commands: Vec<EditCommand>) -> Self {
+        Self {
+            label: label.into(),
+            source,
+            commands,
+        }
+    }
+}
+
+/// Which edge of a clip `TrimClip` changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrimEdge {
+    Start,
+    End,
+}
+
+/// Typed identifier of an animatable clip property.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "property", rename_all = "snake_case")]
+pub enum AnimatedProperty {
+    TransformPosition,
+    TransformScale,
+    TransformRotation,
+    Opacity,
+    AudioVolume,
+    LayerParam {
+        param: LayerParam,
+    },
+    EffectParam {
+        effect_id: EffectId,
+        param: EffectParam,
+    },
+}
+
+/// Strictly typed property change used by `SetProperty` (no string paths).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "property", rename_all = "snake_case")]
+pub enum PropertyChange {
+    ClipEnabled {
+        clip_id: ClipId,
+        enabled: bool,
+    },
+    ClipSpeed {
+        clip_id: ClipId,
+        speed: f64,
+    },
+    TransformPosition {
+        clip_id: ClipId,
+        value: Vec2,
+    },
+    TransformScale {
+        clip_id: ClipId,
+        value: f32,
+    },
+    TransformRotation {
+        clip_id: ClipId,
+        value: f32,
+    },
+    TransformAnchor {
+        clip_id: ClipId,
+        value: Vec2,
+    },
+    Opacity {
+        clip_id: ClipId,
+        value: f32,
+    },
+    Crop {
+        clip_id: ClipId,
+        value: Crop,
+    },
+    BlendMode {
+        clip_id: ClipId,
+        value: BlendMode,
+    },
+    LayerParam {
+        clip_id: ClipId,
+        param: LayerParam,
+        value: f32,
+    },
+    LayerBorderColor {
+        clip_id: ClipId,
+        value: Rgba,
+    },
+    EffectEnabled {
+        clip_id: ClipId,
+        effect_id: EffectId,
+        enabled: bool,
+    },
+    EffectParam {
+        clip_id: ClipId,
+        effect_id: EffectId,
+        param: EffectParam,
+        value: f32,
+    },
+    EffectLutPath {
+        clip_id: ClipId,
+        effect_id: EffectId,
+        path: Option<String>,
+    },
+    EffectKeyColor {
+        clip_id: ClipId,
+        effect_id: EffectId,
+        value: Rgba,
+    },
+    AudioVolume {
+        clip_id: ClipId,
+        value: f32,
+    },
+    AudioPan {
+        clip_id: ClipId,
+        value: f32,
+    },
+    AudioFade {
+        clip_id: ClipId,
+        fade_in_us: TimeUs,
+        fade_out_us: TimeUs,
+    },
+    AudioStreamIndex {
+        clip_id: ClipId,
+        stream_index: u32,
+    },
+    TextClip {
+        clip_id: ClipId,
+        value: TextClipData,
+    },
+    TrackMute {
+        track_id: TrackId,
+        mute: bool,
+    },
+    TrackSolo {
+        track_id: TrackId,
+        solo: bool,
+    },
+    TrackName {
+        track_id: TrackId,
+        name: String,
+    },
+    ProjectMetadata {
+        value: ProjectMetadata,
+    },
+}
+
+impl PropertyChange {
+    pub fn clip_id(&self) -> Option<&ClipId> {
+        match self {
+            Self::TrackMute { .. }
+            | Self::TrackSolo { .. }
+            | Self::TrackName { .. }
+            | Self::ProjectMetadata { .. } => None,
+            Self::ClipEnabled { clip_id, .. }
+            | Self::ClipSpeed { clip_id, .. }
+            | Self::TransformPosition { clip_id, .. }
+            | Self::TransformScale { clip_id, .. }
+            | Self::TransformRotation { clip_id, .. }
+            | Self::TransformAnchor { clip_id, .. }
+            | Self::Opacity { clip_id, .. }
+            | Self::Crop { clip_id, .. }
+            | Self::BlendMode { clip_id, .. }
+            | Self::LayerParam { clip_id, .. }
+            | Self::LayerBorderColor { clip_id, .. }
+            | Self::EffectEnabled { clip_id, .. }
+            | Self::EffectParam { clip_id, .. }
+            | Self::EffectLutPath { clip_id, .. }
+            | Self::EffectKeyColor { clip_id, .. }
+            | Self::AudioVolume { clip_id, .. }
+            | Self::AudioPan { clip_id, .. }
+            | Self::AudioFade { clip_id, .. }
+            | Self::AudioStreamIndex { clip_id, .. }
+            | Self::TextClip { clip_id, .. } => Some(clip_id),
+        }
+    }
+}
+
+/// Serializable public edit intent (used by UI, MCP `apply_edits` and JSON logs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum EditCommand {
+    AddAsset {
+        asset: Asset,
+    },
+    RemoveAsset {
+        asset_id: AssetId,
+    },
+    RelinkAsset {
+        asset_id: AssetId,
+        relative_path: String,
+        fallback_absolute_path: String,
+        metadata: AssetMetadata,
+    },
+    AddTrack {
+        track: crate::model::Track,
+    },
+    RemoveTrack {
+        track_id: TrackId,
+    },
+    ReorderTrack {
+        track_id: TrackId,
+        new_index: usize,
+    },
+    AddClip {
+        track_id: TrackId,
+        clip: Box<Clip>,
+    },
+    RemoveClip {
+        clip_id: ClipId,
+    },
+    SplitClip {
+        clip_id: ClipId,
+        at_us: TimeUs,
+    },
+    TrimClip {
+        clip_id: ClipId,
+        edge: TrimEdge,
+        /// New absolute timeline boundary: new `timeline_start` for `Start`, new end for `End`.
+        new_boundary: TimeUs,
+    },
+    MoveClip {
+        clip_id: ClipId,
+        target_track_id: TrackId,
+        timeline_start: TimeUs,
+    },
+    SetCanvasSettings {
+        canvas: CanvasSettings,
+    },
+    SetProperty {
+        change: PropertyChange,
+    },
+    AddEffect {
+        clip_id: ClipId,
+        effect: Effect,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    RemoveEffect {
+        clip_id: ClipId,
+        effect_id: EffectId,
+    },
+    ReorderEffect {
+        clip_id: ClipId,
+        effect_id: EffectId,
+        new_index: usize,
+    },
+    AddKeyframe {
+        clip_id: ClipId,
+        property: AnimatedProperty,
+        keyframe: crate::geometry::Keyframe<crate::geometry::AnimatedValue>,
+    },
+    RemoveKeyframe {
+        clip_id: ClipId,
+        property: AnimatedProperty,
+        time_us: TimeUs,
+    },
+    ImportSubtitles {
+        track_id: TrackId,
+        clips: Vec<Clip>,
+    },
+}
+
+/// Identifiers removed by committed transactions; later forward transactions may not reuse them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RetiredIds {
+    pub(crate) assets: BTreeSet<AssetId>,
+    pub(crate) tracks: BTreeSet<TrackId>,
+    pub(crate) clips: BTreeSet<ClipId>,
+    pub(crate) effects: BTreeSet<EffectId>,
+}
+
+impl RetiredIds {
+    pub(crate) fn is_clip_retired(&self, id: &ClipId) -> bool {
+        self.clips.contains(id)
+    }
+}
+
+/// Internal inverse operation. Never serialized to MCP or accepted from public commands.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum UndoOp {
+    Command(EditCommand),
+    RestoreAsset(Asset),
+    ReplaceClip { track_id: TrackId, clip: Box<Clip> },
+}
+
+pub(crate) fn apply_command(
+    project: &mut crate::model::Project,
+    command: &EditCommand,
+    retired: &RetiredIds,
+) -> Result<Vec<UndoOp>, CoreError> {
+    match command {
+        EditCommand::AddAsset { asset } => asset_track::apply_add_asset(project, asset),
+        EditCommand::RemoveAsset { asset_id } => asset_track::apply_remove_asset(project, asset_id),
+        EditCommand::RelinkAsset {
+            asset_id,
+            relative_path,
+            fallback_absolute_path,
+            metadata,
+        } => asset_track::apply_relink_asset(
+            project,
+            asset_id,
+            relative_path,
+            fallback_absolute_path,
+            metadata,
+        ),
+        EditCommand::AddTrack { track } => asset_track::apply_add_track(project, track),
+        EditCommand::RemoveTrack { track_id } => asset_track::apply_remove_track(project, track_id),
+        EditCommand::ReorderTrack {
+            track_id,
+            new_index,
+        } => asset_track::apply_reorder_track(project, track_id, *new_index),
+        EditCommand::AddClip { track_id, clip } => clip::apply_add_clip(project, track_id, clip),
+        EditCommand::RemoveClip { clip_id } => clip::apply_remove_clip(project, clip_id),
+        EditCommand::SplitClip { clip_id, at_us } => {
+            clip::apply_split_clip(project, clip_id, *at_us, retired)
+        }
+        EditCommand::TrimClip {
+            clip_id,
+            edge,
+            new_boundary,
+        } => clip::apply_trim_clip(project, clip_id, *edge, *new_boundary),
+        EditCommand::MoveClip {
+            clip_id,
+            target_track_id,
+            timeline_start,
+        } => clip::apply_move_clip(project, clip_id, target_track_id, *timeline_start),
+        EditCommand::SetCanvasSettings { canvas } => asset_track::apply_set_canvas(project, canvas),
+        EditCommand::SetProperty { change } => property::apply_set_property(project, change),
+        EditCommand::AddEffect {
+            clip_id,
+            effect,
+            index,
+        } => clip::apply_add_effect(project, clip_id, effect, *index),
+        EditCommand::RemoveEffect { clip_id, effect_id } => {
+            clip::apply_remove_effect(project, clip_id, effect_id)
+        }
+        EditCommand::ReorderEffect {
+            clip_id,
+            effect_id,
+            new_index,
+        } => clip::apply_reorder_effect(project, clip_id, effect_id, *new_index),
+        EditCommand::AddKeyframe {
+            clip_id,
+            property,
+            keyframe,
+        } => keyframe::apply_add_keyframe(project, clip_id, property, keyframe),
+        EditCommand::RemoveKeyframe {
+            clip_id,
+            property,
+            time_us,
+        } => keyframe::apply_remove_keyframe(project, clip_id, property, *time_us),
+        EditCommand::ImportSubtitles { track_id, clips } => {
+            clip::apply_import_subtitles(project, track_id, clips)
+        }
+    }
+}
+
+pub(crate) fn apply_undo_op(
+    project: &mut crate::model::Project,
+    op: &UndoOp,
+) -> Result<(), CoreError> {
+    match op {
+        UndoOp::Command(command) => {
+            let _ = apply_command(project, command, &RetiredIds::default())?;
+            Ok(())
+        }
+        UndoOp::RestoreAsset(asset) => asset_track::apply_restore_asset(project, asset),
+        UndoOp::ReplaceClip { track_id, clip } => apply_replace_clip(project, track_id, clip),
+    }
+}
+
+pub(super) fn locate_track(
+    project: &crate::model::Project,
+    track_id: &TrackId,
+) -> Result<usize, CoreError> {
+    project
+        .timeline
+        .tracks
+        .iter()
+        .position(|track| &track.id == track_id)
+        .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))
+}
+
+pub(super) fn locate_clip(
+    project: &crate::model::Project,
+    clip_id: &ClipId,
+) -> Result<(usize, usize), CoreError> {
+    for (track_index, track) in project.timeline.tracks.iter().enumerate() {
+        if let Some(clip_index) = track.clips.iter().position(|clip| &clip.id == clip_id) {
+            return Ok((track_index, clip_index));
+        }
+    }
+    Err(CoreError::UnknownClip(clip_id.clone()))
+}
+
+pub(super) fn locate_effect(
+    project: &crate::model::Project,
+    clip_id: &ClipId,
+    effect_id: &EffectId,
+) -> Result<(usize, usize, usize), CoreError> {
+    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let clip = project
+        .timeline
+        .tracks
+        .get(track_index)
+        .and_then(|track| track.clips.get(clip_index))
+        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let effect_index = clip
+        .effects
+        .iter()
+        .position(|effect| &effect.id == effect_id)
+        .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
+    Ok((track_index, clip_index, effect_index))
+}
+
+pub(super) fn ensure_clip_id_unique(
+    project: &crate::model::Project,
+    clip_id: &ClipId,
+) -> Result<(), CoreError> {
+    if clip_id.as_str().is_empty() {
+        return Err(CoreError::validation("clip id must not be empty"));
+    }
+    if project.find_clip(clip_id).is_some() {
+        return Err(CoreError::DuplicateId {
+            kind: "clip",
+            id: clip_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_effect_id_unique(
+    project: &crate::model::Project,
+    effect_id: &EffectId,
+) -> Result<(), CoreError> {
+    for track in &project.timeline.tracks {
+        for clip in &track.clips {
+            if clip.has_effect(effect_id) {
+                return Err(CoreError::DuplicateId {
+                    kind: "effect",
+                    id: effect_id.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}

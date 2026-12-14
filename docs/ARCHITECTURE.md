@@ -102,7 +102,7 @@ kerframe/
 ### 4.3. Правила соблюдения границ
 
 - Разрешены только зависимости по стрелкам; транзитивный обход графа (например, `kerframe-core → kerframe-render`, `kerframe-ui → kerframe-mcp` или `kerframe-mcp → kerframe-ui`) запрещён.
-- `kerframe-core` не знает о GPU, FFmpeg, Iced, MCP, файловой системе и потоках выполнения: это чистые данные, валидация, транзакции и общие сериализуемые DTO.
+- `kerframe-core` не знает о GPU, FFmpeg, Iced, MCP и потоках выполнения: это чистые данные, валидация, транзакции и общие сериализуемые DTO. Единственное исключение для `std::fs` — модуль `persistence` (загрузка и атомарная запись `.kerframe.json`); `ProjectEngine::apply` I/O не выполняет.
 - **Изоляция FFI:** весь `rsmpeg` и `unsafe` FFI сосредоточены строго в `kerframe-media`. `kerframe-audio` не зависит от `rsmpeg`: он получает готовые декодированные `f32` PCM-блоки от `kerframe-media` через API/канал и отвечает только за `rubato`, микширование и `cpal`/`rtrb`.
 - `kerframe-render` и `kerframe-audio` не зависят друг от друга. В превью и playback их связывают только `ProjectSnapshot` и общий `playhead_us`; в экспорте — абстрактный `AudioSampleSource`, адаптер к `kerframe-audio` создаётся верхним слоем (`kerframe-cli`), см. 4.4.
 - `kerframe-mcp` не получает доступа к `Project`, `kerframe-ui`, GPU, медиа- или аудио-крейтам. Все зависящие от хоста операции инструментов (`apply_edits`, импорт, `render_frame`, экспорт, энкодеры, peaks) выполняются через async trait `McpHost`, реализованный в `kerframe-cli`; транзакции агента попадают в `ProjectEngine::apply(Transaction)` через канал управляющего контура (см. 4.4, 5.5 и [`MCP_SPEC.md`](MCP_SPEC.md)).
