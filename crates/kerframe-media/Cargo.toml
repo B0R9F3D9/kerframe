@@ -13,3 +13,9 @@ workspace = true
 [dependencies]
 kerframe-core.workspace = true
 thiserror.workspace = true
+rsmpeg.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustc-hash.workspace = true
+tracing.workspace = true
+crossbeam-channel.workspace = true

@@ -1,0 +1,344 @@
+//! Hardware-accelerated video decoder setup with automatic CPU fallback.
+//!
+//! Candidate order follows `docs/MEDIA_AND_RENDER.md` §1.1:
+//! - macOS: `VideoToolbox` → CPU;
+//! - Windows: `D3D11VA` → `CUDA` → CPU;
+//! - Linux: `VAAPI` → `CUDA` → CPU.
+//!
+//! A hardware device context is never created unless the codec advertises a matching
+//! `AVCodecHWConfig` (pixel format + device type + `HW_DEVICE_CTX` method). Device contexts are
+//! cached per [`crate::MediaEngine`] in [`HwDeviceCache`] and shared between sessions through
+//! FFmpeg reference-counted `AVBufferRef`s; each session attaches a `av_buffer_ref` clone, so
+//! closing one session never frees another session's device.
+//!
+//! Hardware setup failures (missing FFmpeg hwaccel, failed device creation, failed decoder open)
+//! are logged via `tracing::warn!` and the next candidate or the plain CPU decoder is used.
+#![expect(
+    unsafe_code,
+    reason = "hardware decoder negotiation requires FFmpeg get_format/device FFI isolated in kerframe-media"
+)]
+
+use std::ffi::CStr;
+
+use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters};
+use rsmpeg::avutil::{AVHWDeviceContext, AVRational};
+use rsmpeg::error::RsmpegError;
+use rsmpeg::ffi;
+use rustc_hash::FxHashMap;
+
+use crate::contract::MediaError;
+
+/// An opened video decoder plus the hardware device that was attached, if any.
+pub(crate) struct OpenedDecoder {
+    pub context: AVCodecContext,
+    pub hw_name: Option<&'static str>,
+}
+
+/// Shared hardware device contexts cached per device type for one [`crate::MediaEngine`].
+#[derive(Default)]
+pub(crate) struct HwDeviceCache {
+    devices: FxHashMap<ffi::AVHWDeviceType, AVHWDeviceContext>,
+}
+
+impl HwDeviceCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a reference-counted clone of the cached device for `device_type`, creating it on
+    /// first use. `AVHWDeviceContext::clone` calls `av_buffer_ref`, so dropping the returned
+    /// handle only releases its own reference.
+    fn device_for(
+        &mut self,
+        device_type: ffi::AVHWDeviceType,
+    ) -> Result<AVHWDeviceContext, RsmpegError> {
+        if let Some(existing) = self.devices.get(&device_type) {
+            return Ok(existing.clone());
+        }
+        let created = AVHWDeviceContext::create(device_type, None, None, 0)?;
+        let handle = created.clone();
+        self.devices.insert(device_type, created);
+        Ok(handle)
+    }
+}
+
+struct HwCandidate {
+    name: &'static str,
+    device_name: &'static CStr,
+    pix_fmt: ffi::AVPixelFormat,
+    select: unsafe extern "C" fn(
+        *mut ffi::AVCodecContext,
+        *const ffi::AVPixelFormat,
+    ) -> ffi::AVPixelFormat,
+}
+
+#[cfg(target_os = "macos")]
+const HW_CANDIDATES: &[HwCandidate] = &[HwCandidate {
+    name: "videotoolbox",
+    device_name: c"videotoolbox",
+    pix_fmt: ffi::AV_PIX_FMT_VIDEOTOOLBOX,
+    select: select_videotoolbox,
+}];
+
+#[cfg(target_os = "windows")]
+const HW_CANDIDATES: &[HwCandidate] = &[
+    HwCandidate {
+        name: "d3d11va",
+        device_name: c"d3d11va",
+        pix_fmt: ffi::AV_PIX_FMT_D3D11,
+        select: select_d3d11va,
+    },
+    HwCandidate {
+        name: "cuda",
+        device_name: c"cuda",
+        pix_fmt: ffi::AV_PIX_FMT_CUDA,
+        select: select_cuda,
+    },
+];
+
+#[cfg(target_os = "linux")]
+const HW_CANDIDATES: &[HwCandidate] = &[
+    HwCandidate {
+        name: "vaapi",
+        device_name: c"vaapi",
+        pix_fmt: ffi::AV_PIX_FMT_VAAPI,
+        select: select_vaapi,
+    },
+    HwCandidate {
+        name: "cuda",
+        device_name: c"cuda",
+        pix_fmt: ffi::AV_PIX_FMT_CUDA,
+        select: select_cuda,
+    },
+];
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+const HW_CANDIDATES: &[HwCandidate] = &[];
+
+fn codec_supports_candidate(
+    codec: &AVCodec,
+    candidate: &HwCandidate,
+    device_type: ffi::AVHWDeviceType,
+) -> bool {
+    let required_method: u32 = ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX;
+    let mut index = 0usize;
+    loop {
+        let Some(config) = codec.hw_config(index) else {
+            return false;
+        };
+        if config.device_type == device_type
+            && config.pix_fmt == candidate.pix_fmt
+            && (config.methods as u32) & required_method != 0
+        {
+            return true;
+        }
+        index += 1;
+    }
+}
+
+/// Opens a video decoder, trying platform hardware acceleration first when `allow_hw` is set.
+///
+/// Candidates whose name appears in `excluded` are skipped (used after a runtime hardware
+/// failure to try the next hardware candidate before CPU fallback). Returns
+/// [`MediaError::Decode`] only when even the CPU decoder cannot be opened.
+pub(crate) fn open_video_decoder(
+    codec: &AVCodec,
+    codecpar: &AVCodecParameters,
+    time_base: AVRational,
+    allow_hw: bool,
+    devices: &mut HwDeviceCache,
+    excluded: &[&str],
+) -> Result<OpenedDecoder, MediaError> {
+    if allow_hw {
+        for candidate in HW_CANDIDATES {
+            if excluded.contains(&candidate.name) {
+                continue;
+            }
+            // SAFETY: `device_name` is a valid static NUL-terminated C string.
+            let device_type =
+                unsafe { ffi::av_hwdevice_find_type_by_name(candidate.device_name.as_ptr()) };
+            if device_type == ffi::AV_HWDEVICE_TYPE_NONE {
+                tracing::warn!(
+                    candidate = candidate.name,
+                    "hardware device type is unavailable in this FFmpeg build; trying next candidate"
+                );
+                continue;
+            }
+            if !codec_supports_candidate(codec, candidate, device_type) {
+                tracing::debug!(
+                    candidate = candidate.name,
+                    codec = %codec.name().to_string_lossy(),
+                    "codec has no matching hardware configuration; skipping candidate"
+                );
+                continue;
+            }
+            let device = match devices.device_for(device_type) {
+                Ok(device) => device,
+                Err(err) => {
+                    tracing::warn!(
+                        candidate = candidate.name,
+                        error = %err,
+                        "hardware device creation failed; falling back to next candidate / CPU"
+                    );
+                    continue;
+                }
+            };
+            let mut context = base_context(codec, codecpar, time_base)?;
+            context.set_hw_device_ctx(device);
+            context.set_get_format(Some(candidate.select));
+            match context.open(None) {
+                Ok(_) => {
+                    return Ok(OpenedDecoder {
+                        context,
+                        hw_name: Some(candidate.name),
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        candidate = candidate.name,
+                        error = %err,
+                        "hardware decoder open failed; falling back to next candidate / CPU"
+                    );
+                }
+            }
+        }
+    }
+    let mut context = base_context(codec, codecpar, time_base)?;
+    context
+        .open(None)
+        .map_err(|err| MediaError::Decode(format!("failed to open video decoder: {err}")))?;
+    Ok(OpenedDecoder {
+        context,
+        hw_name: None,
+    })
+}
+
+fn base_context(
+    codec: &AVCodec,
+    codecpar: &AVCodecParameters,
+    time_base: AVRational,
+) -> Result<AVCodecContext, MediaError> {
+    let mut context = AVCodecContext::new(codec);
+    context
+        .apply_codecpar(codecpar)
+        .map_err(|err| MediaError::Decode(format!("failed to apply codec parameters: {err}")))?;
+    context.set_pkt_timebase(time_base);
+    Ok(context)
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn select_videotoolbox(
+    _context: *mut ffi::AVCodecContext,
+    formats: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    // SAFETY: FFmpeg passes a NUL-terminated (`AV_PIX_FMT_NONE`) pixel-format list valid for the
+    // duration of the get_format callback.
+    unsafe { pick_format(formats, ffi::AV_PIX_FMT_VIDEOTOOLBOX) }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "C" fn select_d3d11va(
+    _context: *mut ffi::AVCodecContext,
+    formats: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    // SAFETY: FFmpeg passes a NUL-terminated (`AV_PIX_FMT_NONE`) pixel-format list valid for the
+    // duration of the get_format callback.
+    unsafe { pick_format(formats, ffi::AV_PIX_FMT_D3D11) }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+unsafe extern "C" fn select_cuda(
+    _context: *mut ffi::AVCodecContext,
+    formats: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    // SAFETY: FFmpeg passes a NUL-terminated (`AV_PIX_FMT_NONE`) pixel-format list valid for the
+    // duration of the get_format callback.
+    unsafe { pick_format(formats, ffi::AV_PIX_FMT_CUDA) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn select_vaapi(
+    _context: *mut ffi::AVCodecContext,
+    formats: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    // SAFETY: FFmpeg passes a NUL-terminated (`AV_PIX_FMT_NONE`) pixel-format list valid for the
+    // duration of the get_format callback.
+    unsafe { pick_format(formats, ffi::AV_PIX_FMT_VAAPI) }
+}
+
+/// Picks `target` when offered, otherwise the first software format in the list.
+///
+/// Hardware pixel formats offered by FFmpeg must never be selected as a "software fallback":
+/// when the requested hardware format is absent, returning another hwaccel format (for example
+/// `vulkan` while a VideoToolbox device is attached) makes `avcodec_open2`/decode fail later.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+unsafe fn pick_format(
+    formats: *const ffi::AVPixelFormat,
+    target: ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    if formats.is_null() {
+        return ffi::AV_PIX_FMT_NONE;
+    }
+    let mut first_software = ffi::AV_PIX_FMT_NONE;
+    for index in 0..64isize {
+        // SAFETY: `formats` is a NUL-terminated array; the loop stops at the terminator or after
+        // 64 entries, whichever comes first, so the offset stays within the list.
+        let candidate = unsafe { *formats.offset(index) };
+        if candidate == ffi::AV_PIX_FMT_NONE {
+            break;
+        }
+        if candidate == target {
+            return target;
+        }
+        if first_software == ffi::AV_PIX_FMT_NONE && !is_hwaccel_format(candidate) {
+            first_software = candidate;
+        }
+    }
+    first_software
+}
+
+fn is_hwaccel_format(format: ffi::AVPixelFormat) -> bool {
+    // SAFETY: `av_pix_fmt_desc_get` accepts any pixel format id and returns null or a pointer to
+    // a static immutable descriptor owned by libavutil.
+    let descriptor = unsafe { ffi::av_pix_fmt_desc_get(format) };
+    if descriptor.is_null() {
+        return false;
+    }
+    // SAFETY: `descriptor` is non-null and points to a valid static descriptor.
+    let descriptor = unsafe { &*descriptor };
+    descriptor.flags & u64::from(ffi::AV_PIX_FMT_FLAG_HWACCEL) != 0
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+mod tests {
+    use super::pick_format;
+    use rsmpeg::ffi;
+
+    #[test]
+    fn pick_format_skips_hwaccel_formats_in_software_fallback() {
+        let formats = [
+            ffi::AV_PIX_FMT_VIDEOTOOLBOX,
+            ffi::AV_PIX_FMT_YUV444P,
+            ffi::AV_PIX_FMT_NONE,
+        ];
+        // SAFETY: the array is NUL-terminated and lives for the call.
+        let picked = unsafe { pick_format(formats.as_ptr(), ffi::AV_PIX_FMT_VAAPI) };
+        assert_eq!(picked, ffi::AV_PIX_FMT_YUV444P);
+
+        // SAFETY: the array is NUL-terminated and lives for the call.
+        let target = unsafe { pick_format(formats.as_ptr(), ffi::AV_PIX_FMT_VIDEOTOOLBOX) };
+        assert_eq!(target, ffi::AV_PIX_FMT_VIDEOTOOLBOX);
+
+        let only_hw = [ffi::AV_PIX_FMT_VIDEOTOOLBOX, ffi::AV_PIX_FMT_NONE];
+        // SAFETY: the array is NUL-terminated and lives for the call.
+        let none = unsafe { pick_format(only_hw.as_ptr(), ffi::AV_PIX_FMT_VAAPI) };
+        assert_eq!(none, ffi::AV_PIX_FMT_NONE);
+
+        // SAFETY: null input is explicitly handled.
+        let null = unsafe { pick_format(std::ptr::null(), ffi::AV_PIX_FMT_VAAPI) };
+        assert_eq!(null, ffi::AV_PIX_FMT_NONE);
+    }
+}

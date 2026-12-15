@@ -2,7 +2,7 @@
 
 > Профильный документ к [`AGENTS.md`](../AGENTS.md). Это живой бэклог проекта: отмечай выполненные пункты `[x]` только после фактической проверки и прохождения Definition of Done.
 >
-> **Текущий статус:** проектная спецификация; Cargo workspace ещё не инициализирован; все пункты ниже — `[ ]`. Следующий шаг — инициализация workspace и Фаза 1 после прочтения `AGENTS.md`, `docs/ARCHITECTURE.md` и этого файла.
+> **Текущий статус:** Фаза 1 в работе. Cargo workspace инициализирован; `kerframe-core` и `kerframe-media` реализованы и проходят общие гейты; `kerframe-render` и `kerframe-cli` в работе. Пункты чеклиста отмечаются `[x]` только после выполнения соответствующих критериев и Definition of Done.
 
 ## Правила ведения бэклога
 
@@ -28,7 +28,7 @@ cargo test --workspace
 
 ### Задачи
 
-- [ ] **1.1.** Создать Cargo Workspace и настроить сборку `rsmpeg` (FFmpeg libs) под Windows/Linux/macOS в соответствии с контрактом [`ARCHITECTURE.md`](ARCHITECTURE.md) 5.2 (динамическая линковка, `pkg-config`/`FFMPEG_PKG_CONFIG_PATH`, `scripts/setup-ffmpeg-win.ps1`).
+- [ ] **1.1.** Создать Cargo Workspace и настроить сборку `rsmpeg` (FFmpeg libs) под Windows/Linux/macOS в соответствии с контрактом [`ARCHITECTURE.md`](ARCHITECTURE.md) 5.2 (динамическая линковка: `pkg-config`/`FFMPEG_PKG_CONFIG_PATH` на Linux/macOS и `FFMPEG_LIBS_DIR`/`FFMPEG_INCLUDE_DIR`/`FFMPEG_LINK_MODE=dynamic` на Windows, `scripts/setup-ffmpeg-win.ps1`).
 - [ ] **1.2.** Реализовать `kerframe-core`: `Project`, `Timeline`, `Clip`, `Animated<T>`, `Transaction`, `Undo/Redo`, JSON-сериализация (`.kerframe.json`) по [`CORE_SCHEMA.md`](CORE_SCHEMA.md), с unit-тестами.
 - [ ] **1.3.** Реализовать `kerframe-media`: `ffprobe` импорт, `rsmpeg` декодер кадров (CPU + HW fallback), аудио-декод в `f32` PCM-блоки (по `AudioParams.stream_index`, без FFI в других крейтах), базовый LRU-кэш, фоновую генерацию `.peaks` (единственный владелец `.peaks` — `kerframe-media`).
 - [ ] **1.4.** Реализовать `kerframe-render`: `wgpu` offscreen-композитор, чистый WGSL-шейдер `NV12 → RGBA16F` (без WESL, через `include_str!`, с учётом матрицы/диапазона), базовый Layer Uber-Shader (transform, crop, alpha) по контрактам координат и цвета; общие DTO `ExportConfig`/`ExportStatus`/`ExportCommand`/`EncoderInfo`/`AudioPeaks` — в `kerframe-core`.

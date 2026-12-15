@@ -1,0 +1,735 @@
+//! Asset path resolution helpers shared by the decoder, audio pipeline, peaks and probe layer.
+//!
+//! Runtime media operations receive an [`Asset`] plus an optional project directory. Resolution
+//! mirrors `kerframe-core::resolve_asset_path`: absolute `relative_path`, else
+//! `project_dir / relative_path` when a project directory is configured, else `relative_path`
+//! against the current working directory for standalone calls without a project directory; only
+//! then `fallback_absolute_path`. Relative paths win over a stale absolute fallback without the
+//! current working directory shadowing the fallback when a project directory is known.
+//!
+//! Image-sequence helpers expand printf patterns such as `frame_%04d.png`, concrete numbered
+//! first-frame paths such as `frame_0001.png` (when numeric siblings exist), and sequence
+//! directories into naturally sorted frame lists. The printf pattern parser mirrors
+//! `kerframe-core::persistence` exactly (`%d`, `%Nd`, `%0Nd` with `1 <= N <= 12`, `%%` literal,
+//! FFmpeg image2 width matching rules). Source fingerprints combine the resolved path with size,
+//! modification time and (on Unix) device/inode so caches can detect relinks and in-place file
+//! replacement.
+//!
+//! FFmpeg inputs are always opened through [`media_file_url`] / [`open_media_input`], which
+//! resolve paths to absolute `file:` URLs and restrict the protocol whitelist to `file` so
+//! untrusted protocol-looking names never trigger network or pseudo-protocol access.
+use std::cmp::Ordering;
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+
+use kerframe_core::{Asset, AssetStatus};
+use rsmpeg::avformat::AVFormatContextInput;
+use rsmpeg::avutil::AVDictionary;
+use serde::{Deserialize, Serialize};
+
+use crate::contract::MediaError;
+
+/// Recognized still-image file extensions (lowercase, without the dot).
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
+
+/// Returns `true` when `path` has a recognized still-image extension.
+pub fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            let lowered = ext.to_ascii_lowercase();
+            IMAGE_EXTENSIONS.contains(&lowered.as_str())
+        })
+}
+
+/// Returns true when the asset is not marked [`AssetStatus::MissingMedia`].
+pub(crate) fn ensure_online(asset: &Asset) -> Result<(), MediaError> {
+    if asset.status == AssetStatus::MissingMedia {
+        return Err(MediaError::AssetOffline(asset.id.clone()));
+    }
+    Ok(())
+}
+
+/// Candidate paths for an asset in priority order (without checking existence).
+pub(crate) fn asset_path_candidates(asset: &Asset, project_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(3);
+    if !asset.relative_path.is_empty() {
+        let relative = PathBuf::from(&asset.relative_path);
+        if relative.is_absolute() {
+            candidates.push(relative);
+        } else if let Some(project_dir) = project_dir {
+            candidates.push(project_dir.join(&relative));
+        } else {
+            candidates.push(relative);
+        }
+    }
+    if !asset.fallback_absolute_path.is_empty() {
+        candidates.push(PathBuf::from(&asset.fallback_absolute_path));
+    }
+    candidates
+}
+
+/// Resolves an existing media file for an asset, using an optional project directory for
+/// relative paths.
+///
+/// Absolute `relative_path` is checked first; otherwise a relative path is resolved against
+/// `project_dir` when provided (no CWD candidate), or against the current working directory for
+/// standalone calls; only then is `fallback_absolute_path` tried.
+pub fn resolve_asset_file_in(asset: &Asset, project_dir: Option<&Path>) -> Option<PathBuf> {
+    asset_path_candidates(asset, project_dir)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+}
+
+/// Resolves an existing media file for an asset relative to the current working directory and
+/// its stored `fallback_absolute_path`.
+pub fn resolve_asset_file(asset: &Asset) -> Option<PathBuf> {
+    resolve_asset_file_in(asset, None)
+}
+
+/// A parsed printf-style frame pattern (`prefix%0Nd+suffix`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrintfPattern {
+    pub prefix: String,
+    pub width: usize,
+    pub suffix: String,
+}
+
+/// Parses the file-name portion of a printf-style frame pattern such as `frame_%04d.png`.
+///
+/// Mirrors `kerframe-core::persistence::parse_sequence_pattern` exactly: `%d`, `%Nd` and `%0Nd`
+/// with `1 <= N <= 12`; `%%` decodes to a literal `%` in prefix/suffix; a lone `%` that is not a
+/// conversion is tolerated before the real conversion; invalid widths such as `%0d`, `%00d`,
+/// `%004d`, `%13d`, `%013d` or `%100d` are rejected. A second conversion in the suffix is
+/// matched literally.
+pub(crate) fn parse_printf_pattern(file_name: &str) -> Option<PrintfPattern> {
+    let bytes = file_name.as_bytes();
+    let mut literal_prefix = String::new();
+    let mut copied_until = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            let character = file_name[index..].chars().next()?;
+            index += character.len_utf8();
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'%') {
+            literal_prefix.push_str(&file_name[copied_until..index]);
+            literal_prefix.push('%');
+            index += 2;
+            copied_until = index;
+            continue;
+        }
+        let digit_start = index + 1;
+        let mut cursor = digit_start;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'd') {
+            index += 1;
+            continue;
+        }
+        let digits = &file_name[digit_start..cursor];
+        let width_digits = if let Some(stripped) = digits.strip_prefix('0') {
+            if stripped.is_empty() || stripped.starts_with('0') {
+                return None;
+            }
+            stripped
+        } else {
+            digits
+        };
+        if width_digits.len() > 2 {
+            return None;
+        }
+        let width = if width_digits.is_empty() {
+            1
+        } else {
+            width_digits.parse::<usize>().ok()?
+        };
+        if width == 0 || width > 12 {
+            return None;
+        }
+        let mut prefix = literal_prefix;
+        prefix.push_str(&file_name[copied_until..index]);
+        let suffix = unescape_percent_literals(&file_name[cursor + 1..]);
+        return Some(PrintfPattern {
+            prefix,
+            width,
+            suffix,
+        });
+    }
+    None
+}
+
+fn unescape_percent_literals(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '%' && characters.peek() == Some(&'%') {
+            characters.next();
+            result.push('%');
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Splits a concrete image file name into `(prefix, trailing_digits, suffix)` where suffix
+/// includes the extension dot (for example `frame_0001.png` -> `("frame_", "0001", ".png")`).
+pub(crate) fn split_trailing_number(path: &Path) -> Option<(&str, &str, &str)> {
+    let name = path.file_name()?.to_str()?;
+    let (stem, suffix) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    let digit_start = stem
+        .char_indices()
+        .rev()
+        .find(|(_, character)| !character.is_ascii_digit())
+        .map_or(0, |(index, character)| index + character.len_utf8());
+    let digits = stem.get(digit_start..)?;
+    if digits.is_empty() || digits.len() > 12 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((stem.get(..digit_start)?, digits, suffix))
+}
+
+/// Expands a concrete numbered frame path (`frame_0001.png`) to all numeric siblings in the
+/// same directory, naturally sorted by frame number.
+pub(crate) fn concrete_sequence_frames(path: &Path) -> Vec<PathBuf> {
+    let Some((prefix, _, suffix)) = split_trailing_number(path) else {
+        return Vec::new();
+    };
+    let parent = parent_dir(path);
+    let mut numbered: Vec<(u64, usize, PathBuf)> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let candidate = entry.path();
+            if !candidate.is_file() || !is_image_path(&candidate) {
+                return None;
+            }
+            let name = candidate.file_name()?.to_str()?;
+            let middle = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            if middle.is_empty()
+                || middle.len() > 12
+                || !middle.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            let number = middle.parse::<u64>().ok()?;
+            Some((number, middle.len(), candidate))
+        })
+        .collect();
+    numbered.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    numbered.into_iter().map(|(_, _, frame)| frame).collect()
+}
+
+fn natural_cmp_names(left: &str, right: &str) -> Ordering {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let (mut left_index, mut right_index) = (0usize, 0usize);
+    while left_index < left.len() && right_index < right.len() {
+        if left[left_index].is_ascii_digit() && right[right_index].is_ascii_digit() {
+            let left_start = left_index;
+            while left_index < left.len() && left[left_index].is_ascii_digit() {
+                left_index += 1;
+            }
+            let right_start = right_index;
+            while right_index < right.len() && right[right_index].is_ascii_digit() {
+                right_index += 1;
+            }
+            let left_digits = &left[left_start..left_index];
+            let right_digits = &right[right_start..right_index];
+            let left_trimmed = trim_leading_zeroes(left_digits);
+            let right_trimmed = trim_leading_zeroes(right_digits);
+            let ordering = left_trimmed
+                .len()
+                .cmp(&right_trimmed.len())
+                .then_with(|| left_trimmed.cmp(right_trimmed))
+                .then_with(|| left_digits.len().cmp(&right_digits.len()));
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        } else {
+            if left[left_index] != right[right_index] {
+                return left[left_index].cmp(&right[right_index]);
+            }
+            left_index += 1;
+            right_index += 1;
+        }
+    }
+    left_index
+        .cmp(&right_index)
+        .then_with(|| left.len().cmp(&right.len()))
+}
+
+fn trim_leading_zeroes(bytes: &[u8]) -> &[u8] {
+    let first_nonzero = bytes
+        .iter()
+        .position(|byte| *byte != b'0')
+        .unwrap_or(bytes.len());
+    &bytes[first_nonzero..]
+}
+
+/// Expands an image-sequence directory, printf pattern or concrete numbered frame path into
+/// existing frame files.
+///
+/// Patterns and concrete paths are sorted by frame number; directories are sorted with natural
+/// numeric ordering (`frame_2` before `frame_10`). Printf patterns apply the FFmpeg image2 width
+/// matching rule (for `%04d`, digit runs need at least four digits and no leading zero when
+/// longer; for `%d`, unpadded digits only). Returns an empty list when no matching frame files
+/// exist.
+pub fn sequence_frame_paths(path: &Path) -> Vec<PathBuf> {
+    if path.is_dir() {
+        let mut frames: Vec<PathBuf> = std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|candidate| candidate.is_file() && is_image_path(candidate))
+            .collect();
+        frames.sort_by(|left, right| {
+            let left_name = left.file_name().map(|name| name.to_string_lossy());
+            let right_name = right.file_name().map(|name| name.to_string_lossy());
+            match (left_name, right_name) {
+                (Some(left_name), Some(right_name)) => {
+                    natural_cmp_names(&left_name, &right_name).then_with(|| left.cmp(right))
+                }
+                _ => left.cmp(right),
+            }
+        });
+        return frames;
+    }
+    if path.is_file() && is_image_path(path) {
+        return concrete_sequence_frames(path);
+    }
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    let Some(pattern) = parse_printf_pattern(file_name) else {
+        return Vec::new();
+    };
+    let parent = parent_dir(path);
+    let mut numbered: Vec<(u64, usize, PathBuf)> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let candidate = entry.path();
+            if !candidate.is_file() {
+                return None;
+            }
+            let name = candidate.file_name()?.to_str()?.to_owned();
+            let middle = name
+                .strip_prefix(&pattern.prefix)?
+                .strip_suffix(&pattern.suffix)?;
+            if middle.is_empty() || middle.len() > 12 || !middle.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            if middle.len() < pattern.width
+                || (middle.len() > pattern.width && middle.starts_with('0'))
+            {
+                return None;
+            }
+            let number = middle.parse::<u64>().ok()?;
+            Some((number, middle.len(), candidate))
+        })
+        .collect();
+    numbered.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    numbered.into_iter().map(|(_, _, frame)| frame).collect()
+}
+
+/// Converts a filesystem path into an absolute `file:` URL for FFmpeg, rejecting non-UTF-8
+/// paths with a typed error instead of lossy conversion.
+pub(crate) fn media_file_url_string(path: &Path) -> Result<String, MediaError> {
+    let absolute = std::path::absolute(path).map_err(MediaError::Io)?;
+    let raw = absolute.to_str().ok_or_else(|| {
+        MediaError::InvalidData(format!("media path is not valid UTF-8: {}", path.display()))
+    })?;
+    #[cfg(windows)]
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).replace('\\', "/")
+    };
+    #[cfg(not(windows))]
+    let normalized = raw.to_owned();
+    Ok(format!("file:{normalized}"))
+}
+
+/// Converts a filesystem path into a NUL-terminated `file:` URL for FFmpeg APIs.
+pub(crate) fn media_file_url(path: &Path) -> Result<CString, MediaError> {
+    let url = media_file_url_string(path)?;
+    CString::new(url).map_err(|_| {
+        MediaError::InvalidData(format!(
+            "media path contains a NUL byte: {}",
+            path.display()
+        ))
+    })
+}
+
+/// Opens a local media file through FFmpeg with an absolute `file:` URL and a `file`-only
+/// protocol whitelist.
+pub(crate) fn open_media_input(path: &Path) -> Result<AVFormatContextInput, MediaError> {
+    let url = media_file_url(path)?;
+    let mut options = Some(AVDictionary::new(c"protocol_whitelist", c"file", 0));
+    AVFormatContextInput::builder()
+        .url(&url)
+        .options(&mut options)
+        .open()
+        .map_err(|err| {
+            tracing::warn!(path = %path.display(), error = %err, "failed to open media input");
+            MediaError::Decode(format!("failed to open {}: {err}", path.display()))
+        })
+}
+
+/// Identity of one resolved source file: path plus filesystem metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SourceFingerprint {
+    pub path: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl SourceFingerprint {
+    /// Compares file metadata, ignoring the path spelling (used for `.peaks` cache validation).
+    pub fn same_content_identity(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.mtime_ns == other.mtime_ns
+            && self.dev == other.dev
+            && self.ino == other.ino
+    }
+}
+
+/// Reads filesystem metadata for `path` into a [`SourceFingerprint`].
+pub(crate) fn fingerprint_file(path: &Path) -> Option<SourceFingerprint> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(fingerprint_from_metadata(path, &metadata))
+}
+
+fn fingerprint_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> SourceFingerprint {
+    #[cfg(unix)]
+    let (mtime_ns, dev, ino) = {
+        use std::os::unix::fs::MetadataExt as _;
+        let seconds = metadata.mtime();
+        let nanos = metadata.mtime_nsec();
+        (
+            seconds.saturating_mul(1_000_000_000).saturating_add(nanos),
+            metadata.dev(),
+            metadata.ino(),
+        )
+    };
+    #[cfg(not(unix))]
+    let (mtime_ns, dev, ino) = {
+        let nanos = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        (nanos, 0u64, 0u64)
+    };
+    SourceFingerprint {
+        path: path.to_string_lossy().into_owned(),
+        size: metadata.len(),
+        mtime_ns,
+        dev,
+        ino,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PrintfPattern, media_file_url_string, natural_cmp_names, parse_printf_pattern,
+        sequence_frame_paths, split_trailing_number,
+    };
+    use std::cmp::Ordering;
+    use std::path::Path;
+
+    #[test]
+    fn parses_printf_patterns() {
+        assert_eq!(
+            parse_printf_pattern("frame_%04d.png"),
+            Some(PrintfPattern {
+                prefix: "frame_".to_owned(),
+                width: 4,
+                suffix: ".png".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_printf_pattern("shot_%d.exr"),
+            Some(PrintfPattern {
+                prefix: "shot_".to_owned(),
+                width: 1,
+                suffix: ".exr".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_printf_pattern("frame_%010d.png"),
+            Some(PrintfPattern {
+                prefix: "frame_".to_owned(),
+                width: 10,
+                suffix: ".png".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_printf_pattern("frame_%012d.png"),
+            Some(PrintfPattern {
+                prefix: "frame_".to_owned(),
+                width: 12,
+                suffix: ".png".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_printf_pattern("a_%%_b_%04d_%%c.png"),
+            Some(PrintfPattern {
+                prefix: "a_%_b_".to_owned(),
+                width: 4,
+                suffix: "_%c.png".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_printf_widths_and_formats() {
+        for invalid in [
+            "plain.png",
+            "frame_%s.png",
+            "frame_%0d.png",
+            "frame_%00d.png",
+            "frame_%004d.png",
+            "frame_%0004d.png",
+            "frame_%13d.png",
+            "frame_%013d.png",
+            "frame_%100d.png",
+            "frame_%4s.png",
+            "frame_%04.png",
+            "frame_%-4d.png",
+        ] {
+            assert!(parse_printf_pattern(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn tolerates_lone_percent_and_literal_second_conversion_in_suffix() {
+        assert_eq!(
+            parse_printf_pattern("shot_50%_frame_%04d.png"),
+            Some(PrintfPattern {
+                prefix: "shot_50%_frame_".to_owned(),
+                width: 4,
+                suffix: ".png".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_printf_pattern("a_%04d_b_%04d.png"),
+            Some(PrintfPattern {
+                prefix: "a_".to_owned(),
+                width: 4,
+                suffix: "_b_%04d.png".to_owned(),
+            })
+        );
+        let literal_before_spec = parse_printf_pattern("50%_%d.png");
+        assert_eq!(
+            literal_before_spec,
+            Some(PrintfPattern {
+                prefix: "50%_".to_owned(),
+                width: 1,
+                suffix: ".png".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn sorts_numeric_names_naturally() {
+        assert_eq!(
+            natural_cmp_names("frame_2.png", "frame_10.png"),
+            Ordering::Less
+        );
+        assert_eq!(
+            natural_cmp_names("frame_10.png", "frame_2.png"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            natural_cmp_names("frame_02.png", "frame_2.png"),
+            Ordering::Greater
+        );
+        assert_eq!(natural_cmp_names("a.png", "b.png"), Ordering::Less);
+        assert_eq!(
+            natural_cmp_names("frame_2.png", "frame_2.png"),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn splits_trailing_numbers_from_concrete_paths() {
+        assert_eq!(
+            split_trailing_number(Path::new("frame_0001.png")),
+            Some(("frame_", "0001", ".png"))
+        );
+        assert_eq!(
+            split_trailing_number(Path::new("shot.10.jpg")),
+            Some(("shot.", "10", ".jpg"))
+        );
+        assert_eq!(split_trailing_number(Path::new("plain.png")), None);
+        assert_eq!(
+            split_trailing_number(Path::new("кадр12.png")),
+            Some(("кадр", "12", ".png"))
+        );
+        assert_eq!(split_trailing_number(Path::new("фото.png")), None);
+        assert_eq!(
+            split_trailing_number(Path::new("帧_001.png")),
+            Some(("帧_", "001", ".png"))
+        );
+    }
+
+    #[test]
+    fn unicode_filenames_do_not_panic_in_sequence_helpers() {
+        assert!(super::concrete_sequence_frames(Path::new("фото.png")).is_empty());
+        assert_eq!(
+            split_trailing_number(Path::new("кадр1.png")),
+            Some(("кадр", "1", ".png"))
+        );
+        assert!(split_trailing_number(Path::new("данные_123.png")).is_some());
+    }
+
+    #[test]
+    fn directory_sequence_frames_are_naturally_sorted() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_temp_dir("paths-natural")?;
+        for name in ["frame_10.png", "frame_1.png", "frame_2.png"] {
+            std::fs::write(dir.join(name), b"x")?;
+        }
+        let frames = sequence_frame_paths(&dir);
+        let names: Vec<String> = frames
+            .iter()
+            .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+            .collect();
+        assert_eq!(names, vec!["frame_1.png", "frame_2.png", "frame_10.png"]);
+        let concrete = sequence_frame_paths(&dir.join("frame_1.png"));
+        assert_eq!(concrete, frames);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn printf_pattern_width_matching_follows_ffmpeg_image2_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_temp_dir("paths-width")?;
+        for name in [
+            "frame_1.png",
+            "frame_0002.png",
+            "frame_00001.png",
+            "frame_10000.png",
+            "frame_02.png",
+            "frame_2.png",
+            "frame_0.png",
+            "frame_10.png",
+        ] {
+            std::fs::write(dir.join(name), b"x")?;
+        }
+        let strict = sequence_frame_paths(&dir.join("frame_%04d.png"));
+        let strict_names: Vec<String> = strict
+            .iter()
+            .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+            .collect();
+        assert_eq!(strict_names, vec!["frame_0002.png", "frame_10000.png"]);
+
+        let unpadded = sequence_frame_paths(&dir.join("frame_%d.png"));
+        let unpadded_names: Vec<String> = unpadded
+            .iter()
+            .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            unpadded_names,
+            vec![
+                "frame_0.png",
+                "frame_1.png",
+                "frame_2.png",
+                "frame_10.png",
+                "frame_10000.png"
+            ]
+        );
+
+        let literal = sequence_frame_paths(&dir.join("frame_%04d_%04d.png"));
+        assert!(literal.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn literal_percent_and_colon_filenames_resolve_without_protocol_interpretation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let url = media_file_url_string(Path::new("clip_12:30.mp4"))?;
+        assert!(url.starts_with("file:/") || url.starts_with("file:"));
+        assert!(url.ends_with("/clip_12:30.mp4"));
+        let http = media_file_url_string(Path::new("http://example.invalid/a.mp4"))?;
+        assert!(http.starts_with("file:/"));
+        assert!(http.contains("http"));
+        assert!(http.ends_with("a.mp4"));
+        Ok(())
+    }
+
+    fn unique_temp_dir(label: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "kerframe-media-internal-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn project_dir_candidates_do_not_shadow_fallback_with_cwd() {
+        use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata};
+        use std::path::PathBuf;
+
+        let asset = Asset::new(
+            AssetId::from("a"),
+            AssetKind::Video,
+            "clip.mp4",
+            "/fallback/clip.mp4",
+            AssetMetadata::default(),
+        );
+        assert_eq!(
+            super::asset_path_candidates(&asset, Some(Path::new("/project"))),
+            vec![
+                PathBuf::from("/project/clip.mp4"),
+                PathBuf::from("/fallback/clip.mp4"),
+            ]
+        );
+        assert_eq!(
+            super::asset_path_candidates(&asset, None),
+            vec![
+                PathBuf::from("clip.mp4"),
+                PathBuf::from("/fallback/clip.mp4"),
+            ]
+        );
+    }
+}

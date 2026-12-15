@@ -77,7 +77,7 @@ kerframe/
 │   ├── fonts/               # Встраиваемые шрифты (Geist / Geist Mono)
 │   └── themes/              # Встроенные JSON-темы (shadcn-zinc, catppuccin-mocha и др.)
 ├── scripts/
-│   └── setup-ffmpeg-win.ps1 # Подготовка FFmpeg/pkg-config окружения на Windows (см. 5.2)
+│   └── setup-ffmpeg-win.ps1 # Подготовка FFmpeg 8.x / LGPL shared окружения на Windows (см. 5.2)
 ├── docs/                    # Профильные документы (этот каталог)
 └── crates/
     ├── kerframe-core/            # Модель проекта, таймлайн, кейфреймы, CommandBus, Undo/Redo
@@ -154,8 +154,9 @@ kerframe/
 
 ### 5.2. Сборка `rsmpeg` / FFmpeg и лицензирование
 
-- **Способ подключения:** динамическая линковка к системному или локальному FFmpeg (7.x / 8.x) через `pkg-config` на Linux/macOS. На Windows используется `FFMPEG_PKG_CONFIG_PATH` и скрипт `scripts/setup-ffmpeg-win.ps1`, который скачивает prebuilt shared-архив (BtbN/Gyan) и настраивает окружение.
-- **Требования окружения:** для `bindgen`/`ffmpeg-sys-next` должны быть доступны `libclang` и заголовки, соответствующие версии библиотек; `rsmpeg` линкуется с теми же shared-библиотеками, что и `ffmpeg`/`ffprobe` CLI. Ошибка поиска FFmpeg должна проявляться на раннем этапе сборки с понятным сообщением, а не серией случайных правок.
+- **Способ подключения:** `rsmpeg 0.18` (через `rusty_ffmpeg 0.16.7+ffmpeg.8`) целевой версией считает FFmpeg **8.x** (FFmpeg 9.x не линкуется). На Linux/macOS используется динамическая линковка к локальному FFmpeg 8.x через `pkg-config` и feature `link_system_ffmpeg`. На Windows `rusty_ffmpeg` не использует `pkg-config` и переменные `FFMPEG_PKG_CONFIG_PATH`/`PKG_CONFIG_PATH`; сборка требует `FFMPEG_LIBS_DIR=<InstallDir>\lib`, `FFMPEG_INCLUDE_DIR=<InstallDir>\include` и `FFMPEG_LINK_MODE=dynamic` (импортные библиотеки `.lib`/`.dll.a` из LGPL shared-архива), а `PATH` должен содержать `<InstallDir>\bin` для runtime-DLL (`avcodec-*.dll` и т.д.). Скрипт `scripts/setup-ffmpeg-win.ps1` для Windows x64 скачивает закреплённый prebuilt **LGPL shared** архив FFmpeg 8.x (BtbN; линии 8.0/8.1) с проверкой размера и SHA-256, валидирует обязательные артефакты (7 DLL, 7 import-lib, заголовки; `lib\pkgconfig` опционален), устанавливает его с backup/rollback и экспортирует перечисленные переменные, `LIBCLANG_PATH` и `PATH` в текущую сессию и пользовательские переменные. В dev-окружении macOS `Makefile` автоматически подхватывает keg-only `ffmpeg@8` из Homebrew.
+- **Диапазон `yuvj420p`:** источники с пиксельным форматом `yuvj420p` декодируются как полнодиапазонный `YUV420P` (`ColorRange::Full`), а не как Limited.
+- **Требования окружения:** для `bindgen` (`rusty_ffmpeg 0.16.7`) должны быть доступны `libclang` (`LIBCLANG_PATH`; на Windows — x64 LLVM) и заголовки, соответствующие версии библиотек FFmpeg 8.x; `rsmpeg` линкуется с теми же shared-библиотеками, что и `ffmpeg`/`ffprobe` CLI. Ошибка поиска FFmpeg должна проявляться на раннем этапе сборки с понятным сообщением, а не серией случайных правок.
 - **CLI-утилиты:** `ffmpeg` и `ffprobe` для probe, прокси, fast lossless и MVP-экспорта берутся из того же окружения FFmpeg; выбранные версии фиксируются в диагностическом журнале.
 - **Лицензия проекта:** исходный код и документация Kerframe распространяются по лицензии **MIT** (полный текст — в `LICENSE` в корне репозитория).
 - **Политика FFmpeg в релизах:** официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (доступны HW-энкодеры: NVENC, AMF, QSV, VideoToolbox, VAAPI, а также software-кодеки `libsvtav1`/`libopenh264`). В LGPL-сборке `libx264`/`libx265` отсутствуют и не считаются доступными энкодерами. GPLv3-сборка FFmpeg с `libx264`/`libx265` в официальные MIT-релизы не включается и допустима только как локальная/отдельная конфигурация сборки при соблюдении GPLv3 для этой сборки FFmpeg. Набор кодеков в релизном бандле и заявленная лицензия должны совпадать.
@@ -180,7 +181,7 @@ kerframe/
 
 - **Рабочее пространство композитора:** `Rgba16Float` в **линейном свете (linear light)** с **premultiplied alpha**. Все проходы композитинга, включая блюр и тени, работают в этом пространстве.
 - **Входной конвертер (GPU):**
-  - видео `NV12` / `YUV420P` / `P010` конвертируется в линейный RGB с учётом метаданных потока из `ffprobe`/`AVFrame`: матрица `BT.709` (fallback для HD) или `BT.601` (SD) и диапазон `Limited (16–235)` vs `Full (0–255)`. Для превью `swscale` на CPU не используется;
+  - видео `NV12` / `YUV420P` / `P010` конвертируется в линейный RGB с учётом метаданных потока из `ffprobe`/`AVFrame`: матрица `BT.709` (fallback для HD при `width >= 1280 || height >= 720`) или `BT.601` (SD) и диапазон `Limited (16–235)` vs `Full (0–255)`. `P010` приходит от `kerframe-media` в `u16` LE, нормализованном к младшим 10 битам (`0..=1023`), а не в FFmpeg-сдвиге `sample << 6`; `yuvj420p` нормализуется к `Yuv420p` с `Full`. Для превью `swscale` на CPU не используется (он допустим только как fallback декодера для неподдерживаемых нативных форматов, возвращающий `RGBA8` с `bit_depth = 8`, `Full`, `Unknown`-матрицей);
   - входящие PNG и альфа-видео (прямая, straight alpha) переводятся в premultiplied на входе в композитор: `rgb *= a` (без двойного премультиплицирования);
   - смешивание слоёв выполняется в premultiplied linear (source-over: `One` / `OneMinusSrcAlpha`), что исключает тёмные ореолы на границах прозрачности, PNG и Kawase Blur.
 - **Выходной проход:**
@@ -195,6 +196,7 @@ kerframe/
 - **Внешние команды (MCP):** `kerframe-cli` передаёт в управляющий контур `kerframe-ui` handle с каналом входящих запросов; адаптер `McpHost` в `kerframe-cli` отправляет туда `Transaction` с `EditSource::Agent` и получает ответ через response-канал. `kerframe-ui` не импортирует `kerframe-mcp`/`rmcp`.
 - **Мастер-клок:** `kerframe-audio` обновляет `Arc<AtomicI64>` (`playhead_us`) по реальному числу воспроизведённых сэмплов в `cpal`. Видео-рендер и UI читают этот атомик без блокировок; во время воспроизведения видео выбирает кадр по `playhead_us` и не управляет временем. В паузе и при скраббинге позицию задаёт управляющий контур.
 - **Каналы:** `crossbeam-channel` / `flume` — для синхронных медиа-воркеров (`kerframe-media`); `rtrb` — lock-free буфер между микшером и `cpal` callback; `tokio::sync::mpsc` — для IPC/MCP, очереди запросов к управляющему контуру и фоновых асинхронных задач. Ограничения callback: только чтение из заранее выделенного `rtrb` и запись атомарного `playhead_us`; без аллокаций, мьютексов, системных вызовов и логирования. При недостатке сэмплов callback выдаёт тишину и не блокируется.
+- **Медиа-таймлайн и PTS:** все потоки одного контейнера нормализуются к общей базе (`format.start_time`, если известен, с клампингом отрицательного значения к `0`; иначе минимальный неотрицательный `start_time` потоков, иначе `0`), чтобы MPEG-TS с разными stream `start_time` и MP4 AAC priming оставались синхронными. `DecodedFrame.pts_us` и `AudioChunk.start_us`/сэмплы используют эту нормализованную шкалу; отрицательные priming-PTS до `0` отсекаются, перевод timebase в микросекунды округляется к ближайшей микросекунде.
 
 ```text
 kerframe-cli — composition root (единственное место сборки всех крейтов)
