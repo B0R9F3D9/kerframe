@@ -1,0 +1,440 @@
+//! End-to-end CLI tests: `probe` JSON output, `encoders` diagnostics and the Phase 1 DoD
+//! vertical slice (`render` a `.kerframe.json` with two video tracks, alpha, crop and transform
+//! through the GPU compositor into a valid H.264 MP4 with stage timings in the diagnostic log).
+
+use std::error::Error;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use kerframe_core::{
+    Animated, AssetId, CanvasSettings, Clip, ClipId, ColorSpace, Crop, Project, Rational, Track,
+    TrackId, TrackKind, Vec2, save_project_atomic,
+};
+use kerframe_media::{asset_from_probe, probe_file};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Result<Self, Box<dyn Error>> {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "kerframe-cli-{name}-{}-{counter}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn require_tool(tool: &str) -> TestResult {
+    let status = Command::new(tool)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{tool} -version exited with {status}").into()),
+        Err(error) => Err(format!("{tool} is required for CLI tests: {error}").into()),
+    }
+}
+
+fn run_checked(command: &mut Command, label: &str) -> Result<String, Box<dyn Error>> {
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "{label} failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn write_solid_png(path: &Path, width: u32, height: u32, rgba: [u8; 4]) -> TestResult {
+    let pixel_count = usize::try_from(width * height)?;
+    let mut raw = Vec::with_capacity(pixel_count * 4);
+    for _ in 0..pixel_count {
+        raw.extend_from_slice(&rgba);
+    }
+    let size = format!("{width}x{height}");
+    let path_string = path.to_string_lossy().into_owned();
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &size,
+            "-r",
+            "30",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            &path_string,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err("ffmpeg PNG fixture has no stdin".into());
+    };
+    stdin.write_all(&raw)?;
+    drop(stdin);
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "ffmpeg PNG fixture failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn encoders_json_reports_real_probe_results() -> TestResult {
+    require_tool("ffmpeg")?;
+    let stdout = run_checked(
+        Command::new(env!("CARGO_BIN_EXE_kerframe")).args(["encoders", "--json"]),
+        "kerframe encoders --json",
+    )?;
+    let parsed: serde_json::Value = serde_json::from_str(&stdout)?;
+    let list = parsed
+        .as_array()
+        .ok_or("encoders --json must print a JSON array")?;
+    if list.is_empty() {
+        return Err("encoders --json returned an empty list".into());
+    }
+    let mut saw_h264 = false;
+    for entry in list {
+        if entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        {
+            return Err("encoder entry is missing string field `id`".into());
+        }
+        if entry
+            .get("available")
+            .and_then(serde_json::Value::as_bool)
+            .is_none()
+        {
+            return Err("encoder entry is missing bool field `available`".into());
+        }
+        if entry.get("codec").and_then(serde_json::Value::as_str) == Some("h264") {
+            saw_h264 = true;
+        }
+    }
+    if !saw_h264 {
+        return Err("encoder list does not include H.264 candidates".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn encoders_table_lists_candidates_without_json() -> TestResult {
+    require_tool("ffmpeg")?;
+    let stdout = run_checked(
+        Command::new(env!("CARGO_BIN_EXE_kerframe")).arg("encoders"),
+        "kerframe encoders",
+    )?;
+    if !stdout.lines().any(|line| line.contains("h264_nvenc")) {
+        return Err(format!("encoder table is missing h264_nvenc:\n{stdout}").into());
+    }
+    if !stdout.lines().any(|line| line.contains("libsvtav1")) {
+        return Err(format!("encoder table is missing libsvtav1:\n{stdout}").into());
+    }
+    if stdout.trim_start().starts_with('[') {
+        return Err("table output unexpectedly looks like JSON".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_missing_file_exits_nonzero_with_context() -> TestResult {
+    let dir = TempDir::new("missing_probe")?;
+    let missing = dir.path().join("does_not_exist.mkv");
+    let output = Command::new(env!("CARGO_BIN_EXE_kerframe"))
+        .arg("probe")
+        .arg(&missing)
+        .output()?;
+    if output.status.success() {
+        return Err("probe on a missing file must fail".into());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.contains("failed to probe") || !stderr.contains("does_not_exist.mkv") {
+        return Err(format!("probe error is missing path context:\n{stderr}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn render_missing_project_exits_nonzero_with_context() -> TestResult {
+    let dir = TempDir::new("missing_project")?;
+    let missing = dir.path().join("absent.kerframe.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_kerframe"))
+        .arg("render")
+        .arg(&missing)
+        .arg(dir.path().join("out.mp4"))
+        .output()?;
+    if output.status.success() {
+        return Err("render on a missing project must fail".into());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.contains("failed to load project") || !stderr.contains("absent.kerframe.json") {
+        return Err(format!("render error is missing project context:\n{stderr}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> TestResult {
+    require_tool("ffmpeg")?;
+    require_tool("ffprobe")?;
+    let dir = TempDir::new("render")?;
+    let width = 160_u32;
+    let height = 90_u32;
+
+    let bg_path = dir.path().join("bg.mkv");
+    let bg_path_string = bg_path.to_string_lossy().into_owned();
+    run_checked(
+        Command::new("ffmpeg").args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x0000FF:s=160x90:r=30:d=0.5",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "2",
+            "-pix_fmt",
+            "yuvj420p",
+            &bg_path_string,
+        ]),
+        "ffmpeg background fixture",
+    )?;
+
+    let alpha_path = dir.path().join("alpha.png");
+    write_solid_png(&alpha_path, width, height, [255, 0, 0, 128])?;
+
+    let probe_stdout = run_checked(
+        Command::new(env!("CARGO_BIN_EXE_kerframe"))
+            .args(["probe", bg_path.to_string_lossy().as_ref()]),
+        "kerframe probe",
+    )?;
+    let probe_json: serde_json::Value = serde_json::from_str(&probe_stdout)?;
+    if probe_json["metadata"]["width"].as_u64() != Some(160)
+        || probe_json["metadata"]["height"].as_u64() != Some(90)
+        || probe_json["kind"].as_str() != Some("video")
+    {
+        return Err(format!("unexpected probe output: {probe_stdout}").into());
+    }
+
+    let bg_probe = probe_file(&bg_path)?;
+    let bg_asset = asset_from_probe(AssetId::from("bg"), &bg_path, dir.path(), &bg_probe);
+    let alpha_probe = probe_file(&alpha_path)?;
+    let fg_asset = asset_from_probe(AssetId::from("fg"), &alpha_path, dir.path(), &alpha_probe);
+
+    let canvas = CanvasSettings {
+        width,
+        height,
+        fps: Rational::new(30, 1),
+        sample_rate: 48_000,
+        color_space: ColorSpace::Bt709,
+    };
+    let mut project = Project::new(canvas);
+    project.assets.insert(bg_asset.id.clone(), bg_asset);
+    project.assets.insert(fg_asset.id.clone(), fg_asset);
+
+    let mut bg_track = Track::new(TrackId::from("bg"), TrackKind::Video, "Background");
+    bg_track.clips.push(Clip::new_media(
+        ClipId::from("bg-clip"),
+        AssetId::from("bg"),
+        0,
+        0,
+        500_000,
+    ));
+    let mut fg_track = Track::new(TrackId::from("fg"), TrackKind::Video, "Overlay");
+    let mut fg_clip = Clip::new_media(ClipId::from("fg-clip"), AssetId::from("fg"), 0, 0, 500_000);
+    fg_clip.transform.position = Animated::Static(Vec2::new(0.5, 0.0));
+    fg_clip.transform.scale = Animated::Static(0.5);
+    fg_clip.crop = Crop {
+        left: 0.1,
+        right: 0.1,
+        top: 0.05,
+        bottom: 0.05,
+    };
+    fg_track.clips.push(fg_clip);
+    project.timeline.tracks = vec![bg_track, fg_track];
+
+    let project_path = dir.path().join("project.kerframe.json");
+    save_project_atomic(&project, &project_path)?;
+    let output_path = dir.path().join("out.mp4");
+
+    // No --encoder: exercises the default encoder auto-selection in export_video.
+    let render_output = Command::new(env!("CARGO_BIN_EXE_kerframe"))
+        .args(["render"])
+        .arg(&project_path)
+        .arg(&output_path)
+        .args(["--crf", "18"])
+        .env("RUST_LOG", "info")
+        .output()?;
+    if !render_output.status.success() {
+        return Err(format!(
+            "kerframe render failed with {}: {}",
+            render_output.status,
+            String::from_utf8_lossy(&render_output.stderr)
+        )
+        .into());
+    }
+    let diagnostics = String::from_utf8_lossy(&render_output.stderr);
+    for field in [
+        "export finished",
+        "decode_total_ms",
+        "composite_total_ms",
+        "encode_total_ms",
+        "bottleneck",
+    ] {
+        if !diagnostics.contains(field) {
+            return Err(format!("diagnostic log is missing `{field}`:\n{diagnostics}").into());
+        }
+    }
+
+    let exported = probe_file(&output_path)?;
+    if exported.metadata.width != width
+        || exported.metadata.height != height
+        || exported.metadata.video_codec.as_deref() != Some("h264")
+    {
+        return Err(format!("unexpected exported metadata: {:?}", exported.metadata).into());
+    }
+    if !exported.metadata.audio_streams.is_empty() {
+        return Err(format!(
+            "Phase 1 export must be video-only, found audio streams: {:?}",
+            exported.metadata.audio_streams
+        )
+        .into());
+    }
+    if !(400_000..=600_000).contains(&exported.metadata.duration_us) {
+        return Err(format!(
+            "expected ~0.5 s export, got {} us",
+            exported.metadata.duration_us
+        )
+        .into());
+    }
+    if exported.metadata.fps != Some(Rational::new(30, 1)) {
+        return Err(format!("expected 30 fps export, got {:?}", exported.metadata.fps).into());
+    }
+    let count_stdout = run_checked(
+        Command::new("ffprobe").args([
+            "-v",
+            "error",
+            "-count_frames",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_read_frames",
+            "-of",
+            "json",
+            output_path.to_string_lossy().as_ref(),
+        ]),
+        "ffprobe frame count",
+    )?;
+    let count_json: serde_json::Value = serde_json::from_str(&count_stdout)?;
+    let frames = count_json["streams"][0]["nb_read_frames"]
+        .as_str()
+        .and_then(|value| value.parse::<u32>().ok());
+    if frames != Some(15) {
+        return Err(format!("expected 15 frames, ffprobe reported {frames:?}").into());
+    }
+
+    let frame = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            output_path.to_string_lossy().as_ref(),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()?;
+    if !frame.status.success() {
+        return Err(format!(
+            "failed to decode exported frame: {}",
+            String::from_utf8_lossy(&frame.stderr)
+        )
+        .into());
+    }
+    let rgb = frame.stdout;
+    let expected_len = usize::try_from(width * height * 3)?;
+    if rgb.len() != expected_len {
+        return Err(format!(
+            "decoded frame has {} bytes, expected {expected_len}",
+            rgb.len()
+        )
+        .into());
+    }
+    let pixel = |x: usize, y: usize| -> [u8; 3] {
+        let offset = (y * width as usize + x) * 3;
+        [rgb[offset], rgb[offset + 1], rgb[offset + 2]]
+    };
+    let is_background = |sample: [u8; 3]| sample[2] >= 150 && sample[0] <= 110;
+    let background = pixel(20, 45);
+    if !is_background(background) {
+        return Err(format!("background region is not blue: {background:?}").into());
+    }
+    let overlay = pixel(120, 45);
+    if overlay[0] < 110 || overlay[2] < 110 || overlay[1] > 100 {
+        return Err(format!(
+            "alpha overlay must blend semi-transparent red over blue, got {overlay:?}"
+        )
+        .into());
+    }
+    // Crop trims 10% from each horizontal side: an uncropped 80x45 overlay would cover
+    // x in [80, 160], while the cropped overlay spans x in [88, 152] (center 120).
+    for x in [83_usize, 156] {
+        let cropped_out = pixel(x, 45);
+        if !is_background(cropped_out) {
+            return Err(format!(
+                "pixel ({x},45) lies in the cropped-out side band and must stay blue, got {cropped_out:?}"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
