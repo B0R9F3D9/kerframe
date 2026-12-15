@@ -4,7 +4,8 @@
 //! render:
 //! - [`Plane`] / [`DecodedFrame`] carry frame planes, strides, source [`kerframe_core::PixelFormat`]
 //!   and [`kerframe_core::ColorMetadata`] (NV12, YUV420P, P010, YUVA420P, RGBA8/BGRA8, Gray);
-//!   P010 words store normalized 10-bit samples (`0..=1023`) in little-endian `u16` storage;
+//!   P010 words are raw FFmpeg MSB-aligned little-endian `u16` samples (`sample << 6`, low
+//!   6 bits padding/0) passed through without CPU normalization;
 //! - [`FrameRequest`] / [`FrameProvider`] let the renderer request a frame for a clip at a
 //!   source timestamp from either the real decoder engine or a cache-free mock;
 //! - [`MediaError`] is the single error type returned across that boundary.

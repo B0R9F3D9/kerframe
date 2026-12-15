@@ -1,0 +1,277 @@
+//! WGSL shader sources embedded with `include_str!` and the uniform buffer layouts shared
+//! with those shaders.
+//!
+//! Every shader lives in the workspace-level `shaders/` directory and is pure WGSL (no WESL).
+//! Uniform structs use only `vec4` rows so the Rust `#[repr(C)]` layout matches WGSL's uniform
+//! and storage address space alignment rules exactly; unit tests below pin the byte sizes.
+//!
+//! `layer.wgsl` reads its per-frame layer parameters from a single read-only storage buffer
+//! (`array<LayerUniforms>`) indexed by `@builtin(instance_index)`; each element is seven
+//! 16-byte-aligned `vec4<f32>` rows (112 bytes), matching the natural storage array stride.
+//!
+//! ```
+//! use kerframe_render::shaders::{
+//!     LAYER_UNIFORMS_SIZE, LAYER_UNIFORMS_STRIDE, OUTPUT_PARAMS_SIZE, P010_PARAMS_SIZE,
+//!     YUV_PARAMS_SIZE,
+//! };
+//!
+//! assert_eq!(YUV_PARAMS_SIZE, 80);
+//! assert_eq!(P010_PARAMS_SIZE, 80);
+//! assert_eq!(LAYER_UNIFORMS_SIZE, 112);
+//! assert_eq!(LAYER_UNIFORMS_STRIDE, 112);
+//! assert_eq!(OUTPUT_PARAMS_SIZE, 64);
+//! ```
+
+/// Input Convert Pass for 8-bit NV12 / YUV420P / YUVA420P / Gray -> linear `Rgba16Float`.
+/// Specialized per format through `override FORMAT_KIND` (0 NV12, 1 YUV420P, 2 YUVA420P, 3 Gray).
+pub const INPUT_YUV8_WGSL: &str = include_str!("../../../shaders/input_yuv8.wgsl");
+/// Input Convert Pass for 10-bit P010 via `R16Unorm`/`Rg16Unorm` (requires
+/// `Features::TEXTURE_FORMAT_16BIT_NORM`) -> linear `Rgba16Float`.
+pub const INPUT_P010_WGSL: &str = include_str!("../../../shaders/input_p010.wgsl");
+/// Input Convert Pass for 10-bit P010 fallback via `R16Uint`/`Rg16Uint` (shifts `>> 6`, masks
+/// `& 0x3FF`, normalizes `/ 1023`, manual bilinear chroma) -> linear `Rgba16Float`.
+pub const INPUT_P010_U32_WGSL: &str = include_str!("../../../shaders/input_p010_u32.wgsl");
+/// Input Convert Pass for RGBA8/BGRA/ARGB/ABGR straight-alpha sRGB -> linear premultiplied
+/// `Rgba16Float`, specialized per channel order through `override CHANNEL_ORDER`. Opaque
+/// RGBA/BGRA uploads directly to an sRGB texture and bypasses this shader.
+pub const INPUT_RGBA_WGSL: &str = include_str!("../../../shaders/input_rgba.wgsl");
+/// Layer Uber-Shader: transform, crop, rotation, SDF rounded corners, border, opacity,
+/// placeholder, `FAST_PATH`/`IS_PLACEHOLDER` override specializations, storage-buffer layer
+/// parameters and the W3C Multiply backdrop path (pipeline override `BACKDROP_MULTIPLY`) over a
+/// screen-space AABB scratch copy of the work texture.
+pub const LAYER_WGSL: &str = include_str!("../../../shaders/layer.wgsl");
+/// Mip-chain downsample pass: fullscreen triangle with linear filtering from mip N-1 to mip N.
+pub const MIPGEN_WGSL: &str = include_str!("../../../shaders/mipgen.wgsl");
+/// Output Compute Pass (aligned fast path, `width % 4 == 0` for YUV): RGBA8 straight sRGB,
+/// NV12 and 10-bit planar YUV420 (display-referred sRGB OETF, dense little-endian packed output,
+/// workgroup-memory coalesced non-atomic stores, deterministic IGN dithering).
+pub const OUTPUT_WGSL: &str = include_str!("../../../shaders/output.wgsl");
+/// Output Compute Pass fallback for even YUV widths `width % 4 == 2`: same color/range/chroma
+/// math, atomic word packing into a pre-cleared dense buffer.
+pub const OUTPUT_ATOMIC_WGSL: &str = include_str!("../../../shaders/output_atomic.wgsl");
+
+/// Packs a 4-component `f32` row. Used by all uniform structs to mirror WGSL `vec4<f32>`.
+pub type RowF32 = [f32; 4];
+/// Packs a 4-component `u32` row. Used to mirror WGSL `vec4<u32>`.
+pub type RowU32 = [u32; 4];
+
+/// Uniform parameters for `input_yuv8.wgsl`.
+///
+/// The affine rows fold raw sample normalization, limited/full range expansion and the
+/// YUV->R'G'B' matrix into three `vec4` rows evaluated as `dot(row, vec4(raw, 1.0))`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct YuvParams {
+    /// Affine red row `(m_ry, m_ru, m_rv, bias_r)` in raw yuv8 sample space (`code / 255`).
+    pub row0: RowF32,
+    /// Affine green row `(m_gy, m_gu, m_gv, bias_g)`.
+    pub row1: RowF32,
+    /// Affine blue row `(m_by, m_bu, m_bv, bias_b)`.
+    pub row2: RowF32,
+    /// `chroma_offset.xy` in chroma texels (AVCHROMA_LOC_LEFT = `(+0.25, 0.0)`), padding.
+    pub row3: RowF32,
+    /// `[transfer_kind, 0, 0, 0]`: 0 sRGB EOTF, 1 SMPTE ST.2084 PQ, 2 BT.2100 HLG.
+    pub row4: RowU32,
+}
+
+/// Uniform parameters for `input_p010.wgsl` and `input_p010_u32.wgsl`.
+///
+/// Same affine + chroma-offset + transfer layout; the raw space differs per path
+/// (`R16Unorm`: `(code << 6) / 65535` with the `65535 / (1023 * 64)` scale folded into the rows;
+/// `R16Uint` fallback: normalized `code / 1023` after `>> 6` and `& 0x3FF`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct P010Params {
+    /// Affine red row `(m_ry, m_ru, m_rv, bias_r)`.
+    pub row0: RowF32,
+    /// Affine green row `(m_gy, m_gu, m_gv, bias_g)`.
+    pub row1: RowF32,
+    /// Affine blue row `(m_by, m_bu, m_bv, bias_b)`.
+    pub row2: RowF32,
+    /// `chroma_offset.xy` in chroma texels, padding.
+    pub row3: RowF32,
+    /// `[transfer_kind, 0, 0, 0]`: 0 sRGB EOTF, 1 PQ, 2 HLG.
+    pub row4: RowU32,
+}
+
+/// Legacy RGBA8 parameter layout retained for API compatibility.
+///
+/// `input_rgba.wgsl` no longer binds or reads a uniform buffer; channel order is a pipeline
+/// `override CHANNEL_ORDER` constant.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RgbaParams {
+    /// Legacy `[channel_order, 0, 0, 0]`.
+    pub row0: RowU32,
+}
+
+/// Uniform parameters for `output.wgsl` and `output_atomic.wgsl` compute entry points.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct OutputParams {
+    /// `[width, height, format, frame_bytes]`; format: 0 RGBA8, 1 NV12, 2 YUV420P10.
+    pub row0: RowU32,
+    /// `[luma_offset, luma_range, chroma_center, chroma_range]` code-space range parameters.
+    pub row1: RowF32,
+    /// `[chroma_offset_x (luma px), chroma_offset_y, dither_scale, reserved]`.
+    pub row2: RowF32,
+    /// `[chroma_clamp_min, chroma_clamp_max, reserved, reserved]`.
+    pub row3: RowF32,
+}
+
+/// Per-layer parameters for `layer.wgsl`.
+///
+/// Stored as an array element in a read-only storage buffer (one buffer per frame, indexed by
+/// `@builtin(instance_index)`). `#[repr(C)]` with seven `vec4<f32>` rows gives a 16-byte-aligned
+/// 112-byte struct, matching the WGSL storage array stride.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LayerUniforms {
+    /// `origin.xy` (clip), `x_axis.xy` (clip delta per unit quad u).
+    pub row0: RowF32,
+    /// `y_axis.xy` (clip delta per unit quad v), `quad_size.xy` (cropped local pixels).
+    pub row1: RowF32,
+    /// `uv_min.xy` (crop left/top), `uv_size.xy` (visible fraction per axis).
+    pub row2: RowF32,
+    /// `opacity, corner_radius, border_width, placeholder_flag`.
+    pub row3: RowF32,
+    /// Border color in linear-light premultiplied RGBA.
+    pub row4: RowF32,
+    /// `canvas_size.xy` (output pixels), `local_to_output_scale`, `uv_rotation` quarter turns.
+    pub row5: RowF32,
+    /// `backdrop_aabb_origin.xy` (output pixels, `BACKDROP_MULTIPLY` only), `0, 0`.
+    pub row6: RowF32,
+}
+
+const fn size_of<T>() -> usize {
+    std::mem::size_of::<T>()
+}
+
+/// Byte size of [`YuvParams`].
+pub const YUV_PARAMS_SIZE: usize = size_of::<YuvParams>();
+/// Byte size of [`P010Params`].
+pub const P010_PARAMS_SIZE: usize = size_of::<P010Params>();
+/// Byte size of [`RgbaParams`].
+pub const RGBA_PARAMS_SIZE: usize = size_of::<RgbaParams>();
+/// Byte size of [`LayerUniforms`].
+pub const LAYER_UNIFORMS_SIZE: usize = size_of::<LayerUniforms>();
+/// Storage-buffer array stride of [`LayerUniforms`] (aligned to 16 bytes; equals the size).
+pub const LAYER_UNIFORMS_STRIDE: usize = size_of::<LayerUniforms>().next_multiple_of(16);
+/// Byte size of [`OutputParams`].
+pub const OUTPUT_PARAMS_SIZE: usize = size_of::<OutputParams>();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_sizes_are_multiples_of_sixteen() {
+        assert_eq!(YUV_PARAMS_SIZE, 80);
+        assert_eq!(P010_PARAMS_SIZE, 80);
+        assert_eq!(RGBA_PARAMS_SIZE, 16);
+        assert_eq!(LAYER_UNIFORMS_SIZE, 112);
+        assert_eq!(LAYER_UNIFORMS_STRIDE, 112);
+        assert_eq!(OUTPUT_PARAMS_SIZE, 64);
+        for size in [
+            YUV_PARAMS_SIZE,
+            P010_PARAMS_SIZE,
+            RGBA_PARAMS_SIZE,
+            LAYER_UNIFORMS_SIZE,
+            LAYER_UNIFORMS_STRIDE,
+            OUTPUT_PARAMS_SIZE,
+        ] {
+            assert_eq!(size % 16, 0);
+        }
+    }
+
+    #[test]
+    fn shader_sources_are_embedded() {
+        for source in [
+            INPUT_YUV8_WGSL,
+            INPUT_P010_WGSL,
+            INPUT_P010_U32_WGSL,
+            INPUT_RGBA_WGSL,
+            LAYER_WGSL,
+            MIPGEN_WGSL,
+        ] {
+            assert!(source.contains("@fragment"));
+            assert!(source.contains("@vertex"));
+        }
+        assert!(OUTPUT_WGSL.contains("@compute"));
+        assert!(OUTPUT_WGSL.contains("@workgroup_size(8, 8)"));
+        assert!(OUTPUT_WGSL.contains("fn cs_rgba8"));
+        assert!(OUTPUT_WGSL.contains("fn cs_nv12"));
+        assert!(OUTPUT_WGSL.contains("fn cs_yuv420p10"));
+        assert!(!OUTPUT_WGSL.contains("@fragment"));
+        assert!(!OUTPUT_WGSL.contains("@vertex"));
+        // SDR output path must not use the BT.709 camera OETF.
+        assert!(!OUTPUT_WGSL.contains("bt709_oetf"));
+        assert!(OUTPUT_WGSL.contains("srgb_oetf_v3"));
+        // Common aligned path must be atomic-free, use workgroup sharing/barriers and
+        // parameterized range constants (no hardcoded limited-range code steps).
+        assert!(!OUTPUT_WGSL.contains("atomic<u32>"));
+        assert!(!OUTPUT_WGSL.contains("atomicOr("));
+        assert!(!OUTPUT_WGSL.contains("clear_buffer("));
+        assert!(OUTPUT_WGSL.contains("array<u32>"));
+        assert!(OUTPUT_WGSL.contains("workgroupBarrier()"));
+        assert!(OUTPUT_WGSL.contains("smem_right_chroma"));
+        assert!(OUTPUT_WGSL.contains("quantize_luma"));
+        assert!(OUTPUT_WGSL.contains("quantize_chroma"));
+        assert!(OUTPUT_WGSL.contains("bx + 17u, by + 31u"));
+        // Fallback module keeps the rare unaligned-width path isolated.
+        assert!(OUTPUT_ATOMIC_WGSL.contains("fn cs_nv12"));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("fn cs_yuv420p10"));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("array<atomic<u32>>"));
+        // Layer shader combines specialization overrides with the W3C Multiply backdrop path.
+        for token in [
+            "override FAST_PATH",
+            "override IS_PLACEHOLDER",
+            "override BACKDROP_MULTIPLY",
+            "var<storage, read> layers: array<LayerUniforms>",
+            "@binding(3) var backdrop_tex",
+            "row6: vec4<f32>",
+            "@builtin(instance_index)",
+            "textureSampleGrad",
+            "rotate_grad",
+            "dpdx(in.display_uv)",
+            "discard;",
+            "local_per_px",
+        ] {
+            assert!(
+                LAYER_WGSL.contains(token),
+                "layer.wgsl must contain {token}"
+            );
+        }
+        // Runtime per-layer branch around texture sampling/derivatives is illegal (WGSL
+        // uniformity): placeholders are selected only by the compile-time override variant.
+        assert!(!LAYER_WGSL.contains("IS_PLACEHOLDER ||"));
+        assert!(!LAYER_WGSL.contains("layer.row3.w > 0.5"));
+        assert!(!LAYER_WGSL.contains("fwidth(phase)"));
+        // HLG OOTF is a scalar luminance gain, not per-channel pow(scene, 1.2).
+        for source in [INPUT_YUV8_WGSL, INPUT_P010_WGSL, INPUT_P010_U32_WGSL] {
+            assert!(source.contains("dot(scene, vec3<f32>(0.2627, 0.6780, 0.0593))"));
+            assert!(source.contains("let gain = select(0.0"));
+        }
+        // Dead uniform binding was removed from input_rgba.wgsl.
+        assert!(!INPUT_RGBA_WGSL.contains("var<uniform>"));
+    }
+
+    #[test]
+    fn input_shaders_declare_pipeline_overrides_and_srgb_transfer() {
+        assert!(INPUT_YUV8_WGSL.contains("override FORMAT_KIND: u32 = 0;"));
+        assert!(INPUT_RGBA_WGSL.contains("override CHANNEL_ORDER: u32 = 0;"));
+        for source in [INPUT_YUV8_WGSL, INPUT_P010_WGSL, INPUT_P010_U32_WGSL] {
+            assert!(source.contains("fn srgb_eotf"));
+            assert!(source.contains("fn pq_eotf"));
+            assert!(source.contains("fn hlg_eotf"));
+        }
+        for source in [
+            INPUT_YUV8_WGSL,
+            INPUT_P010_WGSL,
+            INPUT_P010_U32_WGSL,
+            INPUT_RGBA_WGSL,
+        ] {
+            assert!(source.contains("@builtin(vertex_index) i: u32"));
+        }
+    }
+}

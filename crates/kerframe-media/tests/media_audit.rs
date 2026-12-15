@@ -1,4 +1,4 @@
-//! Adversarial-audit regression tests for `kerframe-media`: P010 normalization, MPEG-TS
+//! Adversarial-audit regression tests for `kerframe-media`: P010 MSB-aligned pass-through, MPEG-TS
 //! start-time normalization, cache-key semantics, relink/replacement invalidation, VP9/VP8
 //! alpha, swscale matrix/range, project-dir path resolution, HW/CPU color metadata, corrupt
 //! stream errors, sequence expansion/sorting, `.peaks` fingerprints, reference pixel checks,
@@ -322,7 +322,7 @@ fn rgb_at(frame: &kerframe_media::DecodedFrame, x: u32, y: u32) -> Option<(f32, 
 }
 
 #[test]
-fn p010_hevc_main10_words_are_normalized_low_ten_bits() -> TestResult {
+fn p010_hevc_main10_words_stay_msb_aligned() -> TestResult {
     let dir = TestDir::new("p010")?;
     let video = dir.join("main10.mp4");
     if !make_hevc_main10(&video)? {
@@ -340,36 +340,52 @@ fn p010_hevc_main10_words_are_normalized_low_ten_bits() -> TestResult {
         assert_eq!(
             frame.format,
             PixelFormat::P010,
-            "HEVC Main10 should normalize to P010 (hw={allow_hw})"
+            "HEVC Main10 should convert to P010 (hw={allow_hw})"
         );
         frame.validate_layout()?;
         assert_eq!((frame.width, frame.height), (32, 32));
         assert_eq!(frame.color.bit_depth, 10);
         let mut luma_sum = 0u64;
         let mut luma_count = 0u64;
+        let mut luma_raw_sum = 0u64;
         for pair in frame.planes[0].data.as_chunks::<2>().0 {
             let word = u16::from_le_bytes(*pair);
-            assert!(word <= 1023, "P010 luma word is MSB-aligned: {word}");
-            luma_sum += u64::from(word);
+            // P010 low 6 bits are padding/undefined (software decoders zero them, some HW
+            // decoders may replicate/garbage); only the MSB-aligned 10-bit sample is defined.
+            luma_sum += u64::from(word >> 6);
+            luma_raw_sum += u64::from(word);
             luma_count += 1;
         }
         let mut chroma_sum = 0u64;
         let mut chroma_count = 0u64;
+        let mut chroma_raw_sum = 0u64;
         for pair in frame.planes[1].data.as_chunks::<2>().0 {
             let word = u16::from_le_bytes(*pair);
-            assert!(word <= 1023, "P010 chroma word is MSB-aligned: {word}");
-            chroma_sum += u64::from(word);
+            // Low 6 padding bits are ignored for the same reason as luma above.
+            chroma_sum += u64::from(word >> 6);
+            chroma_raw_sum += u64::from(word);
             chroma_count += 1;
         }
         let luma_mean = luma_sum as f64 / luma_count as f64;
         let chroma_mean = chroma_sum as f64 / chroma_count as f64;
+        let luma_raw_mean = luma_raw_sum as f64 / luma_count as f64;
+        let chroma_raw_mean = chroma_raw_sum as f64 / chroma_count as f64;
         assert!(
             (luma_mean - 700.0).abs() <= 15.0,
-            "unexpected P010 luma mean {luma_mean} (hw={allow_hw})"
+            "unexpected P010 luma sample mean {luma_mean} (raw {luma_raw_mean}, hw={allow_hw})"
         );
         assert!(
             (chroma_mean - 512.0).abs() <= 15.0,
-            "unexpected P010 chroma mean {chroma_mean} (hw={allow_hw})"
+            "unexpected P010 chroma sample mean {chroma_mean} (raw {chroma_raw_mean}, hw={allow_hw})"
+        );
+        // Raw storage must stay MSB-aligned (`sample << 6`), not normalized to 0..=1023.
+        assert!(
+            (luma_raw_mean - 700.0 * 64.0).abs() <= 15.0 * 64.0,
+            "P010 luma words are not MSB-aligned: raw mean {luma_raw_mean} (hw={allow_hw})"
+        );
+        assert!(
+            (chroma_raw_mean - 512.0 * 64.0).abs() <= 15.0 * 64.0,
+            "P010 chroma words are not MSB-aligned: raw mean {chroma_raw_mean} (hw={allow_hw})"
         );
     }
     Ok(())

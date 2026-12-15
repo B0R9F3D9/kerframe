@@ -39,10 +39,10 @@ impl Plane {
 /// Supported layouts:
 /// - `PixelFormat::Nv12`: planes `[Y, UV]`; UV is interleaved U/V, 1 byte per sample.
 /// - `PixelFormat::Yuv420p`: planes `[Y, U, V]`, 8-bit samples.
-/// - `PixelFormat::P010`: planes `[Y, UV]`; 10-bit samples stored little-endian in 16 bits
-///   normalized to the low 10 bits (`0..=1023`) rather than FFmpeg's MSB-aligned `sample << 6`
-///   storage (Y: `width * 2` bytes per row; UV: interleaved U/V pairs, `ceil(width/2) * 4`
-///   bytes per row).
+/// - `PixelFormat::P010`: planes `[Y, UV]`; raw FFmpeg P010LE little-endian `u16` words with
+///   the 10-bit sample MSB-aligned as `sample << 6` (low 6 bits padding/0; no CPU
+///   normalization). Y: `width * 2` bytes per row; UV: interleaved U/V pairs,
+///   `ceil(width/2) * 4` bytes per row.
 /// - `PixelFormat::Yuva420p`: planes `[Y, U, V, A]`; A is full-resolution 8-bit alpha.
 /// - `PixelFormat::Rgba` / `Bgra` / `Argb` / `Abgr`: one plane, 4 bytes per pixel, straight alpha.
 /// - `PixelFormat::Gray`: one plane, 1 byte per pixel.

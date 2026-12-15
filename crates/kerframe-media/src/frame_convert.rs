@@ -2,11 +2,11 @@
 //!
 //! Hardware frames are transferred to system memory first (`AVFrame::hwframe_transfer_data`).
 //! Native layouts (`YUV420P`, `YUVJ420P`, `NV12`, `YUVA420P`, `P010LE`, `RGBA/BGRA/ARGB/ABGR`,
-//! `GRAY8`, and planar 10-bit `YUV420P10LE` normalized to P010) are copied plane-by-plane
-//! without CPU color conversion; every other pixel format (`PAL8`, `YUV422P`, `YUV444P`, other
-//! 10-bit variants, etc.) is normalized to straight-alpha `RGBA8` through `libswscale` configured
-//! with the source matrix and range. Color metadata (matrix, range, primaries, transfer, bit
-//! depth) is read from the original decoded frame before hardware transfer (falling back to the
+//! `GRAY8`, and planar 10-bit `YUV420P10LE` packed to P010) are copied plane-by-plane without
+//! CPU color conversion; every other pixel format (`PAL8`, `YUV422P`, `YUV444P`, other 10-bit
+//! variants, etc.) is normalized to straight-alpha `RGBA8` through `libswscale` configured with
+//! the source matrix and range. Color metadata (matrix, range, primaries, transfer, bit depth)
+//! is read from the original decoded frame before hardware transfer (falling back to the
 //! software frame and then the probed asset metadata).
 //!
 //! Native layouts preserve their real metadata (`bit_depth` from the pixel-format descriptor,
@@ -15,8 +15,9 @@
 //! preserved from the source metadata).
 //!
 //! P010 storage keeps 16-bit little-endian words per sample with the stride rules from
-//! [`crate::contract::DecodedFrame`], but the samples are normalized to the low 10 bits
-//! (`0..=1023`) instead of FFmpeg's MSB-aligned `sample << 6` representation.
+//! [`crate::contract::DecodedFrame`]: the 10-bit sample is MSB-aligned as `sample << 6` (low
+//! 6 bits padding/0), matching FFmpeg's native P010LE representation with no CPU normalization.
+//! `YUV420P10LE` input planes are repacked into the same layout via `(sample & 0x3FF) << 6`.
 #![expect(
     unsafe_code,
     reason = "AVFrame plane access, pixel-format descriptors and swscale colorspace configuration require FFmpeg FFI isolated in kerframe-media"
@@ -270,10 +271,8 @@ fn convert_planes(
         ffi::AV_PIX_FMT_P010LE => {
             let luma_row = checked_mul(width, 2, "P010 luma row size")?;
             let chroma_row = checked_mul(chroma_width, 4, "P010 chroma row size")?;
-            let mut luma = plane(frame, 0, luma_row, height)?;
-            let mut chroma = plane(frame, 1, chroma_row, chroma_height)?;
-            normalize_p010_words(&mut luma.data)?;
-            normalize_p010_words(&mut chroma.data)?;
+            let luma = plane(frame, 0, luma_row, height)?;
+            let chroma = plane(frame, 1, chroma_row, chroma_height)?;
             Ok((
                 PixelFormat::P010,
                 vec![luma, chroma],
@@ -330,19 +329,9 @@ fn convert_planes(
     }
 }
 
-/// Normalizes MSB-aligned P010 little-endian 16-bit words (`sample << 6`) to low-10-bit values.
-pub(crate) fn normalize_p010_words(data: &mut [u8]) -> Result<(), MediaError> {
-    if !data.len().is_multiple_of(2) {
-        return Err(MediaError::Decode(
-            "P010 plane has an odd byte length".to_owned(),
-        ));
-    }
-    for pair in data.as_chunks_mut::<2>().0 {
-        let word = u16::from_le_bytes(*pair);
-        let normalized = (word >> 6) & 0x03ff;
-        pair.copy_from_slice(&normalized.to_le_bytes());
-    }
-    Ok(())
+/// Packs a 10-bit sample into FFmpeg's MSB-aligned P010 little-endian word (`sample << 6`).
+pub(crate) const fn p010_word(sample: u16) -> u16 {
+    (sample & 0x03ff) << 6
 }
 
 fn yuv420p10le_to_p010(
@@ -357,7 +346,7 @@ fn yuv420p10le_to_p010(
     let mut luma = plane(frame, 0, luma_row, height)?;
     for pair in luma.data.as_chunks_mut::<2>().0 {
         let word = u16::from_le_bytes(*pair) & 0x03ff;
-        pair.copy_from_slice(&word.to_le_bytes());
+        pair.copy_from_slice(&p010_word(word).to_le_bytes());
     }
     let u_plane = plane(frame, 1, chroma_row_input, chroma_height)?;
     let v_plane = plane(frame, 2, chroma_row_input, chroma_height)?;
@@ -397,8 +386,8 @@ fn yuv420p10le_to_p010(
             let out_index = sample
                 .checked_mul(4)
                 .ok_or_else(|| MediaError::Decode("P010 output offset overflow".to_owned()))?;
-            out_row[out_index..out_index + 2].copy_from_slice(&u_word.to_le_bytes());
-            out_row[out_index + 2..out_index + 4].copy_from_slice(&v_word.to_le_bytes());
+            out_row[out_index..out_index + 2].copy_from_slice(&p010_word(u_word).to_le_bytes());
+            out_row[out_index + 2..out_index + 4].copy_from_slice(&p010_word(v_word).to_le_bytes());
         }
     }
     Ok((PixelFormat::P010, vec![luma, Plane::new(chroma, row_bytes)]))
@@ -589,9 +578,7 @@ fn copy_plane(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        copy_plane, is_yuv_source_format, normalize_p010_words, sws_colorspace, swscale_rgba_color,
-    };
+    use super::{copy_plane, is_yuv_source_format, p010_word, sws_colorspace, swscale_rgba_color};
     use crate::contract::{DecodedFrame, Plane};
     use kerframe_core::{
         ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange, PixelFormat, TransferFunction,
@@ -599,38 +586,35 @@ mod tests {
     use rsmpeg::ffi;
 
     #[test]
-    fn normalizes_msb_aligned_p010_words_to_low_ten_bits() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn p010_words_are_msb_aligned_sample_shifted_by_six() {
         let samples = [0u16, 1, 64, 512, 940, 1023];
-        let mut bytes = Vec::new();
         for sample in samples {
-            bytes.extend_from_slice(&(sample << 6).to_le_bytes());
+            let word = p010_word(sample);
+            assert_eq!(word, sample << 6);
+            assert_eq!(word & 0x003f, 0);
+            assert_eq!(word >> 6, sample & 0x03ff);
         }
-        normalize_p010_words(&mut bytes)?;
-        let words: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
+        // Values above 10 bits are masked before shifting (padding bits stay zero).
+        assert_eq!(p010_word(0xffff), 0x03ff << 6);
+        assert_eq!(p010_word(0x0400), 0);
+
+        // A 3x1 P010 frame keeps raw MSB-aligned words and validates the 2-byte/4-byte layout.
+        let words = samples.map(|sample| p010_word(sample).to_le_bytes());
+        let luma: Vec<u8> = words.iter().take(3).flatten().copied().collect();
+        let chroma: Vec<u8> = words[3..]
             .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
+            .flat_map(|word| [word[0], word[1], word[0], word[1]])
+            .take(8)
             .collect();
-        assert_eq!(words, samples);
-        assert!(words.iter().all(|word| *word <= 1023));
         let frame = DecodedFrame::new(
             3,
             1,
             PixelFormat::P010,
-            vec![Plane::new(bytes, 6), Plane::new(vec![0; 8], 8)],
+            vec![Plane::new(luma, 6), Plane::new(chroma, 8)],
             ColorMetadata::default(),
             0,
         );
         assert!(frame.validate_layout().is_ok());
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_odd_p010_plane_lengths() {
-        let mut odd = vec![0u8; 3];
-        assert!(normalize_p010_words(&mut odd).is_err());
     }
 
     #[test]

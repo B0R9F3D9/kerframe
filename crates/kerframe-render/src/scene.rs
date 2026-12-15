@@ -1,0 +1,860 @@
+//! CPU-side scene preparation: walks the timeline at a given time, requests frames from the
+//! [`FrameProvider`] contract, resolves placeholder fallbacks and computes each layer's
+//! transform/crop affine geometry.
+//!
+//! This module is GPU-free so transform math, timing semantics and placeholder decisions can be
+//! unit-tested without a device. The GPU compositor turns each [`PreparedLayer`] into a layer
+//! texture (input convert or direct opaque RGBA/BGRA sRGB upload, cached by [`LayerFrameKey`])
+//! plus a layer draw.
+//!
+//! Timeline rules implemented here:
+//! - tracks are visited in `Timeline.tracks` order (bottom to top); `Audio` tracks are skipped;
+//! - only enabled clips with `timeline_start <= time_us < timeline_end` are rendered;
+//! - clip-local time is `time_us - timeline_start`; static images always request `t = 0`,
+//!   other media request `source_in + round(local_time * speed)` via `kerframe_core::scale_time_us`;
+//! - missing/offline assets, provider errors, invalid frames, unsupported formats and text
+//!   clips (text rasterization arrives in a later phase) become deterministic placeholders.
+//!
+//! Geometry contract (`docs/ARCHITECTURE.md` 5.3):
+//! - Geometry is computed from the project canvas logical dimensions (not the rounded output
+//!   dimensions); clip-space coordinates are then rasterized into the requested output
+//!   resolution with a uniform scale factor `output_scale` (geometric mean of the horizontal
+//!   and vertical output/canvas ratios) used for screen-pixel SDF anti-aliasing.
+//! - Display rotation: `asset.metadata.rotation_deg` follows FFmpeg's display-matrix convention
+//!   (positive values rotate counter-clockwise for upright display, normalized modulo 360 and
+//!   snapped to the nearest quarter turn). 90/270-degree rotations swap the displayed logical
+//!   source dimensions; crop/anchor/transform apply to the upright displayed layer, and the
+//!   layer shader remaps displayed UVs to the coded texture orientation.
+//! - Logical layer bounds are the `contain` fit of the displayed source dimensions into the
+//!   logical canvas;
+//! - `crop` selects the visible sub-rectangle `[left, 1-right] x [top, 1-bottom]` of those
+//!   untransformed logical bounds (content is trimmed, never stretched);
+//! - `anchor` is a fraction of the full local layer bounds; the anchor point lands at canvas
+//!   center plus `position * (canvas_w/2, canvas_h/2)` (`+x` right, `+y` down, unclamped);
+//! - `scale` and clockwise `rotation` (degrees) are applied around the anchor.
+//! - Missing/offline/oversized decoded frames and provider errors degrade to the deterministic
+//!   placeholder instead of creating GPU resources beyond `device.limits()`.
+//!
+//! ```
+//! use kerframe_core::{Crop, SampledTransform, Vec2};
+//! use kerframe_render::scene::compute_geometry;
+//!
+//! let transform = SampledTransform {
+//!     position: Vec2::ZERO,
+//!     scale: 1.0,
+//!     rotation: 0.0,
+//!     anchor: Vec2::new(0.5, 0.5),
+//!     opacity: 1.0,
+//!     blend_mode: kerframe_core::BlendMode::Normal,
+//! };
+//! let geometry = compute_geometry(320.0, 180.0, 320.0, 180.0, &transform, &Crop::NONE).unwrap();
+//! assert!((geometry.quad_size[0] - 320.0).abs() < 1e-4);
+//! assert!((geometry.quad_size[1] - 180.0).abs() < 1e-4);
+//! // Full-canvas quad covers clip space [-1, 1] on both axes.
+//! assert!((geometry.origin[0] + 1.0).abs() < 1e-5);
+//! assert!((geometry.origin[1] - 1.0).abs() < 1e-5);
+//! assert!((geometry.x_axis[0] - 2.0).abs() < 1e-5);
+//! assert!((geometry.y_axis[1] + 2.0).abs() < 1e-5);
+//! ```
+
+use std::time::{Duration, Instant};
+
+use kerframe_core::{
+    AssetId, AssetKind, AssetStatus, BlendMode, ColorMatrix, ColorMetadata, ColorPrimaries,
+    ColorRange, Crop, PixelFormat, Project, SampledTransform, TimeUs, TrackKind, TransferFunction,
+    scale_time_us,
+};
+use kerframe_media::{DecodedFrame, FrameProvider, FrameRequest};
+
+use crate::color::linear_premultiplied;
+
+/// CPU-computed clip-space affine and fragment parameters of one layer quad.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerGeometry {
+    /// Clip-space position of the cropped quad corner `(u=0, v=0)` (top-left before rotation).
+    pub origin: [f32; 2],
+    /// Clip-space delta for one unit of quad `u`.
+    pub x_axis: [f32; 2],
+    /// Clip-space delta for one unit of quad `v`.
+    pub y_axis: [f32; 2],
+    /// Cropped quad size in logical canvas pixels (pre-scale, before the output mapping).
+    pub quad_size: [f32; 2],
+    /// Displayed layer UV at the cropped quad origin (`crop.left`, `crop.top`).
+    pub uv_min: [f32; 2],
+    /// Visible displayed-layer UV extent per axis (`1 - left - right`, `1 - top - bottom`).
+    pub uv_size: [f32; 2],
+}
+
+impl LayerGeometry {
+    /// Whether the unexpanded cropped quad contains the whole clip-space viewport
+    /// `[-1, 1] x [-1, 1]`.
+    ///
+    /// Both the quad and the viewport are convex, so checking that all four viewport corners
+    /// map inside quad UV `[0, 1]^2` proves full coverage (rotation/scale/position included).
+    /// A tiny tolerance absorbs `f32` rounding for an exact full-canvas fit; a quad that is
+    /// materially smaller than the viewport is rejected.
+    pub fn covers_clip_viewport(&self) -> bool {
+        const TOLERANCE: f64 = 1.0e-5;
+        let origin_x = f64::from(self.origin[0]);
+        let origin_y = f64::from(self.origin[1]);
+        let ax = f64::from(self.x_axis[0]);
+        let ay = f64::from(self.x_axis[1]);
+        let bx = f64::from(self.y_axis[0]);
+        let by = f64::from(self.y_axis[1]);
+        let det = ax * by - bx * ay;
+        if !det.is_finite() || det.abs() < 1.0e-12 {
+            return false;
+        }
+        for (corner_x, corner_y) in [(-1.0_f64, -1.0_f64), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let dx = corner_x - origin_x;
+            let dy = corner_y - origin_y;
+            let u = (dx * by - dy * bx) / det;
+            let v = (ax * dy - ay * dx) / det;
+            if !u.is_finite() || !v.is_finite() {
+                return false;
+            }
+            if !(-TOLERANCE..=1.0 + TOLERANCE).contains(&u)
+                || !(-TOLERANCE..=1.0 + TOLERANCE).contains(&v)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Hashable projection of a frame's [`ColorMetadata`] used by the layer texture cache key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LayerFrameColor {
+    matrix: u8,
+    range: u8,
+    primaries: u8,
+    transfer: u8,
+    bit_depth: u8,
+}
+
+impl LayerFrameColor {
+    fn from_metadata(color: ColorMetadata) -> Self {
+        let matrix = match color.matrix {
+            ColorMatrix::Bt709 => 0,
+            ColorMatrix::Bt601 => 1,
+            ColorMatrix::Bt2020 => 2,
+            ColorMatrix::Unknown => 3,
+        };
+        let range = match color.range {
+            ColorRange::Limited => 0,
+            ColorRange::Full => 1,
+            ColorRange::Unknown => 2,
+        };
+        let primaries = match color.primaries {
+            ColorPrimaries::Bt709 => 0,
+            ColorPrimaries::Bt601 => 1,
+            ColorPrimaries::Bt2020 => 2,
+            ColorPrimaries::DisplayP3 => 3,
+            ColorPrimaries::Unknown => 4,
+        };
+        let transfer = match color.transfer {
+            TransferFunction::Bt709 => 0,
+            TransferFunction::Srgb => 1,
+            TransferFunction::Smpte2084 => 2,
+            TransferFunction::Hlg => 3,
+            TransferFunction::Unknown => 4,
+        };
+        Self {
+            matrix,
+            range,
+            primaries,
+            transfer,
+            bit_depth: color.bit_depth,
+        }
+    }
+}
+
+/// Deterministic key identifying a decoded frame's converted layer texture in the VRAM cache.
+///
+/// The contract key is asset id + requested source time + frame metadata (dimensions, pixel
+/// format, color metadata, returned PTS). A cheap content fingerprint (`content_hash`) guards
+/// against a provider returning different pixels for the same key without scanning multi-megabyte
+/// 4K frames on the CPU: small planes (up to 256 KiB) are hashed in full, larger planes hash
+/// their head/tail bytes plus evenly spaced samples.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LayerFrameKey {
+    /// Stable asset identifier that produced the frame.
+    pub asset_id: AssetId,
+    /// Requested source timestamp passed to the provider.
+    pub source_time_us: TimeUs,
+    /// Timestamp carried by the returned [`DecodedFrame::pts_us`].
+    pub frame_pts_us: TimeUs,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Decoded pixel format.
+    pub format: PixelFormat,
+    /// Color metadata affecting the input conversion constants.
+    pub color: LayerFrameColor,
+    /// Cheap content fingerprint of the frame planes.
+    pub content_hash: u64,
+}
+
+impl LayerFrameKey {
+    fn new(asset_id: AssetId, source_time_us: TimeUs, frame: &DecodedFrame) -> Self {
+        Self {
+            asset_id,
+            source_time_us,
+            frame_pts_us: frame.pts_us,
+            width: frame.width,
+            height: frame.height,
+            format: frame.format.clone(),
+            color: LayerFrameColor::from_metadata(frame.color),
+            content_hash: frame_content_hash(frame),
+        }
+    }
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const CONTENT_FULL_SCAN_LIMIT: usize = 256 * 1024;
+const CONTENT_SAMPLE_BYTES: usize = 64;
+
+fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn frame_content_hash(frame: &DecodedFrame) -> u64 {
+    let mut hash = hash_bytes(FNV_OFFSET_BASIS, &(frame.planes.len() as u64).to_le_bytes());
+    for plane in &frame.planes {
+        hash = hash_bytes(hash, &(plane.data.len() as u64).to_le_bytes());
+        hash = hash_bytes(hash, &(plane.stride as u64).to_le_bytes());
+        if plane.data.len() <= CONTENT_FULL_SCAN_LIMIT {
+            hash = hash_bytes(hash, &plane.data);
+            continue;
+        }
+        let len = plane.data.len();
+        if let Some(head) = plane.data.get(..CONTENT_SAMPLE_BYTES) {
+            hash = hash_bytes(hash, head);
+        }
+        if let Some(tail) = plane.data.get(len - CONTENT_SAMPLE_BYTES..) {
+            hash = hash_bytes(hash, tail);
+        }
+        let denominator = (CONTENT_SAMPLE_BYTES as u128) - 1;
+        for index in 0..CONTENT_SAMPLE_BYTES {
+            let sample = (len as u128 * index as u128 / denominator) as usize;
+            if let Some(&byte) = plane.data.get(sample) {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
+    }
+    hash
+}
+
+/// Source content of a prepared layer.
+pub enum LayerContent {
+    /// A validated decoded frame rendered through the input path (Input Convert Pass, or a
+    /// direct sRGB upload for fully opaque RGBA/BGRA).
+    Frame(DecodedFrame),
+    /// Deterministic diagonal-stripe placeholder (MissingMedia, decode failure, text clip).
+    Placeholder,
+}
+
+/// One layer ready for GPU draw: content, geometry, sampled layer parameters and blend mode.
+pub struct PreparedLayer {
+    /// Decoded frame or placeholder.
+    pub content: LayerContent,
+    /// Transform/crop affine geometry.
+    pub geometry: LayerGeometry,
+    /// Corner radius fraction of the cropped quad's minimum dimension (`0..=0.5`).
+    pub corner_radius: f32,
+    /// Border width fraction of the cropped quad's minimum dimension (`0..=0.5`).
+    pub border_width: f32,
+    /// Border color in linear-light premultiplied RGBA.
+    pub border_color: [f32; 4],
+    /// Layer opacity multiplier (`0..=1`).
+    pub opacity: f32,
+    /// Blend mode selecting the cached layer pipeline / Multiply path.
+    pub blend_mode: BlendMode,
+    /// Pixels in output space per logical local layer pixel: `transform.scale * output_scale`.
+    /// Used by the layer shader to evaluate SDF anti-aliasing in output-pixel units.
+    pub local_to_output_scale: f32,
+    /// Counter-clockwise quarter turns (`0..=3`) mapping displayed crop UVs to coded-texture UVs.
+    pub uv_rotation: u32,
+    /// VRAM cache key for converted layer textures; `None` for placeholders (no input texture).
+    pub cache_key: Option<LayerFrameKey>,
+}
+
+/// Result of CPU scene preparation: draw-ordered layers plus total provider decode time.
+pub struct PreparedScene {
+    /// Layers in draw order (bottom to top).
+    pub layers: Vec<PreparedLayer>,
+    /// Total wall time spent inside [`FrameProvider::frame`] calls.
+    pub decode_time: Duration,
+}
+
+/// Computes clip-space affine geometry for a layer from sampled transform and crop.
+///
+/// Returns `None` when the layer cannot be drawn (non-positive scale/opacity handled by caller,
+/// degenerate crop, non-finite values or zero canvas/source dimensions).
+pub fn compute_geometry(
+    canvas_w: f32,
+    canvas_h: f32,
+    source_w: f32,
+    source_h: f32,
+    transform: &SampledTransform,
+    crop: &Crop,
+) -> Option<LayerGeometry> {
+    if !(canvas_w > 0.0 && canvas_h > 0.0 && source_w > 0.0 && source_h > 0.0) {
+        return None;
+    }
+    if !canvas_w.is_finite()
+        || !canvas_h.is_finite()
+        || !source_w.is_finite()
+        || !source_h.is_finite()
+    {
+        return None;
+    }
+    if !transform.position.is_finite()
+        || !transform.scale.is_finite()
+        || !transform.rotation.is_finite()
+        || transform.scale <= 0.0
+    {
+        return None;
+    }
+    let left = crop.left.clamp(0.0, 1.0);
+    let right = crop.right.clamp(0.0, 1.0);
+    let top = crop.top.clamp(0.0, 1.0);
+    let bottom = crop.bottom.clamp(0.0, 1.0);
+    let visible_w = 1.0 - left - right;
+    let visible_h = 1.0 - top - bottom;
+    if visible_w <= 1.0e-6 || visible_h <= 1.0e-6 {
+        return None;
+    }
+
+    let fit = (canvas_w / source_w).min(canvas_h / source_h);
+    let layer_w = source_w * fit;
+    let layer_h = source_h * fit;
+    if !layer_w.is_finite() || !layer_h.is_finite() || layer_w <= 0.0 || layer_h <= 0.0 {
+        return None;
+    }
+
+    let local_x = left * layer_w;
+    let local_y = top * layer_h;
+    let quad_w = visible_w * layer_w;
+    let quad_h = visible_h * layer_h;
+
+    let anchor_x = transform.anchor.x.clamp(0.0, 1.0) * layer_w;
+    let anchor_y = transform.anchor.y.clamp(0.0, 1.0) * layer_h;
+    let position_x = canvas_w * 0.5 + transform.position.x * canvas_w * 0.5;
+    let position_y = canvas_h * 0.5 + transform.position.y * canvas_h * 0.5;
+    let radians = transform.rotation.to_radians();
+    let (sin_r, cos_r) = (radians.sin(), radians.cos());
+
+    let to_clip = |lx: f32, ly: f32| -> [f32; 2] {
+        let dx = (lx - anchor_x) * transform.scale;
+        let dy = (ly - anchor_y) * transform.scale;
+        let rx = cos_r * dx - sin_r * dy;
+        let ry = sin_r * dx + cos_r * dy;
+        [
+            (position_x + rx) / canvas_w * 2.0 - 1.0,
+            1.0 - (position_y + ry) / canvas_h * 2.0,
+        ]
+    };
+
+    let origin = to_clip(local_x, local_y);
+    let right_corner = to_clip(local_x + quad_w, local_y);
+    let bottom_corner = to_clip(local_x, local_y + quad_h);
+    Some(LayerGeometry {
+        origin,
+        x_axis: [right_corner[0] - origin[0], right_corner[1] - origin[1]],
+        y_axis: [bottom_corner[0] - origin[0], bottom_corner[1] - origin[1]],
+        quad_size: [quad_w, quad_h],
+        uv_min: [left, top],
+        uv_size: [visible_w, visible_h],
+    })
+}
+
+/// Whether a pixel format is accepted by the frozen input convert contract.
+pub fn is_supported_input_format(format: &PixelFormat) -> bool {
+    matches!(
+        format,
+        PixelFormat::Nv12
+            | PixelFormat::Yuv420p
+            | PixelFormat::Yuva420p
+            | PixelFormat::P010
+            | PixelFormat::Rgba
+            | PixelFormat::Bgra
+            | PixelFormat::Argb
+            | PixelFormat::Abgr
+            | PixelFormat::Gray
+    )
+}
+
+/// Prepares every visible layer of `project` at `time_us` in bottom-to-top draw order.
+///
+/// `output_w` / `output_h` are the target framebuffer dimensions used to derive the uniform
+/// `output_scale`; geometry itself is always computed from `project.canvas` logical dimensions
+/// so preview/`max_width` rounding never shifts contain-fit or normalized positions.
+/// `max_texture_dimension_2d` is the active device limit: decoded frames larger than this are
+/// rejected and degrade to the deterministic placeholder before any GPU texture is created.
+///
+/// Calls [`FrameProvider::frame`] synchronously for each online media clip and accumulates the
+/// elapsed time in [`PreparedScene::decode_time`]. All decode/validation/limit failures degrade
+/// to a placeholder instead of returning an error, guaranteeing deterministic output and no
+/// panics.
+pub fn prepare_scene(
+    project: &Project,
+    time_us: TimeUs,
+    provider: &mut dyn FrameProvider,
+    output_w: u32,
+    output_h: u32,
+    max_texture_dimension_2d: u32,
+) -> PreparedScene {
+    let mut layers = Vec::new();
+    let mut decode_time = Duration::ZERO;
+    let logical_w = if project.canvas.width > 0 {
+        project.canvas.width
+    } else {
+        output_w.max(1)
+    };
+    let logical_h = if project.canvas.height > 0 {
+        project.canvas.height
+    } else {
+        output_h.max(1)
+    };
+    let scale_x = output_w.max(1) as f32 / logical_w as f32;
+    let scale_y = output_h.max(1) as f32 / logical_h as f32;
+    let output_scale = (scale_x * scale_y).sqrt();
+    let canvas_wf = logical_w as f32;
+    let canvas_hf = logical_h as f32;
+
+    for track in &project.timeline.tracks {
+        if track.kind == TrackKind::Audio {
+            continue;
+        }
+        for clip in &track.clips {
+            if !clip.enabled {
+                continue;
+            }
+            if time_us < clip.timeline_start || time_us >= clip.timeline_end() {
+                continue;
+            }
+            let local_time = time_us.saturating_sub(clip.timeline_start);
+            let sampled = clip.transform.sample(local_time);
+            let opacity = sampled.opacity.clamp(0.0, 1.0);
+            if opacity <= 0.0 || !opacity.is_finite() {
+                continue;
+            }
+            let sampled_layer = clip.layer_params.sample(local_time);
+
+            let (content, source_w, source_h, uv_rotation, cache_key) = resolve_content(
+                project,
+                clip,
+                local_time,
+                provider,
+                &mut decode_time,
+                canvas_wf,
+                canvas_hf,
+                max_texture_dimension_2d,
+            );
+            let Some(geometry) = compute_geometry(
+                canvas_wf, canvas_hf, source_w, source_h, &sampled, &clip.crop,
+            ) else {
+                continue;
+            };
+            let local_to_output_scale = sampled.scale * output_scale;
+            if !local_to_output_scale.is_finite() || local_to_output_scale <= 0.0 {
+                continue;
+            }
+            layers.push(PreparedLayer {
+                content,
+                geometry,
+                corner_radius: sampled_layer.corner_radius.clamp(0.0, 0.5),
+                border_width: sampled_layer.border_width.clamp(0.0, 0.5),
+                border_color: linear_premultiplied(sampled_layer.border_color),
+                opacity,
+                blend_mode: sampled.blend_mode,
+                local_to_output_scale,
+                uv_rotation,
+                cache_key,
+            });
+        }
+    }
+
+    PreparedScene {
+        layers,
+        decode_time,
+    }
+}
+
+/// Normalizes `rotation_deg` modulo 360 into counter-clockwise quarter turns (`0..=3`).
+///
+/// FFmpeg display-matrix metadata stores positive rotation as counter-clockwise rotation of the
+/// coded image for upright display. Arbitrary angles snap to the nearest quarter turn.
+fn rotation_quarters(rotation_deg: i32) -> u32 {
+    let degrees = rotation_deg.rem_euclid(360);
+    match degrees {
+        45..=134 => 1,
+        135..=224 => 2,
+        225..=315 => 3,
+        _ => 0,
+    }
+}
+
+fn displayed_dimensions(width: u32, height: u32, quarters: u32) -> (u32, u32) {
+    if quarters.is_multiple_of(2) {
+        (width, height)
+    } else {
+        (height, width)
+    }
+}
+
+fn resolve_content(
+    project: &Project,
+    clip: &kerframe_core::Clip,
+    local_time: TimeUs,
+    provider: &mut dyn FrameProvider,
+    decode_time: &mut Duration,
+    canvas_w: f32,
+    canvas_h: f32,
+    max_texture_dimension_2d: u32,
+) -> (LayerContent, f32, f32, u32, Option<LayerFrameKey>) {
+    let Some(asset_id) = &clip.asset_id else {
+        // Text clips are rasterized in a later phase; Phase 1 draws the deterministic placeholder.
+        return (LayerContent::Placeholder, canvas_w, canvas_h, 0, None);
+    };
+    let Some(asset) = project.assets.get(asset_id) else {
+        return (LayerContent::Placeholder, canvas_w, canvas_h, 0, None);
+    };
+    let quarters = rotation_quarters(asset.metadata.rotation_deg);
+    let meta_dims = (asset.metadata.width, asset.metadata.height);
+    let has_meta_dims = meta_dims.0 > 0 && meta_dims.1 > 0;
+    let fallback_dims = if has_meta_dims {
+        let (w, h) = displayed_dimensions(meta_dims.0, meta_dims.1, quarters);
+        (w as f32, h as f32)
+    } else {
+        (canvas_w, canvas_h)
+    };
+
+    if asset.status != AssetStatus::Online {
+        return (
+            LayerContent::Placeholder,
+            fallback_dims.0,
+            fallback_dims.1,
+            quarters,
+            None,
+        );
+    }
+
+    let source_time = if asset.kind == AssetKind::Image {
+        Some(0)
+    } else {
+        scale_time_us(local_time, clip.speed).and_then(|offset| clip.source_in.checked_add(offset))
+    };
+    let Some(source_time) = source_time else {
+        return (
+            LayerContent::Placeholder,
+            fallback_dims.0,
+            fallback_dims.1,
+            quarters,
+            None,
+        );
+    };
+
+    let started = Instant::now();
+    let decoded = provider.frame(&FrameRequest::new(asset, source_time));
+    *decode_time = decode_time.saturating_add(started.elapsed());
+
+    match decoded {
+        Ok(frame) if frame_is_usable(&frame, max_texture_dimension_2d) => {
+            let dims = if has_meta_dims {
+                fallback_dims
+            } else {
+                let (w, h) = displayed_dimensions(frame.width, frame.height, quarters);
+                (w as f32, h as f32)
+            };
+            let cache_key = Some(LayerFrameKey::new(asset.id.clone(), source_time, &frame));
+            (
+                LayerContent::Frame(frame),
+                dims.0,
+                dims.1,
+                quarters,
+                cache_key,
+            )
+        }
+        Ok(frame) => {
+            tracing::debug!(
+                asset = %asset.id,
+                format = %frame.format,
+                width = frame.width,
+                height = frame.height,
+                max_texture_dimension_2d,
+                "frame rejected by renderer; drawing MissingMedia placeholder"
+            );
+            (
+                LayerContent::Placeholder,
+                fallback_dims.0,
+                fallback_dims.1,
+                quarters,
+                None,
+            )
+        }
+        Err(error) => {
+            tracing::debug!(
+                asset = %asset.id,
+                error = %error,
+                "frame provider failed; drawing MissingMedia placeholder"
+            );
+            (
+                LayerContent::Placeholder,
+                fallback_dims.0,
+                fallback_dims.1,
+                quarters,
+                None,
+            )
+        }
+    }
+}
+
+fn frame_is_usable(frame: &DecodedFrame, max_texture_dimension_2d: u32) -> bool {
+    frame.width > 0
+        && frame.height > 0
+        && frame.width <= max_texture_dimension_2d
+        && frame.height <= max_texture_dimension_2d
+        && is_supported_input_format(&frame.format)
+        && frame.validate_layout().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerframe_core::Vec2;
+    use kerframe_media::MediaError;
+
+    fn identity_transform() -> SampledTransform {
+        SampledTransform {
+            position: Vec2::ZERO,
+            scale: 1.0,
+            rotation: 0.0,
+            anchor: Vec2::new(0.5, 0.5),
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+        }
+    }
+
+    struct FailingProvider;
+
+    impl FrameProvider for FailingProvider {
+        fn frame(&mut self, _request: &FrameRequest<'_>) -> Result<DecodedFrame, MediaError> {
+            Err(MediaError::Decode("boom".to_owned()))
+        }
+    }
+
+    #[test]
+    fn contain_fit_pillarboxes_and_letterboxes() {
+        let transform = identity_transform();
+        // 16:9 source into 1:1 canvas -> width-limited contain fit.
+        let geom = compute_geometry(200.0, 200.0, 320.0, 180.0, &transform, &Crop::NONE).unwrap();
+        assert!((geom.quad_size[0] - 200.0).abs() < 1e-4);
+        assert!((geom.quad_size[1] - 112.5).abs() < 1e-4);
+        assert!((geom.origin[0] + 1.0).abs() < 1e-5);
+        assert!((geom.origin[1] - 0.5625).abs() < 1e-4);
+        assert!((geom.y_axis[1] + 1.125).abs() < 1e-4);
+
+        // 9:16 source into 16:9 canvas -> height-limited contain fit.
+        let geom = compute_geometry(320.0, 180.0, 90.0, 160.0, &transform, &Crop::NONE).unwrap();
+        assert!((geom.quad_size[0] - 101.25).abs() < 1e-4);
+        assert!((geom.quad_size[1] - 180.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn crop_trims_quad_without_stretching() {
+        let transform = identity_transform();
+        let crop = Crop {
+            left: 0.25,
+            right: 0.25,
+            top: 0.0,
+            bottom: 0.5,
+        };
+        let geom = compute_geometry(320.0, 180.0, 160.0, 90.0, &transform, &crop).unwrap();
+        // Logical bounds 320x180 centered; visible local rect x 80..240, y 0..90.
+        assert!((geom.quad_size[0] - 160.0).abs() < 1e-4);
+        assert!((geom.quad_size[1] - 90.0).abs() < 1e-4);
+        assert!((geom.uv_min[0] - 0.25).abs() < 1e-6);
+        assert!((geom.uv_min[1] - 0.0).abs() < 1e-6);
+        assert!((geom.uv_size[0] - 0.5).abs() < 1e-6);
+        assert!((geom.uv_size[1] - 0.5).abs() < 1e-6);
+        // Top-left of cropped quad lands at logical (80, 0) -> canvas pixel (80, 0).
+        // clip x = 80/320*2 - 1 = -0.5; clip y = 1 - 0/180*2 = 1.
+        assert!((geom.origin[0] + 0.5).abs() < 1e-5);
+        assert!((geom.origin[1] - 1.0).abs() < 1e-5);
+        assert!((geom.x_axis[0] - 1.0).abs() < 1e-5);
+        assert!((geom.y_axis[1] + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn position_scale_rotation_and_anchor_follow_contract() {
+        let mut transform = identity_transform();
+        transform.position = Vec2::new(0.5, -0.5);
+        let geom = compute_geometry(200.0, 100.0, 200.0, 100.0, &transform, &Crop::NONE).unwrap();
+        // Position (0.5, -0.5) -> canvas pixel (150, 25); layer 200x100 centered there.
+        // origin canvas = (50, -25) -> clip x = 50/200*2 - 1 = -0.5; clip y = 1 - (-25/100)*2 = 1.5.
+        assert!((geom.origin[0] + 0.5).abs() < 1e-5);
+        assert!((geom.origin[1] - 1.5).abs() < 1e-5);
+
+        // Scale 0.5 about center keeps center fixed at canvas center.
+        transform = identity_transform();
+        transform.scale = 0.5;
+        let geom = compute_geometry(200.0, 100.0, 200.0, 100.0, &transform, &Crop::NONE).unwrap();
+        assert!((geom.origin[0] + 0.5).abs() < 1e-5);
+        assert!((geom.origin[1] - 0.5).abs() < 1e-5);
+        assert!((geom.x_axis[0] - 1.0).abs() < 1e-5);
+        assert!((geom.y_axis[1] + 1.0).abs() < 1e-5);
+
+        // Anchor (0,0) puts the top-left corner at `position` (0,0) -> canvas center.
+        transform = identity_transform();
+        transform.anchor = Vec2::new(0.0, 0.0);
+        let geom = compute_geometry(200.0, 100.0, 200.0, 100.0, &transform, &Crop::NONE).unwrap();
+        assert!((geom.origin[0] - 0.0).abs() < 1e-5);
+        assert!((geom.origin[1] - 0.0).abs() < 1e-5);
+
+        // 90 degrees clockwise maps local +x to canvas +y (down). Unit 100x100 at center.
+        transform = identity_transform();
+        transform.rotation = 90.0;
+        let geom = compute_geometry(100.0, 100.0, 100.0, 100.0, &transform, &Crop::NONE).unwrap();
+        // Unrotated corner (u=0,v=0) lands at canvas top-right (100, 0) -> clip (1, 1).
+        assert!((geom.origin[0] - 1.0).abs() < 1e-4);
+        assert!((geom.origin[1] - 1.0).abs() < 1e-4);
+        // Corner (u=1,v=0) lands at canvas bottom-right (100, 100) -> clip (1, -1).
+        let right = [
+            geom.origin[0] + geom.x_axis[0],
+            geom.origin[1] + geom.x_axis[1],
+        ];
+        assert!((right[0] - 1.0).abs() < 1e-4);
+        assert!((right[1] + 1.0).abs() < 1e-4);
+        // Corner (u=0,v=1) lands at canvas top-left (0, 0) -> clip (-1, 1).
+        let bottom = [
+            geom.origin[0] + geom.y_axis[0],
+            geom.origin[1] + geom.y_axis[1],
+        ];
+        assert!((bottom[0] + 1.0).abs() < 1e-4);
+        assert!((bottom[1] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn unsupported_layouts_and_provider_errors_become_placeholders() {
+        let mut project = Project::new(kerframe_core::CanvasSettings::default());
+        let asset = kerframe_core::online_asset(kerframe_core::Asset::new(
+            AssetId::from("a1"),
+            AssetKind::Image,
+            "img.png",
+            "",
+            kerframe_core::AssetMetadata {
+                width: 100,
+                height: 50,
+                ..kerframe_core::AssetMetadata::default()
+            },
+        ));
+        project.assets.insert(asset.id.clone(), asset);
+        let track = kerframe_core::Track {
+            id: kerframe_core::TrackId::from("t1"),
+            kind: TrackKind::Video,
+            name: "Video".to_owned(),
+            clips: vec![kerframe_core::Clip::new_media(
+                kerframe_core::ClipId::from("c1"),
+                AssetId::from("a1"),
+                0,
+                0,
+                1_000_000,
+            )],
+            mute: false,
+            solo: false,
+        };
+        project.timeline.tracks.push(track);
+
+        let mut provider = FailingProvider;
+        let scene = prepare_scene(&project, 500_000, &mut provider, 1920, 1080, 16_384);
+        assert_eq!(scene.layers.len(), 1);
+        assert!(matches!(scene.layers[0].content, LayerContent::Placeholder));
+        assert!((scene.layers[0].geometry.quad_size[0] - 1920.0).abs() < 1e-3);
+        // Decode time measurement includes the failing provider call.
+        assert!(scene.decode_time <= Duration::from_secs(5));
+    }
+
+    struct SlowProvider {
+        delay: Duration,
+    }
+
+    impl FrameProvider for SlowProvider {
+        fn frame(&mut self, _request: &FrameRequest<'_>) -> Result<DecodedFrame, MediaError> {
+            std::thread::sleep(self.delay);
+            Err(MediaError::Decode("slow failure".to_owned()))
+        }
+    }
+
+    #[test]
+    fn decode_time_measures_actual_provider_elapsed_time() {
+        let mut project = Project::new(kerframe_core::CanvasSettings::default());
+        let asset = kerframe_core::online_asset(kerframe_core::Asset::new(
+            AssetId::from("a1"),
+            AssetKind::Image,
+            "img.png",
+            "",
+            kerframe_core::AssetMetadata {
+                width: 100,
+                height: 50,
+                ..kerframe_core::AssetMetadata::default()
+            },
+        ));
+        project.assets.insert(asset.id.clone(), asset);
+        project.timeline.tracks.push(kerframe_core::Track {
+            id: kerframe_core::TrackId::from("t1"),
+            kind: TrackKind::Video,
+            name: "Video".to_owned(),
+            clips: vec![kerframe_core::Clip::new_media(
+                kerframe_core::ClipId::from("c1"),
+                AssetId::from("a1"),
+                0,
+                0,
+                1_000_000,
+            )],
+            mute: false,
+            solo: false,
+        });
+        let mut provider = SlowProvider {
+            delay: Duration::from_millis(8),
+        };
+        let outer_started = Instant::now();
+        let scene = prepare_scene(&project, 0, &mut provider, 320, 180, 16_384);
+        let outer_elapsed = outer_started.elapsed();
+        assert_eq!(scene.layers.len(), 1);
+        assert!(
+            scene.decode_time >= Duration::from_millis(4),
+            "decode_time {:?} must reflect the 8ms provider delay",
+            scene.decode_time
+        );
+        assert!(
+            scene.decode_time <= outer_elapsed,
+            "decode_time {:?} cannot exceed outer elapsed {:?}",
+            scene.decode_time,
+            outer_elapsed
+        );
+    }
+
+    #[test]
+    fn rotation_normalization_and_dimension_swap() {
+        assert_eq!(rotation_quarters(0), 0);
+        assert_eq!(rotation_quarters(90), 1);
+        assert_eq!(rotation_quarters(180), 2);
+        assert_eq!(rotation_quarters(270), 3);
+        assert_eq!(rotation_quarters(-90), 3);
+        assert_eq!(rotation_quarters(450), 1);
+        assert_eq!(rotation_quarters(360), 0);
+        assert_eq!(displayed_dimensions(160, 90, 1), (90, 160));
+        assert_eq!(displayed_dimensions(160, 90, 2), (160, 90));
+        assert_eq!(displayed_dimensions(160, 90, 3), (90, 160));
+    }
+}
