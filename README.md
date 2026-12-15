@@ -1,51 +1,70 @@
 # Kerframe
 
-**Kerframe** — нативный кроссплатформенный видеоредактор (NLE) на Rust, спроектированный одновременно для человека (GUI) и ИИ-агента (MCP) на едином таймлайне. Ориентир по интерфейсу и отзывчивости — Zed Editor: строгий интерфейс, максимальная отзывчивость и полная прозрачность стека рендера.
+Kerframe — быстрый открытый видеоредактор (NLE) на Rust для повседневного монтажа: YouTube-роликов, геймплея, стримов и коротких вертикальных видео. Нативный GPU-рендер на `wgpu`, единый таймлайн для человека и ИИ-агента (MCP), без тяжёлого запуска и платных ограничений. Ориентир по отзывчивости — Zed Editor: строгий интерфейс, прозрачная телеметрия и мгновенная реакция на действия.
 
-> **Статус:** Фаза 1 (фундамент и headless-рендер) завершена: `kerframe-core`, `kerframe-media`, `kerframe-render` и `kerframe-cli` (`render`, `probe`, `encoders`) реализованы и покрыты тестами. GUI, аудио-движок и MCP-мост относятся к следующим фазам.
+## Платформы
 
-## Ключевые свойства
+Кроссплатформенный NLE под современные потребительские ПК и ноутбуки с аппаратным GPU: Windows (DX12/Vulkan), macOS (Metal), Linux (Vulkan), с software-fallback (WARP/llvmpipe) для совместимости и CI. Один процесс = один проект; несколько проектов открываются независимыми экземплярами.
 
-- **Единое пространство человек + агент:** все правки — и из UI, и из MCP — проходят через атомарные транзакции `ProjectEngine::apply(Transaction)` с общим `Undo/Redo`.
-- **100% WYSIWYG:** превью, экспорт и MCP-инструмент `render_frame` используют один и тот же GPU-композитор `kerframe-render::Compositor`.
-- **Нативный стек:** Rust (Edition 2024), `iced` + `iced_wgpu`, `wgpu` + WGSL (WESL-компоновка — с Фазы 4), `rsmpeg`/FFmpeg, `cpal` + `rtrb` + `rubato` (+ pitch-preserved stretch в Фазе 4), `rmcp`. Без Electron, WebView и JavaScript.
-- **Дизайн-система:** `Shadcn Zinc` по умолчанию, data-driven темы через JSON (`ThemeTokens`), нейтральная подложка плеера (`lock_viewport_neutral`), HUD с телеметрией рендера.
-- **Один процесс = один проект:** несколько проектов открываются независимыми экземплярами `kerframe`.
+## Статус
+
+| Что работает сейчас | Что в разработке |
+| :--- | :--- |
+| Ядро проекта `kerframe-core`: `Project`, таймлайн, `Animated<T>`, транзакции, `Undo/Redo`, `.kerframe.json` | Аудио-движок, прямой экспорт через `rsmpeg` без `ffmpeg` CLI, VFR PTS-маппинг |
+| `kerframe-media`: probe, декодер видео/аудио, `.peaks`, автодетект энкодеров | GUI-редактор на `iced`: таймлайн, плеер, инспектор, темы, HUD |
+| `kerframe-render`: GPU-композитор `wgpu`, WGSL-шейдеры, color pipeline, экспорт NV12/10-bit | Эффекты, цветокоррекция/LUT, маски, переходы, кейфреймы, субтитры |
+| `kerframe-cli`: подкоманды `render`, `probe`, `encoders` | Live MCP и headless MCP для ИИ-агентов (Claude Code / Cursor), zero-copy GPU-конвейер |
+
+## Ключевые возможности
+
+- **Общий таймлайн с ИИ-агентом:** человек и агент правят один проект; любое действие агента откатывается одним `Ctrl+Z`.
+- **Быстрый монтаж:** ripple/linked/J-L-cut, мультивыделение, Copy/Paste Attributes, угловые ручки фейдов, Track Lock/Hide, удаление пустот, маркеры, J/K/L shuttle, авто-раскладка многодорожечных OBS-записей.
+- **Удобство для геймеров и YouTube:** 10-bit H.264/HEVC/AV1, вертикальные `9:16` шортсы с режимом `Fill/Cover`, экспорт диапазона In/Out, пресеты `YouTube 1080p60` / `YouTube 4K60` / `Discord 10 MB`, раскладки клавиш Vegas и Premiere/Resolve.
+- **Звук:** быстрый отклик, pitch-preserved time-stretch, micro-fades и кроссфейды, EQ/компрессор/gate/limiter/ducking, живой LUFS-метр в превью, 2-pass нормализация `-14 LUFS` при экспорте, режим моно-микрофона.
+- **Цвет и прозрачность:** линейный `Rgba16Float`-композитинг, точный sRGB/PQ/HLG-пайплайн, HDR→SDR tone mapping, GPU-скопы, `.cube` LUT, маски.
+- **Производительность:** прямой `rsmpeg`-экспорт без pipe-оверхеда, 3-стадийный конвейер `Decode → GPU Composite → Encode + Mux`, zero-copy `VideoToolbox → IOSurface → Metal` / `D3D12VA → DX12` / `Vulkan Video → Vulkan`.
+- **Дизайн-система:** `Shadcn Zinc` по умолчанию, темы JSON (`Catppuccin`, `Tokyo Night`, `Gruvbox` и пользовательские), нейтральная подложка плеера (`lock_viewport_neutral`), HUD с телеметрией.
+
+## Quick Start
+
+Требования: Rust (Edition 2024, stable), FFmpeg **8.x** shared libraries + dev-заголовки (FFmpeg 9.x не поддерживается).
+
+**macOS (Homebrew):**
+```bash
+brew install ffmpeg@8
+make test          # Makefile сам подхватывает keg-only ffmpeg@8
+```
+
+**Windows x64 (PowerShell):**
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\setup-ffmpeg-win.ps1
+cargo test --workspace
+```
+
+**Linux:** установите FFmpeg 8.x и dev-пакеты через пакетный менеджер/сборку из исходников (нужны `pkg-config` и заголовки FFmpeg 8.x), затем:
+```bash
+cargo test --workspace
+```
+
+**CLI уже сегодня:**
+```bash
+cargo run -p kerframe-cli -- encoders
+cargo run -p kerframe-cli -- probe clip.mp4
+cargo run -p kerframe-cli -- render project.kerframe.json out.mp4 --encoder libopenh264
+```
 
 ## Документация
 
 | Документ | Содержание |
 | :--- | :--- |
-| [`AGENTS.md`](AGENTS.md) | Корневая карта проекта: DAG крейтов, Non-Goals, инварианты, команды проверки |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Видение, стек, структура workspace и технические контракты (wgpu, FFmpeg, координаты, цвет, потоки, версионирование) |
-| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | Модель данных `kerframe-core`, `.kerframe.json`, `EditCommand`, `Transaction`, `Undo/Redo` |
-| [`docs/MEDIA_AND_RENDER.md`](docs/MEDIA_AND_RENDER.md) | Декодер, прокси, `wgpu`-композитор и шейдеры, экспорт, аудио-движок |
-| [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | `Shadcn Zinc`, `ThemeTokens`, компоновка окна, темизация, HUD телеметрии |
-| [`docs/MCP_SPEC.md`](docs/MCP_SPEC.md) | Транспорт и инструменты MCP-моста для ИИ-агентов |
-| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Поэтапный план работ и Definition of Done |
-
-`CLAUDE.md` — символическая ссылка на `AGENTS.md` для Claude Code.
-
-## Целевые платформы
-
-- **Приоритет 1:** Windows 10/11 (x86_64), GPU NVIDIA / AMD / Intel, `DX12` / `Vulkan`.
-- **Приоритет 2:** macOS (`Metal`) и Linux (`Vulkan`).
-- **Fallback:** программный рендеринг (`wgpu` software adapter) и software-кодеки LGPL-сборки (`libopenh264`/`libsvtav1`); `libx264`/`libx265` в официальные бинарные релизы не входят (допустимы только в локальной GPLv3-сборке FFmpeg).
-
-## Дорожная карта
-
-1. **Фаза 1 (завершена):** фундамент и headless-рендер (`kerframe-core` + `kerframe-media` + `kerframe-render`, видео-экспорт через pipe в `ffmpeg`; аудио-микс подключается в Фазе 2).
-2. **Мини-шаг 1.5:** `Arc<DecodedFrame>`/`FramePayload`, кросс-платформенная валидация `kerframe-render` на DX12/Vulkan/Metal и расширение `ExportConfig` (In/Out, аудиокодек, пресеты).
-3. **Фаза 2:** аудио-движок с выходным ресемплером и reconnect `cpal`, micro-fades/кроссфейды, EQ/компрессор/gate/limiter, ducking, живой LUFS-метр в превью и 2-pass `-14 LUFS` в экспорте; прямой `rsmpeg`-энкодер/муксер без двойного pipe, развязанный 3-стадийный конвейер экспорта и VFR PTS-маппинг.
-4. **Фаза 3:** быстрый GUI-редактор на `iced` (двухслойный `Canvas`, атомарный playhead), on-canvas gizmos и Fill/Cover, мультивыделение/Copy-Paste Attributes/угловые фейды/Track Lock-Hide/Ripple Delete Gap, авто-раскладка многодорожечных OBS-записей, ripple/linked/J-L-cut, маркеры, J/K/L shuttle, пресеты раскладок клавиш, Async Decode Scheduler с Cut Lookahead/latest-wins, инспектор/Command Palette/HUD, экспорт и auto-save/crash recovery.
-5. **Фаза 4:** оптимизация трафика VRAM (кэш YUV-плоскостей, direct YUV sampling, адаптивный VRAM-бюджет, single-pass экспорт), эффекты и кейфреймы, цветокоррекция/LUT, HDR→SDR tone mapping, GPU-скопы, маски, переходы, adjustment layers/compound clips, speed ramp/reverse/freeze + pitch-preserved stretch, субтитры, All-Intra прокси и пакет тем.
-6. **Фаза 5:** Live MCP-мост для совместного монтажа человека и агента (включая маркеры и новые команды монтажа).
-7. **Фаза 6:** полировка, headless MCP, zero-copy GPU-resident рендер (`VideoToolbox → IOSurface → Metal`, `D3D12VA → DX12`, `Vulkan Video → Vulkan` и прямой `rsmpeg`-энкодер), prefetch/GOP-кэш, WESL shader fusion, фоновый рендер-кэш и релиз v1.0.
-
-Подробности и чеклисты — в [`docs/ROADMAP.md`](docs/ROADMAP.md).
+| [`AGENTS.md`](AGENTS.md) | Корневая карта: DAG крейтов, Non-Goals, инварианты, гейты |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Границы системы, потоки, владение, координаты, цвет, лицензия |
+| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | Модель данных, `.kerframe.json`, команды, транзакции |
+| [`docs/MEDIA_AND_RENDER.md`](docs/MEDIA_AND_RENDER.md) | Декодер, шейдеры, экспорт, аудио, диагностика и устойчивость FFI |
+| [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | `Shadcn Zinc`, темы, раскладка UI, HUD и окно экспорта |
+| [`docs/MCP_SPEC.md`](docs/MCP_SPEC.md) | MCP-транспорт, `McpHost` и инструменты |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Фазы, чеклисты и Definition of Done |
 
 ## Лицензия
 
-Исходный код и документация Kerframe распространяются по лицензии **MIT** — полный текст в [`LICENSE`](LICENSE).
-
-Официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (`libopenh264`/`libsvtav1`, без `libx264`/`libx265`). GPLv3-сборка FFmpeg с `libx264`/`libx265` в официальные релизы не включается. Подробности — в [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (раздел 5.2). Уведомления сторонних компонентов (шрифты `Geist`/`Inter`/`JetBrains Mono` под SIL OFL 1.1, LGPL FFmpeg и др.) включаются в `THIRD_PARTY_LICENSES` релизного архива.
+Исходный код и документация распространяются по лицензии **MIT** (`LICENSE`). Официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (`libopenh264`/`libsvtav1`, без `libx264`/`libx265`); GPLv3-сборка FFmpeg в официальные релизы не включается. Уведомления сторонних компонентов (шрифты `Geist`/`Inter`/`JetBrains Mono` под SIL OFL 1.1, LGPL FFmpeg и др.) входят в `THIRD_PARTY_LICENSES` релизного архива. Подробности — в [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 5.2.

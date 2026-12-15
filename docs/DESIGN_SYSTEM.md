@@ -1,85 +1,50 @@
-# Kerframe — Дизайн-система, темизация и HUD телеметрии (`kerframe-ui` на Iced)
+# Kerframe — Дизайн-система, UI и HUD (`kerframe-ui`)
 
-> Профильный документ к [`AGENTS.md`](../AGENTS.md). Читать перед работой над `kerframe-ui`: плеером, таймлайном, инспектором, Command Palette, темами и HUD телеметрии.
->
-> Инвариант **Zero Hardcoded UI Styles** и `lock_viewport_neutral` обязательны для любого виджета и любого `Canvas`.
+> Профильный документ к [`AGENTS.md`](../AGENTS.md). Читать перед работой над `kerframe-ui`: плеером, таймлайном, инспектором, темами, HUD и окном экспорта. Инвариант **Zero Hardcoded UI Styles** и `lock_viewport_neutral` обязательны для любого виджета и `Canvas`.
 
 ---
 
-## 1. Дизайн-система и визуальный язык (`Kerframe / Shadcn Zinc`)
+## 1. Визуальный язык (`Kerframe / Shadcn Zinc`)
 
-Визуальный стиль Kerframe строится вокруг эстетики **`shadcn/ui` + Zed Editor**: строгая геометрия, высокая информационная плотность без визуальной перегрузки, контрастные `1px` границы вместо декоративных теней и градиентов.
+Стиль: `shadcn/ui` + Zed Editor — строгая геометрия, высокая плотность, контрастные `1px` границы, без декоративных теней и градиентов.
 
-### Иерархия поверхностей (Default: `Shadcn Zinc`)
-
-- Фон окна (`bg_base`): `#09090b`.
-- Рабочие панели (`bg_panel`): `#111113`.
-- Приподнятые поверхности — поля ввода, кнопки, карточки, клипы (`bg_surface`): `#18181b`.
-- Hover / активный фон строки (`bg_hover`): `#27272a`.
-- Границы: `1px solid #27272a` (`border_subtle`) и `#3f3f46` (`border_strong` для фокуса/выделения).
-- **Никаких drop-shadow и градиентных заливок в базовой теме.**
-
-### Акцентная политика
-
-- Основной акцент (`accent`): нейтральный белый `#fafafa` (текст на нём `#09090b`) — для активных кнопок (`Export`, активные переключатели).
-- Сигнальный красный (`danger` / `playhead`): `#ef4444` — исключительно для playhead, деструктивных действий и индикации активного рендера/ошибок.
-- Цвета клипов на таймлайне — строго приглушённые (desaturated), чтобы не сбивать восприятие цвета в плеере при цветокоррекции.
-
-### Геометрия и плотность
-
-- Скругления: `4px` (`radius_sm`) для кнопок, полей ввода, меток и клипов; `6px` (`radius_md`) для модальных окон, выпадающих меню и Command Palette.
-- Разделение зон: панели стыкуются через строгий `1px` разделитель (`panel_gap: 1.0`), без широких декоративных отступов.
-
-### Типографика
-
-- Основной UI-шрифт: `Geist` (fallback: `Inter`), базовые размеры:
-  - `11px` — HUD, линейка времени, микро-лейблы;
-  - `12px` — инспектор, списки;
-  - `13px` — кнопки, заголовки панелей.
-- Моноширинный шрифт: `Geist Mono` (fallback: `JetBrains Mono`) с фиксированной шириной цифр (`tabular-nums`) — **обязателен** для таймкода, координат/значений кейфреймов, таблицы параметров и строки HUD телеметрии, чтобы разряды цифр не смещались при воспроизведении и скраббинге.
-- Шрифты встраиваются в бинарник из `assets/fonts/`.
-
-### Ненавязчивая индикация ИИ-агента (`EditSource::Agent`)
-
-- Клипы, изменённые последней транзакцией агента, получают тонкую пунктирную обводку (`1px dashed`, цвет `agent_highlight`) до следующего ручного действия человека.
-- В списке истории `Undo/Redo` каждая запись маркируется компактной моноширинной меткой `[UI]` или `[MCP]`.
-- В правом краю статус-бара отображается живой статус моста (`MCP :9420 ●`).
+- **Поверхности по умолчанию:** `bg_base #09090b`, `bg_panel #111113`, `bg_surface #18181b`, `bg_hover #27272a`, границы `border_subtle #27272a` / `border_strong #3f3f46`.
+- **Акценты:** `accent #fafafa` (текст на нём `#09090b`) для активных кнопок; `danger`/`playhead #ef4444` только для playhead, деструктивных действий и ошибок; цвета клипов приглушённые, чтобы не влиять на восприятие цвета в плеере.
+- **Геометрия:** `radius_sm = 4px` (кнопки, поля, клипы), `radius_md = 6px` (модальные окна, меню, Command Palette), разделители `panel_gap = 1.0px`.
+- **Типографика:** `Geist` / `Geist Mono` (fallback `Inter` / `JetBrains Mono`), встроенные из `assets/fonts/`; размеры `11px` (HUD, линейка), `12px` (инспектор, списки), `13px` (кнопки, заголовки). Таймкод, координаты, параметры и HUD — `Geist Mono` с `tabular-nums`.
+- **Индикация агента:** клипы последней транзакции `EditSource::Agent` получают `1px dashed` цвет `nle.agent_highlight` до следующего ручного действия; в истории `Undo/Redo` метки `[UI]`/`[MCP]`; в статус-баре живой статус моста (`MCP :9420 ●`).
 
 ---
 
-## 2. Компоновка окна и IDE-навигация
+## 2. Компоновка окна и производительность UI
 
-- **Верхняя панель (Toolbar, 36–40px):** имя проекта, сегментированные переключатели соотношения сторон (`16:9 | 9:16 | 1:1 | Custom`) и разрешения превью (`Full | 1/2 | 1/4 | 1/8`), тумблер `Proxy`, кнопки `Undo/Redo`, `Export`, `Settings` и кнопка вызова `Ctrl+K`. Индикатор автосохранения/восстановления сессии (Фаза 3) с явным статусом `Saved / Unsaved / Recovered`.
-- **Центр (Плеер / Viewport):** `iced::widget::Shader` (zero-copy текстура из `kerframe-render`), поверх — интерактивный оверлей (рамка трансформации, кроп-ручки, безопасные зоны/сетка, а в Фазе 4 — ручки масок Rect/Ellipse с feather/invert). В Фазе 3 (задача 3.7) оверлей становится полноценными **on-canvas gizmos**: изображение/вебкамеру можно таскать, масштабировать, крутить и кропать мышью прямо на видео, плюс доступен переключатель посадки **`Fill / Cover`** помимо `Contain` («Заполнить кадр» для 16:9 → 9:16). Под плеером — компактный транспорт (`Play/Pause`, шаг ±1 кадр, моноширинный таймкод, зум вьюпорта, индикатор скорости J/K/L shuttle `2×/4×/8×`). Подложка вьюпорта управляется настройкой `lock_viewport_neutral` (см. 3) и токеном `nle.viewport_bg`.
-- **Правая панель (Инспектор):** свойства выбранного клипа/слоя (трансформ, кроп, скругление, тень, эффекты, маски, переходы, аудио) + управление кейфреймами. В Фазе 3 добавляются блоки аудио-цепочки: EQ (3 полосы), компрессор, noise gate, peak limiter, **живой LUFS-метр** (Momentary / Short-term / Integrated), ручной Master Gain, True Peak Limiter, режим time-stretch (`Varispeed | PitchPreserved`; `PitchPreserved` — Фаза 4, задача 4.10), ducking и индикатор уровня/громкости; в Фазе 4 — параметры Color Grade/LUT, tone mapping, GPU-скопы (`RGB Histogram` / `Waveform`) и Speed Ramp. Числовые поля поддерживают drag-to-scrub (перетаскивание значения мышью прямо по полю) и прямой ввод с клавиатуры, цифры — моноширинные `tabular-nums`.
-- **Нижняя панель (Таймлайн):** кастомный виджет на `iced::widget::Canvas` (двухслойный, см. 2.1) — многодорожечный таймлайн с зумом, скраббингом, привязкой (snapping к краям клипов, ключевым кадрам и маркерам), разрезкой (`Razor`), отображением waveform, полосок субтитров, маркеров, переходов и ripple-сдвигов. В Фазе 3 добавляются: мультивыделение (marquee/box select, `Shift`/`Ctrl`-клик) с групповыми операциями одной транзакцией, Copy/Paste Attributes, угловые ручки фейдов прямо на клипе (Vegas-style video fade через `video_fade_in_us`/`video_fade_out_us` и audio fade через `AudioParams.fade_*`, без изменения кейфреймов `opacity`), Track Lock/Hide и ресайз высоты дорожек (высота — UI-состояние сессии, вне `Project`/`Undo/Redo`), Ripple Delete Gap, linked-подсветка связанных A/V-клипов, J/L-cut перетаскиванием края аудио с модификатором, ripple-edit/delete с предпросмотром сдвига, маркеры на линейке с подписями/цветом, J/K/L shuttle; в Фазе 4 — handles переходов, adjustment layer/compound clip (раскрытие/сворачивание), speed ramp-редактор. Все цвета и метрики читаются из `ThemeTokens` (секция `nle` и `metrics`).
-- **Левая панель:** медиа-пул (ассеты проекта) и вкладка/секция фоновых задач (генерация All-Intra прокси, `.peaks`, статус рендера). При перетаскивании многодорожечной OBS-записи (3–4 аудиопотока) в Фазе 3 предлагается/выполняется авто-раскладка видео и связанных аудиодорожек (задача 3.8).
-- **Command Palette (`Ctrl+K` / `Cmd+K`):** модальное окно в стиле Zed / VS Code с fuzzy-поиском по всем действиям: операции монтажа (включая Ripple Delete, Ripple Delete Gap, multi-select/Copy-Paste Attributes, Track Lock/Hide, link/unlink, J/L-cut, добавление маркеров), добавление эффектов/масок/переходов/audio FX, переключение тем (`Theme: Switch Theme`), переключение пресетов превью/прокси, запуск экспорта и открытие настроек.
-- **Раскладки клавиш (Фаза 3, задача 3.10):** `settings.json` хранит пресет `Premiere/Resolve` (`C` — Razor, `V` — Select) или `Vegas` (`S` — Split прямо под курсором) с возможностью пользовательских переопределений; переключение доступно из `Settings`/Command Palette.
+### 2.1. Панели
 
-### 2.1. Производительность UI (`iced 0.14`)
+- **Toolbar (36–40px):** имя проекта, переключатели соотношения сторон (`16:9 | 9:16 | 1:1 | Custom`) и разрешения превью (`Full | 1/2 | 1/4 | 1/8`), тумблер `Proxy`, `Undo/Redo`, `Export`, `Settings`, кнопка Command Palette; индикатор автосохранения `Saved / Unsaved / Recovered`.
+- **Плеер (центр):** `iced::widget::Shader` с zero-copy текстурой из `kerframe-render`; поверх — интерактивный оверлей: рамка трансформации, кроп-ручки, безопасные зоны/сетка, on-canvas gizmos (перемещение/масштаб/поворот/кроп мышью), переключатель `Contain | Cover` («Заполнить кадр»), в перспективе ручки масок Rect/Ellipse. Под плеером — транспорт (`Play/Pause`, шаг ±1 кадр, таймкод, зум вьюпорта, скорость J/K/L `2×/4×/8×`). Подложка — `lock_viewport_neutral` / `nle.viewport_bg`.
+- **Инспектор (справа):** свойства выбранного клипа/слоя (трансформ, fit, кроп, скругление, тень, эффекты, маски, переходы, аудио), редактор кейфреймов, drag-to-scrub поля с прямым вводом и `tabular-nums`. Аудио-блок: EQ (3 полосы), компрессор, noise gate, peak limiter, каналы (`Stereo | MonoMix | LeftOnly | RightOnly`), живой LUFS-метр (Momentary / Short-term / Integrated), ручной Master Gain, True Peak Limiter, stretch mode (`Varispeed | PitchPreserved`), ducking; в перспективе — Color Grade/LUT, tone mapping, GPU-скопы (`RGB Histogram` / `Waveform`) и Speed Ramp.
+- **Таймлайн (снизу):** `iced::widget::Canvas` с зумом, скраббингом, snapping (клипы, ключевые кадры, маркеры), Razor/Split, waveform, полосками субтитров, маркерами, переходами и ripple-сдвигами. Возможности: мультивыделение (marquee/box select, `Shift`/`Ctrl`-клик) с групповыми операциями одной транзакцией; Copy/Paste Attributes; угловые ручки фейдов прямо на клипе (видео — `video_fade_in_us`/`video_fade_out_us`, аудио — `AudioParams.fade_*`, без изменения кейфреймов `opacity`); Track Lock/Hide и ресайз высоты дорожек (высота — UI-состояние сессии вне `Project`/`Undo/Redo`); Ripple Delete Gap; linked-подсветка A/V; J/L-cut; ripple-edit/delete с предпросмотром; J/K/L shuttle; в перспективе handles переходов, adjustment/compound clip, speed ramp-редактор.
+- **Левая панель:** медиа-пул и фоновые задачи (All-Intra прокси, `.peaks`, статус рендера). При перетаскивании многодорожечной OBS-записи (3–4 аудиопотока) выполняется авто-раскладка: видео на видеодорожку, аудиопотоки (Игра/Микрофон/Discord) — на отдельные связанные аудиодорожки через `AudioParams.stream_index`, одной транзакцией.
+- **Command Palette (`Ctrl+K` / `Cmd+K`):** fuzzy-поиск по действиям монтажа (включая Ripple Delete, Ripple Delete Gap, Copy/Paste Attributes, Track Lock/Hide, link/unlink, J/L-cut, маркеры), эффектам/маскам/переходам/audio FX, темам, пресетам превью/прокси, раскладкам клавиш, экспорту, настройкам и `Export Diagnostic Bundle`.
+- **Раскладки клавиш:** `settings.json` хранит пресет `Premiere/Resolve` (`C` — Razor, `V` — Select) или `Vegas` (`S` — Split под курсором) с пользовательскими переопределениями; переключение через `Settings`/Command Palette.
 
-- **Двухслойный `Canvas` таймлайна (Фаза 3, задача 3.3):** статичный кэш-слой (клипы, волны, линейка) перерисовывается только при смене `revision`, зума, скролла или темы; лёгкий оверлей рисует только вертикальную линию playhead. Это исключает пересчёт геометрии всего таймлайна на каждый кадр воспроизведения.
-- **Атомарные обновления вместо пересборки дерева:** во время воспроизведения playhead (`Arc<AtomicI64>` `playhead_us`), таймкод/HUD и VU-метры читают атомарные значения напрямую в своих виджетах; `Message::Tick` на 60–120 Гц не пересобирает всё `App::update`-дерево и layout инспектора/медиапула.
-- **Плеер и загрузка текстур:** `iced_wgpu` даёт `Device`/`Queue` только внутри `Primitive::prepare()`; для превью используются прокси/уменьшенный кадр, если zero-copy недоступен, а загрузка текстур не блокирует UI-поток. Один и тот же `FrameKey` (например, 30 FPS видео на 120 Гц мониторе) не перезаливается повторно; `LayerFrameCache` не сбрасывается при простом движении мыши/UI-взаимодействиях (смена темы очищает кэш `Canvas`/оверлеев, но не VRAM-кэш кадров).
+### 2.2. Производительность UI (`iced 0.14`)
+
+- **Двухслойный `Canvas`:** статичный кэш-слой (клипы, волны, линейка) перерисовывается только при смене `revision`, зума, скролла или темы; лёгкий оверлей рисует только линию playhead.
+- **Атомарные обновления:** во время воспроизведения `playhead_us` (`Arc<AtomicI64>`), таймкод/HUD и VU-метры читают атомарные значения в своих виджетах; `Message::Tick` на 60–120 Гц не пересобирает всё дерево `App::update` и layout инспектора/медиапула.
+- **Плеер:** `iced_wgpu` даёт `Device`/`Queue` только внутри `Primitive::prepare()`; для превью используются прокси/уменьшенный кадр, загрузка текстур не блокирует UI. Один и тот же `FrameKey` (например, 30 FPS видео на 120 Гц) не перезаливается повторно; `LayerFrameCache` не сбрасывается при движении мыши/UI-взаимодействиях (смена темы очищает кэш `Canvas`/оверлеев, но не VRAM-кэш кадров).
+- **Transient Preview:** во время drag (gizmos, ползунки, перемещение клипов) UI и превью используют легковесный `PreviewOverride` без вызовов `ProjectEngine::apply` на каждый `MouseMove`; на `MouseUp` коммитится одна транзакция, на `Escape` изменения отбрасываются (`CORE_SCHEMA.md` 4.2).
 
 ---
 
-## 3. Архитектура тем и кастомизация (Zed / VS Code Style)
+## 3. Темы и токены
 
-Несмотря на строгий `Shadcn Zinc` по умолчанию, вся система стилей `kerframe-ui` строится как **data-driven движок тем**, позволяющий мгновенно менять палитру и геометрию UI без перекомпиляции.
+### Инвариант `lock_viewport_neutral`
 
-### Ключевой цветовой инвариант NLE
+- Настройка `"lock_viewport_neutral": true` живёт только в `settings.json` (по умолчанию `true`) и не входит в схему темы; одноимённое поле в файле темы игнорируется.
+- При `true` эффективная подложка плеера принудительно `#050505` даже в светлых/насыщенных темах; при `false` используется `nle.viewport_bg` активной темы (с учётом overrides).
 
-- **`lock_viewport_neutral` — настройка, а не токен темы:** ключ `"lock_viewport_neutral": true` живёт **исключительно в `settings.json`** (значение по умолчанию — `true`) и **не входит в схему файла темы**. Если сторонняя тема содержит одноимённое поле, оно игнорируется и не может отключить инвариант.
-- **Поведение:** при `lock_viewport_neutral: true` эффективная подложка вокруг холста видеоплеера (`viewport_bg`) принудительно равна нейтрально-тёмному **`#050505`** даже при активации светлых или насыщенных цветных тем (`Catppuccin Latte`, `Gruvbox Light` и т.п.) и независимо от `nle.viewport_bg` активной темы. Это предотвращает искажение восприятия экспозиции и баланса белого из-за симультанного контраста.
-- **Отключение:** пользователь может явно выставить `"lock_viewport_neutral": false` только в `settings.json`; тогда эффективным цветом подложки становится `nle.viewport_bg` активной темы (с учётом overrides из `settings.json`).
-
-### Семантическая схема темы (`ThemeTokens`)
-
-Тема разделяется на три независимых слоя: `ui` (стандартные элементы интерфейса), `metrics` (геометрия и плотность) и `nle` (доменные цвета таймлайна и монтажа). Поле `lock_viewport_neutral` в файл темы не входит.
-
-Эталонная тема по умолчанию (`assets/themes/shadcn-zinc.json`):
+### Тема по умолчанию (`ThemeTokens`, `assets/themes/shadcn-zinc.json`)
 
 ```json
 {
@@ -88,110 +53,58 @@
   "name": "Shadcn Zinc",
   "appearance": "dark",
   "ui": {
-    "bg_base": "#09090b",
-    "bg_panel": "#111113",
-    "bg_surface": "#18181b",
-    "bg_hover": "#27272a",
-    "border_subtle": "#27272a",
-    "border_strong": "#3f3f46",
-    "text_primary": "#fafafa",
-    "text_secondary": "#a1a1aa",
-    "text_muted": "#71717a",
-    "accent": "#fafafa",
-    "accent_foreground": "#09090b",
-    "danger": "#ef4444",
-    "warning": "#eab308",
-    "success": "#22c55e"
+    "bg_base": "#09090b", "bg_panel": "#111113", "bg_surface": "#18181b", "bg_hover": "#27272a",
+    "border_subtle": "#27272a", "border_strong": "#3f3f46",
+    "text_primary": "#fafafa", "text_secondary": "#a1a1aa", "text_muted": "#71717a",
+    "accent": "#fafafa", "accent_foreground": "#09090b",
+    "danger": "#ef4444", "warning": "#eab308", "success": "#22c55e"
   },
-  "metrics": {
-    "radius_sm": 4.0,
-    "radius_md": 6.0,
-    "border_width": 1.0,
-    "panel_gap": 1.0,
-    "ui_scale": 1.0
-  },
+  "metrics": { "radius_sm": 4.0, "radius_md": 6.0, "border_width": 1.0, "panel_gap": 1.0, "ui_scale": 1.0 },
   "nle": {
-    "viewport_bg": "#050505",
-    "playhead": "#ef4444",
-    "selection_ring": "#fafafa",
-    "snap_guide": "#eab308",
-    "ruler_text": "#71717a",
-    "ruler_tick": "#27272a",
-    "clip_video_bg": "#1e293b",
-    "clip_video_border": "#334155",
-    "clip_audio_bg": "#142e25",
-    "clip_audio_border": "#1f4d3d",
-    "clip_text_bg": "#2e241b",
-    "clip_text_border": "#4f3c2b",
-    "waveform_fill": "#4ade80",
-    "keyframe_diamond": "#fbbf24",
-    "agent_highlight": "#818cf8"
+    "viewport_bg": "#050505", "playhead": "#ef4444", "selection_ring": "#fafafa", "snap_guide": "#eab308",
+    "ruler_text": "#71717a", "ruler_tick": "#27272a",
+    "clip_video_bg": "#1e293b", "clip_video_border": "#334155",
+    "clip_audio_bg": "#142e25", "clip_audio_border": "#1f4d3d",
+    "clip_text_bg": "#2e241b", "clip_text_border": "#4f3c2b",
+    "waveform_fill": "#4ade80", "keyframe_diamond": "#fbbf24", "agent_highlight": "#818cf8"
   }
 }
 ```
 
-### Встроенные пресеты, пользовательские темы и overrides
-
-1. **Встроенные темы (встроены в бинарник через `include_str!`):**
-   - `Shadcn Zinc` *(default)* — строгий серо-чёрный минимализм;
-   - `Shadcn OLED` — истинно чёрный `#050505` для OLED-экранов;
-   - `Catppuccin Mocha` — популярная мягкая тёмная палитра;
-   - `Catppuccin Latte` — светлая тема (с нейтральным вьюпортом по умолчанию);
-   - `Tokyo Night` — холодная тёмно-синяя IDE-палитра;
-   - `Gruvbox Dark` — тёплая ретро-контрастная палитра.
-2. **Пользовательские темы:** при старте приложение сканирует директорию тем (`~/.config/kerframe/themes/*.json` на Linux/macOS, `%APPDATA%\kerframe\themes\*.json` на Windows) и добавляет валидные файлы в список выбора тем. Некорректный JSON не приводит к аварийному завершению приложения: предупреждение записывается в диагностический журнал.
-3. **Пользовательские переопределения (`settings.json`):** файл лежит в конфиг-директории Kerframe (`~/.config/kerframe/settings.json` на Linux/macOS, `%APPDATA%\kerframe\settings.json` на Windows). Поверх любой активной темы пользователь может переопределить отдельные токены (например, только `metrics.radius_sm` или `nle.playhead`) без копирования всей темы. В этом же файле хранится `lock_viewport_neutral` (default `true`); в файлах тем этот ключ не является настройкой.
-4. **Live Hot-Reload (опционально):** отслеживание изменений в директории `themes/` через `notify` позволяет редактировать JSON темы в редакторе кода и мгновенно видеть обновление в запущенном Kerframe.
-
-### Контракт валидации и отказоустойчивости тем
-
-- В корне темы обязателен `"schema_version": 1`; обязательные секции — `ui`, `metrics`, `nle`, обязательные поля и корректные hex-цвета/числовые диапазоны проверяются при загрузке.
-- `lock_viewport_neutral` не является частью схемы темы: одноимённое поле в файле темы игнорируется при загрузке и не влияет на настройку из `settings.json`.
-- Невалидный JSON, неподдерживаемая версия схемы, отсутствующее поле или некорректный цвет не приводят к аварийному завершению приложения: тема отклоняется, причина записывается в диагностический журнал, активная тема остаётся прежней (при старте используется `Shadcn Zinc` как fallback).
-- Ошибки чтения пользовательских тем и `settings.json` не прерывают запуск и не блокируют UI; при отсутствии `lock_viewport_neutral` в `settings.json` действует `true`.
-
-### Реализация в `kerframe-ui` (`iced` 0.14+)
-
-- **Единый источник правды:** в состоянии `App` хранится `Arc<ThemeTokens>`.
-- **Модуль `kerframe-ui/src/theme/`:**
-  - `tokens.rs` — структуры `ThemeTokens`, `UiColors`, `ThemeMetrics`, `NleColors`, парсинг hex-цветов в `iced::Color` и валидация;
-  - `registry.rs` — загрузка встроенных и пользовательских тем, применение overrides из `settings.json`;
-  - `iced_adapter.rs` — конвертация `ThemeTokens → iced::Theme::custom(...)`.
-- **Модуль `kerframe-ui/src/style/` (компонентный слой `shadcn`):** набор чистых стилевых функций для стандартных виджетов `iced` (`button_primary`, `button_secondary`, `button_ghost`, `button_danger`, `panel_container`, `card_surface`, `input_text`, `input_numeric`, `segmented_item`, `modal_backdrop`, `tooltip_box`), принимающих `&ThemeTokens`.
-- **Синхронизация с `Canvas` таймлайна:** `TimelineProgram::draw()` получает `&ThemeTokens`. При переключении или hot-reload темы вызывается `timeline_cache.clear()` (и очистка кэшей waveform/ruler), чтобы кастомный `Canvas` перерисовался за 1 кадр в новой палитре.
-- **Zero Hardcoded UI Styles:** в `kerframe-ui` запрещено хардкодить RGB/Hex-цвета, радиусы, толщины границ и прочие визуальные константы внутри виджетов, стилевых функций и `Canvas` таймлайна. Любое значение берётся из `ThemeTokens` (секции `ui`, `metrics`, `nle`). Исключений для «временных» цветов нет. Для новых элементов Фаз 3–4 (маркеры, linked-обводка, переходы, adjustment layer, audio FX/gain reduction) семантические токены добавляются в секцию `nle`/`ui` темы и валидируются по тем же правилам; при их введении обновляется эталонная тема `shadcn-zinc.json` и все встроенные пресеты.
-- **Смена темы:** переключение доступно из `Ctrl+K` (`Theme: Switch Theme`) и `Settings`; после смены перерисовываются все панели, инспектор, транспорт, статус-бар и таймлайн, при этом `lock_viewport_neutral` соблюдается для подложки плеера.
+- **Встроенные темы:** `Shadcn Zinc` (default), `Shadcn OLED`, `Catppuccin Mocha/Latte`, `Tokyo Night`, `Gruvbox Dark`.
+- **Пользовательские темы:** `~/.config/kerframe/themes/*.json` (Linux/macOS) или `%APPDATA%\kerframe\themes\*.json` (Windows); невалидный файл отклоняется с записью в лог, активная тема сохраняется.
+- **Overrides:** `settings.json` переопределяет отдельные токены поверх активной темы и хранит `lock_viewport_neutral`; hot-reload темы (`notify`) опционален.
+- **Валидация:** `"schema_version": 1`, обязательные секции `ui`/`metrics`/`nle`, корректные hex-цвета и числовые диапазоны; ошибки не роняют приложение.
+- **Реализация:** `kerframe-ui/src/theme/{tokens,registry,iced_adapter}.rs` (`ThemeTokens → iced::Theme::custom`), `kerframe-ui/src/style/` — чистые стилевые функции (`button_primary`, `button_secondary`, `button_ghost`, `button_danger`, `panel_container`, `card_surface`, `input_text`, `input_numeric`, `segmented_item`, `modal_backdrop`, `tooltip_box`), принимающие `&ThemeTokens`.
+- **Zero Hardcoded UI Styles:** хардкод цветов/радиусов/границ запрещён во всех виджетах и `Canvas`; для новых элементов (маркеры, linked-обводка, переходы, adjustment layer, audio FX/gain reduction) токены добавляются в `ui`/`nle`, валидируются и обновляются во всех встроенных темах. При смене/hot-reload темы `timeline_cache` и кэши waveform/ruler очищаются, чтобы `Canvas` перерисовался за кадр; `lock_viewport_neutral` соблюдается.
 
 ---
 
-## 4. HUD телеметрии и прозрачный экспорт
+## 4. HUD телеметрии, экспорт и обслуживание
 
-### Строка телеметрии
-
-Status Bar в стиле Zed / Neovim, всегда доступна внизу окна:
+### Статус-бар
 
 ```text
-GPU: RTX 3050 Ti (DX12) │ Preview: 50% (960×540) │ Frame: 3.4ms (Dec 1.8 / Comp 1.2 / UI 0.4) │ VRAM: 380/1536 MB │ Audio: 48kHz WASAPI │ MCP :9420 ●
+GPU: <adapter> (DX12) │ Preview: 50% (960×540) │ Frame: 3.4ms (Dec 1.8 / Comp 1.2 / UI 0.4) │ VRAM: 380/1536 MB │ Audio: 48kHz WASAPI │ MCP :9420 ●
 ```
 
-- Значения `GPU`, `Preview`, `Frame`, `VRAM`, `Audio`, `MCP` обновляются из реальной телеметрии (бэкенд `wgpu`, масштаб/размер превью, тайминги стадий, VRAM-кэш, аудио-устройство и частота, статус MCP-моста).
-- Поля таймингов и цифры набираются моноширинным шрифтом (`tabular-nums`), чтобы разряды цифр в строке не смещались.
-- Индикатор `MCP :9420 ●` показывает живой статус моста (фактический порт и состояние); при отключённом/недоступном мосте статус меняется наглядно, без влияния на остальную телеметрию.
+- Значения обновляются из реальной телеметрии: backend/адаптер `wgpu`, масштаб/размер превью, тайминги стадий, VRAM-кэш, аудиоустройство и частота, статус MCP. Тайминги и цифры — моноширинные `tabular-nums`.
+- Индикатор `MCP :<port> ●` показывает фактический порт и состояние; при недоступности моста остальная телеметрия продолжает работать.
 
 ### Окно экспорта
 
-- **Явная схема пайплайна:** `Decode [D3D12VA] → Composite [wgpu DX12 · RGBA16F] → Encode + Mux [hevc_nvenc · rsmpeg]` (macOS: `VideoToolbox → Metal`; Linux: `Vulkan Video → Vulkan`), а для оптимизированного пути Фазы 6 — пометка `zero-copy`/`fallback` и число PCIe-копий. Схема отражает фактически выбранные декодер, GPU-бэкенд и энкодер; с Фазы 2 экспорт идёт через прямой `rsmpeg`-энкодер/муксер в развязанном 3-стадийном конвейере (без двойного pipe).
-- **Ручной тюнинг параметров:** пресеты экспорта (`YouTube 1080p60`, `YouTube 4K60`, `Discord 10 MB` с калькулятором битрейта под 10/25 МБ по длительности), диапазон `In/Out` (`ExportConfig.range`), кодек, Rate Control (`CQP / VBR / CRF`), Preset, Profile, Pixel Format (`yuv420p` / `yuv420p10le`), Color Space (`bt709`), аудиокодек (`AAC` по умолчанию для MP4, `Opus` для MKV/WebM) и битрейт, цель loudness-нормализации (`-14 LUFS` по умолчанию и опция отключения), поле `Extra FFmpeg Args` и кнопка «Скопировать команду». В Фазах 3–4 добавляются: tone mapping оператор (Reinhard/BT.2390/ACES) и GPU-скопы; в превью показывается живой LUFS-метр (Momentary/Short-term/Integrated), ручной Master Gain и True Peak Limiter, а в экспорте — опциональная 2-pass LUFS-нормализация.
-- **Монитор рендера:** текущий FPS, коэффициент скорости (`4.2x`), скользящий ETA, узкое место (`Decode` vs `Composite/GPU` vs `Encode` vs `AudioMix`), статус стадий развязанного конвейера.
-- Все параметры экспорта сериализуемы и используются как `kerframe-render`, так и MCP (`start_export(config)`); отображение прогресса и ошибок не блокирует UI.
-- **Auto-save и recovery (Фаза 3):** периодическое сохранение идёт в фоне атомарной записью; при аварийном завершении следующий запуск показывает диалог `Recover / Discard` для последней восстановительной копии, не перезаписывая исходный `.kerframe.json` без согласия пользователя.
-- **Запуск из GUI:** кнопки `Export` и `Cancel` отправляют `ExportCommand::StartExport(ExportConfig)` и `ExportCommand::CancelExport` в handle `kerframe-cli::ExportService`, переданный в `kerframe-ui` из `kerframe-cli` (`tokio::sync::mpsc`-канал); прогресс и статус приходят событиями `ExportStatus` (см. [`ARCHITECTURE.md`](ARCHITECTURE.md) 4.4 и [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 3.7).
+- **Схема пайплайна:** `Decode [D3D12VA] → Composite [wgpu DX12 · RGBA16F] → Encode + Mux [hevc_nvenc · rsmpeg]` (macOS `VideoToolbox → Metal`, Linux `Vulkan Video → Vulkan`); для zero-copy — пометка `zero-copy`/`fallback` и число PCIe-копий.
+- **Параметры:** пресеты (`YouTube 1080p60`, `YouTube 4K60`, `Discord 10 MB` с калькулятором битрейта под 10/25 МБ по длительности), диапазон `In/Out` (`ExportConfig.range`), кодек, Rate Control (`CQP / VBR / CRF`), encoder preset, Profile, Pixel Format (`nv12`/`p010le` для HW-энкодеров, `yuv420p`/`yuv420p10le` для software), Color Space (`bt709`), аудиокодек (`AAC` по умолчанию для MP4, `Opus` для MKV/WebM) и битрейт, цель loudness-нормализации (`-14 LUFS` по умолчанию, опция отключения), `encoder_options` (пары ключ/значение для `AVDictionary`), кнопка «Скопировать параметры экспорта (JSON)». В превью показываются живой LUFS-метр, Master Gain и True Peak Limiter; при экспорте выполняется опциональная 2-pass LUFS-нормализация.
+- **Монитор рендера:** текущий FPS, скорость (`4.2x`), скользящий ETA, узкое место (`Decode`/`Composite/GPU`/`Encode`/`AudioMix`), статус стадий конвейера.
+- **Запуск из GUI:** кнопки `Export`/`Cancel` отправляют `ExportCommand::StartExport(ExportConfig)`/`CancelExport` в handle `kerframe-cli::ExportService` (`tokio::sync::mpsc`); статус приходит событиями `ExportStatus` (`ARCHITECTURE.md` 4.4, `CORE_SCHEMA.md` 3.7).
+- **Auto-save/recovery:** периодическая фоновая атомарная запись; после аварийного завершения следующий запуск показывает `Recover / Discard`, не перезаписывая `.kerframe.json` без согласия.
+- **Обслуживание:** `Ctrl+K → Export Diagnostic Bundle` собирает `.zip` (banner, последние 2 лога, crash-дамп, активный `ExportConfig`, санитайзнутый `.kerframe.json` без путей пользователя и медиафайлов); CLI-аналог — `kerframe doctor` (`MEDIA_AND_RENDER.md` 4).
 
 ---
 
-## Связанные документы
+## 5. Связанные документы
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — инварианты и техконтракты.
-- [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) — рендер превью, экспорт, телеметрия и аудио.
-- [`MCP_SPEC.md`](MCP_SPEC.md) — статус моста и метки `[MCP]`.
-- [`ROADMAP.md`](ROADMAP.md) — задачи по UI, темам и HUD по фазам.
+- [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) — рендер превью/экспорта, аудио, диагностика.
+- [`MCP_SPEC.md`](MCP_SPEC.md) — статус моста, метки `[MCP]`.
+- [`ROADMAP.md`](ROADMAP.md) — задачи UI, тем и HUD по фазам.
