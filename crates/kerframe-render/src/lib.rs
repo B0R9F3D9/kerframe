@@ -112,8 +112,9 @@
 //!   codes 16..235/16..240 and 64..940/64..960). One compute shader (`shaders/output.wgsl`)
 //!   reads the work texture once per pixel, applies left-sited (`AVCHROMA_LOC_LEFT`) chroma
 //!   filtering, deterministic IGN dithering (+-0.495 code LSB with decorrelated U/V) and packs exact FFmpeg
-//!   rawvideo bytes directly into a dense little-endian storage buffer (workgroup-memory packing with
-//!   no atomics/clear on aligned widths; atomic fallback only for `width % 4 == 2`). A single
+//!   rawvideo bytes directly into a dense little-endian storage buffer (4x2-pixel threads in
+//!   16x4 workgroups with a single f32 SoA halo exchange and one barrier, coalesced u32/vec2
+//!   stores, no atomics/clear on aligned widths; atomic fallback only for `width % 4 == 2`). A single
 //!   `copy_buffer_to_buffer` into a pooled `MAP_READ` staging buffer feeds readback; 10-bit
 //!   codes are exact integers produced on the GPU (no half-float round-trip or CPU
 //!   quantization).

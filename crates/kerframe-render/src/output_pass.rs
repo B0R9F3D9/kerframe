@@ -9,13 +9,15 @@
 //!   64..940 / 64..960, exact integer codes written directly as dense little-endian `u16`
 //!   planes (Y, U, V) with no `Rgba16Float` round-trip or CPU re-quantization.
 //!
-//! The common `width % 4 == 0` YUV path and all RGBA8 outputs use `shaders/output.wgsl`,
-//! which packs pairs through workgroup memory and performs plain coalesced u32 stores with no
-//! atomics and no `clear_buffer`. Only the rare even-width `width % 4 == 2` fallback uses
-//! `shaders/output_atomic.wgsl` (`atomicOr` into a pre-cleared buffer, since 2-byte samples
-//! straddle 32-bit word boundaries). Buffer allocation and copy sizes are rounded up to a
-//! 4-byte multiple for `copy_buffer_to_buffer`; the host truncates the mapped readback to the
-//! exact frame byte length.
+//! The common `width % 4 == 0` YUV path and all RGBA8 outputs use `shaders/output.wgsl`:
+//! RGBA8 uses 32x4 workgroups and `pack4x8unorm`; NV12/10-bit use one 4x2-pixel thread per
+//! 16x4 workgroup, write coalesced 64/128-byte row bursts (64-bit paired stores for 10-bit Y)
+//! with no packing shared memory and exchange the left-sited chroma halo through two flat f32
+//! SoA arrays and a single `workgroupBarrier()`, with no atomics and no `clear_buffer`. Only the rare even-width
+//! `width % 4 == 2` fallback uses `shaders/output_atomic.wgsl` (`atomicOr` into a pre-cleared
+//! buffer, since 2-byte samples straddle 32-bit word boundaries). Buffer allocation and copy
+//! sizes are rounded up to a 4-byte multiple for `copy_buffer_to_buffer`; the host truncates
+//! the mapped readback to the exact frame byte length.
 //!
 //! Readback is a single `copy_buffer_to_buffer` from the dense output buffer into a pooled
 //! `MAP_READ` staging buffer (2-3 buffers circulate through [`StagingPool`]), followed by
@@ -26,11 +28,163 @@
 //! blocking, and only falls back to a submission-scoped `PollType::Wait` with timeout.
 
 use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::RenderError;
-use crate::gpu::{GpuResources, KeepAlive, StagingPool, uniform_buffer};
+use crate::gpu::{GpuResources, KeepAlive, StagingPool};
 use crate::shaders::OutputParams;
+
+/// Maximum idle dense output buffers retained for reuse and cached bind groups.
+const MAX_IDLE_OUTPUT_BUFFERS: usize = 4;
+/// Upper bound for reusing a larger idle slot for a smaller frame; beyond this the slot is
+/// treated as incompatible so a 4K export buffer is not dragged into small preview renders and
+/// small preview buffers cannot starve 4K exports.
+const OUTPUT_BUFFER_REUSE_SLACK_BYTES: u64 = 64 * 1024;
+
+/// One reusable output slot: dense output buffer, its own 64-byte `OutputParams` uniform buffer
+/// (so concurrent in-flight frames never race on shared parameters), and an optional bind group
+/// cached for the current work-texture view.
+struct PooledOutputSlot {
+    output_buffer: wgpu::Buffer,
+    capacity: u64,
+    params_buffer: wgpu::Buffer,
+    last_params: Option<OutputParams>,
+    bind_group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+}
+
+#[derive(Default)]
+struct OutputPassCacheInner {
+    slots: Vec<PooledOutputSlot>,
+    last_work_view: Option<wgpu::TextureView>,
+}
+
+/// Reusable per-device output-pass resources. Each checked-out slot owns its parameter buffer
+/// and bind group; cancelled frames drop the whole slot (no VRAM retained by the cache), while
+/// completed frames return the slot to a bounded FIFO pool.
+#[derive(Default)]
+pub(crate) struct OutputPassCache {
+    inner: Mutex<OutputPassCacheInner>,
+}
+
+fn slot_fits(capacity: u64, needed: u64) -> bool {
+    capacity >= needed
+        && capacity
+            <= needed
+                .saturating_mul(2)
+                .max(OUTPUT_BUFFER_REUSE_SLACK_BYTES)
+}
+
+impl OutputPassCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn acquire_slot(
+        &self,
+        device: &wgpu::Device,
+        work_view: &wgpu::TextureView,
+        min_bytes: u64,
+    ) -> PooledOutputSlot {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.last_work_view.as_ref() != Some(work_view) {
+            for slot in &mut inner.slots {
+                slot.bind_group = None;
+            }
+            inner.last_work_view = Some(work_view.clone());
+        }
+        let best = inner
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot_fits(slot.capacity, min_bytes))
+            .min_by_key(|(_, slot)| slot.capacity)
+            .map(|(index, _)| index);
+        if let Some(index) = best {
+            return inner.slots.remove(index);
+        }
+        let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kerframe-output-dense"),
+            size: min_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kerframe-output-params"),
+            size: size_of::<OutputParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        PooledOutputSlot {
+            output_buffer,
+            capacity: min_bytes,
+            params_buffer,
+            last_params: None,
+            bind_group: None,
+        }
+    }
+
+    fn release_slot(&self, mut slot: PooledOutputSlot) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((view, _)) = slot.bind_group.as_ref()
+            && inner.last_work_view.as_ref() != Some(view)
+        {
+            slot.bind_group = None;
+        }
+        if inner.slots.len() >= MAX_IDLE_OUTPUT_BUFFERS {
+            inner.slots.remove(0);
+        }
+        inner.slots.push(slot);
+    }
+
+    fn write_params(queue: &wgpu::Queue, slot: &mut PooledOutputSlot, params: &OutputParams) {
+        if slot.last_params != Some(*params) {
+            queue.write_buffer(&slot.params_buffer, 0, bytemuck::bytes_of(params));
+            slot.last_params = Some(*params);
+        }
+    }
+
+    fn bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        slot: &mut PooledOutputSlot,
+        work_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        if let Some((cached_view, bind_group)) = slot.bind_group.as_ref()
+            && cached_view == work_view
+        {
+            return bind_group.clone();
+        }
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerframe-output-bind-group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(work_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: slot.params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: slot.output_buffer.as_entire_binding(),
+                },
+                // 64-bit pair view of the same output buffer for 10-bit Y rows; writes are
+                // restricted to the Y plane [0, 2*pixels) while binding 2 writes U/V above it.
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: slot.output_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        slot.bind_group = Some((work_view.clone(), bind_group.clone()));
+        bind_group
+    }
+}
 
 /// Maximum time to wait for the GPU submission to complete during blocking readback.
 const READBACK_POLL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -45,8 +199,14 @@ pub(crate) const CHROMA_OFFSET_X: f32 = -0.5;
 /// Dither amplitude scale relative to one code LSB: `(ign - 0.5) * DITHER_SCALE` gives
 /// +-0.495 LSB, keeping exact limited-range endpoints (16/235, 64/940, neutral chroma) exact.
 pub(crate) const DITHER_SCALE: f32 = 0.99;
-/// Compute workgroup edge in invocations (8x8).
-const WORKGROUP_SIZE: u32 = 8;
+/// Wide RGBA8 workgroup edge (32x4 invocations): 128 output bytes per row per workgroup.
+const RGBA8_WORKGROUP_X: u32 = 32;
+const RGBA8_WORKGROUP_Y: u32 = 4;
+/// 4x2-pixel YUV workgroup edge (16x4 invocations): 64 luma bytes per row per workgroup.
+const YUV_WORKGROUP_X: u32 = 16;
+const YUV_WORKGROUP_Y: u32 = 4;
+/// Rare `width % 4 == 2` atomic fallback keeps one 2x2 block per invocation (8x8).
+const ATOMIC_WORKGROUP: u32 = 8;
 
 /// Output pixel format produced by the compute shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,14 +252,6 @@ impl OutputRange {
 }
 
 impl OutputFormat {
-    fn shader_code(self) -> u32 {
-        match self {
-            Self::Rgba8 => 0,
-            Self::Nv12 => 1,
-            Self::Planar10 => 2,
-        }
-    }
-
     /// Even YUV widths that are 2 mod 4 need the atomic fallback (row bytes are not 4-aligned).
     fn uses_atomic_fallback(self, width: u32) -> bool {
         matches!(self, Self::Nv12 | Self::Planar10) && !width.is_multiple_of(4)
@@ -154,15 +306,26 @@ impl OutputFormat {
     fn workgroups(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::Rgba8 => (
-                width.div_ceil(WORKGROUP_SIZE),
-                height.div_ceil(WORKGROUP_SIZE),
+                width.div_ceil(RGBA8_WORKGROUP_X),
+                height.div_ceil(RGBA8_WORKGROUP_Y),
+            ),
+            Self::Nv12 | Self::Planar10 if self.uses_atomic_fallback(width) => (
+                (width / 2).div_ceil(ATOMIC_WORKGROUP),
+                (height / 2).div_ceil(ATOMIC_WORKGROUP),
             ),
             Self::Nv12 | Self::Planar10 => (
-                (width / 2).div_ceil(WORKGROUP_SIZE),
-                (height / 2).div_ceil(WORKGROUP_SIZE),
+                (width / 4).div_ceil(YUV_WORKGROUP_X),
+                (height / 2).div_ceil(YUV_WORKGROUP_Y),
             ),
         }
     }
+}
+
+/// Horizontal left-sited chroma weights `(prev, center)` for a block-center offset in luma
+/// pixels (`[-0.5; 0.0]`); the shader derives `right = 1 - prev - center`.
+fn chroma_weights(offset_x: f32) -> (f32, f32) {
+    let offset = offset_x.clamp(-0.5, 0.0);
+    (-0.5 * offset, 0.5)
 }
 
 /// Rounds a byte size up to the 4-byte alignment required by `copy_buffer_to_buffer`.
@@ -173,11 +336,21 @@ pub(crate) fn align_up_4(bytes: u64) -> Result<u64, RenderError> {
         .ok_or_else(|| RenderError::Readback("output frame byte size overflow".to_owned()))
 }
 
+/// Rounds a byte size up to 8 bytes so `binding(3)` (`array<vec2<u32>>`) always binds a buffer
+/// whose size is a multiple of the 8-byte element stride.
+pub(crate) fn align_up_8(bytes: u64) -> Result<u64, RenderError> {
+    bytes
+        .checked_add(7)
+        .map(|value| value / 8 * 8)
+        .ok_or_else(|| RenderError::Readback("output buffer size overflow".to_owned()))
+}
+
 /// A staging buffer recorded for GPU-to-host copy and returned ready for mapping.
 pub(crate) struct PendingReadback {
     buffer: Option<wgpu::Buffer>,
     capacity: u64,
     exact_bytes: usize,
+    output_slot: Option<PooledOutputSlot>,
     submission: Option<wgpu::SubmissionIndex>,
     map_rx: Option<mpsc::Receiver<Result<(), String>>>,
     map_result: Option<Result<(), String>>,
@@ -190,15 +363,24 @@ impl Drop for PendingReadback {
         if let Some(buffer) = self.buffer.take() {
             buffer.unmap();
         }
+        // An abandoned frame may still be in flight on the GPU, so its whole slot (buffer,
+        // params, bind group) is dropped rather than returned to the reuse pool.
+        drop(self.output_slot.take());
     }
 }
 
 impl PendingReadback {
-    fn new(buffer: wgpu::Buffer, capacity: u64, exact_bytes: usize) -> Self {
+    fn new(
+        buffer: wgpu::Buffer,
+        capacity: u64,
+        exact_bytes: usize,
+        output_slot: PooledOutputSlot,
+    ) -> Self {
         Self {
             buffer: Some(buffer),
             capacity,
             exact_bytes,
+            output_slot: Some(output_slot),
             submission: None,
             map_rx: None,
             map_result: None,
@@ -274,6 +456,7 @@ impl PendingReadback {
         mut self,
         device: &wgpu::Device,
         pool: &StagingPool,
+        output_cache: &OutputPassCache,
     ) -> Result<Vec<u8>, RenderError> {
         if self.map_result.is_none() {
             // Ignore a non-blocking poll error here; the submission-scoped Wait below reports
@@ -322,6 +505,9 @@ impl PendingReadback {
                 if let Some(buffer) = self.buffer.take() {
                     pool.release(buffer, self.capacity);
                 }
+                if let Some(slot) = self.output_slot.take() {
+                    output_cache.release_slot(slot);
+                }
                 Ok(bytes)
             }
             None => Err(RenderError::Readback(format!(
@@ -357,6 +543,7 @@ pub(crate) fn encode_output(
     queue: &wgpu::Queue,
     encoder: &mut wgpu::CommandEncoder,
     gpu: &GpuResources,
+    cache: &OutputPassCache,
     work_view: &wgpu::TextureView,
     width: u32,
     height: u32,
@@ -366,68 +553,85 @@ pub(crate) fn encode_output(
 ) -> Result<PendingReadback, RenderError> {
     let exact_bytes = format.byte_len(width, height)?;
     let aligned_bytes = align_up_4(exact_bytes)?;
-    let frame_bytes = u32::try_from(exact_bytes).map_err(|_| {
-        RenderError::InvalidConfig(format!("frame byte size {exact_bytes} exceeds u32"))
-    })?;
-    let limits = device.limits();
-    if aligned_bytes > limits.max_buffer_size {
+    if exact_bytes > u64::from(u32::MAX) {
         return Err(RenderError::InvalidConfig(format!(
-            "dense output buffer requires {aligned_bytes} bytes, exceeding device max_buffer_size {}",
+            "frame byte size {exact_bytes} exceeds the dense output indexing limit"
+        )));
+    }
+    // `binding(3)` is `array<vec2<u32>>` (8-byte element stride), so allocate an 8-byte-aligned
+    // buffer (including a 4-byte 1x1 RGBA8 frame); copy/clear sizes still use `aligned_bytes`.
+    let buffer_bytes = align_up_8(aligned_bytes)?.max(8);
+    let limits = device.limits();
+    if buffer_bytes > limits.max_buffer_size {
+        return Err(RenderError::InvalidConfig(format!(
+            "dense output buffer requires {buffer_bytes} bytes, exceeding device max_buffer_size {}",
             limits.max_buffer_size
         )));
     }
-    if aligned_bytes > u64::from(limits.max_storage_buffer_binding_size) {
+    if buffer_bytes > u64::from(limits.max_storage_buffer_binding_size) {
         return Err(RenderError::InvalidConfig(format!(
-            "dense output buffer requires {aligned_bytes} bytes, exceeding device max_storage_buffer_binding_size {}",
+            "dense output buffer requires {buffer_bytes} bytes, exceeding device max_storage_buffer_binding_size {}",
             limits.max_storage_buffer_binding_size
         )));
     }
 
     let atomic_fallback = format.uses_atomic_fallback(width);
-    let output_usage = if atomic_fallback {
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST
-    } else {
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC
+    // Build all fallible parameter math before checking out pool resources, so an early error
+    // never strands a staging/output slot.
+    let (range_row, chroma_clamp_row) = range.params(format);
+    let (w_prev, w_center) = chroma_weights(CHROMA_OFFSET_X);
+    let dither_bias = 0.5 * DITHER_SCALE;
+    let pixels = u64::from(width) * u64::from(height);
+    let word_index = |value: u64| -> Result<u32, RenderError> {
+        u32::try_from(value).map_err(|_| {
+            RenderError::InvalidConfig(
+                "output word addressing exceeds the 32-bit storage index range".to_owned(),
+            )
+        })
     };
-    let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("kerframe-output-dense"),
-        size: aligned_bytes,
-        usage: output_usage,
-        mapped_at_creation: false,
-    });
+    // Only the active format's plane bases are populated; per-row strides are derived in the
+    // YUV shaders as `width / 4u` (u32 words for NV12, vec2<u32> pairs for 10-bit Y), and the
+    // atomic fallback addresses rows by byte offset so it leaves both bases zero.
+    let (plane1_base_words, plane2_base_words) = match format {
+        OutputFormat::Rgba8 => (0, 0),
+        OutputFormat::Nv12 | OutputFormat::Planar10 if atomic_fallback => (0, 0),
+        OutputFormat::Nv12 => (word_index(pixels / 4)?, 0),
+        OutputFormat::Planar10 => (
+            word_index((2 * pixels) / 4)?,
+            word_index((2 * pixels + pixels / 2) / 4)?,
+        ),
+    };
+    let params = OutputParams {
+        row0: [
+            range_row[0],
+            range_row[1],
+            range_row[0] + range_row[1],
+            range_row[0] - dither_bias,
+        ],
+        row1: [
+            DITHER_SCALE,
+            chroma_clamp_row[0],
+            chroma_clamp_row[1],
+            range_row[2] - dither_bias,
+        ],
+        row2: [
+            0.5 * range_row[3] / 1.8556,
+            0.5 * range_row[3] / 1.5748,
+            w_prev,
+            w_center,
+        ],
+        row3: [width, height, plane1_base_words, plane2_base_words],
+    };
     let (staging_buffer, staging_capacity) =
         gpu.staging_pool
             .acquire(device, aligned_bytes, "kerframe-readback-staging")?;
+    let mut slot = cache.acquire_slot(device, work_view, buffer_bytes);
 
-    let (range_row, chroma_clamp_row) = range.params(format);
-    let params = OutputParams {
-        row0: [width, height, format.shader_code(), frame_bytes],
-        row1: range_row,
-        row2: [CHROMA_OFFSET_X, 0.0, DITHER_SCALE, 0.0],
-        row3: chroma_clamp_row,
-    };
-    let params_buffer = uniform_buffer(device, queue, "kerframe-output-params", &params);
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("kerframe-output-bind-group"),
-        layout: &gpu.output_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(work_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: params_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: output_buffer.as_entire_binding(),
-            },
-        ],
-    });
+    OutputPassCache::write_params(queue, &mut slot, &params);
+    let bind_group = OutputPassCache::bind_group(device, &gpu.output_layout, &mut slot, work_view);
 
     if atomic_fallback {
-        encoder.clear_buffer(&output_buffer, 0, None);
+        encoder.clear_buffer(&slot.output_buffer, 0, Some(aligned_bytes));
     }
     {
         let (groups_x, groups_y) = format.workgroups(width, height);
@@ -439,15 +643,16 @@ pub(crate) fn encode_output(
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups_x, groups_y, 1);
     }
-    encoder.copy_buffer_to_buffer(&output_buffer, 0, &staging_buffer, 0, aligned_bytes);
+    encoder.copy_buffer_to_buffer(&slot.output_buffer, 0, &staging_buffer, 0, aligned_bytes);
 
-    keep.store_buffer(output_buffer);
-    keep.store_buffer(params_buffer);
+    keep.store_buffer(slot.output_buffer.clone());
+    keep.store_buffer(slot.params_buffer.clone());
     keep.store_bind_group(bind_group);
     Ok(PendingReadback::new(
         staging_buffer,
         staging_capacity,
         exact_bytes as usize,
+        slot,
     ))
 }
 
@@ -545,12 +750,63 @@ mod tests {
     }
 
     #[test]
+    fn chroma_weights_match_left_sited_and_centered_filters() {
+        let (prev, center) = chroma_weights(CHROMA_OFFSET_X);
+        let right = 1.0 - prev - center;
+        assert!((prev - 0.25).abs() < 1e-6);
+        assert!((center - 0.5).abs() < 1e-6);
+        assert!((right - 0.25).abs() < 1e-6);
+        let (prev, center) = chroma_weights(0.0);
+        assert_eq!((prev, center, 1.0 - prev - center), (0.0, 0.5, 0.5));
+        // Out-of-range offsets clamp to the documented [-0.5; 0.0] siting window.
+        assert_eq!(chroma_weights(2.0), (0.0, 0.5));
+        let (prev, center) = chroma_weights(-2.0);
+        assert_eq!((prev, center, 1.0 - prev - center), (0.25, 0.5, 0.25));
+    }
+
+    #[test]
+    fn wide_workgroup_grids_match_store_layouts() {
+        assert_eq!(OutputFormat::Rgba8.workgroups(320, 180), (10, 45));
+        assert_eq!(OutputFormat::Nv12.workgroups(320, 180), (5, 23));
+        assert_eq!(OutputFormat::Planar10.workgroups(320, 180), (5, 23));
+        // Aligned width not multiple of the 64-pixel workgroup: tail workgroup is partial.
+        assert_eq!(OutputFormat::Nv12.workgroups(324, 182), (6, 23));
+        assert_eq!(OutputFormat::Planar10.workgroups(324, 182), (6, 23));
+        // RGBA8 accepts odd dimensions and uses 32x4 workgroups.
+        assert_eq!(OutputFormat::Rgba8.workgroups(321, 181), (11, 46));
+        // width % 4 == 2 keeps the 8x8 one-block-per-thread atomic fallback grid.
+        assert_eq!(OutputFormat::Nv12.workgroups(322, 182), (21, 12));
+        assert_eq!(OutputFormat::Planar10.workgroups(2, 2), (1, 1));
+    }
+
+    #[test]
     fn align_up_4_rounds_to_copy_alignment() {
         assert_eq!(align_up_4(0).unwrap(), 0);
         assert_eq!(align_up_4(1).unwrap(), 4);
         assert_eq!(align_up_4(4).unwrap(), 4);
         assert_eq!(align_up_4(5).unwrap(), 8);
         assert!(align_up_4(u64::MAX).is_err());
+        assert_eq!(align_up_8(4).unwrap(), 8);
+        assert_eq!(align_up_8(8).unwrap(), 8);
+        assert_eq!(align_up_8(9).unwrap(), 16);
+        assert!(align_up_8(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn slot_fits_respects_size_window_and_saturation() {
+        let four_k = 3840_u64 * 2160 * 4;
+        let preview = 320_u64 * 180 * 4;
+        // A 4K idle slot is not reused for small preview frames and vice versa.
+        assert!(!slot_fits(four_k, preview));
+        assert!(slot_fits(preview, preview));
+        assert!(slot_fits(preview * 2, preview));
+        assert!(!slot_fits(preview * 2 + 1, preview));
+        // The 64 KiB floor allows small preview buffers to be reused by even smaller frames.
+        assert!(slot_fits(64 * 1024, 8));
+        assert!(slot_fits(80_000, 40_000));
+        // Saturated multiplication/upper boundary must not overflow or panic.
+        assert!(slot_fits(u64::MAX, u64::MAX));
+        assert!(!slot_fits(64, u64::MAX));
     }
 
     #[test]

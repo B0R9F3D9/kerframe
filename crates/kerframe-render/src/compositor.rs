@@ -103,7 +103,8 @@ use crate::layer_pass::{
     encode_multiply_backdrop, layer_placeholder, layer_uniforms_buffer, required_mip_levels,
 };
 use crate::output_pass::{
-    OutputFormat, OutputRange, PendingReadback, align_up_4, encode_output, unpack_planar10_le,
+    OutputFormat, OutputPassCache, OutputRange, PendingReadback, align_up_4, encode_output,
+    unpack_planar10_le,
 };
 use crate::scene::{LayerContent, LayerFrameKey, PreparedLayer, PreparedScene, prepare_scene};
 
@@ -141,8 +142,18 @@ pub(crate) struct PendingFrame {
     timings: FrameTimings,
 }
 
-/// Reusable full-frame texture (work target or scratch copy), recreated only on size growth.
+/// Reusable full-frame work texture, recreated when `(width, height)` changes; its stable view
+/// is kept so output-pass bind groups can be cached.
 struct ReusableTexture {
+    width: u32,
+    height: u32,
+    /// Stable view (owning the texture) reused across frames so output-pass bind groups can be
+    /// cached.
+    view: wgpu::TextureView,
+}
+
+/// Reusable scratch texture (Multiply backdrop); callers create transient views as needed.
+struct ReusableScratch {
     width: u32,
     height: u32,
     texture: wgpu::Texture,
@@ -155,7 +166,8 @@ pub struct Compositor {
     gpu: GpuResources,
     layer_cache: Mutex<LayerFrameCache>,
     work_texture: Mutex<Option<ReusableTexture>>,
-    multiply_scratch: Mutex<Option<ReusableTexture>>,
+    multiply_scratch: Mutex<Option<ReusableScratch>>,
+    output_cache: OutputPassCache,
 }
 
 impl Compositor {
@@ -174,6 +186,7 @@ impl Compositor {
                 layer_cache: Mutex::new(LayerFrameCache::default()),
                 work_texture: Mutex::new(None),
                 multiply_scratch: Mutex::new(None),
+                output_cache: OutputPassCache::new(),
             }),
         }
     }
@@ -382,6 +395,7 @@ impl Compositor {
                 queue,
                 &mut encoder,
                 &self.gpu,
+                &self.output_cache,
                 &work_view,
                 width,
                 height,
@@ -422,7 +436,7 @@ impl Compositor {
             mut timings,
         } = frame;
         let readback_started = Instant::now();
-        let bytes = pending.finish(device, &self.gpu.staging_pool)?;
+        let bytes = pending.finish(device, &self.gpu.staging_pool, &self.output_cache)?;
         timings.composite = timings.composite.saturating_add(readback_started.elapsed());
         let expected = usize::try_from(format.byte_len(width, height)?).map_err(|_| {
             RenderError::InvalidConfig("output frame byte length exceeds usize".to_owned())
@@ -608,24 +622,25 @@ impl Compositor {
         Ok(view)
     }
 
-    /// Returns the reusable full-frame work texture for `(width, height)`, recreating it only
-    /// when the canvas size changes, and retains a handle until submission.
+    /// Returns the reusable full-frame work texture view for `(width, height)`, recreating the
+    /// texture and its stable view only when the canvas size changes, and retains a handle until
+    /// submission.
     fn acquire_work_texture(
         &self,
         device: &wgpu::Device,
         width: u32,
         height: u32,
         keep: &mut KeepAlive,
-    ) -> wgpu::Texture {
+    ) -> wgpu::TextureView {
         let mut slot = self
             .work_texture
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let texture = if let Some(cached) = slot
+        let view = if let Some(cached) = slot
             .as_ref()
             .filter(|cached| cached.width == width && cached.height == height)
         {
-            cached.texture.clone()
+            cached.view.clone()
         } else {
             let texture = create_texture(
                 device,
@@ -637,15 +652,16 @@ impl Compositor {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
             );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             *slot = Some(ReusableTexture {
                 width,
                 height,
-                texture: texture.clone(),
+                view: view.clone(),
             });
-            texture
+            view
         };
-        keep.retain_texture(texture.clone());
-        texture
+        keep.retain_texture(view.texture().clone());
+        view
     }
 
     /// Returns the reusable Multiply backdrop scratch texture with capacity at least
@@ -675,7 +691,7 @@ impl Compositor {
                 wgpu::TextureFormat::Rgba16Float,
                 wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             );
-            *slot = Some(ReusableTexture {
+            *slot = Some(ReusableScratch {
                 width,
                 height,
                 texture: texture.clone(),
@@ -698,8 +714,8 @@ impl Compositor {
         encoder: &mut wgpu::CommandEncoder,
         keep: &mut KeepAlive,
     ) -> Result<wgpu::TextureView, RenderError> {
-        let work_texture = self.acquire_work_texture(device, width, height, keep);
-        let work_view = work_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let work_view = self.acquire_work_texture(device, width, height, keep);
+        let work_texture = work_view.texture().clone();
 
         // Prepare layer textures, uniforms metadata and the Multiply/opaque-backdrop state
         // machine before recording draws so the single per-frame storage buffer can be uploaded

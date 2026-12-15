@@ -42,9 +42,11 @@ pub const INPUT_RGBA_WGSL: &str = include_str!("../../../shaders/input_rgba.wgsl
 pub const LAYER_WGSL: &str = include_str!("../../../shaders/layer.wgsl");
 /// Mip-chain downsample pass: fullscreen triangle with linear filtering from mip N-1 to mip N.
 pub const MIPGEN_WGSL: &str = include_str!("../../../shaders/mipgen.wgsl");
-/// Output Compute Pass (aligned fast path, `width % 4 == 0` for YUV): RGBA8 straight sRGB,
-/// NV12 and 10-bit planar YUV420 (display-referred sRGB OETF, dense little-endian packed output,
-/// workgroup-memory coalesced non-atomic stores, deterministic IGN dithering).
+/// Output Compute Pass (aligned fast path, `width % 4 == 0` for YUV): RGBA8 straight sRGB
+/// (32x4 workgroups, `pack4x8unorm`), NV12 and 10-bit planar YUV420 as 4x2-pixel threads in
+/// 16x4 workgroups with row-neighbor (horizontal halo) f32 SoA chroma exchange, dense
+/// little-endian coalesced non-atomic stores, vectorized deterministic IGN dithering and
+/// `exp2(log2)` sRGB OETF with precomputed chroma weights/scales and word addressing.
 pub const OUTPUT_WGSL: &str = include_str!("../../../shaders/output.wgsl");
 /// Output Compute Pass fallback for even YUV widths `width % 4 == 2`: same color/range/chroma
 /// math, atomic word packing into a pre-cleared dense buffer.
@@ -106,17 +108,24 @@ pub struct RgbaParams {
 }
 
 /// Uniform parameters for `output.wgsl` and `output_atomic.wgsl` compute entry points.
+/// Exactly one 64-byte uniform cache line shared by the fast and atomic fallback shaders.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct OutputParams {
-    /// `[width, height, format, frame_bytes]`; format: 0 RGBA8, 1 NV12, 2 YUV420P10.
-    pub row0: RowU32,
-    /// `[luma_offset, luma_range, chroma_center, chroma_range]` code-space range parameters.
+    /// `[luma_offset, luma_range, luma_max, luma_bias]`; `luma_max = offset + range` and
+    /// `luma_bias = offset - 0.5 * dither_scale` feed the fused quantize path.
+    pub row0: RowF32,
+    /// `[dither_scale, chroma_clamp_min, chroma_clamp_max, chroma_bias]`; chroma bias folds
+    /// `chroma_center - 0.5 * dither_scale`.
     pub row1: RowF32,
-    /// `[chroma_offset_x (luma px), chroma_offset_y, dither_scale, reserved]`.
+    /// `[chroma_scale_x, chroma_scale_y, chroma_w_prev, chroma_w_center]`; scales include the
+    /// vertical 0.5 box factor and BT.709 chroma divisors `1.8556`/`1.5748`; `w_right` is
+    /// derived in the shader as `1 - w_prev - w_center`.
     pub row2: RowF32,
-    /// `[chroma_clamp_min, chroma_clamp_max, reserved, reserved]`.
-    pub row3: RowF32,
+    /// `[width, height, plane1_base_words, plane2_base_words]`; NV12 plane1 = UV base
+    /// `pixels/4`; YUV420P10 plane1 = U base `pixels/2`, plane2 = V base
+    /// `(2*pixels+pixels/2)/4`; per-row strides equal `width / 4` in the fast YUV shaders.
+    pub row3: RowU32,
 }
 
 /// Per-layer parameters for `layer.wgsl`.
@@ -198,7 +207,8 @@ mod tests {
             assert!(source.contains("@vertex"));
         }
         assert!(OUTPUT_WGSL.contains("@compute"));
-        assert!(OUTPUT_WGSL.contains("@workgroup_size(8, 8)"));
+        assert!(OUTPUT_WGSL.contains("@workgroup_size(32, 4)"));
+        assert!(OUTPUT_WGSL.contains("@workgroup_size(16, 4)"));
         assert!(OUTPUT_WGSL.contains("fn cs_rgba8"));
         assert!(OUTPUT_WGSL.contains("fn cs_nv12"));
         assert!(OUTPUT_WGSL.contains("fn cs_yuv420p10"));
@@ -207,17 +217,39 @@ mod tests {
         // SDR output path must not use the BT.709 camera OETF.
         assert!(!OUTPUT_WGSL.contains("bt709_oetf"));
         assert!(OUTPUT_WGSL.contains("srgb_oetf_v3"));
-        // Common aligned path must be atomic-free, use workgroup sharing/barriers and
-        // parameterized range constants (no hardcoded limited-range code steps).
+        // Common aligned path must be atomic-free, use a single workgroup barrier per entry
+        // point and parameterized range constants (no hardcoded limited-range code steps).
         assert!(!OUTPUT_WGSL.contains("atomic<u32>"));
         assert!(!OUTPUT_WGSL.contains("atomicOr("));
         assert!(!OUTPUT_WGSL.contains("clear_buffer("));
         assert!(OUTPUT_WGSL.contains("array<u32>"));
-        assert!(OUTPUT_WGSL.contains("workgroupBarrier()"));
-        assert!(OUTPUT_WGSL.contains("smem_right_chroma"));
-        assert!(OUTPUT_WGSL.contains("quantize_luma"));
-        assert!(OUTPUT_WGSL.contains("quantize_chroma"));
-        assert!(OUTPUT_WGSL.contains("bx + 17u, by + 31u"));
+        // One shared helper holds the single barrier; both YUV entry points call it.
+        assert_eq!(OUTPUT_WGSL.matches("workgroupBarrier()").count(), 1);
+        assert_eq!(OUTPUT_WGSL.matches("compute_4x2(").count(), 3);
+        assert!(!OUTPUT_WGSL.contains("smem_pack_"));
+        assert!(OUTPUT_WGSL.contains("smem_right_cb"));
+        assert!(OUTPUT_WGSL.contains("smem_right_cr"));
+        assert!(!OUTPUT_WGSL.contains("pack2x16float"));
+        assert!(OUTPUT_WGSL.contains("quantize_luma4"));
+        assert!(OUTPUT_WGSL.contains("quantize_chroma4"));
+        assert!(OUTPUT_WGSL.contains("pack4x8unorm"));
+        assert!(OUTPUT_WGSL.contains("round-half-up"));
+        assert!(OUTPUT_WGSL.contains("IGN_V_SHIFT"));
+        assert!(OUTPUT_WGSL.contains("exp2(log2("));
+        assert!(OUTPUT_WGSL.contains("out_pairs"));
+        // Atomic fallback must share the same color/OETF/IGN math and compact params layout.
+        assert!(OUTPUT_ATOMIC_WGSL.contains("fma("));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("exp2(log2("));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("IGN_V_SHIFT"));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("params.row0.y"));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("params.row2.z"));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("ign_2x2"));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("quantize_luma4"));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("quantize_chroma2"));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("atomicStore("));
+        assert!(!OUTPUT_ATOMIC_WGSL.contains("clamp(p,"));
+        assert!(!OUTPUT_WGSL.contains("row4"));
+        assert!(!OUTPUT_ATOMIC_WGSL.contains("row4"));
         // Fallback module keeps the rare unaligned-width path isolated.
         assert!(OUTPUT_ATOMIC_WGSL.contains("fn cs_nv12"));
         assert!(OUTPUT_ATOMIC_WGSL.contains("fn cs_yuv420p10"));

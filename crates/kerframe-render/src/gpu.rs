@@ -329,6 +329,10 @@ impl GpuResources {
                 texture_entry(0, wgpu::ShaderStages::COMPUTE, true),
                 uniform_entry(1, wgpu::ShaderStages::COMPUTE),
                 storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
+                // 64-bit pair view of the same dense output buffer for 10-bit Y stores.
+                // Aliasing binding 2 is safe by contract: binding 3 writes only the Y plane
+                // [0, 2*pixels) while binding 2 writes only U/V above it; never overlap.
+                storage_entry(3, wgpu::ShaderStages::COMPUTE, false),
             ],
         });
 

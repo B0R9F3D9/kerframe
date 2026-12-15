@@ -1,19 +1,21 @@
 // Output Compute Pass (aligned fast path: width % 4 == 0 for YUV outputs):
 // linear premultiplied Rgba16Float work texture -> delivery formats in a dense storage buffer.
 //
-// One compute shader module, three entry points (all 8x8 workgroups, no blending):
-//   cs_rgba8      one invocation per pixel: straight-alpha sRGB RGBA8. Unpremultiplies only
-//                 when alpha > 1/512 (otherwise straight RGB = 0), clamps alpha to [0, 1],
-//                 applies the exact vectorized sRGB OETF and writes one non-atomic u32 word.
-//   cs_nv12       one invocation per 2x2 luma block: limited/full-range BT.709-matrix Y'CbCr
-//                 using the display-referred sRGB OETF. All 8x8 threads participate in the
-//                 workgroup barriers: horizontally adjacent blocks exchange their right-column
-//                 chroma sum through workgroup memory (removing the per-block halo texture
-//                 load/pow for 7 of 8 columns), and even local columns pack pairs of 2-byte
-//                 values into coalesced, non-atomic u32 stores.
-//   cs_yuv420p10  one invocation per 2x2 luma block: 10-bit planar YUV420 with exact integer
-//                 codes; Y pairs are written per block as u32, U/V pairs are packed through
-//                 workgroup memory into coalesced non-atomic u32 stores.
+// One compute shader module, three entry points (no blending, no atomics):
+//   cs_rgba8      @workgroup_size(32, 4): one invocation per pixel: straight-alpha sRGB RGBA8.
+//                 Unpremultiplies only when alpha > 1/512 (otherwise straight RGB = 0), clamps
+//                 alpha to [0, 1], applies the exact vectorized sRGB OETF and writes one
+//                 non-atomic u32 word via pack4x8unorm (32x4 covers 128 bytes per row).
+//   cs_nv12       @workgroup_size(16, 4): one invocation per 4x2 luma pixels (two adjacent 2x2
+//                 chroma blocks). All 64 threads are active on aligned stores: 16 threads x 4
+//                 luma bytes = 64 bytes (16 u32 words) of contiguous Y write per row, plus one
+//                 coalesced UV word. Left-sited halo exchange uses two bank-conflict-free f32
+//                 arrays (SoA cb/cr) in workgroup memory and a single barrier; no packing shared
+//                 memory is needed because each thread writes its own 32-bit words.
+//   cs_yuv420p10  @workgroup_size(16, 4): one invocation per 4x2 luma pixels: 10-bit planar
+//                 YUV420 with exact integer codes; Y is written as 64-bit vec2<u32> pairs per row
+//                 through the aliased `out_pairs` binding, U/V pairs are packed into one u32
+//                 word per plane per row.
 //
 // The CPU selects `shaders/output_atomic.wgsl` only for the rare even-width `width % 4 == 2`
 // fallback, where row byte offsets are not 4-byte aligned; this fast path never calls
@@ -24,8 +26,10 @@
 //   BT.709 luma matrix on display-referred R'G'B':
 //     Y' = 0.2126 R' + 0.7152 G' + 0.0722 B'
 //     Cb = (B' - Y') / 1.8556; Cr = (R' - Y') / 1.5748
-//   Range parameters come from `OutputParams.row1` / `row3`:
-//     code = offset + range * signal, clamped to [min, max]. Limited 8-bit is
+//   The shader accumulates raw differences (Y', B' - Y', R' - Y') without per-pixel divisions
+//   and applies the precomputed `chroma_scale` (including the vertical 0.5 box factor) once
+//   per chroma block. Range parameters come from `OutputParams`:
+//     code = offset + range * signal + dither, clamped to [min, max]. Limited 8-bit is
 //     Y = 16 + 219 Y' (16..235), C = 128 + 224 C' (16..240); limited 10-bit is
 //     Y = 64 + 876 Y' (64..940), C = 512 + 896 C' (64..960). Full-range values are supplied
 //     by the CPU for future explicit full-range export; no hardcoded limited constants remain
@@ -37,331 +41,362 @@
 // 2*by and 2*by + 1. The downsampling filter is a 2-luma-px box low-pass:
 // horizontal weights [1/4, 1/2, 1/4] over columns (2*bx - 1, 2*bx, 2*bx + 1)
 // with clamp-to-edge on the left, and equal 1/2 weights over the two rows.
-// `params.row2.x` carries the signed horizontal offset in luma pixels relative to the block
-// center (-0.5 = left-sited, 0.0 = centered 2x2 box).
+// `params.row2.z/w` carry precomputed [w_prev, w_center]; w_right = 1 - w_prev - w_center.
 //
 // Dithering: deterministic Interleaved Gradient Noise (IGN) evaluated purely from integer
 // pixel/chroma coordinates (no time or seed) gives +-(0.5 * dither_scale) code LSB with
-// dither_scale = 0.99. U and V use decorrelated IGN lattice offsets so chroma dithering does
-// not beat along the green/magenta axis. Exact limited/full-range endpoints round back to the
-// exact codes. RGBA8 is not dithered (exact straight-alpha bytes).
+// dither_scale = 0.99. `fract(dot(...))` is applied before adding small offsets so 4K
+// coordinates keep full mantissa precision. A 4x2 thread evaluates its eight luma samples
+// with two vectorized IGN bases (x offsets 0..3 columns, two rows) and its two chroma blocks
+// with one vectorized U/V base; U and V use decorrelated lattice offsets so chroma dithering
+// does not beat along the green/magenta axis. Exact limited/full-range endpoints round back
+// to the exact codes. RGBA8 is not dithered.
 //
-// Uniform layout (four vec4 rows, 64 bytes):
-//   row0: width, height, format (0 = RGBA8, 1 = NV12, 2 = YUV420P10), frame_bytes
-//   row1: luma_offset, luma_range, chroma_center, chroma_range
-//   row2: chroma_offset_x (luma px, -0.5), chroma_offset_y (reserved 0.0), dither_scale (0.99),
-//         reserved
-//   row3: chroma_clamp_min, chroma_clamp_max, reserved, reserved
+// RGBA8 rounding contract: pack4x8unorm uses round-half-up `floor(0.5 + 255 * x)`; all
+// CPU references in tests that compare exact half-way RGBA8 values follow the same rule.
+//
+// Uniform layout (four vec4 rows, 64 bytes — one uniform cache line):
+//   row0 (f32): luma_offset, luma_range, luma_max (offset + range), luma_bias
+//   row1 (f32): dither_scale, chroma_clamp_min, chroma_clamp_max, chroma_bias
+//   row2 (f32): chroma_scale_x, chroma_scale_y, chroma_w_prev, chroma_w_center
+//   row3 (u32): width, height, plane1_base_words, plane2_base_words
+//
+// Layout by format (per-row strides are derived in-shader as `width / 4u`: u32 words for NV12
+// Y/chroma rows and vec2<u32> pairs for 10-bit Y rows):
+//   NV12:      plane1_base_words = pixels/4 (UV base), plane2_base_words = 0
+//   YUV420P10: plane1_base_words = pixels/2 (U base),
+//              plane2_base_words = (2*pixels+pixels/2)/4 (V base)
+//   RGBA8:     plane1_base_words = plane2_base_words = 0 (row stride = width)
 
 struct OutputParams {
-    row0: vec4<u32>,
+    row0: vec4<f32>,
     row1: vec4<f32>,
     row2: vec4<f32>,
-    row3: vec4<f32>,
+    row3: vec4<u32>,
 };
 
 @group(0) @binding(0) var work_tex: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> params: OutputParams;
 @group(0) @binding(2) var<storage, read_write> out_words: array<u32>;
+// Same output buffer bound as 64-bit word pairs for guaranteed STG.64 on 10-bit Y rows.
+// Alias invariant (checked by contract/tests): out_pairs writes only the Y plane [0, 2*pixels),
+// while out_words writes only the U/V planes [2*pixels, 3*pixels); the regions never overlap.
+@group(0) @binding(3) var<storage, read_write> out_pairs: array<vec2<u32>>;
 
 const LUMA_709: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
-const LUMA_INV: vec3<f32> = vec3<f32>(1.8556, 1.5748, 0.0);
+const IGN_K: vec2<f32> = vec2<f32>(0.06711056, 0.00583715);
+const IGN_MULT: f32 = 52.9829189;
+// fract(17.0 * 0.06711056 + 31.0 * 0.00583715) with the integer part removed.
+const IGN_V_SHIFT: f32 = 0.32183117;
+const SRGB_THRESHOLD: f32 = 0.0031308;
+const SRGB_INV_GAMMA: f32 = 1.0 / 2.4;
 
-var<workgroup> smem_right_chroma: array<array<vec2<f32>, 8>, 8>;
-var<workgroup> smem_pack_0: array<array<u32, 8>, 8>;
-var<workgroup> smem_pack_1: array<array<u32, 8>, 8>;
-var<workgroup> smem_pack_2: array<array<u32, 8>, 8>;
+// Workgroup 16x4 threads. Two flat f32 arrays (SoA) keep full precision and avoid 2-way bank
+// conflicts that array<vec2<f32>, 64> would create between ly=0 and ly=1 lanes of one warp.
+var<workgroup> smem_right_cb: array<f32, 64>;
+var<workgroup> smem_right_cr: array<f32, 64>;
+
+struct Dither8 {
+    top: vec4<f32>,
+    bottom: vec4<f32>,
+};
+
+struct ColumnRaw {
+    top: vec3<f32>,
+    bottom: vec3<f32>,
+};
+
+struct Quantized4x2 {
+    y_top: vec4<u32>,
+    y_bottom: vec4<u32>,
+    // (u_left, u_right, v_left, v_right) for the two adjacent chroma blocks.
+    uv: vec4<u32>,
+};
 
 // Exact vectorized sRGB OETF: linear [0, 1] -> display-referred [0, 1].
-// `max(l, 1e-7)` keeps pow() well-defined at zero on SPIR-V/DXIL/Metal; the low branch is
-// selected for l <= 0.0031308, including exactly zero.
+// The high branch is lowered explicitly to exp2(log2(x) * c) and fma; max(l, threshold) keeps
+// log2 far from subnormals since the high branch is only selected for l > threshold.
 fn srgb_oetf_v3(linear_rgb: vec3<f32>) -> vec3<f32> {
     let l = clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     let low = 12.92 * l;
-    let high = 1.055 * pow(max(l, vec3<f32>(1.0e-7)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
-    return select(high, low, l <= vec3<f32>(0.0031308));
+    let high = fma(
+        exp2(log2(max(l, vec3<f32>(SRGB_THRESHOLD))) * vec3<f32>(SRGB_INV_GAMMA)),
+        vec3<f32>(1.055),
+        vec3<f32>(-0.055),
+    );
+    return select(high, low, l <= vec3<f32>(SRGB_THRESHOLD));
 }
 
-// Linear RGB -> display-referred (Y', Cb, Cr): sRGB OETF followed by BT.709 luma weights.
-fn ycbcr_of(linear_rgb: vec3<f32>) -> vec3<f32> {
+// Linear RGB -> raw (Y', B'-Y', R'-Y') display-referred values without chroma divisions.
+// The grid is bounded to valid pixels before loading (width % 4 == 0 fast path), so no
+// coordinate clamp is needed; srgb_oetf_v3 clamps linear RGB exactly once.
+fn ycbcr_raw(linear_rgb: vec3<f32>) -> vec3<f32> {
     let display = srgb_oetf_v3(linear_rgb);
     let y = dot(display, LUMA_709);
-    let cb = (display.b - y) / LUMA_INV.x;
-    let cr = (display.r - y) / LUMA_INV.y;
-    return vec3<f32>(y, cb, cr);
+    return vec3<f32>(y, display.b - y, display.r - y);
 }
 
-fn load_linear_clamped(p: vec2<i32>) -> vec3<f32> {
-    let dims = vec2<i32>(i32(params.row0.x), i32(params.row0.y));
-    let q = clamp(p, vec2<i32>(0), dims - vec2<i32>(1));
-    return clamp(textureLoad(work_tex, q, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+fn load_linear(p: vec2<i32>) -> vec3<f32> {
+    return textureLoad(work_tex, p, 0).rgb;
 }
 
-// Interleaved Gradient Noise: pure deterministic function of integer coordinates in [0, 1).
-fn interleaved_gradient_noise(p: vec2<u32>) -> f32 {
-    let pf = vec2<f32>(f32(p.x), f32(p.y));
-    let inner = fract(dot(pf, vec2<f32>(0.06711056, 0.00583715)));
-    return fract(52.9829189 * inner);
+// Loads and converts one vertical pair of source pixels (rows y0 and y0+1).
+fn load_column(x: i32, y0: i32) -> ColumnRaw {
+    return ColumnRaw(
+        ycbcr_raw(load_linear(vec2<i32>(x, y0))),
+        ycbcr_raw(load_linear(vec2<i32>(x, y0 + 1))),
+    );
 }
 
-// Signed dither offset in code LSBs, bounded by +-(0.5 * dither_scale) (< 0.5 LSB).
-fn dither_offset(p: vec2<u32>) -> f32 {
-    return (interleaved_gradient_noise(p) - 0.5) * params.row2.z;
+fn column_sum(column: ColumnRaw) -> vec2<f32> {
+    return vec2<f32>(
+        column.top.y + column.bottom.y,
+        column.top.z + column.bottom.z,
+    );
 }
 
-fn quantize_luma(value: f32, dither: f32) -> u32 {
-    let offset = params.row1.x;
-    let range = params.row1.y;
-    return u32(clamp(round(offset + range * value + dither), offset, offset + range));
+// Vectorized IGN for a 4x2 luma block. Reducing `base` modulo 1 before adding the small column
+// offsets preserves the full 23-bit mantissa even around 4K coordinates.
+fn ign_4x2(ux0: u32, uy0: u32) -> Dither8 {
+    let base = fract(dot(vec2<f32>(f32(ux0), f32(uy0)), IGN_K));
+    let x_offsets = vec4<f32>(0.0, IGN_K.x, 2.0 * IGN_K.x, 3.0 * IGN_K.x);
+    let top = fract(IGN_MULT * fract(vec4<f32>(base) + x_offsets));
+    let bottom = fract(IGN_MULT * fract(vec4<f32>(base + IGN_K.y) + x_offsets));
+    return Dither8(top, bottom);
 }
 
-fn quantize_chroma(value: f32, dither: f32) -> u32 {
-    let center = params.row1.z;
-    let range = params.row1.w;
-    return u32(clamp(
-        round(center + range * value + dither),
-        params.row3.x,
-        params.row3.y,
+fn quantize_luma4(values: vec4<f32>, ign: vec4<f32>) -> vec4<u32> {
+    let code = fma(
+        vec4<f32>(params.row0.y),
+        values,
+        fma(vec4<f32>(params.row1.x), ign, vec4<f32>(params.row0.w)),
+    );
+    return vec4<u32>(clamp(
+        round(code),
+        vec4<f32>(params.row0.x),
+        vec4<f32>(params.row0.z),
     ));
 }
 
-fn unpremultiply_srgb(texel: vec4<f32>) -> vec4<f32> {
+// Quantizes (u_left, u_right, v_left, v_right) with duplicate U/V scales in one vector op.
+fn quantize_chroma4(values: vec4<f32>, ign: vec4<f32>) -> vec4<u32> {
+    let scales = vec4<f32>(params.row2.x, params.row2.x, params.row2.y, params.row2.y);
+    let code = fma(
+        scales,
+        values,
+        fma(vec4<f32>(params.row1.x), ign, vec4<f32>(params.row1.w)),
+    );
+    return vec4<u32>(clamp(
+        round(code),
+        vec4<f32>(params.row1.y),
+        vec4<f32>(params.row1.z),
+    ));
+}
+
+fn unpremultiply_srgb8(texel: vec4<f32>) -> u32 {
     let alpha = clamp(texel.a, 0.0, 1.0);
     let threshold = 1.0 / 512.0;
     let above_threshold = alpha > threshold;
+    // One scalar reciprocal + three multiplies; the vector select keeps RGB exactly zero below
+    // the threshold even if the source texel contains Inf/NaN (Inf * 0.0 would be NaN).
+    let inv_alpha = 1.0 / max(alpha, threshold);
     let rgb = select(
         vec3<f32>(0.0),
-        texel.rgb / max(alpha, threshold),
+        texel.rgb * inv_alpha,
         vec3<bool>(above_threshold),
     );
-    let encoded = srgb_oetf_v3(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
-    return vec4<f32>(encoded, alpha);
+    let display = srgb_oetf_v3(rgb);
+    return pack4x8unorm(vec4<f32>(display, alpha));
 }
 
-// Horizontal left-sited chroma weights for the given offset (luma px relative to block center).
-// For offset in [-0.5, 0.0]: prev = -0.5 * offset, center = 0.5, right = 0.5 + 0.5 * offset
-// (offset -0.5 -> [0.25, 0.5, 0.25]; offset 0.0 -> [0.0, 0.5, 0.5] = centered 2x2 box).
-fn chroma_weights() -> vec3<f32> {
-    let offset = clamp(params.row2.x, -0.5, 0.0);
-    let prev = -0.5 * offset;
-    let center = 0.5;
-    let right = 0.5 + 0.5 * offset;
-    return vec3<f32>(prev, center, right);
-}
-
-// Combines the 2x2 core chroma vectors and the left-halo column sum (row0 + row1 of column
-// 2*bx - 1) into the vertically averaged left-sited chroma sample.
-fn chroma_sample(
-    c00: vec3<f32>,
-    c10: vec3<f32>,
-    c01: vec3<f32>,
-    c11: vec3<f32>,
-    halo_column_sum: vec2<f32>,
-) -> vec2<f32> {
-    let w = chroma_weights();
-    let left_column_sum = vec2<f32>(c00.y + c01.y, c00.z + c01.z);
-    let right_column_sum = vec2<f32>(c10.y + c11.y, c10.z + c11.z);
-    let cb = w.y * left_column_sum.x
-        + w.z * right_column_sum.x
-        + w.x * halo_column_sum.x;
-    let cr = w.y * left_column_sum.y
-        + w.z * right_column_sum.y
-        + w.x * halo_column_sum.y;
-    // Vertical 1/2 * 1/2 box average over the two luma rows.
-    return vec2<f32>(0.5 * cb, 0.5 * cr);
-}
-
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(32, 4)
 fn cs_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let width = params.row0.x;
-    let height = params.row0.y;
+    let width = params.row3.x;
+    let height = params.row3.y;
     if (gid.x >= width || gid.y >= height) {
         return;
     }
     let texel = textureLoad(work_tex, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
-    let encoded = unpremultiply_srgb(texel);
-    let r = u32(clamp(round(encoded.r * 255.0), 0.0, 255.0));
-    let g = u32(clamp(round(encoded.g * 255.0), 0.0, 255.0));
-    let b = u32(clamp(round(encoded.b * 255.0), 0.0, 255.0));
-    let a = u32(clamp(round(encoded.a * 255.0), 0.0, 255.0));
-    let packed = r | (g << 8u) | (b << 16u) | (a << 24u);
-    out_words[gid.y * width + gid.x] = packed;
+    out_words[gid.y * width + gid.x] = unpremultiply_srgb8(texel);
 }
 
-@compute @workgroup_size(8, 8)
+// Shared Stage 1 / Stage 2 for NV12 and 10-bit planar YUV420 output.
+// Stage 1 (before the single barrier): only the rightmost column of each 4x2 thread and its
+// chroma sum are loaded/stored; no IGN, no quantization, no halo load and zero divergence.
+// Only 4 f32 values stay live across the barrier (c3_y + col3_sum).
+// Stage 2 is a two-wave pipeline: wave 1 loads r0/r1 plus the optional boundary halo and
+// immediately converts c0, collapsing the halo to two f32 values; wave 2 issues r2 and converts
+// c1 while r2 is in flight, then converts c2. IGN is computed late with a short lifetime and
+// Y/U/V are quantized with vector operations.
+fn compute_4x2(
+    gx: u32,
+    gy: u32,
+    lx: u32,
+    ly: u32,
+    valid: bool,
+) -> Quantized4x2 {
+    let ux0 = gx * 4u;
+    let uy0 = gy * 2u;
+
+    var c3_y = vec2<f32>(0.0);
+    var col3_sum = vec2<f32>(0.0);
+    if (valid) {
+        let c3 = load_column(i32(ux0) + 3, i32(uy0));
+        c3_y = vec2<f32>(c3.top.x, c3.bottom.x);
+        col3_sum = column_sum(c3);
+        let slot = ly * 16u + lx;
+        smem_right_cb[slot] = col3_sum.x;
+        smem_right_cr[slot] = col3_sum.y;
+    }
+
+    // Single barrier for the pass; every invocation of the entry point reaches it.
+    workgroupBarrier();
+
+    var result = Quantized4x2(vec4<u32>(0u), vec4<u32>(0u), vec4<u32>(0u));
+    if (valid) {
+        let x0 = i32(ux0);
+        let y0 = i32(uy0);
+        let w_prev = params.row2.z;
+        let w_center = params.row2.w;
+
+        // Wave 1: r0/r1 and the optional boundary halo load first; convert c0 immediately after
+        // so its raw vec3s die while r1 and the halo loads are still in flight.
+        let r0t = load_linear(vec2<i32>(x0, y0));
+        let r0b = load_linear(vec2<i32>(x0, y0 + 1));
+        let r1t = load_linear(vec2<i32>(x0 + 1, y0));
+        let r1b = load_linear(vec2<i32>(x0 + 1, y0 + 1));
+        let need_halo = lx == 0u && gx > 0u && w_prev > 0.0;
+        var h_top = vec3<f32>(0.0);
+        var h_bottom = vec3<f32>(0.0);
+        if (need_halo) {
+            h_top = load_linear(vec2<i32>(x0 - 1, y0));
+            h_bottom = load_linear(vec2<i32>(x0 - 1, y0 + 1));
+        }
+        let c0 = ColumnRaw(ycbcr_raw(r0t), ycbcr_raw(r0b));
+        let y0v = vec2<f32>(c0.top.x, c0.bottom.x);
+        let sum0 = column_sum(c0);
+
+        // Collapse the loaded halo columns to two f32 values right away. The outer branch is
+        // uniform for the whole dispatch (centered chroma skips the halo path entirely).
+        var halo = vec2<f32>(0.0);
+        if (w_prev > 0.0) {
+            if (lx > 0u) {
+                let prev = ly * 16u + lx - 1u;
+                halo = vec2<f32>(smem_right_cb[prev], smem_right_cr[prev]);
+            } else if (gx == 0u) {
+                halo = sum0;
+            } else {
+                let ht = ycbcr_raw(h_top);
+                let hb = ycbcr_raw(h_bottom);
+                halo = vec2<f32>(ht.y + hb.y, ht.z + hb.z);
+            }
+        }
+
+        // Wave 2: issue r2, convert c1 while r2 is in flight, then finish the left block before
+        // converting c2 so halo and sum0 die early.
+        let r2t = load_linear(vec2<i32>(x0 + 2, y0));
+        let r2b = load_linear(vec2<i32>(x0 + 2, y0 + 1));
+        let c1 = ColumnRaw(ycbcr_raw(r1t), ycbcr_raw(r1b));
+        let y1v = vec2<f32>(c1.top.x, c1.bottom.x);
+        let sum1 = column_sum(c1);
+
+        let w_right = 1.0 - w_prev - w_center;
+        let left_raw = fma(
+            vec2<f32>(w_prev),
+            halo,
+            fma(vec2<f32>(w_right), sum1, w_center * sum0),
+        );
+
+        let c2 = ColumnRaw(ycbcr_raw(r2t), ycbcr_raw(r2b));
+        let y2v = vec2<f32>(c2.top.x, c2.bottom.x);
+        let sum2 = column_sum(c2);
+
+        let ign = ign_4x2(ux0, uy0);
+        let y_top = quantize_luma4(
+            vec4<f32>(y0v.x, y1v.x, y2v.x, c3_y.x),
+            ign.top,
+        );
+        let y_bottom = quantize_luma4(
+            vec4<f32>(y0v.y, y1v.y, y2v.y, c3_y.y),
+            ign.bottom,
+        );
+
+        // The right block's halo is this thread's column x0 + 1 (sum1, already in registers).
+        let right_raw = fma(
+            vec2<f32>(w_prev),
+            sum1,
+            fma(vec2<f32>(w_right), col3_sum, w_center * sum2),
+        );
+
+        let block_base = fract(dot(vec2<f32>(f32(gx * 2u), f32(gy)), IGN_K));
+        let uv_offsets = vec4<f32>(
+            0.0,
+            IGN_K.x,
+            IGN_V_SHIFT,
+            IGN_V_SHIFT + IGN_K.x,
+        );
+        let uv_ign = fract(IGN_MULT * fract(vec4<f32>(block_base) + uv_offsets));
+        let uv = quantize_chroma4(
+            vec4<f32>(left_raw.x, right_raw.x, left_raw.y, right_raw.y),
+            uv_ign,
+        );
+        result = Quantized4x2(y_top, y_bottom, uv);
+    }
+    return result;
+}
+
+@compute @workgroup_size(16, 4)
 fn cs_nv12(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let width = params.row0.x;
-    let height = params.row0.y;
-    let chroma_w = width / 2u;
-    let chroma_h = height / 2u;
-    let bx = gid.x;
-    let by = gid.y;
-    let lx = lid.x;
-    let ly = lid.y;
-    let valid = bx < chroma_w && by < chroma_h;
-
-    var c00 = vec3<f32>(0.0);
-    var c10 = vec3<f32>(0.0);
-    var c01 = vec3<f32>(0.0);
-    var c11 = vec3<f32>(0.0);
+    let width = params.row3.x;
+    let height = params.row3.y;
+    let gx = gid.x;
+    let gy = gid.y;
+    let valid = gx < width / 4u && gy < height / 2u;
+    let q = compute_4x2(gx, gy, lid.x, lid.y, valid);
     if (valid) {
-        let x0 = i32(bx * 2u);
-        let y0 = i32(by * 2u);
-        c00 = ycbcr_of(load_linear_clamped(vec2<i32>(x0, y0)));
-        c10 = ycbcr_of(load_linear_clamped(vec2<i32>(x0 + 1, y0)));
-        c01 = ycbcr_of(load_linear_clamped(vec2<i32>(x0, y0 + 1)));
-        c11 = ycbcr_of(load_linear_clamped(vec2<i32>(x0 + 1, y0 + 1)));
-    }
-
-    // Share this block's right-column chroma sum with the block to its right in the workgroup.
-    smem_right_chroma[ly][lx] = vec2<f32>(c10.y + c11.y, c10.z + c11.z);
-    workgroupBarrier();
-
-    var y00 = 0u;
-    var y10 = 0u;
-    var y01 = 0u;
-    var y11 = 0u;
-    var u_code = 0u;
-    var v_code = 0u;
-    if (valid) {
-        let ux0 = bx * 2u;
-        let uy0 = by * 2u;
-        y00 = quantize_luma(c00.x, dither_offset(vec2<u32>(ux0, uy0)));
-        y10 = quantize_luma(c10.x, dither_offset(vec2<u32>(ux0 + 1u, uy0)));
-        y01 = quantize_luma(c01.x, dither_offset(vec2<u32>(ux0, uy0 + 1u)));
-        y11 = quantize_luma(c11.x, dither_offset(vec2<u32>(ux0 + 1u, uy0 + 1u)));
-
-        var halo = vec2<f32>(0.0);
-        if (lx > 0u) {
-            halo = smem_right_chroma[ly][lx - 1u];
-        } else if (bx == 0u) {
-            // Clamp-to-edge: the halo column is column 0 (same as this block's left column).
-            halo = vec2<f32>(c00.y + c01.y, c00.z + c01.z);
-        } else if (params.row2.x < 0.0) {
-            // Only the first column of non-zero workgroups reloads the halo column, and only
-            // when the left-sited (halo-weighted) filter is active.
-            let x0 = i32(bx * 2u);
-            let y0 = i32(by * 2u);
-            let halo_top = ycbcr_of(load_linear_clamped(vec2<i32>(x0 - 1, y0)));
-            let halo_bottom = ycbcr_of(load_linear_clamped(vec2<i32>(x0 - 1, y0 + 1)));
-            halo = vec2<f32>(halo_top.y + halo_bottom.y, halo_top.z + halo_bottom.z);
-        }
-        let chroma = chroma_sample(c00, c10, c01, c11, halo);
-        let u_dither = dither_offset(vec2<u32>(bx, by));
-        let v_dither = dither_offset(vec2<u32>(bx + 17u, by + 31u));
-        u_code = quantize_chroma(chroma.x, u_dither);
-        v_code = quantize_chroma(chroma.y, v_dither);
-    }
-
-    smem_pack_0[ly][lx] = y00 | (y10 << 8u);
-    smem_pack_1[ly][lx] = y01 | (y11 << 8u);
-    smem_pack_2[ly][lx] = u_code | (v_code << 8u);
-    workgroupBarrier();
-
-    // Pair adjacent 2-pixel blocks into one 4-byte word per row (width % 4 == 0 guarantees
-    // even chroma_w and aligned row/byte offsets).
-    if (valid && (lx & 1u) == 0u) {
-        let right_lx = lx + 1u;
-        let x0 = bx * 2u;
-        let y0 = by * 2u;
-        let y_row0_word = (y0 * width + x0) / 4u;
-        let y_row1_word = ((y0 + 1u) * width + x0) / 4u;
-        out_words[y_row0_word] =
-            smem_pack_0[ly][lx] | (smem_pack_0[ly][right_lx] << 16u);
-        out_words[y_row1_word] =
-            smem_pack_1[ly][lx] | (smem_pack_1[ly][right_lx] << 16u);
-        let uv_word = (width * height + by * width + x0) / 4u;
-        out_words[uv_word] =
-            smem_pack_2[ly][lx] | (smem_pack_2[ly][right_lx] << 16u);
+        let uy0 = gy * 2u;
+        let row_words = width / 4u;
+        let row0_word = uy0 * row_words + gx;
+        let row1_word = row0_word + row_words;
+        out_words[row0_word] =
+            q.y_top.x | (q.y_top.y << 8u) | (q.y_top.z << 16u) | (q.y_top.w << 24u);
+        out_words[row1_word] =
+            q.y_bottom.x | (q.y_bottom.y << 8u) | (q.y_bottom.z << 16u) | (q.y_bottom.w << 24u);
+        out_words[params.row3.z + gy * row_words + gx] =
+            q.uv.x | (q.uv.z << 8u) | (q.uv.y << 16u) | (q.uv.w << 24u);
     }
 }
 
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(16, 4)
 fn cs_yuv420p10(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let width = params.row0.x;
-    let height = params.row0.y;
-    let chroma_w = width / 2u;
-    let chroma_h = height / 2u;
-    let bx = gid.x;
-    let by = gid.y;
-    let lx = lid.x;
-    let ly = lid.y;
-    let valid = bx < chroma_w && by < chroma_h;
-
-    var c00 = vec3<f32>(0.0);
-    var c10 = vec3<f32>(0.0);
-    var c01 = vec3<f32>(0.0);
-    var c11 = vec3<f32>(0.0);
+    let width = params.row3.x;
+    let height = params.row3.y;
+    let gx = gid.x;
+    let gy = gid.y;
+    let valid = gx < width / 4u && gy < height / 2u;
+    let q = compute_4x2(gx, gy, lid.x, lid.y, valid);
     if (valid) {
-        let x0 = i32(bx * 2u);
-        let y0 = i32(by * 2u);
-        c00 = ycbcr_of(load_linear_clamped(vec2<i32>(x0, y0)));
-        c10 = ycbcr_of(load_linear_clamped(vec2<i32>(x0 + 1, y0)));
-        c01 = ycbcr_of(load_linear_clamped(vec2<i32>(x0, y0 + 1)));
-        c11 = ycbcr_of(load_linear_clamped(vec2<i32>(x0 + 1, y0 + 1)));
-    }
-
-    smem_right_chroma[ly][lx] = vec2<f32>(c10.y + c11.y, c10.z + c11.z);
-    workgroupBarrier();
-
-    var y00 = 0u;
-    var y10 = 0u;
-    var y01 = 0u;
-    var y11 = 0u;
-    var u_code = 0u;
-    var v_code = 0u;
-    if (valid) {
-        let ux0 = bx * 2u;
-        let uy0 = by * 2u;
-        y00 = quantize_luma(c00.x, dither_offset(vec2<u32>(ux0, uy0)));
-        y10 = quantize_luma(c10.x, dither_offset(vec2<u32>(ux0 + 1u, uy0)));
-        y01 = quantize_luma(c01.x, dither_offset(vec2<u32>(ux0, uy0 + 1u)));
-        y11 = quantize_luma(c11.x, dither_offset(vec2<u32>(ux0 + 1u, uy0 + 1u)));
-
-        var halo = vec2<f32>(0.0);
-        if (lx > 0u) {
-            halo = smem_right_chroma[ly][lx - 1u];
-        } else if (bx == 0u) {
-            halo = vec2<f32>(c00.y + c01.y, c00.z + c01.z);
-        } else if (params.row2.x < 0.0) {
-            let x0 = i32(bx * 2u);
-            let y0 = i32(by * 2u);
-            let halo_top = ycbcr_of(load_linear_clamped(vec2<i32>(x0 - 1, y0)));
-            let halo_bottom = ycbcr_of(load_linear_clamped(vec2<i32>(x0 - 1, y0 + 1)));
-            halo = vec2<f32>(halo_top.y + halo_bottom.y, halo_top.z + halo_bottom.z);
-        }
-        let chroma = chroma_sample(c00, c10, c01, c11, halo);
-        let u_dither = dither_offset(vec2<u32>(bx, by));
-        let v_dither = dither_offset(vec2<u32>(bx + 17u, by + 31u));
-        u_code = quantize_chroma(chroma.x, u_dither);
-        v_code = quantize_chroma(chroma.y, v_dither);
-
-        // Y plane: two horizontally adjacent u16 samples form one 4-byte aligned word per row.
-        let y_row0_word = by * width + bx;
-        let y_row1_word = by * width + width / 2u + bx;
-        out_words[y_row0_word] = y00 | (y10 << 16u);
-        out_words[y_row1_word] = y01 | (y11 << 16u);
-    }
-
-    smem_pack_0[ly][lx] = u_code;
-    smem_pack_1[ly][lx] = v_code;
-    workgroupBarrier();
-
-    if (valid && (lx & 1u) == 0u) {
-        let right_lx = lx + 1u;
-        let pixels = width * height;
-        let x0 = bx * 2u;
-        let u_word = (2u * pixels + by * width + x0) / 4u;
-        let v_word = (2u * pixels + pixels / 2u + by * width + x0) / 4u;
-        out_words[u_word] =
-            smem_pack_0[ly][lx] | (smem_pack_0[ly][right_lx] << 16u);
-        out_words[v_word] =
-            smem_pack_1[ly][lx] | (smem_pack_1[ly][right_lx] << 16u);
+        let uy0 = gy * 2u;
+        let row_pairs = width / 4u;
+        let row0_pair = uy0 * row_pairs + gx;
+        let row1_pair = row0_pair + row_pairs;
+        // Each 4x2 thread owns one aligned vec2<u32> pair per luma row (two u32 words), so the
+        // backend emits one 64-bit store per row (STG.64 / dwordx2).
+        out_pairs[row0_pair] = vec2<u32>(
+            q.y_top.x | (q.y_top.y << 16u),
+            q.y_top.z | (q.y_top.w << 16u),
+        );
+        out_pairs[row1_pair] = vec2<u32>(
+            q.y_bottom.x | (q.y_bottom.y << 16u),
+            q.y_bottom.z | (q.y_bottom.w << 16u),
+        );
+        out_words[params.row3.z + gy * row_pairs + gx] = q.uv.x | (q.uv.y << 16u);
+        out_words[params.row3.w + gy * row_pairs + gx] = q.uv.z | (q.uv.w << 16u);
     }
 }
