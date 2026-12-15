@@ -6,7 +6,7 @@
 
 ## Правила ведения бэклога
 
-- Фазы выполняются последовательно: сначала рабочий NLE с `CommandBus` и GUI, затем Live MCP-мост, затем headless MCP и оптимизация рендера.
+- Фазы выполняются последовательно: сначала рабочий NLE с `CommandBus`, аудио-движком и GUI, затем Live MCP-мост, затем headless MCP и оптимизация рендера.
 - Задача отмечается `[x]` после прохождения общих гейтов; фаза закрывается только когда отмечены все её задачи и все пункты Definition of Done.
 - При изменении `kerframe-core` обязательно добавляются/обновляются unit-тесты транзакций, `Undo/Redo` и кейфреймов.
 - При изменении `kerframe-render` обязательно обновляются/проходят golden-frame тесты.
@@ -55,9 +55,9 @@ cargo test -p kerframe-render
 
 ---
 
-## Фаза 2: Аудио-движок и GUI-редактор на `Iced`
+## Фаза 2: Аудио-движок
 
-- **Цель:** полноценный интерактивный NLE для повседневного монтажа — с базовой дизайн-системой, звуком, эргономикой таймлайна и защитой от потери проекта.
+- **Цель:** полноценный детерминированный аудио-движок (real-time превью и offline-экспорт) с обработкой звука и подключением к экспорту.
 
 ### Задачи
 
@@ -65,20 +65,13 @@ cargo test -p kerframe-render
 - [ ] **2.2.** Добавить micro-fades и аудио-переходы: автоматические короткие fade-in/out (5–20 мс) на склейках речи для устранения цифровых щелчков; fade in/out из `AudioParams`; `Audio Crossfade` на стыке соседних аудио-клипов одной дорожки (модель/команды — в [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 3.8).
 - [ ] **2.3.** Добавить pitch-preserved time stretch для `speed != 1.0`: выбор режима на клипе (`Varispeed` через `rubato` или `PitchPreserved` через `signalsmith-stretch`/WSOLA), сохранение высоты тона речи при ускорении/замедлении, синхронность с видео и детерминизм real-time/offline.
 - [ ] **2.4.** Реализовать базовую цепочку обработки звука: 3-полосный EQ, компрессор, noise gate, peak limiter и мастер-нормализация громкости к целевому LUFS (по умолчанию `-14 LUFS` для YouTube, ITU-R BS.1770 / EBU R128); volume envelopes/ducking (приглушение музыки под голосом по огибающей/сайдчейну). Всё детерминировано в превью и offline-экспорте.
-- [ ] **2.5.** Спроектировать `kerframe-ui/src/theme/` (`ThemeTokens`, `Shadcn Zinc` по умолчанию, `iced_adapter`) и базовый набор стилевых хелперов `kerframe-ui/src/style/` + подключить шрифты `Geist` / `Geist Mono` (fallback `Inter` / `JetBrains Mono`) + базовый `settings.json` (выбранная тема и `lock_viewport_neutral`, default `true`).
-- [ ] **2.6.** Собрать `kerframe-ui` на `iced`: окно плеера через `iced_wgpu` custom shader (zero-copy), переключатель разрешения превью (`Full | 1/2 | 1/4 | 1/8`).
-- [ ] **2.7.** Написать кастомный виджет таймлайна на `iced::widget::Canvas` (зум, скраббинг, drag-and-drop, razor/split, waveform, snapping), полностью завязанный на `ThemeTokens`.
-- [ ] **2.8.** Реализовать эргономику склеек: **Ripple Edit / Ripple Delete** (удаление/обрезка со сдвигом всего справа налево), **Linked A/V** (видео и звук двигаются/режутся вместе) и **J/L-cut** (модификатор, например `Alt`-drag, вытягивает край аудио под соседний кадр); команды `RippleDelete`/`RippleTrimClip` и группы связей — в модели.
-- [ ] **2.9.** Добавить маркеры таймлайна (время, имя, цвет; отображение на линейке, переход к маркеру) и **J/K/L shuttle** с фиксированными скоростями `2×/4×/8×` для быстрого отсмотра; маркеры доступны ИИ-агенту через MCP (например, «вырежи всё между маркерами A и B»).
-- [ ] **2.10.** Добавить инспектор свойств (drag-to-scrub + ввод), расширенный под звук (EQ/компрессор/gate/limiter/LUFS, stretch mode, ducking), горячие клавиши (`Space`, `J/K/L`, `I/O`, `Ctrl+Z/Y`, ripple/linked-модификаторы), Command Palette (`Ctrl+K`), панель экспорта и статус-бар с телеметрией (HUD).
-- [ ] **2.11.** Связать GUI и экспорт: `kerframe-cli` прокидывает в `kerframe-ui` handle (`tokio::sync::mpsc`-канал) для `StartExport(ExportConfig)` / `CancelExport` и канал событий `ExportStatus`; `kerframe-cli::ExportService` создаёт адаптер `AudioSampleSource` над offline-микшером `kerframe-audio` (с цепочкой обработки и LUFS-нормализацией) и передаёт его в `kerframe-render` (без прямой зависимости между `kerframe-render` и `kerframe-audio`).
-- [ ] **2.12.** Реализовать auto-save и crash recovery: периодический атомарный дамп `.kerframe.json`/журнала транзакций в конфиг/временную директорию, восстановление несохранённой сессии при следующем запуске с явным выбором пользователя; повреждённый recovery-файл не ломает запуск.
+- [ ] **2.5.** Подключить аудио к экспорту: в `kerframe-cli::ExportService` создать адаптер `AudioSampleSource` над offline-микшером `kerframe-audio` (с цепочкой обработки и LUFS-нормализацией) и передавать его в `kerframe-render` (без прямой зависимости между `kerframe-render` и `kerframe-audio`); поддержать `include_audio` и целевой LUFS в `ExportConfig`/`ExportService`.
 
 ### Definition of Done
 
-- [ ] Можно открыть видеофайл, порезать на таймлайне с ripple/linked-монтажом и J/L-cut, наложить второе видео и звук, расставить маркеры, воспроизвести превью с синхронизацией A/V (включая J/K/L shuttle) и экспортировать через NVENC/AMF/QSV/VideoToolbox/CPU (в LGPL-сборке CPU-энкодеры — `libopenh264`/`libsvtav1`) в строгом `Shadcn Zinc` UI без захардкоженных цветов; видео и аудио в экспорте сведены через `ExportService`/`AudioSampleSource`.
-- [ ] Звук проходит цепочку EQ → compressor → noise gate → limiter → loudness normalization (`-14 LUFS` по умолчанию), на склейках нет щелчков (micro-fades/кроссфейды), `speed != 1.0` работает в обоих режимах (`Varispeed` и pitch-preserved `PitchPreserved`), ducking/огибающие воспроизводятся одинаково в real-time и offline.
-- [ ] `lock_viewport_neutral` соблюдается (настройка из `settings.json`, default `true`); при смене темы кэш `Canvas` сбрасывается; аудио-микс детерминирован в real-time и offline; auto-save восстанавливает проект после аварийного завершения.
+- [ ] `kerframe-audio` принимает готовые `f32` PCM-блоки от `kerframe-media` без `rsmpeg`/FFI, поддерживает ресемплинг/varispeed, `cpal` playback с lock-free `rtrb` и мастер-клоком `playhead_us`; `speed != 1.0` работает в обоих режимах (`Varispeed` и pitch-preserved `PitchPreserved`).
+- [ ] Звук проходит цепочку EQ → compressor → noise gate → limiter → loudness normalization (`-14 LUFS` по умолчанию), на склейках нет щелчков (micro-fades/кроссфейды), ducking/огибающие воспроизводятся одинаково в real-time и offline; аудио-микс детерминирован в real-time и offline.
+- [ ] Экспорт через `kerframe-cli::ExportService` и адаптер `AudioSampleSource` сводит видео и аудио в валидный MP4 с синхронной аудиодорожкой.
 - [ ] Проверки DoD пройдены.
 
 ### Проверка DoD
@@ -88,6 +81,40 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p kerframe-audio
+cargo test -p kerframe-cli
+```
+
+Плюс ручная/интеграционная проверка: экспорт проекта с аудио через `kerframe-cli` даёт валидный MP4 с синхронной аудиодорожкой, прошедшей цепочку обработки и LUFS-нормализацию; offline-микс детерминирован.
+
+---
+
+## Фаза 3: GUI-редактор на `Iced`
+
+- **Цель:** полноценный интерактивный NLE для повседневного монтажа — с базовой дизайн-системой, эргономикой таймлайна, связью с готовым аудио-движком и защитой от потери проекта.
+
+### Задачи
+
+- [ ] **3.1.** Спроектировать `kerframe-ui/src/theme/` (`ThemeTokens`, `Shadcn Zinc` по умолчанию, `iced_adapter`) и базовый набор стилевых хелперов `kerframe-ui/src/style/` + подключить шрифты `Geist` / `Geist Mono` (fallback `Inter` / `JetBrains Mono`) + базовый `settings.json` (выбранная тема и `lock_viewport_neutral`, default `true`).
+- [ ] **3.2.** Собрать `kerframe-ui` на `iced`: окно плеера через `iced_wgpu` custom shader (zero-copy), переключатель разрешения превью (`Full | 1/2 | 1/4 | 1/8`).
+- [ ] **3.3.** Написать кастомный виджет таймлайна на `iced::widget::Canvas` (зум, скраббинг, drag-and-drop, razor/split, waveform, snapping), полностью завязанный на `ThemeTokens`.
+- [ ] **3.4.** Реализовать эргономику склеек: **Ripple Edit / Ripple Delete** (удаление/обрезка со сдвигом всего справа налево), **Linked A/V** (видео и звук двигаются/режутся вместе) и **J/L-cut** (модификатор, например `Alt`-drag, вытягивает край аудио под соседний кадр); команды `RippleDelete`/`RippleTrimClip` и группы связей — в модели.
+- [ ] **3.5.** Добавить маркеры таймлайна (время, имя, цвет; отображение на линейке, переход к маркеру) и **J/K/L shuttle** с фиксированными скоростями `2×/4×/8×` для быстрого отсмотра; маркеры доступны ИИ-агенту через MCP (например, «вырежи всё между маркерами A и B»).
+- [ ] **3.6.** Добавить инспектор свойств (drag-to-scrub + ввод), расширенный под звук (EQ/компрессор/gate/limiter/LUFS, stretch mode, ducking), горячие клавиши (`Space`, `J/K/L`, `I/O`, `Ctrl+Z/Y`, ripple/linked-модификаторы), Command Palette (`Ctrl+K`), панель экспорта и статус-бар с телеметрией (HUD).
+- [ ] **3.7.** Связать GUI и экспорт: `kerframe-cli` прокидывает в `kerframe-ui` handle (`tokio::sync::mpsc`-канал) для `StartExport(ExportConfig)` / `CancelExport` и канал событий `ExportStatus`; UI использует `kerframe-cli::ExportService` и готовый с Фазы 2 адаптер `AudioSampleSource` над offline-микшером `kerframe-audio` (без прямой зависимости между `kerframe-render` и `kerframe-audio`).
+- [ ] **3.8.** Реализовать auto-save и crash recovery: периодический атомарный дамп `.kerframe.json`/журнала транзакций в конфиг/временную директорию, восстановление несохранённой сессии при следующем запуске с явным выбором пользователя; повреждённый recovery-файл не ломает запуск.
+
+### Definition of Done
+
+- [ ] Можно открыть видеофайл, порезать на таймлайне с ripple/linked-монтажом и J/L-cut, наложить второе видео и звук, расставить маркеры, воспроизвести превью с синхронизацией A/V (включая J/K/L shuttle) и экспортировать через NVENC/AMF/QSV/VideoToolbox/CPU (в LGPL-сборке CPU-энкодеры — `libopenh264`/`libsvtav1`) в строгом `Shadcn Zinc` UI без захардкоженных цветов; видео и аудио в экспорте сведены через `ExportService`/`AudioSampleSource`.
+- [ ] `lock_viewport_neutral` соблюдается (настройка из `settings.json`, default `true`); при смене темы кэш `Canvas` сбрасывается; auto-save восстанавливает проект после аварийного завершения.
+- [ ] Проверки DoD пройдены.
+
+### Проверка DoD
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 cargo test -p kerframe-ui
 ```
 
@@ -95,23 +122,23 @@ cargo test -p kerframe-ui
 
 ---
 
-## Фаза 3: Эффекты, кейфреймы, цвет, субтитры, прокси и темизация
+## Фаза 4: Эффекты, кейфреймы, цвет, субтитры, прокси и темизация
 
 - **Цель:** довести монтажные возможности, цвет и кастомизацию UI до уровня, достаточного для повседневной работы с 4K/HDR/VFR исходниками.
 
 ### Задачи
 
-- [ ] **3.1.** Добавить редактор кейфреймов (кривые easing) для трансформаций, громкости и параметров эффектов/аудио-цепочки.
-- [ ] **3.2.** Подключить WESL-компоновку (общие функции/модули, совместимая с `wgpu` версия тулчейна) и дописать пост-эффекты: `Dual Kawase Blur`, `Drop Shadow`, `Color Grade + 3D LUT`, `Chroma Key`, скругления и рамки; расширить `Color Grade` параметрами Exposure, Contrast, Saturation, White Balance (Temp/Tint), Lift/Gamma/Gain и загрузкой `.cube` 3D LUT с валидацией файла.
-- [ ] **3.3.** Реализовать HDR → SDR tone mapping на выходе: селектируемые операторы Reinhard / BT.2390 / ACES (с экспозицией/white point), чтобы PQ/HLG-входы выше 100 нит не клиппились в белый; корректные цветовые метаданные выхода и golden-frame тесты для HDR-входов.
-- [ ] **3.4.** Реализовать маски слоя: Rect / Ellipse, Feather, Invert; комбинирование масок с blur/color/chroma-key для блюра лица/ника/номера карты и сплит-скрина; оверлей масок в плеере.
-- [ ] **3.5.** Добавить базовые видеопереходы на стыке двух клипов одной дорожки: `Cross-dissolve`, `Dip to Black`, `Slide/Wipe`; детерминированная длительность/хэндлы и синхронный аудио-кроссфейд при необходимости.
-- [ ] **3.6.** Добавить Adjustment Layers (стек эффектов/цветокоррекции одним верхним слоем сразу на нижние дорожки) и Compound Clips (вложенные группы: плашка + текст + иконка как единый блок с анимацией).
-- [ ] **3.7.** Добавить Speed Ramp (кривая скорости/кейфреймы), Reverse (обратное воспроизведение видео и аудио) и Freeze Frame (удержание кадра); согласовать с pitch-preserved stretch и правилами `source_in`/`duration`.
-- [ ] **3.8.** Реализовать импорт `.srt`/`.ass`/JSON в обычные текстовые клипы на дорожке `Overlay/Text` (inline `TextClipData`, `asset_id = None`) и рендер стилизованных субтитров/текста; редактирование — теми же `SplitClip`/`MoveClip`/`TrimClip`/`SetProperty`, что и для остальных клипов.
-- [ ] **3.9.** Обеспечить корректную работу с VFR (Variable Frame Rate): маппинг времени исходника строго по реальным PTS кадров (индекс `PTS → кадр`/поиск по времени вместо `frame_index / fps`), отсутствие накопленного A/V дрейфа на длинных VFR-записях (телефоны, OBS/ShadowPlay), предупреждение в UI/`import_asset`, сохранение тайминга в прокси.
-- [ ] **3.10.** Добавить фоновую генерацию All-Intra прокси (ProRes Proxy / DNxHR LB / H.264 All-Intra) с прогрессом/отменой и режим `Fast Lossless (-c copy)` для простых нарезок; прокси привязаны к `AssetId` и инвалидируются при смене исходника.
-- [ ] **3.11.** Подключить встроенный пакет тем (`Shadcn OLED`, `Catppuccin Mocha/Latte`, `Tokyo Night`, `Gruvbox Dark`), загрузку пользовательских JSON-тем из конфиг-директории и переключение темы без перезапуска через `Ctrl+K` / `Settings` с соблюдением `lock_viewport_neutral`.
+- [ ] **4.1.** Добавить редактор кейфреймов (кривые easing) для трансформаций, громкости и параметров эффектов/аудио-цепочки.
+- [ ] **4.2.** Подключить WESL-компоновку (общие функции/модули, совместимая с `wgpu` версия тулчейна) и дописать пост-эффекты: `Dual Kawase Blur`, `Drop Shadow`, `Color Grade + 3D LUT`, `Chroma Key`, скругления и рамки; расширить `Color Grade` параметрами Exposure, Contrast, Saturation, White Balance (Temp/Tint), Lift/Gamma/Gain и загрузкой `.cube` 3D LUT с валидацией файла.
+- [ ] **4.3.** Реализовать HDR → SDR tone mapping на выходе: селектируемые операторы Reinhard / BT.2390 / ACES (с экспозицией/white point), чтобы PQ/HLG-входы выше 100 нит не клиппились в белый; корректные цветовые метаданные выхода и golden-frame тесты для HDR-входов.
+- [ ] **4.4.** Реализовать маски слоя: Rect / Ellipse, Feather, Invert; комбинирование масок с blur/color/chroma-key для блюра лица/ника/номера карты и сплит-скрина; оверлей масок в плеере.
+- [ ] **4.5.** Добавить базовые видеопереходы на стыке двух клипов одной дорожки: `Cross-dissolve`, `Dip to Black`, `Slide/Wipe`; детерминированная длительность/хэндлы и синхронный аудио-кроссфейд при необходимости.
+- [ ] **4.6.** Добавить Adjustment Layers (стек эффектов/цветокоррекции одним верхним слоем сразу на нижние дорожки) и Compound Clips (вложенные группы: плашка + текст + иконка как единый блок с анимацией).
+- [ ] **4.7.** Добавить Speed Ramp (кривая скорости/кейфреймы), Reverse (обратное воспроизведение видео и аудио) и Freeze Frame (удержание кадра); согласовать с pitch-preserved stretch и правилами `source_in`/`duration`.
+- [ ] **4.8.** Реализовать импорт `.srt`/`.ass`/JSON в обычные текстовые клипы на дорожке `Overlay/Text` (inline `TextClipData`, `asset_id = None`) и рендер стилизованных субтитров/текста; редактирование — теми же `SplitClip`/`MoveClip`/`TrimClip`/`SetProperty`, что и для остальных клипов.
+- [ ] **4.9.** Обеспечить корректную работу с VFR (Variable Frame Rate): маппинг времени исходника строго по реальным PTS кадров (индекс `PTS → кадр`/поиск по времени вместо `frame_index / fps`), отсутствие накопленного A/V дрейфа на длинных VFR-записях (телефоны, OBS/ShadowPlay), предупреждение в UI/`import_asset`, сохранение тайминга в прокси.
+- [ ] **4.10.** Добавить фоновую генерацию All-Intra прокси (ProRes Proxy / DNxHR LB / H.264 All-Intra) с прогрессом/отменой и режим `Fast Lossless (-c copy)` для простых нарезок; прокси привязаны к `AssetId` и инвалидируются при смене исходника.
+- [ ] **4.11.** Подключить встроенный пакет тем (`Shadcn OLED`, `Catppuccin Mocha/Latte`, `Tokyo Night`, `Gruvbox Dark`), загрузку пользовательских JSON-тем из конфиг-директории и переключение темы без перезапуска через `Ctrl+K` / `Settings` с соблюдением `lock_viewport_neutral`.
 
 ### Definition of Done
 
@@ -134,17 +161,17 @@ cargo test -p kerframe-core
 
 ---
 
-## Фаза 4: Live MCP-мост для ИИ-агентов
+## Фаза 5: Live MCP-мост для ИИ-агентов
 
 - **Цель:** совместный монтаж человека и агента в реальном времени, включая новые команды повседневного монтажа и маркеры.
 
 ### Задачи
 
-- [ ] **4.1.** Интегрировать `rmcp` в `kerframe-mcp` (зависимость только от `kerframe-core`, async trait `McpHost`) и поднять локальный мост из `kerframe-cli` в фоне живого GUI-процесса (loopback/IPC, порт по умолчанию `:9420`, фактический порт в HUD); `kerframe-cli` реализует `McpHost`, прокидывает каналы в управляющий контур `kerframe-ui` и не добавляет `kerframe-ui → kerframe-mcp`.
-- [ ] **4.2.** Реализовать все базовые MCP-инструменты по [`MCP_SPEC.md`](MCP_SPEC.md), включая `apply_edits` (через `McpHost` → `ProjectEngine::apply(Transaction)`) и `render_frame` (через `McpHost` → общий `Compositor`).
-- [ ] **4.3.** Добавить визуальную индикацию правок агента на таймлайне (`agent_highlight`), метки `[UI]` / `[MCP]` в истории транзакций и индикатор статуса MCP в HUD телеметрии.
-- [ ] **4.4.** Расширить MCP-контракт под новые возможности монтажа: маркеры в `get_project_state`/`get_timeline_slice` и управление ими через `apply_edits`; типизированные команды ripple/linked-монтажа, маркеров, переходов, масок, speed ramp/reverse/freeze, аудио-цепочки, ducking и adjustment/compound-клипов доступны агенту через общую схему `EditCommand`/`PropertyChange`/`AnimatedProperty` без строковых путей.
-- [ ] **4.5.** Проверить сценарий: агент импортирует видео, находит паузы по `get_audio_peaks`, вырезает их ripple-удалением между маркерами, импортирует субтитры, добавляет эффекты/маски/переходы/анимацию, применяет аудио-цепочку и loudness-нормализацию, проверяет кадры через `render_frame`, человек правит детали руками и запускает экспорт.
+- [ ] **5.1.** Интегрировать `rmcp` в `kerframe-mcp` (зависимость только от `kerframe-core`, async trait `McpHost`) и поднять локальный мост из `kerframe-cli` в фоне живого GUI-процесса (loopback/IPC, порт по умолчанию `:9420`, фактический порт в HUD); `kerframe-cli` реализует `McpHost`, прокидывает каналы в управляющий контур `kerframe-ui` и не добавляет `kerframe-ui → kerframe-mcp`.
+- [ ] **5.2.** Реализовать все базовые MCP-инструменты по [`MCP_SPEC.md`](MCP_SPEC.md), включая `apply_edits` (через `McpHost` → `ProjectEngine::apply(Transaction)`) и `render_frame` (через `McpHost` → общий `Compositor`).
+- [ ] **5.3.** Добавить визуальную индикацию правок агента на таймлайне (`agent_highlight`), метки `[UI]` / `[MCP]` в истории транзакций и индикатор статуса MCP в HUD телеметрии.
+- [ ] **5.4.** Расширить MCP-контракт под новые возможности монтажа: маркеры в `get_project_state`/`get_timeline_slice` и управление ими через `apply_edits`; типизированные команды ripple/linked-монтажа, маркеров, переходов, масок, speed ramp/reverse/freeze, аудио-цепочки, ducking и adjustment/compound-клипов доступны агенту через общую схему `EditCommand`/`PropertyChange`/`AnimatedProperty` без строковых путей.
+- [ ] **5.5.** Проверить сценарий: агент импортирует видео, находит паузы по `get_audio_peaks`, вырезает их ripple-удалением между маркерами, импортирует субтитры, добавляет эффекты/маски/переходы/анимацию, применяет аудио-цепочку и loudness-нормализацию, проверяет кадры через `render_frame`, человек правит детали руками и запускает экспорт.
 
 ### Definition of Done
 
@@ -166,20 +193,20 @@ cargo test -p kerframe-mcp
 
 ---
 
-## Фаза 5: Полировка, оптимизация и Headless MCP (v1.0)
+## Фаза 6: Полировка, оптимизация и Headless MCP (v1.0)
 
 - **Цель:** готовность к open-source релизу v1.0: headless MCP, GPU-resident оптимизации рендера и стабильный CI/CD на всех платформах.
 
 ### Задачи
 
-- [ ] **5.1.** Добавить headless-режим в `kerframe-cli` для работы MCP без GUI (управляющий контур с `ProjectEngine`, `McpHost` напрямую, те же контракты инструментов и `Transaction`, что и в Live-режиме).
-- [ ] **5.2.** Добавить token overrides из `settings.json` и опциональный hot-reload пользовательских тем (`notify`).
-- [ ] **5.3.** Реализовать zero-copy вход GPU через `wgpu::hal` interop: получать от `rsmpeg` аппаратную поверхность (Windows: `ID3D11Texture2D`/DX12 shared handle; macOS: `IOSurface`; Linux: `DMA-BUF`/VAAPI) и оборачивать её в `wgpu::Texture` через `Device::create_texture_from_hal` без `hwframe_transfer_data`/`queue.write_texture`; при отсутствии поддержки — текущий fallback через RAM. Весь FFI/`unsafe` остаётся изолирован в `kerframe-media`, `kerframe-render` получает безопасный handle/API.
-- [ ] **5.4.** Реализовать прямой `rsmpeg`-энкодер (`AVCodecContext`) через безопасную обёртку в `kerframe-media` и GPU-resident выход: передача готовой GPU-текстуры напрямую в `NVENC` / `VideoToolbox` / `VAAPI` (через нативные поверхности/CVPixelBuffer) без `readback → stdin pipe → ffmpeg`; текущий pipe-путь остаётся fallback для неподдерживаемых платформ/энкодеров.
-- [ ] **5.5.** Добавить асинхронный prefetch ring-buffer и пул буферов кадров: фоновый воркер декодирует на 8–16 кадров вперёд в кольцевой VRAM-пул, slab-пул переиспользуемых `Vec<u8>`/поверхностей (0 аллокаций в hot path), кэш последнего декодированного GOP (2–4 с) для быстрого скраббинга/реверса; превью и экспорт используют один пул/политику.
-- [ ] **5.6.** Реализовать shader fusion через WESL: объединять попиксельные эффекты (Color Grading + LUT + Chroma Key + Vignette/маски и т.п.) в один сгенерированный WGSL-проход вместо серии промежуточных `Rgba16Float`-текстур; отдельные проходы оставлять только для пространственных фильтров (Kawase Blur, Drop Shadow).
-- [ ] **5.7.** Добавить кэш рендера участков таймлайна (RAM/disk) и умную инвалидацию графа: хэшировать состояние стека эффектов/слоёв, переиспользовать VRAM/дисковый кэш нижних слоёв при правке верхних (Render-in-Place), использовать Smart Rendering/`-c copy` для нетронутых участков без эффектов (фиксируется в диагностическом журнале экспорта).
-- [ ] **5.8.** Настроить CI/CD (GitHub Actions) для сборок под Windows, Linux и macOS, актуализировать `README.md` под релиз v1.0, написать документацию по созданию тем и добавить в релизный архив `THIRD_PARTY_LICENSES` (SIL OFL 1.1 для встроенных шрифтов `Geist`/`Inter`/`JetBrains Mono`, текст LGPL и уведомления для динамического FFmpeg и других сторонних компонентов).
+- [ ] **6.1.** Добавить headless-режим в `kerframe-cli` для работы MCP без GUI (управляющий контур с `ProjectEngine`, `McpHost` напрямую, те же контракты инструментов и `Transaction`, что и в Live-режиме).
+- [ ] **6.2.** Добавить token overrides из `settings.json` и опциональный hot-reload пользовательских тем (`notify`).
+- [ ] **6.3.** Реализовать zero-copy вход GPU через `wgpu::hal` interop: получать от `rsmpeg` аппаратную поверхность (Windows: `ID3D11Texture2D`/DX12 shared handle; macOS: `IOSurface`; Linux: `DMA-BUF`/VAAPI) и оборачивать её в `wgpu::Texture` через `Device::create_texture_from_hal` без `hwframe_transfer_data`/`queue.write_texture`; при отсутствии поддержки — текущий fallback через RAM. Весь FFI/`unsafe` остаётся изолирован в `kerframe-media`, `kerframe-render` получает безопасный handle/API.
+- [ ] **6.4.** Реализовать прямой `rsmpeg`-энкодер (`AVCodecContext`) через безопасную обёртку в `kerframe-media` и GPU-resident выход: передача готовой GPU-текстуры напрямую в `NVENC` / `VideoToolbox` / `VAAPI` (через нативные поверхности/CVPixelBuffer) без `readback → stdin pipe → ffmpeg`; текущий pipe-путь остаётся fallback для неподдерживаемых платформ/энкодеров.
+- [ ] **6.5.** Добавить асинхронный prefetch ring-buffer и пул буферов кадров: фоновый воркер декодирует на 8–16 кадров вперёд в кольцевой VRAM-пул, slab-пул переиспользуемых `Vec<u8>`/поверхностей (0 аллокаций в hot path), кэш последнего декодированного GOP (2–4 с) для быстрого скраббинга/реверса; превью и экспорт используют один пул/политику.
+- [ ] **6.6.** Реализовать shader fusion через WESL: объединять попиксельные эффекты (Color Grading + LUT + Chroma Key + Vignette/маски и т.п.) в один сгенерированный WGSL-проход вместо серии промежуточных `Rgba16Float`-текстур; отдельные проходы оставлять только для пространственных фильтров (Kawase Blur, Drop Shadow).
+- [ ] **6.7.** Добавить кэш рендера участков таймлайна (RAM/disk) и умную инвалидацию графа: хэшировать состояние стека эффектов/слоёв, переиспользовать VRAM/дисковый кэш нижних слоёв при правке верхних (Render-in-Place), использовать Smart Rendering/`-c copy` для нетронутых участков без эффектов (фиксируется в диагностическом журнале экспорта).
+- [ ] **6.8.** Настроить CI/CD (GitHub Actions) для сборок под Windows, Linux и macOS, актуализировать `README.md` под релиз v1.0, написать документацию по созданию тем и добавить в релизный архив `THIRD_PARTY_LICENSES` (SIL OFL 1.1 для встроенных шрифтов `Geist`/`Inter`/`JetBrains Mono`, текст LGPL и уведомления для динамического FFmpeg и других сторонних компонентов).
 
 ### Definition of Done (v1.0)
 
