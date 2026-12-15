@@ -23,9 +23,9 @@ Kerframe — нативный кроссплатформенный NLE на Rust
 - `kerframe-render` → `kerframe-core`, `kerframe-media`
 - `kerframe-mcp` → `kerframe-core` **только** (сервер `rmcp` + async trait `McpHost`; без `kerframe-render`, `kerframe-media`, `kerframe-audio`, `kerframe-ui` и без `wgpu`)
 - `kerframe-ui` → `kerframe-core`, `kerframe-media`, `kerframe-render`, `kerframe-audio` (**без** `kerframe-mcp`)
-- `kerframe-cli` → все крейты (composition root: единый бинарник `kerframe`; поднимает `kerframe-ui` и `kerframe-mcp`, реализует `McpHost`, прокидывает каналы в управляющий контур и оркестрирует экспорт)
-- **FFI/`rsmpeg`:** весь `rsmpeg` и `unsafe` FFI — строго в `kerframe-media`; `kerframe-audio` получает готовые `f32` PCM-блоки через API/канал и не зависит от `rsmpeg`.
-- **Общие DTO:** `ExportConfig`, `ExportCommand`, `ExportStatus`, `EncoderInfo`, `AudioPeaks` определены один раз в `kerframe-core` (модули `export`/`media`) и не дублируются в других крейтах.
+- `kerframe-cli` → все крейты (composition root: единый бинарник `kerframe`; поднимает `kerframe-ui` и `kerframe-mcp`, реализует `McpHost`, прокидывает каналы в управляющий контур; `ExportService` собирает зависимости экспорта и прокидывает статус, а 3-стадийным циклом владеет `kerframe-render::export`)
+- **FFI/`rsmpeg`:** весь `rsmpeg` и `unsafe` FFI — строго в `kerframe-media`; `kerframe-audio` получает готовые `f32` PCM-блоки через API/канал и не зависит от `rsmpeg`; `kerframe-render` вызывает только безопасные `FramePayload::Cpu(Arc<DecodedFrame>)`/`Gpu` и `MediaEncoder`/декодер из `kerframe-media`.
+- **Общие DTO:** `ExportConfig` (включая `range` In/Out, аудиокодек `AAC`/MP4 по умолчанию и `Opus`/MKV-WebM, целевой LUFS), `ExportPreset`, `ExportCommand`, `ExportStatus`, `EncoderInfo`, `AudioPeaks` определены один раз в `kerframe-core` (модули `export`/`media`) и не дублируются в других крейтах.
 
 ## Strict Non-Goals (NEVER Implement)
 
@@ -37,11 +37,11 @@ Kerframe — нативный кроссплатформенный NLE на Rust
 
 ## Core Engineering Invariants
 
-1. **Единая шина мутаций:** ни `kerframe-ui`, ни `kerframe-mcp` не меняют `Project` напрямую — только через `ProjectEngine::apply(Transaction)`. `kerframe-mcp` зависит только от `kerframe-core` и работает с остальными крейтами через async trait `McpHost`, который реализует `kerframe-cli`.
+1. **Единая шина мутаций:** ни `kerframe-ui`, ни `kerframe-mcp` не меняют `Project` напрямую — только через `ProjectEngine::apply(Transaction)`. `kerframe-mcp` зависит только от `kerframe-core` и работает с остальными крейтами через async trait `McpHost`, который реализует `kerframe-cli`. UI-состояние сессии (например, высота дорожки) не входит в `Project`, не проходит через транзакции и не попадает в `Undo/Redo`; `TrackLocked`/`TrackHidden` и видео-фейды меняются транзакциями.
 2. **100% WYSIWYG:** превью, экспорт и `render_frame` для MCP обязаны использовать один и тот же `kerframe-render::Compositor`.
-3. **Единая версия `wgpu`:** `kerframe-render` обязан использовать строго ту же версию `wgpu`, что и `iced_wgpu`.
+3. **Единая версия `wgpu`:** `kerframe-render` обязан использовать строго ту же версию `wgpu`, что и `iced_wgpu`. Создание offscreen-устройства изолировано в одной фабрике `GpuContext::new_offscreen()` (в Фазе 6 её внутренности заменяются на `wgpu::hal`-инициализацию для zero-copy в одном месте).
 4. **Никаких блокировок UI и Audio-треда:**
-   - Декод, `ffprobe`, прокси, I/O и экспорт работают только в фоновых потоках/задачах.
+   - Декод, `ffprobe`, прокси, I/O и экспорт работают только в фоновых потоках/задачах; экспорт — развязанный 3-стадийный конвейер (`Decode` → `GPU Composite` → `Encode + Mux` через безопасный `MediaEncoder`), владелец цикла — `kerframe-render::export`.
    - В `cpal` audio callback запрещены аллокации (`Vec`/`Box`), мьютексы и системные вызовы — только lock-free `rtrb`.
 5. **Безопасность медиа-путей:** запрещены `unwrap()` / `expect()` в парсинге, декодере и пользовательских JSON-темах; ошибки не приводят к аварийному завершению процесса, а записываются в диагностический журнал (повреждённый кадр → placeholder).
 6. **Zero Hardcoded UI Styles:** в `kerframe-ui` запрещено хардкодить цвета, радиусы и толщины границ — всё читается из `ThemeTokens`; при смене темы очищается кэш `Canvas`. Инвариант `lock_viewport_neutral` сохраняет тёмную подложку плеера по умолчанию.
@@ -53,7 +53,7 @@ Kerframe — нативный кроссплатформенный NLE на Rust
 
 1. Определи крейт и задачу в `docs/ROADMAP.md`, прочитай профильные документы из карты выше.
 2. Соблюдай DAG, Non-Goals и инварианты; не обходи `ProjectEngine::apply(Transaction)` и не добавляй обходных путей для MCP.
-3. Пиши тесты вместе с изменением: для `kerframe-core` — транзакции, `Undo/Redo`, кейфреймы; для `kerframe-render` — golden-frame тесты при изменении пайплайна.
+3. Пиши тесты вместе с изменением: для `kerframe-core` — транзакции, `Undo/Redo`, кейфреймы; для `kerframe-render` — golden-frame тесты при изменении пайплайна и экспортный конвейер; для `kerframe-media` — VFR/PTS-тесты; для `kerframe-audio` — детерминированные offline PCM/DSP-тесты.
 4. Перед завершением задачи запусти все Verification Gates.
 5. Отмечай пункт в `docs/ROADMAP.md` как `[x]` только после прохождения DoD соответствующей фазы.
 

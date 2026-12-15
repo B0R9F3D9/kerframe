@@ -8,7 +8,7 @@
 
 - **Единое пространство человек + агент:** все правки — и из UI, и из MCP — проходят через атомарные транзакции `ProjectEngine::apply(Transaction)` с общим `Undo/Redo`.
 - **100% WYSIWYG:** превью, экспорт и MCP-инструмент `render_frame` используют один и тот же GPU-композитор `kerframe-render::Compositor`.
-- **Нативный стек:** Rust (Edition 2024), `iced` + `iced_wgpu`, `wgpu` + WGSL (WESL-компоновка — с Фазы 4), `rsmpeg`/FFmpeg, `cpal` + `rtrb` + `rubato` (+ pitch-preserved stretch в Фазе 2), `rmcp`. Без Electron, WebView и JavaScript.
+- **Нативный стек:** Rust (Edition 2024), `iced` + `iced_wgpu`, `wgpu` + WGSL (WESL-компоновка — с Фазы 4), `rsmpeg`/FFmpeg, `cpal` + `rtrb` + `rubato` (+ pitch-preserved stretch в Фазе 4), `rmcp`. Без Electron, WebView и JavaScript.
 - **Дизайн-система:** `Shadcn Zinc` по умолчанию, data-driven темы через JSON (`ThemeTokens`), нейтральная подложка плеера (`lock_viewport_neutral`), HUD с телеметрией рендера.
 - **Один процесс = один проект:** несколько проектов открываются независимыми экземплярами `kerframe`.
 
@@ -35,11 +35,12 @@
 ## Дорожная карта
 
 1. **Фаза 1 (завершена):** фундамент и headless-рендер (`kerframe-core` + `kerframe-media` + `kerframe-render`, видео-экспорт через pipe в `ffmpeg`; аудио-микс подключается в Фазе 2).
-2. **Фаза 2:** аудио-движок: `kerframe-audio` (`f32` PCM-микшер, `rubato`/varispeed + pitch-preserved stretch, `cpal`/`rtrb`, мастер-клок), micro-fades/кроссфейды, EQ/компрессор/gate/limiter и `-14 LUFS`, ducking и подключение аудио к экспорту через `AudioSampleSource`.
-3. **Фаза 3:** GUI-редактор на `iced` с дизайн-системой и темами; плеер и таймлайн, ripple/linked/J-L-cut, маркеры, J/K/L shuttle, инспектор/Command Palette/HUD, связь GUI с экспортом и auto-save/crash recovery.
-4. **Фаза 4:** эффекты и кейфреймы, цветокоррекция/LUT, HDR→SDR tone mapping, маски, переходы, adjustment layers/compound clips, speed ramp/reverse/freeze, субтитры, VFR, All-Intra прокси и пакет тем.
-5. **Фаза 5:** Live MCP-мост для совместного монтажа человека и агента (включая маркеры и новые команды монтажа).
-6. **Фаза 6:** полировка, headless MCP, zero-copy GPU-resident рендер (`wgpu::hal` interop + прямой `rsmpeg`-энкодер), prefetch/GOP-кэш, WESL shader fusion, кэш рендера и релиз v1.0.
+2. **Мини-шаг 1.5:** `Arc<DecodedFrame>`/`FramePayload`, кросс-платформенная валидация `kerframe-render` на DX12/Vulkan/Metal и расширение `ExportConfig` (In/Out, аудиокодек, пресеты).
+3. **Фаза 2:** аудио-движок с выходным ресемплером и reconnect `cpal`, micro-fades/кроссфейды, EQ/компрессор/gate/limiter, ducking, живой LUFS-метр в превью и 2-pass `-14 LUFS` в экспорте; прямой `rsmpeg`-энкодер/муксер без двойного pipe, развязанный 3-стадийный конвейер экспорта и VFR PTS-маппинг.
+4. **Фаза 3:** быстрый GUI-редактор на `iced` (двухслойный `Canvas`, атомарный playhead), on-canvas gizmos и Fill/Cover, мультивыделение/Copy-Paste Attributes/угловые фейды/Track Lock-Hide/Ripple Delete Gap, авто-раскладка многодорожечных OBS-записей, ripple/linked/J-L-cut, маркеры, J/K/L shuttle, пресеты раскладок клавиш, Async Decode Scheduler с Cut Lookahead/latest-wins, инспектор/Command Palette/HUD, экспорт и auto-save/crash recovery.
+5. **Фаза 4:** оптимизация трафика VRAM (кэш YUV-плоскостей, direct YUV sampling, адаптивный VRAM-бюджет, single-pass экспорт), эффекты и кейфреймы, цветокоррекция/LUT, HDR→SDR tone mapping, GPU-скопы, маски, переходы, adjustment layers/compound clips, speed ramp/reverse/freeze + pitch-preserved stretch, субтитры, All-Intra прокси и пакет тем.
+6. **Фаза 5:** Live MCP-мост для совместного монтажа человека и агента (включая маркеры и новые команды монтажа).
+7. **Фаза 6:** полировка, headless MCP, zero-copy GPU-resident рендер (`VideoToolbox → IOSurface → Metal`, `D3D12VA → DX12`, `Vulkan Video → Vulkan` и прямой `rsmpeg`-энкодер), prefetch/GOP-кэш, WESL shader fusion, фоновый рендер-кэш и релиз v1.0.
 
 Подробности и чеклисты — в [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
