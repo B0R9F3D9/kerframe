@@ -76,32 +76,138 @@ fn resolve_candidate(candidate: PathBuf, kind: AssetKind) -> Option<PathBuf> {
     None
 }
 
+/// Parses the first valid printf-style integer frame specification in `file_name`.
+///
+/// Supported forms are `%d`, `%Nd` and `%0Nd` with `1 <= N <= 12`; malformed width
+/// specifications such as `%0d`, `%00d`, `%004d`, `%13d` or `%100d` are rejected. `%%` is
+/// decoded as a literal `%` in prefix/suffix (as required by FFmpeg `av_get_frame_filename2`);
+/// a lone `%` before the real frame specification (for example `shot_50%_frame_%04d.png`) is
+/// tolerated leniently. Only a single integer conversion specification is supported; a second
+/// `%...d` in the suffix is matched literally.
+fn parse_sequence_pattern(file_name: &str) -> Option<(String, usize, String)> {
+    let bytes = file_name.as_bytes();
+    let mut literal_prefix = String::new();
+    let mut copied_until = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            let character = file_name[index..].chars().next()?;
+            index += character.len_utf8();
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'%') {
+            literal_prefix.push_str(&file_name[copied_until..index]);
+            literal_prefix.push('%');
+            index += 2;
+            copied_until = index;
+            continue;
+        }
+        let digit_start = index + 1;
+        let mut cursor = digit_start;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'd') {
+            // Lenient handling of a lone `%` that does not start an integer conversion.
+            index += 1;
+            continue;
+        }
+        let digits = &file_name[digit_start..cursor];
+        let width_digits = if let Some(stripped) = digits.strip_prefix('0') {
+            // `%0d`, `%00d`, `%004d` and other redundant zero flags are invalid.
+            if stripped.is_empty() || stripped.starts_with('0') {
+                return None;
+            }
+            stripped
+        } else {
+            digits
+        };
+        if width_digits.len() > 2 {
+            return None;
+        }
+        let width = if width_digits.is_empty() {
+            1
+        } else {
+            width_digits.parse::<usize>().ok()?
+        };
+        if width == 0 || width > 12 {
+            return None;
+        }
+        let mut prefix = literal_prefix;
+        prefix.push_str(&file_name[copied_until..index]);
+        let suffix = unescape_percent_literals(&file_name[cursor + 1..]);
+        return Some((prefix, width, suffix));
+    }
+    None
+}
+
+fn unescape_percent_literals(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '%' && characters.peek() == Some(&'%') {
+            characters.next();
+            result.push('%');
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
 fn first_sequence_frame(pattern: &Path) -> Option<PathBuf> {
-    let text = pattern.to_str()?;
-    let percent = text.find('%')?;
-    let rest = &text[percent + 1..];
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.len() > 2 {
-        return None;
+    let file_name = pattern.file_name()?.to_str()?;
+    let (prefix, width, suffix) = parse_sequence_pattern(file_name)?;
+    let directory = pattern
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    // Deterministic key: (frame number, digit length). Two files with the same prefix/suffix,
+    // numeric value and digit length necessarily have identical names, so no further tie-break
+    // field is needed and directory iteration order cannot affect the result.
+    let mut best: Option<(u64, usize, PathBuf)> = None;
+    for entry in fs::read_dir(directory).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(middle) = name
+            .strip_prefix(prefix.as_str())
+            .and_then(|value| value.strip_suffix(suffix.as_str()))
+        else {
+            continue;
+        };
+        if middle.is_empty()
+            || middle.len() > 12
+            || !middle.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            continue;
+        }
+        // FFmpeg `image2` compatibility for every width: `%d` accepts unpadded `0`, `2`, `10`
+        // but not `02`/`0002`; `%04d` requires at least four digits, with extra digits only for
+        // genuine overflow (e.g. `10000` passes while `00001` is rejected).
+        if middle.len() < width || (middle.len() > width && middle.starts_with('0')) {
+            continue;
+        }
+        let Ok(number) = middle.parse::<u64>() else {
+            continue;
+        };
+        let candidate_key = (number, middle.len());
+        let is_better = best
+            .as_ref()
+            .is_none_or(|(best_number, best_len, _)| candidate_key < (*best_number, *best_len));
+        if !is_better {
+            continue;
+        }
+        // Only stat entries that would actually replace the current best candidate.
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        best = Some((number, middle.len(), path));
     }
-    let after_digits = &rest[digits.len()..];
-    if !after_digits.starts_with('d') {
-        return None;
-    }
-    let width = if digits.is_empty() {
-        1
-    } else {
-        digits.parse::<usize>().ok()?
-    };
-    if width > 12 {
-        return None;
-    }
-    let frame = format!("{:0width$}", 1, width = width);
-    let mut expanded = String::with_capacity(text.len() + width);
-    expanded.push_str(&text[..percent]);
-    expanded.push_str(&frame);
-    expanded.push_str(&after_digits[1..]);
-    Some(PathBuf::from(expanded))
+    best.map(|(_, _, path)| path)
 }
 
 /// Updates runtime asset statuses (`Online` / `MissingMedia`) before the first snapshot is published.

@@ -30,11 +30,23 @@ use crate::time::TimeUs;
 /// inside an interpolation segment, a boundary keyframe with the interpolated value is inserted
 /// at time 0. Stretching never adds boundary keyframes (values clamp outside the key range).
 pub fn trim_animated_start<T: Animatable>(animated: &Animated<T>, delta_us: TimeUs) -> Animated<T> {
+    trim_animated_start_with(animated, delta_us, |value| value)
+}
+
+/// Like [`trim_animated_start`] but clamps keyframe values with `clamp`.
+///
+/// Clip commands use this for constrained properties (opacity, scale, volume, layer/effect
+/// parameters) so a boundary key sampled inside an overshooting easing segment stays valid.
+pub(crate) fn trim_animated_start_with<T: Animatable>(
+    animated: &Animated<T>,
+    delta_us: TimeUs,
+    clamp: impl Fn(T) -> T + Copy,
+) -> Animated<T> {
     match animated {
-        Animated::Static(value) => Animated::Static(*value),
+        Animated::Static(value) => Animated::Static(clamp(*value)),
         Animated::Keyframed(keyframes) => {
             if keyframes.is_empty() {
-                return Animated::Static(T::zero());
+                return Animated::Static(clamp(T::zero()));
             }
             if delta_us == 0 {
                 return animated.clone();
@@ -53,7 +65,7 @@ pub fn trim_animated_start<T: Animatable>(animated: &Animated<T>, delta_us: Time
                 return Animated::Keyframed(shifted);
             }
 
-            let boundary_value = sample_keyframes(keyframes, delta_us);
+            let boundary_value = clamp(sample_keyframes(keyframes, delta_us));
             let exact = keyframes.iter().any(|key| key.time_us == delta_us);
             let has_before = keyframes.iter().any(|key| key.time_us < delta_us);
             let has_after = keyframes.iter().any(|key| key.time_us > delta_us);
@@ -96,13 +108,22 @@ pub fn trim_animated_end<T: Animatable>(
     animated: &Animated<T>,
     new_duration_us: TimeUs,
 ) -> Animated<T> {
+    trim_animated_end_with(animated, new_duration_us, |value| value)
+}
+
+/// Like [`trim_animated_end`] but clamps keyframe values with `clamp`.
+pub(crate) fn trim_animated_end_with<T: Animatable>(
+    animated: &Animated<T>,
+    new_duration_us: TimeUs,
+    clamp: impl Fn(T) -> T + Copy,
+) -> Animated<T> {
     match animated {
-        Animated::Static(value) => Animated::Static(*value),
+        Animated::Static(value) => Animated::Static(clamp(*value)),
         Animated::Keyframed(keyframes) => {
             if keyframes.is_empty() {
-                return Animated::Static(T::zero());
+                return Animated::Static(clamp(T::zero()));
             }
-            let boundary_value = sample_keyframes(keyframes, new_duration_us);
+            let boundary_value = clamp(sample_keyframes(keyframes, new_duration_us));
             let exact = keyframes.iter().any(|key| key.time_us == new_duration_us);
             let has_before = keyframes.iter().any(|key| key.time_us < new_duration_us);
             let has_after = keyframes.iter().any(|key| key.time_us > new_duration_us);

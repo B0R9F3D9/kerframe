@@ -929,9 +929,15 @@ fn validate_text_clip(
     text.style.validate()?;
     let mut previous_end: Option<TimeUs> = None;
     for word in &text.words {
-        if word.start_us < 0 || word.end_us < word.start_us || word.end_us > clip.duration {
+        if word.text.trim().is_empty() {
             return Err(CoreError::validation(format!(
-                "word timing [{}; {}] in clip {} is outside [0; {}]",
+                "word in clip {} must have non-empty text",
+                clip.id
+            )));
+        }
+        if word.start_us < 0 || word.end_us <= word.start_us || word.end_us > clip.duration {
+            return Err(CoreError::validation(format!(
+                "word timing [{}; {}] in clip {} must be a non-empty interval inside [0; {}]",
                 word.start_us, word.end_us, clip.id, clip.duration
             )));
         }

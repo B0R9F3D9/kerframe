@@ -10,7 +10,7 @@ use super::{
     EditCommand, RetiredIds, TrimEdge, UndoOp, ensure_clip_id_unique, ensure_effect_id_unique,
     locate_clip, locate_effect, locate_track,
 };
-use crate::animation::{trim_animated_end, trim_animated_start};
+use crate::animation::{trim_animated_end_with, trim_animated_start_with};
 use crate::effects::Effect;
 use crate::error::CoreError;
 use crate::ids::{ClipId, EffectId, TrackId};
@@ -96,36 +96,62 @@ fn clip_is_time_dependent(project: &Project, clip: &Clip) -> bool {
 }
 
 fn trim_clip_animations_start(clip: &mut Clip, delta_us: TimeUs) {
-    let position = trim_animated_start(&clip.transform.position, delta_us);
-    clip.transform.position = position;
-    clip.transform.scale = trim_animated_start(&clip.transform.scale, delta_us);
-    clip.transform.rotation = trim_animated_start(&clip.transform.rotation, delta_us);
-    clip.transform.opacity = trim_animated_start(&clip.transform.opacity, delta_us);
+    clip.transform.position =
+        trim_animated_start_with(&clip.transform.position, delta_us, |value| value);
+    clip.transform.scale =
+        trim_animated_start_with(&clip.transform.scale, delta_us, |value| value.max(0.0));
+    clip.transform.rotation =
+        trim_animated_start_with(&clip.transform.rotation, delta_us, |value| value);
+    clip.transform.opacity = trim_animated_start_with(&clip.transform.opacity, delta_us, |value| {
+        value.clamp(0.0, 1.0)
+    });
     clip.layer_params.corner_radius =
-        trim_animated_start(&clip.layer_params.corner_radius, delta_us);
-    clip.layer_params.border_width = trim_animated_start(&clip.layer_params.border_width, delta_us);
-    clip.audio.volume = trim_animated_start(&clip.audio.volume, delta_us);
+        trim_animated_start_with(&clip.layer_params.corner_radius, delta_us, |value| {
+            value.clamp(0.0, 0.5)
+        });
+    clip.layer_params.border_width =
+        trim_animated_start_with(&clip.layer_params.border_width, delta_us, |value| {
+            value.clamp(0.0, 0.5)
+        });
+    clip.audio.volume =
+        trim_animated_start_with(&clip.audio.volume, delta_us, |value| value.clamp(0.0, 16.0));
     for effect in &mut clip.effects {
         effect.kind.map_f32_params(&mut |animated| {
-            *animated = trim_animated_start(animated, delta_us);
+            *animated = trim_animated_start_with(animated, delta_us, |value| value);
         });
+        effect.kind.clamp_animated_params();
     }
 }
 
 fn trim_clip_animations_end(clip: &mut Clip, new_duration_us: TimeUs) {
-    clip.transform.position = trim_animated_end(&clip.transform.position, new_duration_us);
-    clip.transform.scale = trim_animated_end(&clip.transform.scale, new_duration_us);
-    clip.transform.rotation = trim_animated_end(&clip.transform.rotation, new_duration_us);
-    clip.transform.opacity = trim_animated_end(&clip.transform.opacity, new_duration_us);
+    clip.transform.position =
+        trim_animated_end_with(&clip.transform.position, new_duration_us, |value| value);
+    clip.transform.scale =
+        trim_animated_end_with(&clip.transform.scale, new_duration_us, |value| {
+            value.max(0.0)
+        });
+    clip.transform.rotation =
+        trim_animated_end_with(&clip.transform.rotation, new_duration_us, |value| value);
+    clip.transform.opacity =
+        trim_animated_end_with(&clip.transform.opacity, new_duration_us, |value| {
+            value.clamp(0.0, 1.0)
+        });
     clip.layer_params.corner_radius =
-        trim_animated_end(&clip.layer_params.corner_radius, new_duration_us);
+        trim_animated_end_with(&clip.layer_params.corner_radius, new_duration_us, |value| {
+            value.clamp(0.0, 0.5)
+        });
     clip.layer_params.border_width =
-        trim_animated_end(&clip.layer_params.border_width, new_duration_us);
-    clip.audio.volume = trim_animated_end(&clip.audio.volume, new_duration_us);
+        trim_animated_end_with(&clip.layer_params.border_width, new_duration_us, |value| {
+            value.clamp(0.0, 0.5)
+        });
+    clip.audio.volume = trim_animated_end_with(&clip.audio.volume, new_duration_us, |value| {
+        value.clamp(0.0, 16.0)
+    });
     for effect in &mut clip.effects {
         effect.kind.map_f32_params(&mut |animated| {
-            *animated = trim_animated_end(animated, new_duration_us);
+            *animated = trim_animated_end_with(animated, new_duration_us, |value| value);
         });
+        effect.kind.clamp_animated_params();
     }
 }
 

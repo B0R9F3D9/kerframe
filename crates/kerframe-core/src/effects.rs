@@ -212,6 +212,57 @@ impl EffectKind {
         }
     }
 
+    /// Clamps all animated parameter values into their validated ranges (used after trim/split
+    /// inserts interpolated boundary keys that may overshoot on easing curves).
+    pub(crate) fn clamp_animated_params(&mut self) {
+        fn clamp(animated: &mut Animated<f32>, min: f32, max: f32) {
+            match animated {
+                Animated::Static(value) => *value = value.clamp(min, max),
+                Animated::Keyframed(keyframes) => {
+                    for keyframe in keyframes {
+                        keyframe.value = keyframe.value.clamp(min, max);
+                    }
+                }
+            }
+        }
+        match self {
+            Self::DualKawaseBlur { radius } => clamp(radius, 0.0, 256.0),
+            Self::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                opacity,
+            } => {
+                clamp(offset_x, -1024.0, 1024.0);
+                clamp(offset_y, -1024.0, 1024.0);
+                clamp(blur, 0.0, 256.0);
+                clamp(opacity, 0.0, 1.0);
+            }
+            Self::ColorGrade {
+                exposure,
+                contrast,
+                saturation,
+                temperature,
+                ..
+            } => {
+                clamp(exposure, -10.0, 10.0);
+                clamp(contrast, 0.0, 4.0);
+                clamp(saturation, 0.0, 4.0);
+                clamp(temperature, -1.0, 1.0);
+            }
+            Self::ChromaKey {
+                similarity,
+                smoothness,
+                spill,
+                ..
+            } => {
+                clamp(similarity, 0.0, 1.0);
+                clamp(smoothness, 0.0, 1.0);
+                clamp(spill, 0.0, 1.0);
+            }
+        }
+    }
+
     pub fn validate(&self, duration_us: TimeUs) -> Result<(), CoreError> {
         match self {
             Self::DualKawaseBlur { radius } => {
@@ -243,8 +294,15 @@ impl EffectKind {
                 contrast,
                 saturation,
                 temperature,
-                ..
+                lut_path,
             } => {
+                if let Some(path) = lut_path
+                    && path.trim().is_empty()
+                {
+                    return Err(CoreError::validation(
+                        "color_grade lut_path must not be empty or whitespace",
+                    ));
+                }
                 exposure.validate_with(duration_us, |value| {
                     finite_in_range(*value, -10.0, 10.0, "exposure")
                 })?;
