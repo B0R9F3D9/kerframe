@@ -80,9 +80,9 @@ fn expected_yuv_display(
     let g_lin = srgb_decode(y - 2.0 * (1.0 - kb) * kb / kg * cb - 2.0 * (1.0 - kr) * kr / kg * cr);
     let b_lin = srgb_decode(y + 2.0 * (1.0 - kb) * cb);
     [
-        (srgb_encode(r_lin) * 255.0).round() as u8,
-        (srgb_encode(g_lin) * 255.0).round() as u8,
-        (srgb_encode(b_lin) * 255.0).round() as u8,
+        linear_to_srgb8(r_lin),
+        linear_to_srgb8(g_lin),
+        linear_to_srgb8(b_lin),
     ]
 }
 
@@ -668,7 +668,7 @@ fn layer_sdf_antialiasing_uses_output_pixel_width_and_unclipped_quad() {
                     (adx.max(0.0).powi(2) + ady.max(0.0).powi(2)).sqrt() + adx.max(ady).min(0.0);
                 // Screen-pixel AA: transition width is 1 output pixel at any layer scale.
                 let coverage = 1.0 - smoothstep(-0.5, 0.5, dist * scale);
-                let expected_alpha = (coverage * 255.0).round() as u8;
+                let expected_alpha = (coverage * 255.0 + 0.5).floor() as u8;
                 let actual = pixel_rgba(&frame, size, px, py);
                 let alpha_diff = actual[3].abs_diff(expected_alpha);
                 max_diff = max_diff.max(alpha_diff);

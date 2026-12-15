@@ -191,6 +191,24 @@ impl Compositor {
         }
     }
 
+    /// Releases all idle compositor GPU resources: the output-pass slot pool (dense output
+    /// frames, per-slot parameter buffers and cached bind groups), idle readback staging buffers,
+    /// the cached work texture and the Multiply backdrop scratch texture. In-flight frames own
+    /// their handles until completion. Call after a large export when the editor is idle to
+    /// return VRAM to the device on small GPUs.
+    pub fn clear_output_buffer_pool(&self) {
+        self.output_cache.clear_idle();
+        self.gpu.staging_pool.clear_idle();
+        self.work_texture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.multiply_scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
     /// Number of converted layer textures currently retained in the VRAM cache.
     pub fn cached_layer_texture_count(&self) -> usize {
         lock_layer_cache(&self.layer_cache).entry_count()

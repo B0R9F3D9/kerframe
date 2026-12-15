@@ -426,9 +426,13 @@ pub fn srgb8_to_linear(channel: u8) -> f64 {
     srgb_decode(f64::from(channel) / 255.0)
 }
 
-/// Converts linear light to an sRGB 8-bit channel (rounded).
+/// Converts linear light to an sRGB 8-bit channel using `floor(0.5 + 255 * x)` (round-half-up).
+/// WGSL `pack4x8unorm` rounding can vary between round-to-even and round-half-up across
+/// backends, so RGBA8 assertions keep a ±1 channel tolerance for exact half-way values.
 pub fn linear_to_srgb8(linear: f64) -> u8 {
-    (srgb_encode(linear) * 255.0).round().clamp(0.0, 255.0) as u8
+    (srgb_encode(linear) * 255.0 + 0.5)
+        .floor()
+        .clamp(0.0, 255.0) as u8
 }
 
 /// Converts an sRGB 8-bit straight RGBA color to linear premultiplied RGBA.
@@ -452,7 +456,7 @@ pub fn linear_to_straight_srgb8(premul: [f64; 4]) -> [u8; 4] {
             linear_to_srgb8(premul[0] / a),
             linear_to_srgb8(premul[1] / a),
             linear_to_srgb8(premul[2] / a),
-            (a * 255.0).round() as u8,
+            (a * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8,
         ]
     }
 }

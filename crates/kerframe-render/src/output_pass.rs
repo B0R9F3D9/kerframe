@@ -61,7 +61,8 @@ struct OutputPassCacheInner {
 
 /// Reusable per-device output-pass resources. Each checked-out slot owns its parameter buffer
 /// and bind group; cancelled frames drop the whole slot (no VRAM retained by the cache), while
-/// completed frames return the slot to a bounded FIFO pool.
+/// completed frames return the slot to a bounded idle pool ordered by release time (LRU-style
+/// eviction: the least recently returned idle slot is evicted first).
 #[derive(Default)]
 pub(crate) struct OutputPassCache {
     inner: Mutex<OutputPassCacheInner>,
@@ -124,6 +125,15 @@ impl OutputPassCache {
             last_params: None,
             bind_group: None,
         }
+    }
+
+    /// Drops all idle slots (dense output buffers, per-slot parameter buffers and cached bind
+    /// groups), returning their VRAM to the device. In-flight frames own their slots and are not
+    /// affected.
+    pub(crate) fn clear_idle(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.slots.clear();
+        inner.last_work_view = None;
     }
 
     fn release_slot(&self, mut slot: PooledOutputSlot) {
@@ -790,6 +800,40 @@ mod tests {
         assert_eq!(align_up_8(8).unwrap(), 8);
         assert_eq!(align_up_8(9).unwrap(), 16);
         assert!(align_up_8(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn clear_idle_drops_pooled_slots_and_work_view_reference() {
+        let Ok(gpu) = crate::device::RenderDevice::new_headless() else {
+            return;
+        };
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kerframe-output-cache-test"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let cache = OutputPassCache::new();
+        let slot = cache.acquire_slot(&gpu.device, &view, 64);
+        cache.release_slot(slot);
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert_eq!(inner.slots.len(), 1);
+            assert!(inner.last_work_view.is_some());
+        }
+        cache.clear_idle();
+        let inner = cache.inner.lock().unwrap();
+        assert!(inner.slots.is_empty());
+        assert!(inner.last_work_view.is_none());
     }
 
     #[test]

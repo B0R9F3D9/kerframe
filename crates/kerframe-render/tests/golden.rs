@@ -716,9 +716,9 @@ fn expected_yuv_display(
     let g_lin = srgb_decode(y - 2.0 * (1.0 - kb) * kb / kg * cb - 2.0 * (1.0 - kr) * kr / kg * cr);
     let b_lin = srgb_decode(y + 2.0 * (1.0 - kb) * cb);
     [
-        (srgb_encode(r_lin) * 255.0).round() as u8,
-        (srgb_encode(g_lin) * 255.0).round() as u8,
-        (srgb_encode(b_lin) * 255.0).round() as u8,
+        linear_to_srgb8(r_lin),
+        linear_to_srgb8(g_lin),
+        linear_to_srgb8(b_lin),
     ]
 }
 
@@ -1539,6 +1539,31 @@ fn nv12_render_is_deterministic_and_even_dimensions_are_enforced() {
     assert_eq!(first, second, "render_nv12 must be deterministic");
     assert_eq!(first.y.len(), (CANVAS_W * CANVAS_H) as usize);
     assert_eq!(first.uv.len(), (CANVAS_W * CANVAS_H / 2) as usize);
+}
+
+#[test]
+fn clearing_output_buffer_pool_keeps_rendering_deterministic() {
+    let (gpu, compositor) = setup();
+    let project = two_layer_project();
+    let render = |provider: &mut MockProvider| match compositor.render_nv12(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        0,
+        provider,
+        CANVAS_W,
+        CANVAS_H,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("render_nv12 failed: {error}"),
+    };
+    let first = render(&mut two_layer_provider());
+    compositor.clear_output_buffer_pool();
+    let second = render(&mut two_layer_provider());
+    assert_eq!(
+        first, second,
+        "clearing idle output slots must not affect rendering"
+    );
 }
 
 #[test]

@@ -182,7 +182,7 @@ fn run_render(args: RenderArgs) -> Result<()> {
         }
     };
 
-    let report = export_video(
+    let export_result = export_video(
         &gpu,
         &compositor,
         &project,
@@ -190,8 +190,12 @@ fn run_render(args: RenderArgs) -> Result<()> {
         &mut provider,
         None,
         &mut on_status,
-    )
-    .with_context(|| format!("failed to export {}", args.output.display()))?;
+    );
+    // Release idle output/staging/work GPU buffers once the export has drained both on success
+    // and on failure (the CLI process may stay alive for diagnostics or future ExportService).
+    compositor.clear_output_buffer_pool();
+    let report =
+        export_result.with_context(|| format!("failed to export {}", args.output.display()))?;
 
     tracing::info!(
         output = %report.output_path,

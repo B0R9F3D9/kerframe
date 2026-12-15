@@ -254,6 +254,13 @@ impl StagingPool {
             idle.push(PooledStaging { buffer, capacity });
         }
     }
+
+    /// Releases all idle staging buffers that are not currently checked out for a readback.
+    pub fn clear_idle(&self) {
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.clear();
+        }
+    }
 }
 
 impl GpuResources {
