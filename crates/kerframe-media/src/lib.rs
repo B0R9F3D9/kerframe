@@ -49,7 +49,7 @@ mod paths;
 mod timeline;
 mod util;
 
-pub use audio::{AudioChunk, decode_audio_chunk, decode_audio_chunk_in};
+pub use audio::{AudioChunk, MixerAudioDecoder, decode_audio_chunk, decode_audio_chunk_in};
 pub use buffer_pool::{BufferPoolStats, ByteBufferPool};
 pub use cache::{CacheStats, FrameCache, FrameCacheConfig, FrameCacheKey};
 pub use contract::{

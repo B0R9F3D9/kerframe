@@ -233,6 +233,22 @@ impl<T> Keyframe<T> {
     }
 }
 
+impl<T: Animatable> Keyframe<T> {
+    /// Evaluates this segment at clip-local time using its outgoing interpolation.
+    /// The caller supplies the next keyframe; valid segments have increasing times.
+    pub fn sample_to(&self, next: &Self, time_us: TimeUs) -> T {
+        if time_us <= self.time_us {
+            return self.value;
+        }
+        if time_us >= next.time_us {
+            return next.value;
+        }
+        let span = (next.time_us - self.time_us) as f64;
+        let progress = ((time_us - self.time_us) as f64 / span) as f32;
+        T::lerp(self.value, next.value, self.interpolation.apply(progress))
+    }
+}
+
 /// Either a constant value or a sorted list of keyframes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", content = "value", rename_all = "snake_case")]
@@ -320,10 +336,7 @@ pub fn sample_keyframes<T: Animatable>(keyframes: &[Keyframe<T>], local_time_us:
             continue;
         };
         if local_time_us >= left.time_us && local_time_us < right.time_us {
-            let span = (right.time_us - left.time_us) as f64;
-            let progress = ((local_time_us - left.time_us) as f64 / span) as f32;
-            let eased = left.interpolation.apply(progress);
-            return T::lerp(left.value, right.value, eased);
+            return left.sample_to(right, local_time_us);
         }
     }
     last.value

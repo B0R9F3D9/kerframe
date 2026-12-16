@@ -32,14 +32,16 @@
     reason = "audio packet/frame decoding and swresample FFI are isolated in kerframe-media"
 )]
 
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
-use kerframe_core::{Asset, TimeUs, round_i128, us_to_sample};
+use kerframe_core::{Asset, TimeUs, TrackId, round_i128, us_to_sample};
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters};
-use rsmpeg::avutil::{AVFrame, AVRational};
+use rsmpeg::avformat::AVFormatContextInput;
+use rsmpeg::avutil::{AVChannelLayout, AVFrame, AVRational};
 use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 use rsmpeg::swresample::SwrContext;
@@ -50,32 +52,7 @@ use crate::timeline::{
     DecodeStats, base_stream_ts, container_base_us, seek_target_ts, stream_start_us,
 };
 
-/// Decoded planar `f32` PCM block of one audio stream.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AudioChunk {
-    pub sample_rate: u32,
-    pub channels: u16,
-    /// Contiguous channel planes; the total length is `channels * channel_stride`.
-    pub samples: Arc<[f32]>,
-    /// Number of frames per channel.
-    pub channel_stride: usize,
-    /// Requested chunk start timestamp in microseconds (normalized to the container timeline,
-    /// clamped to `>= 0`). Returned samples are aligned to this timestamp.
-    pub start_us: TimeUs,
-}
-
-impl AudioChunk {
-    /// Returns the samples of one zero-based channel, or `None` if it is out of range.
-    #[must_use]
-    pub fn channel(&self, index: usize) -> Option<&[f32]> {
-        if index >= usize::from(self.channels) {
-            return None;
-        }
-        let start = index.checked_mul(self.channel_stride)?;
-        self.samples
-            .get(start..start.checked_add(self.channel_stride)?)
-    }
-}
+pub use kerframe_core::AudioChunk;
 
 /// One converted audio frame emitted by [`decode_audio_frames`].
 pub(crate) struct PcmFrame {
@@ -152,9 +129,173 @@ pub(crate) fn decode_audio_chunk_in_with_stats(
     duration_us: TimeUs,
     stats: &mut DecodeStats,
 ) -> Result<AudioChunk, MediaError> {
+    let path = audio_source_path(asset, project_dir)?;
+    let mut input = AudioFile::new(path, stream_index, AudioOutput::Native);
+    decode_audio_chunk_with_input(asset, &mut input, start_us, duration_us, stats)
+}
+
+const MAX_MIXER_DECODERS: usize = 8;
+
+/// Bounded cache of audio readers for offline PCM windows. Consecutive reads
+/// retain decoder, priming and sample-clock state; discontinuities still seek.
+#[derive(Default)]
+pub struct MixerAudioDecoder {
+    inputs: VecDeque<MixerReader>,
+    stats: DecodeStats,
+}
+
+impl std::fmt::Debug for MixerAudioDecoder {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("MixerAudioDecoder")
+            .field("open_streams", &self.inputs.len())
+            .finish()
+    }
+}
+
+impl MixerAudioDecoder {
+    /// Snapshot of seeks performed by these offline PCM readers.
+    #[must_use]
+    pub fn decode_stats(&self) -> DecodeStats {
+        self.stats
+    }
+
+    /// Decodes source-rate mono/stereo. FFmpeg's stereo matrix folds named
+    /// surround layouts down (centre/surrounds, but not LFE). Unordered
+    /// multichannel audio is explicitly rejected.
+    pub fn decode(
+        &mut self,
+        asset: &Asset,
+        project_dir: Option<&Path>,
+        stream_index: u32,
+        start_us: TimeUs,
+        duration_us: TimeUs,
+    ) -> Result<AudioChunk, MediaError> {
+        self.decode_window(
+            None,
+            asset,
+            project_dir,
+            stream_index,
+            start_us,
+            duration_us,
+        )
+    }
+
+    /// Retains independent codec history for simultaneous reads of the same stream
+    /// on different timeline lanes, including staggered reads at adjacent offsets.
+    pub fn decode_for_lane(
+        &mut self,
+        lane: &TrackId,
+        asset: &Asset,
+        project_dir: Option<&Path>,
+        stream_index: u32,
+        start_us: TimeUs,
+        duration_us: TimeUs,
+    ) -> Result<AudioChunk, MediaError> {
+        self.decode_window(
+            Some(lane),
+            asset,
+            project_dir,
+            stream_index,
+            start_us,
+            duration_us,
+        )
+    }
+
+    fn decode_window(
+        &mut self,
+        lane: Option<&TrackId>,
+        asset: &Asset,
+        project_dir: Option<&Path>,
+        stream_index: u32,
+        start_us: TimeUs,
+        duration_us: TimeUs,
+    ) -> Result<AudioChunk, MediaError> {
+        let path = audio_source_path(asset, project_dir)?;
+        let same_source = |reader: &MixerReader| {
+            reader.lane.as_ref() == lane
+                && reader.input.path == path
+                && reader.input.stream_index == stream_index
+        };
+        let matching = if lane.is_some() {
+            self.inputs.iter().position(same_source)
+        } else {
+            // Callers without lane identity can still retain concurrent readers.
+            // Prefer a reader at the requested position over one with a gap.
+            self.inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, reader)| same_source(reader))
+                .filter_map(|(index, reader)| {
+                    reader
+                        .input
+                        .resume_position(start_us)
+                        .map(|resume| (index, resume))
+                })
+                .max_by_key(|(_, resume)| *resume)
+                .map(|(index, _)| index)
+        };
+        let mut reader = if let Some(reader) = matching.and_then(|index| self.inputs.remove(index))
+        {
+            reader
+        } else {
+            if self.inputs.len() == MAX_MIXER_DECODERS {
+                self.inputs.pop_front();
+            }
+            MixerReader {
+                lane: lane.cloned(),
+                input: AudioFile::new(path, stream_index, AudioOutput::Mixer),
+            }
+        };
+        let chunk = decode_audio_chunk_with_input(
+            asset,
+            &mut reader.input,
+            start_us,
+            duration_us,
+            &mut self.stats,
+        )?;
+        self.inputs.push_back(reader);
+        Ok(chunk)
+    }
+}
+
+struct MixerReader {
+    lane: Option<TrackId>,
+    input: AudioFile,
+}
+
+fn audio_source_path(asset: &Asset, project_dir: Option<&Path>) -> Result<PathBuf, MediaError> {
     ensure_online(asset)?;
-    let path = resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    resolve_asset_file_in(asset, project_dir)
+        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))
+}
+
+#[derive(Clone, Copy)]
+enum AudioOutput {
+    Native,
+    Mixer,
+}
+
+impl AudioOutput {
+    fn channel_count(self, source: u32, named: bool) -> Result<u32, MediaError> {
+        if !matches!(self, Self::Mixer) || source <= 2 {
+            return Ok(source);
+        }
+        if !named {
+            return Err(MediaError::Unsupported(format!(
+                "cannot downmix {source} channels without a known native speaker layout"
+            )));
+        }
+        Ok(2)
+    }
+}
+
+fn decode_audio_chunk_with_input(
+    asset: &Asset,
+    input: &mut AudioFile,
+    start_us: TimeUs,
+    duration_us: TimeUs,
+    stats: &mut DecodeStats,
+) -> Result<AudioChunk, MediaError> {
     let requested_start = start_us.max(0);
     let requested_end = requested_start.saturating_add(duration_us.max(0));
     let is_empty = |rate| known_empty_sample_range(requested_start, requested_end, rate);
@@ -162,12 +303,12 @@ pub(crate) fn decode_audio_chunk_in_with_stats(
         .metadata
         .audio_streams
         .iter()
-        .find(|stream| stream.stream_index == stream_index)
+        .find(|stream| stream.stream_index == input.stream_index)
         .is_some_and(|stream| is_empty(stream.sample_rate));
     if duration_us <= 0 || may_be_empty {
         // Probe metadata is only a hint. The decoder's actual rate can differ with
         // implicit AAC SBR; check the decoded format before skipping the seek.
-        let (params, _) = decode_audio_frames_attempt(&path, stream_index, 0, false, None, stats)?;
+        let (params, _) = input.attempt(0, false, None, stats)?;
         if duration_us <= 0 || is_empty(params.sample_rate) {
             return Ok(AudioChunk {
                 sample_rate: params.sample_rate,
@@ -184,10 +325,9 @@ pub(crate) fn decode_audio_chunk_in_with_stats(
     let mut target_start = 0i64;
     let mut target_end = 0i64;
     let mut covered_until = 0i64;
-    let params = decode_audio_frames_with_stats(
-        &path,
-        stream_index,
+    let params = input.visit(
         requested_start,
+        Some(requested_end),
         &mut |frame| {
             if frame.channels == 0 || frame.sample_rate == 0 {
                 return Ok(true);
@@ -338,7 +478,7 @@ fn check_stream_format(
     }
 }
 
-type AudioFrameVisitor<'a> = dyn FnMut(PcmFrame) -> Result<bool, MediaError> + 'a;
+type AudioFrameVisitor<'a> = dyn FnMut(&PcmFrame) -> Result<bool, MediaError> + 'a;
 
 /// Streams all decoded audio frames of `stream_index` (optionally seeking to `start_us`) through
 /// `visit`. The callback returns `Ok(false)` to stop decoding early.
@@ -348,41 +488,91 @@ pub(crate) fn decode_audio_frames(
     start_us: TimeUs,
     visit: &mut AudioFrameVisitor<'_>,
 ) -> Result<AudioStreamParams, MediaError> {
-    let mut stats = DecodeStats::default();
-    decode_audio_frames_with_stats(path, stream_index, start_us, visit, &mut stats)
+    AudioFile::new(path.to_path_buf(), stream_index, AudioOutput::Native).visit(
+        start_us,
+        None,
+        visit,
+        &mut DecodeStats::default(),
+    )
 }
 
-pub(crate) fn decode_audio_frames_with_stats(
-    path: &Path,
+struct AudioFile {
+    path: PathBuf,
     stream_index: u32,
-    start_us: TimeUs,
-    visit: &mut AudioFrameVisitor<'_>,
-    stats: &mut DecodeStats,
-) -> Result<AudioStreamParams, MediaError> {
-    let start_us = start_us.max(0);
-    if start_us > 0 {
-        let (params, outcome) =
-            decode_audio_frames_attempt(path, stream_index, start_us, true, Some(visit), stats)?;
-        if outcome == AttemptOutcome::Overshot {
-            tracing::debug!(
-                path = %path.display(),
-                start_us,
-                "coarse audio seek landed after requested start; restarting from stream start"
-            );
-            let (params, _) = decode_audio_frames_attempt(
-                path,
-                stream_index,
-                start_us,
-                false,
-                Some(visit),
-                stats,
-            )?;
+    output: AudioOutput,
+    reader: Option<OpenedAudio>,
+    resume_at: Option<TimeUs>,
+}
+
+impl AudioFile {
+    fn new(path: PathBuf, stream_index: u32, output: AudioOutput) -> Self {
+        Self {
+            path,
+            stream_index,
+            output,
+            reader: None,
+            resume_at: None,
+        }
+    }
+
+    fn resume_position(&self, start_us: TimeUs) -> Option<TimeUs> {
+        // Decode through a small gap when the caller already has an intervening
+        // PCM window cached instead of restarting decoder history with a seek.
+        self.resume_at
+            .filter(|&last| (last..=last.saturating_add(1_000_000)).contains(&start_us))
+    }
+
+    fn visit(
+        &mut self,
+        start_us: TimeUs,
+        end_us: Option<TimeUs>,
+        visit: &mut AudioFrameVisitor<'_>,
+        stats: &mut DecodeStats,
+    ) -> Result<AudioStreamParams, MediaError> {
+        let start_us = start_us.max(0);
+        let next = if matches!(self.output, AudioOutput::Mixer) {
+            end_us
+        } else {
+            None
+        };
+        let can_resume = self.resume_position(start_us).is_some();
+        self.resume_at = None;
+        if can_resume && let Some(reader) = &mut self.reader {
+            let (params, _) = reader.run(Some(visit))?;
+            self.resume_at = next;
             return Ok(params);
         }
-        return Ok(params);
+        if start_us > 0 {
+            let (params, outcome) = self.attempt(start_us, true, Some(visit), stats)?;
+            if outcome == AttemptOutcome::Done {
+                self.resume_at = next;
+                return Ok(params);
+            }
+            tracing::debug!(path = %self.path.display(), start_us,
+                "coarse audio seek landed after requested start; restarting from stream start");
+        }
+        let (params, _) = self.attempt(start_us, false, Some(visit), stats)?;
+        self.resume_at = next;
+        Ok(params)
     }
-    decode_audio_frames_attempt(path, stream_index, 0, false, Some(visit), stats)
-        .map(|(params, _)| params)
+
+    fn attempt(
+        &mut self,
+        start_us: TimeUs,
+        seek: bool,
+        visit: Option<&mut AudioFrameVisitor<'_>>,
+        stats: &mut DecodeStats,
+    ) -> Result<(AudioStreamParams, AttemptOutcome), MediaError> {
+        self.resume_at = None;
+        // Preserve the exact rewind/priming behavior after a coarse seek.
+        if self.reader.is_none() || !seek {
+            self.reader = Some(OpenedAudio::open(&self.path, self.stream_index)?);
+        }
+        self.reader
+            .as_mut()
+            .ok_or_else(|| MediaError::Decode("audio reader is unavailable".to_owned()))?
+            .attempt(start_us, seek, visit, self.output, stats)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -466,159 +656,240 @@ struct DrainState {
     clock: AudioSampleCursor,
     resampler: ResamplerCache,
     expected_format: Option<(u32, u16)>,
+    output: AudioOutput,
     probed_format: Option<AudioStreamParams>,
     seek_used: bool,
     requested_start_us: TimeUs,
     overshot: bool,
+    pending: Option<PcmFrame>,
+    flushing: bool,
+    eof: bool,
 }
 
-fn decode_audio_frames_attempt(
-    path: &Path,
-    stream_index: u32,
-    start_us: TimeUs,
-    use_seek: bool,
-    mut visit: Option<&mut AudioFrameVisitor<'_>>,
-    stats: &mut DecodeStats,
-) -> Result<(AudioStreamParams, AttemptOutcome), MediaError> {
-    let mut format = open_media_input(path)?;
-    let requested_index = i32::try_from(stream_index).unwrap_or(-1);
-    let format_start_time = format.start_time;
-    let (stream_idx, time_base, codec_id, codecpar, base_us, base_ts, seek_start_ts) = {
-        let streams = format.streams();
-        let Some(stream) = streams.iter().find(|stream| {
-            stream.index == requested_index
-                && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_AUDIO
-        }) else {
-            return Err(MediaError::AudioStreamNotFound(stream_index));
+struct OpenedAudio {
+    format: AVFormatContextInput,
+    decoder: AVCodecContext,
+    stream_idx: i32,
+    time_base: AVRational,
+    base_us: TimeUs,
+    base_ts: i64,
+    seek_start_ts: i64,
+    sample_rate: u32,
+    channels: u32,
+    named_layout: bool,
+    state: Option<DrainState>,
+}
+
+impl OpenedAudio {
+    fn open(path: &Path, stream_index: u32) -> Result<Self, MediaError> {
+        let format = open_media_input(path)?;
+        let requested_index = i32::try_from(stream_index).unwrap_or(-1);
+        let format_start_time = format.start_time;
+        let (stream_idx, time_base, codec_id, codecpar, base_us, base_ts, seek_start_ts) = {
+            let streams = format.streams();
+            let Some(stream) = streams.iter().find(|stream| {
+                stream.index == requested_index
+                    && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_AUDIO
+            }) else {
+                return Err(MediaError::AudioStreamNotFound(stream_index));
+            };
+            let time_base = sane_time_base(stream.time_base);
+            let starts_us: Vec<Option<TimeUs>> = streams
+                .iter()
+                .map(|candidate| {
+                    stream_start_us(candidate.start_time, sane_time_base(candidate.time_base))
+                })
+                .collect();
+            let base_us = container_base_us(format_start_time, starts_us);
+            let base_ts = base_stream_ts(base_us, time_base);
+            let stream_start_ts = if stream.start_time != ffi::AV_NOPTS_VALUE {
+                stream.start_time
+            } else {
+                base_ts
+            };
+            let codecpar: AVCodecParameters = (*stream.codecpar()).clone();
+            (
+                stream.index,
+                time_base,
+                codecpar.codec_id,
+                codecpar,
+                base_us,
+                base_ts,
+                base_ts.min(stream_start_ts),
+            )
         };
-        let time_base = sane_time_base(stream.time_base);
-        let starts_us: Vec<Option<TimeUs>> = streams
-            .iter()
-            .map(|candidate| {
-                stream_start_us(candidate.start_time, sane_time_base(candidate.time_base))
-            })
-            .collect();
-        let base_us = container_base_us(format_start_time, starts_us);
-        let base_ts = base_stream_ts(base_us, time_base);
-        let stream_start_ts = if stream.start_time != ffi::AV_NOPTS_VALUE {
-            stream.start_time
-        } else {
-            base_ts
-        };
-        let codecpar: AVCodecParameters = (*stream.codecpar()).clone();
-        (
-            stream.index,
+        let codec = AVCodec::find_decoder(codec_id).ok_or_else(|| {
+            MediaError::Unsupported(format!(
+                "no FFmpeg audio decoder for codec id {codec_id} in {}",
+                path.display()
+            ))
+        })?;
+        let mut decoder = AVCodecContext::new(&codec);
+        decoder.apply_codecpar(&codecpar).map_err(|err| {
+            MediaError::Decode(format!("failed to apply audio codec parameters: {err}"))
+        })?;
+        decoder.set_pkt_timebase(time_base);
+        decoder
+            .open(None)
+            .map_err(|err| MediaError::Decode(format!("failed to open audio decoder: {err}")))?;
+        let sample_rate = u32::try_from(codecpar.sample_rate)
+            .ok()
+            .filter(|rate| *rate > 0)
+            .or_else(|| u32::try_from(decoder.sample_rate).ok().filter(|r| *r > 0))
+            .unwrap_or(0);
+        let channels = u32::try_from(codecpar.ch_layout.nb_channels)
+            .ok()
+            .filter(|channels| *channels > 0)
+            .unwrap_or(0);
+        Ok(Self {
+            format,
+            decoder,
+            stream_idx,
             time_base,
-            codecpar.codec_id,
-            codecpar,
             base_us,
             base_ts,
-            base_ts.min(stream_start_ts),
-        )
-    };
-    let codec = AVCodec::find_decoder(codec_id).ok_or_else(|| {
-        MediaError::Unsupported(format!(
-            "no FFmpeg audio decoder for codec id {codec_id} in {}",
-            path.display()
-        ))
-    })?;
-    let mut decoder = AVCodecContext::new(&codec);
-    decoder.apply_codecpar(&codecpar).map_err(|err| {
-        MediaError::Decode(format!("failed to apply audio codec parameters: {err}"))
-    })?;
-    decoder.set_pkt_timebase(time_base);
-    decoder
-        .open(None)
-        .map_err(|err| MediaError::Decode(format!("failed to open audio decoder: {err}")))?;
-    let sample_rate = u32::try_from(codecpar.sample_rate)
-        .ok()
-        .filter(|rate| *rate > 0)
-        .or_else(|| u32::try_from(decoder.sample_rate).ok().filter(|r| *r > 0))
-        .unwrap_or(0);
-    let channels = u32::try_from(codecpar.ch_layout.nb_channels)
-        .ok()
-        .filter(|channels| *channels > 0)
-        .unwrap_or(0);
-    let mut seek_used = false;
-    let mut seek_ts = base_ts;
-    if use_seek && start_us > 0 {
-        let seek_us = start_us.saturating_sub(100_000).max(0);
-        seek_ts = seek_target_ts(base_us, time_base, seek_us);
-        let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
-        stats.seeks = stats.seeks.saturating_add(1);
-        if let Err(err) = format.seek(stream_idx, seek_ts, flags) {
-            tracing::debug!(
-                path = %path.display(),
-                error = %err,
-                "audio seek failed; rewinding to stream start"
-            );
-            seek_ts = seek_start_ts;
-            stats.seeks = stats.seeks.saturating_add(1);
-            let _ = format.seek(stream_idx, seek_ts, flags);
-        } else {
-            seek_used = true;
-        }
-    }
-    decoder.flush_buffers();
-    let normalized_seek_ts = if seek_used {
-        seek_ts.saturating_sub(base_ts)
-    } else {
-        0
-    };
-    let mut state = DrainState {
-        clock: AudioSampleCursor {
-            next_sample: if seek_used {
-                pts_to_samples(normalized_seek_ts, time_base, sample_rate, None)
-            } else {
-                0
-            },
-            base_stream_ts: base_ts,
-            started: false,
-        },
-        resampler: ResamplerCache::default(),
-        expected_format: None,
-        probed_format: None,
-        seek_used,
-        requested_start_us: start_us,
-        overshot: false,
-    };
-    let mut stopped = false;
-    while !stopped {
-        let packet = match format.read_packet() {
-            Ok(Some(packet)) => packet,
-            Ok(None) => break,
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to read audio packet; treating as end of stream");
-                break;
-            }
-        };
-        if packet.stream_index != stream_idx {
-            continue;
-        }
-        if let Err(err) = decoder.send_packet(Some(&packet)) {
-            tracing::warn!(error = %err, "corrupt audio packet skipped");
-            continue;
-        }
-        stopped = drain_audio_frames(&mut decoder, time_base, &mut state, &mut visit)?;
-        if state.overshot {
-            break;
-        }
-    }
-    if !stopped && !state.overshot && decoder.send_packet(None).is_ok() {
-        let _ = drain_audio_frames(&mut decoder, time_base, &mut state, &mut visit)?;
-    }
-    let outcome = if state.overshot {
-        AttemptOutcome::Overshot
-    } else {
-        AttemptOutcome::Done
-    };
-    Ok((
-        state.probed_format.unwrap_or(AudioStreamParams {
+            seek_start_ts,
             sample_rate,
             channels,
-        }),
-        outcome,
-    ))
+            named_layout: native_speaker_layout(&codecpar.ch_layout()),
+            state: None,
+        })
+    }
+
+    fn attempt(
+        &mut self,
+        start_us: TimeUs,
+        use_seek: bool,
+        visit: Option<&mut AudioFrameVisitor<'_>>,
+        output: AudioOutput,
+        stats: &mut DecodeStats,
+    ) -> Result<(AudioStreamParams, AttemptOutcome), MediaError> {
+        let stream_idx = self.stream_idx;
+        let time_base = self.time_base;
+        let base_us = self.base_us;
+        let base_ts = self.base_ts;
+        let seek_start_ts = self.seek_start_ts;
+        let sample_rate = self.sample_rate;
+        let channels = self.channels;
+        let mut seek_used = false;
+        let mut seek_ts = base_ts;
+        if use_seek && start_us > 0 {
+            let seek_us = start_us.saturating_sub(100_000).max(0);
+            seek_ts = seek_target_ts(base_us, time_base, seek_us);
+            let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
+            stats.seeks = stats.seeks.saturating_add(1);
+            if let Err(err) = self.format.seek(stream_idx, seek_ts, flags) {
+                tracing::debug!(
+                    stream_idx,
+                    error = %err,
+                    "audio seek failed; rewinding to stream start"
+                );
+                seek_ts = seek_start_ts;
+                stats.seeks = stats.seeks.saturating_add(1);
+                if self.format.seek(stream_idx, seek_ts, flags).is_err() {
+                    return Ok((
+                        AudioStreamParams {
+                            sample_rate,
+                            channels,
+                        },
+                        AttemptOutcome::Overshot,
+                    ));
+                }
+            } else {
+                seek_used = true;
+            }
+        }
+        self.decoder.flush_buffers();
+        let normalized_seek_ts = if seek_used {
+            seek_ts.saturating_sub(base_ts)
+        } else {
+            0
+        };
+        let resampler = self
+            .state
+            .take()
+            .map_or_else(ResamplerCache::default, |state| state.resampler);
+        self.state = Some(DrainState {
+            clock: AudioSampleCursor {
+                next_sample: if seek_used {
+                    pts_to_samples(normalized_seek_ts, time_base, sample_rate, None)
+                } else {
+                    0
+                },
+                base_stream_ts: base_ts,
+                started: false,
+            },
+            resampler,
+            expected_format: None,
+            output,
+            probed_format: None,
+            seek_used,
+            requested_start_us: start_us,
+            overshot: false,
+            pending: None,
+            flushing: false,
+            eof: false,
+        });
+        self.run(visit)
+    }
+
+    fn run(
+        &mut self,
+        mut visit: Option<&mut AudioFrameVisitor<'_>>,
+    ) -> Result<(AudioStreamParams, AttemptOutcome), MediaError> {
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| MediaError::Decode("audio reader not initialized".to_owned()))?;
+        while !state.eof {
+            // Retain and drain queued frames before reading another packet,
+            // including the tail already handed to the previous PCM window.
+            if drain_audio_frames(&mut self.decoder, self.time_base, state, &mut visit)? {
+                break;
+            }
+            if state.flushing {
+                state.eof = true;
+                break;
+            }
+            match self.format.read_packet() {
+                Ok(Some(packet)) => {
+                    if packet.stream_index == self.stream_idx
+                        && let Err(error) = self.decoder.send_packet(Some(&packet))
+                    {
+                        tracing::warn!(%error, "corrupt audio packet skipped");
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "failed to read audio packet; treating as end of stream")
+                }
+            }
+            state.flushing = true;
+            if self.decoder.send_packet(None).is_err() {
+                state.eof = true;
+            }
+        }
+        let outcome = if state.overshot {
+            AttemptOutcome::Overshot
+        } else {
+            AttemptOutcome::Done
+        };
+        let params = if let Some(params) = &state.probed_format {
+            AudioStreamParams {
+                sample_rate: params.sample_rate,
+                channels: params.channels,
+            }
+        } else {
+            AudioStreamParams {
+                sample_rate: self.sample_rate,
+                channels: state
+                    .output
+                    .channel_count(self.channels, self.named_layout)?,
+            }
+        };
+        Ok((params, outcome))
+    }
 }
 
 fn drain_audio_frames(
@@ -627,25 +898,45 @@ fn drain_audio_frames(
     state: &mut DrainState,
     visit: &mut Option<&mut AudioFrameVisitor<'_>>,
 ) -> Result<bool, MediaError> {
+    if let Some(pcm) = state.pending.take()
+        && let Some(visitor) = visit.as_mut()
+        && !visitor(&pcm)?
+    {
+        state.pending = Some(pcm);
+        return Ok(true);
+    }
     loop {
         match decoder.receive_frame() {
             Ok(frame) => {
+                if frame.nb_samples <= 0 {
+                    continue;
+                }
+                let (sample_rate, channels) = decoded_audio_format(&frame)?;
+                if matches!(state.output, AudioOutput::Mixer) && sample_rate > 384_000 {
+                    return Err(MediaError::Unsupported(format!(
+                        "mixer PCM sample rate {sample_rate} Hz is out of range"
+                    )));
+                }
+                let channels_out = state.output.channel_count(
+                    u32::from(channels),
+                    native_speaker_layout(&frame.ch_layout()),
+                )?;
+                state.probed_format = Some(AudioStreamParams {
+                    sample_rate,
+                    channels: channels_out,
+                });
                 let Some(visit) = visit.as_mut() else {
-                    if frame.nb_samples <= 0 {
-                        continue;
-                    }
-                    let (sample_rate, channels) = decoded_audio_format(&frame)?;
-                    state.probed_format = Some(AudioStreamParams {
-                        sample_rate,
-                        channels: u32::from(channels),
-                    });
                     return Ok(true);
                 };
+                check_stream_format(&mut state.expected_format, sample_rate, channels)?;
                 let first_frame = !state.clock.started;
-                if let Some(pcm) =
-                    convert_audio_frame(&frame, time_base, &mut state.clock, &mut state.resampler)?
-                {
-                    check_stream_format(&mut state.expected_format, pcm.sample_rate, pcm.channels)?;
+                if let Some(pcm) = convert_audio_frame(
+                    &frame,
+                    time_base,
+                    &mut state.clock,
+                    &mut state.resampler,
+                    state.output,
+                )? {
                     if first_frame
                         && state.seek_used
                         && pcm.start_sample
@@ -654,13 +945,17 @@ fn drain_audio_frames(
                         state.overshot = true;
                         return Ok(true);
                     }
-                    if !visit(pcm)? {
+                    if !visit(&pcm)? {
+                        state.pending = Some(pcm);
                         return Ok(true);
                     }
                 }
             }
             Err(RsmpegError::DecoderDrainError) => return Ok(false),
-            Err(RsmpegError::DecoderFlushedError) => return Ok(true),
+            Err(RsmpegError::DecoderFlushedError) => {
+                state.eof = true;
+                return Ok(true);
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "error while receiving decoded audio frame");
                 return Ok(false);
@@ -730,6 +1025,10 @@ fn validate_audio_planes(
     Ok(())
 }
 
+fn native_speaker_layout(layout: &AVChannelLayout) -> bool {
+    layout.order == ffi::AV_CHANNEL_ORDER_NATIVE && layout.check()
+}
+
 fn decoded_audio_format(frame: &AVFrame) -> Result<(u32, u16), MediaError> {
     let sample_rate = u32::try_from(frame.sample_rate)
         .ok()
@@ -747,6 +1046,7 @@ fn convert_audio_frame(
     time_base: AVRational,
     clock: &mut AudioSampleCursor,
     resampler_cache: &mut ResamplerCache,
+    output: AudioOutput,
 ) -> Result<Option<PcmFrame>, MediaError> {
     let nb_samples = frame.nb_samples;
     if nb_samples <= 0 {
@@ -756,7 +1056,17 @@ fn convert_audio_frame(
     let input_layout_ref = frame.ch_layout();
     let channels_i32 = input_layout_ref.nb_channels;
     validate_audio_planes(frame, nb_samples, channels_i32)?;
-    let output_layout = (*input_layout_ref).clone();
+    let channels_out = output.channel_count(
+        u32::from(channels),
+        native_speaker_layout(&input_layout_ref),
+    )?;
+    let output_layout = if channels_out != u32::from(channels) {
+        AVChannelLayout::from_nb_channels(2)
+    } else {
+        (*input_layout_ref).clone()
+    };
+    let channels = u16::try_from(channels_out)
+        .map_err(|_| MediaError::Decode("invalid PCM output channel count".to_owned()))?;
     let input_layout: &ffi::AVChannelLayout = &input_layout_ref;
     let output_layout: &ffi::AVChannelLayout = &output_layout;
     let layout_key = input_layout_ref
@@ -881,6 +1191,28 @@ fn sane_time_base(time_base: AVRational) -> AVRational {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mixer_layout_policy_preserves_native_and_rejects_unspecified_surround()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{AVChannelLayout, AudioOutput, MediaError, native_speaker_layout};
+
+        let ordered = AVChannelLayout::from_string(c"5.1").ok_or("missing canonical layout")?;
+        let unordered = AVChannelLayout::from_string(c"6C").ok_or("missing unspecified layout")?;
+        assert_eq!(
+            AudioOutput::Mixer.channel_count(6, native_speaker_layout(&ordered))?,
+            2
+        );
+        assert!(matches!(
+            AudioOutput::Mixer.channel_count(6, native_speaker_layout(&unordered)),
+            Err(MediaError::Unsupported(_))
+        ));
+        assert_eq!(
+            AudioOutput::Native.channel_count(6, native_speaker_layout(&unordered))?,
+            6
+        );
+        Ok(())
+    }
+
     use super::{
         ResamplerKey, check_stream_format, known_empty_sample_range, pack_audio_planes,
         pts_to_samples, sample_count,

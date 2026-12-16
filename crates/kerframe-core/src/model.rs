@@ -598,6 +598,17 @@ impl TextClipData {
     }
 }
 
+/// Routes a clip's decoded audio to the stereo mixer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioChannelMode {
+    #[default]
+    Stereo,
+    MonoMix,
+    LeftOnly,
+    RightOnly,
+}
+
 /// Per-clip audio parameters. Only relevant for clips on `Audio` tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioParams {
@@ -611,6 +622,8 @@ pub struct AudioParams {
     pub fade_out_us: TimeUs,
     #[serde(default)]
     pub stream_index: u32,
+    #[serde(default)]
+    pub channel_mode: AudioChannelMode,
 }
 
 fn default_volume() -> Animated<f32> {
@@ -625,6 +638,7 @@ impl Default for AudioParams {
             fade_in_us: 0,
             fade_out_us: 0,
             stream_index: 0,
+            channel_mode: AudioChannelMode::default(),
         }
     }
 }

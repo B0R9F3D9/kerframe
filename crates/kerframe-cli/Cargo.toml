@@ -18,6 +18,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
+kerframe-audio.workspace = true
 kerframe-core.workspace = true
 kerframe-media.workspace = true
 kerframe-render.workspace = true

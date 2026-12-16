@@ -1,4 +1,4 @@
-//! Shared media-analysis DTOs: `AudioPeak` and `AudioPeaks` produced by the `.peaks` cache in
+//! Shared planar PCM and media-analysis DTOs: `AudioPeak` and `AudioPeaks` produced by the `.peaks` cache in
 //! `kerframe-media` and consumed by the timeline UI and MCP `get_audio_peaks`.
 //!
 //! ```
@@ -12,10 +12,39 @@
 //! );
 //! assert_eq!(peaks.peaks.len(), 1);
 //! ```
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::AssetId;
 use crate::time::TimeUs;
+
+/// Decoded planar `f32` PCM block of one audio stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioChunk {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Contiguous channel planes; the total length is `channels * channel_stride`.
+    pub samples: Arc<[f32]>,
+    /// Number of frames per channel.
+    pub channel_stride: usize,
+    /// Requested chunk start timestamp in microseconds (normalized to the container timeline,
+    /// clamped to `>= 0`). Returned samples are aligned to this timestamp.
+    pub start_us: TimeUs,
+}
+
+impl AudioChunk {
+    /// Returns the samples of one zero-based channel, or `None` if it is out of range.
+    #[must_use]
+    pub fn channel(&self, index: usize) -> Option<&[f32]> {
+        if index >= usize::from(self.channels) {
+            return None;
+        }
+        let start = index.checked_mul(self.channel_stride)?;
+        self.samples
+            .get(start..start.checked_add(self.channel_stride)?)
+    }
+}
 
 /// Min/max amplitude of one waveform block.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

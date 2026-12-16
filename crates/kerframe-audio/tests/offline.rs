@@ -1,0 +1,904 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use kerframe_audio::{AudioChunk, AudioError, AudioSourceProvider, OfflineMixer};
+use kerframe_core::{
+    Animated, Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode,
+    AudioStreamInfo, CanvasSettings, Clip, ClipId, EditCommand, EditSource, Interpolation,
+    Keyframe, Project, ProjectEngine, TimeUs, Track, TrackId, TrackKind, Transaction, online_asset,
+    round_i128, us_to_sample,
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const STREAM: u32 = 7;
+const BLOCKS: &[usize] = &[1, 17, 128, 513, 1_024, 137, 512];
+
+#[derive(Clone, Default)]
+struct MemorySources {
+    assets: BTreeMap<(AssetId, u32), AudioChunk>,
+}
+
+impl AudioSourceProvider for MemorySources {
+    fn decode(
+        &mut self,
+        _lane: &TrackId,
+        asset: &Asset,
+        stream_index: u32,
+        start_us: TimeUs,
+        duration_us: TimeUs,
+    ) -> Result<AudioChunk, AudioError> {
+        let source =
+            self.assets
+                .get(&(asset.id.clone(), stream_index))
+                .ok_or(AudioError::InvalidPcm(
+                    "fake source or selected stream not found",
+                ))?;
+        let frame = |us| {
+            usize::try_from(us_to_sample(us, source.sample_rate))
+                .map(|frame| frame.min(source.channel_stride))
+                .map_err(|_| AudioError::SizeOverflow)
+        };
+        let start = frame(start_us)?;
+        let end = frame(start_us + duration_us)?;
+        let mut samples = Vec::new();
+        for channel in 0..source.channels {
+            let plane = source
+                .channel(usize::from(channel))
+                .ok_or(AudioError::InvalidPcm("missing fake source plane"))?;
+            samples.extend_from_slice(&plane[start..end]);
+        }
+        Ok(AudioChunk {
+            sample_rate: source.sample_rate,
+            channels: source.channels,
+            samples: samples.into(),
+            channel_stride: end - start,
+            start_us,
+        })
+    }
+}
+
+fn project_at(rate: u32) -> Project {
+    Project::new(CanvasSettings {
+        sample_rate: rate,
+        ..CanvasSettings::default()
+    })
+}
+
+fn register(
+    project: &mut Project,
+    sources: &mut MemorySources,
+    id: &str,
+    kind: AssetKind,
+    rate: u32,
+    frames: usize,
+    channels: u16,
+    sample: impl Fn(u16, usize) -> f32,
+) -> TestResult<AssetId> {
+    let id = AssetId::from(id);
+    let duration = round_i128(frames as i128 * 1_000_000, i128::from(rate));
+    let asset = online_asset(Asset::new(
+        id.clone(),
+        kind,
+        "fake.wav",
+        "/fake.wav",
+        AssetMetadata {
+            duration_us: TimeUs::try_from(duration)?,
+            width: 16,
+            height: 16,
+            audio_streams: vec![AudioStreamInfo {
+                stream_index: STREAM,
+                codec: "pcm_f32le".to_owned(),
+                sample_rate: rate,
+                channels: u32::from(channels),
+                language: None,
+            }],
+            ..AssetMetadata::default()
+        },
+    ));
+    let mut data = Vec::new();
+    for ch in 0..channels {
+        data.extend((0..frames).map(|index| sample(ch, index)));
+    }
+    project.assets.insert(id.clone(), Arc::new(asset));
+    sources.assets.insert(
+        (id.clone(), STREAM),
+        AudioChunk {
+            sample_rate: rate,
+            channels,
+            samples: data.into(),
+            channel_stride: frames,
+            start_us: 0,
+        },
+    );
+    Ok(id)
+}
+
+fn new_clip(
+    id: &str,
+    asset_id: &AssetId,
+    start: TimeUs,
+    source_in: TimeUs,
+    duration: TimeUs,
+) -> Clip {
+    let mut clip = Clip::new_media(
+        ClipId::from(id),
+        asset_id.clone(),
+        start,
+        source_in,
+        duration,
+    );
+    clip.audio.stream_index = STREAM;
+    clip
+}
+
+fn track(id: &str, clips: impl IntoIterator<Item = Clip>) -> Track {
+    let mut track = Track::new(TrackId::from(id), TrackKind::Audio, id);
+    for clip in clips {
+        track.push_clip(clip);
+    }
+    track
+}
+
+fn read_pcm(
+    project: &Project,
+    sources: &MemorySources,
+    block_sizes: &[usize],
+) -> TestResult<[Vec<f32>; 2]> {
+    let mut mixer = OfflineMixer::new(project, sources.clone())?;
+    let mut planes = [Vec::new(), Vec::new()];
+    assert_eq!(mixer.next_block(0)?.channel_stride, 0);
+    for &size in block_sizes.iter().cycle() {
+        let block = mixer.next_block(size)?;
+        assert_eq!(block.sample_rate, project.canvas.sample_rate);
+        assert_eq!(block.samples.len(), block.channel_stride * 2);
+        if block.channel_stride == 0 {
+            break;
+        }
+        for (ch, out) in planes.iter_mut().enumerate() {
+            out.extend_from_slice(block.channel(ch).ok_or("missing stereo plane")?);
+        }
+    }
+    assert_eq!(i64::try_from(planes[0].len())?, mixer.total_frames());
+    assert_eq!(planes[0].len(), planes[1].len());
+    Ok(planes)
+}
+
+fn assert_block_invariant(project: &Project, sources: &MemorySources) -> TestResult<[Vec<f32>; 2]> {
+    let whole = read_pcm(project, sources, &[usize::MAX])?;
+    let parts = read_pcm(project, sources, BLOCKS)?;
+    for (ch, (one, many)) in whole.iter().zip(&parts).enumerate() {
+        assert_eq!(one.len(), many.len());
+        for (n, (&one, &many)) in one.iter().zip(many).enumerate() {
+            assert_eq!(one.to_bits(), many.to_bits(), "channel {ch}, frame {n}");
+        }
+    }
+    Ok(whole)
+}
+
+#[test]
+fn passthrough_is_block_invariant_and_respects_source_offset() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "signal",
+        AssetKind::Audio,
+        48_000,
+        4_800,
+        2,
+        |ch, frame| {
+            let sign = if ch == 0 { 1.0 } else { -1.0 };
+            sign * frame as f32 / 8_192.0
+        },
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("first", &asset, 4_000, 5_000, 50_000)],
+    )));
+
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 2_592);
+    assert!(pcm[0][..192].iter().all(|&sample| sample == 0.0));
+    for (index, (&left, &right)) in pcm[0][192..].iter().zip(&pcm[1][192..]).enumerate() {
+        assert_eq!(left, (240 + index) as f32 / 8_192.0);
+        assert_eq!(right, -left);
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_resampled_clips_apply_gain_at_each_timeline_sample() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let a = register(
+        &mut project,
+        &mut sources,
+        "music",
+        AssetKind::Audio,
+        44_100,
+        8_820,
+        2,
+        |ch, _| {
+            if ch == 0 { 0.5 } else { -0.25 }
+        },
+    )?;
+    let b = register(
+        &mut project,
+        &mut sources,
+        "video",
+        AssetKind::Video,
+        44_100,
+        8_820,
+        1,
+        |_, _| 0.125,
+    )?;
+    let mut music = new_clip("music-clip", &a, 0, 0, 140_000);
+    music.audio.volume = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.0, Interpolation::Linear),
+        Keyframe::new(100_000, 1.0, Interpolation::Linear),
+    ]);
+    let video_audio = new_clip("video-clip-audio", &b, 25_000, 0, 130_000);
+    project.timeline.tracks.push(Arc::new(track("a", [music])));
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("b", [video_audio])));
+
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 7_440);
+    for frame in [2_400, 2_401, 3_600, 4_800] {
+        let gain = frame as f32 / 4_800.0;
+        assert!((pcm[0][frame] - (0.5 * gain + 0.125)).abs() < 1e-4);
+        assert!((pcm[1][frame] - (-0.25 * gain + 0.125)).abs() < 1e-4);
+    }
+    assert!(pcm[0][2_401] > pcm[0][2_400]);
+    Ok(())
+}
+
+#[test]
+fn split_clip_has_adjacent_absolute_sample_ranges_with_and_without_resampling() -> TestResult {
+    for target_rate in [44_100, 48_000] {
+        let mut project = project_at(target_rate);
+        let mut sources = MemorySources::default();
+        let a = register(
+            &mut project,
+            &mut sources,
+            "ramp",
+            AssetKind::Audio,
+            44_100,
+            4_410,
+            2,
+            |ch, index| {
+                let sign = if ch == 0 { 1.0 } else { -1.0 };
+                sign * (1_000 + index) as f32 / 8_192.0
+            },
+        )?;
+        project.timeline.tracks.push(Arc::new(track(
+            "a",
+            [new_clip("original", &a, 0, 0, 100_000)],
+        )));
+        let unsplit = read_pcm(&project, &sources, BLOCKS)?;
+        let mut boundary = ProjectEngine::new(project.clone())?;
+        boundary.apply(Transaction::new(
+            "Split on FFT boundary",
+            EditSource::Human,
+            vec![EditCommand::SplitClip {
+                clip_id: ClipId::from("original"),
+                at_us: 20_000,
+            }],
+        ))?;
+        assert_eq!(read_pcm(boundary.project(), &sources, BLOCKS)?, unsplit);
+        let mut engine = ProjectEngine::new(project)?;
+        engine.apply(Transaction::new(
+            "Split",
+            EditSource::Human,
+            vec![EditCommand::SplitClip {
+                clip_id: ClipId::from("original"),
+                at_us: 25_000,
+            }],
+        ))?;
+        let pcm = assert_block_invariant(engine.project(), &sources)?;
+        let split = usize::try_from(us_to_sample(25_000, target_rate))?;
+        let total = usize::try_from(us_to_sample(100_000, target_rate))?;
+        assert_eq!(pcm[0].len(), total);
+        // Compare every sample, not just presence at the seam. Fractional 44.1 kHz
+        // split must keep the same FFT history and phase as the uncut source.
+        assert_eq!(pcm, unsplit);
+        let mut first_only = engine.project().clone();
+        Arc::make_mut(&mut first_only.timeline.tracks[0])
+            .clips
+            .truncate(1);
+        let mut second_only = engine.project().clone();
+        Arc::make_mut(&mut second_only.timeline.tracks[0])
+            .clips
+            .remove(0);
+        let first_pcm = read_pcm(&first_only, &sources, BLOCKS)?;
+        let second_pcm = read_pcm(&second_only, &sources, BLOCKS)?;
+        for (channel, plane) in pcm.iter().enumerate() {
+            assert_eq!(&plane[..split], first_pcm[channel]);
+            assert_eq!(&plane[split..], &second_pcm[channel][split..]);
+        }
+        if target_rate == 44_100 {
+            assert_eq!(split, 1_102);
+            for (sample, &actual) in pcm[0].iter().enumerate() {
+                assert_eq!(actual, (1_000 + sample) as f32 / 8_192.0);
+            }
+        } else {
+            assert_eq!((split, total), (1_200, 4_800));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stereo_channel_modes_pan_and_mono_fallback() -> TestResult {
+    for (mode, pan, channels, expected) in [
+        (AudioChannelMode::Stereo, 0.0, 2, [0.25, 0.5]),
+        (AudioChannelMode::MonoMix, 0.0, 2, [0.375, 0.375]),
+        (AudioChannelMode::LeftOnly, 0.0, 2, [0.25, 0.25]),
+        (AudioChannelMode::RightOnly, 0.0, 2, [0.5, 0.5]),
+        (AudioChannelMode::Stereo, 0.0, 1, [0.25, 0.25]),
+        (AudioChannelMode::RightOnly, 0.0, 1, [0.25, 0.25]),
+        (AudioChannelMode::Stereo, -1.0, 2, [0.25, 0.0]),
+        (AudioChannelMode::Stereo, 0.5, 2, [0.125, 0.5]),
+    ] {
+        let mut project = project_at(48_000);
+        let mut sources = MemorySources::default();
+        let asset = register(
+            &mut project,
+            &mut sources,
+            "tone",
+            AssetKind::Audio,
+            48_000,
+            480,
+            channels,
+            |ch, _| {
+                if ch == 0 { 0.25 } else { 0.5 }
+            },
+        )?;
+        let mut clip = new_clip("clip", &asset, 0, 0, 10_000);
+        clip.audio.channel_mode = mode;
+        clip.audio.pan = pan;
+        project.timeline.tracks.push(Arc::new(track("a", [clip])));
+        let pcm = read_pcm(&project, &sources, BLOCKS)?;
+        for (ch, samples) in pcm.iter().enumerate() {
+            assert_eq!(samples.len(), 480);
+            assert!(
+                samples.iter().all(|&sample| sample == expected[ch]),
+                "{mode:?} pan {pan}, channel {ch}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mute_solo_and_disabled_clips_do_not_contribute_audio() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "still",
+        AssetKind::Video,
+        48_000,
+        4_800,
+        2,
+        |_, _| 0.25,
+    )?;
+    let mut disabled = new_clip("off", &asset, 20_000, 0, 10_000);
+    disabled.enabled = false;
+    disabled.speed = 2.0;
+    let mut audible = track("solo", [new_clip("on", &asset, 0, 0, 10_000), disabled]);
+    audible.solo = true;
+    let mut muted = track("muted", [new_clip("muted-clip", &asset, 0, 0, 10_000)]);
+    muted.solo = true;
+    muted.mute = true;
+    let ordinary = track(
+        "ordinary",
+        [new_clip("ordinary-clip", &asset, 0, 0, 30_000)],
+    );
+    let mut video = track("video", [new_clip("video-clip", &asset, 0, 0, 30_000)]);
+    video.kind = TrackKind::Video;
+    project.timeline.tracks = [audible, muted, ordinary, video]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+
+    let pcm = read_pcm(&project, &sources, BLOCKS)?;
+    for plane in pcm {
+        assert_eq!(plane.len(), 1_440);
+        assert!(plane[..480].iter().all(|&sample| sample == 0.25));
+        assert!(plane[480..].iter().all(|&sample| sample == 0.0));
+    }
+    Ok(())
+}
+
+#[test]
+fn unsupported_clip_speed_and_fades_fail_explicitly() -> TestResult {
+    for (speed, fade, expected) in [
+        (1.5, 0, "clip speed other than 1.0"),
+        (1.0, 200, "clip audio fades"),
+    ] {
+        let mut project = project_at(48_000);
+        let mut sources = MemorySources::default();
+        let asset = register(
+            &mut project,
+            &mut sources,
+            "tone",
+            AssetKind::Audio,
+            48_000,
+            4_800,
+            1,
+            |_, _| 0.1,
+        )?;
+        let mut clip = new_clip("unsupported", &asset, 0, 0, 20_000);
+        clip.speed = speed;
+        clip.audio.fade_in_us = fade;
+        project
+            .timeline
+            .tracks
+            .push(Arc::new(track("audio", [clip])));
+        assert!(matches!(
+            OfflineMixer::new(&project, sources),
+            Err(AudioError::Unsupported { feature, clip_id })
+                if feature == expected && clip_id.as_str() == "unsupported"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn sanitizes_pcm_before_routing() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "nonfinite",
+        AssetKind::Audio,
+        48_000,
+        480,
+        2,
+        |ch, _| {
+            if ch == 0 { f32::NAN } else { f32::INFINITY }
+        },
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("clip", &asset, 0, 0, 10_000)],
+    )));
+    let pcm = read_pcm(&project, &sources, BLOCKS)?;
+    assert!(pcm.iter().flatten().all(|&sample| sample == 0.0));
+    Ok(())
+}
+
+#[test]
+fn nearest_sample_phase_and_bounded_sinc_for_coprime_rates() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "odd-rate",
+        AssetKind::Audio,
+        44_099,
+        4_410,
+        1,
+        |_, frame| if frame == 147 { 1.0 } else { 0.0 },
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("clip", &asset, 0, 0, 95_000)],
+    )));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0], pcm[1]);
+    let (index, value) = pcm[0]
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+        .ok_or("missing sinc output")?;
+    assert_eq!(index, 160);
+    assert!(*value > 0.8);
+    Ok(())
+}
+
+#[test]
+fn in_out_reads_the_same_resampled_envelope_as_rendering_from_zero() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "source",
+        AssetKind::Audio,
+        44_100,
+        132_300,
+        1,
+        |_, frame| ((frame as f64 * 0.0181).sin() * 0.25) as f32,
+    )?;
+    let mut clip = new_clip("clip", &asset, 333, 1_003, 2_300_000);
+    clip.audio.volume = Animated::Keyframed(vec![
+        Keyframe::new(100, 0.4, Interpolation::Linear),
+        Keyframe::new(200_000, 0.7, Interpolation::EaseInOut),
+        Keyframe::new(1_900_000, 0.9, Interpolation::Linear),
+    ]);
+    project.timeline.tracks.push(Arc::new(track("a", [clip])));
+    let full = read_pcm(&project, &sources, BLOCKS)?;
+    let (start, end) = (999_987, 1_013_341);
+    let range =
+        usize::try_from(us_to_sample(start, 48_000))?..usize::try_from(us_to_sample(end, 48_000))?;
+    let mut mixer = OfflineMixer::with_range(&project, sources.clone(), Some((start, end)))?;
+    assert_eq!(mixer.total_frames(), i64::try_from(range.len())?);
+    let mut left = vec![7.0; range.len() + 2];
+    let mut right = left.clone();
+    assert!(matches!(
+        mixer.mix_into(&mut left, &mut right[..5]),
+        Err(AudioError::UnequalOutputPlanes)
+    ));
+    let count = mixer.mix_into(&mut left, &mut right)?;
+    assert_eq!(count, range.len());
+    assert_eq!(left[..count], full[0][range.clone()]);
+    assert_eq!(right[..count], full[1][range]);
+    assert_eq!(&left[count..], &[7.0, 7.0]);
+    assert_eq!(&right[count..], &[7.0, 7.0]);
+    assert_eq!(mixer.mix_into(&mut left, &mut right)?, 0);
+    assert!(matches!(
+        OfflineMixer::with_range(&project, sources, Some((10, 5))),
+        Err(AudioError::InvalidRange)
+    ));
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct GeneratedSources {
+    requests: Arc<Mutex<Vec<(TimeUs, TimeUs)>>>,
+}
+
+impl AudioSourceProvider for GeneratedSources {
+    fn decode(
+        &mut self,
+        _lane: &TrackId,
+        _asset: &Asset,
+        _stream: u32,
+        start: TimeUs,
+        duration: TimeUs,
+    ) -> Result<AudioChunk, AudioError> {
+        self.requests
+            .lock()
+            .map_err(|_| AudioError::InvalidPcm("test recorder is poisoned"))?
+            .push((start, duration));
+        if duration > 1_000_000 {
+            return Err(AudioError::InvalidPcm(
+                "test provider forbids whole-clip reads",
+            ));
+        }
+        let count =
+            usize::try_from(us_to_sample(start + duration, 44_100) - us_to_sample(start, 44_100))
+                .map_err(|_| AudioError::SizeOverflow)?;
+        Ok(AudioChunk {
+            sample_rate: 44_100,
+            channels: 1,
+            samples: vec![0.25; count].into(),
+            channel_stride: count,
+            start_us: start,
+        })
+    }
+}
+
+#[test]
+fn hour_long_source_is_read_in_bounded_windows_without_walking_to_in_point() -> TestResult {
+    let mut project = project_at(48_000);
+    let asset = register(
+        &mut project,
+        &mut MemorySources::default(),
+        "long",
+        AssetKind::Audio,
+        44_100,
+        1,
+        1,
+        |_, _| 0.25,
+    )?;
+    let asset_record = project
+        .assets
+        .get_mut(&asset)
+        .ok_or("missing generated asset")?;
+    Arc::make_mut(asset_record).metadata.duration_us = 3_600_000_000;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("clip", &asset, 0, 0, 3_600_000_000)],
+    )));
+    let provider = GeneratedSources::default();
+    let mut full = OfflineMixer::new(&project, provider.clone())?;
+    assert_eq!(full.next_block(16)?.channel_stride, 16);
+    assert_eq!(
+        *provider.requests.lock().map_err(|_| "request recorder")?,
+        [(0, 1_000_000)]
+    );
+    let start = 3_500_000_010;
+    let provider = GeneratedSources::default();
+    let mut range =
+        OfflineMixer::with_range(&project, provider.clone(), Some((start, start + 10_000)))?;
+    let block = range.next_block(1000)?;
+    assert_eq!(block.channel_stride, 480);
+    assert!(block.samples.iter().all(|&x| (0.25 - x).abs() < 1e-5));
+    let requests = provider.requests.lock().map_err(|_| "request recorder")?;
+    assert_eq!(requests.len(), 2);
+    assert_ne!(requests[0].0, requests[1].0);
+    assert!(
+        requests
+            .iter()
+            .all(|&(at, length)| at >= start - 2_000_000 && length == 1_000_000)
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_media_is_silence_and_mono_pan_does_not_amplify() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let missing = register(
+        &mut project,
+        &mut sources,
+        "offline",
+        AssetKind::Audio,
+        48_000,
+        960,
+        1,
+        |_, _| 0.75,
+    )?;
+    Arc::make_mut(project.assets.get_mut(&missing).ok_or("missing asset")?).status =
+        AssetStatus::MissingMedia;
+    sources.assets.remove(&(missing.clone(), STREAM));
+    let online = register(
+        &mut project,
+        &mut sources,
+        "online",
+        AssetKind::Audio,
+        48_000,
+        480,
+        1,
+        |_, _| 0.25,
+    )?;
+    let mut audible = new_clip("online", &online, 0, 0, 10_000);
+    audible.audio.pan = -1.0;
+    project.timeline.tracks = [
+        track("offline", [new_clip("missing", &missing, 0, 0, 20_000)]),
+        track("online", [audible]),
+    ]
+    .into_iter()
+    .map(Arc::new)
+    .collect();
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 960);
+    assert!(pcm[0][..480].iter().all(|&x| x == 0.25));
+    assert!(pcm[0][480..].iter().chain(&pcm[1]).all(|&x| x == 0.0));
+    Ok(())
+}
+
+#[test]
+fn malformed_unlabelled_surround_is_never_truncated() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "unlabelled",
+        AssetKind::Audio,
+        48_000,
+        960,
+        6,
+        |ch, _| if ch == 2 { 0.75 } else { 0.0 },
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "a",
+        [new_clip("clip", &asset, 0, 0, 10_000)],
+    )));
+    let mut mixer = OfflineMixer::new(&project, sources)?;
+    assert!(matches!(
+        mixer.next_block(1),
+        Err(AudioError::UnsupportedChannelLayout { channels: 6 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn overflowing_eased_gain_saturates_without_silencing_other_tracks() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let bad = register(
+        &mut project,
+        &mut sources,
+        "bad",
+        AssetKind::Audio,
+        48_000,
+        960,
+        1,
+        |_, _| 0.5,
+    )?;
+    let regular = register(
+        &mut project,
+        &mut sources,
+        "valid",
+        AssetKind::Audio,
+        48_000,
+        960,
+        1,
+        |_, _| 0.125,
+    )?;
+    let mut loud = new_clip("eased", &bad, 0, 0, 20_000);
+    loud.audio.volume = Animated::Keyframed(vec![
+        Keyframe::new(
+            0,
+            0.0,
+            Interpolation::CubicBezier {
+                x1: 0.3,
+                y1: f32::MAX,
+                x2: 0.7,
+                y2: f32::MAX,
+            },
+        ),
+        Keyframe::new(20_000, 16.0, Interpolation::Linear),
+    ]);
+    assert!(!loud.audio.volume.sample(10_000).is_finite());
+    project.timeline.tracks = [
+        track("regular", [new_clip("regular", &regular, 0, 0, 20_000)]),
+        track("eased", [loud]),
+    ]
+    .into_iter()
+    .map(Arc::new)
+    .collect();
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0][480], 8.125);
+    assert_eq!(pcm[1][480], 8.125);
+    Ok(())
+}
+
+#[test]
+fn range_can_include_a_tail_beyond_last_clip_and_start_in_empty_timeline() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "tail",
+        AssetKind::Audio,
+        48_000,
+        480,
+        1,
+        |_, _| 0.5,
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("clip", &asset, 0, 0, 10_000)],
+    )));
+    let mut mixer = OfflineMixer::with_range(&project, sources.clone(), Some((5_000, 15_000)))?;
+    let block = mixer.next_block(1000)?;
+    let plane = block.channel(0).ok_or("missing plane")?;
+    assert_eq!(mixer.total_frames(), 480);
+    assert!(plane[..240].iter().all(|&value| value == 0.5));
+    assert!(plane[240..].iter().all(|&value| value == 0.0));
+    let silent = OfflineMixer::with_range(&project, sources, Some((25_000, 30_000)))?
+        .next_block(usize::MAX)?;
+    assert_eq!(silent.channel_stride, 240);
+    assert!(silent.samples.iter().all(|&value| value == 0.0));
+    Ok(())
+}
+
+#[test]
+fn coprime_downsampling_range_matches_full_pcm_at_a_late_fractional_phase() -> TestResult {
+    let mut project = project_at(44_099);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "sinc",
+        AssetKind::Audio,
+        192_000,
+        215_040,
+        1,
+        |_, index| (index as f64 * 0.015).sin() as f32 * 0.5,
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("clip", &asset, 0, 0, 1_100_000)],
+    )));
+    let whole = read_pcm(&project, &sources, BLOCKS)?;
+    let (start, end) = (999_101, 1_004_321);
+    let mut mixer = OfflineMixer::with_range(&project, sources, Some((start, end)))?;
+    let block = mixer.next_block(usize::MAX)?;
+    let bounds =
+        usize::try_from(us_to_sample(start, 44_099))?..usize::try_from(us_to_sample(end, 44_099))?;
+    assert_eq!(block.channel(0).ok_or("missing plane")?, &whole[0][bounds]);
+    assert!(block.samples.iter().any(|&value| value.abs() > 0.4));
+    Ok(())
+}
+
+#[test]
+fn strong_fft_downsampling_rejects_the_out_of_band_tone() -> TestResult {
+    let mut project = project_at(3_000);
+    let mut sources = MemorySources::default();
+    let wave = |frame: usize, rate: u32, hz: f64| {
+        (std::f64::consts::TAU * frame as f64 * hz / f64::from(rate)).sin() as f32
+    };
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "fft",
+        AssetKind::Audio,
+        384_000,
+        153_600,
+        1,
+        |_, frame| 0.2 * wave(frame, 384_000, 300.0) + 0.65 * wave(frame, 384_000, 10_000.0),
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("clip", &asset, 0, 0, 400_000)],
+    )));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    for (offset, &value) in pcm[0][240..960].iter().enumerate() {
+        let expected = 0.2 * wave(offset + 240, 3_000, 300.0);
+        assert!(
+            (value - expected).abs() < 0.018,
+            "frame {offset}: {value} vs {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn short_or_empty_window_keeps_later_source_audio_audible() -> TestResult {
+    struct GappedSource;
+    impl AudioSourceProvider for GappedSource {
+        fn decode(
+            &mut self,
+            _lane: &TrackId,
+            _asset: &Asset,
+            _stream: u32,
+            start_us: TimeUs,
+            _duration_us: TimeUs,
+        ) -> Result<AudioChunk, AudioError> {
+            let (channel_stride, value) = match start_us {
+                0 => (0, 0.0),
+                1_000_000 => (400, 0.25),
+                2_000_000 => (3000, 0.5),
+                _ => return Err(AudioError::InvalidPcm("unexpected synthetic window")),
+            };
+            Ok(AudioChunk {
+                sample_rate: 3000,
+                channels: 1,
+                start_us,
+                channel_stride,
+                samples: vec![value; channel_stride].into(),
+            })
+        }
+    }
+
+    let mut project = project_at(3000);
+    let asset = register(
+        &mut project,
+        &mut MemorySources::default(),
+        "gaps",
+        AssetKind::Audio,
+        3000,
+        9000,
+        1,
+        |_, _| 0.0,
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("clip", &asset, 0, 0, 2_200_000)],
+    )));
+    let mut mixer = OfflineMixer::new(&project, GappedSource)?;
+    let pcm = mixer.next_block(6600)?;
+    let left = pcm.channel(0).ok_or("missing gapped plane")?;
+    assert_eq!(left.len(), 6600);
+    assert!(left[..3000].iter().all(|&x| x == 0.0));
+    assert!(left[3000..3400].iter().all(|&x| x == 0.25));
+    assert!(left[3400..6000].iter().all(|&x| x == 0.0));
+    assert!(left[6000..].iter().all(|&x| x == 0.5));
+    assert_eq!(pcm.channel(1), Some(left));
+    Ok(())
+}

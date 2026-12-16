@@ -47,8 +47,14 @@ fn apply_clip_property(project: &mut Project, change: &PropertyChange) -> Result
     let clip_id = change
         .clip_id()
         .ok_or_else(|| CoreError::validation("unsupported property change"))?;
-    if let PropertyChange::AudioStreamIndex { stream_index, .. } = change {
-        validate_audio_stream(project, clip_id, *stream_index)?;
+    match change {
+        PropertyChange::AudioStreamIndex { stream_index, .. } => {
+            validate_audio_stream(project, clip_id, Some(*stream_index))?;
+        }
+        PropertyChange::AudioChannelMode { .. } => {
+            validate_audio_stream(project, clip_id, None)?;
+        }
+        _ => {}
     }
     let (track_index, clip_index) = locate_clip(project, clip_id)?;
     let track = project
@@ -63,7 +69,7 @@ fn apply_clip_property(project: &mut Project, change: &PropertyChange) -> Result
 fn validate_audio_stream(
     project: &Project,
     clip_id: &crate::ids::ClipId,
-    stream_index: u32,
+    stream_index: Option<u32>,
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = locate_clip(project, clip_id)?;
     let clip = project
@@ -80,6 +86,7 @@ fn validate_audio_stream(
     let Some(asset) = project.assets.get(asset_id) else {
         return Err(CoreError::UnknownAsset(asset_id.clone()));
     };
+    let stream_index = stream_index.unwrap_or(clip.audio.stream_index);
     if !asset.metadata.has_audio_stream(stream_index) {
         return Err(CoreError::validation(format!(
             "asset {asset_id} has no audio stream_index {stream_index}"
@@ -201,6 +208,9 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
         }
         PropertyChange::AudioStreamIndex { stream_index, .. } => {
             clip.audio.stream_index = *stream_index;
+        }
+        PropertyChange::AudioChannelMode { value, .. } => {
+            clip.audio.channel_mode = *value;
         }
         PropertyChange::TextClip { value, .. } => {
             if clip.text.is_none() {

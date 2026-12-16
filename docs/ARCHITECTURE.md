@@ -85,7 +85,7 @@ kerframe/
 
 - `kerframe-core` → нет внутренних зависимостей (0 GPU / FFmpeg / Iced / MCP).
 - `kerframe-media` → `kerframe-core`.
-- `kerframe-audio` → `kerframe-core`, `kerframe-media`.
+- `kerframe-audio` → `kerframe-core`.
 - `kerframe-render` → `kerframe-core`, `kerframe-media`.
 - `kerframe-mcp` → только `kerframe-core` (+ `rmcp`/`tokio`/`serde`; без GPU, FFmpeg, Iced, audio, UI).
 - `kerframe-ui` → `kerframe-core`, `kerframe-media`, `kerframe-render`, `kerframe-audio` (без `kerframe-mcp`).
