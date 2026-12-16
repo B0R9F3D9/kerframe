@@ -12,8 +12,8 @@
 - **Транспорт:** локальный сервер `127.0.0.1:<port>` или Named Pipe/Unix Socket на `rmcp`, только loopback/IPC. Порт по умолчанию `127.0.0.1:9420`; при занятости выбирается свободный или используется явно заданный. Фактический адрес и статус видны в HUD (`MCP :9420 ●`); ошибка запуска не роняет редактор.
 - **Поток команд:** MCP-инструмент → `McpHost` → (при необходимости `kerframe-media`/`kerframe-render`/`kerframe-cli::ExportService`) → `Transaction` с `EditSource::Agent` → очередь управляющего контура → `ProjectEngine::apply`. Прямой доступ к `Project`, `Arc<Mutex<Project>>` и обход `ProjectEngine` запрещены.
 - **Живое отражение:** после `apply` изменения сразу видны на таймлайне и в плеере через `ProjectEvent`/`Arc<ProjectSnapshot>`; действие агента откатывается человеком одним `Ctrl+Z`.
-- **WYSIWYG:** `render_frame` использует тот же `kerframe-render::Compositor`, шейдеры и цветовой пайплайн, что превью/экспорт, на offscreen-устройстве, и возвращает байты JPEG/PNG.
-- **Ошибки:** структурированный код + сообщение; невалидная транзакция не меняет проект; без паник и `unwrap()`/`expect()`.
+- **WYSIWYG:** `render_frame` использует тот же `kerframe-render::Compositor`, шейдеры и цветовой пайплайн, что превью/экспорт, на общем offscreen `GpuContext` канала воркера (превью и экспорт используют разные `Device`) и возвращает байты JPEG/PNG; вызов обслуживается между кадрами активного экспорта (per-frame yield), а не после его завершения.
+- **Ошибки:** структурированный код + сообщение; невалидная транзакция не меняет проект; конфликт ревизии возвращает `RevisionMismatch { expected, actual }`; без паник и `unwrap()`/`expect()`.
 
 ---
 
@@ -23,14 +23,14 @@
 | :--- | :--- | :--- |
 | `get_project_state` | — | Сводка: ревизия, настройки холста, ассеты (включая `Online`/`MissingMedia` и пути), дорожки и их состояние, маркеры. Компактный JSON для планирования без чтения файла с диска. |
 | `get_timeline_slice` | `start_us`, `end_us` | Клипы, пересекающие `[start_us, end_us)`, включая текстовые/субтитры, с `source_in`, `duration`, `speed`, трансформом, кропом, эффектами, аудио-параметрами (включая `stream_index`, `channel_mode`, stretch mode, FX/ducking), переходами, масками, связями linked A/V и кейфреймами. `start_us > end_us` — ошибка. |
-| `get_audio_peaks` | `asset_id`, `step_ms` | `AudioPeaks` из `.peaks` (владелец — `kerframe-media`); при отсутствии готового кэша `McpHost` запускает/ждёт фоновую генерацию, не блокируя UI. |
+| `get_audio_peaks` | `asset_id`, `step_ms`?, `start_us`?, `end_us`?, `max_points`? | `AudioPeaks` из `.peaks` (владелец — `kerframe-media`); `max_points` по умолчанию `1000`, жёсткий лимит `10_000`, уровень mipmap выбирается так, чтобы точек было ≤ `max_points`; `step_ms` — желаемый минимальный шаг (ответ не мельче него), фактический шаг уровня возвращается в `step_ms` ответа; `start_us`/`end_us` ограничивают диапазон, без них отдаётся весь диапазон с прореживанием. При отсутствии готового кэша `McpHost` запускает/ждёт фоновую генерацию, не блокируя UI. |
 | `import_asset` | `path` | Probe через `rsmpeg` (`kerframe-media`), затем транзакция `AddAsset`; возвращает `asset_id` и метаданные (включая предупреждение о VFR и список аудиопотоков). Ошибки probe возвращаются агенту. |
 | `import_subtitles` | `path`, `track_id`? | Парсинг `.srt`/`.ass`/JSON и транзакция `ImportSubtitles` (обычные текстовые клипы с inline `TextClipData`, `asset_id = None`). Без `track_id` в той же транзакции создаётся дорожка `Overlay/Text`; с несовместимым `track_id` — ошибка. |
-| `apply_edits` | `label`, `commands` | Атомарная `Transaction { label, source: Agent, commands: Vec<EditCommand> }` по [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 4.1 (без строковых путей свойств). Ошибка валидации отклоняет все команды; при успехе возвращает ревизию и затронутые сущности; откат одним `Ctrl+Z`. |
-| `render_frame` | `time_us`, `max_width` | Кадр через `McpHost` → `kerframe-render::Compositor` (offscreen-устройство на том же адаптере/бэкенде, что `iced_wgpu`) в JPEG/PNG; `max_width` сохраняет пропорции; результат детерминирован для `Project` + `time_us`. |
-| `get_encoders` | — | Список `EncoderInfo` из `kerframe-media` (`rsmpeg`-пробы, изолированные self-spawn); включает `available`, `reason`, `measured_ms`. В LGPL-сборке `libx264`/`libx265` отсутствуют и не находятся. |
-| `start_export` | `config: ExportConfig` | Фоновый экспорт через `kerframe-cli::ExportService` с DTO из `CORE_SCHEMA.md` 3.7 (`range`, `nv12`/`yuv420p`/`p010le`/`yuv420p10le`, аудиокодек/битрейт, LUFS, пресет, `encoder_options`). Возвращает `job_id`; параллельный конфликтующий экспорт отклоняется ошибкой. |
-| `get_export_status` | `job_id`? | `ExportStatus` указанной/активной/последней задачи (неизвестный ID — ошибка): стадия (включая `AudioMix`), прогресс, FPS, скорость `x`, ETA, узкое место, ошибка. |
+| `apply_edits` | `label`, `commands`, `expected_revision: Option<u64>` | Атомарная `Transaction { label, source: Agent, commands: Vec<EditCommand> }` по [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 4.1 (без строковых путей свойств). Если `expected_revision` передан и не совпал с текущим, возвращается `RevisionMismatch { expected, actual }`, проект не меняется. Ошибка валидации отклоняет все команды; при успехе возвращает ревизию и затронутые сущности; откат одним `Ctrl+Z`. |
+| `render_frame` | `time_us`, `max_width` | Кадр через `McpHost` → `kerframe-render::Compositor` (общий offscreen `GpuContext` канала воркера; тот же адаптер/бэкенд, что `iced_wgpu`; per-frame yield при активном экспорте) в JPEG/PNG; `max_width` сохраняет пропорции; результат детерминирован для `Project` + `time_us`. |
+| `get_encoders` | — | Список `EncoderInfo` из `kerframe-media` (`rsmpeg`-пробы, изолированные self-spawn); включает `available`, `reason`, `measured_ms`, `capabilities` (`supported_pixel_formats`, `supported_rate_controls`, `max_width`, `max_height`). В LGPL-сборке `libx264`/`libx265` отсутствуют и не находятся. |
+| `start_export` | `config: ExportConfig` | Фоновый экспорт через `kerframe-cli::ExportService` с DTO из `CORE_SCHEMA.md` 3.7 (`range`, `nv12`/`yuv420p`/`p010le`/`yuv420p10le`, аудиокодек/битрейт, LUFS, пресет, `encoder_options`, `use_render_cache`). Комбинация кодека/формата/rate control проверяется против `EncoderInfo.capabilities` до старта. Возвращает `job_id`; параллельный конфликтующий экспорт отклоняется ошибкой. |
+| `get_export_status` | `job_id`? | `ExportStatus` указанной/активной/последней задачи (неизвестный ID — ошибка): стадия (включая `AudioMix`), `audio_pass`, `render_cache_hit_rate`, прогресс, FPS, скорость `x`, ETA, узкое место, ошибка. |
 
 ### 2.1. Async trait `McpHost`
 
@@ -41,12 +41,12 @@
 | Чтение состояния | Читает актуальный снэпшот через handle управляющего контура |
 | `apply_transaction` | Отправляет `Transaction` с `EditSource::Agent` в очередь `ProjectEngine`, ждёт результат/ошибку через response-канал |
 | Импорт | Probe/парсинг в `kerframe-media`, затем `AddAsset`/`AddTrack` + `ImportSubtitles` через `ProjectEngine` |
-| `audio_peaks` | Запрашивает/ждёт `AudioPeaks` у `kerframe-media` |
-| `render_frame` | Берёт снэпшот, рендерит через `kerframe-render::Compositor`, кодирует JPEG/PNG |
+| `audio_peaks` | Запрашивает/ждёт `AudioPeaks` с `start_us`/`end_us`/`max_points` и необязательным `step_ms` у `kerframe-media`, выбирая уровень mipmap-пирамиды |
+| `render_frame` | Берёт снэпшот, рендерит через `kerframe-render::Compositor` между кадрами активного экспорта (per-frame yield), кодирует JPEG/PNG |
 | `encoders` | Возвращает `Vec<EncoderInfo>` из автодетекта `kerframe-media` |
 | Экспорт | Делегирует в `ExportService` с DTO `ExportConfig`/`ExportStatus`; видео — через `kerframe-render::export`, аудио — через `AudioSampleSource`-адаптер |
 
-Требования: все параметры/ответы — сериализуемые JSON с стабильными именами; общие DTO определены один раз в `kerframe-core`; время — `TimeUs`; JSON-схема `apply_edits` строится из типизированных `EditCommand`/`PropertyChange`/`AnimatedProperty`; мутация проекта возможна только через `apply_transaction`/импорт; долгие операции не блокируют UI и `cpal` callback; после транзакции агента UI подсвечивает затронутые клипы `agent_highlight` и помечает запись `[MCP]`.
+Требования: все параметры/ответы — сериализуемые JSON с стабильными именами; общие DTO определены один раз в `kerframe-core`; время — `TimeUs`; JSON-схема `apply_edits` строится из типизированных `EditCommand`/`PropertyChange`/`AnimatedProperty`, `expected_revision` обеспечивает optimistic concurrency без изменения проекта при `RevisionMismatch`; мутация проекта возможна только через `apply_transaction`/импорт; долгие операции не блокируют UI и `cpal` callback; после транзакции агента UI подсвечивает затронутые клипы `agent_highlight` и помечает запись `[MCP]`.
 
 ---
 

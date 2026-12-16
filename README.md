@@ -1,6 +1,6 @@
 # Kerframe
 
-Kerframe — быстрый открытый видеоредактор (NLE) на Rust для повседневного монтажа: YouTube-роликов, геймплея, стримов и коротких вертикальных видео. Нативный GPU-рендер на `wgpu`, единый таймлайн для человека и ИИ-агента (MCP), без тяжёлого запуска и платных ограничений. Ориентир по отзывчивости — Zed Editor: строгий интерфейс, прозрачная телеметрия и мгновенная реакция на действия.
+Kerframe — открытый видеоредактор (NLE) на Rust для повседневного монтажа: YouTube-роликов, геймплея, стримов и коротких вертикальных видео. GPU-рендер на `wgpu`, единый таймлайн для человека и ИИ-агента (MCP). Ориентир по интерфейсу — Zed Editor: высокая плотность информации, строгая геометрия и прозрачная телеметрия.
 
 ## Платформы
 
@@ -18,11 +18,11 @@ Kerframe — быстрый открытый видеоредактор (NLE) н
 ## Ключевые возможности
 
 - **Общий таймлайн с ИИ-агентом:** человек и агент правят один проект; любое действие агента откатывается одним `Ctrl+Z`.
-- **Быстрый монтаж:** ripple/linked/J-L-cut, мультивыделение, Copy/Paste Attributes, угловые ручки фейдов, Track Lock/Hide, удаление пустот, маркеры, J/K/L shuttle, авто-раскладка многодорожечных OBS-записей.
-- **Удобство для геймеров и YouTube:** 10-bit H.264/HEVC/AV1, вертикальные `9:16` шортсы с режимом `Fill/Cover`, экспорт диапазона In/Out, пресеты `YouTube 1080p60` / `YouTube 4K60` / `Discord 10 MB`, раскладки клавиш Vegas и Premiere/Resolve.
-- **Звук:** быстрый отклик, pitch-preserved time-stretch, micro-fades и кроссфейды, EQ/компрессор/gate/limiter/ducking, живой LUFS-метр в превью, 2-pass нормализация `-14 LUFS` при экспорте, режим моно-микрофона.
-- **Цвет и прозрачность:** линейный `Rgba16Float`-композитинг, точный sRGB/PQ/HLG-пайплайн, HDR→SDR tone mapping, GPU-скопы, `.cube` LUT, маски.
-- **Производительность:** прямой `rsmpeg`-экспорт без pipe-оверхеда, 3-стадийный конвейер `Decode → GPU Composite → Encode + Mux`, zero-copy `VideoToolbox → IOSurface → Metal` / `D3D12VA → DX12` / `Vulkan Video → Vulkan`.
+- **Монтаж:** ripple/linked/J-L-cut, мультивыделение, Copy/Paste Attributes, угловые ручки фейдов, Track Lock/Hide, удаление пустот, маркеры, J/K/L shuttle, авто-раскладка многодорожечных OBS-записей.
+- **Геймплей и YouTube:** 10-bit H.264/HEVC/AV1, вертикальные `9:16` шортсы с режимом `Fill/Cover`, экспорт диапазона In/Out, пресеты `YouTube 1080p60` / `YouTube 4K60` / `Discord 10 MB`, раскладки клавиш Vegas и Premiere/Resolve.
+- **Звук:** низкая задержка мониторинга, Audio Conform-кэш для мгновенного скраббинга и реверса, pitch-preserved time-stretch, micro-fades и кроссфейды, EQ/компрессор/gate/limiter/ducking, живой LUFS-метр в превью, 2-pass нормализация `-14 LUFS` при экспорте, режим моно-микрофона.
+- **Цвет и прозрачность:** линейный `Rgba16Float`-композитинг, sRGB/PQ/HLG-пайплайн, HDR→SDR tone mapping, GPU-скопы, `.cube` LUT в корректном working-gamma, маски.
+- **Производительность:** прямой `rsmpeg`-экспорт без pipe-оверхеда, 3-стадийный конвейер `Decode → GPU Composite → Encode + Mux`, zero-copy `VideoToolbox → IOSurface → Metal` / `D3D12VA → DX12` / `Vulkan Video → Vulkan`, L1/L2/L3-кэш с фоновым прогревом и переиспользованием на экспорте, Audio Pass 1 параллельно видео-экспорту.
 - **Дизайн-система:** `Shadcn Zinc` по умолчанию, темы JSON (`Catppuccin`, `Tokyo Night`, `Gruvbox` и пользовательские), нейтральная подложка плеера (`lock_viewport_neutral`), HUD с телеметрией.
 
 ## Quick Start
@@ -67,4 +67,4 @@ cargo run -p kerframe-cli -- render project.kerframe.json out.mp4 --encoder libo
 
 ## Лицензия
 
-Исходный код и документация распространяются по лицензии **MIT** (`LICENSE`). Официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (`libopenh264`/`libsvtav1`, без `libx264`/`libx265`); GPLv3-сборка FFmpeg в официальные релизы не включается. Уведомления сторонних компонентов (шрифты `Geist`/`Inter`/`JetBrains Mono` под SIL OFL 1.1, LGPL FFmpeg и др.) входят в `THIRD_PARTY_LICENSES` релизного архива. Подробности — в [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 5.2.
+Исходный код и документация распространяются по лицензии **MIT** (`LICENSE`). Официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (`libopenh264`/`libsvtav1`, без `libx264`/`libx265`); GPLv3-сборка FFmpeg в официальные релизы не включается. Уведомления сторонних компонентов (шрифты `Geist`/`Geist Mono`/`Inter`/`JetBrains Mono` под SIL OFL 1.1, LGPL FFmpeg и др.) входят в `THIRD_PARTY_LICENSES` релизного архива. Подробности — в [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 5.2.
