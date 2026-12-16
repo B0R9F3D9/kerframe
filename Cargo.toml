@@ -35,7 +35,7 @@ directories = "6"
 # Render — wgpu version is locked to iced_wgpu 0.14 (wgpu ^27.0).
 wgpu = { version = "27.0", default-features = false, features = ["std", "dx12", "metal", "gles", "vulkan", "wgsl"] }
 bytemuck = { version = "1.25", features = ["derive"] }
-pollster = "0.4"
+pollster = "1.0"
 
 # CLI / async / diagnostics
 anyhow = "1.0"
