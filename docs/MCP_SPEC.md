@@ -12,7 +12,7 @@
 - **Транспорт:** локальный сервер `127.0.0.1:<port>` или Named Pipe/Unix Socket на `rmcp`, только loopback/IPC. Порт по умолчанию `127.0.0.1:9420`; при занятости выбирается свободный или используется явно заданный. Фактический адрес и статус видны в HUD (`MCP :9420 ●`); ошибка запуска не роняет редактор.
 - **Поток команд:** MCP-инструмент → `McpHost` → (при необходимости `kerframe-media`/`kerframe-render`/`kerframe-cli::ExportService`) → `Transaction` с `EditSource::Agent` → очередь управляющего контура → `ProjectEngine::apply`. Прямой доступ к `Project`, `Arc<Mutex<Project>>` и обход `ProjectEngine` запрещены.
 - **Живое отражение:** после `apply` изменения сразу видны на таймлайне и в плеере через `ProjectEvent`/`Arc<ProjectSnapshot>`; действие агента откатывается человеком одним `Ctrl+Z`.
-- **WYSIWYG:** `render_frame` использует тот же `kerframe-render::Compositor`, шейдеры и цветовой пайплайн, что превью/экспорт, на общем offscreen `GpuContext` канала воркера (превью и экспорт используют разные `Device`) и возвращает байты JPEG/PNG; вызов обслуживается между кадрами активного экспорта (per-frame yield), а не после его завершения.
+- **WYSIWYG:** `render_frame`/`render_frames_batch`/`render_contact_sheet` используют тот же `kerframe-render::Compositor`, шейдеры и цветовой пайплайн, что превью/экспорт, на едином `GpuContext::new()`-устройстве рендера, и возвращают JPEG/PNG; вызовы обслуживаются между кадрами активного экспорта (per-frame yield), а не после его завершения.
 - **Ошибки:** структурированный код + сообщение; невалидная транзакция не меняет проект; конфликт ревизии возвращает `RevisionMismatch { expected, actual }`; без паник и `unwrap()`/`expect()`.
 
 ---
@@ -27,7 +27,10 @@
 | `import_asset` | `path` | Probe через `rsmpeg` (`kerframe-media`), затем транзакция `AddAsset`; возвращает `asset_id` и метаданные (включая предупреждение о VFR и список аудиопотоков). Ошибки probe возвращаются агенту. |
 | `import_subtitles` | `path`, `track_id`? | Парсинг `.srt`/`.ass`/JSON и транзакция `ImportSubtitles` (обычные текстовые клипы с inline `TextClipData`, `asset_id = None`). Без `track_id` в той же транзакции создаётся дорожка `Overlay/Text`; с несовместимым `track_id` — ошибка. |
 | `apply_edits` | `label`, `commands`, `expected_revision: Option<u64>` | Атомарная `Transaction { label, source: Agent, commands: Vec<EditCommand> }` по [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 4.1 (без строковых путей свойств). Если `expected_revision` передан и не совпал с текущим, возвращается `RevisionMismatch { expected, actual }`, проект не меняется. Ошибка валидации отклоняет все команды; при успехе возвращает ревизию и затронутые сущности; откат одним `Ctrl+Z`. |
-| `render_frame` | `time_us`, `max_width` | Кадр через `McpHost` → `kerframe-render::Compositor` (общий offscreen `GpuContext` канала воркера; тот же адаптер/бэкенд, что `iced_wgpu`; per-frame yield при активном экспорте) в JPEG/PNG; `max_width` сохраняет пропорции; результат детерминирован для `Project` + `time_us`. |
+| `render_frame` | `time_us`, `max_width` | Кадр через `McpHost` → `kerframe-render::Compositor` на едином `GpuContext::new()`-устройстве рендера (per-frame yield при активном экспорте) в JPEG/PNG; `max_width` сохраняет пропорции; результат детерминирован для `Project` + `time_us`. |
+| `render_frames_batch` | `times_us`, `quality: Preview \| HighQuality`? (`Preview` по умолчанию), `max_width`? | Массив кадров за один вызов; `times_us` сортируются во времени, чтобы декодер шёл вперёд без seek; `quality = Preview` читает L1/L3, `HighQuality` рендерит напрямую. Ответ — JPEG/PNG на каждый `time_us` плюс фактическое время кадра. |
+| `render_contact_sheet` | `times_us`, `columns: 3 \| 4`? | Один JPEG-контакт-лист 3×3 или 4×4 из кадров `times_us` (порядок сохраняется); декод идёт по возрастанию времени. |
+| `detect_silences` | `asset_id`, `stream_index`?, `threshold_db`?, `min_duration_ms`?, `padding_ms`? | Интервалы тишины из `.peaks`/`.conform` без ML: порог по умолчанию `-40 dBFS`, минимальная длительность `300 мс`, padding `100 мс`; возвращает `[{start_us, end_us}]`. Не блокирует UI; при отсутствии кэша ждёт фоновую генерацию. |
 | `get_encoders` | — | Список `EncoderInfo` из `kerframe-media` (`rsmpeg`-пробы, изолированные self-spawn); включает `available`, `reason`, `measured_ms`, `capabilities` (`supported_pixel_formats`, `supported_rate_controls`, `max_width`, `max_height`). В LGPL-сборке `libx264`/`libx265` отсутствуют и не находятся. |
 | `start_export` | `config: ExportConfig` | Фоновый экспорт через `kerframe-cli::ExportService` с DTO из `CORE_SCHEMA.md` 3.7 (`range`, `nv12`/`yuv420p`/`p010le`/`yuv420p10le`, аудиокодек/битрейт, LUFS, пресет, `encoder_options`, `use_render_cache`). Комбинация кодека/формата/rate control проверяется против `EncoderInfo.capabilities` до старта. Возвращает `job_id`; параллельный конфликтующий экспорт отклоняется ошибкой. |
 | `get_export_status` | `job_id`? | `ExportStatus` указанной/активной/последней задачи (неизвестный ID — ошибка): стадия (включая `AudioMix`), `audio_pass`, `render_cache_hit_rate`, прогресс, FPS, скорость `x`, ETA, узкое место, ошибка. |
@@ -42,7 +45,8 @@
 | `apply_transaction` | Отправляет `Transaction` с `EditSource::Agent` в очередь `ProjectEngine`, ждёт результат/ошибку через response-канал |
 | Импорт | Probe/парсинг в `kerframe-media`, затем `AddAsset`/`AddTrack` + `ImportSubtitles` через `ProjectEngine` |
 | `audio_peaks` | Запрашивает/ждёт `AudioPeaks` с `start_us`/`end_us`/`max_points` и необязательным `step_ms` у `kerframe-media`, выбирая уровень mipmap-пирамиды |
-| `render_frame` | Берёт снэпшот, рендерит через `kerframe-render::Compositor` между кадрами активного экспорта (per-frame yield), кодирует JPEG/PNG |
+| `render_frame` | Берёт снэпшот, рендерит через `kerframe-render::Compositor` между кадрами активного экспорта (per-frame yield), кодирует JPEG/PNG; batch/contact sheet используют тот же путь с сортировкой `times_us` |
+| `detect_silences` | Читает `.peaks`/`.conform` из `kerframe-media`, считает интервалы ниже порога; при отсутствии кэша инициирует `spawn_audio_prepare` |
 | `encoders` | Возвращает `Vec<EncoderInfo>` из автодетекта `kerframe-media` |
 | Экспорт | Делегирует в `ExportService` с DTO `ExportConfig`/`ExportStatus`; видео — через `kerframe-render::export`, аудио — через `AudioSampleSource`-адаптер |
 
@@ -61,8 +65,8 @@
 ## 4. Приёмочный сценарий
 
 1. Агент импортирует видео через `import_asset` (с предупреждением о VFR) и читает `get_project_state` (включая маркеры).
-2. По `get_audio_peaks` находит паузы, через `apply_edits` вырезает их ripple-удалением (включая `RippleDeleteGap` между маркерами), раскладывает клипы, импортирует субтитры, добавляет кейфреймы/эффекты/маски/переходы и настраивает аудио-цепочку с loudness-нормализацией.
-3. Проверяет ключевые кадры через `render_frame` и при необходимости правит проект следующими транзакциями.
+2. По `detect_silences` находит паузы, через `apply_edits` вырезает их ripple-удалением (включая `RippleDeleteGap` между маркерами), раскладывает клипы, импортирует субтитры, добавляет кейфреймы/эффекты/маски/переходы и настраивает аудио-цепочку с loudness-нормализацией.
+3. Проверяет ключевые кадры через `render_frames_batch`/`render_contact_sheet` и при необходимости правит проект следующими транзакциями.
 4. Человек видит изменения на живом таймлайне (подсветка `agent_highlight`, метки `[MCP]`), правит детали и запускает экспорт (включая диапазон In/Out).
 5. Любое действие агента откатывается одним `Ctrl+Z`; внешний MCP-клиент (Claude Code / Cursor) управляет открытым редактором без рассинхрона UI.
 
@@ -72,5 +76,5 @@
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — DAG, `McpHost`, потоки, владение, безопасность.
 - [`CORE_SCHEMA.md`](CORE_SCHEMA.md) — `Transaction`, `EditCommand`, `PropertyChange`, DTO.
-- [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) — `render_frame`, энкодеры, экспорт, `.peaks`.
+- [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) — `render_frame`/`render_frames_batch`/`render_contact_sheet`, `detect_silences`, энкодеры, экспорт, `.peaks`.
 - [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) — HUD, метки `[UI]`/`[MCP]`, `agent_highlight`, окно экспорта.

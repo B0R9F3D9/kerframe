@@ -17,12 +17,12 @@ Kerframe — открытый видеоредактор (NLE) на Rust для 
 
 ## Ключевые возможности
 
-- **Общий таймлайн с ИИ-агентом:** человек и агент правят один проект; любое действие агента откатывается одним `Ctrl+Z`.
+- **Общий таймлайн с ИИ-агентом:** человек и агент правят один проект; любое действие агента откатывается одним `Ctrl+Z`; агент рендерит батчи кадров/контакт-листы и находит тишину без ML.
 - **Монтаж:** ripple/linked/J-L-cut, мультивыделение, Copy/Paste Attributes, угловые ручки фейдов, Track Lock/Hide, удаление пустот, маркеры, J/K/L shuttle, авто-раскладка многодорожечных OBS-записей.
 - **Геймплей и YouTube:** 10-bit H.264/HEVC/AV1, вертикальные `9:16` шортсы с режимом `Fill/Cover`, экспорт диапазона In/Out, пресеты `YouTube 1080p60` / `YouTube 4K60` / `Discord 10 MB`, раскладки клавиш Vegas и Premiere/Resolve.
 - **Звук:** низкая задержка мониторинга, Audio Conform-кэш для мгновенного скраббинга и реверса, pitch-preserved time-stretch, micro-fades и кроссфейды, EQ/компрессор/gate/limiter/ducking, живой LUFS-метр в превью, 2-pass нормализация `-14 LUFS` при экспорте, режим моно-микрофона.
 - **Цвет и прозрачность:** линейный `Rgba16Float`-композитинг, sRGB/PQ/HLG-пайплайн, HDR→SDR tone mapping, GPU-скопы, `.cube` LUT в корректном working-gamma, маски.
-- **Производительность:** прямой `rsmpeg`-экспорт без pipe-оверхеда, 3-стадийный конвейер `Decode → GPU Composite → Encode + Mux`, zero-copy `VideoToolbox → IOSurface → Metal` / `D3D12VA → DX12` / `Vulkan Video → Vulkan`, L1/L2/L3-кэш с фоновым прогревом и переиспользованием на экспорте, Audio Pass 1 параллельно видео-экспорту.
+- **Производительность:** единый GPU-контекст рендера `GpuContext` для превью, экспорта и MCP с 3-слотовым shared-handle кольцом в `iced_wgpu`, tile-fused композитор, прямой `rsmpeg`-экспорт, 3-стадийный конвейер `Decode → GPU Composite → Encode + Mux`, zero-copy `VideoToolbox → IOSurface → Metal` / `D3D12VA → DX12` / `Vulkan Video → Vulkan`, покадровый All-Intra packfile-кэш L3 с фоновым прогревом и 100% попаданий после ripple, Audio Pass 1 параллельно видео-экспорту.
 - **Дизайн-система:** `Shadcn Zinc` по умолчанию, темы JSON (`Catppuccin`, `Tokyo Night`, `Gruvbox` и пользовательские), нейтральная подложка плеера (`lock_viewport_neutral`), HUD с телеметрией.
 
 ## Quick Start

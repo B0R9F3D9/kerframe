@@ -33,8 +33,8 @@ Kerframe — нативный кроссплатформенный NLE на Rust
 ## Core Engineering Invariants
 
 1. **Единая шина мутаций:** `Project` меняется только через `ProjectEngine::apply(Transaction)`; UI и MCP не мутируют модель напрямую. UI-состояние сессии и transient preview при drag не входят в `Project` и `Undo/Redo`.
-2. **100% WYSIWYG:** превью, экспорт и MCP `render_frame` используют один `kerframe-render::Compositor`, общие шейдеры и цветовой пайплайн.
-3. **Единая версия `wgpu`:** строго та же версия, что у `iced_wgpu`. Offscreen-устройство создаётся только через `GpuContext::new_offscreen()`.
+2. **100% WYSIWYG:** превью, экспорт и MCP `render_frame`/`render_frames_batch`/`render_contact_sheet` используют один `kerframe-render::Compositor`, общие шейдеры и цветовой пайплайн.
+3. **GPU-контекст рендера и UI:** версия `wgpu` строго та же, что у `iced_wgpu`. Единый рендер-контекст `GpuContext::new()` в `kerframe-render` создаётся через `wgpu::hal` и обслуживает `Compositor`, `PreviewRenderer`, экспорт, MCP и тесты без дублирования кэшей; непатченный `iced_wgpu` работает на своём UI-устройстве и читает кадр превью через 3-слотовое shared-handle кольцо (`IOSurface` / `DX12 Shared NT Handle` / `DMA-BUF`) с pacing фоновых GPU-задач.
 4. **Без блокировок UI и audio-треда:** декод, probe, прокси, I/O и экспорт — в фоновых потоках/задачах; экспорт — развязанный конвейер `Decode → GPU Composite → Encode + Mux`. В `cpal` callback запрещены аллокации, мьютексы, syscalls и логирование — только lock-free `rtrb`.
 5. **Безопасность медиа и FFI:** без `unwrap()`/`expect()` в парсинге, декодере, пользовательских JSON и темах; ошибки — типизированные, повреждённый кадр → placeholder. Опасные HW/кодек-пробы изолируются self-spawn воркером.
 6. **Zero Hardcoded UI Styles:** цвета, радиусы и границы только из `ThemeTokens`; при смене темы очищается кэш `Canvas`; `lock_viewport_neutral` сохраняет нейтральную подложку плеера.
