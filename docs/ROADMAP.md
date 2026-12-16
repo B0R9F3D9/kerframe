@@ -39,7 +39,7 @@
 ### Задачи
 
 - [x] **1.5.1.** Ввести контракт `VideoFrame { meta, payload: FramePayload }` с `FramePayload::Cpu(Arc<CpuPlanes>)`/`Gpu(ExternalSurface)`; `FrameRequest { target_pts_us, offsets }` и `FrameProvider::frames(request) -> Result<FrameSet, MediaError>`, в v1 `offsets = [0]` и кадры индекс-в-индекс; `CpuPlanes` держит `OwnedAvFrame` без копирования нативных плоскостей, `ByteBufferPool` — только для перепаковки и `swscale`-fallback (`MEDIA_AND_RENDER.md` 1.1).
-- [ ] **1.5.2.** Базовый CI-workflow (GitHub Actions): `cargo test -p kerframe-render` с валидацией на software-адаптерах `WARP` (Windows DX12), `llvmpipe` (Linux Vulkan) и Metal (macOS), включая Tier 1 (`texture_storage_2d`) и Tier 3 (`array<u32>` readback) и atomic fallback (`ARCHITECTURE.md` 5.7, `MEDIA_AND_RENDER.md` 2.4).
+- [x] **1.5.2.** Базовый CI-workflow (GitHub Actions): `cargo test -p kerframe-render` с валидацией на software-адаптерах `WARP` (Windows DX12), `llvmpipe` (Linux Vulkan) и Metal (macOS), включая Tier 1 (`texture_storage_2d`) и Tier 3 (`array<u32>` readback) и atomic fallback (`ARCHITECTURE.md` 5.7, `MEDIA_AND_RENDER.md` 2.4).
 - [x] **1.5.3.** Расширить `ExportConfig` (`CORE_SCHEMA.md` 3.7): `range` In/Out, аудиокодек/битрейт с дефолтами `AAC`/MP4 и `Opus`/MKV-WebM, целевой LUFS, `encoder_options: BTreeMap<String, String>` (параметры в `AVDictionary`), `use_render_cache: bool` (по умолчанию `true`), пресеты `ExportPreset`, калькулятор битрейта под целевой размер и проверка комбинации кодека/пиксельного формата/rate control против `EncoderInfo.capabilities` до старта.
 - [x] **1.5.4.** Диагностика и устойчивость (`MEDIA_AND_RENDER.md` 4): `tracing-appender` с ротацией сессий (последние 10), стартовый баннер, panic hook с crash-файлом и recovery-дампом из lock-free `ArcSwapOption<ProjectSnapshot>`, обработчики `wgpu` `on_uncaptured_error`/`DeviceLost`, CLI `kerframe doctor` и сборка Diagnostic Bundle (`.zip` без медиафайлов и путей пользователя); инфраструктура guard режима `--internal-*` (без логов, recovery-файлов и инициализации `cpal`/UI).
 - [x] **1.5.5.** CLI `kerframe bench`: синтетический прогон 1080p/4K по стадиям `decode`/`composite`/`output` с p50/p95/p99 и FPS; стадия `encode` подключается в 2.5 вместе с `MediaEncoder` (`ARCHITECTURE.md` 5.8).
@@ -50,7 +50,7 @@
 ### DoD
 
 - [x] `VideoFrame`/`FramePayload`/`FrameRequest`/`FrameSet` — единый контракт без вложенных `Arc`; v1 `offsets = [0]`, `OwnedAvFrame` не копирует нативные плоскости, `ByteBufferPool` исключает аллокации на перепаковке/fallback.
-- [ ] CI на software-адаптерах DX12/Vulkan и Metal зелёный; Tier 1 (`texture_storage_2d`), Tier 3 (`array<u32>` readback) и atomic fallback подтверждены на трёх бэкендах.
+- [x] CI на software-адаптерах DX12/Vulkan и Metal зелёный; Tier 1 (`texture_storage_2d`), Tier 3 (`array<u32>` readback) и atomic fallback подтверждены на трёх бэкендах.
 - [x] `ExportConfig` содержит `range`, аудиокодек/битрейт, LUFS, `encoder_options`, `use_render_cache`, пресеты; комбинация проверяется против `EncoderInfo.capabilities`; unit-тесты проходят.
 - [x] Логи/баннер/`kerframe doctor`/crash-recovery из lock-free снэпшота работают; `kerframe bench` выдаёт p50/p95/p99.
 - [x] Форматы вывода, обе выходные ветки, `cs_yuv420p` и `PendingReadback::finish_with` подтверждены тестами.
