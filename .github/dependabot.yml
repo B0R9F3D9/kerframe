@@ -1,0 +1,28 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      day: "sunday"
+    open-pull-requests-limit: 1
+    ignore:
+      # wgpu is pinned to iced_wgpu 0.14 (^27.0)
+      - dependency-name: "wgpu"
+        update-types: ["version-update:semver-major"]
+      # rsmpeg ABI is pinned to FFmpeg 8.x
+      - dependency-name: "rsmpeg"
+        update-types: ["version-update:semver-major"]
+    groups:
+      rust-deps:
+        patterns: ["*"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      day: "sunday"
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns: ["*"]

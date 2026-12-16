@@ -6,152 +6,171 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
 
 jobs:
-  workspace-check:
-    name: Format, DAG, Clippy & Workspace Tests (Linux)
+  preflight:
+    name: Preflight (fmt, DAG, wgpu, changes)
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      gpu: ${{ steps.filter.outputs.gpu }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dorny/paths-filter@v3
+        id: filter
         with:
-          components: rustfmt, clippy
+          filters: |
+            code:
+              - 'crates/**'
+              - 'shaders/**'
+              - 'scripts/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'Makefile'
+              - 'rust-toolchain.toml'
+              - 'deny.toml'
+              - '.github/**'
+            gpu:
+              - 'crates/kerframe-render/**'
+              - 'crates/kerframe-media/**'
+              - 'crates/kerframe-cli/**'
+              - 'crates/kerframe-core/Cargo.toml'
+              - 'shaders/**'
+              - 'scripts/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.github/**'
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install system deps & Vulkan llvmpipe
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config libclang-dev clang libasound2-dev \
-            libvulkan1 mesa-vulkan-drivers vulkan-tools xz-utils curl
-
-      - name: Install FFmpeg 8.0 (LGPL shared)
-        run: |
-          set -euo pipefail
-          FFMPEG_DIR="$HOME/ffmpeg8"
-          mkdir -p "$FFMPEG_DIR"
-          ARCHIVE="ffmpeg-n8.0.1-66-g27b8d1a017-linux64-lgpl-shared-8.0.tar.xz"
-          URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-02-28-12-59/$ARCHIVE"
-          curl -fsSL "$URL" -o "/tmp/$ARCHIVE"
-          tar -xJf "/tmp/$ARCHIVE" --strip-components=1 -C "$FFMPEG_DIR"
-          rm -f "/tmp/$ARCHIVE"
-          if [ -d "$FFMPEG_DIR/lib/pkgconfig" ]; then
-            sed -i "s|^prefix=.*|prefix=$FFMPEG_DIR|" "$FFMPEG_DIR"/lib/pkgconfig/*.pc
-          fi
-          echo "$FFMPEG_DIR/bin" >> "$GITHUB_PATH"
-          echo "PKG_CONFIG_PATH=$FFMPEG_DIR/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$FFMPEG_DIR/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.filter.outputs.code == 'true'
+        with:
+          components: rustfmt
 
       - name: Format check
+        if: steps.filter.outputs.code == 'true'
         run: cargo fmt --all -- --check
 
       - name: Enforce workspace DAG and single wgpu version
+        if: steps.filter.outputs.code == 'true'
         run: |
           make check-dag
           make check-wgpu
 
-      - name: Clippy (all targets, all features, -D warnings)
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --workspace --all-targets --all-features -- -D warnings
+  workspace-linux:
+    name: Clippy, Tests & Smoke (Linux Vulkan llvmpipe)
+    needs: preflight
+    if: needs.preflight.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      WGPU_BACKEND: vulkan
+      KERFRAME_FORCE_SOFTWARE_ADAPTER: "1"
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Workspace tests (llvmpipe Vulkan)
-        env:
-          WGPU_BACKEND: vulkan
-          KERFRAME_FORCE_SOFTWARE_ADAPTER: "1"
-        run: cargo test --workspace
+      - name: Install Linux system deps & lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libclang-dev clang lld libasound2-dev \
+            libvulkan1 mesa-vulkan-drivers
+
+      # Set up FFmpeg before rust-cache so env vars and header mtimes do not invalidate rsmpeg.
+      - uses: ./.github/actions/setup-ffmpeg
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: taiki-e/install-action@nextest
+
+      - uses: taiki-e/install-action@cargo-deny
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: License & advisory check
+        run: cargo deny check
+
+      - name: Workspace tests (nextest + doctests)
+        run: |
+          cargo nextest run --workspace --no-fail-fast
+          cargo test --workspace --doc
+
+      - name: Smoke check kerframe doctor & bench
+        run: |
+          cargo build -p kerframe-cli
+          ./target/debug/kerframe doctor --skip-encoder-probe --output "${{ runner.temp }}/doctor-bundle.zip"
+          ./target/debug/kerframe bench --resolution 1080p --frames 3 --warmup 1 --format nv12 --json
 
   render-gpu-matrix:
     name: Render GPU Matrix (${{ matrix.label }})
+    needs: preflight
+    if: needs.preflight.outputs.code == 'true' && (github.event_name == 'push' || needs.preflight.outputs.gpu == 'true')
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: Linux Vulkan llvmpipe
-            os: ubuntu-24.04
-            backend: vulkan
-            force_software: "1"
           - label: Windows DX12 WARP
             os: windows-latest
             backend: dx12
             force_software: "1"
+            cli_bin: target/debug/kerframe.exe
           - label: macOS Metal
             os: macos-latest
             backend: metal
             force_software: "0"
+            cli_bin: target/debug/kerframe
     steps:
       - uses: actions/checkout@v4
 
+      # Set up FFmpeg before rust-cache so env vars and header mtimes do not invalidate rsmpeg.
+      - uses: ./.github/actions/setup-ffmpeg
+
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+
+      - uses: taiki-e/install-action@nextest
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Setup FFmpeg 8 & Vulkan llvmpipe (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config libclang-dev clang libasound2-dev \
-            libvulkan1 mesa-vulkan-drivers vulkan-tools xz-utils curl
-          FFMPEG_DIR="$HOME/ffmpeg8"
-          mkdir -p "$FFMPEG_DIR"
-          ARCHIVE="ffmpeg-n8.0.1-66-g27b8d1a017-linux64-lgpl-shared-8.0.tar.xz"
-          URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-02-28-12-59/$ARCHIVE"
-          curl -fsSL "$URL" -o "/tmp/$ARCHIVE"
-          tar -xJf "/tmp/$ARCHIVE" --strip-components=1 -C "$FFMPEG_DIR"
-          rm -f "/tmp/$ARCHIVE"
-          if [ -d "$FFMPEG_DIR/lib/pkgconfig" ]; then
-            sed -i "s|^prefix=.*|prefix=$FFMPEG_DIR|" "$FFMPEG_DIR"/lib/pkgconfig/*.pc
-          fi
-          echo "$FFMPEG_DIR/bin" >> "$GITHUB_PATH"
-          echo "PKG_CONFIG_PATH=$FFMPEG_DIR/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$FFMPEG_DIR/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-
-      - name: Setup FFmpeg 8 & DX12 WARP deps (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ffmpegDir = "$env:RUNNER_TEMP\ffmpeg8"
-          powershell -ExecutionPolicy Bypass -File scripts\setup-ffmpeg-win.ps1 -Version 8.0 -InstallDir $ffmpegDir
-          $binDir = "$ffmpegDir\bin"
-          $libDir = "$ffmpegDir\lib"
-          $incDir = "$ffmpegDir\include"
-          $libclang = [Environment]::GetEnvironmentVariable("LIBCLANG_PATH", "User")
-          "$binDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          if ($libclang) { "$libclang" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
-          "FFMPEG_LIBS_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "FFMPEG_INCLUDE_DIR=$incDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "FFMPEG_LINK_MODE=dynamic" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          if ($libclang) { "LIBCLANG_PATH=$libclang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
-
-      - name: Setup FFmpeg 8 (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install ffmpeg@8
-          PREFIX="$(brew --prefix ffmpeg@8)"
-          echo "$PREFIX/bin" >> "$GITHUB_PATH"
-          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
+        with:
+          cache-on-failure: true
 
       - name: Validate kerframe-render (Tier 1, Tier 3 & atomic fallback)
         env:
           WGPU_BACKEND: ${{ matrix.backend }}
           KERFRAME_FORCE_SOFTWARE_ADAPTER: ${{ matrix.force_software }}
           RUST_LOG: info
-        run: cargo test -p kerframe-render -- --nocapture
+        run: cargo nextest run -p kerframe-render --no-fail-fast --success-output immediate
 
       - name: Smoke check kerframe doctor & bench
         env:
           WGPU_BACKEND: ${{ matrix.backend }}
           KERFRAME_FORCE_SOFTWARE_ADAPTER: ${{ matrix.force_software }}
         run: |
-          cargo run -p kerframe-cli -- doctor --skip-encoder-probe --output "${{ runner.temp }}/doctor-bundle.zip"
-          cargo run -p kerframe-cli -- bench --resolution 1080p --frames 3 --warmup 1 --format nv12 --json
+          cargo build -p kerframe-cli
+          ./${{ matrix.cli_bin }} doctor --skip-encoder-probe --output "${{ runner.temp }}/doctor-bundle.zip"
+          ./${{ matrix.cli_bin }} bench --resolution 1080p --frames 3 --warmup 1 --format nv12 --json
