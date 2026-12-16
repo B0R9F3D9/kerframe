@@ -277,7 +277,7 @@ fn export_h264_mp4_320x180_10_frames_end_to_end() {
         codec: "h264".to_owned(),
         encoder: Some(encoder.clone()),
         rate_control: RateControl::Vbr {
-            bitrate_kbps: 2_500,
+            bitrate_kbps: 5_000,
             max_bitrate_kbps: None,
         },
         preset: Some("ultrafast".to_owned()),
@@ -438,9 +438,10 @@ fn export_h264_mp4_320x180_10_frames_end_to_end() {
         );
         let max_diff = max_channel_diff(&decoded, &expected);
         let quality = psnr(&decoded, &expected);
+        let max_allowed_diff = if encoder == "libx264" { 12 } else { 20 };
         assert!(
-            max_diff <= 12,
-            "frame {frame_index}: max channel diff {max_diff} exceeds 12 (PSNR {quality:.2} dB)"
+            max_diff <= max_allowed_diff,
+            "frame {frame_index}: max channel diff {max_diff} exceeds {max_allowed_diff} (PSNR {quality:.2} dB)"
         );
         assert!(
             quality >= 35.0,

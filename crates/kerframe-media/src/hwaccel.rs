@@ -120,7 +120,7 @@ fn codec_supports_candidate(
     candidate: &HwCandidate,
     device_type: ffi::AVHWDeviceType,
 ) -> bool {
-    let required_method: u32 = ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX;
+    let required_method = i64::from(ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX);
     let mut index = 0usize;
     loop {
         let Some(config) = codec.hw_config(index) else {
@@ -128,12 +128,70 @@ fn codec_supports_candidate(
         };
         if config.device_type == device_type
             && config.pix_fmt == candidate.pix_fmt
-            && (config.methods as u32) & required_method != 0
+            && (i64::from(config.methods) & required_method) != 0
         {
             return true;
         }
         index += 1;
     }
+}
+
+#[cfg(target_os = "linux")]
+fn candidate_runtime_available(name: &str) -> bool {
+    if name != "vaapi" {
+        return true;
+    }
+    static VAAPI_RUNTIME_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAAPI_RUNTIME_OK.get_or_init(|| {
+        // BtbN FFmpeg builds call abort() via implib-gen if libva-drm.so.2 is missing when
+        // creating a VAAPI device; probe DRM render nodes and dlopen cleanly first.
+        let ok = has_drm_render_node()
+            && shared_library_loadable(c"libva.so.2")
+            && shared_library_loadable(c"libva-drm.so.2");
+        if !ok {
+            tracing::warn!(
+                candidate = "vaapi",
+                "VAAPI skipped: DRM render node or libva-drm.so.2/libva.so.2 unavailable"
+            );
+        }
+        ok
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn candidate_runtime_available(_name: &str) -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn has_drm_render_node() -> bool {
+    std::fs::read_dir("/dev/dri").is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn shared_library_loadable(soname: &CStr) -> bool {
+    use std::os::raw::{c_char, c_int, c_void};
+    const RTLD_LAZY: c_int = 1;
+    #[cfg_attr(target_env = "gnu", link(name = "dl"))]
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+    // SAFETY: `soname` is a NUL-terminated static C string; `RTLD_LAZY` only tests resolution
+    // of the optional system library before FFmpeg touches its VA-API stubs.
+    let handle = unsafe { dlopen(soname.as_ptr(), RTLD_LAZY) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: `handle` came from the preceding non-null `dlopen` call.
+    unsafe {
+        dlclose(handle);
+    }
+    true
 }
 
 /// Opens a video decoder, trying platform hardware acceleration first when `allow_hw` is set.
@@ -151,7 +209,7 @@ pub(crate) fn open_video_decoder(
 ) -> Result<OpenedDecoder, MediaError> {
     if allow_hw {
         for candidate in HW_CANDIDATES {
-            if excluded.contains(&candidate.name) {
+            if excluded.contains(&candidate.name) || !candidate_runtime_available(candidate.name) {
                 continue;
             }
             // SAFETY: `device_name` is a valid static NUL-terminated C string.
@@ -340,5 +398,10 @@ mod tests {
         // SAFETY: null input is explicitly handled.
         let null = unsafe { pick_format(std::ptr::null(), ffi::AV_PIX_FMT_VAAPI) };
         assert_eq!(null, ffi::AV_PIX_FMT_NONE);
+
+        #[cfg(target_os = "linux")]
+        assert!(!super::shared_library_loadable(
+            c"libkerframe_nonexistent_va_drm.so.99"
+        ));
     }
 }

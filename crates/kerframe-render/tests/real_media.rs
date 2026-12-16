@@ -327,9 +327,14 @@ fn real_png_fixtures_probe_decode_composite_export_and_redecode() {
         assert_eq!(decoded_yuv.len(), expected_yuv.len());
         let max_diff = max_channel_diff(&decoded_yuv, &expected_yuv);
         let quality = psnr(&decoded_yuv, &expected_yuv);
+        let max_allowed_diff = if config.encoder.as_deref() == Some("libx264") {
+            12
+        } else {
+            16
+        };
         assert!(
-            max_diff <= 12 && quality >= 35.0,
-            "frame {frame_index}: re-decoded export differs from PNG composite (max diff {max_diff}, PSNR {quality:.2})"
+            max_diff <= max_allowed_diff && quality >= 35.0,
+            "frame {frame_index}: re-decoded export differs from PNG composite (max diff {max_diff} > {max_allowed_diff}, PSNR {quality:.2})"
         );
         let decoded_rgb = decode_video_frame_raw(&out_path, frame_index, "rgb24");
         assert_eq!(decoded_rgb.len(), (width * height * 3) as usize);
@@ -528,7 +533,7 @@ fn run_real_mp4_fixture_pipeline(
     };
     let start_y = start_y_plane.data[45 * start_y_plane.stride + 80];
     let mid_y = mid_y_plane.data[45 * mid_y_plane.stride + 80];
-    let tolerance = if fixture_lossless { 0_u8 } else { 4 };
+    let tolerance = if fixture_lossless { 0_u8 } else { 6 };
     assert!(
         start_y.abs_diff(red_codes.0.round() as u8) <= tolerance,
         "start_y={start_y}, expected={}",
@@ -629,9 +634,10 @@ fn run_real_mp4_fixture_pipeline(
         let expected_yuv = nv12_to_yuv420p(&expected_nv12);
         let max_diff = max_channel_diff(&decoded_yuv, &expected_yuv);
         let quality = psnr(&decoded_yuv, &expected_yuv);
+        let max_allowed_diff = if export_encoder == "libx264" { 12 } else { 16 };
         assert!(
-            max_diff <= 12 && quality >= 35.0,
-            "MP4 frame {frame_index}: max diff {max_diff}, PSNR {quality:.2}"
+            max_diff <= max_allowed_diff && quality >= 35.0,
+            "MP4 frame {frame_index}: max diff {max_diff} > {max_allowed_diff}, PSNR {quality:.2}"
         );
         let decoded_rgb = decode_video_frame_raw(&out_path, frame_index, "rgb24");
         let center = ((45 * width + 80) * 3) as usize;

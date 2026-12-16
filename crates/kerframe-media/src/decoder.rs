@@ -1292,7 +1292,7 @@ fn select_video_stream<'a>(streams: &'a [AVStreamRef<'a>]) -> Option<&'a AVStrea
     let is_video =
         |stream: &AVStreamRef<'a>| stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO;
     let is_attached = |stream: &AVStreamRef<'a>| {
-        (stream.disposition as u32) & ffi::AV_DISPOSITION_ATTACHED_PIC != 0
+        (i64::from(stream.disposition) & i64::from(ffi::AV_DISPOSITION_ATTACHED_PIC)) != 0
     };
     streams
         .iter()
