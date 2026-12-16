@@ -3,7 +3,7 @@
 //!
 //! Keyframes are stored sorted by timestamp with unique times; removing the last keyframe
 //! collapses the property back to `Animated::Static` with the removed value.
-use super::{AnimatedProperty, EditCommand, PropertyChange, UndoOp, locate_clip};
+use super::{AnimatedProperty, locate_clip};
 use crate::error::CoreError;
 use crate::geometry::{Animated, AnimatedValue, Keyframe, LayerParam, Vec2};
 use crate::ids::ClipId;
@@ -15,13 +15,11 @@ pub(super) fn apply_add_keyframe(
     clip_id: &ClipId,
     property: &AnimatedProperty,
     keyframe: &Keyframe<AnimatedValue>,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     let (track_index, clip_index) = locate_clip(project, clip_id)?;
     let clip = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
-        .and_then(|track| track.clips.get_mut(clip_index))
+        .track_mut(track_index)
+        .and_then(|track| track.clip_mut(clip_index))
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
     if keyframe.time_us < 0 || keyframe.time_us > clip.duration {
         return Err(CoreError::validation(format!(
@@ -30,35 +28,23 @@ pub(super) fn apply_add_keyframe(
         )));
     }
     keyframe.interpolation.validate()?;
-    let old_static = match keyframe.value {
+    match keyframe.value {
         AnimatedValue::Float(value) => {
             let animated = animated_f32_mut(clip, property)?;
             add_keyframe(
                 animated,
                 Keyframe::new(keyframe.time_us, value, keyframe.interpolation),
-            )?
-            .map(AnimatedValue::Float)
+            )?;
         }
         AnimatedValue::Vec2(value) => {
             let animated = animated_vec2_mut(clip, property)?;
             add_keyframe(
                 animated,
                 Keyframe::new(keyframe.time_us, value, keyframe.interpolation),
-            )?
-            .map(AnimatedValue::Vec2)
+            )?;
         }
-    };
-    match old_static {
-        Some(old_value) => {
-            let change = static_property_change(clip_id, property, old_value)?;
-            Ok(vec![UndoOp::Command(EditCommand::SetProperty { change })])
-        }
-        None => Ok(vec![UndoOp::Command(EditCommand::RemoveKeyframe {
-            clip_id: clip_id.clone(),
-            property: property.clone(),
-            time_us: keyframe.time_us,
-        })]),
     }
+    Ok(())
 }
 
 pub(super) fn apply_remove_keyframe(
@@ -66,50 +52,33 @@ pub(super) fn apply_remove_keyframe(
     clip_id: &ClipId,
     property: &AnimatedProperty,
     time_us: TimeUs,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     let (track_index, clip_index) = locate_clip(project, clip_id)?;
     let clip = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
-        .and_then(|track| track.clips.get_mut(clip_index))
+        .track_mut(track_index)
+        .and_then(|track| track.clip_mut(clip_index))
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
-    let removed = match property {
+    match property {
         AnimatedProperty::TransformPosition => {
             let animated = animated_vec2_mut(clip, property)?;
-            let removed = remove_keyframe(animated, time_us)?;
-            Keyframe::new(
-                removed.time_us,
-                AnimatedValue::Vec2(removed.value),
-                removed.interpolation,
-            )
+            let _ = remove_keyframe(animated, time_us)?;
         }
         _ => {
             let animated = animated_f32_mut(clip, property)?;
-            let removed = remove_keyframe(animated, time_us)?;
-            Keyframe::new(
-                removed.time_us,
-                AnimatedValue::Float(removed.value),
-                removed.interpolation,
-            )
+            let _ = remove_keyframe(animated, time_us)?;
         }
-    };
-    Ok(vec![UndoOp::Command(EditCommand::AddKeyframe {
-        clip_id: clip_id.clone(),
-        property: property.clone(),
-        keyframe: removed,
-    })])
+    }
+    Ok(())
 }
 
 fn add_keyframe<T: Copy>(
     animated: &mut Animated<T>,
     keyframe: Keyframe<T>,
-) -> Result<Option<T>, CoreError> {
+) -> Result<(), CoreError> {
     match animated {
-        Animated::Static(old) => {
-            let old_value = *old;
+        Animated::Static(_) => {
             *animated = Animated::Keyframed(vec![keyframe]);
-            Ok(Some(old_value))
+            Ok(())
         }
         Animated::Keyframed(keyframes) => {
             if keyframes
@@ -126,7 +95,7 @@ fn add_keyframe<T: Copy>(
                 .position(|existing| existing.time_us > keyframe.time_us)
                 .unwrap_or(keyframes.len());
             keyframes.insert(position, keyframe);
-            Ok(None)
+            Ok(())
         }
     }
 }
@@ -185,60 +154,5 @@ fn animated_vec2_mut<'a>(
         _ => Err(CoreError::validation(format!(
             "property {property:?} requires a float keyframe"
         ))),
-    }
-}
-
-fn static_property_change(
-    clip_id: &ClipId,
-    property: &AnimatedProperty,
-    value: AnimatedValue,
-) -> Result<PropertyChange, CoreError> {
-    match (property, value) {
-        (AnimatedProperty::TransformScale, AnimatedValue::Float(v)) => {
-            Ok(PropertyChange::TransformScale {
-                clip_id: clip_id.clone(),
-                value: v,
-            })
-        }
-        (AnimatedProperty::TransformRotation, AnimatedValue::Float(v)) => {
-            Ok(PropertyChange::TransformRotation {
-                clip_id: clip_id.clone(),
-                value: v,
-            })
-        }
-        (AnimatedProperty::Opacity, AnimatedValue::Float(v)) => Ok(PropertyChange::Opacity {
-            clip_id: clip_id.clone(),
-            value: v,
-        }),
-        (AnimatedProperty::AudioVolume, AnimatedValue::Float(v)) => {
-            Ok(PropertyChange::AudioVolume {
-                clip_id: clip_id.clone(),
-                value: v,
-            })
-        }
-        (AnimatedProperty::LayerParam { param }, AnimatedValue::Float(v)) => {
-            Ok(PropertyChange::LayerParam {
-                clip_id: clip_id.clone(),
-                param: *param,
-                value: v,
-            })
-        }
-        (AnimatedProperty::EffectParam { effect_id, param }, AnimatedValue::Float(v)) => {
-            Ok(PropertyChange::EffectParam {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param: *param,
-                value: v,
-            })
-        }
-        (AnimatedProperty::TransformPosition, AnimatedValue::Vec2(v)) => {
-            Ok(PropertyChange::TransformPosition {
-                clip_id: clip_id.clone(),
-                value: v,
-            })
-        }
-        _ => Err(CoreError::validation(
-            "keyframe value type does not match animated property",
-        )),
     }
 }

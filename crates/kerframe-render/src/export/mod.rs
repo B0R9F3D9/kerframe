@@ -19,7 +19,7 @@
 //! `tracing::info!`. The reported bottleneck is based on those cumulative totals.
 //!
 //! Stage accounting per frame:
-//! - `Decode` — time spent inside [`FrameProvider::frame`] calls for the frame's clips;
+//! - `Decode` — time spent inside [`FrameProvider::frames`] calls for the frame's clips;
 //! - `Composite` — GPU input conversion, layer compositing, output conversion and readback;
 //! - `Encode` — writing the raw frame bytes into `ffmpeg` stdin (pipe backpressure naturally
 //!   reflects encoder throughput; process finalization wait is excluded).
@@ -28,6 +28,8 @@
 //! use kerframe_render::export::{ExportOptions, RawVideoFormat, format_command, plan_export};
 //!
 //! assert_eq!(RawVideoFormat::Nv12.as_str(), "nv12");
+//! assert_eq!(RawVideoFormat::P010le.as_str(), "p010le");
+//! assert_eq!(RawVideoFormat::Yuv420p.as_str(), "yuv420p");
 //! assert_eq!(RawVideoFormat::Yuv420p10le.as_str(), "yuv420p10le");
 //! let options = ExportOptions::default();
 //! assert!(options.job_id.is_empty() && options.cancel.is_none());
@@ -408,6 +410,8 @@ fn run_export(
     let project_fps = plan.fps.as_f64();
     let output_format = match plan.raw_pixel_format {
         RawVideoFormat::Nv12 => OutputFormat::Nv12,
+        RawVideoFormat::P010le => OutputFormat::P010le,
+        RawVideoFormat::Yuv420p => OutputFormat::Yuv420p,
         RawVideoFormat::Yuv420p10le => OutputFormat::Planar10,
     };
 
@@ -428,7 +432,9 @@ fn run_export(
                 return Err(RenderError::ExportCancelled);
             }
             let frame_i64 = i64::try_from(next_submit).unwrap_or(i64::MAX);
-            let time_us = plan.fps.frame_to_us_round(frame_i64);
+            let time_us = plan
+                .start_us
+                .saturating_add(plan.fps.frame_to_us_round(frame_i64));
             match compositor.submit_output_timed(
                 &gpu.device,
                 &gpu.queue,
@@ -452,22 +458,25 @@ fn run_export(
         let Some(pending) = in_flight.pop_front() else {
             break;
         };
-        let (frame_bytes, stage) = match compositor.finish_pending_bytes(&gpu.device, pending) {
-            Ok(result) => result,
-            Err(error) => {
-                process.abort();
-                return Err(error);
-            }
-        };
+        let mut write_elapsed = Duration::ZERO;
+        let (write_result, mut stage) =
+            match compositor.finish_pending_with(&gpu.device, pending, |bytes| {
+                let encode_started = Instant::now();
+                let res = process.write_all(bytes);
+                write_elapsed = encode_started.elapsed();
+                Ok(res)
+            }) {
+                Ok(result) => result,
+                Err(error) => {
+                    process.abort();
+                    return Err(error);
+                }
+            };
+        stage.composite = stage.composite.saturating_sub(write_elapsed);
 
         timings.decode_total = timings.decode_total.saturating_add(stage.decode);
         timings.composite_total = timings.composite_total.saturating_add(stage.composite);
-
-        let encode_started = Instant::now();
-        let write_result = process.write_all(&frame_bytes);
-        timings.encode_total = timings
-            .encode_total
-            .saturating_add(encode_started.elapsed());
+        timings.encode_total = timings.encode_total.saturating_add(write_elapsed);
         timings.frames += 1;
 
         if let Err(write_error) = write_result {
@@ -620,10 +629,10 @@ mod tests {
     fn pre_cancelled_export_never_reaches_ffmpeg_spawn() {
         struct NoFrames;
         impl FrameProvider for NoFrames {
-            fn frame(
+            fn frames(
                 &mut self,
                 _request: &kerframe_media::FrameRequest<'_>,
-            ) -> Result<kerframe_media::DecodedFrame, kerframe_media::MediaError> {
+            ) -> Result<kerframe_media::FrameSet, kerframe_media::MediaError> {
                 Err(kerframe_media::MediaError::Other(
                     "must not decode".to_owned(),
                 ))

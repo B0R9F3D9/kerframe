@@ -23,11 +23,16 @@
 //! let available: Vec<_> = encoders.iter().filter(|info| info.available).collect();
 //! println!("{} encoders available", available.len());
 //! ```
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use kerframe_core::{EncoderInfo, EncoderKind};
+use kerframe_core::{
+    EncoderCapabilities, EncoderInfo, EncoderKind, ExportPixelFormat, RateControlKind,
+};
+use rsmpeg::ffi;
+use serde::{Deserialize, Serialize};
 
 use crate::util::{CommandError, run_command_with_timeout, summarize_stderr};
 
@@ -41,85 +46,245 @@ struct Candidate {
     id: &'static str,
     codec: &'static str,
     kind: EncoderKind,
+    pixel_formats: &'static [ExportPixelFormat],
+    rate_controls: &'static [RateControlKind],
+    max_width: u32,
+    max_height: u32,
 }
+
+impl Candidate {
+    fn capabilities(self) -> EncoderCapabilities {
+        EncoderCapabilities {
+            supported_pixel_formats: self.pixel_formats.to_vec(),
+            supported_rate_controls: self.rate_controls.to_vec(),
+            max_width: self.max_width,
+            max_height: self.max_height,
+        }
+    }
+}
+
+const H264_HW_PIXELS: &[ExportPixelFormat] = &[ExportPixelFormat::Nv12, ExportPixelFormat::Yuv420p];
+const HEVC_AV1_HW_PIXELS: &[ExportPixelFormat] = &[
+    ExportPixelFormat::Nv12,
+    ExportPixelFormat::P010le,
+    ExportPixelFormat::Yuv420p,
+    ExportPixelFormat::Yuv420p10le,
+];
+const ALL_RATES: &[RateControlKind] = &[
+    RateControlKind::Crf,
+    RateControlKind::Vbr,
+    RateControlKind::Cqp,
+];
+const HW_RATES: &[RateControlKind] = &[
+    RateControlKind::Vbr,
+    RateControlKind::Cqp,
+    RateControlKind::Crf,
+];
+const BITRATE_CQP_RATES: &[RateControlKind] = &[RateControlKind::Vbr, RateControlKind::Cqp];
+const SW_10BIT_PIXELS: &[ExportPixelFormat] =
+    &[ExportPixelFormat::Yuv420p, ExportPixelFormat::Yuv420p10le];
 
 const CANDIDATES: &[Candidate] = &[
     Candidate {
         id: "h264_nvenc",
         codec: "h264",
         kind: EncoderKind::Hardware,
+        pixel_formats: H264_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 4096,
+        max_height: 4096,
     },
     Candidate {
         id: "hevc_nvenc",
         codec: "hevc",
         kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 8192,
     },
     Candidate {
         id: "av1_nvenc",
         codec: "av1",
         kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 8192,
     },
     Candidate {
         id: "h264_amf",
         codec: "h264",
         kind: EncoderKind::Hardware,
+        pixel_formats: H264_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 4096,
+        max_height: 4096,
     },
     Candidate {
         id: "hevc_amf",
         codec: "hevc",
         kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 4320,
+    },
+    Candidate {
+        id: "av1_amf",
+        codec: "av1",
+        kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 4320,
     },
     Candidate {
         id: "h264_qsv",
         codec: "h264",
         kind: EncoderKind::Hardware,
+        pixel_formats: H264_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 4096,
+        max_height: 4096,
     },
     Candidate {
         id: "hevc_qsv",
         codec: "hevc",
         kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 4320,
+    },
+    Candidate {
+        id: "av1_qsv",
+        codec: "av1",
+        kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 4320,
     },
     Candidate {
         id: "h264_videotoolbox",
         codec: "h264",
         kind: EncoderKind::Hardware,
+        pixel_formats: H264_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 4096,
+        max_height: 4096,
     },
     Candidate {
         id: "hevc_videotoolbox",
         codec: "hevc",
         kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 4320,
+    },
+    Candidate {
+        id: "av1_videotoolbox",
+        codec: "av1",
+        kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 4320,
     },
     Candidate {
         id: "h264_vaapi",
         codec: "h264",
         kind: EncoderKind::Hardware,
+        pixel_formats: H264_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 4096,
+        max_height: 4096,
     },
     Candidate {
         id: "hevc_vaapi",
         codec: "hevc",
         kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 4320,
+    },
+    Candidate {
+        id: "av1_vaapi",
+        codec: "av1",
+        kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 4320,
+    },
+    Candidate {
+        id: "h264_vulkan",
+        codec: "h264",
+        kind: EncoderKind::Hardware,
+        pixel_formats: H264_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 4096,
+        max_height: 4096,
+    },
+    Candidate {
+        id: "hevc_vulkan",
+        codec: "hevc",
+        kind: EncoderKind::Hardware,
+        pixel_formats: HEVC_AV1_HW_PIXELS,
+        rate_controls: HW_RATES,
+        max_width: 8192,
+        max_height: 4320,
     },
     Candidate {
         id: "libopenh264",
         codec: "h264",
         kind: EncoderKind::Software,
+        pixel_formats: &[ExportPixelFormat::Yuv420p],
+        rate_controls: BITRATE_CQP_RATES,
+        max_width: 4096,
+        max_height: 2304,
     },
     Candidate {
         id: "libsvtav1",
         codec: "av1",
         kind: EncoderKind::Software,
+        pixel_formats: SW_10BIT_PIXELS,
+        rate_controls: ALL_RATES,
+        max_width: 8192,
+        max_height: 4320,
     },
     Candidate {
         id: "libx264",
         codec: "h264",
         kind: EncoderKind::Software,
+        pixel_formats: SW_10BIT_PIXELS,
+        rate_controls: ALL_RATES,
+        max_width: 8192,
+        max_height: 4320,
     },
     Candidate {
         id: "libx265",
         codec: "hevc",
         kind: EncoderKind::Software,
+        pixel_formats: SW_10BIT_PIXELS,
+        rate_controls: ALL_RATES,
+        max_width: 8192,
+        max_height: 4320,
     },
 ];
+
+/// Returns static encoder capabilities for a known encoder identifier.
+#[must_use]
+pub fn encoder_capabilities(id: &str) -> Option<EncoderCapabilities> {
+    let trimmed = id.trim();
+    CANDIDATES
+        .iter()
+        .find(|candidate| candidate.id.eq_ignore_ascii_case(trimmed))
+        .map(|candidate| candidate.capabilities())
+}
 
 static ENCODER_CACHE: OnceLock<Vec<EncoderInfo>> = OnceLock::new();
 
@@ -133,6 +298,31 @@ pub fn detect_encoders() -> Vec<EncoderInfo> {
 /// Runs the parallel one-frame probe with an explicit `ffmpeg` executable without caching.
 pub fn probe_encoders(ffmpeg: &Path) -> Vec<EncoderInfo> {
     probe_encoders_with_timeout(ffmpeg, ENCODER_PROBE_TIMEOUT)
+}
+
+/// Probes strictly one candidate encoder `id` against `ffmpeg` from `PATH` without touching other
+/// candidates (used by isolated `--internal-probe-encoders --candidate <id>` child workers).
+#[must_use]
+pub fn detect_encoder_candidate(id: &str) -> Option<EncoderInfo> {
+    probe_encoder_candidate(Path::new("ffmpeg"), id, ENCODER_PROBE_TIMEOUT)
+}
+
+/// Probes strictly one candidate encoder `id` with an explicit `ffmpeg` executable and timeout.
+#[must_use]
+pub fn probe_encoder_candidate(ffmpeg: &Path, id: &str, timeout: Duration) -> Option<EncoderInfo> {
+    let trimmed = id.trim();
+    let candidate = CANDIDATES
+        .iter()
+        .copied()
+        .find(|candidate| candidate.id.eq_ignore_ascii_case(trimmed))?;
+    let devices = if is_vaapi_candidate(&candidate) {
+        discover_vaapi_devices()
+    } else {
+        Vec::new()
+    };
+    Some(probe_candidate_with_devices(
+        ffmpeg, candidate, timeout, &devices,
+    ))
 }
 
 /// Runs the bounded-parallel one-frame probe with an explicit `ffmpeg` executable and
@@ -407,6 +597,7 @@ fn encoder_result(
             available: true,
             reason: None,
             measured_ms,
+            capabilities: candidate.capabilities(),
         },
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -450,13 +641,95 @@ fn unavailable(
         available: false,
         reason: Some(reason),
         measured_ms,
+        capabilities: candidate.capabilities(),
+    }
+}
+
+/// Linked FFmpeg library versions and active build license metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfmpegRuntimeInfo {
+    /// Linked `libavcodec` version (`major.minor.micro`).
+    pub avcodec: String,
+    /// Linked `libavformat` version (`major.minor.micro`).
+    pub avformat: String,
+    /// Linked `libavutil` version (`major.minor.micro`).
+    pub avutil: String,
+    /// Linked `libswscale` version (`major.minor.micro`).
+    pub swscale: String,
+    /// Linked `libswresample` version (`major.minor.micro`).
+    pub swresample: String,
+    /// License string returned by `avcodec_license()`.
+    pub license: String,
+    /// Build flavor inferred from [`Self::license`] (`"GPL"` or `"LGPL"`).
+    pub build_type: String,
+}
+
+fn format_ffmpeg_version(packed: u32) -> String {
+    let major = packed >> 16;
+    let minor = (packed >> 8) & 0xFF;
+    let micro = packed & 0xFF;
+    format!("{major}.{minor}.{micro}")
+}
+
+#[expect(
+    unsafe_code,
+    reason = "reading static FFmpeg license string requires FFI isolated in kerframe-media"
+)]
+fn read_license_string() -> String {
+    // SAFETY: `avcodec_license()` returns a static NUL-terminated ASCII string in libavcodec.
+    let ptr = unsafe { ffi::avcodec_license() };
+    if ptr.is_null() {
+        return "unknown".to_owned();
+    }
+    // SAFETY: Non-null static string returned by `avcodec_license()` is valid for `'static`.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .trim()
+        .to_owned()
+}
+
+/// Queries versions of the FFmpeg libraries linked into `kerframe-media`.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "reading static FFmpeg library version integers requires FFI isolated in kerframe-media"
+)]
+pub fn ffmpeg_runtime_info() -> FfmpegRuntimeInfo {
+    // SAFETY: Parameterless pure version accessors in FFmpeg return packed `u32` versions.
+    let (avcodec, avformat, avutil, swscale, swresample) = unsafe {
+        (
+            format_ffmpeg_version(ffi::avcodec_version()),
+            format_ffmpeg_version(ffi::avformat_version()),
+            format_ffmpeg_version(ffi::avutil_version()),
+            format_ffmpeg_version(ffi::swscale_version()),
+            format_ffmpeg_version(ffi::swresample_version()),
+        )
+    };
+    let license = read_license_string();
+    let lower = license.to_ascii_lowercase();
+    let build_type = if lower.contains("gpl") && !lower.contains("lgpl") {
+        "GPL".to_owned()
+    } else if lower.contains("lgpl") {
+        "LGPL".to_owned()
+    } else {
+        "unknown".to_owned()
+    };
+    FfmpegRuntimeInfo {
+        avcodec,
+        avformat,
+        avutil,
+        swscale,
+        swresample,
+        license,
+        build_type,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CANDIDATES, build_probe_args, discover_vaapi_devices, probe_candidate_with_timeout,
+        CANDIDATES, build_probe_args, discover_vaapi_devices, ffmpeg_runtime_info,
+        format_ffmpeg_version, probe_candidate_with_timeout, probe_encoder_candidate,
         probe_encoders, probe_encoders_with_timeout,
     };
     use kerframe_core::EncoderKind;
@@ -465,7 +738,7 @@ mod tests {
 
     #[test]
     fn candidate_list_is_complete_and_unique() {
-        assert_eq!(CANDIDATES.len(), 15);
+        assert_eq!(CANDIDATES.len(), 21);
         let ids: Vec<&str> = CANDIDATES.iter().map(|candidate| candidate.id).collect();
         for expected in [
             "h264_nvenc",
@@ -473,12 +746,18 @@ mod tests {
             "av1_nvenc",
             "h264_amf",
             "hevc_amf",
+            "av1_amf",
             "h264_qsv",
             "hevc_qsv",
+            "av1_qsv",
             "h264_videotoolbox",
             "hevc_videotoolbox",
+            "av1_videotoolbox",
             "h264_vaapi",
             "hevc_vaapi",
+            "av1_vaapi",
+            "h264_vulkan",
+            "hevc_vulkan",
             "libopenh264",
             "libsvtav1",
             "libx264",
@@ -607,5 +886,62 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(1500));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn candidates_declare_non_empty_capabilities() {
+        for candidate in CANDIDATES {
+            let caps = candidate.capabilities();
+            assert!(!caps.supported_pixel_formats.is_empty());
+            assert!(!caps.supported_rate_controls.is_empty());
+            assert!(caps.max_width >= 4096);
+            assert!(caps.max_height >= 2304);
+        }
+        let openh264 = super::encoder_capabilities("libopenh264").unwrap();
+        assert_eq!(
+            openh264.supported_pixel_formats,
+            vec![kerframe_core::ExportPixelFormat::Yuv420p]
+        );
+        assert!(
+            !openh264
+                .supported_rate_controls
+                .contains(&kerframe_core::RateControlKind::Crf)
+        );
+    }
+
+    #[test]
+    fn single_candidate_probe_returns_exact_match_or_none() {
+        let missing_bin = Path::new("/nonexistent-kerframe-ffmpeg-bin");
+        assert!(
+            probe_encoder_candidate(missing_bin, "unknown_codec", Duration::from_secs(1)).is_none()
+        );
+        let info = probe_encoder_candidate(missing_bin, "H264_AMF", Duration::from_secs(1))
+            .expect("known candidate must be probed individually");
+        assert_eq!(info.id, "h264_amf");
+        assert!(!info.available);
+        assert!(
+            info.reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("failed to start"))
+        );
+    }
+
+    #[test]
+    fn formats_packed_ffmpeg_version_components() {
+        // 62.11.100 => (62 << 16) | (11 << 8) | 100
+        let packed = (62_u32 << 16) | (11_u32 << 8) | 100_u32;
+        assert_eq!(format_ffmpeg_version(packed), "62.11.100");
+    }
+
+    #[test]
+    fn runtime_info_reports_linked_ffmpeg_versions() {
+        let info = ffmpeg_runtime_info();
+        assert!(!info.avcodec.is_empty());
+        assert!(!info.avformat.is_empty());
+        assert!(!info.avutil.is_empty());
+        assert!(!info.swscale.is_empty());
+        assert!(!info.swresample.is_empty());
+        assert!(!info.license.is_empty());
+        assert!(matches!(info.build_type.as_str(), "LGPL" | "GPL"));
     }
 }

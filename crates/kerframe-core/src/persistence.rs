@@ -16,6 +16,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::CoreError;
@@ -213,11 +214,14 @@ fn first_sequence_frame(pattern: &Path) -> Option<PathBuf> {
 /// Updates runtime asset statuses (`Online` / `MissingMedia`) before the first snapshot is published.
 pub fn refresh_asset_statuses(project: &mut Project, project_dir: &Path) {
     for asset in project.assets.values_mut() {
-        asset.status = if resolve_asset_path(project_dir, asset).is_some() {
+        let next = if resolve_asset_path(project_dir, asset).is_some() {
             AssetStatus::Online
         } else {
             AssetStatus::MissingMedia
         };
+        if asset.status != next {
+            Arc::make_mut(asset).status = next;
+        }
     }
 }
 

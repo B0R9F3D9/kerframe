@@ -230,10 +230,8 @@ fn scale_time_us_rejects_overflow_and_validation_rejects_bad_speeds() {
 
     let mut project = engine.project().clone();
     let clip = project
-        .timeline
-        .tracks
-        .get_mut(0)
-        .and_then(|track| track.clips.get_mut(0))
+        .track_mut(0)
+        .and_then(|track| track.clip_mut(0))
         .unwrap();
     clip.speed = 1e308;
     assert!(project.validate().is_err());
@@ -875,7 +873,7 @@ fn persistence_atomic_load_priority_unknown_fields_and_errors() {
         },
     );
     let mut project = Project::new(canvas());
-    project.assets.insert(asset.id.clone(), asset);
+    project.insert_asset(asset);
     let project_path = dir.join("project.kerframe.json");
     save_project_atomic(&project, &project_path).unwrap();
     let names: BTreeSet<String> = fs::read_dir(&dir)
@@ -956,18 +954,18 @@ fn new_property_changes_apply_and_undo() {
                 2_000_000,
             )),
         },
+        EditCommand::AddAsset {
+            asset: Asset::new(
+                AssetId::from("lut1"),
+                AssetKind::Lut,
+                "lut.cube",
+                "/media/lut.cube",
+                AssetMetadata::default(),
+            ),
+        },
         EditCommand::AddEffect {
             clip_id: ClipId::from("c1"),
-            effect: Effect::new(
-                EffectId::from("grade"),
-                EffectKind::ColorGrade {
-                    exposure: Animated::Static(0.0),
-                    contrast: Animated::Static(1.0),
-                    saturation: Animated::Static(1.0),
-                    temperature: Animated::Static(0.0),
-                    lut_path: None,
-                },
-            ),
+            effect: Effect::new(EffectId::from("grade"), EffectKind::color_grade()),
             index: None,
         },
         EditCommand::AddEffect {
@@ -1011,10 +1009,10 @@ fn new_property_changes_apply_and_undo() {
                     },
                 },
                 EditCommand::SetProperty {
-                    change: PropertyChange::EffectLutPath {
+                    change: PropertyChange::EffectLutAssetId {
                         clip_id: ClipId::from("c1"),
                         effect_id: EffectId::from("grade"),
-                        path: Some("lut.cube".to_owned()),
+                        asset_id: Some(AssetId::from("lut1")),
                     },
                 },
                 EditCommand::SetProperty {
@@ -1037,7 +1035,7 @@ fn new_property_changes_apply_and_undo() {
     );
     assert!(matches!(
         &clip.effects[0].kind,
-        EffectKind::ColorGrade { lut_path: Some(path), .. } if path == "lut.cube"
+        EffectKind::ColorGrade { lut_asset_id: Some(id), .. } if *id == AssetId::from("lut1")
     ));
     assert!(matches!(
         &clip.effects[1].kind,
@@ -1450,4 +1448,99 @@ fn rational_overflow_clamps_with_preserved_sign() {
     assert_eq!(slow.frame_to_us_round(i64::MAX), i64::MAX);
     assert_eq!(slow.frame_to_us_round(i64::MIN), i64::MIN);
     assert!(slow.frames_ceil(i64::MAX) >= 0);
+}
+
+#[test]
+fn round_i128_negative_denominator_and_us_to_sample_edge_cases() {
+    use kerframe_core::{round_i128, us_to_sample};
+
+    assert_eq!(round_i128(1, -2), 0);
+    assert_eq!(round_i128(3, -2), -2);
+    assert_eq!(round_i128(-3, -2), 2);
+    assert_eq!(round_i128(5, -2), -2);
+    assert_eq!(round_i128(-5, -2), 2);
+    assert_eq!(round_i128(7, -2), -4);
+
+    assert_eq!(us_to_sample(1_000_000, 0), 0);
+    assert_eq!(us_to_sample(-1_000_000, 48_000), -48_000);
+    assert_eq!(us_to_sample(-500_000, 44_100), -22_050);
+}
+
+#[test]
+fn lut_add_clip_rejected_legacy_color_grade_defaults_and_load_project_updates_recovery() {
+    let mut engine = engine_with(vec![
+        EditCommand::AddAsset {
+            asset: Asset::new(
+                AssetId::from("lut1"),
+                AssetKind::Lut,
+                "teal.cube",
+                "/luts/teal.cube",
+                AssetMetadata::default(),
+            ),
+        },
+        EditCommand::AddTrack {
+            track: track("v1", TrackKind::Video),
+        },
+        EditCommand::AddTrack {
+            track: track("a1", TrackKind::Audio),
+        },
+        EditCommand::AddTrack {
+            track: track("s1", TrackKind::OverlayText),
+        },
+    ]);
+
+    for (clip_id, track_id) in [("cv", "v1"), ("ca", "a1"), ("cs", "s1")] {
+        let err = engine
+            .apply(tx(
+                "reject lut clip",
+                vec![EditCommand::AddClip {
+                    track_id: TrackId::from(track_id),
+                    clip: Box::new(Clip::new_media(
+                        ClipId::from(clip_id),
+                        AssetId::from("lut1"),
+                        0,
+                        0,
+                        1_000_000,
+                    )),
+                }],
+            ))
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Validation(_)));
+    }
+
+    let legacy_json = r#"{
+        "type": "color_grade",
+        "exposure": {"mode": "static", "value": 0.25},
+        "contrast": {"mode": "static", "value": 1.1},
+        "saturation": {"mode": "static", "value": 0.9},
+        "temperature": {"mode": "static", "value": 0.0}
+    }"#;
+    let parsed: EffectKind = serde_json::from_str(legacy_json).unwrap();
+    match parsed {
+        EffectKind::ColorGrade {
+            tint,
+            lift,
+            gamma,
+            gain,
+            lut_asset_id,
+            ..
+        } => {
+            assert_eq!(tint, Animated::Static(0.0));
+            assert_eq!(lift, Animated::Static(0.0));
+            assert_eq!(gamma, Animated::Static(1.0));
+            assert_eq!(gain, Animated::Static(1.0));
+            assert_eq!(lut_asset_id, None);
+        }
+        other => panic!("unexpected effect variant: {other:?}"),
+    }
+
+    let recovery = engine.recovery_snapshot();
+    let rev_before = engine.revision();
+    let mut loaded = Project::new(canvas());
+    loaded.metadata.name = "loaded-project".to_owned();
+    let snap = engine.load_project(loaded).unwrap();
+    assert_eq!(snap.revision(), rev_before + 1);
+    let rec = recovery.load_full().unwrap();
+    assert_eq!(rec.revision(), snap.revision());
+    assert_eq!(rec.project().metadata.name, "loaded-project");
 }

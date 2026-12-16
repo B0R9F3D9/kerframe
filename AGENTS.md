@@ -20,7 +20,7 @@ Kerframe — нативный кроссплатформенный NLE на Rust
 - `kerframe-mcp` → `kerframe-core` только (`rmcp` + async trait `McpHost`)
 - `kerframe-ui` → `kerframe-core`, `kerframe-media`, `kerframe-render`, `kerframe-audio` (без `kerframe-mcp`)
 - `kerframe-cli` → все крейты (composition root: бинарник `kerframe`, проводка UI/MCP, `ExportService`)
-- **FFI:** весь `rsmpeg`/FFmpeg и `unsafe` FFI — только в `kerframe-media`; `kerframe-render`/`kerframe-audio`/`kerframe-cli` используют безопасные API (`FramePayload`, `MediaEncoder`, PCM-блоки). Полный экспортный цикл принадлежит `kerframe-render::export`; `ExportService` собирает зависимости и прокидывает статус.
+- **FFI:** весь `rsmpeg`/FFmpeg-FFI — только в `kerframe-media` (`kerframe-render`/`kerframe-audio`/`kerframe-cli` используют безопасные API `FramePayload`, `MediaEncoder`, PCM-блоки); платформенный `unsafe` вне `kerframe-media` допускается только точечно для `wgpu::hal`/shared-handle interop и OS/Win32-телеметрии (под `#[expect(unsafe_code)]`). Полный экспортный цикл принадлежит `kerframe-render::export`; `ExportService` собирает зависимости и прокидывает статус.
 - **Общие DTO:** `ExportConfig`, `ExportPreset`, `ExportCommand`, `ExportStatus`, `EncoderInfo`, `AudioPeaks` определены один раз в `kerframe-core`.
 
 ## Non-Goals (Never Implement)

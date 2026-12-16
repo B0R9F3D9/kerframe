@@ -2,16 +2,17 @@
 //! transactions, undo/redo, split/trim behaviour, effects, shared DTO serialization and
 //! keyframe interpolation.
 use kerframe_core::export::{
-    EncoderInfo, EncoderKind, ExportCommand, ExportConfig, ExportStage, ExportStatus, RateControl,
+    EncoderInfo, EncoderKind, ExportCommand, ExportConfig, ExportPixelFormat, ExportStage,
+    ExportStatus, RateControl,
 };
 use kerframe_core::media::{AudioPeak, AudioPeaks};
 use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, Asset, AssetId, AssetKind, AssetMetadata,
     AssetStatus, AudioStreamInfo, CanvasSettings, Clip, ClipId, CoreError, Crop, EditCommand,
     EditSource, Effect, EffectId, EffectKind, Interpolation, Keyframe, LayerParam, PixelFormat,
-    Project, ProjectEngine, ProjectEvent, Rational, TextClipData, TextStyle, Track, TrackId,
-    TrackKind, Transaction, TrimEdge, Vec2, WordTiming, from_json_str, online_asset,
-    to_json_string,
+    Project, ProjectEngine, ProjectEvent, PropertyChange, Rational, TextClipData, TextStyle,
+    TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge, Vec2, WordTiming, from_json_str,
+    online_asset, to_json_string,
 };
 
 fn video_metadata(duration_us: i64) -> AssetMetadata {
@@ -451,20 +452,20 @@ fn effects_properties_subtitles_and_assets() {
                     index: None,
                 },
                 EditCommand::SetProperty {
-                    change: kerframe_core::PropertyChange::Opacity {
+                    change: PropertyChange::Opacity {
                         clip_id: ClipId::from("c1"),
                         value: 0.75,
                     },
                 },
                 EditCommand::SetProperty {
-                    change: kerframe_core::PropertyChange::LayerParam {
+                    change: PropertyChange::LayerParam {
                         clip_id: ClipId::from("c1"),
                         param: LayerParam::CornerRadius,
                         value: 0.2,
                     },
                 },
                 EditCommand::SetProperty {
-                    change: kerframe_core::PropertyChange::Crop {
+                    change: PropertyChange::Crop {
                         clip_id: ClipId::from("c1"),
                         value: Crop {
                             left: 0.1,
@@ -550,7 +551,7 @@ fn effects_properties_subtitles_and_assets() {
             .apply(tx(
                 "bad stream",
                 vec![EditCommand::SetProperty {
-                    change: kerframe_core::PropertyChange::AudioStreamIndex {
+                    change: PropertyChange::AudioStreamIndex {
                         clip_id: ClipId::from("ac1"),
                         stream_index: 9,
                     },
@@ -578,7 +579,7 @@ fn effects_properties_subtitles_and_assets() {
     // Relink updates path/metadata and restores Online status.
     {
         let mut project = engine.project().clone();
-        let asset = project.assets.get_mut(&AssetId::from("a1")).unwrap();
+        let asset = std::sync::Arc::make_mut(project.assets.get_mut(&AssetId::from("a1")).unwrap());
         asset.status = AssetStatus::MissingMedia;
         engine.load_project(project).unwrap();
     }
@@ -641,6 +642,7 @@ fn shared_dto_serde_roundtrip() {
         available: true,
         reason: None,
         measured_ms: Some(12.5),
+        capabilities: Default::default(),
     };
     let json = serde_json::to_string(&encoder).unwrap();
     assert_eq!(serde_json::from_str::<EncoderInfo>(&json).unwrap(), encoder);
@@ -687,4 +689,533 @@ fn animation_sampling_and_unclamped_position() {
     assert!(clip.transform.validate(clip.duration).is_ok());
     let sampled = clip.transform.sample(0);
     assert_eq!(sampled.position, Vec2::new(-3.5, 4.25));
+}
+
+#[test]
+fn absolute_frame_and_audio_sample_boundaries_are_drift_free() {
+    use kerframe_core::{round_i128, us_to_sample};
+
+    assert_eq!(round_i128(1, 2), 0);
+    assert_eq!(round_i128(3, 2), 2);
+    assert_eq!(round_i128(-1, 2), 0);
+    assert_eq!(round_i128(-3, 2), -2);
+    assert_eq!(round_i128(5, 2), 2);
+    assert_eq!(round_i128(7, 2), 4);
+    assert_eq!(round_i128(1, 0), 0);
+
+    // Adjacent clips split at any timestamp share the exact integer sample boundary.
+    for rate in [44_100_u32, 48_000, 96_000] {
+        for boundary_us in [33_333_i64, 123_456, 1_000_005, 10_000_000] {
+            let left_end = us_to_sample(boundary_us, rate);
+            let right_start = us_to_sample(boundary_us, rate);
+            assert_eq!(left_end, right_start);
+            assert_eq!(
+                us_to_sample(boundary_us + 1_000_000, rate) - left_end,
+                i64::from(rate)
+            );
+        }
+    }
+
+    let ntsc = Rational::new(30_000, 1001);
+    assert_eq!(ntsc.frame_to_us_round(30_000), 1_001_000_000);
+}
+
+#[test]
+fn snapshot_undo_history_is_capped_at_200_shares_cow_arcs_and_updates_recovery() {
+    use kerframe_core::MAX_UNDO_STEPS;
+    use std::sync::Arc;
+
+    assert_eq!(MAX_UNDO_STEPS, 200);
+    let mut engine = ProjectEngine::new(Project::new(CanvasSettings::default())).unwrap();
+    let recovery = engine.recovery_snapshot();
+    assert_eq!(recovery.load_full().unwrap().revision(), 0);
+
+    engine
+        .apply(Transaction::new(
+            "setup",
+            EditSource::Human,
+            vec![
+                EditCommand::AddAsset {
+                    asset: online_asset_fixture("v1", 10_000_000),
+                },
+                EditCommand::AddTrack {
+                    track: Track::new(TrackId::from("t1"), TrackKind::Video, "V1"),
+                },
+                EditCommand::AddTrack {
+                    track: Track::new(TrackId::from("t2"), TrackKind::OverlayText, "Subs"),
+                },
+                EditCommand::AddClip {
+                    track_id: TrackId::from("t1"),
+                    clip: Box::new(Clip::new_media(
+                        ClipId::from("c1"),
+                        AssetId::from("v1"),
+                        0,
+                        0,
+                        2_000_000,
+                    )),
+                },
+                EditCommand::AddClip {
+                    track_id: TrackId::from("t1"),
+                    clip: Box::new(Clip::new_media(
+                        ClipId::from("c2"),
+                        AssetId::from("v1"),
+                        2_000_000,
+                        0,
+                        2_000_000,
+                    )),
+                },
+                EditCommand::AddClip {
+                    track_id: TrackId::from("t2"),
+                    clip: Box::new(Clip::new_text(
+                        ClipId::from("s1"),
+                        TextClipData::plain("sub"),
+                        0,
+                        1_000_000,
+                    )),
+                },
+            ],
+        ))
+        .unwrap();
+
+    let before_snapshot = engine.snapshot();
+    engine
+        .apply(Transaction::new(
+            "edit c1",
+            EditSource::Human,
+            vec![EditCommand::SetProperty {
+                change: PropertyChange::ClipEnabled {
+                    clip_id: ClipId::from("c1"),
+                    enabled: false,
+                },
+            }],
+        ))
+        .unwrap();
+    let after_snapshot = engine.snapshot();
+    // Untouched track t2, untouched sibling clip c2, and untouched asset v1 share Arc pointers.
+    assert!(!Arc::ptr_eq(
+        &before_snapshot.timeline.tracks[0],
+        &after_snapshot.timeline.tracks[0]
+    ));
+    assert!(Arc::ptr_eq(
+        &before_snapshot.timeline.tracks[1],
+        &after_snapshot.timeline.tracks[1]
+    ));
+    assert!(!Arc::ptr_eq(
+        &before_snapshot.timeline.tracks[0].clips[0],
+        &after_snapshot.timeline.tracks[0].clips[0]
+    ));
+    assert!(Arc::ptr_eq(
+        &before_snapshot.timeline.tracks[0].clips[1],
+        &after_snapshot.timeline.tracks[0].clips[1]
+    ));
+    assert!(Arc::ptr_eq(
+        before_snapshot.assets.get(&AssetId::from("v1")).unwrap(),
+        after_snapshot.assets.get(&AssetId::from("v1")).unwrap(),
+    ));
+    assert_eq!(recovery.load_full().unwrap().revision(), engine.revision());
+
+    // Push past 200 undo steps; depth must stay bounded at 200 while revisions advance cleanly.
+    for step in 0..205_u32 {
+        let rev_before = engine.revision();
+        engine
+            .apply(Transaction::new(
+                format!("step-{step}"),
+                EditSource::Human,
+                vec![EditCommand::SetProperty {
+                    change: PropertyChange::Opacity {
+                        clip_id: ClipId::from("c1"),
+                        value: (step % 100) as f32 / 100.0,
+                    },
+                }],
+            ))
+            .unwrap();
+        assert_eq!(engine.revision(), rev_before + 1);
+    }
+    assert_eq!(engine.undo_depth(), MAX_UNDO_STEPS);
+    assert_eq!(engine.undo_label(), Some("step-204"));
+    for _ in 0..MAX_UNDO_STEPS {
+        engine.undo().unwrap();
+    }
+    assert!(!engine.can_undo());
+    assert!(matches!(engine.undo(), Err(CoreError::NothingToUndo)));
+    // Oldest steps (setup, edit c1, step-0..=step-4) were evicted; step-4 remains as oldest base.
+    let surviving_c1 = engine.project().find_clip(&ClipId::from("c1")).unwrap().2;
+    assert!(!surviving_c1.enabled);
+    assert_eq!(surviving_c1.transform.opacity, Animated::Static(0.04));
+}
+
+#[test]
+fn cow_shares_599_subtitles_when_editing_one_of_600() {
+    use std::sync::Arc;
+
+    let mut engine = ProjectEngine::new(Project::new(CanvasSettings::default())).unwrap();
+    let subtitles: Vec<EditCommand> = (0..600_u32)
+        .map(|i| {
+            let start = i64::from(i) * 500_000;
+            EditCommand::AddClip {
+                track_id: TrackId::from("subs"),
+                clip: Box::new(Clip::new_text(
+                    ClipId::from(format!("sub_{i:03}")),
+                    TextClipData::plain(format!("line {i}")),
+                    start,
+                    400_000,
+                )),
+            }
+        })
+        .collect();
+    let mut setup_cmds = vec![EditCommand::AddTrack {
+        track: Track::new(TrackId::from("subs"), TrackKind::OverlayText, "Subtitles"),
+    }];
+    setup_cmds.extend(subtitles);
+    engine
+        .apply(Transaction::new(
+            "add 600 subs",
+            EditSource::Human,
+            setup_cmds,
+        ))
+        .unwrap();
+
+    let before = engine.snapshot();
+    engine
+        .apply(Transaction::new(
+            "edit middle subtitle",
+            EditSource::Human,
+            vec![EditCommand::SetProperty {
+                change: PropertyChange::Opacity {
+                    clip_id: ClipId::from("sub_300"),
+                    value: 0.5,
+                },
+            }],
+        ))
+        .unwrap();
+    let after = engine.snapshot();
+    assert_eq!(before.timeline.tracks[0].clips.len(), 600);
+    for idx in 0..600 {
+        let same_ptr = Arc::ptr_eq(
+            &before.timeline.tracks[0].clips[idx],
+            &after.timeline.tracks[0].clips[idx],
+        );
+        if idx == 300 {
+            assert!(!same_ptr, "edited subtitle must clone its Arc<Clip>");
+        } else {
+            assert!(same_ptr, "untouched subtitle {idx} must share Arc<Clip>");
+        }
+    }
+}
+
+#[test]
+fn lut_asset_color_grade_defaults_relink_and_remove_cascade() {
+    let mut engine = ProjectEngine::new(Project::new(CanvasSettings::default())).unwrap();
+    let lut = Asset::new(
+        AssetId::from("lut1"),
+        AssetKind::Lut,
+        "look.cube",
+        "/luts/look.cube",
+        AssetMetadata::default(),
+    );
+    let mut non_lut_grade = Effect::new(EffectId::from("g1"), EffectKind::color_grade());
+    if let EffectKind::ColorGrade {
+        exposure,
+        contrast,
+        saturation,
+        temperature,
+        tint,
+        lift,
+        gamma,
+        gain,
+        lut_asset_id,
+    } = &non_lut_grade.kind
+    {
+        assert_eq!(*exposure, Animated::Static(0.0));
+        assert_eq!(*contrast, Animated::Static(1.0));
+        assert_eq!(*saturation, Animated::Static(1.0));
+        assert_eq!(*temperature, Animated::Static(0.0));
+        assert_eq!(*tint, Animated::Static(0.0));
+        assert_eq!(*lift, Animated::Static(0.0));
+        assert_eq!(*gamma, Animated::Static(1.0));
+        assert_eq!(*gain, Animated::Static(1.0));
+        assert_eq!(*lut_asset_id, None);
+    } else {
+        panic!("expected color grade");
+    }
+    non_lut_grade.kind = EffectKind::color_grade();
+
+    engine
+        .apply(Transaction::new(
+            "add clip and lut",
+            EditSource::Human,
+            vec![
+                EditCommand::AddAsset {
+                    asset: online_asset_fixture("v1", 5_000_000),
+                },
+                EditCommand::AddAsset { asset: lut },
+                EditCommand::AddTrack {
+                    track: Track::new(TrackId::from("t1"), TrackKind::Video, "V1"),
+                },
+                EditCommand::AddClip {
+                    track_id: TrackId::from("t1"),
+                    clip: Box::new(Clip::new_media(
+                        ClipId::from("c1"),
+                        AssetId::from("v1"),
+                        0,
+                        0,
+                        2_000_000,
+                    )),
+                },
+                EditCommand::AddEffect {
+                    clip_id: ClipId::from("c1"),
+                    effect: non_lut_grade,
+                    index: None,
+                },
+                EditCommand::SetProperty {
+                    change: PropertyChange::EffectLutAssetId {
+                        clip_id: ClipId::from("c1"),
+                        effect_id: EffectId::from("g1"),
+                        asset_id: Some(AssetId::from("lut1")),
+                    },
+                },
+            ],
+        ))
+        .unwrap();
+
+    // RemoveAsset must fail while referenced by ColorGrade.lut_asset_id.
+    assert!(matches!(
+        engine.apply(Transaction::new(
+            "remove lut",
+            EditSource::Human,
+            vec![EditCommand::RemoveAsset {
+                asset_id: AssetId::from("lut1"),
+            }],
+        )),
+        Err(CoreError::Validation(_))
+    ));
+
+    // RelinkAsset works cleanly for AssetKind::Lut without media streams/dimensions.
+    engine
+        .apply(Transaction::new(
+            "relink lut",
+            EditSource::Human,
+            vec![EditCommand::RelinkAsset {
+                asset_id: AssetId::from("lut1"),
+                relative_path: "luts/teal.cube".to_owned(),
+                fallback_absolute_path: "/luts/teal.cube".to_owned(),
+                metadata: AssetMetadata::default(),
+            }],
+        ))
+        .unwrap();
+    assert_eq!(
+        engine
+            .project()
+            .find_asset(&AssetId::from("lut1"))
+            .unwrap()
+            .relative_path,
+        "luts/teal.cube"
+    );
+
+    // Clearing lut_asset_id and removing the asset succeeds in one transaction and cleanly undoes.
+    engine
+        .apply(Transaction::new(
+            "clear and remove lut",
+            EditSource::Human,
+            vec![
+                EditCommand::SetProperty {
+                    change: PropertyChange::EffectLutAssetId {
+                        clip_id: ClipId::from("c1"),
+                        effect_id: EffectId::from("g1"),
+                        asset_id: None,
+                    },
+                },
+                EditCommand::RemoveAsset {
+                    asset_id: AssetId::from("lut1"),
+                },
+            ],
+        ))
+        .unwrap();
+    assert!(
+        engine
+            .project()
+            .find_asset(&AssetId::from("lut1"))
+            .is_none()
+    );
+    engine.undo().unwrap();
+    assert!(
+        engine
+            .project()
+            .find_asset(&AssetId::from("lut1"))
+            .is_some()
+    );
+}
+
+#[test]
+fn export_presets_defaults_and_encoder_capability_validation() {
+    use kerframe_core::{
+        AudioCodec, EncoderCapabilities, EncoderSpeed, ExportPreset, RateControlKind,
+    };
+
+    let mp4 = ExportConfig {
+        output_path: "video.mp4".to_owned(),
+        ..ExportConfig::default()
+    };
+    assert_eq!(mp4.resolved_audio_codec(), AudioCodec::Aac);
+    assert_eq!(mp4.target_lufs, Some(-14.0));
+    assert!(mp4.use_render_cache);
+    assert_eq!(mp4.encoder_speed, EncoderSpeed::Fast);
+
+    let webm = ExportConfig {
+        output_path: "clip.WebM".to_owned(),
+        ..ExportConfig::default()
+    };
+    assert_eq!(webm.resolved_audio_codec(), AudioCodec::Opus);
+
+    let yt1080 = ExportPreset::YouTube1080p60
+        .build_config("yt1080.mp4", 60_000_000, true)
+        .unwrap();
+    assert_eq!(yt1080.export_preset, Some(ExportPreset::YouTube1080p60));
+    assert_eq!(yt1080.preset.as_deref(), Some("medium"));
+    yt1080.validate().unwrap();
+
+    let yt4k = ExportPreset::YouTube4k60
+        .build_config("yt4k.mp4", 60_000_000, true)
+        .unwrap();
+    assert_eq!(yt4k.export_preset, Some(ExportPreset::YouTube4k60));
+    assert_eq!(yt4k.preset.as_deref(), Some("medium"));
+    assert_eq!(yt4k.pixel_format, ExportPixelFormat::Yuv420p10le);
+    yt4k.validate().unwrap();
+
+    let discord = ExportPreset::Discord10Mb
+        .build_config("discord.mp4", 60_000_000, true)
+        .unwrap();
+    assert_eq!(discord.export_preset, Some(ExportPreset::Discord10Mb));
+    assert_eq!(discord.preset.as_deref(), Some("medium"));
+    assert!(matches!(discord.rate_control, RateControl::Vbr { .. }));
+    assert_eq!(discord.audio_bitrate_kbps, Some(96));
+    let discord_roundtrip: ExportConfig =
+        serde_json::from_str(&serde_json::to_string(&discord).unwrap()).unwrap();
+    assert_eq!(discord_roundtrip, discord);
+
+    let discord_mute = ExportPreset::Discord10Mb
+        .build_config("discord_mute.mp4", 60_000_000, false)
+        .unwrap();
+    assert_eq!(discord_mute.audio_bitrate_kbps, None);
+    let RateControl::Vbr {
+        bitrate_kbps: mute_kbps,
+        ..
+    } = discord_mute.rate_control
+    else {
+        panic!("expected vbr");
+    };
+    let RateControl::Vbr {
+        bitrate_kbps: audio_kbps,
+        ..
+    } = discord.rate_control
+    else {
+        panic!("expected vbr");
+    };
+    assert!(mute_kbps > audio_kbps);
+
+    assert!(ExportPreset::calculate_bitrate_kbps(0, 60_000_000, 96).is_err());
+    assert!(ExportPreset::calculate_bitrate_kbps(1_000_000, 0, 96).is_err());
+    assert!(ExportPreset::calculate_bitrate_kbps(1_000_000, -100, 96).is_err());
+    assert!(ExportPreset::calculate_bitrate_kbps(10 * 1024 * 1024, 3_600_000_000, 96).is_err());
+    assert!(ExportPreset::calculate_bitrate_kbps(10 * 1024 * 1024, 1_000, 96).is_ok());
+
+    let mut invalid = ExportConfig {
+        rate_control: RateControl::Crf { value: f32::NAN },
+        ..ExportConfig::default()
+    };
+    assert!(invalid.validate().is_err());
+    invalid.rate_control = RateControl::Crf { value: -1.0 };
+    assert!(invalid.validate().is_err());
+
+    invalid = ExportConfig {
+        target_lufs: Some(-70.1),
+        ..ExportConfig::default()
+    };
+    assert!(invalid.validate().is_err());
+    invalid.target_lufs = Some(0.1);
+    assert!(invalid.validate().is_err());
+    invalid.target_lufs = Some(f32::NAN);
+    assert!(invalid.validate().is_err());
+
+    invalid = ExportConfig {
+        rate_control: RateControl::Vbr {
+            bitrate_kbps: 0,
+            max_bitrate_kbps: None,
+        },
+        ..ExportConfig::default()
+    };
+    assert!(invalid.validate().is_err());
+    invalid.rate_control = RateControl::Vbr {
+        bitrate_kbps: 5_000,
+        max_bitrate_kbps: Some(4_000),
+    };
+    assert!(invalid.validate().is_err());
+
+    invalid = ExportConfig::default();
+    invalid
+        .encoder_options
+        .insert("   ".to_owned(), "1".to_owned());
+    assert!(invalid.validate().is_err());
+
+    invalid = ExportConfig {
+        range: Some((-1, 100)),
+        ..ExportConfig::default()
+    };
+    assert!(invalid.validate().is_err());
+    invalid.range = Some((100, 100));
+    assert!(invalid.validate().is_err());
+    invalid.range = Some((200, 100));
+    assert!(invalid.validate().is_err());
+
+    let openh264 = EncoderInfo {
+        id: "libopenh264".to_owned(),
+        codec: "h264".to_owned(),
+        kind: EncoderKind::Software,
+        available: true,
+        reason: None,
+        measured_ms: Some(15.0),
+        capabilities: EncoderCapabilities {
+            supported_pixel_formats: vec![ExportPixelFormat::Yuv420p],
+            supported_rate_controls: vec![RateControlKind::Vbr, RateControlKind::Cqp],
+            max_width: 4096,
+            max_height: 2304,
+        },
+    };
+    // Default ExportConfig uses Crf -> rejected against libopenh264 capabilities.
+    assert!(mp4.validate_against_encoder(&openh264, 1920, 1080).is_err());
+
+    let valid_vbr = ExportConfig {
+        output_path: "discord.mp4".to_owned(),
+        rate_control: RateControl::Vbr {
+            bitrate_kbps: 2_000,
+            max_bitrate_kbps: None,
+        },
+        ..ExportConfig::default()
+    };
+    assert!(
+        valid_vbr
+            .validate_against_encoder(&openh264, 1920, 1080)
+            .is_ok()
+    );
+    assert!(
+        valid_vbr
+            .validate_against_encoder(&openh264, 7680, 4320)
+            .is_err()
+    );
+}
+
+fn online_asset_fixture(id: &str, duration_us: TimeUs) -> Asset {
+    Asset::new(
+        AssetId::from(id),
+        AssetKind::Video,
+        format!("{id}.mp4"),
+        format!("/media/{id}.mp4"),
+        AssetMetadata {
+            duration_us,
+            width: 1920,
+            height: 1080,
+            fps: Some(Rational::new(30, 1)),
+            ..AssetMetadata::default()
+        },
+    )
 }

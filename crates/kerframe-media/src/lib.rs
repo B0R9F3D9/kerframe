@@ -2,12 +2,12 @@
 //!
 //! This crate owns all FFmpeg/`rsmpeg` FFI. It pins the frame hand-off contract between media and
 //! render:
-//! - [`Plane`] / [`DecodedFrame`] carry frame planes, strides, source [`kerframe_core::PixelFormat`]
-//!   and [`kerframe_core::ColorMetadata`] (NV12, YUV420P, P010, YUVA420P, RGBA8/BGRA8, Gray);
+//! - [`VideoFrame`] (`FrameMeta` + `FramePayload::{Cpu(Arc<CpuPlanes>), Gpu(ExternalSurface)}`)
+//!   carries frame geometry, color metadata and planes without nested `Arc` indirection;
 //!   P010 words are raw FFmpeg MSB-aligned little-endian `u16` samples (`sample << 6`, low
 //!   6 bits padding/0) passed through without CPU normalization;
-//! - [`FrameRequest`] / [`FrameProvider`] let the renderer request a frame for a clip at a
-//!   source timestamp from either the real decoder engine or a cache-free mock;
+//! - [`FrameRequest`] / [`FrameSet`] / [`FrameProvider`] let the renderer request 1–3 relative
+//!   frame offsets at a target PTS from either the real decoder engine or a cache-free mock;
 //! - [`MediaError`] is the single error type returned across that boundary.
 //!
 //! Probe/decode implementations normalize `yuvj420p` sources to `PixelFormat::Yuv420p` with
@@ -21,9 +21,9 @@
 //!
 //! ```
 //! use kerframe_core::{ColorMetadata, PixelFormat};
-//! use kerframe_media::{DecodedFrame, Plane};
+//! use kerframe_media::{Plane, VideoFrame};
 //!
-//! let frame = DecodedFrame::new(
+//! let frame = VideoFrame::new(
 //!     4,
 //!     4,
 //!     PixelFormat::Nv12,
@@ -39,27 +39,40 @@ pub mod encoders;
 pub mod peaks;
 pub mod probe;
 
+mod buffer_pool;
 mod contract;
 mod decoder;
 mod frame_convert;
+mod frame_owner;
 mod hwaccel;
 mod paths;
 mod timeline;
 mod util;
 
 pub use audio::{AudioChunk, decode_audio_chunk, decode_audio_chunk_in};
+pub use buffer_pool::{BufferPoolStats, ByteBufferPool};
 pub use cache::{CacheStats, FrameCache, FrameCacheConfig, FrameCacheKey};
-pub use contract::{DecodedFrame, FrameProvider, FrameRequest, MediaError, Plane};
+pub use contract::{
+    CpuPlanes, ExternalSurface, FrameMeta, FrameOffsets, FramePayload, FrameProvider, FrameRequest,
+    FrameSet, MAX_FRAME_OFFSETS, MediaError, Plane, PlaneIter, PlaneRef, VideoFrame,
+};
 pub use decoder::MediaEngine;
-pub use encoders::{detect_encoders, probe_encoders, probe_encoders_with_timeout};
+pub use encoders::{
+    FfmpegRuntimeInfo, detect_encoder_candidate, detect_encoders, encoder_capabilities,
+    ffmpeg_runtime_info, probe_encoder_candidate, probe_encoders, probe_encoders_with_timeout,
+};
 pub use paths::{
     IMAGE_EXTENSIONS, is_image_path, resolve_asset_file, resolve_asset_file_in,
     sequence_frame_paths,
 };
 pub use peaks::{
-    block_samples, compute_peaks, compute_peaks_in, load_or_compute_peaks,
-    load_or_compute_peaks_in, load_peaks_cache, peaks_cache_path, peaks_cache_path_for,
-    peaks_cache_path_in, save_peaks_cache, spawn_peaks_generation, spawn_peaks_generation_in,
+    PEAKS_HEADER_SIZE, PEAKS_MAGIC, PEAKS_VERSION, PeaksHeader, block_samples, compute_peaks,
+    compute_peaks_in, dequantize_peak_sample, load_or_compute_peaks, load_or_compute_peaks_in,
+    load_or_compute_peaks_in_cache_dir, load_peaks_cache, load_peaks_header, load_peaks_level,
+    peaks_cache_dir, peaks_cache_path, peaks_cache_path_for, peaks_cache_path_in,
+    peaks_cache_path_in_cache_dir, peaks_path_hash, quantize_peak_sample, save_peaks_cache,
+    select_peaks_level_for_viewport, spawn_peaks_generation, spawn_peaks_generation_in,
+    spawn_peaks_generation_in_cache_dir,
 };
 pub use probe::{
     DEFAULT_IMAGE_SEQUENCE_FPS, ProbeOptions, ProbeResult, asset_from_probe, probe_file,

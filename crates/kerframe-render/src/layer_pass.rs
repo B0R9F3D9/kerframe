@@ -58,7 +58,7 @@
 //! assert_eq!(layer.geometry.quad_size, [320.0, 180.0]);
 //! ```
 
-use kerframe_media::DecodedFrame;
+use kerframe_media::VideoFrame;
 
 use crate::gpu::{GpuResources, KeepAlive, LayerVariant, max_mip_level_count, storage_buffer};
 use crate::scene::{LayerContent, PreparedLayer};
@@ -211,15 +211,15 @@ pub(crate) fn layer_uniforms_buffer(
 /// `levels = clamp(ceil(log2(max_downscale)) + 1, 1, full_chain)`, where `max_downscale` is the
 /// largest texture-texels-per-output-pixel ratio over both axes (after display rotation). For
 /// example 4K→960 (4x) needs only 3 levels (mips 0..2) instead of an 11-level chain to 1×1.
-pub(crate) fn required_mip_levels(layer: &PreparedLayer, frame: &DecodedFrame) -> u32 {
-    let max_levels = max_mip_level_count(frame.width, frame.height);
+pub(crate) fn required_mip_levels(layer: &PreparedLayer, frame: &VideoFrame) -> u32 {
+    let max_levels = max_mip_level_count(frame.meta.width, frame.meta.height);
     if max_levels <= 1 {
         return 1;
     }
     let (tex_w, tex_h) = if layer.uv_rotation.is_multiple_of(2) {
-        (frame.width as f32, frame.height as f32)
+        (frame.meta.width as f32, frame.meta.height as f32)
     } else {
-        (frame.height as f32, frame.width as f32)
+        (frame.meta.height as f32, frame.meta.width as f32)
     };
     let quad_w = layer.geometry.quad_size[0].max(1.0e-6);
     let quad_h = layer.geometry.quad_size[1].max(1.0e-6);
@@ -639,7 +639,7 @@ mod tests {
     #[test]
     fn required_mip_levels_follows_layer_minification_and_rotation() {
         let frame = |width, height| {
-            DecodedFrame::new(
+            VideoFrame::new(
                 width,
                 height,
                 PixelFormat::Rgba,

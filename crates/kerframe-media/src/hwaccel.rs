@@ -7,7 +7,7 @@
 //!
 //! A hardware device context is never created unless the codec advertises a matching
 //! `AVCodecHWConfig` (pixel format + device type + `HW_DEVICE_CTX` method). Device contexts are
-//! cached per [`crate::MediaEngine`] in [`HwDeviceCache`] and shared between sessions through
+//! cached per `MediaEngine` in [`HwDeviceCache`] and shared between sessions through
 //! FFmpeg reference-counted `AVBufferRef`s; each session attaches a `av_buffer_ref` clone, so
 //! closing one session never frees another session's device.
 //!
@@ -34,7 +34,7 @@ pub(crate) struct OpenedDecoder {
     pub hw_name: Option<&'static str>,
 }
 
-/// Shared hardware device contexts cached per device type for one [`crate::MediaEngine`].
+/// Shared hardware device contexts cached per device type for one `MediaEngine`.
 #[derive(Default)]
 pub(crate) struct HwDeviceCache {
     devices: FxHashMap<ffi::AVHWDeviceType, AVHWDeviceContext>,

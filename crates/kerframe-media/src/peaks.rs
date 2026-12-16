@@ -1,14 +1,12 @@
-//! `.peaks` waveform generation and cache helpers.
+//! Binary `.peaks` v1 waveform generation, mipmap pyramid construction and OS-cache I/O.
 //!
 //! [`compute_peaks`] decodes the selected audio stream through [`crate::audio`] (`rsmpeg`, never
 //! an FFmpeg CLI) into `f32` PCM and folds it into min/max [`AudioPeak`] blocks of `step_ms`.
-//! Cache files live next to the source (`<file>.peaks` for stream 0 and `<file>.sN.peaks` for
-//! other streams; stream 0 is the historical default) and contain a JSON envelope with the
-//! source file fingerprint (size, mtime, device/inode) plus the public [`AudioPeaks`] DTO.
-//! Corrupt, stale or mismatched cache files are logged and recomputed without panicking.
-//! Writes are atomic (temp file + fsync + rename, with temp cleanup on error).
-//! [`spawn_peaks_generation`] runs generation on a background OS thread, catches panics and
-//! reports the result through a bounded crossbeam channel.
+//! Cached waveforms are stored in the OS user cache directory (`cache_dir()/kerframe/peaks/<path_hash>-s<N>.peaks`)
+//! rather than beside user source files, using a little-endian 72-byte binary header, `i16`
+//! quantized `(min, max)` blocks (`32767.0`), and a `/2` mipmap pyramid down to a single block.
+//! Corrupt, truncated or stale caches are logged and recomputed without panicking; writes use
+//! temp-file + `sync_all` + atomic `rename`.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -26,33 +24,223 @@
 //! assert_eq!(peaks.step_ms, 10);
 //! # Ok::<(), kerframe_media::MediaError>(())
 //! ```
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::panic::AssertUnwindSafe;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kerframe_core::{Asset, AudioPeak, AudioPeaks, TimeUs};
-use serde::{Deserialize, Serialize};
+use directories::ProjectDirs;
+use kerframe_core::{
+    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, AssetId, AudioPeak, AudioPeaks, TimeUs,
+};
 
 use crate::audio::decode_audio_frames;
 use crate::contract::MediaError;
 use crate::paths::{SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_file_in};
 
+/// Four-byte file magic identifying binary `.peaks` v1 files.
+pub const PEAKS_MAGIC: [u8; 4] = *b"KFPK";
+/// Supported `.peaks` binary format version.
+pub const PEAKS_VERSION: u16 = 1;
+/// Fixed header size in bytes for `.peaks` v1.
+pub const PEAKS_HEADER_SIZE: u16 = 72;
+
 static PEAKS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Serialize, Deserialize)]
-struct PeaksCacheEnvelope {
-    #[serde(default)]
-    fingerprint: Option<SourceFingerprint>,
+/// Decoded 72-byte little-endian header of a binary `.peaks` v1 file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeaksHeader {
+    pub version: u16,
+    pub header_size: u16,
+    pub step_ms: u32,
+    pub count: u32,
+    pub level_count: u16,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub path_hash: [u8; 8],
+    pub file_size: u64,
+    pub mtime_ns: i64,
+    pub dev: u64,
+    pub ino: u64,
+    pub total_samples: u64,
+}
+
+impl PeaksHeader {
+    /// Serializes the 72-byte little-endian `.peaks` v1 header.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 72] {
+        let mut buf = [0u8; 72];
+        buf[0..4].copy_from_slice(&PEAKS_MAGIC);
+        buf[4..6].copy_from_slice(&self.version.to_le_bytes());
+        buf[6..8].copy_from_slice(&self.header_size.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.step_ms.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.count.to_le_bytes());
+        buf[16..18].copy_from_slice(&self.level_count.to_le_bytes());
+        buf[18..20].copy_from_slice(&self.channels.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.sample_rate.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.path_hash);
+        buf[32..40].copy_from_slice(&self.file_size.to_le_bytes());
+        buf[40..48].copy_from_slice(&(self.mtime_ns as u64).to_le_bytes());
+        buf[48..56].copy_from_slice(&self.dev.to_le_bytes());
+        buf[56..64].copy_from_slice(&self.ino.to_le_bytes());
+        buf[64..72].copy_from_slice(&self.total_samples.to_le_bytes());
+        buf
+    }
+
+    /// Parses and validates a 72-byte `.peaks` v1 header without touching `serde_json`.
+    pub fn from_bytes(buf: &[u8; 72]) -> Result<Self, MediaError> {
+        if buf[0..4] != PEAKS_MAGIC {
+            return Err(MediaError::InvalidData(
+                "invalid peaks cache magic header".to_owned(),
+            ));
+        }
+        let version = u16::from_le_bytes([buf[4], buf[5]]);
+        if version != PEAKS_VERSION {
+            return Err(MediaError::InvalidData(format!(
+                "unsupported peaks cache version {version}"
+            )));
+        }
+        let header_size = u16::from_le_bytes([buf[6], buf[7]]);
+        if header_size != PEAKS_HEADER_SIZE {
+            return Err(MediaError::InvalidData(format!(
+                "unexpected peaks header_size {header_size}"
+            )));
+        }
+        let step_ms = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        validate_step_ms(step_ms)?;
+        let count = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        let level_count = u16::from_le_bytes([buf[16], buf[17]]);
+        let expected_levels = mipmap_level_counts(count);
+        if usize::from(level_count) != expected_levels.len() {
+            return Err(MediaError::InvalidData(format!(
+                "corrupt peaks level_count {level_count} for count {count}"
+            )));
+        }
+        let channels = u16::from_le_bytes([buf[18], buf[19]]);
+        let sample_rate = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+        let mut path_hash = [0u8; 8];
+        path_hash.copy_from_slice(&buf[24..32]);
+        let file_size = u64::from_le_bytes(slice_8(&buf[32..40]));
+        let mtime_ns = u64::from_le_bytes(slice_8(&buf[40..48])) as i64;
+        let dev = u64::from_le_bytes(slice_8(&buf[48..56]));
+        let ino = u64::from_le_bytes(slice_8(&buf[56..64]));
+        let total_samples = u64::from_le_bytes(slice_8(&buf[64..72]));
+        Ok(Self {
+            version,
+            header_size,
+            step_ms,
+            count,
+            level_count,
+            channels,
+            sample_rate,
+            path_hash,
+            file_size,
+            mtime_ns,
+            dev,
+            ino,
+            total_samples,
+        })
+    }
+
+    /// Returns expected total byte size of header plus all mipmap levels.
+    pub fn expected_file_bytes(&self) -> Result<u64, MediaError> {
+        let levels = mipmap_level_counts(self.count);
+        let mut payload_bytes = 0u64;
+        for blocks in levels {
+            let level_bytes = u64::from(blocks).checked_mul(4).ok_or_else(|| {
+                MediaError::InvalidData("peaks mipmap level byte size overflow".to_owned())
+            })?;
+            payload_bytes = payload_bytes.checked_add(level_bytes).ok_or_else(|| {
+                MediaError::InvalidData("peaks mipmap total byte size overflow".to_owned())
+            })?;
+        }
+        u64::from(self.header_size)
+            .checked_add(payload_bytes)
+            .ok_or_else(|| MediaError::InvalidData("peaks file byte size overflow".to_owned()))
+    }
+
+    fn matches_source(&self, hash: [u8; 8], fp: &SourceFingerprint) -> bool {
+        let cached = SourceFingerprint {
+            path: String::new(),
+            size: self.file_size,
+            mtime_ns: self.mtime_ns,
+            dev: self.dev,
+            ino: self.ino,
+        };
+        self.path_hash == hash && cached.same_content_identity(fp)
+    }
+}
+
+fn slice_8(slice: &[u8]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out.copy_from_slice(slice);
+    out
+}
+
+/// Quantizes an `f32` amplitude in `[-1.0; 1.0]` into an `i16` peak word (`round(v * 32767.0)`).
+#[must_use]
+pub fn quantize_peak_sample(value: f32) -> i16 {
+    let clamped = if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (clamped * 32767.0).round() as i16
+}
+
+/// Reconstructs an `f32` peak amplitude from its quantized `i16` value.
+#[must_use]
+pub fn dequantize_peak_sample(sample: i16) -> f32 {
+    f32::from(sample) / 32767.0
+}
+
+fn mipmap_level_counts(base_count: u32) -> Vec<u32> {
+    if base_count == 0 {
+        return Vec::new();
+    }
+    let mut counts = Vec::new();
+    let mut current = base_count;
+    loop {
+        counts.push(current);
+        if current <= 1 {
+            break;
+        }
+        current = current.div_ceil(2);
+    }
+    counts
+}
+
+/// Picks the finest mipmap level whose block count does not exceed `viewport_width_px`, returning
+/// `(level_index, block_count)`. Returns `(0, 0)` when the peak stream has zero blocks.
+#[must_use]
+pub fn select_peaks_level_for_viewport(base_count: u32, viewport_width_px: u32) -> (u16, u32) {
+    let counts = mipmap_level_counts(base_count);
+    if counts.is_empty() {
+        return (0, 0);
+    }
+    let target = viewport_width_px.max(1);
+    for (idx, &count) in counts.iter().enumerate() {
+        if count <= target {
+            return (u16::try_from(idx).unwrap_or(u16::MAX), count);
+        }
+    }
+    let last_idx = counts.len().saturating_sub(1);
+    (
+        u16::try_from(last_idx).unwrap_or(u16::MAX),
+        counts[last_idx],
+    )
+}
+
+#[derive(Debug, Clone)]
+struct ComputedPeaksData {
     peaks: AudioPeaks,
+    channels: u16,
+    sample_rate: u32,
+    total_samples: u64,
 }
 
 /// Computes waveform peaks for `stream_index` (real `ffprobe` index) with `step_ms` resolution.
-///
-/// `step_ms` must be positive. The returned `duration_us` is derived from the decoded sample
-/// count at the source sample rate. Silent audio produces zero-valued peaks; a missing stream
-/// returns [`MediaError::AudioStreamNotFound`].
 pub fn compute_peaks(
     asset: &Asset,
     stream_index: u32,
@@ -72,7 +260,7 @@ pub fn compute_peaks_in(
     validate_step_ms(step_ms)?;
     let path = resolve_asset_file_in(asset, project_dir)
         .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-    compute_peaks_from_file(asset, &path, stream_index, step_ms)
+    compute_peaks_from_file(asset, &path, stream_index, step_ms).map(|computed| computed.peaks)
 }
 
 fn compute_peaks_from_file(
@@ -80,7 +268,7 @@ fn compute_peaks_from_file(
     path: &Path,
     stream_index: u32,
     step_ms: u32,
-) -> Result<AudioPeaks, MediaError> {
+) -> Result<ComputedPeaksData, MediaError> {
     let mut peaks: Vec<AudioPeak> = Vec::new();
     let mut sample_rate = 0u32;
     let mut channels = 0u32;
@@ -146,73 +334,277 @@ fn compute_peaks_from_file(
     if sample_rate == 0 {
         sample_rate = params.sample_rate;
     }
+    if channels == 0 {
+        channels = params.channels;
+    }
     let duration_us = duration_from_samples(total_frames, sample_rate);
-    Ok(AudioPeaks::new(
-        asset.id.clone(),
-        step_ms,
-        duration_us,
+    let peaks = AudioPeaks::new(asset.id.clone(), step_ms, duration_us, peaks);
+    Ok(ComputedPeaksData {
         peaks,
-    ))
+        channels: u16::try_from(channels).unwrap_or(u16::MAX),
+        sample_rate,
+        total_samples: total_frames,
+    })
 }
 
-/// Cache path for the default audio stream (stream index 0): `<resolved-file>.peaks`.
+/// Returns the user cache directory used for `.peaks` files (`<cache_dir>/peaks`).
+#[must_use]
+pub fn peaks_cache_dir() -> Option<PathBuf> {
+    ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_APPLICATION)
+        .map(|dirs| dirs.cache_dir().join("peaks"))
+}
+
+/// Computes the 8-byte BLAKE3 hash of the canonicalized/normalized absolute `source_path`.
+#[must_use]
+pub fn peaks_path_hash(source_path: &Path) -> [u8; 8] {
+    let normalized = canonical_or_normalized_path(source_path);
+    let digest = blake3::hash(normalized.as_os_str().as_encoded_bytes());
+    slice_8(&digest.as_bytes()[..8])
+}
+
+/// Builds `<cache_dir>/<path_hash>-s<N>.peaks` for a given `source_path` and `stream_index`.
+#[must_use]
+pub fn peaks_cache_path_in_cache_dir(
+    cache_dir: &Path,
+    source_path: &Path,
+    stream_index: u32,
+) -> PathBuf {
+    let hash = peaks_path_hash(source_path);
+    let mut hex = String::with_capacity(16 + 10);
+    for byte in hash {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    let file_name = format!("{hex}-s{stream_index}.peaks");
+    cache_dir.join(file_name)
+}
+
+fn canonical_or_normalized_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Cache path for stream index 0 inside the OS cache directory (`cache_dir()/peaks/<hash>-s0.peaks`).
 pub fn peaks_cache_path(asset: &Asset) -> Option<PathBuf> {
     peaks_cache_path_in(asset, None, 0)
 }
 
-/// Cache path for a specific audio stream index.
+/// Cache path for `stream_index` inside the OS cache directory.
 pub fn peaks_cache_path_for(asset: &Asset, stream_index: u32) -> Option<PathBuf> {
     peaks_cache_path_in(asset, None, stream_index)
 }
 
-/// Project-dir-aware cache path for a specific audio stream index.
+/// Project-dir-aware cache path for `stream_index` inside the OS cache directory.
 pub fn peaks_cache_path_in(
     asset: &Asset,
     project_dir: Option<&Path>,
     stream_index: u32,
 ) -> Option<PathBuf> {
     let file = resolve_asset_file_in(asset, project_dir)?;
-    Some(append_peaks_suffix(&file, stream_index))
+    let cache_dir = peaks_cache_dir()?;
+    Some(peaks_cache_path_in_cache_dir(
+        &cache_dir,
+        &file,
+        stream_index,
+    ))
 }
 
-/// Reads and parses a `.peaks` JSON cache file (new envelope or legacy raw `AudioPeaks`).
-/// Corrupt files return [`MediaError::Json`].
-pub fn load_peaks_cache(path: &Path) -> Result<AudioPeaks, MediaError> {
-    load_peaks_cache_envelope(path).map(|(peaks, _)| peaks)
-}
-
-fn load_peaks_cache_envelope(
-    path: &Path,
-) -> Result<(AudioPeaks, Option<SourceFingerprint>), MediaError> {
-    let text = std::fs::read_to_string(path)?;
-    if let Ok(envelope) = serde_json::from_str::<PeaksCacheEnvelope>(&text) {
-        return Ok((envelope.peaks, envelope.fingerprint));
-    }
-    let legacy = serde_json::from_str::<AudioPeaks>(&text).map_err(|err| {
-        MediaError::Json(format!("corrupt peaks cache {}: {err}", path.display()))
+fn open_validated_peaks_file(path: &Path) -> Result<(std::fs::File, PeaksHeader), MediaError> {
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut header_buf = [0u8; 72];
+    file.read_exact(&mut header_buf).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            MediaError::InvalidData(format!("truncated peaks header in {}", path.display()))
+        } else {
+            MediaError::Io(err)
+        }
     })?;
-    Ok((legacy, None))
+    let header = PeaksHeader::from_bytes(&header_buf)?;
+    let expected_len = header.expected_file_bytes()?;
+    if file_len != expected_len {
+        return Err(MediaError::InvalidData(format!(
+            "corrupt peaks cache {} size {file_len}, expected {expected_len}",
+            path.display()
+        )));
+    }
+    Ok((file, header))
 }
 
-/// Atomically writes a `.peaks` JSON cache file (temp file in the same directory + fsync +
-/// rename), deriving the source fingerprint from the sibling source path when available.
+fn read_peaks_level_from_file(
+    file: &mut std::fs::File,
+    header: &PeaksHeader,
+    path: &Path,
+    level: u16,
+) -> Result<Vec<AudioPeak>, MediaError> {
+    if header.count == 0 {
+        if level == 0 {
+            return Ok(Vec::new());
+        }
+        return Err(MediaError::InvalidData(format!(
+            "peaks mipmap level {level} requested for empty cache {}",
+            path.display()
+        )));
+    }
+    let levels = mipmap_level_counts(header.count);
+    let level_idx = usize::from(level);
+    let Some(&blocks) = levels.get(level_idx) else {
+        return Err(MediaError::InvalidData(format!(
+            "peaks mipmap level {level} out of bounds (level_count = {})",
+            header.level_count
+        )));
+    };
+    let mut byte_offset = u64::from(header.header_size);
+    for &prev_blocks in &levels[..level_idx] {
+        byte_offset = byte_offset
+            .checked_add(u64::from(prev_blocks) * 4)
+            .ok_or_else(|| MediaError::InvalidData("peaks seek offset overflow".to_owned()))?;
+    }
+    file.seek(SeekFrom::Start(byte_offset))?;
+    let byte_len = usize::try_from(blocks)
+        .ok()
+        .and_then(|b| b.checked_mul(4))
+        .ok_or_else(|| MediaError::InvalidData("peaks level byte length overflow".to_owned()))?;
+    let mut raw = vec![0u8; byte_len];
+    file.read_exact(&mut raw).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            MediaError::InvalidData(format!("truncated peaks payload in {}", path.display()))
+        } else {
+            MediaError::Io(err)
+        }
+    })?;
+    let mut out = Vec::with_capacity(usize::try_from(blocks).unwrap_or(0));
+    for chunk in raw.as_chunks::<4>().0 {
+        let min_i16 = i16::from_le_bytes([chunk[0], chunk[1]]);
+        let max_i16 = i16::from_le_bytes([chunk[2], chunk[3]]);
+        out.push(AudioPeak {
+            min: dequantize_peak_sample(min_i16),
+            max: dequantize_peak_sample(max_i16),
+        });
+    }
+    Ok(out)
+}
+
+/// Reads ONLY the 72-byte `.peaks` v1 header in O(1) without reading peak payload bytes.
+pub fn load_peaks_header(path: &Path) -> Result<PeaksHeader, MediaError> {
+    let (_file, header) = open_validated_peaks_file(path)?;
+    Ok(header)
+}
+
+/// Reads a single mipmap `level` (`0` = base resolution) from a `.peaks` v1 file via direct seek.
+pub fn load_peaks_level(
+    path: &Path,
+    level: u16,
+) -> Result<(PeaksHeader, Vec<AudioPeak>), MediaError> {
+    let (mut file, header) = open_validated_peaks_file(path)?;
+    let out = read_peaks_level_from_file(&mut file, &header, path, level)?;
+    Ok((header, out))
+}
+
+/// Reads level 0 from a binary `.peaks` v1 cache file and reconstructs [`AudioPeaks`].
+pub fn load_peaks_cache(path: &Path) -> Result<AudioPeaks, MediaError> {
+    let (header, peaks) = load_peaks_level(path, 0)?;
+    let duration_us = if header.sample_rate > 0 {
+        duration_from_samples(header.total_samples, header.sample_rate)
+    } else {
+        i64::try_from(peaks.len())
+            .unwrap_or(i64::MAX)
+            .saturating_mul(i64::from(header.step_ms))
+            .saturating_mul(1_000)
+    };
+    Ok(AudioPeaks::new(
+        AssetId::new(""),
+        header.step_ms,
+        duration_us,
+        peaks,
+    ))
+}
+
+/// Atomically writes a binary `.peaks` v1 file with mipmap pyramid levels.
+///
+/// Preserves exact microsecond `duration_us` via `sample_rate = 1_000_000` and `total_samples = duration_us`.
 pub fn save_peaks_cache(path: &Path, peaks: &AudioPeaks) -> Result<(), MediaError> {
-    let fingerprint =
-        source_path_from_cache_path(path).and_then(|source| fingerprint_file(&source));
-    save_peaks_cache_with_fingerprint(path, peaks, fingerprint.as_ref())
+    let duration_samples = u64::try_from(peaks.duration_us.max(0)).unwrap_or(0);
+    write_binary_peaks_file(path, peaks, [0u8; 8], None, 0, 1_000_000, duration_samples)
 }
 
-fn save_peaks_cache_with_fingerprint(
+fn quantize_and_build_pyramid(peaks: &[AudioPeak]) -> Vec<Vec<(i16, i16)>> {
+    if peaks.is_empty() {
+        return Vec::new();
+    }
+    let mut levels: Vec<Vec<(i16, i16)>> = Vec::new();
+    let base: Vec<(i16, i16)> = peaks
+        .iter()
+        .map(|p| (quantize_peak_sample(p.min), quantize_peak_sample(p.max)))
+        .collect();
+    levels.push(base);
+    while levels.last().is_some_and(|lvl| lvl.len() > 1) {
+        let Some(prev) = levels.last() else {
+            break;
+        };
+        let mut next = Vec::with_capacity(prev.len().div_ceil(2));
+        for pair in prev.chunks(2) {
+            match pair {
+                [a, b] => next.push((a.0.min(b.0), a.1.max(b.1))),
+                [single] => next.push(*single),
+                _ => {}
+            }
+        }
+        levels.push(next);
+    }
+    levels
+}
+
+fn write_binary_peaks_file(
     path: &Path,
     peaks: &AudioPeaks,
+    path_hash: [u8; 8],
     fingerprint: Option<&SourceFingerprint>,
+    channels: u16,
+    sample_rate: u32,
+    total_samples: u64,
 ) -> Result<(), MediaError> {
-    let envelope = PeaksCacheEnvelope {
-        fingerprint: fingerprint.cloned(),
-        peaks: peaks.clone(),
+    validate_step_ms(peaks.step_ms)?;
+    let count = u32::try_from(peaks.peaks.len())
+        .map_err(|_| MediaError::InvalidData("peaks block count exceeds u32".to_owned()))?;
+    let levels = quantize_and_build_pyramid(&peaks.peaks);
+    let level_count = u16::try_from(levels.len())
+        .map_err(|_| MediaError::InvalidData("peaks mipmap depth exceeds u16".to_owned()))?;
+    let header = PeaksHeader {
+        version: PEAKS_VERSION,
+        header_size: PEAKS_HEADER_SIZE,
+        step_ms: peaks.step_ms,
+        count,
+        level_count,
+        channels,
+        sample_rate,
+        path_hash,
+        file_size: fingerprint.map_or(0, |fp| fp.size),
+        mtime_ns: fingerprint.map_or(0, |fp| fp.mtime_ns),
+        dev: fingerprint.map_or(0, |fp| fp.dev),
+        ino: fingerprint.map_or(0, |fp| fp.ino),
+        total_samples,
     };
-    let json = serde_json::to_string(&envelope)
-        .map_err(|err| MediaError::Json(format!("failed to serialize peaks: {err}")))?;
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -222,18 +614,32 @@ fn save_peaks_cache_with_fingerprint(
     let mut temp_os = path.as_os_str().to_os_string();
     temp_os.push(format!(".tmp-{}-{sequence}", std::process::id()));
     let temp_path = PathBuf::from(temp_os);
+
+    let total_pairs: usize = levels.iter().map(Vec::len).sum();
+    let mut payload = Vec::with_capacity(total_pairs.saturating_mul(4));
+    for level in &levels {
+        for &(min_i16, max_i16) in level {
+            payload.extend_from_slice(&min_i16.to_le_bytes());
+            payload.extend_from_slice(&max_i16.to_le_bytes());
+        }
+    }
+
     let write_result = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&temp_path)?;
-        file.write_all(json.as_bytes())?;
+        file.write_all(&header.to_bytes())?;
+        file.write_all(&payload)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temp_path, path)?;
         #[cfg(unix)]
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Ok(directory) = std::fs::File::open(parent)
         {
-            let _ = directory.sync_all();
+            let parent = path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let Ok(directory) = std::fs::File::open(parent) {
+                let _ = directory.sync_all();
+            }
         }
         Ok(())
     })();
@@ -244,11 +650,10 @@ fn save_peaks_cache_with_fingerprint(
     Ok(())
 }
 
-/// Returns cached peaks when a valid cache for `(asset_id, source fingerprint, step_ms)` exists,
-/// otherwise computes them and best-effort writes the cache file.
+/// Returns cached peaks when a valid cache matching `(path_hash, source fingerprint, step_ms)`
+/// exists in the OS cache directory, otherwise computes them and atomically writes the cache file.
 ///
-/// Online status is checked before touching the cache, so a missing asset never returns stale
-/// peaks. Caches are shared safely between different asset ids pointing at the same source.
+/// Online status is checked before touching the cache, so a missing asset never returns stale peaks.
 pub fn load_or_compute_peaks(
     asset: &Asset,
     stream_index: u32,
@@ -268,29 +673,85 @@ pub fn load_or_compute_peaks_in(
     validate_step_ms(step_ms)?;
     let source_path = resolve_asset_file_in(asset, project_dir)
         .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-    let fingerprint = fingerprint_file(&source_path);
-    let cache_path = append_peaks_suffix(&source_path, stream_index);
-    if cache_path.is_file() {
-        match load_peaks_cache_envelope(&cache_path) {
-            Ok((mut cached, cached_fingerprint)) if cached.step_ms == step_ms => {
-                let fingerprint_matches = match (cached_fingerprint.as_ref(), fingerprint.as_ref())
-                {
-                    (Some(cached), Some(current)) => cached.same_content_identity(current),
-                    _ => false,
-                };
-                if fingerprint_matches {
-                    cached.asset_id = asset.id.clone();
-                    return Ok(cached);
+    let cache_dir = peaks_cache_dir();
+    load_or_compute_peaks_with_cache_dir(
+        asset,
+        &source_path,
+        cache_dir.as_deref(),
+        stream_index,
+        step_ms,
+    )
+}
+
+/// Cache-root-explicit variant useful for isolated tests and custom cache directories.
+pub fn load_or_compute_peaks_in_cache_dir(
+    asset: &Asset,
+    project_dir: Option<&Path>,
+    cache_dir: &Path,
+    stream_index: u32,
+    step_ms: u32,
+) -> Result<AudioPeaks, MediaError> {
+    ensure_online(asset)?;
+    validate_step_ms(step_ms)?;
+    let source_path = resolve_asset_file_in(asset, project_dir)
+        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    load_or_compute_peaks_with_cache_dir(
+        asset,
+        &source_path,
+        Some(cache_dir),
+        stream_index,
+        step_ms,
+    )
+}
+
+fn load_or_compute_peaks_with_cache_dir(
+    asset: &Asset,
+    source_path: &Path,
+    cache_dir: Option<&Path>,
+    stream_index: u32,
+    step_ms: u32,
+) -> Result<AudioPeaks, MediaError> {
+    let fingerprint = fingerprint_file(source_path);
+    let path_hash = peaks_path_hash(source_path);
+    let cache_path =
+        cache_dir.map(|dir| peaks_cache_path_in_cache_dir(dir, source_path, stream_index));
+
+    if let Some(cache_path) = cache_path.as_ref()
+        && cache_path.is_file()
+    {
+        match open_validated_peaks_file(cache_path) {
+            Ok((mut file, header))
+                if header.step_ms == step_ms
+                    && fingerprint
+                        .as_ref()
+                        .is_some_and(|fp| header.matches_source(path_hash, fp)) =>
+            {
+                match read_peaks_level_from_file(&mut file, &header, cache_path, 0) {
+                    Ok(peaks) => {
+                        let duration_us =
+                            duration_from_samples(header.total_samples, header.sample_rate);
+                        return Ok(AudioPeaks::new(
+                            asset.id.clone(),
+                            header.step_ms,
+                            duration_us,
+                            peaks,
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks payload; recomputing");
+                    }
                 }
+            }
+            Ok((_, header)) if header.step_ms != step_ms => {
                 tracing::warn!(
                     path = %cache_path.display(),
-                    "peaks cache source fingerprint is missing or stale; recomputing"
+                    "peaks cache step_ms mismatch; recomputing"
                 );
             }
             Ok(_) => {
                 tracing::warn!(
                     path = %cache_path.display(),
-                    "peaks cache does not match step_ms; recomputing"
+                    "peaks cache source fingerprint mismatch; recomputing"
                 );
             }
             Err(err) => {
@@ -298,11 +759,27 @@ pub fn load_or_compute_peaks_in(
             }
         }
     }
-    let peaks = compute_peaks_from_file(asset, &source_path, stream_index, step_ms)?;
-    if let Err(err) = save_peaks_cache_with_fingerprint(&cache_path, &peaks, fingerprint.as_ref()) {
+
+    let mut computed = compute_peaks_from_file(asset, source_path, stream_index, step_ms)?;
+    if let Some(cache_path) = cache_path.as_ref()
+        && let Err(err) = write_binary_peaks_file(
+            cache_path,
+            &computed.peaks,
+            path_hash,
+            fingerprint.as_ref(),
+            computed.channels,
+            computed.sample_rate,
+            computed.total_samples,
+        )
+    {
         tracing::warn!(path = %cache_path.display(), error = %err, "failed to write peaks cache");
     }
-    Ok(peaks)
+    // Quantize returned peaks so cold computation and warm binary-cache hits match bit-for-bit.
+    for peak in &mut computed.peaks.peaks {
+        peak.min = dequantize_peak_sample(quantize_peak_sample(peak.min));
+        peak.max = dequantize_peak_sample(quantize_peak_sample(peak.max));
+    }
+    Ok(computed.peaks)
 }
 
 /// Maximum concurrent background peaks worker threads.
@@ -364,11 +841,39 @@ pub fn spawn_peaks_generation_in(
     stream_index: u32,
     step_ms: u32,
 ) -> crossbeam_channel::Receiver<Result<AudioPeaks, MediaError>> {
+    spawn_peaks_generation_with_cache(asset, project_dir, None, stream_index, step_ms)
+}
+
+/// Cache-root-explicit variant of [`spawn_peaks_generation_in`] for isolated tests and sandboxes.
+pub fn spawn_peaks_generation_in_cache_dir(
+    asset: Asset,
+    project_dir: Option<PathBuf>,
+    cache_dir: PathBuf,
+    stream_index: u32,
+    step_ms: u32,
+) -> crossbeam_channel::Receiver<Result<AudioPeaks, MediaError>> {
+    spawn_peaks_generation_with_cache(asset, project_dir, Some(cache_dir), stream_index, step_ms)
+}
+
+fn spawn_peaks_generation_with_cache(
+    asset: Asset,
+    project_dir: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    stream_index: u32,
+    step_ms: u32,
+) -> crossbeam_channel::Receiver<Result<AudioPeaks, MediaError>> {
     let (sender, receiver) = crossbeam_channel::bounded(1);
     let error_sender = sender.clone();
     let job: PeaksJob = Box::new(move || {
-        let result = run_guarded_peaks_job(|| {
-            load_or_compute_peaks_in(&asset, project_dir.as_deref(), stream_index, step_ms)
+        let result = run_guarded_peaks_job(|| match cache_dir.as_deref() {
+            Some(dir) => load_or_compute_peaks_in_cache_dir(
+                &asset,
+                project_dir.as_deref(),
+                dir,
+                stream_index,
+                step_ms,
+            ),
+            None => load_or_compute_peaks_in(&asset, project_dir.as_deref(), stream_index, step_ms),
         });
         let _ = sender.send(result);
     });
@@ -424,6 +929,7 @@ fn block_boundary(block_index: u64, sample_rate: u32, step_ms: u32) -> u64 {
 }
 
 /// Samples per channel in one peak block for `sample_rate`/`step_ms` (rounded, minimum 1).
+#[must_use]
 pub fn block_samples(sample_rate: u32, step_ms: u32) -> u64 {
     block_boundary(1, sample_rate, step_ms)
 }
@@ -437,51 +943,34 @@ fn duration_from_samples(total_frames: u64, sample_rate: u32) -> TimeUs {
     TimeUs::try_from(frames * 1_000_000 / rate).unwrap_or(TimeUs::MAX)
 }
 
-fn append_peaks_suffix(file: &Path, stream_index: u32) -> PathBuf {
-    let mut os = file.as_os_str().to_os_string();
-    if stream_index == 0 {
-        os.push(".peaks");
-    } else {
-        os.push(format!(".s{stream_index}.peaks"));
-    }
-    PathBuf::from(os)
-}
-
-fn source_path_from_cache_path(cache_path: &Path) -> Option<PathBuf> {
-    let file_name = cache_path.file_name()?.to_str()?;
-    let base = file_name.strip_suffix(".peaks")?;
-    let resolve = |name: &str| match cache_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => PathBuf::from(name),
-    };
-    let base_path = resolve(base);
-    if base_path.is_file() {
-        return Some(base_path);
-    }
-    if let Some((prefix, stream)) = base.rsplit_once(".s")
-        && !prefix.is_empty()
-        && !stream.is_empty()
-        && stream.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        let stripped = resolve(prefix);
-        if stripped.is_file() || stripped.extension().is_some() {
-            return Some(stripped);
-        }
-    }
-    Some(base_path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        PeaksPool, append_peaks_suffix, block_boundary, block_samples, duration_from_samples,
-        run_guarded_peaks_job, source_path_from_cache_path,
+        PEAKS_HEADER_SIZE, PEAKS_MAGIC, PEAKS_VERSION, PeaksHeader, PeaksPool, block_boundary,
+        block_samples, dequantize_peak_sample, duration_from_samples, load_peaks_cache,
+        load_peaks_header, load_peaks_level, peaks_cache_path_in_cache_dir, peaks_path_hash,
+        quantize_peak_sample, run_guarded_peaks_job, save_peaks_cache,
+        select_peaks_level_for_viewport, write_binary_peaks_file,
     };
     use crate::contract::MediaError;
+    use kerframe_core::{AssetId, AudioPeak, AudioPeaks};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    fn temp_dir(name: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "kerframe-media-peaks-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
 
     #[test]
     fn computes_block_sizes_and_durations() {
@@ -493,24 +982,238 @@ mod tests {
     }
 
     #[test]
-    fn appends_stream_specific_cache_suffixes() {
-        let source = Path::new("/tmp/clip.wav");
+    fn quantizes_and_builds_mipmap_pyramid_in_binary_v1() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = temp_dir("mipmap")?;
+        let source_a = dir.join("clip.wav");
+        let source_b = dir.join("clip.s2");
+        let cache_a = peaks_cache_path_in_cache_dir(&dir, &source_a, 0);
+        let cache_b = peaks_cache_path_in_cache_dir(&dir, &source_b, 0);
+        let cache_s2 = peaks_cache_path_in_cache_dir(&dir, &source_a, 2);
+        assert_ne!(cache_a, cache_b);
+        assert_ne!(cache_a, cache_s2);
+        assert!(cache_s2.to_string_lossy().ends_with("-s2.peaks"));
+
+        let samples: Vec<AudioPeak> = vec![
+            AudioPeak {
+                min: -0.2,
+                max: 0.3,
+            },
+            AudioPeak {
+                min: -0.8,
+                max: 0.4,
+            },
+            AudioPeak {
+                min: -0.1,
+                max: 0.9,
+            },
+            AudioPeak {
+                min: -0.5,
+                max: 0.2,
+            },
+            AudioPeak { min: 0.0, max: 0.1 },
+        ];
+        let peaks = AudioPeaks::new(AssetId::from("a"), 10, 50_000, samples.clone());
+        let file_path = dir.join("test.peaks");
+        write_binary_peaks_file(
+            &file_path,
+            &peaks,
+            peaks_path_hash(&source_a),
+            None,
+            2,
+            48_000,
+            2400,
+        )?;
+
+        let header = load_peaks_header(&file_path)?;
+        assert_eq!(header.version, PEAKS_VERSION);
+        assert_eq!(header.header_size, PEAKS_HEADER_SIZE);
+        assert_eq!(header.count, 5);
+        // Counts across levels: 5 -> 3 -> 2 -> 1 (4 levels total)
+        assert_eq!(header.level_count, 4);
+        assert_eq!(header.channels, 2);
+        assert_eq!(header.sample_rate, 48_000);
+        assert_eq!(header.total_samples, 2400);
+
+        let raw = std::fs::read(&file_path)?;
+        assert_eq!(&raw[0..4], &PEAKS_MAGIC);
+        // Header (72) + (5 + 3 + 2 + 1) * 4 = 72 + 44 = 116 bytes
+        assert_eq!(raw.len(), 116);
+
+        let (_, lvl0) = load_peaks_level(&file_path, 0)?;
+        assert_eq!(lvl0.len(), 5);
+        for (got, expected) in lvl0.iter().zip(&samples) {
+            assert!((got.min - expected.min).abs() <= 1e-4);
+            assert!((got.max - expected.max).abs() <= 1e-4);
+        }
+
+        let (_, lvl_root) = load_peaks_level(&file_path, 3)?;
+        assert_eq!(lvl_root.len(), 1);
         assert_eq!(
-            append_peaks_suffix(source, 0),
-            std::path::PathBuf::from("/tmp/clip.wav.peaks")
+            quantize_peak_sample(lvl_root[0].min),
+            quantize_peak_sample(-0.8)
         );
         assert_eq!(
-            append_peaks_suffix(source, 2),
-            std::path::PathBuf::from("/tmp/clip.wav.s2.peaks")
+            quantize_peak_sample(lvl_root[0].max),
+            quantize_peak_sample(0.9)
         );
+
+        assert_eq!(select_peaks_level_for_viewport(5, 10), (0, 5));
+        assert_eq!(select_peaks_level_for_viewport(5, 3), (1, 3));
+        assert_eq!(select_peaks_level_for_viewport(5, 2), (2, 2));
+        assert_eq!(select_peaks_level_for_viewport(5, 1), (3, 1));
+        assert_eq!(select_peaks_level_for_viewport(0, 100), (0, 0));
+        assert_eq!(select_peaks_level_for_viewport(100, 0), (7, 1));
+
+        // Intermediate mipmap levels preserve min/max across odd tails (5 -> 3 -> 2 -> 1).
+        let (_, lvl1) = load_peaks_level(&file_path, 1)?;
+        assert_eq!(lvl1.len(), 3);
         assert_eq!(
-            source_path_from_cache_path(Path::new("/tmp/clip.wav.peaks")),
-            Some(std::path::PathBuf::from("/tmp/clip.wav"))
+            quantize_peak_sample(lvl1[0].min),
+            quantize_peak_sample(-0.8)
         );
+        assert_eq!(quantize_peak_sample(lvl1[0].max), quantize_peak_sample(0.4));
         assert_eq!(
-            source_path_from_cache_path(Path::new("/tmp/clip.wav.s12.peaks")),
-            Some(std::path::PathBuf::from("/tmp/clip.wav"))
+            quantize_peak_sample(lvl1[1].min),
+            quantize_peak_sample(-0.5)
         );
+        assert_eq!(quantize_peak_sample(lvl1[1].max), quantize_peak_sample(0.9));
+        assert_eq!(quantize_peak_sample(lvl1[2].min), quantize_peak_sample(0.0));
+        assert_eq!(quantize_peak_sample(lvl1[2].max), quantize_peak_sample(0.1));
+
+        let (_, lvl2) = load_peaks_level(&file_path, 2)?;
+        assert_eq!(lvl2.len(), 2);
+        assert_eq!(
+            quantize_peak_sample(lvl2[0].min),
+            quantize_peak_sample(-0.8)
+        );
+        assert_eq!(quantize_peak_sample(lvl2[0].max), quantize_peak_sample(0.9));
+        assert_eq!(quantize_peak_sample(lvl2[1].min), quantize_peak_sample(0.0));
+        assert_eq!(quantize_peak_sample(lvl2[1].max), quantize_peak_sample(0.1));
+
+        assert!(matches!(
+            load_peaks_level(&file_path, 4),
+            Err(MediaError::InvalidData(_))
+        ));
+
+        let loaded = load_peaks_cache(&file_path)?;
+        assert_eq!(loaded.step_ms, 10);
+        assert_eq!(loaded.duration_us, 50_000);
+        assert_eq!(loaded.peaks, lvl0);
+
+        // Non-step-aligned duration roundtrips cleanly via save_peaks_cache -> load_peaks_cache.
+        let unaligned_path = dir.join("unaligned.peaks");
+        let unaligned = AudioPeaks::new(AssetId::from("u"), 10, 43_210, samples);
+        save_peaks_cache(&unaligned_path, &unaligned)?;
+        let loaded_unaligned = load_peaks_cache(&unaligned_path)?;
+        assert_eq!(loaded_unaligned.duration_us, 43_210);
+
+        // Reject corrupt version, header_size, step_ms=0, level_count mismatch and trailing EOF bytes.
+        let mut bad_version = raw.clone();
+        bad_version[4..6].copy_from_slice(&2u16.to_le_bytes());
+        std::fs::write(&file_path, &bad_version)?;
+        assert!(matches!(
+            load_peaks_header(&file_path),
+            Err(MediaError::InvalidData(_))
+        ));
+
+        let mut bad_header_size = raw.clone();
+        bad_header_size[6..8].copy_from_slice(&64u16.to_le_bytes());
+        std::fs::write(&file_path, &bad_header_size)?;
+        assert!(matches!(
+            load_peaks_header(&file_path),
+            Err(MediaError::InvalidData(_))
+        ));
+
+        let mut bad_step = raw.clone();
+        bad_step[8..12].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&file_path, &bad_step)?;
+        assert!(matches!(
+            load_peaks_header(&file_path),
+            Err(MediaError::InvalidData(_))
+        ));
+
+        let mut bad_levels = raw.clone();
+        bad_levels[16..18].copy_from_slice(&99u16.to_le_bytes());
+        std::fs::write(&file_path, &bad_levels)?;
+        assert!(matches!(
+            load_peaks_header(&file_path),
+            Err(MediaError::InvalidData(_))
+        ));
+
+        let mut trailing_garbage = raw.clone();
+        trailing_garbage.extend_from_slice(b"junk");
+        std::fs::write(&file_path, &trailing_garbage)?;
+        assert!(matches!(
+            load_peaks_header(&file_path),
+            Err(MediaError::InvalidData(_))
+        ));
+
+        // Corrupt bytes / bad magic / truncated file are rejected without panic.
+        let mut bad_magic = raw.clone();
+        bad_magic[0] = b'X';
+        std::fs::write(&file_path, &bad_magic)?;
+        assert!(matches!(
+            load_peaks_header(&file_path),
+            Err(MediaError::InvalidData(_))
+        ));
+
+        std::fs::write(&file_path, &raw[..raw.len() - 4])?;
+        assert!(matches!(
+            load_peaks_level(&file_path, 0),
+            Err(MediaError::InvalidData(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn quantization_is_symmetric_and_clamps_out_of_range_and_non_finite() {
+        assert_eq!(quantize_peak_sample(0.0), 0);
+        assert_eq!(dequantize_peak_sample(0), 0.0);
+        assert_eq!(quantize_peak_sample(1.0), 32767);
+        assert_eq!(quantize_peak_sample(-1.0), -32767);
+        assert_eq!(quantize_peak_sample(f32::NAN), 0);
+        assert_eq!(quantize_peak_sample(2.5), 32767);
+        assert_eq!(quantize_peak_sample(-2.5), -32767);
+    }
+
+    #[test]
+    fn header_round_trips_negative_mtime() -> Result<(), MediaError> {
+        let header = PeaksHeader {
+            version: PEAKS_VERSION,
+            header_size: PEAKS_HEADER_SIZE,
+            step_ms: 10,
+            count: 0,
+            level_count: 0,
+            channels: 1,
+            sample_rate: 48_000,
+            path_hash: [1, 2, 3, 4, 5, 6, 7, 8],
+            file_size: 4096,
+            mtime_ns: -123_456,
+            dev: 9,
+            ino: 77,
+            total_samples: 0,
+        };
+        let bytes = header.to_bytes();
+        assert_eq!(PeaksHeader::from_bytes(&bytes)?, header);
+        Ok(())
+    }
+
+    #[test]
+    fn save_peaks_cache_writes_empty_and_non_empty_binary_v1()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("empty")?;
+        let file = dir.join("empty.peaks");
+        let empty = AudioPeaks::new(AssetId::from("e"), 20, 0, Vec::new());
+        save_peaks_cache(&file, &empty)?;
+        let loaded = load_peaks_cache(&file)?;
+        assert!(loaded.peaks.is_empty());
+        assert_eq!(loaded.step_ms, 20);
+        assert_eq!(std::fs::metadata(&file)?.len(), 72);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
@@ -534,40 +1237,6 @@ mod tests {
         );
         assert_eq!(previous, 11_025);
         assert_eq!(block_samples(44_100, 25), 1103);
-    }
-
-    #[test]
-    fn resolves_extensionless_source_paths_before_stream_suffix()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "kerframe-media-peaks-source-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos())
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        let dotted = dir.join("clip.s2");
-        std::fs::write(&dotted, b"x")?;
-        assert_eq!(
-            source_path_from_cache_path(&dir.join("clip.s2.peaks")),
-            Some(dotted.clone())
-        );
-        let plain = dir.join("clip");
-        std::fs::write(&plain, b"x")?;
-        assert_eq!(
-            source_path_from_cache_path(&dir.join("clip.s2.peaks")),
-            Some(dotted)
-        );
-        // When clip.s2 does not exist, stripping .s2 resolves the extensionless plain source.
-        std::fs::remove_file(dir.join("clip.s2"))?;
-        assert_eq!(
-            source_path_from_cache_path(&dir.join("clip.s2.peaks")),
-            Some(plain)
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
     }
 
     #[test]
@@ -609,6 +1278,7 @@ mod tests {
         }
         assert!(active.load(Ordering::SeqCst) <= 2);
         assert!(max_active.load(Ordering::SeqCst) <= 2);
+        let _ = Path::new(".");
         Ok(())
     }
 }

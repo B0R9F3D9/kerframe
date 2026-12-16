@@ -1,9 +1,8 @@
 //! Public edit command model (`EditCommand`, `PropertyChange`, `AnimatedProperty`,
 //! `Transaction`, `EditSource`, `TrimEdge`) and the command dispatcher.
 //!
-//! Public commands are strictly typed, serializable and always produce deterministic inverse
-//! operations. Internal undo operations (`UndoOp`) are kept private so helpers such as asset
-//! restoration or clip snapshot replacement never leak into the MCP/JSON command schema.
+//! Public commands are strictly typed and serializable; `ProjectEngine` maintains
+//! structurally-shared project snapshots for atomic `Undo/Redo`.
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -19,8 +18,6 @@ mod asset_track;
 mod clip;
 mod keyframe;
 mod property;
-
-pub(crate) use clip::apply_replace_clip;
 
 /// Origin of a transaction, shown in history as `[UI]` / `[MCP]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -136,10 +133,10 @@ pub enum PropertyChange {
         param: EffectParam,
         value: f32,
     },
-    EffectLutPath {
+    EffectLutAssetId {
         clip_id: ClipId,
         effect_id: EffectId,
-        path: Option<String>,
+        asset_id: Option<AssetId>,
     },
     EffectKeyColor {
         clip_id: ClipId,
@@ -204,7 +201,7 @@ impl PropertyChange {
             | Self::LayerBorderColor { clip_id, .. }
             | Self::EffectEnabled { clip_id, .. }
             | Self::EffectParam { clip_id, .. }
-            | Self::EffectLutPath { clip_id, .. }
+            | Self::EffectLutAssetId { clip_id, .. }
             | Self::EffectKeyColor { clip_id, .. }
             | Self::AudioVolume { clip_id, .. }
             | Self::AudioPan { clip_id, .. }
@@ -315,19 +312,11 @@ impl RetiredIds {
     }
 }
 
-/// Internal inverse operation. Never serialized to MCP or accepted from public commands.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum UndoOp {
-    Command(EditCommand),
-    RestoreAsset(Asset),
-    ReplaceClip { track_id: TrackId, clip: Box<Clip> },
-}
-
 pub(crate) fn apply_command(
     project: &mut crate::model::Project,
     command: &EditCommand,
     retired: &RetiredIds,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     match command {
         EditCommand::AddAsset { asset } => asset_track::apply_add_asset(project, asset),
         EditCommand::RemoveAsset { asset_id } => asset_track::apply_remove_asset(project, asset_id),
@@ -392,20 +381,6 @@ pub(crate) fn apply_command(
         EditCommand::ImportSubtitles { track_id, clips } => {
             clip::apply_import_subtitles(project, track_id, clips)
         }
-    }
-}
-
-pub(crate) fn apply_undo_op(
-    project: &mut crate::model::Project,
-    op: &UndoOp,
-) -> Result<(), CoreError> {
-    match op {
-        UndoOp::Command(command) => {
-            let _ = apply_command(project, command, &RetiredIds::default())?;
-            Ok(())
-        }
-        UndoOp::RestoreAsset(asset) => asset_track::apply_restore_asset(project, asset),
-        UndoOp::ReplaceClip { track_id, clip } => apply_replace_clip(project, track_id, clip),
     }
 }
 

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::geometry::{Animated, Rgba, finite_in_range};
-use crate::ids::EffectId;
+use crate::ids::{AssetId, EffectId};
 use crate::time::TimeUs;
 
 /// Parameters that can be changed on an existing effect.
@@ -23,6 +23,10 @@ pub enum EffectParam {
     Contrast,
     Saturation,
     Temperature,
+    Tint,
+    Lift,
+    Gamma,
+    Gain,
     Similarity,
     Smoothness,
     Spill,
@@ -55,8 +59,16 @@ pub enum EffectKind {
         saturation: Animated<f32>,
         #[serde(default = "static_zero")]
         temperature: Animated<f32>,
+        #[serde(default = "static_zero")]
+        tint: Animated<f32>,
+        #[serde(default = "static_zero")]
+        lift: Animated<f32>,
+        #[serde(default = "static_one")]
+        gamma: Animated<f32>,
+        #[serde(default = "static_one")]
+        gain: Animated<f32>,
         #[serde(default)]
-        lut_path: Option<String>,
+        lut_asset_id: Option<AssetId>,
     },
     ChromaKey {
         #[serde(default = "default_key_color")]
@@ -96,6 +108,22 @@ fn default_key_color() -> Rgba {
 }
 
 impl EffectKind {
+    /// Creates a `ColorGrade` effect with neutral default parameters.
+    #[must_use]
+    pub fn color_grade() -> Self {
+        Self::ColorGrade {
+            exposure: static_zero(),
+            contrast: static_one(),
+            saturation: static_one(),
+            temperature: static_zero(),
+            tint: static_zero(),
+            lift: static_zero(),
+            gamma: static_one(),
+            gain: static_one(),
+            lut_asset_id: None,
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::DualKawaseBlur { .. } => "dual_kawase_blur",
@@ -122,6 +150,10 @@ impl EffectKind {
                         | EffectParam::Contrast
                         | EffectParam::Saturation
                         | EffectParam::Temperature
+                        | EffectParam::Tint
+                        | EffectParam::Lift
+                        | EffectParam::Gamma
+                        | EffectParam::Gain
                 )
                 | (
                     Self::ChromaKey { .. },
@@ -142,6 +174,10 @@ impl EffectKind {
             (Self::ColorGrade { contrast, .. }, EffectParam::Contrast) => Ok(contrast),
             (Self::ColorGrade { saturation, .. }, EffectParam::Saturation) => Ok(saturation),
             (Self::ColorGrade { temperature, .. }, EffectParam::Temperature) => Ok(temperature),
+            (Self::ColorGrade { tint, .. }, EffectParam::Tint) => Ok(tint),
+            (Self::ColorGrade { lift, .. }, EffectParam::Lift) => Ok(lift),
+            (Self::ColorGrade { gamma, .. }, EffectParam::Gamma) => Ok(gamma),
+            (Self::ColorGrade { gain, .. }, EffectParam::Gain) => Ok(gain),
             (Self::ChromaKey { similarity, .. }, EffectParam::Similarity) => Ok(similarity),
             (Self::ChromaKey { smoothness, .. }, EffectParam::Smoothness) => Ok(smoothness),
             (Self::ChromaKey { spill, .. }, EffectParam::Spill) => Ok(spill),
@@ -163,6 +199,10 @@ impl EffectKind {
             (Self::ColorGrade { contrast, .. }, EffectParam::Contrast) => Ok(contrast),
             (Self::ColorGrade { saturation, .. }, EffectParam::Saturation) => Ok(saturation),
             (Self::ColorGrade { temperature, .. }, EffectParam::Temperature) => Ok(temperature),
+            (Self::ColorGrade { tint, .. }, EffectParam::Tint) => Ok(tint),
+            (Self::ColorGrade { lift, .. }, EffectParam::Lift) => Ok(lift),
+            (Self::ColorGrade { gamma, .. }, EffectParam::Gamma) => Ok(gamma),
+            (Self::ColorGrade { gain, .. }, EffectParam::Gain) => Ok(gain),
             (Self::ChromaKey { similarity, .. }, EffectParam::Similarity) => Ok(similarity),
             (Self::ChromaKey { smoothness, .. }, EffectParam::Smoothness) => Ok(smoothness),
             (Self::ChromaKey { spill, .. }, EffectParam::Spill) => Ok(spill),
@@ -192,12 +232,20 @@ impl EffectKind {
                 contrast,
                 saturation,
                 temperature,
+                tint,
+                lift,
+                gamma,
+                gain,
                 ..
             } => {
                 transform(exposure);
                 transform(contrast);
                 transform(saturation);
                 transform(temperature);
+                transform(tint);
+                transform(lift);
+                transform(gamma);
+                transform(gain);
             }
             Self::ChromaKey {
                 similarity,
@@ -243,12 +291,20 @@ impl EffectKind {
                 contrast,
                 saturation,
                 temperature,
+                tint,
+                lift,
+                gamma,
+                gain,
                 ..
             } => {
                 clamp(exposure, -10.0, 10.0);
                 clamp(contrast, 0.0, 4.0);
                 clamp(saturation, 0.0, 4.0);
                 clamp(temperature, -1.0, 1.0);
+                clamp(tint, -1.0, 1.0);
+                clamp(lift, -1.0, 1.0);
+                clamp(gamma, 0.1, 4.0);
+                clamp(gain, 0.0, 4.0);
             }
             Self::ChromaKey {
                 similarity,
@@ -294,13 +350,17 @@ impl EffectKind {
                 contrast,
                 saturation,
                 temperature,
-                lut_path,
+                tint,
+                lift,
+                gamma,
+                gain,
+                lut_asset_id,
             } => {
-                if let Some(path) = lut_path
-                    && path.trim().is_empty()
+                if let Some(asset_id) = lut_asset_id
+                    && asset_id.as_str().trim().is_empty()
                 {
                     return Err(CoreError::validation(
-                        "color_grade lut_path must not be empty or whitespace",
+                        "color_grade lut_asset_id must not be empty",
                     ));
                 }
                 exposure.validate_with(duration_us, |value| {
@@ -314,6 +374,18 @@ impl EffectKind {
                 })?;
                 temperature.validate_with(duration_us, |value| {
                     finite_in_range(*value, -1.0, 1.0, "temperature")
+                })?;
+                tint.validate_with(duration_us, |value| {
+                    finite_in_range(*value, -1.0, 1.0, "tint")
+                })?;
+                lift.validate_with(duration_us, |value| {
+                    finite_in_range(*value, -1.0, 1.0, "lift")
+                })?;
+                gamma.validate_with(duration_us, |value| {
+                    finite_in_range(*value, 0.1, 4.0, "gamma")
+                })?;
+                gain.validate_with(duration_us, |value| {
+                    finite_in_range(*value, 0.0, 4.0, "gain")
                 })?;
             }
             Self::ChromaKey {

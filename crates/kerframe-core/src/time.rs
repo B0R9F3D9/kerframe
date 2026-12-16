@@ -61,7 +61,7 @@ impl Rational {
         clamp_i64(num.div_euclid(den))
     }
 
-    /// Start timestamp of a frame, rounded to the nearest microsecond.
+    /// Start timestamp of a frame, rounded to the nearest microsecond (half-to-even).
     pub fn frame_to_us_round(&self, frame: i64) -> TimeUs {
         if self.den <= 0 || self.num <= 0 {
             return 0;
@@ -70,7 +70,7 @@ impl Rational {
             .saturating_mul(1_000_000)
             .saturating_mul(i128::from(self.den));
         let den = i128::from(self.num);
-        clamp_i64(round_div_i128(num, den))
+        clamp_i64(round_i128(num, den))
     }
 
     /// Number of frames needed to cover `duration_us` (ceiling, at least 1 for positive durations).
@@ -91,7 +91,7 @@ impl Rational {
         }
         let num = i128::from(duration_us) * i128::from(self.num);
         let den = i128::from(self.den) * 1_000_000;
-        let frames = round_div_i128(num, den);
+        let frames = round_i128(num, den);
         if frames <= 0 && duration_us > 0 {
             1
         } else {
@@ -104,13 +104,48 @@ fn clamp_i64(value: i128) -> i64 {
     value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
-fn round_div_i128(num: i128, den: i128) -> i128 {
-    debug_assert!(den > 0);
-    if num >= 0 {
-        num.saturating_add(den / 2) / den
-    } else {
-        num.saturating_sub(den / 2) / den
+/// Deterministic rational division rounded to the nearest integer (half-to-even).
+///
+/// Returns `0` when `den == 0`.
+#[must_use]
+pub fn round_i128(num: i128, den: i128) -> i128 {
+    if den == 0 {
+        return 0;
     }
+    let (num, den) = if den < 0 {
+        (num.saturating_neg(), den.saturating_neg())
+    } else {
+        (num, den)
+    };
+    let q = num / den;
+    let rem = num % den;
+    if rem == 0 {
+        return q;
+    }
+    let rem_abs = rem.unsigned_abs();
+    let den_abs = den.unsigned_abs();
+    let doubled = rem_abs.saturating_mul(2);
+    let round_away = doubled > den_abs || (doubled == den_abs && (q & 1) != 0);
+    if round_away {
+        if num >= 0 {
+            q.saturating_add(1)
+        } else {
+            q.saturating_sub(1)
+        }
+    } else {
+        q
+    }
+}
+
+/// Converts a microsecond timestamp to an absolute audio sample index at `sample_rate`
+/// using deterministic half-to-even rounding (`round_i128`).
+#[must_use]
+pub fn us_to_sample(time_us: TimeUs, sample_rate: u32) -> i64 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let num = i128::from(time_us).saturating_mul(i128::from(sample_rate));
+    clamp_i64(round_i128(num, 1_000_000))
 }
 
 /// Deterministic rounding of `time_us * speed` to microseconds.

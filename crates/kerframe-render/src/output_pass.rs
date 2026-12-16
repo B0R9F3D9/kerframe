@@ -183,12 +183,6 @@ impl OutputPassCache {
                     binding: 2,
                     resource: slot.output_buffer.as_entire_binding(),
                 },
-                // 64-bit pair view of the same output buffer for 10-bit Y rows; writes are
-                // restricted to the Y plane [0, 2*pixels) while binding 2 writes U/V above it.
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: slot.output_buffer.as_entire_binding(),
-                },
             ],
         });
         slot.bind_group = Some((work_view.clone(), bind_group.clone()));
@@ -225,6 +219,10 @@ pub(crate) enum OutputFormat {
     Rgba8,
     /// 8-bit limited-range NV12 (dense semi-planar bytes).
     Nv12,
+    /// 10-bit limited-range semi-planar P010LE (`sample << 6` dense bytes).
+    P010le,
+    /// 8-bit limited-range planar YUV420 (`yuv420p` dense bytes).
+    Yuv420p,
     /// 10-bit limited-range planar YUV420 (`yuv420p10le` dense bytes).
     Planar10,
 }
@@ -251,7 +249,7 @@ impl OutputRange {
     /// Returns `[luma_offset, luma_range, chroma_center, chroma_range]`,
     /// `[chroma_clamp_min, chroma_clamp_max, 0, 0]` for `format`.
     pub(crate) fn params(self, format: OutputFormat) -> ([f32; 4], [f32; 4]) {
-        let ten_bit = format == OutputFormat::Planar10;
+        let ten_bit = matches!(format, OutputFormat::P010le | OutputFormat::Planar10);
         match (self, ten_bit) {
             (Self::Limited, false) => ([16.0, 219.0, 128.0, 224.0], [16.0, 240.0, 0.0, 0.0]),
             (Self::Limited, true) => ([64.0, 876.0, 512.0, 896.0], [64.0, 960.0, 0.0, 0.0]),
@@ -262,17 +260,25 @@ impl OutputRange {
 }
 
 impl OutputFormat {
-    /// Even YUV widths that are 2 mod 4 need the atomic fallback (row bytes are not 4-aligned).
+    /// Returns whether `width` requires the atomic fallback because row words are not 4-byte aligned.
     fn uses_atomic_fallback(self, width: u32) -> bool {
-        matches!(self, Self::Nv12 | Self::Planar10) && !width.is_multiple_of(4)
+        match self {
+            Self::Rgba8 => false,
+            Self::Yuv420p => !width.is_multiple_of(8),
+            Self::Nv12 | Self::P010le | Self::Planar10 => !width.is_multiple_of(4),
+        }
     }
 
     fn pipeline(self, gpu: &GpuResources, width: u32) -> &wgpu::ComputePipeline {
         match (self, self.uses_atomic_fallback(width)) {
             (Self::Rgba8, _) => &gpu.output_rgba8_pipeline,
             (Self::Nv12, false) => &gpu.output_nv12_pipeline,
+            (Self::P010le, false) => &gpu.output_p010le_pipeline,
+            (Self::Yuv420p, false) => &gpu.output_yuv420p_pipeline,
             (Self::Planar10, false) => &gpu.output_planar10_pipeline,
             (Self::Nv12, true) => &gpu.output_nv12_atomic_pipeline,
+            (Self::P010le, true) => &gpu.output_p010le_atomic_pipeline,
+            (Self::Yuv420p, true) => &gpu.output_yuv420p_atomic_pipeline,
             (Self::Planar10, true) => &gpu.output_planar10_atomic_pipeline,
         }
     }
@@ -283,8 +289,10 @@ impl OutputFormat {
                 "render dimensions must be positive, got {width}x{height}"
             )));
         }
-        if matches!(self, Self::Nv12 | Self::Planar10)
-            && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
+        if matches!(
+            self,
+            Self::Nv12 | Self::P010le | Self::Yuv420p | Self::Planar10
+        ) && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
         {
             return Err(RenderError::OddDimensions { width, height });
         }
@@ -302,12 +310,12 @@ impl OutputFormat {
             Self::Rgba8 => pixels
                 .checked_mul(4)
                 .ok_or_else(|| RenderError::InvalidConfig("RGBA8 frame size overflow".to_owned())),
-            // NV12: W*H luma bytes + W*H/2 interleaved chroma bytes.
-            Self::Nv12 => pixels
+            // NV12 / YUV420P: 1.5 bytes per pixel.
+            Self::Nv12 | Self::Yuv420p => pixels
                 .checked_add(pixels / 2)
-                .ok_or_else(|| RenderError::InvalidConfig("NV12 frame size overflow".to_owned())),
-            // YUV420P10: 1.5 samples/pixel * 2 bytes/sample = 3 bytes per pixel.
-            Self::Planar10 => pixels
+                .ok_or_else(|| RenderError::InvalidConfig("YUV8 frame size overflow".to_owned())),
+            // P010LE / YUV420P10LE: 1.5 samples/pixel * 2 bytes/sample = 3 bytes per pixel.
+            Self::P010le | Self::Planar10 => pixels
                 .checked_mul(3)
                 .ok_or_else(|| RenderError::InvalidConfig("Y10 frame size overflow".to_owned())),
         }
@@ -319,11 +327,19 @@ impl OutputFormat {
                 width.div_ceil(RGBA8_WORKGROUP_X),
                 height.div_ceil(RGBA8_WORKGROUP_Y),
             ),
-            Self::Nv12 | Self::Planar10 if self.uses_atomic_fallback(width) => (
-                (width / 2).div_ceil(ATOMIC_WORKGROUP),
-                (height / 2).div_ceil(ATOMIC_WORKGROUP),
+            Self::Nv12 | Self::P010le | Self::Yuv420p | Self::Planar10
+                if self.uses_atomic_fallback(width) =>
+            {
+                (
+                    (width / 2).div_ceil(ATOMIC_WORKGROUP),
+                    (height / 2).div_ceil(ATOMIC_WORKGROUP),
+                )
+            }
+            Self::Yuv420p => (
+                (width / 8).div_ceil(YUV_WORKGROUP_X),
+                (height / 2).div_ceil(YUV_WORKGROUP_Y),
             ),
-            Self::Nv12 | Self::Planar10 => (
+            Self::Nv12 | Self::P010le | Self::Planar10 => (
                 (width / 4).div_ceil(YUV_WORKGROUP_X),
                 (height / 2).div_ceil(YUV_WORKGROUP_Y),
             ),
@@ -344,15 +360,6 @@ pub(crate) fn align_up_4(bytes: u64) -> Result<u64, RenderError> {
         .checked_add(3)
         .map(|value| value / 4 * 4)
         .ok_or_else(|| RenderError::Readback("output frame byte size overflow".to_owned()))
-}
-
-/// Rounds a byte size up to 8 bytes so `binding(3)` (`array<vec2<u32>>`) always binds a buffer
-/// whose size is a multiple of the 8-byte element stride.
-pub(crate) fn align_up_8(bytes: u64) -> Result<u64, RenderError> {
-    bytes
-        .checked_add(7)
-        .map(|value| value / 8 * 8)
-        .ok_or_else(|| RenderError::Readback("output buffer size overflow".to_owned()))
 }
 
 /// A staging buffer recorded for GPU-to-host copy and returned ready for mapping.
@@ -456,21 +463,19 @@ impl PendingReadback {
         }
     }
 
-    /// Completes readback, returning the exact frame bytes (truncated from the 4-byte-aligned
-    /// copy) and recycling the staging buffer into `pool`.
-    ///
-    /// A non-blocking poll is attempted first; if the async queue has already completed this
-    /// frame the callback is collected without blocking. Otherwise the wait is scoped to this
-    /// frame's submission with bounded timeouts.
-    pub(crate) fn finish(
+    /// Completes readback and invokes `read` directly on the mapped staging bytes before unmapping
+    /// and recycling the staging buffer into `pool` (zero intermediate `Vec<u8>` copy on export).
+    pub(crate) fn finish_with<R, F>(
         mut self,
         device: &wgpu::Device,
         pool: &StagingPool,
         output_cache: &OutputPassCache,
-    ) -> Result<Vec<u8>, RenderError> {
+        read: F,
+    ) -> Result<R, RenderError>
+    where
+        F: FnOnce(&[u8]) -> Result<R, RenderError>,
+    {
         if self.map_result.is_none() {
-            // Ignore a non-blocking poll error here; the submission-scoped Wait below reports
-            // the detailed failure if the readback cannot complete.
             let _ = device.poll(wgpu::PollType::Poll);
             self.collect_callback_nonblocking();
         }
@@ -498,33 +503,31 @@ impl PendingReadback {
             }
         }
 
-        let copy_result = {
+        let callback_result = {
             let Some(buffer) = self.buffer.as_ref() else {
                 return Err(RenderError::Readback(
                     "staging buffer was already released".to_owned(),
                 ));
             };
             let view = buffer.slice(..).get_mapped_range();
-            view.get(..self.exact_bytes).map(<[u8]>::to_vec)
+            match view.get(..self.exact_bytes) {
+                Some(bytes) => read(bytes),
+                None => Err(RenderError::Readback(format!(
+                    "mapped staging buffer is shorter than {} bytes",
+                    self.exact_bytes
+                ))),
+            }
         };
         if let Some(buffer) = self.buffer.as_mut() {
             buffer.unmap();
         }
-        match copy_result {
-            Some(bytes) => {
-                if let Some(buffer) = self.buffer.take() {
-                    pool.release(buffer, self.capacity);
-                }
-                if let Some(slot) = self.output_slot.take() {
-                    output_cache.release_slot(slot);
-                }
-                Ok(bytes)
-            }
-            None => Err(RenderError::Readback(format!(
-                "mapped staging buffer is shorter than {} bytes",
-                self.exact_bytes
-            ))),
+        if let Some(buffer) = self.buffer.take() {
+            pool.release(buffer, self.capacity);
         }
+        if let Some(slot) = self.output_slot.take() {
+            output_cache.release_slot(slot);
+        }
+        callback_result
     }
 }
 
@@ -543,11 +546,116 @@ pub(crate) fn check_poll_result(
     }
 }
 
-/// Encodes the unified output compute pass for `format` into `encoder`.
-///
-/// Returns the staging buffer pending readback; the caller must submit the command encoder,
-/// call [`PendingReadback::arm`] with the resulting submission index, and later call
-/// [`PendingReadback::finish`].
+fn build_output_params(
+    width: u32,
+    height: u32,
+    format: OutputFormat,
+    range: OutputRange,
+    plane1_base_words: u32,
+    plane2_base_words: u32,
+) -> OutputParams {
+    let (range_row, chroma_clamp_row) = range.params(format);
+    let (w_prev, w_center) = chroma_weights(CHROMA_OFFSET_X);
+    let dither_bias = 0.5 * DITHER_SCALE;
+    OutputParams {
+        row0: [
+            range_row[0],
+            range_row[1],
+            range_row[0] + range_row[1],
+            range_row[0] - dither_bias,
+        ],
+        row1: [
+            DITHER_SCALE,
+            chroma_clamp_row[0],
+            chroma_clamp_row[1],
+            range_row[2] - dither_bias,
+        ],
+        row2: [
+            0.5 * range_row[3] / 1.8556,
+            0.5 * range_row[3] / 1.5748,
+            w_prev,
+            w_center,
+        ],
+        row3: [width, height, plane1_base_words, plane2_base_words],
+    }
+}
+
+/// Target surface format for Tier-1 direct `texture_storage_2d` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceOutputFormat {
+    Nv12,
+    P010,
+}
+
+/// Encodes a Tier-1 direct HW storage-texture pass (`R8Unorm+Rg8Unorm` or `R16Unorm+Rg16Unorm`).
+pub(crate) fn encode_output_to_surface(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    gpu: &GpuResources,
+    work_view: &wgpu::TextureView,
+    plane_y: &wgpu::TextureView,
+    plane_uv: &wgpu::TextureView,
+    width: u32,
+    height: u32,
+    surface_format: SurfaceOutputFormat,
+    range: OutputRange,
+    keep: &mut KeepAlive,
+) -> Result<(), RenderError> {
+    let (output_format, pipeline_pair) = match surface_format {
+        SurfaceOutputFormat::Nv12 => (OutputFormat::Nv12, gpu.output_surface_nv12.as_ref()),
+        SurfaceOutputFormat::P010 => (OutputFormat::P010le, gpu.output_surface_p010.as_ref()),
+    };
+    let Some(surface_gpu) = pipeline_pair else {
+        return Err(RenderError::InvalidConfig(format!(
+            "{surface_format:?} Tier-1 texture_storage_2d is unsupported by this GPU adapter"
+        )));
+    };
+    output_format.validate_dimensions(width, height)?;
+    let params = build_output_params(width, height, output_format, range, 0, 0);
+    let params_buf =
+        crate::gpu::uniform_buffer(device, queue, "kerframe-output-surface-params", &params);
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("kerframe-output-surface-bind-group"),
+        layout: &surface_gpu.layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(work_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(plane_y),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(plane_uv),
+            },
+        ],
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("kerframe-output-surface-pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&surface_gpu.pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(
+            (width / 2).div_ceil(YUV_WORKGROUP_X),
+            (height / 2).div_ceil(YUV_WORKGROUP_Y),
+            1,
+        );
+    }
+    keep.store_buffer(params_buf);
+    keep.store_bind_group(bind_group);
+    Ok(())
+}
+
+/// Encodes the unified Tier-3 dense output compute pass for `format` into `encoder`.
 pub(crate) fn encode_output(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -568,9 +676,7 @@ pub(crate) fn encode_output(
             "frame byte size {exact_bytes} exceeds the dense output indexing limit"
         )));
     }
-    // `binding(3)` is `array<vec2<u32>>` (8-byte element stride), so allocate an 8-byte-aligned
-    // buffer (including a 4-byte 1x1 RGBA8 frame); copy/clear sizes still use `aligned_bytes`.
-    let buffer_bytes = align_up_8(aligned_bytes)?.max(8);
+    let buffer_bytes = aligned_bytes.max(4);
     let limits = device.limits();
     if buffer_bytes > limits.max_buffer_size {
         return Err(RenderError::InvalidConfig(format!(
@@ -586,11 +692,6 @@ pub(crate) fn encode_output(
     }
 
     let atomic_fallback = format.uses_atomic_fallback(width);
-    // Build all fallible parameter math before checking out pool resources, so an early error
-    // never strands a staging/output slot.
-    let (range_row, chroma_clamp_row) = range.params(format);
-    let (w_prev, w_center) = chroma_weights(CHROMA_OFFSET_X);
-    let dither_bias = 0.5 * DITHER_SCALE;
     let pixels = u64::from(width) * u64::from(height);
     let word_index = |value: u64| -> Result<u32, RenderError> {
         u32::try_from(value).map_err(|_| {
@@ -599,39 +700,28 @@ pub(crate) fn encode_output(
             )
         })
     };
-    // Only the active format's plane bases are populated; per-row strides are derived in the
-    // YUV shaders as `width / 4u` (u32 words for NV12, vec2<u32> pairs for 10-bit Y), and the
-    // atomic fallback addresses rows by byte offset so it leaves both bases zero.
     let (plane1_base_words, plane2_base_words) = match format {
         OutputFormat::Rgba8 => (0, 0),
-        OutputFormat::Nv12 | OutputFormat::Planar10 if atomic_fallback => (0, 0),
+        _ if atomic_fallback => (0, 0),
         OutputFormat::Nv12 => (word_index(pixels / 4)?, 0),
+        OutputFormat::P010le => (word_index(pixels / 2)?, 0),
+        OutputFormat::Yuv420p => (
+            word_index(pixels / 4)?,
+            word_index((pixels + pixels / 4) / 4)?,
+        ),
         OutputFormat::Planar10 => (
             word_index((2 * pixels) / 4)?,
             word_index((2 * pixels + pixels / 2) / 4)?,
         ),
     };
-    let params = OutputParams {
-        row0: [
-            range_row[0],
-            range_row[1],
-            range_row[0] + range_row[1],
-            range_row[0] - dither_bias,
-        ],
-        row1: [
-            DITHER_SCALE,
-            chroma_clamp_row[0],
-            chroma_clamp_row[1],
-            range_row[2] - dither_bias,
-        ],
-        row2: [
-            0.5 * range_row[3] / 1.8556,
-            0.5 * range_row[3] / 1.5748,
-            w_prev,
-            w_center,
-        ],
-        row3: [width, height, plane1_base_words, plane2_base_words],
-    };
+    let params = build_output_params(
+        width,
+        height,
+        format,
+        range,
+        plane1_base_words,
+        plane2_base_words,
+    );
     let (staging_buffer, staging_capacity) =
         gpu.staging_pool
             .acquire(device, aligned_bytes, "kerframe-readback-staging")?;
@@ -718,6 +808,43 @@ pub(crate) fn unpack_planar10_le(
     Ok((y, u, v))
 }
 
+/// Splits dense `p010le` little-endian bytes (`(width*height) + (width*height/2)` `u16`s) into
+/// `Y` and interleaved `UV` `u16` planes, validating MSB alignment (`sample & 0x3F == 0`).
+pub(crate) fn unpack_p010le(
+    bytes: &[u8],
+    pixels: usize,
+) -> Result<(Vec<u16>, Vec<u16>), RenderError> {
+    let chroma_samples = pixels / 2;
+    let expected = pixels
+        .checked_mul(3)
+        .ok_or_else(|| RenderError::Readback("P010LE frame size overflow".to_owned()))?;
+    if bytes.len() != expected {
+        return Err(RenderError::Readback(format!(
+            "dense p010le frame returned {} bytes, expected {expected}",
+            bytes.len()
+        )));
+    }
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(RenderError::Readback(
+            "dense p010le frame has an odd byte length".to_owned(),
+        ));
+    }
+    let mut words = Vec::with_capacity(pixels + chroma_samples);
+    for chunk in chunks {
+        words.push(u16::from_le_bytes(*chunk));
+    }
+    let y = words
+        .get(..pixels)
+        .ok_or_else(|| RenderError::Readback("P010LE Y plane out of bounds".to_owned()))?
+        .to_vec();
+    let uv = words
+        .get(pixels..pixels + chroma_samples)
+        .ok_or_else(|| RenderError::Readback("P010LE UV plane out of bounds".to_owned()))?
+        .to_vec();
+    Ok((y, uv))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,6 +876,11 @@ mod tests {
         assert!(!OutputFormat::Rgba8.uses_atomic_fallback(322));
         assert!(!OutputFormat::Nv12.uses_atomic_fallback(320));
         assert!(OutputFormat::Nv12.uses_atomic_fallback(322));
+        assert!(!OutputFormat::P010le.uses_atomic_fallback(320));
+        assert!(OutputFormat::P010le.uses_atomic_fallback(322));
+        assert!(!OutputFormat::Yuv420p.uses_atomic_fallback(320));
+        assert!(OutputFormat::Yuv420p.uses_atomic_fallback(324));
+        assert!(OutputFormat::Yuv420p.uses_atomic_fallback(322));
         assert!(!OutputFormat::Planar10.uses_atomic_fallback(3840));
         assert!(OutputFormat::Planar10.uses_atomic_fallback(322));
         let (limited, clamp) = OutputRange::Limited.params(OutputFormat::Nv12);
@@ -757,6 +889,8 @@ mod tests {
         let (full, clamp) = OutputRange::Full.params(OutputFormat::Planar10);
         assert_eq!(full, [0.0, 1023.0, 512.0, 1023.0]);
         assert_eq!(clamp, [0.0, 1023.0, 0.0, 0.0]);
+        let (p010_lim, _) = OutputRange::Limited.params(OutputFormat::P010le);
+        assert_eq!(p010_lim, [64.0, 876.0, 512.0, 896.0]);
     }
 
     #[test]
@@ -778,10 +912,14 @@ mod tests {
     fn wide_workgroup_grids_match_store_layouts() {
         assert_eq!(OutputFormat::Rgba8.workgroups(320, 180), (10, 45));
         assert_eq!(OutputFormat::Nv12.workgroups(320, 180), (5, 23));
+        assert_eq!(OutputFormat::Yuv420p.workgroups(320, 180), (3, 23));
+        assert_eq!(OutputFormat::P010le.workgroups(320, 180), (5, 23));
         assert_eq!(OutputFormat::Planar10.workgroups(320, 180), (5, 23));
         // Aligned width not multiple of the 64-pixel workgroup: tail workgroup is partial.
         assert_eq!(OutputFormat::Nv12.workgroups(324, 182), (6, 23));
         assert_eq!(OutputFormat::Planar10.workgroups(324, 182), (6, 23));
+        // Yuv420p falls back to 8x8 atomics for width % 8 != 0.
+        assert_eq!(OutputFormat::Yuv420p.workgroups(324, 182), (21, 12));
         // RGBA8 accepts odd dimensions and uses 32x4 workgroups.
         assert_eq!(OutputFormat::Rgba8.workgroups(321, 181), (11, 46));
         // width % 4 == 2 keeps the 8x8 one-block-per-thread atomic fallback grid.
@@ -796,17 +934,18 @@ mod tests {
         assert_eq!(align_up_4(4).unwrap(), 4);
         assert_eq!(align_up_4(5).unwrap(), 8);
         assert!(align_up_4(u64::MAX).is_err());
-        assert_eq!(align_up_8(4).unwrap(), 8);
-        assert_eq!(align_up_8(8).unwrap(), 8);
-        assert_eq!(align_up_8(9).unwrap(), 16);
-        assert!(align_up_8(u64::MAX).is_err());
+    }
+
+    fn headless_gpu() -> crate::device::RenderDevice {
+        match crate::device::RenderDevice::new_headless() {
+            Ok(gpu) => gpu,
+            Err(error) => panic!("headless GPU must be available for output_pass tests: {error}"),
+        }
     }
 
     #[test]
     fn clear_idle_drops_pooled_slots_and_work_view_reference() {
-        let Ok(gpu) = crate::device::RenderDevice::new_headless() else {
-            return;
-        };
+        let gpu = headless_gpu();
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("kerframe-output-cache-test"),
             size: wgpu::Extent3d {
@@ -895,5 +1034,86 @@ mod tests {
             unpack_planar10_le(&bytes[..10], pixels),
             Err(RenderError::Readback(_))
         ));
+    }
+
+    #[test]
+    fn pending_readback_error_closure_unmaps_and_returns_buffer_and_slot() {
+        let gpu = headless_gpu();
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kerframe-readback-test-tex"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let cache = OutputPassCache::new();
+        let pool = StagingPool::new();
+        let slot = cache.acquire_slot(&gpu.device, &view, 64);
+        let (buffer, capacity) = pool.acquire(&gpu.device, 64, "test-staging").unwrap();
+        let submission = gpu.queue.submit(std::iter::empty());
+        let mut pending = PendingReadback::new(buffer, capacity, 64, slot);
+        pending.arm(submission);
+
+        let err = pending.finish_with(&gpu.device, &pool, &cache, |_| -> Result<(), RenderError> {
+            Err(RenderError::Readback("forced closure error".to_owned()))
+        });
+        assert!(matches!(err, Err(RenderError::Readback(_))));
+        assert_eq!(cache.inner.lock().unwrap().slots.len(), 1);
+
+        // Re-acquiring must reuse the unmapped buffer from the pool and allow mapping again.
+        let (reused_buf, reused_cap) = pool.acquire(&gpu.device, 64, "reused-staging").unwrap();
+        assert_eq!(reused_cap, capacity);
+        let slot2 = cache.acquire_slot(&gpu.device, &view, 64);
+        let sub2 = gpu.queue.submit(std::iter::empty());
+        let mut pending2 = PendingReadback::new(reused_buf, reused_cap, 16, slot2);
+        pending2.arm(sub2);
+        let bytes = pending2
+            .finish_with(&gpu.device, &pool, &cache, |slice| Ok(slice.to_vec()))
+            .unwrap();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(cache.inner.lock().unwrap().slots.len(), 1);
+    }
+
+    #[test]
+    fn dropping_armed_pending_readback_unmaps_and_drops_in_flight_resources() {
+        let gpu = headless_gpu();
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kerframe-readback-drop-tex"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let cache = OutputPassCache::new();
+        let pool = StagingPool::new();
+        let slot = cache.acquire_slot(&gpu.device, &view, 64);
+        let (buffer, capacity) = pool.acquire(&gpu.device, 64, "drop-staging").unwrap();
+        let submission = gpu.queue.submit(std::iter::empty());
+        let mut pending = PendingReadback::new(buffer, capacity, 64, slot);
+        pending.arm(submission.clone());
+        drop(pending);
+
+        let poll = gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(READBACK_POLL_TIMEOUT),
+        });
+        assert!(check_poll_result(poll).is_ok());
+        assert!(cache.inner.lock().unwrap().slots.is_empty());
     }
 }

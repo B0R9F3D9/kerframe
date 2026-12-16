@@ -717,12 +717,7 @@ fn relink_asset_rejects_clip_invariant_violations() {
         "valid relink",
         vec![relink(9_000_000, &[1, 2])],
     );
-    let asset = engine
-        .project()
-        .assets
-        .get(&AssetId::from("v1"))
-        .unwrap()
-        .clone();
+    let asset = Arc::clone(engine.project().assets.get(&AssetId::from("v1")).unwrap());
     assert_eq!(asset.status, AssetStatus::Online);
     assert_eq!(asset.relative_path, "new/v1.mkv");
     assert_eq!(asset.metadata.duration_us, 9_000_000);
@@ -959,20 +954,29 @@ fn effect_param_boundaries_and_lut_path_validation() {
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
 
-    // ColorGrade LUT path: set, reset to None, reject empty/whitespace, reject wrong kind.
-    for (path, should_pass) in [
-        (Some("lut.cube".to_owned()), true),
+    // ColorGrade LUT asset: add LUT asset, set/reset lut_asset_id, reject empty/unknown/wrong kind.
+    apply(
+        &mut engine,
+        "add lut asset",
+        vec![EditCommand::AddAsset {
+            asset: lut_asset("lut_film"),
+        }],
+    );
+    let with_lut = engine.project().clone();
+    for (asset_id, should_pass) in [
+        (Some(AssetId::from("lut_film")), true),
         (None, true),
-        (Some(String::new()), false),
-        (Some("   ".to_owned()), false),
+        (Some(AssetId::from("")), false),
+        (Some(AssetId::from("v1")), false),
+        (Some(AssetId::from("missing_lut")), false),
     ] {
-        let command = set_prop(PropertyChange::EffectLutPath {
+        let command = set_prop(PropertyChange::EffectLutAssetId {
             clip_id: ClipId::from("c1"),
             effect_id: EffectId::from("grade"),
-            path: path.clone(),
+            asset_id: asset_id.clone(),
         });
         if should_pass {
-            apply(&mut engine, "set lut path", vec![command]);
+            apply(&mut engine, "set lut asset id", vec![command]);
             let clip = clip_ref(&engine, "c1");
             match &clip
                 .effects
@@ -981,22 +985,27 @@ fn effect_param_boundaries_and_lut_path_validation() {
                 .unwrap()
                 .kind
             {
-                EffectKind::ColorGrade { lut_path, .. } => assert_eq!(lut_path, &path),
+                EffectKind::ColorGrade { lut_asset_id, .. } => {
+                    assert_eq!(lut_asset_id, &asset_id);
+                }
                 other => panic!("expected color grade, got {other:?}"),
             }
             engine.undo().unwrap();
-            assert_eq!(engine.project(), &original);
+            assert_eq!(engine.project(), &with_lut);
         } else {
             let error = apply_err(&mut engine, vec![command]);
-            assert!(matches!(error, CoreError::Validation(_)));
+            assert!(matches!(
+                error,
+                CoreError::Validation(_) | CoreError::UnknownAsset(_)
+            ));
         }
     }
     let error = apply_err(
         &mut engine,
-        vec![set_prop(PropertyChange::EffectLutPath {
+        vec![set_prop(PropertyChange::EffectLutAssetId {
             clip_id: ClipId::from("c1"),
             effect_id: EffectId::from("blur"),
-            path: Some("lut.cube".to_owned()),
+            asset_id: Some(AssetId::from("lut_film")),
         })],
     );
     assert!(matches!(error, CoreError::Validation(_)));
@@ -1009,7 +1018,7 @@ fn effect_param_boundaries_and_lut_path_validation() {
         })],
     );
     assert!(matches!(error, CoreError::Validation(_)));
-    assert_eq!(engine.project(), &original);
+    assert_eq!(engine.project(), &with_lut);
 }
 
 #[test]

@@ -91,13 +91,22 @@ pub fn strs(args: &[&str]) -> Vec<String> {
 }
 
 /// Extracts the first RGBA pixel from a decoded frame (for PNG/sequence assertions).
-pub fn first_rgba(frame: &kerframe_media::DecodedFrame) -> Result<[u8; 4], Box<dyn Error>> {
+pub fn first_rgba(frame: &kerframe_media::VideoFrame) -> Result<[u8; 4], Box<dyn Error>> {
     let data = frame
-        .planes
-        .first()
+        .plane(0)
         .ok_or_else(|| std::io::Error::other("missing plane"))?
         .data
         .get(0..4)
         .ok_or_else(|| std::io::Error::other("short RGBA plane"))?;
     Ok([data[0], data[1], data[2], data[3]])
+}
+
+/// Copies active rows `[0..row_bytes)` from a strided [`kerframe_media::PlaneRef`].
+pub fn pack_plane(plane: kerframe_media::PlaneRef<'_>, row_bytes: usize, rows: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(row_bytes * rows);
+    for row in 0..rows {
+        let start = row * plane.stride;
+        out.extend_from_slice(&plane.data[start..start + row_bytes]);
+    }
+    out
 }

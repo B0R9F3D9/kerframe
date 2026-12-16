@@ -79,7 +79,7 @@ fn add_remove_asset_roundtrip_and_reference_rejection() {
     assert!(engine.project().assets.is_empty());
     engine.undo().unwrap();
     assert_eq!(
-        engine.project().assets.get(&AssetId::from("v1")),
+        engine.project().find_asset(&AssetId::from("v1")),
         Some(&online_asset(asset))
     );
     engine.redo().unwrap();
@@ -100,9 +100,7 @@ fn relink_asset_updates_and_undo_restores_exact_state() {
     old_asset.status = AssetStatus::MissingMedia;
     old_asset.relative_path = "old/v1.mp4".to_owned();
     old_asset.fallback_absolute_path = "/old/v1.mp4".to_owned();
-    project
-        .assets
-        .insert(old_asset.id.clone(), old_asset.clone());
+    project.insert_asset(old_asset.clone());
     let mut engine = ProjectEngine::new(project).unwrap();
     let events = engine.subscribe();
 
@@ -142,7 +140,7 @@ fn relink_asset_updates_and_undo_restores_exact_state() {
 
     engine.undo().unwrap();
     let reverted = engine.project().assets.get(&AssetId::from("v1")).unwrap();
-    assert_eq!(reverted, &old_asset);
+    assert_eq!(reverted.as_ref(), &old_asset);
     assert_eq!(reverted.status, AssetStatus::MissingMedia);
     engine.redo().unwrap();
     let relinked = engine.project().assets.get(&AssetId::from("v1")).unwrap();
@@ -309,7 +307,7 @@ fn add_remove_track_restores_clips_and_original_index() {
     let mut track_with_clip = track("t4", TrackKind::Video);
     track_with_clip
         .clips
-        .push(media_clip("c4", "v1", 0, 0, 1_000_000));
+        .push(Arc::new(media_clip("c4", "v1", 0, 0, 1_000_000)));
     apply(
         &mut engine,
         "add track with clip",

@@ -109,3 +109,65 @@ impl Yuv420p10Frame {
         out
     }
 }
+
+/// 8-bit display-referred sRGB + BT.709 limited-range planar YUV420 frame (`yuv420p`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Yuv420pFrame {
+    pub width: u32,
+    pub height: u32,
+    pub y: Vec<u8>,
+    pub u: Vec<u8>,
+    pub v: Vec<u8>,
+}
+
+impl Yuv420pFrame {
+    /// Total dense byte length (`y + u + v`).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.y
+            .len()
+            .saturating_add(self.u.len())
+            .saturating_add(self.v.len())
+    }
+
+    /// Concatenates Y, U and V planes into FFmpeg's dense `yuv420p` rawvideo layout.
+    #[must_use]
+    pub fn data(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.byte_len());
+        out.extend_from_slice(&self.y);
+        out.extend_from_slice(&self.u);
+        out.extend_from_slice(&self.v);
+        out
+    }
+}
+
+/// 10-bit display-referred sRGB + BT.709 limited-range semi-planar P010LE frame (`sample << 6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P010Frame {
+    pub width: u32,
+    pub height: u32,
+    /// Full-resolution MSB-aligned 10-bit luma words (`sample << 6`).
+    pub y: Vec<u16>,
+    /// Half-resolution interleaved `(U << 6, V << 6)` chroma words.
+    pub uv: Vec<u16>,
+}
+
+impl P010Frame {
+    /// Total dense byte length (`(y + uv) * 2`).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.y.len().saturating_add(self.uv.len()).saturating_mul(2)
+    }
+
+    /// Serializes to FFmpeg's `p010le` rawvideo layout.
+    #[must_use]
+    pub fn to_le_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.byte_len());
+        for plane in [&self.y, &self.uv] {
+            for sample in plane {
+                out.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        out
+    }
+}

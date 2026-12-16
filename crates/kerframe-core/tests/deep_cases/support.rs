@@ -393,15 +393,16 @@ pub fn shadow_effect(id: &str) -> Effect {
 }
 
 pub fn color_grade_effect(id: &str) -> Effect {
-    Effect::new(
-        EffectId::from(id),
-        EffectKind::ColorGrade {
-            exposure: Animated::Static(0.0),
-            contrast: Animated::Static(1.0),
-            saturation: Animated::Static(1.0),
-            temperature: Animated::Static(0.0),
-            lut_path: None,
-        },
+    Effect::new(EffectId::from(id), EffectKind::color_grade())
+}
+
+pub fn lut_asset(id: &str) -> Asset {
+    Asset::new(
+        AssetId::from(id),
+        AssetKind::Lut,
+        format!("{id}.cube"),
+        format!("/media/{id}.cube"),
+        AssetMetadata::default(),
     )
 }
 

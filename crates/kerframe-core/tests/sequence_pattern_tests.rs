@@ -336,7 +336,7 @@ fn fallback_absolute_path_and_load_project_file_resolve_sequences() {
     );
 
     let mut project = Project::new(CanvasSettings::default());
-    project.assets.insert(asset.id.clone(), asset.clone());
+    project.insert_asset(asset.clone());
     let project_path = project_dir.join("project.kerframe.json");
     save_project_atomic(&project, &project_path).unwrap();
     let loaded = load_project_file(&project_path).unwrap();
@@ -358,7 +358,7 @@ fn fallback_absolute_path_and_load_project_file_resolve_sequences() {
     // refresh_asset_statuses keeps MissingMedia for an in-memory asset whose fallback is gone.
     asset.status = AssetStatus::MissingMedia;
     let mut in_memory = Project::new(CanvasSettings::default());
-    in_memory.assets.insert(asset.id.clone(), asset);
+    in_memory.insert_asset(asset);
     kerframe_core::refresh_asset_statuses(&mut in_memory, &project_dir);
     assert_eq!(
         in_memory.assets.get(&AssetId::from("seq")).unwrap().status,

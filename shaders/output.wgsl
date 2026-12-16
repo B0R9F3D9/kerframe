@@ -1,21 +1,13 @@
-// Output Compute Pass (aligned fast path: width % 4 == 0 for YUV outputs):
+// Output Compute Pass (aligned fast path: width % 4 == 0 for NV12/P010/Y10, width % 8 == 0 for Yuv420p):
 // linear premultiplied Rgba16Float work texture -> delivery formats in a dense storage buffer.
 //
-// One compute shader module, three entry points (no blending, no atomics):
+// Five entry points on one unaliased `out_words: array<u32>` binding:
 //   cs_rgba8      @workgroup_size(32, 4): one invocation per pixel: straight-alpha sRGB RGBA8.
-//                 Unpremultiplies only when alpha > 1/512 (otherwise straight RGB = 0), clamps
-//                 alpha to [0, 1], applies the exact vectorized sRGB OETF and writes one
-//                 non-atomic u32 word via pack4x8unorm (32x4 covers 128 bytes per row).
-//   cs_nv12       @workgroup_size(16, 4): one invocation per 4x2 luma pixels (two adjacent 2x2
-//                 chroma blocks). All 64 threads are active on aligned stores: 16 threads x 4
-//                 luma bytes = 64 bytes (16 u32 words) of contiguous Y write per row, plus one
-//                 coalesced UV word. Left-sited halo exchange uses two bank-conflict-free f32
-//                 arrays (SoA cb/cr) in workgroup memory and a single barrier; no packing shared
-//                 memory is needed because each thread writes its own 32-bit words.
-//   cs_yuv420p10  @workgroup_size(16, 4): one invocation per 4x2 luma pixels: 10-bit planar
-//                 YUV420 with exact integer codes; Y is written as 64-bit vec2<u32> pairs per row
-//                 through the aliased `out_pairs` binding, U/V pairs are packed into one u32
-//                 word per plane per row.
+//   cs_nv12       @workgroup_size(16, 4): 4x2 pixels per thread using SoA workgroup halo exchange.
+//   cs_yuv420p10  @workgroup_size(16, 4): 4x2 pixels per thread: 10-bit planar YUV420.
+//   cs_p010le     @workgroup_size(16, 4): 4x2 pixels per thread: semi-planar P010LE (sample << 6).
+//   cs_yuv420p    @workgroup_size(16, 4): 8x2 pixels per thread: 8-bit planar Y/U/V passing
+//                 the left half's right chroma column directly to the right half without re-reading `work_tex`.
 //
 // The CPU selects `shaders/output_atomic.wgsl` only for the rare even-width `width % 4 == 2`
 // fallback, where row byte offsets are not 4-byte aligned; this fast path never calls
@@ -78,10 +70,6 @@ struct OutputParams {
 @group(0) @binding(0) var work_tex: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> params: OutputParams;
 @group(0) @binding(2) var<storage, read_write> out_words: array<u32>;
-// Same output buffer bound as 64-bit word pairs for guaranteed STG.64 on 10-bit Y rows.
-// Alias invariant (checked by contract/tests): out_pairs writes only the Y plane [0, 2*pixels),
-// while out_words writes only the U/V planes [2*pixels, 3*pixels); the regions never overlap.
-@group(0) @binding(3) var<storage, read_write> out_pairs: array<vec2<u32>>;
 
 const LUMA_709: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 const IGN_K: vec2<f32> = vec2<f32>(0.06711056, 0.00583715);
@@ -384,19 +372,160 @@ fn cs_yuv420p10(
     if (valid) {
         let uy0 = gy * 2u;
         let row_pairs = width / 4u;
-        let row0_pair = uy0 * row_pairs + gx;
-        let row1_pair = row0_pair + row_pairs;
-        // Each 4x2 thread owns one aligned vec2<u32> pair per luma row (two u32 words), so the
-        // backend emits one 64-bit store per row (STG.64 / dwordx2).
-        out_pairs[row0_pair] = vec2<u32>(
-            q.y_top.x | (q.y_top.y << 16u),
-            q.y_top.z | (q.y_top.w << 16u),
-        );
-        out_pairs[row1_pair] = vec2<u32>(
-            q.y_bottom.x | (q.y_bottom.y << 16u),
-            q.y_bottom.z | (q.y_bottom.w << 16u),
-        );
+        let row0_word = (uy0 * row_pairs + gx) * 2u;
+        let row1_word = row0_word + row_pairs * 2u;
+        out_words[row0_word] = q.y_top.x | (q.y_top.y << 16u);
+        out_words[row0_word + 1u] = q.y_top.z | (q.y_top.w << 16u);
+        out_words[row1_word] = q.y_bottom.x | (q.y_bottom.y << 16u);
+        out_words[row1_word + 1u] = q.y_bottom.z | (q.y_bottom.w << 16u);
         out_words[params.row3.z + gy * row_pairs + gx] = q.uv.x | (q.uv.y << 16u);
         out_words[params.row3.w + gy * row_pairs + gx] = q.uv.z | (q.uv.w << 16u);
     }
+}
+
+@compute @workgroup_size(16, 4)
+fn cs_p010le(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let width = params.row3.x;
+    let height = params.row3.y;
+    let gx = gid.x;
+    let gy = gid.y;
+    let valid = gx < width / 4u && gy < height / 2u;
+    let q = compute_4x2(gx, gy, lid.x, lid.y, valid);
+    if (valid) {
+        let uy0 = gy * 2u;
+        let row_pairs = width / 4u;
+        let row0_word = (uy0 * row_pairs + gx) * 2u;
+        let row1_word = row0_word + row_pairs * 2u;
+        out_words[row0_word] = (q.y_top.x << 6u) | (q.y_top.y << 22u);
+        out_words[row0_word + 1u] = (q.y_top.z << 6u) | (q.y_top.w << 22u);
+        out_words[row1_word] = (q.y_bottom.x << 6u) | (q.y_bottom.y << 22u);
+        out_words[row1_word + 1u] = (q.y_bottom.z << 6u) | (q.y_bottom.w << 22u);
+        let uv_word = params.row3.z + (gy * row_pairs + gx) * 2u;
+        out_words[uv_word] = (q.uv.x << 6u) | (q.uv.z << 22u);
+        out_words[uv_word + 1u] = (q.uv.y << 6u) | (q.uv.w << 22u);
+    }
+}
+
+struct Direct4x2Result {
+    q: Quantized4x2,
+    sum3: vec2<f32>,
+};
+
+fn compute_4x2_direct(
+    gx: u32,
+    gy: u32,
+    has_halo_override: bool,
+    halo_override: vec2<f32>,
+) -> Direct4x2Result {
+    let ux0 = gx * 4u;
+    let uy0 = gy * 2u;
+    let x0 = i32(ux0);
+    let y0 = i32(uy0);
+
+    let r0 = ColumnRaw(
+        ycbcr_raw(load_linear(vec2<i32>(x0, y0))),
+        ycbcr_raw(load_linear(vec2<i32>(x0, y0 + 1))),
+    );
+    let r1 = ColumnRaw(
+        ycbcr_raw(load_linear(vec2<i32>(x0 + 1, y0))),
+        ycbcr_raw(load_linear(vec2<i32>(x0 + 1, y0 + 1))),
+    );
+    let r2 = ColumnRaw(
+        ycbcr_raw(load_linear(vec2<i32>(x0 + 2, y0))),
+        ycbcr_raw(load_linear(vec2<i32>(x0 + 2, y0 + 1))),
+    );
+    let r3 = ColumnRaw(
+        ycbcr_raw(load_linear(vec2<i32>(x0 + 3, y0))),
+        ycbcr_raw(load_linear(vec2<i32>(x0 + 3, y0 + 1))),
+    );
+
+    let sum0 = column_sum(r0);
+    let sum1 = column_sum(r1);
+    let sum2 = column_sum(r2);
+    let sum3 = column_sum(r3);
+
+    let w_prev = params.row2.z;
+    let w_center = params.row2.w;
+    let w_right = 1.0 - w_prev - w_center;
+
+    var halo = sum0;
+    if (w_prev > 0.0) {
+        if (has_halo_override) {
+            halo = halo_override;
+        } else if (gx > 0u) {
+            let hm1 = ColumnRaw(
+                ycbcr_raw(load_linear(vec2<i32>(x0 - 1, y0))),
+                ycbcr_raw(load_linear(vec2<i32>(x0 - 1, y0 + 1))),
+            );
+            halo = column_sum(hm1);
+        }
+    }
+
+    let ign = ign_4x2(ux0, uy0);
+    let y_top = quantize_luma4(
+        vec4<f32>(r0.top.x, r1.top.x, r2.top.x, r3.top.x),
+        ign.top,
+    );
+    let y_bottom = quantize_luma4(
+        vec4<f32>(r0.bottom.x, r1.bottom.x, r2.bottom.x, r3.bottom.x),
+        ign.bottom,
+    );
+
+    let left_raw = fma(
+        vec2<f32>(w_prev),
+        halo,
+        fma(vec2<f32>(w_right), sum1, w_center * sum0),
+    );
+    let right_raw = fma(
+        vec2<f32>(w_prev),
+        sum1,
+        fma(vec2<f32>(w_right), sum3, w_center * sum2),
+    );
+
+    let block_base = fract(dot(vec2<f32>(f32(gx * 2u), f32(gy)), IGN_K));
+    let uv_offsets = vec4<f32>(0.0, IGN_K.x, IGN_V_SHIFT, IGN_V_SHIFT + IGN_K.x);
+    let uv_ign = fract(IGN_MULT * fract(vec4<f32>(block_base) + uv_offsets));
+    let uv = quantize_chroma4(
+        vec4<f32>(left_raw.x, right_raw.x, left_raw.y, right_raw.y),
+        uv_ign,
+    );
+    return Direct4x2Result(Quantized4x2(y_top, y_bottom, uv), sum3);
+}
+
+@compute @workgroup_size(16, 4)
+fn cs_yuv420p(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = params.row3.x;
+    let height = params.row3.y;
+    let gx = gid.x;
+    let gy = gid.y;
+    if (gx >= width / 8u || gy >= height / 2u) {
+        return;
+    }
+    let left_res = compute_4x2_direct(gx * 2u, gy, false, vec2<f32>(0.0));
+    let right_res = compute_4x2_direct(gx * 2u + 1u, gy, true, left_res.sum3);
+    let left = left_res.q;
+    let right = right_res.q;
+
+    let uy0 = gy * 2u;
+    let row_words = width / 4u;
+    let row0_word = uy0 * row_words + gx * 2u;
+    let row1_word = row0_word + row_words;
+    out_words[row0_word] =
+        left.y_top.x | (left.y_top.y << 8u) | (left.y_top.z << 16u) | (left.y_top.w << 24u);
+    out_words[row0_word + 1u] =
+        right.y_top.x | (right.y_top.y << 8u) | (right.y_top.z << 16u) | (right.y_top.w << 24u);
+    out_words[row1_word] =
+        left.y_bottom.x | (left.y_bottom.y << 8u) | (left.y_bottom.z << 16u) | (left.y_bottom.w << 24u);
+    out_words[row1_word + 1u] =
+        right.y_bottom.x | (right.y_bottom.y << 8u) | (right.y_bottom.z << 16u) | (right.y_bottom.w << 24u);
+
+    let uv_row_words = width / 8u;
+    let uv_idx = gy * uv_row_words + gx;
+    out_words[params.row3.z + uv_idx] =
+        left.uv.x | (left.uv.y << 8u) | (right.uv.x << 16u) | (right.uv.y << 24u);
+    out_words[params.row3.w + uv_idx] =
+        left.uv.z | (left.uv.w << 8u) | (right.uv.z << 16u) | (right.uv.w << 24u);
 }

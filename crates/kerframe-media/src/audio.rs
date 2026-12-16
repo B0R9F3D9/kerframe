@@ -5,7 +5,7 @@
 //! Decoded frames are converted to interleaved `f32` at the source sample rate and channel count
 //! through a cached `libswresample` context (`SwrContext` keyed by input sample format, sample
 //! rate and channel layout). All streams of a container are normalized against one shared
-//! container time base (see [`crate::timeline`]). A mid-stream sample-rate/channel-layout change
+//! container time base (see the internal `timeline` module). A mid-stream sample-rate/channel-layout change
 //! returns a typed [`MediaError::Decode`] instead of silently appending mismatched samples.
 //! Requested chunks are aligned to `start_us` (leading gaps from coarse seeks are filled with
 //! silence, and decoding restarts from the beginning if a seek jumped past the requested start).

@@ -17,15 +17,16 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, Clip, ClipId, ColorMatrix,
-    ColorMetadata, ColorRange, ColorSpace, PixelFormat, Rational, Track, TrackId, TrackKind,
-    online_asset,
+    ColorMetadata, ColorRange, ColorSpace, PixelFormat, Project, Rational, Track, TrackId,
+    TrackKind, online_asset,
 };
-use kerframe_media::{DecodedFrame, FrameProvider, FrameRequest, MediaError, Plane};
-use kerframe_render::Nv12Frame;
+use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError, Plane, VideoFrame};
+use kerframe_render::{Compositor, Nv12Frame, RenderDevice};
 
 /// Standard small test canvas width.
 pub const CANVAS_W: u32 = 320;
@@ -49,8 +50,14 @@ pub fn canvas(width: u32, height: u32) -> CanvasSettings {
 }
 
 /// Builds an online visual asset with the given logical metadata dimensions.
-pub fn media_asset(id: &str, kind: AssetKind, width: u32, height: u32, duration_us: i64) -> Asset {
-    online_asset(Asset::new(
+pub fn media_asset(
+    id: &str,
+    kind: AssetKind,
+    width: u32,
+    height: u32,
+    duration_us: i64,
+) -> Arc<Asset> {
+    Arc::new(online_asset(Asset::new(
         AssetId::from(id),
         kind,
         format!("{id}.bin"),
@@ -61,14 +68,19 @@ pub fn media_asset(id: &str, kind: AssetKind, width: u32, height: u32, duration_
             height,
             ..AssetMetadata::default()
         },
-    ))
+    )))
 }
 
 /// Builds a visual track from clips.
-pub fn track(id: &str, kind: TrackKind, clips: Vec<Clip>) -> Track {
+pub fn track(id: &str, kind: TrackKind, clips: Vec<Clip>) -> Arc<Track> {
     let mut track = Track::new(TrackId::from(id), kind, id);
-    track.clips = clips;
-    track
+    track.clips = clips.into_iter().map(Arc::new).collect();
+    Arc::new(track)
+}
+
+/// Returns a mutable reference to `project.timeline.tracks[track_idx].clips[clip_idx]` via CoW.
+pub fn clip_mut(project: &mut Project, track_idx: usize, clip_idx: usize) -> &mut Clip {
+    Arc::make_mut(&mut Arc::make_mut(&mut project.timeline.tracks[track_idx]).clips[clip_idx])
 }
 
 /// Builds a media clip starting at `timeline_start` for `duration` microseconds.
@@ -84,9 +96,9 @@ pub fn media_clip(id: &str, asset_id: &str, timeline_start: i64, duration: i64) 
 
 /// Mock provider returning cloned frames keyed by asset id and recording every request.
 pub struct MockProvider {
-    frames: BTreeMap<String, DecodedFrame>,
+    frames: BTreeMap<String, VideoFrame>,
     fail_all: bool,
-    /// Recorded `(asset_id, source_time_us)` pairs in call order.
+    /// Recorded `(asset_id, target_pts_us)` pairs in call order.
     pub calls: Vec<(String, i64)>,
 }
 
@@ -110,21 +122,21 @@ impl MockProvider {
     }
 
     /// Registers a synthetic frame for `asset_id`.
-    pub fn with(mut self, asset_id: &str, frame: DecodedFrame) -> Self {
+    pub fn with(mut self, asset_id: &str, frame: VideoFrame) -> Self {
         self.frames.insert(asset_id.to_owned(), frame);
         self
     }
 }
 
 impl FrameProvider for MockProvider {
-    fn frame(&mut self, request: &FrameRequest<'_>) -> Result<DecodedFrame, MediaError> {
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
         self.calls
-            .push((request.asset.id.as_str().to_owned(), request.source_time_us));
+            .push((request.asset.id.as_str().to_owned(), request.target_pts_us));
         if self.fail_all {
             return Err(MediaError::Decode("mock decode failure".to_owned()));
         }
         match self.frames.get(request.asset.id.as_str()) {
-            Some(frame) => Ok(frame.clone()),
+            Some(frame) => Ok(FrameSet::single(frame.clone())),
             None => Err(MediaError::AssetOffline(request.asset.id.clone())),
         }
     }
@@ -140,16 +152,16 @@ pub fn color_meta(matrix: ColorMatrix, range: ColorRange) -> ColorMetadata {
 }
 
 /// Solid straight-alpha RGBA8 frame.
-pub fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> DecodedFrame {
+pub fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> VideoFrame {
     let mut data = Vec::with_capacity((width * height * 4) as usize);
     for _ in 0..(width * height) {
         data.extend_from_slice(&rgba);
     }
-    DecodedFrame::rgba8(width, height, data, ColorMetadata::default(), 0)
+    VideoFrame::rgba8(width, height, data, ColorMetadata::default(), 0)
 }
 
 /// RGBA8 frame split into four quadrants: top-left, top-right, bottom-left, bottom-right.
-pub fn quadrant_rgba(width: u32, height: u32, colors: [[u8; 4]; 4]) -> DecodedFrame {
+pub fn quadrant_rgba(width: u32, height: u32, colors: [[u8; 4]; 4]) -> VideoFrame {
     let mut data = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
@@ -157,16 +169,11 @@ pub fn quadrant_rgba(width: u32, height: u32, colors: [[u8; 4]; 4]) -> DecodedFr
             data.extend_from_slice(&colors[index]);
         }
     }
-    DecodedFrame::rgba8(width, height, data, ColorMetadata::default(), 0)
+    VideoFrame::rgba8(width, height, data, ColorMetadata::default(), 0)
 }
 
 /// Reorders straight RGBA8 bytes into BGRA / ARGB / ABGR memory order.
-pub fn reorder_rgba_frame(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    format: PixelFormat,
-) -> DecodedFrame {
+pub fn reorder_rgba_frame(rgba: &[u8], width: u32, height: u32, format: PixelFormat) -> VideoFrame {
     let mut data = Vec::with_capacity(rgba.len());
     let (pixels, _remainder) = rgba.as_chunks::<4>();
     for px in pixels {
@@ -179,7 +186,7 @@ pub fn reorder_rgba_frame(
         }
     }
     let stride = (width * 4) as usize;
-    DecodedFrame::new(
+    VideoFrame::new(
         width,
         height,
         format,
@@ -197,7 +204,7 @@ pub fn solid_nv12(
     u: u8,
     v: u8,
     color: ColorMetadata,
-) -> DecodedFrame {
+) -> VideoFrame {
     let chroma_w = width.div_ceil(2);
     let chroma_h = height.div_ceil(2);
     let y_plane = vec![y; (width * height) as usize];
@@ -206,7 +213,7 @@ pub fn solid_nv12(
         uv.push(u);
         uv.push(v);
     }
-    DecodedFrame::new(
+    VideoFrame::new(
         width,
         height,
         PixelFormat::Nv12,
@@ -227,10 +234,10 @@ pub fn solid_yuv420p(
     u: u8,
     v: u8,
     color: ColorMetadata,
-) -> DecodedFrame {
+) -> VideoFrame {
     let chroma_w = width.div_ceil(2);
     let chroma_h = height.div_ceil(2);
-    DecodedFrame::new(
+    VideoFrame::new(
         width,
         height,
         PixelFormat::Yuv420p,
@@ -253,10 +260,10 @@ pub fn solid_yuva420p(
     v: u8,
     alpha: u8,
     color: ColorMetadata,
-) -> DecodedFrame {
+) -> VideoFrame {
     let chroma_w = width.div_ceil(2);
     let chroma_h = height.div_ceil(2);
-    DecodedFrame::new(
+    VideoFrame::new(
         width,
         height,
         PixelFormat::Yuva420p,
@@ -281,7 +288,7 @@ pub fn solid_p010(
     u: u16,
     v: u16,
     color: ColorMetadata,
-) -> DecodedFrame {
+) -> VideoFrame {
     let chroma_w = width.div_ceil(2);
     let chroma_h = height.div_ceil(2);
     let y_word = (y & 0x03ff) << 6;
@@ -296,7 +303,7 @@ pub fn solid_p010(
         uv_bytes.extend_from_slice(&u_word.to_le_bytes());
         uv_bytes.extend_from_slice(&v_word.to_le_bytes());
     }
-    DecodedFrame::new(
+    VideoFrame::new(
         width,
         height,
         PixelFormat::P010,
@@ -310,8 +317,8 @@ pub fn solid_p010(
 }
 
 /// Gray8 frame with a solid sample value.
-pub fn solid_gray(width: u32, height: u32, value: u8) -> DecodedFrame {
-    DecodedFrame::new(
+pub fn solid_gray(width: u32, height: u32, value: u8) -> VideoFrame {
+    VideoFrame::new(
         width,
         height,
         PixelFormat::Gray,
@@ -760,4 +767,135 @@ pub fn nv12_to_yuv420p(frame: &Nv12Frame) -> Vec<u8> {
         out.push(pair[1]);
     }
     out
+}
+
+/// Creates a headless GPU device paired with a compiled [`Compositor`].
+pub fn setup() -> (RenderDevice, Compositor) {
+    let gpu = match RenderDevice::new_headless() {
+        Ok(gpu) => gpu,
+        Err(error) => panic!("headless wgpu device unavailable: {error}"),
+    };
+    let compositor = match Compositor::new(&gpu.device) {
+        Ok(compositor) => compositor,
+        Err(error) => panic!("compositor pipeline creation failed: {error}"),
+    };
+    (gpu, compositor)
+}
+
+/// Builds a [`Project`] with an empty asset table and explicit track list.
+pub fn project_with_tracks(width: u32, height: u32, tracks: Vec<Arc<Track>>) -> Project {
+    let mut project = Project::new(canvas(width, height));
+    project.timeline.tracks = tracks;
+    project
+}
+
+/// Builds a single-track, single-clip [`Project`] referencing synthetic asset `"src"`.
+pub fn single_layer_project(size: u32) -> Project {
+    let mut project = Project::new(canvas(size, size));
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset("src", AssetKind::Image, size, size, 0),
+    );
+    project.timeline.tracks = vec![track(
+        "v",
+        TrackKind::Video,
+        vec![media_clip("clip", "src", 0, 1_000_000)],
+    )];
+    project
+}
+
+/// Renders one synthetic [`VideoFrame`] through [`Compositor::render_rgba8`].
+pub fn render_single_frame(
+    gpu: &RenderDevice,
+    compositor: &Compositor,
+    width: u32,
+    height: u32,
+    frame: VideoFrame,
+) -> Vec<u8> {
+    let mut project = project_with_tracks(
+        width,
+        height,
+        vec![track(
+            "v",
+            TrackKind::Video,
+            vec![media_clip("c", "src", 0, 1_000_000)],
+        )],
+    );
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset("src", AssetKind::Image, width, height, 0),
+    );
+    let mut provider = MockProvider::new().with("src", frame);
+    match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        0,
+        &mut provider,
+        width,
+        height,
+    ) {
+        Ok(rendered) => rendered,
+        Err(error) => panic!("render failed: {error}"),
+    }
+}
+
+/// Computes the analytical reference sRGB output byte triple for a YUV code tuple.
+pub fn expected_yuv_display(
+    y_code: f64,
+    u_code: f64,
+    v_code: f64,
+    matrix_bt709: bool,
+    limited: bool,
+    bit_depth: u32,
+) -> [u8; 3] {
+    let scale = if bit_depth == 10 { 1023.0 } else { 255.0 };
+    let (y_off, y_scale, uv_center, uv_scale) = if bit_depth == 10 {
+        if limited {
+            (64.0, 876.0, 512.0, 896.0)
+        } else {
+            (0.0, 1023.0, 512.0, 1023.0)
+        }
+    } else if limited {
+        (16.0, 219.0, 128.0, 224.0)
+    } else {
+        (0.0, 255.0, 128.0, 255.0)
+    };
+    let y = (y_code / scale - y_off / scale) / (y_scale / scale);
+    let cb = (u_code / scale - uv_center / scale) / (uv_scale / scale);
+    let cr = (v_code / scale - uv_center / scale) / (uv_scale / scale);
+    let (kr, kb) = if matrix_bt709 {
+        (0.2126_f64, 0.0722_f64)
+    } else {
+        (0.299_f64, 0.114_f64)
+    };
+    let kg = 1.0 - kr - kb;
+    // Unified SDR input transfer: exact sRGB EOTF; RGBA8 output uses the exact sRGB OETF.
+    let r_lin = srgb_decode(y + 2.0 * (1.0 - kr) * cr);
+    let g_lin = srgb_decode(y - 2.0 * (1.0 - kb) * kb / kg * cb - 2.0 * (1.0 - kr) * kr / kg * cr);
+    let b_lin = srgb_decode(y + 2.0 * (1.0 - kb) * cb);
+    [
+        linear_to_srgb8(r_lin),
+        linear_to_srgb8(g_lin),
+        linear_to_srgb8(b_lin),
+    ]
+}
+
+/// Computes the analytical W3C premultiplied `Multiply` composite result in straight sRGB8.
+pub fn w3c_multiply_expected(bg: Option<[u8; 4]>, fg: [u8; 4], opacity: f32) -> [u8; 4] {
+    let base = linear_premul(fg);
+    let op = f64::from(opacity);
+    let s = [base[0] * op, base[1] * op, base[2] * op, base[3] * op];
+    let d = match bg {
+        Some(color) => linear_premul(color),
+        None => [0.0; 4],
+    };
+    let sa = s[3];
+    let da = d[3];
+    let mut out = [0.0; 4];
+    for channel in 0..3 {
+        out[channel] = s[channel] * (1.0 - da) + s[channel] * d[channel] + d[channel] * (1.0 - sa);
+    }
+    out[3] = sa + da * (1.0 - sa);
+    linear_to_straight_srgb8(out)
 }

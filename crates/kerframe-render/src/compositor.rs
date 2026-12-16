@@ -71,10 +71,10 @@
 //!     });
 //!     struct Empty;
 //!     impl kerframe_media::FrameProvider for Empty {
-//!         fn frame(
+//!         fn frames(
 //!             &mut self,
 //!             _request: &kerframe_media::FrameRequest<'_>,
-//!         ) -> Result<kerframe_media::DecodedFrame, kerframe_media::MediaError> {
+//!         ) -> Result<kerframe_media::FrameSet, kerframe_media::MediaError> {
 //!             Err(kerframe_media::MediaError::Other("no frames".to_owned()))
 //!         }
 //!     }
@@ -91,26 +91,26 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use kerframe_core::{BlendMode, Project, TimeUs};
-use kerframe_media::{DecodedFrame, FrameProvider};
+use kerframe_media::{FrameProvider, VideoFrame};
 
 use crate::convert::{LayerFrameCache, encode_input_convert, frame_alpha_is_opaque};
 use crate::device::RenderDevice;
 use crate::error::RenderError;
-use crate::frames::{Nv12Frame, RgbaFrame, Yuv420p10Frame};
+use crate::frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
 use crate::gpu::{GpuResources, KeepAlive, create_texture};
 use crate::layer_pass::{
     build_layer_uniforms, compute_layer_aabb, encode_clear_work, encode_layer_direct,
     encode_multiply_backdrop, layer_placeholder, layer_uniforms_buffer, required_mip_levels,
 };
 use crate::output_pass::{
-    OutputFormat, OutputPassCache, OutputRange, PendingReadback, align_up_4, encode_output,
-    unpack_planar10_le,
+    OutputFormat, OutputPassCache, OutputRange, PendingReadback, SurfaceOutputFormat, align_up_4,
+    check_poll_result, encode_output, encode_output_to_surface, unpack_p010le, unpack_planar10_le,
 };
 use crate::scene::{LayerContent, LayerFrameKey, PreparedLayer, PreparedScene, prepare_scene};
 
 /// Wall-clock stage timings of one rendered frame.
 ///
-/// `decode` is the time spent inside [`FrameProvider::frame`] calls; `composite` covers GPU
+/// `decode` is the time spent inside [`FrameProvider::frames`] calls; `composite` covers GPU
 /// input conversion, layer compositing, output conversion and staging readback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameTimings {
@@ -120,12 +120,39 @@ pub struct FrameTimings {
     pub composite: Duration,
 }
 
+/// Output format selected for [`Compositor::benchmark_frame_stages`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchOutputFormat {
+    Rgba8,
+    Nv12,
+    P010le,
+    Yuv420p,
+    Yuv420p10le,
+}
+
+/// Per-stage measured wall-clock durations for a single benchmarked frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BenchFrameTimings {
+    /// CPU/decoder acquisition time inside [`FrameProvider::frames`].
+    pub decode: Duration,
+    /// GPU input conversion and layer compositing execution time.
+    pub composite: Duration,
+    /// GPU output conversion/packing and staging readback time.
+    pub output: Duration,
+    /// Output byte payload size read back on host.
+    pub byte_len: usize,
+}
+
 /// Rendered output converted into its public frame container.
 pub(crate) enum FinishedOutput {
     /// Straight-alpha sRGB RGBA8 bytes.
     Rgba8(RgbaFrame),
     /// 8-bit limited-range NV12 planes.
     Nv12(Nv12Frame),
+    /// 10-bit limited-range P010LE planes (`sample << 6`).
+    P010le(P010Frame),
+    /// 8-bit limited-range planar YUV420 planes.
+    Yuv420p(Yuv420pFrame),
     /// 10-bit limited-range planar YUV420 samples.
     Planar10(Yuv420p10Frame),
 }
@@ -209,6 +236,16 @@ impl Compositor {
             .take();
     }
 
+    /// Whether the active GPU adapter supports direct `texture_storage_2d` NV12 plane writes.
+    pub fn supports_nv12_surface(&self) -> bool {
+        self.gpu.output_surface_nv12.is_some()
+    }
+
+    /// Whether the active GPU adapter supports direct `texture_storage_2d` P010 plane writes.
+    pub fn supports_p010_surface(&self) -> bool {
+        self.gpu.output_surface_p010.is_some()
+    }
+
     /// Number of converted layer textures currently retained in the VRAM cache.
     pub fn cached_layer_texture_count(&self) -> usize {
         lock_layer_cache(&self.layer_cache).entry_count()
@@ -273,6 +310,42 @@ impl Compositor {
         Ok(frame)
     }
 
+    /// Renders `project` at `time_us` into 8-bit display-referred sRGB + BT.709-matrix
+    /// limited-range planar YUV420 (`yuv420p` layout, exact codes 16..235 / 16..240).
+    /// Requires positive, even dimensions.
+    pub fn render_yuv420p(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+    ) -> Result<Yuv420pFrame, RenderError> {
+        let (frame, _timings) =
+            self.render_yuv420p_timed(device, queue, project, time_us, provider, width, height)?;
+        Ok(frame)
+    }
+
+    /// Renders `project` at `time_us` into 10-bit display-referred sRGB + BT.709-matrix
+    /// limited-range semi-planar P010LE (`p010le` layout, `code << 6` in `[64..940]`/`[64..960]`).
+    /// Requires positive, even dimensions.
+    pub fn render_p010le(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+    ) -> Result<P010Frame, RenderError> {
+        let (frame, _timings) =
+            self.render_p010le_timed(device, queue, project, time_us, provider, width, height)?;
+        Ok(frame)
+    }
+
     /// Renders `project` at `time_us` into 10-bit display-referred sRGB + BT.709-matrix
     /// limited-range planar YUV420 (`yuv420p10le` sample layout, exact codes 64..940 /
     /// 64..960). Requires positive, even dimensions.
@@ -333,6 +406,127 @@ impl Compositor {
         )
     }
 
+    /// Convenience wrapper for [`Compositor::render_yuv420p`] using a [`RenderDevice`].
+    pub fn render_yuv420p_on(
+        &self,
+        gpu: &RenderDevice,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+    ) -> Result<Yuv420pFrame, RenderError> {
+        self.render_yuv420p(
+            &gpu.device,
+            &gpu.queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+        )
+    }
+
+    /// Convenience wrapper for [`Compositor::render_p010le`] using a [`RenderDevice`].
+    pub fn render_p010le_on(
+        &self,
+        gpu: &RenderDevice,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+    ) -> Result<P010Frame, RenderError> {
+        self.render_p010le(
+            &gpu.device,
+            &gpu.queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+        )
+    }
+
+    /// Convenience wrapper for [`Compositor::render_yuv420p10`] using a [`RenderDevice`].
+    pub fn render_yuv420p10_on(
+        &self,
+        gpu: &RenderDevice,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+    ) -> Result<Yuv420p10Frame, RenderError> {
+        self.render_yuv420p10(
+            &gpu.device,
+            &gpu.queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+        )
+    }
+
+    /// Renders directly into Tier-1 NV12 GPU storage plane textures (`R8Unorm` + `Rg8Unorm`) and
+    /// reads them back to validate hardware surface output against [`Compositor::render_nv12_on`].
+    pub fn render_nv12_surface_on(
+        &self,
+        gpu: &RenderDevice,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+    ) -> Result<Nv12Frame, RenderError> {
+        let [y, uv] = self.render_surface_planes(
+            &gpu.device,
+            &gpu.queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+            SurfaceOutputFormat::Nv12,
+        )?;
+        Ok(Nv12Frame {
+            width,
+            height,
+            y,
+            uv,
+        })
+    }
+
+    /// Renders directly into Tier-1 P010 GPU storage plane textures (`R16Unorm` + `Rg16Unorm`) and
+    /// reads them back to validate hardware surface output against [`Compositor::render_p010le_on`].
+    pub fn render_p010_surface_on(
+        &self,
+        gpu: &RenderDevice,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+    ) -> Result<P010Frame, RenderError> {
+        let [y_bytes, uv_bytes] = self.render_surface_planes(
+            &gpu.device,
+            &gpu.queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+            SurfaceOutputFormat::P010,
+        )?;
+        Ok(P010Frame {
+            width,
+            height,
+            y: le_bytes_to_u16(&y_bytes),
+            uv: le_bytes_to_u16(&uv_bytes),
+        })
+    }
+
     /// Renders the frame for MCP/CLI with the canvas aspect ratio limited to `max_width`.
     ///
     /// `max_width = None` or `Some(0)` renders at the full project canvas resolution. Otherwise
@@ -358,6 +552,110 @@ impl Compositor {
         )
     }
 
+    /// Renders one frame while separating GPU scene compositing from output conversion + readback
+    /// so benchmarks (`kerframe bench`) can report exact per-stage percentiles.
+    pub fn benchmark_frame_stages(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+        bench_format: BenchOutputFormat,
+    ) -> Result<BenchFrameTimings, RenderError> {
+        let format = match bench_format {
+            BenchOutputFormat::Rgba8 => OutputFormat::Rgba8,
+            BenchOutputFormat::Nv12 => OutputFormat::Nv12,
+            BenchOutputFormat::P010le => OutputFormat::P010le,
+            BenchOutputFormat::Yuv420p => OutputFormat::Yuv420p,
+            BenchOutputFormat::Yuv420p10le => OutputFormat::Planar10,
+        };
+        match format {
+            OutputFormat::Rgba8 => validate_dimensions(width, height)?,
+            OutputFormat::Nv12
+            | OutputFormat::P010le
+            | OutputFormat::Yuv420p
+            | OutputFormat::Planar10 => validate_even_dimensions(width, height)?,
+        }
+        let limits = device.limits();
+        validate_project_canvas(project, &limits)?;
+        validate_output_resources(device, width, height, format)?;
+
+        with_validation_scope(device, || {
+            let PreparedScene {
+                layers,
+                decode_time,
+            } = prepare_scene(
+                project,
+                time_us,
+                provider,
+                width,
+                height,
+                limits.max_texture_dimension_2d,
+            );
+
+            let composite_started = Instant::now();
+            let mut keep_scene = KeepAlive::default();
+            let mut scene_encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kerframe-bench-scene"),
+                });
+            let work_view = self.encode_scene(
+                device,
+                queue,
+                &layers,
+                width,
+                height,
+                &mut scene_encoder,
+                &mut keep_scene,
+            )?;
+            let scene_sub = queue.submit(Some(scene_encoder.finish()));
+            check_poll_result(device.poll(wgpu::PollType::Wait {
+                submission_index: Some(scene_sub),
+                timeout: Some(Duration::from_secs(30)),
+            }))?;
+            drop(keep_scene);
+            let composite = composite_started.elapsed();
+
+            let output_started = Instant::now();
+            let mut keep_out = KeepAlive::default();
+            let mut out_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kerframe-bench-output"),
+            });
+            let mut pending = encode_output(
+                device,
+                queue,
+                &mut out_encoder,
+                &self.gpu,
+                &self.output_cache,
+                &work_view,
+                width,
+                height,
+                format,
+                OutputRange::Limited,
+                &mut keep_out,
+            )?;
+            let out_sub = queue.submit(Some(out_encoder.finish()));
+            pending.arm(out_sub);
+            let byte_len = pending.finish_with(
+                device,
+                &self.gpu.staging_pool,
+                &self.output_cache,
+                |bytes| Ok(bytes.len()),
+            )?;
+            let output = output_started.elapsed();
+
+            Ok(BenchFrameTimings {
+                decode: decode_time,
+                composite,
+                output,
+                byte_len,
+            })
+        })
+    }
+
     /// Submits one frame's scene and output compute pass without waiting for readback.
     ///
     /// Validation runs exactly like the synchronous render methods. The returned
@@ -377,7 +675,10 @@ impl Compositor {
     ) -> Result<PendingFrame, RenderError> {
         match format {
             OutputFormat::Rgba8 => validate_dimensions(width, height)?,
-            OutputFormat::Nv12 | OutputFormat::Planar10 => validate_even_dimensions(width, height)?,
+            OutputFormat::Nv12
+            | OutputFormat::P010le
+            | OutputFormat::Yuv420p
+            | OutputFormat::Planar10 => validate_even_dimensions(width, height)?,
         }
         let limits = device.limits();
         validate_project_canvas(project, &limits)?;
@@ -437,15 +738,17 @@ impl Compositor {
         })
     }
 
-    /// Completes a pending frame readback and returns the dense rawvideo frame bytes.
-    ///
-    /// The returned bytes use the exact FFmpeg byte layouts (`rgba` / `nv12` /
-    /// `yuv420p10le` little-endian). `FrameTimings::composite` includes the readback wait.
-    pub(crate) fn finish_pending_bytes(
+    /// Completes a pending frame readback and passes the dense rawvideo bytes straight to `read`
+    /// while the staging buffer stays mapped, avoiding a duplicate host allocation.
+    pub(crate) fn finish_pending_with<R, F>(
         &self,
         device: &wgpu::Device,
         frame: PendingFrame,
-    ) -> Result<(Vec<u8>, FrameTimings), RenderError> {
+        read: F,
+    ) -> Result<(R, FrameTimings), RenderError>
+    where
+        F: FnOnce(&[u8]) -> Result<R, RenderError>,
+    {
         let PendingFrame {
             pending,
             width,
@@ -453,19 +756,26 @@ impl Compositor {
             format,
             mut timings,
         } = frame;
-        let readback_started = Instant::now();
-        let bytes = pending.finish(device, &self.gpu.staging_pool, &self.output_cache)?;
-        timings.composite = timings.composite.saturating_add(readback_started.elapsed());
         let expected = usize::try_from(format.byte_len(width, height)?).map_err(|_| {
             RenderError::InvalidConfig("output frame byte length exceeds usize".to_owned())
         })?;
-        if bytes.len() != expected {
-            return Err(RenderError::Readback(format!(
-                "dense output readback returned {} bytes, expected {expected}",
-                bytes.len()
-            )));
-        }
-        Ok((bytes, timings))
+        let readback_started = Instant::now();
+        let value = pending.finish_with(
+            device,
+            &self.gpu.staging_pool,
+            &self.output_cache,
+            |bytes| {
+                if bytes.len() != expected {
+                    return Err(RenderError::Readback(format!(
+                        "dense output readback returned {} bytes, expected {expected}",
+                        bytes.len()
+                    )));
+                }
+                read(bytes)
+            },
+        )?;
+        timings.composite = timings.composite.saturating_add(readback_started.elapsed());
+        Ok((value, timings))
     }
 
     /// Completes a pending frame readback and converts it into its public frame container.
@@ -477,7 +787,8 @@ impl Compositor {
         let width = frame.width;
         let height = frame.height;
         let format = frame.format;
-        let (bytes, timings) = self.finish_pending_bytes(device, frame)?;
+        let (bytes, timings) =
+            self.finish_pending_with(device, frame, |mapped| Ok(mapped.to_vec()))?;
         let pixels = pixel_count(width, height)?;
         match format {
             OutputFormat::Rgba8 => Ok((
@@ -503,6 +814,40 @@ impl Compositor {
                         height,
                         y,
                         uv,
+                    }),
+                    timings,
+                ))
+            }
+            OutputFormat::P010le => {
+                let (y, uv) = unpack_p010le(&bytes, pixels)?;
+                Ok((
+                    FinishedOutput::P010le(P010Frame {
+                        width,
+                        height,
+                        y,
+                        uv,
+                    }),
+                    timings,
+                ))
+            }
+            OutputFormat::Yuv420p => {
+                let chroma_pixels = pixels / 4;
+                if bytes.len() != pixels + chroma_pixels * 2 {
+                    return Err(RenderError::Readback(format!(
+                        "YUV420P readback length {} does not match {width}x{height}",
+                        bytes.len()
+                    )));
+                }
+                let mut y = bytes;
+                let mut u = y.split_off(pixels);
+                let v = u.split_off(chroma_pixels);
+                Ok((
+                    FinishedOutput::Yuv420p(Yuv420pFrame {
+                        width,
+                        height,
+                        y,
+                        u,
+                        v,
                     }),
                     timings,
                 ))
@@ -583,6 +928,66 @@ impl Compositor {
         }
     }
 
+    /// Internal 8-bit planar YUV420 render with stage timings.
+    pub(crate) fn render_yuv420p_timed(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+    ) -> Result<(Yuv420pFrame, FrameTimings), RenderError> {
+        let pending = self.submit_output_timed(
+            device,
+            queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+            OutputFormat::Yuv420p,
+        )?;
+        let (output, timings) = self.finish_pending(device, pending)?;
+        match output {
+            FinishedOutput::Yuv420p(frame) => Ok((frame, timings)),
+            _ => Err(RenderError::Validation(
+                "YUV420P output pass returned a non-YUV420P frame".to_owned(),
+            )),
+        }
+    }
+
+    /// Internal 10-bit P010LE render with stage timings.
+    pub(crate) fn render_p010le_timed(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+    ) -> Result<(P010Frame, FrameTimings), RenderError> {
+        let pending = self.submit_output_timed(
+            device,
+            queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+            OutputFormat::P010le,
+        )?;
+        let (output, timings) = self.finish_pending(device, pending)?;
+        match output {
+            FinishedOutput::P010le(frame) => Ok((frame, timings)),
+            _ => Err(RenderError::Validation(
+                "P010LE output pass returned a non-P010 frame".to_owned(),
+            )),
+        }
+    }
+
     /// Internal 10-bit planar YUV420 render with stage timings for export accounting.
     pub(crate) fn render_yuv420p10_timed(
         &self,
@@ -613,6 +1018,112 @@ impl Compositor {
         }
     }
 
+    fn render_surface_planes(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+        surface_format: SurfaceOutputFormat,
+    ) -> Result<[Vec<u8>; 2], RenderError> {
+        validate_even_dimensions(width, height)?;
+        let limits = device.limits();
+        validate_project_canvas(project, &limits)?;
+        if width > limits.max_texture_dimension_2d || height > limits.max_texture_dimension_2d {
+            return Err(RenderError::InvalidConfig(format!(
+                "render dimensions {width}x{height} exceed device max_texture_dimension_2d {}",
+                limits.max_texture_dimension_2d
+            )));
+        }
+        let (y_fmt, uv_fmt, bpe) = match surface_format {
+            SurfaceOutputFormat::Nv12 => (
+                wgpu::TextureFormat::R8Unorm,
+                wgpu::TextureFormat::Rg8Unorm,
+                1_u32,
+            ),
+            SurfaceOutputFormat::P010 => (
+                wgpu::TextureFormat::R16Unorm,
+                wgpu::TextureFormat::Rg16Unorm,
+                2_u32,
+            ),
+        };
+        let chroma_w = width / 2;
+        let chroma_h = height / 2;
+
+        with_validation_scope(device, || {
+            let PreparedScene { layers, .. } = prepare_scene(
+                project,
+                time_us,
+                provider,
+                width,
+                height,
+                limits.max_texture_dimension_2d,
+            );
+            let mut keep = KeepAlive::default();
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kerframe-surface-encoder"),
+            });
+            let work_view = self.encode_scene(
+                device,
+                queue,
+                &layers,
+                width,
+                height,
+                &mut encoder,
+                &mut keep,
+            )?;
+
+            let usages = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC;
+            let y_tex = create_texture(device, "kerframe-surface-y", width, height, y_fmt, usages);
+            let uv_tex = create_texture(
+                device,
+                "kerframe-surface-uv",
+                chroma_w,
+                chroma_h,
+                uv_fmt,
+                usages,
+            );
+            let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            encode_output_to_surface(
+                device,
+                queue,
+                &mut encoder,
+                &self.gpu,
+                &work_view,
+                &y_view,
+                &uv_view,
+                width,
+                height,
+                surface_format,
+                OutputRange::Limited,
+                &mut keep,
+            )?;
+
+            let specs = [
+                SurfacePlaneCopy::prepare(device, &mut encoder, &y_tex, width, height, bpe),
+                SurfacePlaneCopy::prepare(
+                    device,
+                    &mut encoder,
+                    &uv_tex,
+                    chroma_w,
+                    chroma_h,
+                    bpe * 2,
+                ),
+            ];
+            let submission = queue.submit(Some(encoder.finish()));
+            let [y_copy, uv_copy] = specs;
+            Ok([
+                y_copy.finish(device, submission.clone())?,
+                uv_copy.finish(device, submission)?,
+            ])
+        })
+    }
+
     /// Returns the layer texture view for a decoded frame, reusing the VRAM cache when the same
     /// [`LayerFrameKey`] and mip-chain length were converted before.
     fn acquire_layer_texture(
@@ -620,7 +1131,7 @@ impl Compositor {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        frame: &DecodedFrame,
+        frame: &VideoFrame,
         cache_key: Option<&LayerFrameKey>,
         mip_levels: u32,
         keep: &mut KeepAlive,
@@ -997,6 +1508,111 @@ fn pixel_count(width: u32, height: u32) -> Result<usize, RenderError> {
         .ok()
         .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
         .ok_or_else(|| RenderError::InvalidConfig(format!("frame size {width}x{height} overflows")))
+}
+
+struct SurfacePlaneCopy {
+    staging: wgpu::Buffer,
+    row_bytes: usize,
+    padded_bpr: usize,
+    rows: usize,
+}
+
+impl SurfacePlaneCopy {
+    fn prepare(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        bytes_per_texel: u32,
+    ) -> Self {
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let row_bytes = width as usize * bytes_per_texel as usize;
+        let padded_bpr = row_bytes.div_ceil(align) * align;
+        let rows = height as usize;
+        let buf_size = (padded_bpr * rows).max(4) as u64;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kerframe-surface-readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr as u32),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Self {
+            staging,
+            row_bytes,
+            padded_bpr,
+            rows,
+        }
+    }
+
+    fn finish(
+        self,
+        device: &wgpu::Device,
+        submission: wgpu::SubmissionIndex,
+    ) -> Result<Vec<u8>, RenderError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res.map_err(|err| err.to_string()));
+            });
+        check_poll_result(device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(30)),
+        }))?;
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(RenderError::Readback(format!(
+                    "surface readback map failed: {error}"
+                )));
+            }
+            Err(_) => {
+                return Err(RenderError::Readback(
+                    "surface readback map callback dropped".to_owned(),
+                ));
+            }
+        }
+        let mut out = Vec::with_capacity(self.row_bytes * self.rows);
+        {
+            let view = self.staging.slice(..).get_mapped_range();
+            for row in 0..self.rows {
+                let start = row * self.padded_bpr;
+                out.extend_from_slice(&view[start..start + self.row_bytes]);
+            }
+        }
+        self.staging.unmap();
+        Ok(out)
+    }
+}
+
+fn le_bytes_to_u16(bytes: &[u8]) -> Vec<u16> {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    chunks
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect()
 }
 
 fn scaled_dimensions(project: &Project, max_width: Option<u32>) -> Result<(u32, u32), RenderError> {

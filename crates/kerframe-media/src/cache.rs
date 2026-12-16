@@ -1,20 +1,20 @@
 //! Bounded LRU cache for decoded frames inside `kerframe-media`.
 //!
 //! Frames are keyed by `(AssetId, TimeUs)` where the timestamp is the exact clamped request time
-//! used by [`crate::MediaEngine`] (images use `0`). Eviction is deterministic true LRU (least
+//! used by `MediaEngine` (images use `0`). Eviction is deterministic true LRU (least
 //! recently used first) with O(1) touch/insert/evict operations and both frame-count and byte
 //! limits; replaced entries account for old bytes before eviction and oversized frames remove
 //! the existing key instead of violating the byte budget.
 //!
 //! ```
 //! use kerframe_core::{AssetId, ColorMetadata, PixelFormat};
-//! use kerframe_media::{DecodedFrame, FrameCache, FrameCacheConfig, Plane};
+//! use kerframe_media::{FrameCache, FrameCacheConfig, Plane, VideoFrame};
 //!
 //! let mut cache = FrameCache::new(FrameCacheConfig {
 //!     max_frames: 2,
 //!     max_bytes: 0,
 //! });
-//! let frame = DecodedFrame::new(
+//! let frame = VideoFrame::new(
 //!     1,
 //!     1,
 //!     PixelFormat::Gray,
@@ -29,11 +29,9 @@
 //! assert!(cache.get(&(AssetId::from("a"), 33_333)).is_none());
 //! assert_eq!(cache.stats().evictions, 1);
 //! ```
-use std::sync::Arc;
-
 use kerframe_core::{AssetId, TimeUs};
 
-use crate::contract::DecodedFrame;
+use crate::contract::VideoFrame;
 
 /// Cache key: asset id plus canonical frame timestamp in microseconds.
 pub type FrameCacheKey = (AssetId, TimeUs);
@@ -79,7 +77,7 @@ pub struct CacheStats {
 #[derive(Debug, Clone)]
 struct Slot {
     key: FrameCacheKey,
-    frame: Arc<DecodedFrame>,
+    frame: VideoFrame,
     size: usize,
     prev: Option<usize>,
     next: Option<usize>,
@@ -148,38 +146,23 @@ impl FrameCache {
         }
     }
 
-    /// Looks up a frame, marking it most recently used on a hit.
-    pub fn get(&mut self, key: &FrameCacheKey) -> Option<DecodedFrame> {
-        let frame = self.get_shared(key)?;
-        Some((*frame).clone())
-    }
-
-    /// Looks up a shared frame handle without deep-copying plane data on a cache hit.
-    pub fn get_shared(&mut self, key: &FrameCacheKey) -> Option<Arc<DecodedFrame>> {
+    /// Looks up a frame without deep-copying plane buffers, marking it most recently used on a hit.
+    pub fn get(&mut self, key: &FrameCacheKey) -> Option<VideoFrame> {
         let Some(index) = self.map.get(key).copied() else {
             self.misses = self.misses.saturating_add(1);
             return None;
         };
         self.move_to_front(index);
         self.hits = self.hits.saturating_add(1);
-        let frame = self.slot(index).map(|slot| Arc::clone(&slot.frame));
+        let frame = self.slot(index).map(|slot| slot.frame.clone());
         if frame.is_none() {
             self.misses = self.misses.saturating_add(1);
         }
         frame
     }
 
-    /// Inserts or replaces a frame, evicting least-recently-used entries as needed.
-    ///
-    /// Replacing an existing key accounts for the old payload first, evicts other LRU entries
-    /// when the new payload no longer fits, and removes the key if the new frame alone exceeds
-    /// the configured byte budget. The `bytes <= max_bytes` postcondition is always preserved.
-    pub fn insert(&mut self, key: FrameCacheKey, frame: DecodedFrame) {
-        self.insert_shared(key, Arc::new(frame));
-    }
-
-    /// Inserts or replaces a shared frame handle without deep-copying plane data on insert.
-    pub fn insert_shared(&mut self, key: FrameCacheKey, frame: Arc<DecodedFrame>) {
+    /// Inserts or replaces a frame without deep-copying plane data on insert.
+    pub fn insert(&mut self, key: FrameCacheKey, frame: VideoFrame) {
         if self.config.max_frames == 0 {
             return;
         }
@@ -346,20 +329,18 @@ impl FrameCache {
     }
 }
 
-fn frame_payload_bytes(frame: &Arc<DecodedFrame>) -> usize {
-    frame.planes.iter().fold(0usize, |total, plane| {
-        total.saturating_add(plane.data.len())
-    })
+fn frame_payload_bytes(frame: &VideoFrame) -> usize {
+    frame.payload_bytes()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{FrameCache, FrameCacheConfig};
-    use crate::contract::{DecodedFrame, Plane};
+    use crate::contract::{Plane, VideoFrame};
     use kerframe_core::{AssetId, ColorMetadata, PixelFormat};
 
-    fn frame(value: u8) -> DecodedFrame {
-        DecodedFrame::new(
+    fn frame(value: u8) -> VideoFrame {
+        VideoFrame::new(
             2,
             2,
             PixelFormat::Gray,
@@ -438,8 +419,8 @@ mod tests {
         assert_eq!(cache.bytes(), 0);
     }
 
-    fn sized_frame(bytes: usize, fill: u8) -> DecodedFrame {
-        DecodedFrame::new(
+    fn sized_frame(bytes: usize, fill: u8) -> VideoFrame {
+        VideoFrame::new(
             2,
             u32::try_from(bytes / 2).unwrap_or(1),
             PixelFormat::Gray,
@@ -463,8 +444,11 @@ mod tests {
         let held = cache
             .get(&key("a", 0))
             .ok_or_else(|| std::io::Error::other("updated key should remain present"))?;
-        assert_eq!(held.planes[0].data.len(), 80);
-        assert!(held.planes[0].data.iter().all(|byte| *byte == 3));
+        let plane0 = held
+            .plane(0)
+            .ok_or_else(|| std::io::Error::other("missing plane 0"))?;
+        assert_eq!(plane0.data.len(), 80);
+        assert!(plane0.data.iter().all(|byte| *byte == 3));
         Ok(())
     }
 

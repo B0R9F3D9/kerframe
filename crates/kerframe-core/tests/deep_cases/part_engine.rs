@@ -342,10 +342,7 @@ fn events_revisions_redo_clearing_and_load_project() {
         ..canvas()
     });
     replacement.metadata.name = "Loaded".to_owned();
-    replacement
-        .timeline
-        .tracks
-        .push(track("loaded-track", TrackKind::Video));
+    replacement.push_track(track("loaded-track", TrackKind::Video));
     let snapshot = engine.load_project(replacement.clone()).unwrap();
     assert_eq!(snapshot.revision(), 9);
     assert_eq!(engine.revision(), 9);

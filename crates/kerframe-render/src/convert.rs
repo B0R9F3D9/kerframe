@@ -47,7 +47,7 @@
 use std::borrow::Cow;
 
 use kerframe_core::PixelFormat;
-use kerframe_media::{DecodedFrame, Plane};
+use kerframe_media::{PlaneRef, VideoFrame};
 
 use crate::color::{
     P010_UNORM_RAW_SCALE, select_transfer_function, yuv8_conversion, yuv10_conversion,
@@ -157,7 +157,7 @@ struct UploadSpec<'a> {
     height: u32,
     format: wgpu::TextureFormat,
     row_bytes: usize,
-    plane: &'a Plane,
+    plane: PlaneRef<'a>,
 }
 
 /// Uploads a plane into a new sampled texture with `TEXTURE_BINDING | COPY_DST` usage.
@@ -192,7 +192,7 @@ fn upload_plane_with_usage(
         .row_bytes
         .checked_mul(rows)
         .ok_or_else(|| RenderError::InvalidFrame("plane row size overflow".to_owned()))?;
-    let data: &[u8] = &spec.plane.data;
+    let data: &[u8] = spec.plane.data;
     if spec.plane.stride < spec.row_bytes || data.len() < required {
         return Err(RenderError::InvalidFrame(format!(
             "plane {} requires stride >= {} and at least {} bytes, got stride {} and {} bytes",
@@ -254,11 +254,11 @@ fn upload_plane_with_usage(
     Ok(texture)
 }
 
-fn plane_at(frame: &DecodedFrame, index: usize) -> Result<&Plane, RenderError> {
-    frame.planes.get(index).ok_or_else(|| {
+fn plane_at(frame: &VideoFrame, index: usize) -> Result<PlaneRef<'_>, RenderError> {
+    frame.plane(index).ok_or_else(|| {
         RenderError::InvalidFrame(format!(
             "frame format {} is missing plane {index}",
-            frame.format
+            frame.meta.format
         ))
     })
 }
@@ -272,18 +272,17 @@ fn u32_len(value: u32) -> usize {
 /// YUV420P / NV12 / P010 / Gray carry no alpha plane; RGBA/BGRA frames are scanned for all
 /// visible alpha bytes equal to `0xFF` (row padding bytes are ignored, early-exit on the first
 /// non-opaque pixel). YUVA420P and ARGB/ABGR are treated conservatively as non-opaque.
-pub(crate) fn frame_alpha_is_opaque(frame: &DecodedFrame) -> bool {
-    match frame.format {
+pub(crate) fn frame_alpha_is_opaque(frame: &VideoFrame) -> bool {
+    match frame.meta.format {
         PixelFormat::Nv12 | PixelFormat::Yuv420p | PixelFormat::P010 | PixelFormat::Gray => true,
-        PixelFormat::Rgba | PixelFormat::Bgra => frame
-            .planes
-            .first()
-            .is_some_and(|plane| rgba_plane_alpha_is_opaque(plane, frame.width, frame.height)),
+        PixelFormat::Rgba | PixelFormat::Bgra => frame.plane(0).is_some_and(|plane| {
+            rgba_plane_alpha_is_opaque(plane, frame.meta.width, frame.meta.height)
+        }),
         _ => false,
     }
 }
 
-fn rgba_plane_alpha_is_opaque(plane: &Plane, width: u32, height: u32) -> bool {
+fn rgba_plane_alpha_is_opaque(plane: PlaneRef<'_>, width: u32, height: u32) -> bool {
     let Some(row_bytes) = u32_len(width).checked_mul(4) else {
         return false;
     };
@@ -338,12 +337,12 @@ fn upload_opaque_rgba_srgb(
     queue: &wgpu::Queue,
     encoder: &mut wgpu::CommandEncoder,
     gpu: &GpuResources,
-    frame: &DecodedFrame,
+    frame: &VideoFrame,
     mip_levels: u32,
     keep: &mut KeepAlive,
 ) -> Result<wgpu::TextureView, RenderError> {
     let plane = plane_at(frame, 0)?;
-    let format = match &frame.format {
+    let format = match &frame.meta.format {
         PixelFormat::Rgba => wgpu::TextureFormat::Rgba8UnormSrgb,
         PixelFormat::Bgra => wgpu::TextureFormat::Bgra8UnormSrgb,
         other => {
@@ -353,11 +352,11 @@ fn upload_opaque_rgba_srgb(
             });
         }
     };
-    let width_usize = u32_len(frame.width);
+    let width_usize = u32_len(frame.meta.width);
     let row_bytes = width_usize
         .checked_mul(4)
         .ok_or_else(|| RenderError::InvalidFrame("rgba row size overflow".to_owned()))?;
-    let rows = u32_len(frame.height);
+    let rows = u32_len(frame.meta.height);
     let required = plane
         .stride
         .checked_mul(rows)
@@ -365,7 +364,7 @@ fn upload_opaque_rgba_srgb(
     let tight_len = row_bytes
         .checked_mul(rows)
         .ok_or_else(|| RenderError::InvalidFrame("plane row size overflow".to_owned()))?;
-    let data: &[u8] = &plane.data;
+    let data: &[u8] = plane.data;
     if plane.stride < row_bytes || data.len() < required {
         return Err(RenderError::InvalidFrame(format!(
             "plane layer-rgba-srgb requires stride >= {row_bytes} and at least {required} bytes, got stride {} and {} bytes",
@@ -392,8 +391,8 @@ fn upload_opaque_rgba_srgb(
     let texture = create_texture_with_mips(
         device,
         "layer-rgba-srgb",
-        frame.width,
-        frame.height,
+        frame.meta.width,
+        frame.meta.height,
         format,
         wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
@@ -413,11 +412,11 @@ fn upload_opaque_rgba_srgb(
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(row_bytes_u32),
-            rows_per_image: Some(frame.height),
+            rows_per_image: Some(frame.meta.height),
         },
         wgpu::Extent3d {
-            width: frame.width,
-            height: frame.height,
+            width: frame.meta.width,
+            height: frame.meta.height,
             depth_or_array_layers: 1,
         },
     );
@@ -439,15 +438,22 @@ pub(crate) fn encode_input_convert(
     queue: &wgpu::Queue,
     encoder: &mut wgpu::CommandEncoder,
     gpu: &GpuResources,
-    frame: &DecodedFrame,
+    frame: &VideoFrame,
     mip_levels: u32,
     keep: &mut KeepAlive,
 ) -> Result<wgpu::TextureView, RenderError> {
     frame
         .validate_layout()
         .map_err(|error| RenderError::InvalidFrame(error.to_string()))?;
+    if frame.cpu_planes().is_none() {
+        return Err(RenderError::InvalidFrame(
+            "GPU-resident ExternalSurface frames are not yet supported by CPU upload path"
+                .to_owned(),
+        ));
+    }
 
-    if matches!(frame.format, PixelFormat::Rgba | PixelFormat::Bgra) && frame_alpha_is_opaque(frame)
+    if matches!(frame.meta.format, PixelFormat::Rgba | PixelFormat::Bgra)
+        && frame_alpha_is_opaque(frame)
     {
         return upload_opaque_rgba_srgb(device, queue, encoder, gpu, frame, mip_levels, keep);
     }
@@ -455,8 +461,8 @@ pub(crate) fn encode_input_convert(
     let target = create_texture_with_mips(
         device,
         "kerframe-layer-converted",
-        frame.width,
-        frame.height,
+        frame.meta.width,
+        frame.meta.height,
         wgpu::TextureFormat::Rgba16Float,
         wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
@@ -470,7 +476,7 @@ pub(crate) fn encode_input_convert(
         ..wgpu::TextureViewDescriptor::default()
     });
 
-    let (pipeline, bind_group, label) = match &frame.format {
+    let (pipeline, bind_group, label) = match &frame.meta.format {
         PixelFormat::Nv12 | PixelFormat::Yuv420p | PixelFormat::Yuva420p | PixelFormat::Gray => {
             convert_yuv8(device, queue, gpu, frame, keep)?
         }
@@ -518,11 +524,11 @@ fn convert_yuv8<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     gpu: &'a GpuResources,
-    frame: &DecodedFrame,
+    frame: &VideoFrame,
     keep: &mut KeepAlive,
 ) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str), RenderError> {
-    let width = frame.width;
-    let height = frame.height;
+    let width = frame.meta.width;
+    let height = frame.meta.height;
     let chroma_w = width.div_ceil(2);
     let chroma_h = height.div_ceil(2);
     let width_usize = u32_len(width);
@@ -542,7 +548,7 @@ fn convert_yuv8<'a>(
     )?;
     let y_view = keep.store_texture(y_tex);
 
-    let format_kind = match &frame.format {
+    let format_kind = match &frame.meta.format {
         PixelFormat::Nv12 => 0_usize,
         PixelFormat::Yuv420p => 1,
         PixelFormat::Yuva420p => 2,
@@ -561,7 +567,7 @@ fn convert_yuv8<'a>(
     let mut v_owned: Option<wgpu::Texture> = None;
     let mut a_owned: Option<wgpu::Texture> = None;
 
-    if frame.format == PixelFormat::Nv12 {
+    if frame.meta.format == PixelFormat::Nv12 {
         let uv_plane = plane_at(frame, 1)?;
         let uv_row_bytes = u32_len(chroma_w) * 2;
         u_owned = Some(upload_plane(
@@ -576,7 +582,7 @@ fn convert_yuv8<'a>(
                 plane: uv_plane,
             },
         )?);
-    } else if frame.format != PixelFormat::Gray {
+    } else if frame.meta.format != PixelFormat::Gray {
         let u_plane = plane_at(frame, 1)?;
         let v_plane = plane_at(frame, 2)?;
         let chroma_row_bytes = u32_len(chroma_w);
@@ -604,7 +610,7 @@ fn convert_yuv8<'a>(
                 plane: v_plane,
             },
         )?);
-        if frame.format == PixelFormat::Yuva420p {
+        if frame.meta.format == PixelFormat::Yuva420p {
             let a_plane = plane_at(frame, 3)?;
             a_owned = Some(upload_plane(
                 device,
@@ -628,8 +634,13 @@ fn convert_yuv8<'a>(
     let v_view = v_owned_view.as_ref().unwrap_or(&gpu.dummy_r8_view);
     let a_view = a_owned_view.as_ref().unwrap_or(&gpu.dummy_r8_view);
 
-    let conversion = yuv8_conversion(frame.color.matrix, frame.color.range, width, height);
-    let transfer = select_transfer_function(frame.color.transfer);
+    let conversion = yuv8_conversion(
+        frame.meta.color.matrix,
+        frame.meta.color.range,
+        width,
+        height,
+    );
+    let transfer = select_transfer_function(frame.meta.color.transfer);
     let params = yuv_params(conversion, transfer);
     let uniform = uniform_buffer(device, queue, "convert-yuv8-params", &params);
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -674,11 +685,11 @@ fn convert_p010<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     gpu: &'a GpuResources,
-    frame: &DecodedFrame,
+    frame: &VideoFrame,
     keep: &mut KeepAlive,
 ) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str), RenderError> {
-    let width = frame.width;
-    let height = frame.height;
+    let width = frame.meta.width;
+    let height = frame.meta.height;
     let chroma_w = width.div_ceil(2);
     let chroma_h = height.div_ceil(2);
     let y_plane = plane_at(frame, 0)?;
@@ -728,8 +739,13 @@ fn convert_p010<'a>(
     let y_view = keep.store_texture(y_tex);
     let uv_view = keep.store_texture(uv_tex);
 
-    let conversion = yuv10_conversion(frame.color.matrix, frame.color.range, width, height);
-    let transfer = select_transfer_function(frame.color.transfer);
+    let conversion = yuv10_conversion(
+        frame.meta.color.matrix,
+        frame.meta.color.range,
+        width,
+        height,
+    );
+    let transfer = select_transfer_function(frame.meta.color.transfer);
     let raw_scale = if use_unorm { P010_UNORM_RAW_SCALE } else { 1.0 };
     let params = p010_params(conversion, raw_scale, transfer);
     let uniform = uniform_buffer(device, queue, "convert-p010-params", &params);
@@ -794,25 +810,25 @@ fn convert_rgba8<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     gpu: &'a GpuResources,
-    frame: &DecodedFrame,
+    frame: &VideoFrame,
     keep: &mut KeepAlive,
 ) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str), RenderError> {
     let plane = plane_at(frame, 0)?;
-    let row_bytes = u32_len(frame.width) * 4;
+    let row_bytes = u32_len(frame.meta.width) * 4;
     let texture = upload_plane(
         device,
         queue,
         UploadSpec {
             label: "convert-rgba",
-            width: frame.width,
-            height: frame.height,
+            width: frame.meta.width,
+            height: frame.meta.height,
             format: wgpu::TextureFormat::Rgba8Unorm,
             row_bytes,
             plane,
         },
     )?;
     let view = keep.store_texture(texture);
-    let order = match &frame.format {
+    let order = match &frame.meta.format {
         PixelFormat::Rgba => 0_u32,
         PixelFormat::Bgra => 1,
         PixelFormat::Argb => 2,
@@ -843,6 +859,7 @@ fn convert_rgba8<'a>(
 mod tests {
     use super::*;
     use kerframe_core::ColorMetadata;
+    use kerframe_media::Plane;
 
     #[test]
     fn rgba_alpha_scan_honors_stride_and_ignores_row_padding() {
@@ -856,21 +873,27 @@ mod tests {
             data.extend_from_slice(&[10, 20, 30, 255, 40, 50, 60, 255]);
             data.extend_from_slice(&[0, 0, 0, 0]);
         }
-        let plane = Plane::new(data.clone(), stride);
-        assert!(rgba_plane_alpha_is_opaque(&plane, width, height));
+        let plane = PlaneRef {
+            data: &data,
+            stride,
+        };
+        assert!(rgba_plane_alpha_is_opaque(plane, width, height));
         assert!(row_bytes < stride);
 
         // One semi-transparent visible pixel flips the result to false.
         let mut translucent = data;
         translucent[7] = 254;
-        let plane = Plane::new(translucent, stride);
-        assert!(!rgba_plane_alpha_is_opaque(&plane, width, height));
+        let plane = PlaneRef {
+            data: &translucent,
+            stride,
+        };
+        assert!(!rgba_plane_alpha_is_opaque(plane, width, height));
     }
 
     #[test]
     fn frame_alpha_is_opaque_matches_format_contract() {
         let frame = |format: PixelFormat, planes: Vec<Plane>| {
-            DecodedFrame::new(2, 1, format, planes, ColorMetadata::default(), 0)
+            VideoFrame::new(2, 1, format, planes, ColorMetadata::default(), 0)
         };
         let opaque_plane = || Plane::new(vec![255_u8; 8], 8);
         assert!(frame_alpha_is_opaque(&frame(

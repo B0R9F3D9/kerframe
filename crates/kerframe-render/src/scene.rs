@@ -64,7 +64,7 @@ use kerframe_core::{
     ColorRange, Crop, PixelFormat, Project, SampledTransform, TimeUs, TrackKind, TransferFunction,
     scale_time_us,
 };
-use kerframe_media::{DecodedFrame, FrameProvider, FrameRequest};
+use kerframe_media::{FrameOffsets, FramePayload, FrameProvider, FrameRequest, VideoFrame};
 
 use crate::color::linear_premultiplied;
 
@@ -183,7 +183,7 @@ pub struct LayerFrameKey {
     pub asset_id: AssetId,
     /// Requested source timestamp passed to the provider.
     pub source_time_us: TimeUs,
-    /// Timestamp carried by the returned [`DecodedFrame::pts_us`].
+    /// Timestamp carried by the returned [`kerframe_media::FrameMeta::pts_us`].
     pub frame_pts_us: TimeUs,
     /// Frame width in pixels.
     pub width: u32,
@@ -198,15 +198,15 @@ pub struct LayerFrameKey {
 }
 
 impl LayerFrameKey {
-    fn new(asset_id: AssetId, source_time_us: TimeUs, frame: &DecodedFrame) -> Self {
+    fn new(asset_id: AssetId, source_time_us: TimeUs, frame: &VideoFrame) -> Self {
         Self {
             asset_id,
             source_time_us,
-            frame_pts_us: frame.pts_us,
-            width: frame.width,
-            height: frame.height,
-            format: frame.format.clone(),
-            color: LayerFrameColor::from_metadata(frame.color),
+            frame_pts_us: frame.meta.pts_us,
+            width: frame.meta.width,
+            height: frame.meta.height,
+            format: frame.meta.format.clone(),
+            color: LayerFrameColor::from_metadata(frame.meta.color),
             content_hash: frame_content_hash(frame),
         }
     }
@@ -225,39 +225,48 @@ fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-fn frame_content_hash(frame: &DecodedFrame) -> u64 {
-    let mut hash = hash_bytes(FNV_OFFSET_BASIS, &(frame.planes.len() as u64).to_le_bytes());
-    for plane in &frame.planes {
-        hash = hash_bytes(hash, &(plane.data.len() as u64).to_le_bytes());
-        hash = hash_bytes(hash, &(plane.stride as u64).to_le_bytes());
-        if plane.data.len() <= CONTENT_FULL_SCAN_LIMIT {
-            hash = hash_bytes(hash, &plane.data);
-            continue;
-        }
-        let len = plane.data.len();
-        if let Some(head) = plane.data.get(..CONTENT_SAMPLE_BYTES) {
-            hash = hash_bytes(hash, head);
-        }
-        if let Some(tail) = plane.data.get(len - CONTENT_SAMPLE_BYTES..) {
-            hash = hash_bytes(hash, tail);
-        }
-        let denominator = (CONTENT_SAMPLE_BYTES as u128) - 1;
-        for index in 0..CONTENT_SAMPLE_BYTES {
-            let sample = (len as u128 * index as u128 / denominator) as usize;
-            if let Some(&byte) = plane.data.get(sample) {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(FNV_PRIME);
+fn frame_content_hash(frame: &VideoFrame) -> u64 {
+    match &frame.payload {
+        FramePayload::Cpu(planes) => {
+            let mut hash = hash_bytes(FNV_OFFSET_BASIS, &(planes.len() as u64).to_le_bytes());
+            for plane in planes.iter() {
+                hash = hash_bytes(hash, &(plane.data.len() as u64).to_le_bytes());
+                hash = hash_bytes(hash, &(plane.stride as u64).to_le_bytes());
+                if plane.data.len() <= CONTENT_FULL_SCAN_LIMIT {
+                    hash = hash_bytes(hash, plane.data);
+                    continue;
+                }
+                let len = plane.data.len();
+                if let Some(head) = plane.data.get(..CONTENT_SAMPLE_BYTES) {
+                    hash = hash_bytes(hash, head);
+                }
+                if let Some(tail) = plane.data.get(len - CONTENT_SAMPLE_BYTES..) {
+                    hash = hash_bytes(hash, tail);
+                }
+                let denominator = (CONTENT_SAMPLE_BYTES as u128) - 1;
+                for index in 0..CONTENT_SAMPLE_BYTES {
+                    let sample = (len as u128 * index as u128 / denominator) as usize;
+                    if let Some(&byte) = plane.data.get(sample) {
+                        hash ^= u64::from(byte);
+                        hash = hash.wrapping_mul(FNV_PRIME);
+                    }
+                }
             }
+            hash
+        }
+        FramePayload::Gpu(surface) => {
+            let mut hash = hash_bytes(FNV_OFFSET_BASIS, &surface.width.to_le_bytes());
+            hash = hash_bytes(hash, &surface.height.to_le_bytes());
+            hash_bytes(hash, &surface.handle_id.to_le_bytes())
         }
     }
-    hash
 }
 
 /// Source content of a prepared layer.
 pub enum LayerContent {
     /// A validated decoded frame rendered through the input path (Input Convert Pass, or a
     /// direct sRGB upload for fully opaque RGBA/BGRA).
-    Frame(DecodedFrame),
+    Frame(VideoFrame),
     /// Deterministic diagonal-stripe placeholder (MissingMedia, decode failure, text clip).
     Placeholder,
 }
@@ -291,7 +300,7 @@ pub struct PreparedLayer {
 pub struct PreparedScene {
     /// Layers in draw order (bottom to top).
     pub layers: Vec<PreparedLayer>,
-    /// Total wall time spent inside [`FrameProvider::frame`] calls.
+    /// Total wall time spent inside [`FrameProvider::frames`] calls.
     pub decode_time: Duration,
 }
 
@@ -401,7 +410,7 @@ pub fn is_supported_input_format(format: &PixelFormat) -> bool {
 /// `max_texture_dimension_2d` is the active device limit: decoded frames larger than this are
 /// rejected and degrade to the deterministic placeholder before any GPU texture is created.
 ///
-/// Calls [`FrameProvider::frame`] synchronously for each online media clip and accumulates the
+/// Calls [`FrameProvider::frames`] synchronously for each online media clip and accumulates the
 /// elapsed time in [`PreparedScene::decode_time`]. All decode/validation/limit failures degrade
 /// to a placeholder instead of returning an error, guaranteeing deterministic output and no
 /// panics.
@@ -565,7 +574,9 @@ fn resolve_content(
     };
 
     let started = Instant::now();
-    let decoded = provider.frame(&FrameRequest::new(asset, source_time));
+    let decoded = provider
+        .frames(&FrameRequest::new(asset, source_time))
+        .and_then(|set| set.into_current(FrameOffsets::current()));
     *decode_time = decode_time.saturating_add(started.elapsed());
 
     match decoded {
@@ -573,7 +584,7 @@ fn resolve_content(
             let dims = if has_meta_dims {
                 fallback_dims
             } else {
-                let (w, h) = displayed_dimensions(frame.width, frame.height, quarters);
+                let (w, h) = displayed_dimensions(frame.meta.width, frame.meta.height, quarters);
                 (w as f32, h as f32)
             };
             let cache_key = Some(LayerFrameKey::new(asset.id.clone(), source_time, &frame));
@@ -588,9 +599,9 @@ fn resolve_content(
         Ok(frame) => {
             tracing::debug!(
                 asset = %asset.id,
-                format = %frame.format,
-                width = frame.width,
-                height = frame.height,
+                format = %frame.meta.format,
+                width = frame.meta.width,
+                height = frame.meta.height,
                 max_texture_dimension_2d,
                 "frame rejected by renderer; drawing MissingMedia placeholder"
             );
@@ -619,12 +630,13 @@ fn resolve_content(
     }
 }
 
-fn frame_is_usable(frame: &DecodedFrame, max_texture_dimension_2d: u32) -> bool {
-    frame.width > 0
-        && frame.height > 0
-        && frame.width <= max_texture_dimension_2d
-        && frame.height <= max_texture_dimension_2d
-        && is_supported_input_format(&frame.format)
+fn frame_is_usable(frame: &VideoFrame, max_texture_dimension_2d: u32) -> bool {
+    frame.meta.width > 0
+        && frame.meta.height > 0
+        && frame.meta.width <= max_texture_dimension_2d
+        && frame.meta.height <= max_texture_dimension_2d
+        && frame.cpu_planes().is_some()
+        && is_supported_input_format(&frame.meta.format)
         && frame.validate_layout().is_ok()
 }
 
@@ -632,7 +644,8 @@ fn frame_is_usable(frame: &DecodedFrame, max_texture_dimension_2d: u32) -> bool 
 mod tests {
     use super::*;
     use kerframe_core::Vec2;
-    use kerframe_media::MediaError;
+    use kerframe_media::{FrameSet, MediaError};
+    use std::sync::Arc;
 
     fn identity_transform() -> SampledTransform {
         SampledTransform {
@@ -648,7 +661,7 @@ mod tests {
     struct FailingProvider;
 
     impl FrameProvider for FailingProvider {
-        fn frame(&mut self, _request: &FrameRequest<'_>) -> Result<DecodedFrame, MediaError> {
+        fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
             Err(MediaError::Decode("boom".to_owned()))
         }
     }
@@ -758,21 +771,21 @@ mod tests {
                 ..kerframe_core::AssetMetadata::default()
             },
         ));
-        project.assets.insert(asset.id.clone(), asset);
-        let track = kerframe_core::Track {
+        project.assets.insert(asset.id.clone(), Arc::new(asset));
+        let track = Arc::new(kerframe_core::Track {
             id: kerframe_core::TrackId::from("t1"),
             kind: TrackKind::Video,
             name: "Video".to_owned(),
-            clips: vec![kerframe_core::Clip::new_media(
+            clips: vec![Arc::new(kerframe_core::Clip::new_media(
                 kerframe_core::ClipId::from("c1"),
                 AssetId::from("a1"),
                 0,
                 0,
                 1_000_000,
-            )],
+            ))],
             mute: false,
             solo: false,
-        };
+        });
         project.timeline.tracks.push(track);
 
         let mut provider = FailingProvider;
@@ -789,7 +802,7 @@ mod tests {
     }
 
     impl FrameProvider for SlowProvider {
-        fn frame(&mut self, _request: &FrameRequest<'_>) -> Result<DecodedFrame, MediaError> {
+        fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
             std::thread::sleep(self.delay);
             Err(MediaError::Decode("slow failure".to_owned()))
         }
@@ -809,21 +822,21 @@ mod tests {
                 ..kerframe_core::AssetMetadata::default()
             },
         ));
-        project.assets.insert(asset.id.clone(), asset);
-        project.timeline.tracks.push(kerframe_core::Track {
+        project.assets.insert(asset.id.clone(), Arc::new(asset));
+        project.timeline.tracks.push(Arc::new(kerframe_core::Track {
             id: kerframe_core::TrackId::from("t1"),
             kind: TrackKind::Video,
             name: "Video".to_owned(),
-            clips: vec![kerframe_core::Clip::new_media(
+            clips: vec![Arc::new(kerframe_core::Clip::new_media(
                 kerframe_core::ClipId::from("c1"),
                 AssetId::from("a1"),
                 0,
                 0,
                 1_000_000,
-            )],
+            ))],
             mute: false,
             solo: false,
-        });
+        }));
         let mut provider = SlowProvider {
             delay: Duration::from_millis(8),
         };

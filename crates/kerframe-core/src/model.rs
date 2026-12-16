@@ -18,10 +18,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::effects::Effect;
+use crate::effects::{Effect, EffectKind};
 use crate::error::CoreError;
 use crate::geometry::{Animated, Crop, LayerParams, Rgba, Transform, Vec2, finite_in_range};
 use crate::ids::{AssetId, ClipId, EffectId, TrackId};
@@ -359,6 +360,7 @@ pub enum AssetKind {
     Audio,
     Image,
     ImageSequence,
+    Lut,
 }
 
 impl AssetKind {
@@ -462,7 +464,7 @@ pub struct Track {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
-    pub clips: Vec<Clip>,
+    pub clips: Vec<Arc<Clip>>,
     #[serde(default)]
     pub mute: bool,
     #[serde(default)]
@@ -480,12 +482,22 @@ impl Track {
             solo: false,
         }
     }
+
+    /// Appends `clip` wrapped in an `Arc` to the end of `clips`.
+    pub fn push_clip(&mut self, clip: Clip) {
+        self.clips.push(Arc::new(clip));
+    }
+
+    /// Returns a unique mutable reference to `clips[index]` via copy-on-write (`Arc::make_mut`).
+    pub fn clip_mut(&mut self, index: usize) -> Option<&mut Clip> {
+        self.clips.get_mut(index).map(Arc::make_mut)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Timeline {
     #[serde(default)]
-    pub tracks: Vec<Track>,
+    pub tracks: Vec<Arc<Track>>,
 }
 
 /// Word-level timing relative to the start of a text clip.
@@ -727,7 +739,7 @@ pub struct Project {
     pub metadata: ProjectMetadata,
     pub canvas: CanvasSettings,
     #[serde(default)]
-    pub assets: BTreeMap<AssetId, Asset>,
+    pub assets: BTreeMap<AssetId, Arc<Asset>>,
     #[serde(default)]
     pub timeline: Timeline,
 }
@@ -743,12 +755,28 @@ impl Project {
         }
     }
 
+    /// Inserts or replaces an asset wrapped in `Arc`.
+    pub fn insert_asset(&mut self, asset: Asset) {
+        self.assets.insert(asset.id.clone(), Arc::new(asset));
+    }
+
+    /// Appends a track wrapped in `Arc`.
+    pub fn push_track(&mut self, track: Track) {
+        self.timeline.tracks.push(Arc::new(track));
+    }
+
+    /// Returns a unique mutable reference to `timeline.tracks[index]` via copy-on-write.
+    pub fn track_mut(&mut self, index: usize) -> Option<&mut Track> {
+        self.timeline.tracks.get_mut(index).map(Arc::make_mut)
+    }
+
     pub fn find_track(&self, track_id: &TrackId) -> Option<(usize, &Track)> {
         self.timeline
             .tracks
             .iter()
             .enumerate()
             .find(|(_, track)| &track.id == track_id)
+            .map(|(index, track)| (index, track.as_ref()))
     }
 
     pub fn find_clip(&self, clip_id: &ClipId) -> Option<(&Track, usize, &Clip)> {
@@ -758,12 +786,12 @@ impl Project {
                 .iter()
                 .enumerate()
                 .find(|(_, clip)| &clip.id == clip_id)
-                .map(|(index, clip)| (track, index, clip))
+                .map(|(index, clip)| (track.as_ref(), index, clip.as_ref()))
         })
     }
 
     pub fn find_asset(&self, asset_id: &AssetId) -> Option<&Asset> {
-        self.assets.get(asset_id)
+        self.assets.get(asset_id).map(Arc::as_ref)
     }
 
     /// Validates every structural invariant of the model.
@@ -840,7 +868,7 @@ impl Project {
         clip.crop.validate()?;
         clip.layer_params.validate(clip.duration)?;
         clip.audio.validate(clip.duration)?;
-        validate_effects(clip)?;
+        self.validate_effects(clip)?;
         if let Some(text) = &clip.text {
             validate_text_clip(track_kind, clip, text)?;
         }
@@ -996,18 +1024,36 @@ fn validate_unique_ids(project: &Project) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn validate_effects(clip: &Clip) -> Result<(), CoreError> {
-    let mut seen = BTreeSet::new();
-    for effect in &clip.effects {
-        effect.validate(clip.duration)?;
-        if !seen.insert(effect.id.clone()) {
-            return Err(CoreError::DuplicateId {
-                kind: "effect",
-                id: effect.id.to_string(),
-            });
+impl Project {
+    fn validate_effects(&self, clip: &Clip) -> Result<(), CoreError> {
+        let mut seen = BTreeSet::new();
+        for effect in &clip.effects {
+            effect.validate(clip.duration)?;
+            if let EffectKind::ColorGrade {
+                lut_asset_id: Some(lut_id),
+                ..
+            } = &effect.kind
+            {
+                let asset = self
+                    .assets
+                    .get(lut_id)
+                    .ok_or_else(|| CoreError::UnknownAsset(lut_id.clone()))?;
+                if asset.kind != AssetKind::Lut {
+                    return Err(CoreError::validation(format!(
+                        "color_grade lut_asset_id {lut_id} must reference a lut asset, found {:?}",
+                        asset.kind
+                    )));
+                }
+            }
+            if !seen.insert(effect.id.clone()) {
+                return Err(CoreError::DuplicateId {
+                    kind: "effect",
+                    id: effect.id.to_string(),
+                });
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn validate_track_sequence(track: &Track) -> Result<(), CoreError> {

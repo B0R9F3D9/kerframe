@@ -42,15 +42,19 @@ pub const INPUT_RGBA_WGSL: &str = include_str!("../../../shaders/input_rgba.wgsl
 pub const LAYER_WGSL: &str = include_str!("../../../shaders/layer.wgsl");
 /// Mip-chain downsample pass: fullscreen triangle with linear filtering from mip N-1 to mip N.
 pub const MIPGEN_WGSL: &str = include_str!("../../../shaders/mipgen.wgsl");
-/// Output Compute Pass (aligned fast path, `width % 4 == 0` for YUV): RGBA8 straight sRGB
-/// (32x4 workgroups, `pack4x8unorm`), NV12 and 10-bit planar YUV420 as 4x2-pixel threads in
-/// 16x4 workgroups with row-neighbor (horizontal halo) f32 SoA chroma exchange, dense
-/// little-endian coalesced non-atomic stores, vectorized deterministic IGN dithering and
-/// `exp2(log2)` sRGB OETF with precomputed chroma weights/scales and word addressing.
+/// Output Compute Pass (aligned fast path: `width % 4 == 0` for NV12/P010/Y10,
+/// `width % 8 == 0` for YUV420P): dense little-endian non-atomic stores, deterministic IGN dithering
+/// and exact sRGB OETF without buffer aliasing.
 pub const OUTPUT_WGSL: &str = include_str!("../../../shaders/output.wgsl");
-/// Output Compute Pass fallback for even YUV widths `width % 4 == 2`: same color/range/chroma
-/// math, atomic word packing into a pre-cleared dense buffer.
+/// Output Compute Pass fallback for YUV widths outside the non-atomic stride alignment
+/// (`width % 4 == 2` for NV12/P010/Y10 or `!width.is_multiple_of(8)` for YUV420P).
 pub const OUTPUT_ATOMIC_WGSL: &str = include_str!("../../../shaders/output_atomic.wgsl");
+/// Tier-1 direct HW storage-texture output pass for 8-bit `NV12` (`R8Unorm` + `Rg8Unorm`).
+pub const OUTPUT_SURFACE_NV12_WGSL: &str =
+    include_str!("../../../shaders/output_surface_nv12.wgsl");
+/// Tier-1 direct HW storage-texture output pass for 10-bit `P010` (`R16Unorm` + `Rg16Unorm`).
+pub const OUTPUT_SURFACE_P010_WGSL: &str =
+    include_str!("../../../shaders/output_surface_p010.wgsl");
 
 /// Packs a 4-component `f32` row. Used by all uniform structs to mirror WGSL `vec4<f32>`.
 pub type RowF32 = [f32; 4];
@@ -211,6 +215,8 @@ mod tests {
         assert!(OUTPUT_WGSL.contains("@workgroup_size(16, 4)"));
         assert!(OUTPUT_WGSL.contains("fn cs_rgba8"));
         assert!(OUTPUT_WGSL.contains("fn cs_nv12"));
+        assert!(OUTPUT_WGSL.contains("fn cs_p010le"));
+        assert!(OUTPUT_WGSL.contains("fn cs_yuv420p"));
         assert!(OUTPUT_WGSL.contains("fn cs_yuv420p10"));
         assert!(!OUTPUT_WGSL.contains("@fragment"));
         assert!(!OUTPUT_WGSL.contains("@vertex"));
@@ -223,9 +229,26 @@ mod tests {
         assert!(!OUTPUT_WGSL.contains("atomicOr("));
         assert!(!OUTPUT_WGSL.contains("clear_buffer("));
         assert!(OUTPUT_WGSL.contains("array<u32>"));
-        // One shared helper holds the single barrier; both YUV entry points call it.
-        assert_eq!(OUTPUT_WGSL.matches("workgroupBarrier()").count(), 1);
-        assert_eq!(OUTPUT_WGSL.matches("compute_4x2(").count(), 3);
+        // Count executable barriers only (ignores comments naming the intrinsic).
+        let barrier_calls = OUTPUT_WGSL
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| line.contains("workgroupBarrier()"))
+            .count();
+        assert_eq!(barrier_calls, 1);
+        assert_eq!(OUTPUT_WGSL.matches("compute_4x2(").count(), 4);
+        for surface_wgsl in [OUTPUT_SURFACE_NV12_WGSL, OUTPUT_SURFACE_P010_WGSL] {
+            assert!(surface_wgsl.contains("@workgroup_size(16, 4)"));
+            assert!(surface_wgsl.contains("smem_right_cb"));
+            assert_eq!(
+                surface_wgsl
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .filter(|line| line.contains("workgroupBarrier()"))
+                    .count(),
+                1
+            );
+        }
         assert!(!OUTPUT_WGSL.contains("smem_pack_"));
         assert!(OUTPUT_WGSL.contains("smem_right_cb"));
         assert!(OUTPUT_WGSL.contains("smem_right_cr"));
@@ -236,7 +259,7 @@ mod tests {
         assert!(OUTPUT_WGSL.contains("round-half-up"));
         assert!(OUTPUT_WGSL.contains("IGN_V_SHIFT"));
         assert!(OUTPUT_WGSL.contains("exp2(log2("));
-        assert!(OUTPUT_WGSL.contains("out_pairs"));
+        assert!(!OUTPUT_WGSL.contains("out_pairs"));
         // Atomic fallback must share the same color/OETF/IGN math and compact params layout.
         assert!(OUTPUT_ATOMIC_WGSL.contains("fma("));
         assert!(OUTPUT_ATOMIC_WGSL.contains("exp2(log2("));
@@ -252,8 +275,15 @@ mod tests {
         assert!(!OUTPUT_ATOMIC_WGSL.contains("row4"));
         // Fallback module keeps the rare unaligned-width path isolated.
         assert!(OUTPUT_ATOMIC_WGSL.contains("fn cs_nv12"));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("fn cs_p010le"));
+        assert!(OUTPUT_ATOMIC_WGSL.contains("fn cs_yuv420p"));
         assert!(OUTPUT_ATOMIC_WGSL.contains("fn cs_yuv420p10"));
         assert!(OUTPUT_ATOMIC_WGSL.contains("array<atomic<u32>>"));
+        // Tier-1 surface shaders write directly to planar storage textures.
+        assert!(OUTPUT_SURFACE_NV12_WGSL.contains("fn cs_nv12_storage"));
+        assert!(OUTPUT_SURFACE_NV12_WGSL.contains("texture_storage_2d<r8unorm, write>"));
+        assert!(OUTPUT_SURFACE_P010_WGSL.contains("fn cs_p010_storage"));
+        assert!(OUTPUT_SURFACE_P010_WGSL.contains("texture_storage_2d<r16unorm, write>"));
         // Layer shader combines specialization overrides with the W3C Multiply backdrop path.
         for token in [
             "override FAST_PATH",

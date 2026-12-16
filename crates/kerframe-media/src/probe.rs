@@ -438,6 +438,12 @@ fn parse_probe_json(
                 rotation_deg: 0,
             }
         }
+        AssetKind::Lut => {
+            return Err(MediaError::Unsupported(format!(
+                "{} is a LUT asset and cannot be probed as audio/video media",
+                path.display()
+            )));
+        }
     };
     Ok(ProbeResult { kind, metadata })
 }

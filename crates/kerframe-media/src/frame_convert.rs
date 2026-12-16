@@ -1,23 +1,16 @@
-//! Converts FFmpeg `AVFrame`s into the pinned [`DecodedFrame`] contract.
+//! Converts FFmpeg `AVFrame`s into the pinned [`VideoFrame`] contract.
 //!
 //! Hardware frames are transferred to system memory first (`AVFrame::hwframe_transfer_data`).
 //! Native layouts (`YUV420P`, `YUVJ420P`, `NV12`, `YUVA420P`, `P010LE`, `RGBA/BGRA/ARGB/ABGR`,
-//! `GRAY8`, and planar 10-bit `YUV420P10LE` packed to P010) are copied plane-by-plane without
-//! CPU color conversion; every other pixel format (`PAL8`, `YUV422P`, `YUV444P`, other 10-bit
-//! variants, etc.) is normalized to straight-alpha `RGBA8` through `libswscale` configured with
-//! the source matrix and range. Color metadata (matrix, range, primaries, transfer, bit depth)
-//! is read from the original decoded frame before hardware transfer (falling back to the
-//! software frame and then the probed asset metadata).
-//!
-//! Native layouts preserve their real metadata (`bit_depth` from the pixel-format descriptor,
-//! `YUVJ*` as full range). Conversions through `swscale -> RGBA8` return the actual output
-//! metadata: `bit_depth = 8`, `range = Full`, `matrix = Unknown` (primaries/transfer are
-//! preserved from the source metadata).
+//! `GRAY8`) capture a zero-copy reference-counted [`crate::frame_owner::OwnedAvFrame`] when backed
+//! by valid `AVBufferRef` storage; `YUV420P10LE -> P010` repacking and `libswscale -> RGBA8`
+//! fallbacks reuse caller [`ByteBufferPool`] allocations without churning the heap.
+//! Color metadata (matrix, range, primaries, transfer, bit depth) is read from the original
+//! decoded frame before hardware transfer (falling back to the software frame and then metadata).
 //!
 //! P010 storage keeps 16-bit little-endian words per sample with the stride rules from
-//! [`crate::contract::DecodedFrame`]: the 10-bit sample is MSB-aligned as `sample << 6` (low
-//! 6 bits padding/0), matching FFmpeg's native P010LE representation with no CPU normalization.
-//! `YUV420P10LE` input planes are repacked into the same layout via `(sample & 0x3FF) << 6`.
+//! [`crate::contract::FrameMeta`]: the 10-bit sample is MSB-aligned as `sample << 6` (low
+//! 6 bits zero), matching FFmpeg's native P010LE representation without GPU normalization.
 #![expect(
     unsafe_code,
     reason = "AVFrame plane access, pixel-format descriptors and swscale colorspace configuration require FFmpeg FFI isolated in kerframe-media"
@@ -30,14 +23,17 @@ use rsmpeg::avutil::AVFrame;
 use rsmpeg::ffi;
 use rsmpeg::swscale::SwsContext;
 
-use crate::contract::{DecodedFrame, MediaError, Plane};
+use crate::buffer_pool::{ByteBufferPool, PooledPlane};
+use crate::contract::{CpuPlanes, FrameMeta, MediaError, VideoFrame};
+use crate::frame_owner::{FrameOwnerError, OwnedAvFrame};
 
-/// Converts a decoded FFmpeg frame into a contract frame, preserving color metadata.
-pub(crate) fn decoded_from_frame(
+/// Converts a decoded FFmpeg frame into a [`VideoFrame`], reusing `pool` only for fallback paths.
+pub(crate) fn video_frame_from_av_frame(
     frame: &AVFrame,
     fallback_color: ColorMetadata,
     pts_us: TimeUs,
-) -> Result<DecodedFrame, MediaError> {
+    pool: &ByteBufferPool,
+) -> Result<VideoFrame, MediaError> {
     let software;
     let source: &AVFrame = if frame_is_hardware(frame) {
         let mut transferred = AVFrame::new();
@@ -62,8 +58,9 @@ pub(crate) fn decoded_from_frame(
         software_or_none(frame_is_hardware(frame), source),
         fallback_color,
     );
-    let (format, planes, color) = convert_planes(source, color)?;
-    let decoded = DecodedFrame::new(width, height, format, planes, color, pts_us);
+    let (format, planes, color) = convert_planes(source, color, pool)?;
+    let decoded =
+        VideoFrame::from_cpu_planes(FrameMeta::new(width, height, format, color, pts_us), planes);
     decoded.validate_layout()?;
     Ok(decoded)
 }
@@ -226,10 +223,31 @@ fn checked_mul(left: usize, right: usize, what: &str) -> Result<usize, MediaErro
         .ok_or_else(|| MediaError::Decode(format!("{what} overflow")))
 }
 
+fn native_planes(
+    frame: &AVFrame,
+    layout: &[(usize, usize, usize)],
+    pool: &ByteBufferPool,
+) -> Result<CpuPlanes, MediaError> {
+    let owned_attempt =
+        OwnedAvFrame::try_from_av_frame(frame, layout).map_err(|err| match err {
+            FrameOwnerError::InvalidData(msg) => MediaError::InvalidData(msg),
+            FrameOwnerError::Decode(msg) => MediaError::Decode(msg),
+        })?;
+    if let Some(owned) = owned_attempt {
+        return Ok(CpuPlanes::from_av_frame(owned));
+    }
+    let mut pooled = Vec::with_capacity(layout.len());
+    for (index, &(row_bytes, rows, _)) in layout.iter().enumerate() {
+        pooled.push(pooled_plane(frame, index, row_bytes, rows, pool)?);
+    }
+    Ok(CpuPlanes::from_pooled(pooled))
+}
+
 fn convert_planes(
     frame: &AVFrame,
     color: ColorMetadata,
-) -> Result<(PixelFormat, Vec<Plane>, ColorMetadata), MediaError> {
+    pool: &ByteBufferPool,
+) -> Result<(PixelFormat, CpuPlanes, ColorMetadata), MediaError> {
     let width = usize::try_from(frame.width)
         .map_err(|_| MediaError::Decode("negative frame width".to_owned()))?;
     let height = usize::try_from(frame.height)
@@ -240,50 +258,61 @@ fn convert_planes(
     match format {
         ffi::AV_PIX_FMT_YUV420P | ffi::AV_PIX_FMT_YUVJ420P => Ok((
             PixelFormat::Yuv420p,
-            vec![
-                plane(frame, 0, width, height)?,
-                plane(frame, 1, chroma_width, chroma_height)?,
-                plane(frame, 2, chroma_width, chroma_height)?,
-            ],
+            native_planes(
+                frame,
+                &[
+                    (width, height, 1),
+                    (chroma_width, chroma_height, 1),
+                    (chroma_width, chroma_height, 1),
+                ],
+                pool,
+            )?,
             native_color(color, format),
         )),
         ffi::AV_PIX_FMT_NV12 => {
             let uv_row = checked_mul(chroma_width, 2, "NV12 chroma row size")?;
             Ok((
                 PixelFormat::Nv12,
-                vec![
-                    plane(frame, 0, width, height)?,
-                    plane(frame, 1, uv_row, chroma_height)?,
-                ],
+                native_planes(
+                    frame,
+                    &[(width, height, 1), (uv_row, chroma_height, 1)],
+                    pool,
+                )?,
                 native_color(color, format),
             ))
         }
         ffi::AV_PIX_FMT_YUVA420P => Ok((
             PixelFormat::Yuva420p,
-            vec![
-                plane(frame, 0, width, height)?,
-                plane(frame, 1, chroma_width, chroma_height)?,
-                plane(frame, 2, chroma_width, chroma_height)?,
-                plane(frame, 3, width, height)?,
-            ],
+            native_planes(
+                frame,
+                &[
+                    (width, height, 1),
+                    (chroma_width, chroma_height, 1),
+                    (chroma_width, chroma_height, 1),
+                    (width, height, 1),
+                ],
+                pool,
+            )?,
             native_color(color, format),
         )),
         ffi::AV_PIX_FMT_P010LE => {
             let luma_row = checked_mul(width, 2, "P010 luma row size")?;
             let chroma_row = checked_mul(chroma_width, 4, "P010 chroma row size")?;
-            let luma = plane(frame, 0, luma_row, height)?;
-            let chroma = plane(frame, 1, chroma_row, chroma_height)?;
             Ok((
                 PixelFormat::P010,
-                vec![luma, chroma],
+                native_planes(
+                    frame,
+                    &[(luma_row, height, 2), (chroma_row, chroma_height, 4)],
+                    pool,
+                )?,
                 native_color(color, format),
             ))
         }
         ffi::AV_PIX_FMT_YUV420P10LE => {
-            let (out_format, planes) =
-                yuv420p10le_to_p010(frame, width, height, chroma_width, chroma_height)?;
+            let planes =
+                yuv420p10le_to_p010(frame, width, height, chroma_width, chroma_height, pool)?;
             Ok((
-                out_format,
+                PixelFormat::P010,
                 planes,
                 native_color(color, ffi::AV_PIX_FMT_YUV420P10LE),
             ))
@@ -292,7 +321,7 @@ fn convert_planes(
             let row = checked_mul(width, 4, "RGBA row size")?;
             Ok((
                 PixelFormat::Rgba,
-                vec![plane(frame, 0, row, height)?],
+                native_planes(frame, &[(row, height, 1)], pool)?,
                 native_color(color, format),
             ))
         }
@@ -300,7 +329,7 @@ fn convert_planes(
             let row = checked_mul(width, 4, "BGRA row size")?;
             Ok((
                 PixelFormat::Bgra,
-                vec![plane(frame, 0, row, height)?],
+                native_planes(frame, &[(row, height, 1)], pool)?,
                 native_color(color, format),
             ))
         }
@@ -308,7 +337,7 @@ fn convert_planes(
             let row = checked_mul(width, 4, "ARGB row size")?;
             Ok((
                 PixelFormat::Argb,
-                vec![plane(frame, 0, row, height)?],
+                native_planes(frame, &[(row, height, 1)], pool)?,
                 native_color(color, format),
             ))
         }
@@ -316,16 +345,16 @@ fn convert_planes(
             let row = checked_mul(width, 4, "ABGR row size")?;
             Ok((
                 PixelFormat::Abgr,
-                vec![plane(frame, 0, row, height)?],
+                native_planes(frame, &[(row, height, 1)], pool)?,
                 native_color(color, format),
             ))
         }
         ffi::AV_PIX_FMT_GRAY8 => Ok((
             PixelFormat::Gray,
-            vec![plane(frame, 0, width, height)?],
+            native_planes(frame, &[(width, height, 1)], pool)?,
             native_color(color, format),
         )),
-        other => convert_to_rgba(frame, other, color),
+        other => convert_to_rgba(frame, other, color, pool),
     }
 }
 
@@ -334,70 +363,134 @@ pub(crate) const fn p010_word(sample: u16) -> u16 {
     (sample & 0x03ff) << 6
 }
 
+fn plane_row_params(
+    frame: &AVFrame,
+    index: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<(*const u8, isize), MediaError> {
+    let data = frame
+        .data
+        .get(index)
+        .copied()
+        .unwrap_or(std::ptr::null_mut());
+    let linesize = frame.linesize.get(index).copied().unwrap_or(0);
+    if data.is_null() || rows == 0 || row_bytes == 0 {
+        return Err(MediaError::Decode(
+            "frame plane is missing or empty".to_owned(),
+        ));
+    }
+    if linesize == 0 {
+        return Err(MediaError::Decode(
+            "frame plane has a zero linesize".to_owned(),
+        ));
+    }
+    let stride = usize::try_from(linesize.unsigned_abs())
+        .map_err(|_| MediaError::Decode("invalid frame linesize".to_owned()))?;
+    if stride < row_bytes {
+        return Err(MediaError::Decode(format!(
+            "frame linesize {stride} is smaller than row size {row_bytes}"
+        )));
+    }
+    let line_isize = isize::try_from(linesize)
+        .map_err(|_| MediaError::Decode("invalid frame linesize".to_owned()))?;
+    Ok((data, line_isize))
+}
+
+/// Reads row `row` from a validated FFmpeg plane pointer (`row_bytes` bytes long).
+fn read_plane_row<'a>(
+    data: *const u8,
+    line_isize: isize,
+    row: usize,
+    row_bytes: usize,
+) -> Result<&'a [u8], MediaError> {
+    let row_isize = isize::try_from(row)
+        .map_err(|_| MediaError::Decode("frame row index overflow".to_owned()))?;
+    let row_offset = row_isize
+        .checked_mul(line_isize)
+        .ok_or_else(|| MediaError::Decode("frame row offset overflow".to_owned()))?;
+    // SAFETY: Caller verified `data` and `line_isize` cover `row_bytes` bytes per row within `frame`.
+    let source = unsafe { data.offset(row_offset) };
+    // SAFETY: `source` holds at least `row_bytes` readable bytes for row `row`.
+    Ok(unsafe { std::slice::from_raw_parts(source, row_bytes) })
+}
+
 fn yuv420p10le_to_p010(
     frame: &AVFrame,
     width: usize,
     height: usize,
     chroma_width: usize,
     chroma_height: usize,
-) -> Result<(PixelFormat, Vec<Plane>), MediaError> {
+    pool: &ByteBufferPool,
+) -> Result<CpuPlanes, MediaError> {
     let luma_row = checked_mul(width, 2, "P010 luma row size")?;
+    let luma_total = checked_mul(luma_row, height, "P010 luma plane size")?;
+    let (y_ptr, y_line) = plane_row_params(frame, 0, luma_row, height)?;
+    // SAFETY: `luma_total == luma_row * height` and `plane_row_params` rejected `0`; each row
+    // is `luma_row = width * 2` bytes, so `chunks_exact_mut(luma_row)` and `as_chunks_mut::<2>()`
+    // visit and initialize every byte of `dst` with zero remainder before returning `Ok(())`.
+    let luma = unsafe {
+        pool.checkout_init(luma_total, |dst| {
+            for (row, dst_row) in dst.chunks_exact_mut(luma_row).enumerate() {
+                let src_row = read_plane_row(y_ptr, y_line, row, luma_row)?;
+                for (src_pair, dst_pair) in src_row
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<2>().0.iter_mut())
+                {
+                    let word = p010_word(u16::from_le_bytes(*src_pair) & 0x03ff).to_le_bytes();
+                    dst_pair[0].write(word[0]);
+                    dst_pair[1].write(word[1]);
+                }
+            }
+            Ok::<(), MediaError>(())
+        })
+    }?;
+
     let chroma_row_input = checked_mul(chroma_width, 2, "P010 chroma input row size")?;
-    let mut luma = plane(frame, 0, luma_row, height)?;
-    for pair in luma.data.as_chunks_mut::<2>().0 {
-        let word = u16::from_le_bytes(*pair) & 0x03ff;
-        pair.copy_from_slice(&p010_word(word).to_le_bytes());
-    }
-    let u_plane = plane(frame, 1, chroma_row_input, chroma_height)?;
-    let v_plane = plane(frame, 2, chroma_row_input, chroma_height)?;
+    let (u_ptr, u_line) = plane_row_params(frame, 1, chroma_row_input, chroma_height)?;
+    let (v_ptr, v_line) = plane_row_params(frame, 2, chroma_row_input, chroma_height)?;
     let row_bytes = checked_mul(chroma_width, 4, "P010 chroma row size")?;
     let total = checked_mul(row_bytes, chroma_height, "P010 chroma plane size")?;
-    let mut chroma = vec![0u8; total];
-    for row in 0..chroma_height {
-        let u_start = checked_mul(row, u_plane.stride, "P010 U row offset")?;
-        let v_start = checked_mul(row, v_plane.stride, "P010 V row offset")?;
-        let u_end = u_start
-            .checked_add(chroma_row_input)
-            .ok_or_else(|| MediaError::Decode("P010 U row bounds overflow".to_owned()))?;
-        let v_end = v_start
-            .checked_add(chroma_row_input)
-            .ok_or_else(|| MediaError::Decode("P010 V row bounds overflow".to_owned()))?;
-        let out_start = checked_mul(row, row_bytes, "P010 output row offset")?;
-        let out_end = out_start
-            .checked_add(row_bytes)
-            .ok_or_else(|| MediaError::Decode("P010 output row bounds overflow".to_owned()))?;
-        let u_row = u_plane
-            .data
-            .get(u_start..u_end)
-            .ok_or_else(|| MediaError::Decode("P010 U plane row is out of bounds".to_owned()))?;
-        let v_row = v_plane
-            .data
-            .get(v_start..v_end)
-            .ok_or_else(|| MediaError::Decode("P010 V plane row is out of bounds".to_owned()))?;
-        let out_row = chroma.get_mut(out_start..out_end).ok_or_else(|| {
-            MediaError::Decode("P010 chroma output row is out of bounds".to_owned())
-        })?;
-        for sample in 0..chroma_width {
-            let u_index = sample
-                .checked_mul(2)
-                .ok_or_else(|| MediaError::Decode("P010 sample offset overflow".to_owned()))?;
-            let u_word = u16::from_le_bytes([u_row[u_index], u_row[u_index + 1]]) & 0x03ff;
-            let v_word = u16::from_le_bytes([v_row[u_index], v_row[u_index + 1]]) & 0x03ff;
-            let out_index = sample
-                .checked_mul(4)
-                .ok_or_else(|| MediaError::Decode("P010 output offset overflow".to_owned()))?;
-            out_row[out_index..out_index + 2].copy_from_slice(&p010_word(u_word).to_le_bytes());
-            out_row[out_index + 2..out_index + 4].copy_from_slice(&p010_word(v_word).to_le_bytes());
-        }
-    }
-    Ok((PixelFormat::P010, vec![luma, Plane::new(chroma, row_bytes)]))
+    // SAFETY: `total == row_bytes * chroma_height` with `row_bytes = chroma_width * 4` and
+    // `chroma_row_input = chroma_width * 2` (> 0); `chunks_exact_mut(row_bytes)` and
+    // `as_chunks_mut::<4>()` initialize all `total` bytes with zero remainder before `Ok(())`.
+    let chroma = unsafe {
+        pool.checkout_init(total, |dst| {
+            for (row, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
+                let u_row = read_plane_row(u_ptr, u_line, row, chroma_row_input)?;
+                let v_row = read_plane_row(v_ptr, v_line, row, chroma_row_input)?;
+                for ((u_pair, v_pair), dst_quad) in u_row
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(v_row.as_chunks::<2>().0.iter())
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    let u_bytes = p010_word(u16::from_le_bytes(*u_pair) & 0x03ff).to_le_bytes();
+                    let v_bytes = p010_word(u16::from_le_bytes(*v_pair) & 0x03ff).to_le_bytes();
+                    dst_quad[0].write(u_bytes[0]);
+                    dst_quad[1].write(u_bytes[1]);
+                    dst_quad[2].write(v_bytes[0]);
+                    dst_quad[3].write(v_bytes[1]);
+                }
+            }
+            Ok::<(), MediaError>(())
+        })
+    }?;
+    Ok(CpuPlanes::from_pooled(vec![
+        PooledPlane::new(luma, luma_row),
+        PooledPlane::new(chroma, row_bytes),
+    ]))
 }
 
 fn convert_to_rgba(
     frame: &AVFrame,
     source_format: ffi::AVPixelFormat,
     color: ColorMetadata,
-) -> Result<(PixelFormat, Vec<Plane>, ColorMetadata), MediaError> {
+    pool: &ByteBufferPool,
+) -> Result<(PixelFormat, CpuPlanes, ColorMetadata), MediaError> {
     let width = frame.width;
     let height = frame.height;
     let mut scaler = SwsContext::get_context(
@@ -434,9 +527,10 @@ fn convert_to_rgba(
         .scale_frame(frame, 0, height, &mut destination)
         .map_err(|err| MediaError::Decode(format!("swscale conversion failed: {err}")))?;
     let row_bytes = checked_mul(width_usize, 4, "frame width")?;
+    let rgba_plane = pooled_plane(&destination, 0, row_bytes, height_usize, pool)?;
     Ok((
         PixelFormat::Rgba,
-        vec![plane(&destination, 0, row_bytes, height_usize)?],
+        CpuPlanes::from_pooled(vec![rgba_plane]),
         swscale_rgba_color(color),
     ))
 }
@@ -504,27 +598,29 @@ fn configure_swscale_colorspace(
     Ok(())
 }
 
-fn plane(
+fn pooled_plane(
     frame: &AVFrame,
     index: usize,
     row_bytes: usize,
     rows: usize,
-) -> Result<Plane, MediaError> {
+    pool: &ByteBufferPool,
+) -> Result<PooledPlane, MediaError> {
     let data = frame
         .data
         .get(index)
         .copied()
         .unwrap_or(std::ptr::null_mut());
     let linesize = frame.linesize.get(index).copied().unwrap_or(0);
-    copy_plane(data, linesize, row_bytes, rows)
+    copy_plane_into(data, linesize, row_bytes, rows, pool)
 }
 
-fn copy_plane(
+fn copy_plane_into(
     data: *const u8,
     linesize: i32,
     row_bytes: usize,
     rows: usize,
-) -> Result<Plane, MediaError> {
+    pool: &ByteBufferPool,
+) -> Result<PooledPlane, MediaError> {
     if data.is_null() || rows == 0 || row_bytes == 0 {
         return Err(MediaError::Decode(
             "frame plane is missing or empty".to_owned(),
@@ -545,44 +641,38 @@ fn copy_plane(
     let total = row_bytes
         .checked_mul(rows)
         .ok_or_else(|| MediaError::Decode("frame plane size overflow".to_owned()))?;
-    let mut output = vec![0u8; total];
     let line_isize = isize::try_from(linesize)
         .map_err(|_| MediaError::Decode("invalid frame linesize".to_owned()))?;
-    for row in 0..rows {
-        let row_isize = isize::try_from(row)
-            .map_err(|_| MediaError::Decode("frame row index overflow".to_owned()))?;
-        let row_offset = row_isize
-            .checked_mul(line_isize)
-            .ok_or_else(|| MediaError::Decode("frame row offset overflow".to_owned()))?;
-        // SAFETY: `data` points at a valid FFmpeg frame plane, `linesize` is non-zero and
-        // `row_offset` was computed with checked arithmetic within the plane's `rows` rows
-        // (positive linesize walks forward, negative linesize walks backward from the start).
-        let source = unsafe { data.offset(row_offset) };
-        let dest_offset = row
-            .checked_mul(row_bytes)
-            .ok_or_else(|| MediaError::Decode("frame destination offset overflow".to_owned()))?;
-        let dest_end = dest_offset
-            .checked_add(row_bytes)
-            .ok_or_else(|| MediaError::Decode("frame destination range overflow".to_owned()))?;
-        let destination = output.get_mut(dest_offset..dest_end).ok_or_else(|| {
-            MediaError::Decode("frame destination row is out of bounds".to_owned())
-        })?;
-        // SAFETY: source and destination are non-overlapping; destination has exactly
-        // `row_bytes` bytes and source has at least `row_bytes` readable bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(source, destination.as_mut_ptr(), row_bytes);
+    let output = pool.checkout_fill(total, |dst| {
+        for row in 0..rows {
+            let row_isize = isize::try_from(row)
+                .map_err(|_| MediaError::Decode("frame row index overflow".to_owned()))?;
+            let row_offset = row_isize
+                .checked_mul(line_isize)
+                .ok_or_else(|| MediaError::Decode("frame row offset overflow".to_owned()))?;
+            // SAFETY: `data` points at a valid FFmpeg frame plane, `linesize` is non-zero and
+            // `row_offset` was computed with checked arithmetic within the plane's `rows` rows
+            // (positive linesize walks forward, negative linesize walks backward from the start).
+            let src_row = unsafe { std::slice::from_raw_parts(data.offset(row_offset), row_bytes) };
+            dst.extend_from_slice(src_row);
         }
-    }
-    Ok(Plane::new(output, row_bytes))
+        Ok::<(), MediaError>(())
+    })?;
+    Ok(PooledPlane::new(output, row_bytes))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_plane, is_yuv_source_format, p010_word, sws_colorspace, swscale_rgba_color};
-    use crate::contract::{DecodedFrame, Plane};
+    use super::{
+        copy_plane_into, is_yuv_source_format, p010_word, sws_colorspace, swscale_rgba_color,
+        video_frame_from_av_frame,
+    };
+    use crate::buffer_pool::ByteBufferPool;
+    use crate::contract::{CpuPlanes, Plane, VideoFrame};
     use kerframe_core::{
         ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange, PixelFormat, TransferFunction,
     };
+    use rsmpeg::avutil::AVFrame;
     use rsmpeg::ffi;
 
     #[test]
@@ -606,7 +696,7 @@ mod tests {
             .flat_map(|word| [word[0], word[1], word[0], word[1]])
             .take(8)
             .collect();
-        let frame = DecodedFrame::new(
+        let frame = VideoFrame::new(
             3,
             1,
             PixelFormat::P010,
@@ -667,15 +757,74 @@ mod tests {
     #[test]
     fn copy_plane_rejects_null_and_short_stride_and_handles_negative_linesize()
     -> Result<(), Box<dyn std::error::Error>> {
-        assert!(copy_plane(std::ptr::null(), 4, 4, 2).is_err());
+        let pool = ByteBufferPool::default();
+        assert!(copy_plane_into(std::ptr::null(), 4, 4, 2, &pool).is_err());
         let source = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        assert!(copy_plane(source.as_ptr(), 3, 4, 2).is_err());
-        let plane = copy_plane(source.as_ptr(), 4, 3, 2)?;
-        assert_eq!(plane.data, vec![1, 2, 3, 5, 6, 7]);
+        assert!(copy_plane_into(source.as_ptr(), 3, 4, 2, &pool).is_err());
+        let plane = copy_plane_into(source.as_ptr(), 4, 3, 2, &pool)?;
+        assert_eq!(plane.data.as_slice(), &[1, 2, 3, 5, 6, 7]);
         // Negative linesize starts at the last row and walks backwards.
         let last_row = source.as_ptr().wrapping_add(4);
-        let flipped = copy_plane(last_row, -4, 3, 2)?;
-        assert_eq!(flipped.data, vec![5, 6, 7, 1, 2, 3]);
+        let flipped = copy_plane_into(last_row, -4, 3, 2, &pool)?;
+        assert_eq!(flipped.data.as_slice(), &[5, 6, 7, 1, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn native_av_frame_captures_zero_copy_owned_av_frame() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut frame = AVFrame::new();
+        frame.set_width(8);
+        frame.set_height(4);
+        frame.set_format(ffi::AV_PIX_FMT_NV12);
+        frame.alloc_buffer()?;
+        let original_y_ptr = frame.data[0].cast_const();
+        let original_uv_ptr = frame.data[1].cast_const();
+
+        let pool = ByteBufferPool::default();
+        let converted = video_frame_from_av_frame(&frame, ColorMetadata::default(), 1234, &pool)?;
+        assert!(
+            converted
+                .cpu_planes()
+                .is_some_and(CpuPlanes::is_zero_copy_av_frame)
+        );
+        assert_eq!(
+            converted.plane(0).map(|p| p.data.as_ptr()),
+            Some(original_y_ptr)
+        );
+        assert_eq!(
+            converted.plane(1).map(|p| p.data.as_ptr()),
+            Some(original_uv_ptr)
+        );
+        assert_eq!(pool.stats().allocations, 0);
+        drop(frame);
+        // Reference-counted OwnedAvFrame keeps backing buffers alive after source AVFrame drops.
+        assert!(converted.validate_layout().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn yuv420p10le_repack_reuses_byte_buffer_pool() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = ByteBufferPool::default();
+        for pass in 0..2 {
+            let mut frame = AVFrame::new();
+            frame.set_width(4);
+            frame.set_height(4);
+            frame.set_format(ffi::AV_PIX_FMT_YUV420P10LE);
+            frame.alloc_buffer()?;
+            let converted =
+                video_frame_from_av_frame(&frame, ColorMetadata::default(), pass * 1000, &pool)?;
+            assert_eq!(converted.meta.format, PixelFormat::P010);
+            assert!(
+                !converted
+                    .cpu_planes()
+                    .is_some_and(CpuPlanes::is_zero_copy_av_frame)
+            );
+            drop(converted);
+        }
+        let stats = pool.stats();
+        assert_eq!(stats.allocations, 2);
+        assert!(stats.reuses >= 2);
         Ok(())
     }
 }

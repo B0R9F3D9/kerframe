@@ -767,40 +767,50 @@ fn set_property_effect_variants_validation_and_undo() {
 
     apply(
         &mut engine,
+        "add lut asset",
+        vec![EditCommand::AddAsset {
+            asset: lut_asset("look_lut"),
+        }],
+    );
+    apply(
+        &mut engine,
         "lut",
-        vec![set_prop(PropertyChange::EffectLutPath {
+        vec![set_prop(PropertyChange::EffectLutAssetId {
             clip_id: ClipId::from("c1"),
             effect_id: EffectId::from("grade"),
-            path: Some("look.cube".to_owned()),
+            asset_id: Some(AssetId::from("look_lut")),
         })],
     );
     assert!(matches!(
         &clip_ref(&engine, "c1").effects[0].kind,
         EffectKind::ColorGrade {
-            lut_path: Some(path),
+            lut_asset_id: Some(id),
             ..
-        } if path == "look.cube"
+        } if *id == AssetId::from("look_lut")
     ));
     engine.undo().unwrap();
     assert!(matches!(
         &clip_ref(&engine, "c1").effects[0].kind,
-        EffectKind::ColorGrade { lut_path: None, .. }
+        EffectKind::ColorGrade {
+            lut_asset_id: None,
+            ..
+        }
     ));
     let error = apply_err(
         &mut engine,
-        vec![set_prop(PropertyChange::EffectLutPath {
+        vec![set_prop(PropertyChange::EffectLutAssetId {
             clip_id: ClipId::from("c1"),
             effect_id: EffectId::from("key"),
-            path: None,
+            asset_id: None,
         })],
     );
     assert!(matches!(error, CoreError::Validation(_)));
     let error = apply_err(
         &mut engine,
-        vec![set_prop(PropertyChange::EffectLutPath {
+        vec![set_prop(PropertyChange::EffectLutAssetId {
             clip_id: ClipId::from("c1"),
             effect_id: EffectId::from("missing"),
-            path: None,
+            asset_id: None,
         })],
     );
     assert!(matches!(error, CoreError::UnknownEffect(_)));
@@ -1215,15 +1225,15 @@ fn property_change_animated_property_and_command_json_roundtrip() {
             param: EffectParam::Radius,
             value: 5.0,
         },
-        PropertyChange::EffectLutPath {
+        PropertyChange::EffectLutAssetId {
             clip_id: ClipId::from("c1"),
             effect_id: EffectId::from("fx"),
-            path: Some("a.cube".to_owned()),
+            asset_id: Some(AssetId::from("a_lut")),
         },
-        PropertyChange::EffectLutPath {
+        PropertyChange::EffectLutAssetId {
             clip_id: ClipId::from("c1"),
             effect_id: EffectId::from("fx"),
-            path: None,
+            asset_id: None,
         },
         PropertyChange::EffectKeyColor {
             clip_id: ClipId::from("c1"),

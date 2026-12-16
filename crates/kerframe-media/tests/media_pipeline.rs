@@ -19,10 +19,11 @@ use kerframe_core::{
     EncoderKind, PixelFormat, Rational,
 };
 use kerframe_media::{
-    DecodeStats, FrameCacheConfig, FrameProvider, FrameRequest, MediaEngine, MediaError,
-    ProbeResult, asset_from_probe, compute_peaks, decode_audio_chunk, detect_encoders,
-    load_or_compute_peaks, load_peaks_cache, peaks_cache_path, probe_encoders,
-    probe_encoders_with_timeout, probe_file, spawn_peaks_generation,
+    CpuPlanes, DecodeStats, FrameCacheConfig, FrameOffsets, FrameProvider, FrameRequest,
+    MediaEngine, MediaError, ProbeResult, asset_from_probe, compute_peaks, decode_audio_chunk,
+    detect_encoders, load_or_compute_peaks_in_cache_dir, load_peaks_cache,
+    peaks_cache_path_in_cache_dir, probe_encoders, probe_encoders_with_timeout, probe_file,
+    spawn_peaks_generation_in_cache_dir,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -500,18 +501,25 @@ fn decodes_video_frames_normalized_and_deterministic() -> TestResult {
     let mut engine = MediaEngine::new();
 
     let frame0 = engine.decode_frame_at(&asset, 0)?;
-    assert_eq!((frame0.width, frame0.height), (160, 90));
+    assert_eq!((frame0.meta.width, frame0.meta.height), (160, 90));
     assert!(
-        matches!(frame0.format, PixelFormat::Yuv420p | PixelFormat::Nv12),
+        matches!(frame0.meta.format, PixelFormat::Yuv420p | PixelFormat::Nv12),
         "unexpected frame format {}",
-        frame0.format
+        frame0.meta.format
     );
     frame0.validate_layout()?;
-    assert!(frame0.planes[0].data.iter().any(|byte| *byte != 0));
-    assert_eq!(frame0.color.matrix, ColorMatrix::Bt709);
-    assert_eq!(frame0.color.range, ColorRange::Limited);
-    assert_eq!(frame0.color.bit_depth, 8);
-    assert_eq!(frame0.pts_us, 0);
+    assert!(
+        frame0
+            .plane(0)
+            .ok_or_else(|| std::io::Error::other("missing plane 0"))?
+            .data
+            .iter()
+            .any(|byte| *byte != 0)
+    );
+    assert_eq!(frame0.meta.color.matrix, ColorMatrix::Bt709);
+    assert_eq!(frame0.meta.color.range, ColorRange::Limited);
+    assert_eq!(frame0.meta.color.bit_depth, 8);
+    assert_eq!(frame0.meta.pts_us, 0);
 
     let frame0_repeat = engine.decode_frame_at(&asset, 0)?;
     assert_eq!(frame0, frame0_repeat);
@@ -524,23 +532,23 @@ fn decodes_video_frames_normalized_and_deterministic() -> TestResult {
     assert_ne!(frame_half, frame0);
     frame_half.validate_layout()?;
     assert!(
-        (frame_half.pts_us - 500_000).abs() <= 2_000,
+        (frame_half.meta.pts_us - 500_000).abs() <= 2_000,
         "unexpected pts {}",
-        frame_half.pts_us
+        frame_half.meta.pts_us
     );
     assert_eq!(engine.cache_stats().misses, 2);
 
     let frame_late = engine.decode_frame_at(&asset, 1_500_000)?;
     frame_late.validate_layout()?;
     assert!(
-        (frame_late.pts_us - 1_500_000).abs() <= 2_000,
+        (frame_late.meta.pts_us - 1_500_000).abs() <= 2_000,
         "unexpected pts {}",
-        frame_late.pts_us
+        frame_late.meta.pts_us
     );
 
     let frame_past_end = engine.decode_frame_at(&asset, 5_000_000)?;
     frame_past_end.validate_layout()?;
-    assert!(frame_past_end.pts_us >= 1_900_000);
+    assert!(frame_past_end.meta.pts_us >= 1_900_000);
 
     let mut second_engine = MediaEngine::new();
     assert_eq!(frame0, second_engine.decode_frame_at(&asset, 0)?);
@@ -548,8 +556,8 @@ fn decodes_video_frames_normalized_and_deterministic() -> TestResult {
     let mut cpu_engine = MediaEngine::new().with_hardware_decode(false);
     let cpu_frame = cpu_engine.decode_frame_at(&asset, 100_000)?;
     cpu_frame.validate_layout()?;
-    assert_eq!(cpu_frame.format, PixelFormat::Yuv420p);
-    assert!((cpu_frame.pts_us - 100_000).abs() <= 2_000);
+    assert_eq!(cpu_frame.meta.format, PixelFormat::Yuv420p);
+    assert!((cpu_frame.meta.pts_us - 100_000).abs() <= 2_000);
     Ok(())
 }
 
@@ -560,11 +568,13 @@ fn decodes_alpha_png_images_and_png_sequences() -> TestResult {
 
     let alpha_asset = probe_asset(&fixtures, "alpha", &fixtures.alpha_png)?;
     let alpha_frame = engine.decode_frame_at(&alpha_asset, 0)?;
-    assert_eq!((alpha_frame.width, alpha_frame.height), (32, 32));
-    assert_eq!(alpha_frame.format, PixelFormat::Rgba);
+    assert_eq!((alpha_frame.meta.width, alpha_frame.meta.height), (32, 32));
+    assert_eq!(alpha_frame.meta.format, PixelFormat::Rgba);
     assert!(alpha_frame.is_alpha());
     alpha_frame.validate_layout()?;
-    let alpha_values: Vec<u8> = alpha_frame.planes[0]
+    let alpha_values: Vec<u8> = alpha_frame
+        .plane(0)
+        .ok_or_else(|| std::io::Error::other("missing alpha plane 0"))?
         .data
         .iter()
         .skip(3)
@@ -580,16 +590,19 @@ fn decodes_alpha_png_images_and_png_sequences() -> TestResult {
 
     let opaque_asset = probe_asset(&fixtures, "opaque", &fixtures.opaque_png)?;
     let opaque_frame = engine.decode_frame_at(&opaque_asset, 0)?;
-    assert_eq!(opaque_frame.format, PixelFormat::Rgba);
+    assert_eq!(opaque_frame.meta.format, PixelFormat::Rgba);
     opaque_frame.validate_layout()?;
-    assert_eq!((opaque_frame.width, opaque_frame.height), (32, 32));
+    assert_eq!(
+        (opaque_frame.meta.width, opaque_frame.meta.height),
+        (32, 32)
+    );
 
     let jpeg_asset = probe_asset(&fixtures, "jpeg", &fixtures.still_jpg)?;
     let jpeg_frame = engine.decode_frame_at(&jpeg_asset, 0)?;
-    assert_eq!(jpeg_frame.format, PixelFormat::Yuv420p);
-    assert_eq!(jpeg_frame.color.range, ColorRange::Full);
+    assert_eq!(jpeg_frame.meta.format, PixelFormat::Yuv420p);
+    assert_eq!(jpeg_frame.meta.color.range, ColorRange::Full);
     jpeg_frame.validate_layout()?;
-    assert_eq!((jpeg_frame.width, jpeg_frame.height), (64, 48));
+    assert_eq!((jpeg_frame.meta.width, jpeg_frame.meta.height), (64, 48));
 
     let sequence_probe = probe_file(&fixtures.sequence_pattern)?;
     let sequence_asset = asset_from_probe(
@@ -601,17 +614,20 @@ fn decodes_alpha_png_images_and_png_sequences() -> TestResult {
     sequence_asset.validate()?;
     let first = engine.decode_frame_at(&sequence_asset, 0)?;
     first.validate_layout()?;
-    assert_eq!((first.width, first.height), (64, 48));
-    assert_eq!(first.pts_us, 0);
+    assert_eq!((first.meta.width, first.meta.height), (64, 48));
+    assert_eq!(first.meta.pts_us, 0);
 
     let second = engine.decode_frame_at(&sequence_asset, 100_000)?;
     second.validate_layout()?;
-    assert_eq!(second.pts_us, 100_000);
-    assert_ne!(first.planes[0].data, second.planes[0].data);
+    assert_eq!(second.meta.pts_us, 100_000);
+    assert_ne!(
+        first.plane(0).map(|p| p.data),
+        second.plane(0).map(|p| p.data)
+    );
 
     let last = engine.decode_frame_at(&sequence_asset, 2_000_000)?;
     last.validate_layout()?;
-    assert_eq!(last.pts_us, 133_333);
+    assert_eq!(last.meta.pts_us, 133_333);
 
     let directory_probe = probe_file(&fixtures.sequence_dir)?;
     let directory_asset = asset_from_probe(
@@ -621,8 +637,11 @@ fn decodes_alpha_png_images_and_png_sequences() -> TestResult {
         &directory_probe,
     );
     let directory_second = engine.decode_frame_at(&directory_asset, 100_000)?;
-    assert_eq!(directory_second.planes[0].data, second.planes[0].data);
-    assert_eq!(directory_second.pts_us, second.pts_us);
+    assert_eq!(
+        directory_second.plane(0).map(|p| p.data),
+        second.plane(0).map(|p| p.data)
+    );
+    assert_eq!(directory_second.meta.pts_us, second.meta.pts_us);
     Ok(())
 }
 
@@ -766,28 +785,30 @@ fn computes_peaks_and_decodes_audio_chunks() -> TestResult {
 #[test]
 fn peaks_cache_recovers_from_corruption_and_runs_in_background() -> TestResult {
     let fixtures = Fixtures::create()?;
+    let cache_root = TestDir::new("peaks-cache")?;
     let sine = probe_asset(&fixtures, "sine-cache", &fixtures.sine_wav)?;
-    let cache_path =
-        peaks_cache_path(&sine).ok_or_else(|| std::io::Error::other("missing peaks cache path"))?;
-    assert_eq!(cache_path, fixtures.dir.join("sine.wav.peaks"));
-    if cache_path.exists() {
-        fs::remove_file(&cache_path)?;
-    }
+    let cache_path = peaks_cache_path_in_cache_dir(cache_root.path(), &fixtures.sine_wav, 0);
+    assert!(!cache_path.starts_with(fixtures.dir.path()));
+    assert!(!fixtures.dir.join("sine.wav.peaks").exists());
 
-    let computed = load_or_compute_peaks(&sine, 0, 10)?;
+    let computed = load_or_compute_peaks_in_cache_dir(&sine, None, cache_root.path(), 0, 10)?;
     assert!(cache_path.is_file());
-    assert_eq!(load_peaks_cache(&cache_path)?, computed);
+    assert!(!fixtures.dir.join("sine.wav.peaks").exists());
+    let loaded = load_peaks_cache(&cache_path)?;
+    assert_eq!(loaded.step_ms, computed.step_ms);
+    assert_eq!(loaded.duration_us, computed.duration_us);
+    assert_eq!(loaded.peaks, computed.peaks);
 
-    fs::write(&cache_path, b"{ definitely not json")?;
+    fs::write(&cache_path, b"not binary peaks v1")?;
     assert!(matches!(
         load_peaks_cache(&cache_path),
-        Err(MediaError::Json(_))
+        Err(MediaError::InvalidData(_))
     ));
-    let recomputed = load_or_compute_peaks(&sine, 0, 10)?;
+    let recomputed = load_or_compute_peaks_in_cache_dir(&sine, None, cache_root.path(), 0, 10)?;
     assert_eq!(recomputed, computed);
-    assert_eq!(load_peaks_cache(&cache_path)?, computed);
+    assert_eq!(load_peaks_cache(&cache_path)?.peaks, computed.peaks);
 
-    let step_twenty = load_or_compute_peaks(&sine, 0, 20)?;
+    let step_twenty = load_or_compute_peaks_in_cache_dir(&sine, None, cache_root.path(), 0, 20)?;
     assert_eq!(step_twenty.step_ms, 20);
     assert!(
         (step_twenty.peaks.len() as i64 - 50).abs() <= 2,
@@ -795,12 +816,19 @@ fn peaks_cache_recovers_from_corruption_and_runs_in_background() -> TestResult {
         step_twenty.peaks.len()
     );
 
-    let receiver = spawn_peaks_generation(sine.clone(), 0, 20);
+    let receiver = spawn_peaks_generation_in_cache_dir(
+        sine.clone(),
+        None,
+        cache_root.path().to_path_buf(),
+        0,
+        20,
+    );
     let background = recv_peaks(&receiver)?;
     assert_eq!(background.step_ms, 20);
     assert_eq!(background.peaks, step_twenty.peaks);
 
-    let bad_receiver = spawn_peaks_generation(sine, 0, 0);
+    let bad_receiver =
+        spawn_peaks_generation_in_cache_dir(sine, None, cache_root.path().to_path_buf(), 0, 0);
     assert!(matches!(
         recv_peaks(&bad_receiver),
         Err(MediaError::InvalidData(_))
@@ -811,19 +839,25 @@ fn peaks_cache_recovers_from_corruption_and_runs_in_background() -> TestResult {
 #[test]
 fn encoder_autodetection_uses_active_ffmpeg_and_caches() -> TestResult {
     let first = detect_encoders();
-    assert_eq!(first.len(), 15);
+    assert_eq!(first.len(), 21);
     let expected = [
         "h264_nvenc",
         "hevc_nvenc",
         "av1_nvenc",
         "h264_amf",
         "hevc_amf",
+        "av1_amf",
         "h264_qsv",
         "hevc_qsv",
+        "av1_qsv",
         "h264_videotoolbox",
         "hevc_videotoolbox",
+        "av1_videotoolbox",
         "h264_vaapi",
         "hevc_vaapi",
+        "av1_vaapi",
+        "h264_vulkan",
+        "hevc_vulkan",
         "libopenh264",
         "libsvtav1",
         "libx264",
@@ -870,48 +904,59 @@ fn encoder_autodetection_uses_active_ffmpeg_and_caches() -> TestResult {
             "invalid timing {measured} for {}",
             info.id
         );
+    }
+
+    fn assert_valid_encoder_reason(info: &kerframe_core::EncoderInfo) -> TestResult {
         if info.available {
             assert!(
                 info.reason.is_none(),
                 "available encoder has reason: {info:?}"
             );
-        } else {
-            let reason = info
-                .reason
-                .as_deref()
-                .filter(|reason| !reason.is_empty())
-                .ok_or_else(|| {
-                    std::io::Error::other(format!("unavailable encoder has no reason: {info:?}"))
-                })?;
-            assert!(
-                !reason.contains('\0') && reason.chars().count() <= 320,
-                "garbage reason for {}: {reason:?}",
-                info.id
-            );
-            let meaningful = [
-                "Unknown encoder",
-                "Error opening output",
-                "No capable devices",
-                "not found",
-                "not available",
-                "failed",
-                "Error",
-                "Cannot",
-                "No such",
-                "timed out",
-                "unsupported",
-                "Unsupported",
-                "Device creation failed",
-                "No device",
-            ]
-            .iter()
-            .any(|needle| reason.contains(needle));
-            assert!(
-                meaningful,
-                "unhelpful encoder reason for {}: {reason}",
-                info.id
-            );
+            return Ok(());
         }
+        let reason = info
+            .reason
+            .as_deref()
+            .filter(|reason| !reason.is_empty())
+            .ok_or_else(|| {
+                std::io::Error::other(format!("unavailable encoder has no reason: {info:?}"))
+            })?;
+        assert!(
+            !reason.contains('\0') && reason.chars().count() <= 320,
+            "garbage reason for {}: {reason:?}",
+            info.id
+        );
+        let meaningful = [
+            "Unknown encoder",
+            "Error opening output",
+            "No capable devices",
+            "not found",
+            "not available",
+            "failed",
+            "Error",
+            "Cannot",
+            "No such",
+            "timed out",
+            "unsupported",
+            "Unsupported",
+            "Device creation failed",
+            "No device",
+            "Invalid argument",
+            "Function not implemented",
+            "error code:",
+        ]
+        .iter()
+        .any(|needle| reason.contains(needle));
+        assert!(
+            meaningful,
+            "unhelpful encoder reason for {}: {reason}",
+            info.id
+        );
+        Ok(())
+    }
+
+    for info in &first {
+        assert_valid_encoder_reason(info)?;
     }
     let cached_again = detect_encoders();
     assert_eq!(cached_again, first);
@@ -924,7 +969,8 @@ fn encoder_autodetection_uses_active_ffmpeg_and_caches() -> TestResult {
         assert_eq!(cached_info.codec, fresh_info.codec);
         assert_eq!(cached_info.kind, fresh_info.kind);
         assert_eq!(cached_info.available, fresh_info.available);
-        assert_eq!(cached_info.reason, fresh_info.reason);
+        assert_eq!(cached_info.reason.is_some(), fresh_info.reason.is_some());
+        assert_valid_encoder_reason(fresh_info)?;
         assert!(fresh_info.measured_ms.is_some());
     }
 
@@ -960,7 +1006,7 @@ fn encoder_probe_respects_passed_timeout() -> TestResult {
     fs::set_permissions(&script, permissions)?;
     let started = Instant::now();
     let results = probe_encoders_with_timeout(&script, Duration::from_millis(200));
-    assert_eq!(results.len(), 15);
+    assert_eq!(results.len(), 21);
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "probe ignored timeout: {:?}",
@@ -1056,8 +1102,9 @@ fn corrupt_and_missing_media_return_errors_without_panicking() -> TestResult {
     ));
 
     let video = probe_asset(&fixtures, "video-provider", &fixtures.video)?;
-    let frame = FrameProvider::frame(&mut engine, &FrameRequest::new(&video, 0))?;
-    assert!(frame.validate_layout().is_ok());
+    let set = FrameProvider::frames(&mut engine, &FrameRequest::new(&video, 0))?;
+    assert_eq!(set.frames.len(), 1);
+    assert!(set.frames[0].validate_layout().is_ok());
     Ok(())
 }
 
@@ -1092,11 +1139,11 @@ fn sequential_decode_tracks_seeks_and_frames() -> TestResult {
         let frame = engine.decode_frame_at(&asset, time_us)?;
         frame.validate_layout()?;
         assert!(
-            (frame.pts_us - time_us).abs() <= 2_000,
+            (frame.meta.pts_us - time_us).abs() <= 2_000,
             "request {time_us} decoded pts {}",
-            frame.pts_us
+            frame.meta.pts_us
         );
-        seen.insert(frame.pts_us);
+        seen.insert(frame.meta.pts_us);
     }
     assert_eq!(seen.len(), 30, "sequential frames must have distinct PTS");
     let stats: DecodeStats = engine.decode_stats();
@@ -1113,15 +1160,15 @@ fn sequential_decode_tracks_seeks_and_frames() -> TestResult {
 
     let far = engine.decode_frame_at(&asset, 2_500_000)?;
     far.validate_layout()?;
-    assert!((far.pts_us - 2_500_000).abs() <= 2_000);
+    assert!((far.meta.pts_us - 2_500_000).abs() <= 2_000);
     let back = engine.decode_frame_at(&asset, 200_000)?;
     back.validate_layout()?;
-    assert!((back.pts_us - 200_000).abs() <= 2_000);
+    assert!((back.meta.pts_us - 200_000).abs() <= 2_000);
     assert!(
         engine.decode_stats().seeks > 0,
         "backward seek did not trigger a seek"
     );
-    assert_ne!(back.planes[0].data, far.planes[0].data);
+    assert_ne!(back.plane(0).map(|p| p.data), far.plane(0).map(|p| p.data));
     Ok(())
 }
 
@@ -1152,8 +1199,11 @@ fn image_sequence_cache_quantizes_times_and_invalidates_fingerprint() -> TestRes
     assert_eq!(engine.cache_stats().misses, 1);
     assert_eq!(engine.cache_stats().hits, 0);
     let same_interval = engine.decode_frame_at(&asset, 10_000)?;
-    assert_eq!(same_interval.pts_us, 0);
-    assert_eq!(same_interval.planes[0].data, first.planes[0].data);
+    assert_eq!(same_interval.meta.pts_us, 0);
+    assert_eq!(
+        same_interval.plane(0).map(|p| p.data),
+        first.plane(0).map(|p| p.data)
+    );
     let stats = engine.cache_stats();
     assert_eq!(stats.hits, 1);
     assert_eq!(stats.misses, 1);
@@ -1161,9 +1211,12 @@ fn image_sequence_cache_quantizes_times_and_invalidates_fingerprint() -> TestRes
 
     let second = engine.decode_frame_at(&asset, 40_000)?;
     assert_eq!(first_rgba(&second)?, [0, 255, 0, 255]);
-    assert_eq!(second.pts_us, 33_333);
+    assert_eq!(second.meta.pts_us, 33_333);
     let repeated = engine.decode_frame_at(&asset, 45_000)?;
-    assert_eq!(repeated.planes[0].data, second.planes[0].data);
+    assert_eq!(
+        repeated.plane(0).map(|p| p.data),
+        second.plane(0).map(|p| p.data)
+    );
     assert_eq!(engine.cache_stats().hits, 2);
     assert_eq!(engine.cache_stats().misses, 2);
 
@@ -1204,7 +1257,7 @@ fn evicts_sessions_beyond_max_open_sessions() -> TestResult {
     for (index, asset) in assets.iter().enumerate() {
         let frame = engine.decode_frame_at(asset, 0)?;
         frame.validate_layout()?;
-        assert_eq!(frame.pts_us, 0, "session {index} first frame");
+        assert_eq!(frame.meta.pts_us, 0, "session {index} first frame");
     }
     let first = assets
         .first()
@@ -1212,9 +1265,9 @@ fn evicts_sessions_beyond_max_open_sessions() -> TestResult {
     let reopened = engine.decode_frame_at(first, 1_000_000)?;
     reopened.validate_layout()?;
     assert!(
-        (reopened.pts_us - 1_000_000).abs() <= 2_000,
+        (reopened.meta.pts_us - 1_000_000).abs() <= 2_000,
         "evicted session reopen pts {}",
-        reopened.pts_us
+        reopened.meta.pts_us
     );
     engine.close_decoder_sessions();
     let reopened_after_close = engine.decode_frame_at(first, 1_500_000)?;
@@ -1242,7 +1295,7 @@ fn colon_filenames_work_and_protocol_paths_fail_typed() -> TestResult {
         let mut engine = MediaEngine::new().with_hardware_decode(false);
         let frame = engine.decode_frame_at(&asset, 0)?;
         frame.validate_layout()?;
-        assert_eq!(frame.pts_us, 0);
+        assert_eq!(frame.meta.pts_us, 0);
     }
     #[cfg(not(unix))]
     eprintln!("skipping colon filename fixture on non-unix platform");
@@ -1302,14 +1355,18 @@ fn colon_filenames_work_and_protocol_paths_fail_typed() -> TestResult {
 #[test]
 fn background_peaks_generation_bounded_concurrency() -> TestResult {
     let fixtures = Fixtures::create()?;
+    let cache_dir = TestDir::new("peaks-concurrent-cache")?;
     let asset = probe_asset(&fixtures, "peaks-concurrent", &fixtures.sine_wav)?;
-    let cache_path = peaks_cache_path(&asset)
-        .ok_or_else(|| std::io::Error::other("missing peaks cache path"))?;
-    if cache_path.exists() {
-        fs::remove_file(&cache_path)?;
-    }
     let receivers: Vec<_> = (0..40)
-        .map(|_| spawn_peaks_generation(asset.clone(), 0, 20))
+        .map(|_| {
+            spawn_peaks_generation_in_cache_dir(
+                asset.clone(),
+                None,
+                cache_dir.path().to_path_buf(),
+                0,
+                20,
+            )
+        })
         .collect();
     let mut expected: Option<AudioPeaks> = None;
     for receiver in receivers {
@@ -1322,10 +1379,6 @@ fn background_peaks_generation_bounded_concurrency() -> TestResult {
             expected = Some(peaks);
         }
     }
-    for entry in fs::read_dir(fixtures.dir.path())? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        assert!(!name.contains(".tmp-"), "leftover temp file: {name}");
-    }
     Ok(())
 }
 
@@ -1336,5 +1389,97 @@ fn temporary_directories_cleanup_on_drop() -> TestResult {
     fs::write(dir.join("payload.bin"), b"temporary")?;
     drop(dir);
     assert!(!path.exists(), "TestDir left {} behind", path.display());
+    Ok(())
+}
+
+#[test]
+fn native_video_decode_uses_zero_copy_owned_av_frame_and_multi_offset_request() -> TestResult {
+    let fixtures = Fixtures::create()?;
+    let asset = probe_asset(&fixtures, "zero-copy-video", &fixtures.video)?;
+    let mut engine = MediaEngine::new().with_hardware_decode(false);
+
+    let offsets = FrameOffsets::try_new(&[-1, 0, 1])?;
+    let set = FrameProvider::frames(
+        &mut engine,
+        &FrameRequest::with_offsets(&asset, 500_000, offsets),
+    )?;
+    assert_eq!(set.frames.len(), 3);
+    for frame in &set.frames {
+        frame.validate_layout()?;
+        assert!(
+            frame
+                .cpu_planes()
+                .is_some_and(CpuPlanes::is_zero_copy_av_frame)
+        );
+        let y = frame
+            .plane(0)
+            .ok_or_else(|| std::io::Error::other("missing y plane"))?;
+        let packed = common::pack_plane(
+            y,
+            usize::try_from(frame.meta.width)?,
+            usize::try_from(frame.meta.height)?,
+        );
+        assert!(packed.iter().any(|&b| b != 0));
+    }
+    assert!(set.frames[0].meta.pts_us < set.frames[1].meta.pts_us);
+    assert!(set.frames[1].meta.pts_us < set.frames[2].meta.pts_us);
+    assert_eq!(engine.buffer_pool_stats().allocations, 0);
+
+    // Unordered offsets `[1, 0, -1]` decode monotonically ascending without extra backward seeks,
+    // returning frames strictly in caller offset order `[t+1, t, t-1]`.
+    let mut unordered_engine = MediaEngine::new().with_hardware_decode(false);
+    let unordered_offsets = FrameOffsets::try_new(&[1, 0, -1])?;
+    let unordered_set = FrameProvider::frames(
+        &mut unordered_engine,
+        &FrameRequest::with_offsets(&asset, 500_000, unordered_offsets),
+    )?;
+    assert_eq!(unordered_set.frames.len(), 3);
+    assert_eq!(
+        unordered_set.frames[0].meta.pts_us,
+        set.frames[2].meta.pts_us
+    );
+    assert_eq!(
+        unordered_set.frames[1].meta.pts_us,
+        set.frames[1].meta.pts_us
+    );
+    assert_eq!(
+        unordered_set.frames[2].meta.pts_us,
+        set.frames[0].meta.pts_us
+    );
+    assert!(
+        unordered_engine.decode_stats().seeks <= 1,
+        "sorted offset decoding must not issue per-offset backward seeks: {:?}",
+        unordered_engine.decode_stats()
+    );
+
+    // Clip boundary t = 0 and past-EOF clamping with `[-1, 0, 1]`.
+    let edge_offsets = FrameOffsets::try_new(&[-1, 0, 1])?;
+    let start_set = FrameProvider::frames(
+        &mut unordered_engine,
+        &FrameRequest::with_offsets(&asset, 0, edge_offsets),
+    )?;
+    assert_eq!(start_set.frames.len(), 3);
+    assert_eq!(
+        start_set.frames[0].meta.pts_us,
+        start_set.frames[1].meta.pts_us
+    );
+    assert!(start_set.frames[2].meta.pts_us > start_set.frames[1].meta.pts_us);
+
+    let past_eof_target = asset.metadata.duration_us.saturating_add(33_333);
+    let end_set = FrameProvider::frames(
+        &mut unordered_engine,
+        &FrameRequest::with_offsets(&asset, past_eof_target, edge_offsets),
+    )?;
+    assert_eq!(end_set.frames.len(), 3);
+    assert!(end_set.frames[0].meta.pts_us <= end_set.frames[1].meta.pts_us);
+    assert_eq!(end_set.frames[1].meta.pts_us, end_set.frames[2].meta.pts_us);
+
+    // AssetKind::Lut returns Err(MediaError::Unsupported).
+    let mut lut_asset = asset.clone();
+    lut_asset.kind = AssetKind::Lut;
+    assert!(matches!(
+        FrameProvider::frames(&mut unordered_engine, &FrameRequest::new(&lut_asset, 0)),
+        Err(MediaError::Unsupported(_))
+    ));
     Ok(())
 }

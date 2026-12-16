@@ -9,19 +9,21 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::{
-    CANVAS_H, CANVAS_W, MockProvider, assert_frame_close, assert_pixel_close, canvas, color_meta,
-    hlg_decode, hlg_decode_rgb, linear_premul, linear_rgb_to_nv12_codes, linear_to_srgb8,
-    media_asset, media_clip, pixel_rgba, pq_decode, quadrant_rgba, reorder_rgba_frame, solid_gray,
-    solid_nv12, solid_p010, solid_rgba, solid_yuv420p, solid_yuva420p, srgb_decode, srgb_encode,
-    srgb8_to_linear, track,
+    CANVAS_H, CANVAS_W, MockProvider, assert_frame_close, assert_pixel_close, canvas, clip_mut,
+    color_meta, hlg_decode, hlg_decode_rgb, linear_premul, linear_rgb_to_nv12_codes,
+    linear_to_srgb8, media_asset, media_clip, nv12_to_yuv420p, pixel_rgba, pq_decode,
+    quadrant_rgba, reorder_rgba_frame, solid_gray, solid_nv12, solid_p010, solid_rgba,
+    solid_yuv420p, solid_yuva420p, srgb_decode, srgb_encode, srgb8_to_linear, track,
 };
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, BlendMode, Clip, ClipId, ColorMatrix,
-    ColorMetadata, ColorRange, Crop, LayerParams, PixelFormat, Project, Rgba, TrackKind,
+    ColorMetadata, ColorRange, Crop, LayerParams, PixelFormat, Project, Rgba, Track, TrackKind,
     TransferFunction, Transform, Vec2,
 };
-use kerframe_media::{DecodedFrame, Plane};
+use kerframe_media::{Plane, VideoFrame};
 use kerframe_render::{Compositor, RenderDevice, RenderError};
 
 fn setup() -> (RenderDevice, Compositor) {
@@ -36,7 +38,7 @@ fn setup() -> (RenderDevice, Compositor) {
     (gpu, compositor)
 }
 
-fn project_with_tracks(width: u32, height: u32, tracks: Vec<kerframe_core::Track>) -> Project {
+fn project_with_tracks(width: u32, height: u32, tracks: Vec<Arc<Track>>) -> Project {
     let mut project = Project::new(canvas(width, height));
     project.timeline.tracks = tracks;
     project
@@ -178,7 +180,7 @@ fn two_layer_project() -> Project {
             1_000_000,
         )
     };
-    project.timeline.tracks[1].clips[0] = fg_clip;
+    *clip_mut(&mut project, 1, 0) = fg_clip;
     project
 }
 
@@ -284,7 +286,7 @@ fn crop_trims_without_stretching_and_preserves_quadrant_orientation() {
         AssetId::from("src"),
         media_asset("src", AssetKind::Image, CANVAS_W, CANVAS_H, 0),
     );
-    project.timeline.tracks[0].clips[0].crop = Crop {
+    clip_mut(&mut project, 0, 0).crop = Crop {
         left: 0.25,
         right: 0.25,
         top: 0.25,
@@ -333,12 +335,10 @@ fn rgba_channel_orders_and_straight_alpha_match() {
         [240, 220, 50, 255],
     ];
     let rgba_source = quadrant_rgba(4, 4, colors);
-    let Some(Plane {
-        data: rgba_bytes, ..
-    }) = rgba_source.planes.first()
-    else {
+    let Some(plane) = rgba_source.plane(0) else {
         panic!("RGBA source frame has no plane");
     };
+    let rgba_bytes = plane.data;
 
     let mut project = project_with_tracks(
         CANVAS_W,
@@ -439,7 +439,7 @@ fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
         media_asset("fg", AssetKind::Image, canvas_size, canvas_size, 0),
     );
     let border_srgb = [230_u8, 30, 40];
-    project.timeline.tracks[1].clips[0].layer_params = LayerParams {
+    clip_mut(&mut project, 1, 0).layer_params = LayerParams {
         corner_radius: Animated::Static(0.25),
         border_width: Animated::Static(0.1),
         border_color: Rgba::new(
@@ -584,7 +584,7 @@ fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
             AssetId::from("fg"),
             media_asset("fg", AssetKind::Image, canvas_size, canvas_size, 0),
         );
-        project.timeline.tracks[1].clips[0].transform.blend_mode = blend;
+        clip_mut(&mut project, 1, 0).transform.blend_mode = blend;
         let mut provider = MockProvider::new()
             .with(
                 "bg",
@@ -642,7 +642,7 @@ fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
         AssetId::from("fg"),
         media_asset("fg", AssetKind::Image, canvas_size, canvas_size, 0),
     );
-    project.timeline.tracks[1].clips[0].transform.opacity = Animated::Static(0.5);
+    clip_mut(&mut project, 1, 0).transform.opacity = Animated::Static(0.5);
     let fg_half = [200_u8, 100, 50, 128];
     let mut provider = MockProvider::new()
         .with(
@@ -727,7 +727,7 @@ fn render_single_frame(
     compositor: &Compositor,
     width: u32,
     height: u32,
-    frame: DecodedFrame,
+    frame: VideoFrame,
 ) -> Vec<u8> {
     let mut project = project_with_tracks(
         width,
@@ -928,7 +928,7 @@ fn yuv_input_conversion_covers_formats_matrices_ranges_and_p010() {
         }
         uv_padded.extend_from_slice(&[9_u8; 8]);
     }
-    let padded = DecodedFrame::new(
+    let padded = VideoFrame::new(
         8,
         8,
         PixelFormat::Nv12,
@@ -1161,7 +1161,7 @@ fn missing_media_placeholder_is_deterministic_and_shared_by_all_fallbacks() {
     );
     missing_project
         .assets
-        .insert(AssetId::from("src"), missing_asset);
+        .insert(AssetId::from("src"), Arc::new(missing_asset));
 
     let mut failing = MockProvider::failing();
     let first = match compositor.render_rgba8(
@@ -1240,7 +1240,7 @@ fn missing_media_placeholder_is_deterministic_and_shared_by_all_fallbacks() {
     assert_eq!(provider_fail.calls.len(), 1);
 
     // Unsupported pixel format from the provider also degrades to the same placeholder.
-    let invalid = DecodedFrame::new(
+    let invalid = VideoFrame::new(
         2,
         2,
         PixelFormat::Other("yuv411p".to_owned()),
@@ -1329,14 +1329,17 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
     );
     // Top track clip covers the left half only via crop right = 0.5, so the right half at
     // t < 500ms shows the bottom track; at t >= 500ms the bottom clip is inactive.
-    project.timeline.tracks[1].clips[0].crop = Crop {
-        left: 0.0,
-        right: 0.5,
-        top: 0.0,
-        bottom: 0.0,
-    };
-    project.timeline.tracks[1].clips[0].speed = 2.0;
-    project.timeline.tracks[1].clips[0].source_in = 100_000;
+    {
+        let top = clip_mut(&mut project, 1, 0);
+        top.crop = Crop {
+            left: 0.0,
+            right: 0.5,
+            top: 0.0,
+            bottom: 0.0,
+        };
+        top.speed = 2.0;
+        top.source_in = 100_000;
+    }
     let mut provider = MockProvider::new()
         .with("red", solid_rgba(width, height, [255, 0, 0, 255]))
         .with("blue", solid_rgba(width, height, [0, 0, 255, 255]));
@@ -1436,8 +1439,11 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
         AssetId::from("vid"),
         media_asset("vid", AssetKind::Video, width, height, 10_000_000),
     );
-    video_project.timeline.tracks[0].clips[0].source_in = 100_000;
-    video_project.timeline.tracks[0].clips[0].speed = 2.0;
+    {
+        let clip = clip_mut(&mut video_project, 0, 0);
+        clip.source_in = 100_000;
+        clip.speed = 2.0;
+    }
     let mut video_provider =
         MockProvider::new().with("vid", solid_rgba(width, height, [9, 9, 9, 255]));
     let _ = compositor.render_rgba8(
@@ -1452,7 +1458,7 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
     assert_eq!(video_provider.calls, vec![("vid".to_owned(), 600_000)]);
 
     // Disabled clips are skipped.
-    video_project.timeline.tracks[0].clips[0].enabled = false;
+    clip_mut(&mut video_project, 0, 0).enabled = false;
     video_provider.calls.clear();
     let _ = compositor.render_rgba8(
         &gpu.device,
@@ -1727,4 +1733,199 @@ fn hdr_transfer_metadata_applies_pq_hlg_and_sdr_remains_srgb() {
         4,
         "HLG chromatic OOTF",
     );
+}
+
+fn pattern_project(width: u32, height: u32) -> Project {
+    let mut project = project_with_tracks(
+        width,
+        height,
+        vec![track(
+            "pat-track",
+            TrackKind::Video,
+            vec![media_clip("pat-clip", "pat", 0, 1_000_000)],
+        )],
+    );
+    project.assets.insert(
+        AssetId::from("pat"),
+        media_asset("pat", AssetKind::Image, width, height, 0),
+    );
+    project
+}
+
+fn gradient_provider(width: u32, height: u32) -> MockProvider {
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    let max_x = width.saturating_sub(1).max(1);
+    for y in 0..height {
+        for x in 0..width {
+            let ramp = ((x * 255) / max_x) as u8;
+            let r = ramp.wrapping_add(((x * 13 + y * 29) & 0x3f) as u8);
+            let g = (((x * 19 + y * 7) % 256) as u8) ^ (((y & 1) * 37) as u8);
+            let b = 255_u8.saturating_sub(((x * 11 + y * 17) % 256) as u8);
+            data.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    let frame = VideoFrame::rgba8(width, height, data, ColorMetadata::default(), 0);
+    MockProvider::new().with("pat", frame)
+}
+
+fn checkerboard_provider(width: u32, height: u32) -> MockProvider {
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            // Saturated alternating pixels stress AVCHROMA_LOC_LEFT halo across workgroup seams.
+            let px = if ((x + y) & 1) == 0 {
+                [248, 22, 215, 255]
+            } else {
+                [18, 238, 34, 255]
+            };
+            data.extend_from_slice(&px);
+        }
+    }
+    let frame = VideoFrame::rgba8(width, height, data, ColorMetadata::default(), 0);
+    MockProvider::new().with("pat", frame)
+}
+
+const YUV_PARITY_DIMENSIONS: [(u32, u32); 7] = [
+    (160, 90),
+    (164, 90),
+    (162, 90),
+    (2, 2),
+    (4, 2),
+    (6, 2),
+    (8, 2),
+];
+
+#[test]
+fn yuv420p_and_p010le_outputs_match_nv12_and_planar10_across_all_widths() {
+    let (gpu, compositor) = setup();
+    let base_project = two_layer_project();
+
+    // Test width % 8 == 0 (fast yuv420p + fast nv12/p010/yuv420p10),
+    // width % 8 == 4 (atomic yuv420p vs fast nv12), width % 4 == 2 (all atomic),
+    // and minimal sub-workgroup widths (2x2..8x2) across flat, gradient, and checkerboard scenes.
+    for (width, height) in YUV_PARITY_DIMENSIONS {
+        let pat_project = pattern_project(width, height);
+        let scenes = [
+            ("two_layer", &base_project, two_layer_provider()),
+            ("gradient", &pat_project, gradient_provider(width, height)),
+            (
+                "checkerboard",
+                &pat_project,
+                checkerboard_provider(width, height),
+            ),
+        ];
+        for (scene_name, project, mut provider) in scenes {
+            let nv12 = compositor
+                .render_nv12_on(&gpu, project, 0, &mut provider, width, height)
+                .expect("render_nv12_on failed");
+            let yuv420p = compositor
+                .render_yuv420p_on(&gpu, project, 0, &mut provider, width, height)
+                .expect("render_yuv420p_on failed");
+            assert_eq!(
+                yuv420p.data(),
+                nv12_to_yuv420p(&nv12),
+                "{scene_name}: yuv420p must match nv12 bit-for-bit at {width}x{height}"
+            );
+
+            let planar10 = compositor
+                .render_yuv420p10_on(&gpu, project, 0, &mut provider, width, height)
+                .expect("render_yuv420p10_on failed");
+            let p010 = compositor
+                .render_p010le_on(&gpu, project, 0, &mut provider, width, height)
+                .expect("render_p010le_on failed");
+
+            let expected_y: Vec<u16> = planar10.y.iter().map(|&code| code << 6).collect();
+            assert_eq!(
+                p010.y, expected_y,
+                "{scene_name}: P010LE Y plane must match planar10 << 6 at {width}x{height}"
+            );
+            let mut expected_uv = Vec::with_capacity(planar10.u.len() * 2);
+            for (&u_code, &v_code) in planar10.u.iter().zip(planar10.v.iter()) {
+                expected_uv.push(u_code << 6);
+                expected_uv.push(v_code << 6);
+            }
+            assert_eq!(
+                p010.uv, expected_uv,
+                "{scene_name}: P010LE UV plane must match interleaved planar10 << 6 at {width}x{height}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tier1_storage_surface_outputs_match_tier3_when_supported() {
+    let (gpu, compositor) = setup();
+    let base_project = two_layer_project();
+
+    for (width, height) in YUV_PARITY_DIMENSIONS {
+        let pat_project = pattern_project(width, height);
+        let scenes = [
+            ("two_layer", &base_project, two_layer_provider()),
+            ("gradient", &pat_project, gradient_provider(width, height)),
+            (
+                "checkerboard",
+                &pat_project,
+                checkerboard_provider(width, height),
+            ),
+        ];
+        for (scene_name, project, mut provider) in scenes {
+            if compositor.supports_nv12_surface() {
+                let tier3 = compositor
+                    .render_nv12_on(&gpu, project, 0, &mut provider, width, height)
+                    .expect("tier3 nv12 failed");
+                let tier1 = compositor
+                    .render_nv12_surface_on(&gpu, project, 0, &mut provider, width, height)
+                    .expect("tier1 nv12 surface failed");
+                assert_eq!(
+                    tier1.y, tier3.y,
+                    "{scene_name}: NV12 Tier-1 Y differs at {width}x{height}"
+                );
+                assert_eq!(
+                    tier1.uv, tier3.uv,
+                    "{scene_name}: NV12 Tier-1 UV differs at {width}x{height}"
+                );
+            } else {
+                assert!(matches!(
+                    compositor.render_nv12_surface_on(
+                        &gpu,
+                        project,
+                        0,
+                        &mut provider,
+                        width,
+                        height
+                    ),
+                    Err(RenderError::InvalidConfig(_))
+                ));
+            }
+
+            if compositor.supports_p010_surface() {
+                let tier3 = compositor
+                    .render_p010le_on(&gpu, project, 0, &mut provider, width, height)
+                    .expect("tier3 p010 failed");
+                let tier1 = compositor
+                    .render_p010_surface_on(&gpu, project, 0, &mut provider, width, height)
+                    .expect("tier1 p010 surface failed");
+                assert_eq!(
+                    tier1.y, tier3.y,
+                    "{scene_name}: P010 Tier-1 Y differs at {width}x{height}"
+                );
+                assert_eq!(
+                    tier1.uv, tier3.uv,
+                    "{scene_name}: P010 Tier-1 UV differs at {width}x{height}"
+                );
+            } else {
+                assert!(matches!(
+                    compositor.render_p010_surface_on(
+                        &gpu,
+                        project,
+                        0,
+                        &mut provider,
+                        width,
+                        height
+                    ),
+                    Err(RenderError::InvalidConfig(_))
+                ));
+            }
+        }
+    }
 }

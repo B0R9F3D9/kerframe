@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -37,17 +38,84 @@ fn setup() -> (RenderDevice, Compositor) {
     (gpu, compositor)
 }
 
-fn require_encoder(encoder: &str) -> String {
+fn pick_h264_encoder() -> (String, RateControl) {
     require_ffmpeg();
     let encoders = match available_encoders() {
         Ok(encoders) => encoders,
         Err(error) => panic!("ffmpeg -encoders failed: {error}"),
     };
-    assert!(
-        encoders.iter().any(|candidate| candidate == encoder),
-        "required FFmpeg encoder {encoder} is missing from the active ffmpeg build"
-    );
-    encoder.to_owned()
+    if encoders.iter().any(|candidate| candidate == "libx264") {
+        return ("libx264".to_owned(), RateControl::Crf { value: 16.0 });
+    }
+    if let Some(detected) = kerframe_media::detect_encoders()
+        .into_iter()
+        .find(|info| info.available && info.codec == "h264" && !info.id.ends_with("_vaapi"))
+    {
+        let rc = if detected
+            .capabilities
+            .supported_rate_controls
+            .contains(&kerframe_core::RateControlKind::Crf)
+        {
+            RateControl::Crf { value: 16.0 }
+        } else {
+            RateControl::Vbr {
+                bitrate_kbps: 4_000,
+                max_bitrate_kbps: None,
+            }
+        };
+        return (detected.id, rc);
+    }
+    panic!("no working H.264 FFmpeg encoder found in {encoders:?}");
+}
+
+fn pick_10bit_encoder() -> (&'static str, String, RateControl) {
+    require_ffmpeg();
+    let encoders = match available_encoders() {
+        Ok(encoders) => encoders,
+        Err(error) => panic!("ffmpeg -encoders failed: {error}"),
+    };
+    if encoders.iter().any(|candidate| candidate == "libx265") {
+        return (
+            "hevc",
+            "libx265".to_owned(),
+            RateControl::Crf { value: 10.0 },
+        );
+    }
+    if encoders.iter().any(|candidate| candidate == "libsvtav1") {
+        return (
+            "av1",
+            "libsvtav1".to_owned(),
+            RateControl::Crf { value: 18.0 },
+        );
+    }
+    if let Some(detected) = kerframe_media::detect_encoders().into_iter().find(|info| {
+        info.available
+            && !info.id.ends_with("_vaapi")
+            && info
+                .capabilities
+                .supported_pixel_formats
+                .contains(&ExportPixelFormat::Yuv420p10le)
+    }) {
+        let codec = if detected.codec == "av1" {
+            "av1"
+        } else {
+            "hevc"
+        };
+        let rc = if detected
+            .capabilities
+            .supported_rate_controls
+            .contains(&kerframe_core::RateControlKind::Crf)
+        {
+            RateControl::Crf { value: 18.0 }
+        } else {
+            RateControl::Vbr {
+                bitrate_kbps: 6_000,
+                max_bitrate_kbps: None,
+            }
+        };
+        return (codec, detected.id, rc);
+    }
+    panic!("no 10-bit yuv420p10le FFmpeg encoder found in {encoders:?}");
 }
 
 fn export_project(width: u32, height: u32, duration_us: i64) -> Project {
@@ -118,7 +186,7 @@ fn solid_color_project(width: u32, height: u32) -> Project {
 }
 
 fn assert_stream_tags(
-    info: &std::collections::BTreeMap<String, String>,
+    info: &BTreeMap<String, String>,
     width: &str,
     height: &str,
     codec: &str,
@@ -196,7 +264,7 @@ impl AudioSampleSource for SilentSource {
 fn export_h264_mp4_320x180_10_frames_end_to_end() {
     require_ffmpeg();
     require_ffprobe();
-    let encoder = require_encoder("libx264");
+    let (encoder, _) = pick_h264_encoder();
     let (gpu, compositor) = setup();
     // 333_333 us at 30 fps -> ceil(9.99999) = 10 frames.
     let project = export_project(320, 180, 333_333);
@@ -208,7 +276,10 @@ fn export_h264_mp4_320x180_10_frames_end_to_end() {
         output_path: output_path.clone(),
         codec: "h264".to_owned(),
         encoder: Some(encoder.clone()),
-        rate_control: RateControl::Crf { value: 16.0 },
+        rate_control: RateControl::Vbr {
+            bitrate_kbps: 2_500,
+            max_bitrate_kbps: None,
+        },
         preset: Some("ultrafast".to_owned()),
         ..ExportConfig::default()
     };
@@ -251,12 +322,10 @@ fn export_h264_mp4_320x180_10_frames_end_to_end() {
     // ffmpeg argument contract: raw input color flags before -i, output tags after.
     let args = &report.ffmpeg_args;
     let joined = args.join(" ");
-    assert!(
-        joined.contains(
-            "-f rawvideo -pix_fmt nv12 -s 320x180 -r 30/1 -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -i pipe:0 -an -c:v libx264"
-        ),
-        "{joined}"
+    let expected_prefix = format!(
+        "-f rawvideo -pix_fmt yuv420p -s 320x180 -r 30/1 -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -i pipe:0 -an -c:v {encoder}"
     );
+    assert!(joined.contains(&expected_prefix), "{joined}");
     let input_index = args.iter().position(|arg| arg == "-i").expect("-i present");
     for flag in [
         "-color_range",
@@ -349,7 +418,7 @@ fn export_h264_mp4_320x180_10_frames_end_to_end() {
         let decoded = decode_video_frame_raw(&path, frame_index, "yuv420p");
         let time_us = plan.fps.frame_to_us_round(i64::from(frame_index));
         let mut expected_provider = export_provider(320, 180);
-        let nv12 = match compositor.render_nv12(
+        let yuv = match compositor.render_yuv420p(
             &gpu.device,
             &gpu.queue,
             &project,
@@ -359,9 +428,9 @@ fn export_h264_mp4_320x180_10_frames_end_to_end() {
             180,
         ) {
             Ok(frame) => frame,
-            Err(error) => panic!("expected render_nv12 failed: {error}"),
+            Err(error) => panic!("expected render_yuv420p failed: {error}"),
         };
-        let expected = nv12_to_yuv420p(&nv12);
+        let expected = yuv.data();
         assert_eq!(
             decoded.len(),
             expected.len(),
@@ -384,23 +453,40 @@ fn export_h264_mp4_320x180_10_frames_end_to_end() {
 fn export_solid_color_h264_and_10bit_hevc_preserve_yuv_codes_and_color_tags() {
     require_ffmpeg();
     require_ffprobe();
-    let h264_encoder = require_encoder("libx264");
-    let hevc_encoder = require_encoder("libx265");
+    let (h264_encoder, h264_rc) = pick_h264_encoder();
+    let (tenbit_codec, tenbit_encoder, tenbit_rc) = pick_10bit_encoder();
     let (gpu, compositor) = setup();
     let dir = TempDir::new("color");
 
     // --- 8-bit H.264 one-frame solid color: decoded YUV equals render_nv12 ---
+    let mut h264_targets = vec![(h264_encoder.clone(), h264_rc)];
+    if h264_encoder != "h264_videotoolbox"
+        && kerframe_media::detect_encoders()
+            .into_iter()
+            .any(|info| info.available && info.id == "h264_videotoolbox")
     {
+        h264_targets.push((
+            "h264_videotoolbox".to_owned(),
+            RateControl::Vbr {
+                bitrate_kbps: 4_000,
+                max_bitrate_kbps: None,
+            },
+        ));
+    }
+    for (idx, (h264_encoder, h264_rc)) in h264_targets.into_iter().enumerate() {
         let color = [200_u8, 120, 60, 255];
         let project = solid_color_project(320, 180);
         let mut provider = MockProvider::new().with("src", solid_rgba(320, 180, color));
-        let path = dir.join("solid_h264.mp4");
+        let path = dir.join(&format!("solid_h264_{idx}.mp4"));
         let output_path = path.to_string_lossy().into_owned();
         let config = ExportConfig {
             output_path,
             codec: "h264".to_owned(),
             encoder: Some(h264_encoder),
-            rate_control: RateControl::Crf { value: 8.0 },
+            rate_control: match h264_rc {
+                RateControl::Crf { .. } => RateControl::Crf { value: 8.0 },
+                other => other,
+            },
             preset: Some("medium".to_owned()),
             ..ExportConfig::default()
         };
@@ -409,7 +495,7 @@ fn export_solid_color_h264_and_10bit_hevc_preserve_yuv_codes_and_color_tags() {
             Err(error) => panic!("plan_export failed: {error}"),
         };
         assert_eq!(plan.total_frames, 1);
-        assert_eq!(plan.raw_pixel_format, RawVideoFormat::Nv12);
+        assert_eq!(plan.raw_pixel_format, RawVideoFormat::Yuv420p);
         let report = match export_video(
             &gpu,
             &compositor,
@@ -427,7 +513,7 @@ fn export_solid_color_h264_and_10bit_hevc_preserve_yuv_codes_and_color_tags() {
         assert_stream_tags(&info, "320", "180", "h264", "yuv420p", "1");
 
         let mut expected_provider = MockProvider::new().with("src", solid_rgba(320, 180, color));
-        let expected_nv12 = match compositor.render_nv12(
+        let expected_yuv = match compositor.render_yuv420p(
             &gpu.device,
             &gpu.queue,
             &project,
@@ -437,9 +523,9 @@ fn export_solid_color_h264_and_10bit_hevc_preserve_yuv_codes_and_color_tags() {
             180,
         ) {
             Ok(frame) => frame,
-            Err(error) => panic!("expected render_nv12 failed: {error}"),
+            Err(error) => panic!("expected render_yuv420p failed: {error}"),
         };
-        let expected = nv12_to_yuv420p(&expected_nv12);
+        let expected = expected_yuv.data();
         let decoded = decode_video_frame_raw(&path, 0, "yuv420p");
         assert_eq!(decoded.len(), expected.len());
         let max_diff = max_channel_diff(&decoded, &expected);
@@ -458,23 +544,37 @@ fn export_solid_color_h264_and_10bit_hevc_preserve_yuv_codes_and_color_tags() {
         );
     }
 
-    // --- 10-bit HEVC one-frame solid color: decoded yuv420p10le equals render_yuv420p10 ---
-    {
+    // --- 10-bit HEVC/AV1 one-frame solid color: decoded yuv420p10le equals render_yuv420p10 ---
+    let mut tenbit_targets = vec![(tenbit_codec, tenbit_encoder.clone(), tenbit_rc)];
+    let installed = available_encoders().unwrap_or_default();
+    if tenbit_encoder != "libsvtav1" && installed.iter().any(|candidate| candidate == "libsvtav1") {
+        tenbit_targets.push((
+            "av1",
+            "libsvtav1".to_owned(),
+            RateControl::Crf { value: 18.0 },
+        ));
+    }
+    for (idx, (tenbit_codec, tenbit_encoder, tenbit_rc)) in tenbit_targets.into_iter().enumerate() {
         let color = [180_u8, 90, 160, 255];
         let width = 160_u32;
         let height = 90_u32;
         let project = solid_color_project(width, height);
         let mut provider = MockProvider::new().with("src", solid_rgba(width, height, color));
-        let path = dir.join("solid_hevc10.mp4");
+        let path = dir.join(&format!("solid_10bit_{idx}.mp4"));
         let output_path = path.to_string_lossy().into_owned();
+        let extra_ffmpeg_args = if tenbit_encoder == "libx265" {
+            vec!["-x265-params".to_owned(), "log-level=error".to_owned()]
+        } else {
+            Vec::new()
+        };
         let config = ExportConfig {
             output_path,
-            codec: "hevc".to_owned(),
-            encoder: Some(hevc_encoder),
-            rate_control: RateControl::Crf { value: 10.0 },
+            codec: tenbit_codec.to_owned(),
+            encoder: Some(tenbit_encoder),
+            rate_control: tenbit_rc,
             preset: Some("ultrafast".to_owned()),
             pixel_format: ExportPixelFormat::Yuv420p10le,
-            extra_ffmpeg_args: vec!["-x265-params".to_owned(), "log-level=error".to_owned()],
+            extra_ffmpeg_args,
             ..ExportConfig::default()
         };
         let plan = match plan_export(&project, &config) {
@@ -500,11 +600,11 @@ fn export_solid_color_h264_and_10bit_hevc_preserve_yuv_codes_and_color_tags() {
             &mut |_status| {},
         ) {
             Ok(report) => report,
-            Err(error) => panic!("10-bit HEVC export failed: {error}"),
+            Err(error) => panic!("10-bit export failed: {error}"),
         };
         assert_eq!(report.frames_rendered, 1);
         let info = probe_video(&path).unwrap_or_else(|error| panic!("ffprobe failed: {error}"));
-        assert_stream_tags(&info, "160", "90", "hevc", "yuv420p10le", "1");
+        assert_stream_tags(&info, "160", "90", tenbit_codec, "yuv420p10le", "1");
 
         let mut expected_provider =
             MockProvider::new().with("src", solid_rgba(width, height, color));
@@ -611,7 +711,7 @@ fn export_reports_audio_unsupported_cancel_and_ffmpeg_failures() {
 
     require_ffmpeg();
     require_ffprobe();
-    let encoder = require_encoder("libx264");
+    let (encoder, rate_control) = pick_h264_encoder();
 
     // --- Pre-cancelled export must not spawn ffmpeg or create/truncate the output file ---
     {
@@ -623,6 +723,7 @@ fn export_reports_audio_unsupported_cancel_and_ffmpeg_failures() {
             output_path: path.to_string_lossy().into_owned(),
             codec: "h264".to_owned(),
             encoder: Some(encoder.clone()),
+            rate_control: rate_control.clone(),
             ..ExportConfig::default()
         };
         let options = ExportOptions {
@@ -682,6 +783,7 @@ fn export_reports_audio_unsupported_cancel_and_ffmpeg_failures() {
             output_path: path.to_string_lossy().into_owned(),
             codec: "h264".to_owned(),
             encoder: Some(encoder),
+            rate_control,
             extra_ffmpeg_args: vec!["-definitely_not_a_real_ffmpeg_option".to_owned()],
             ..ExportConfig::default()
         };
@@ -713,5 +815,240 @@ fn export_reports_audio_unsupported_cancel_and_ffmpeg_failures() {
                 .as_ref()
                 .is_some_and(|error| error.contains("ffmpeg"))
         );
+    }
+}
+
+#[test]
+fn export_range_encoder_options_and_nv12_pipeline_work_end_to_end() {
+    require_ffmpeg();
+    require_ffprobe();
+    let (encoder, rate_control) = pick_h264_encoder();
+    let (gpu, compositor) = setup();
+    let project = export_project(320, 180, 1_000_000);
+    let dir = TempDir::new("range_and_nv12");
+
+    // --- Export range [100_000; 300_000) -> 6 frames at 30 fps, plus encoder_options ---
+    {
+        let mut provider = export_provider(320, 180);
+        let path = dir.join("ranged.mp4");
+        let mut encoder_options = BTreeMap::new();
+        let (expected_flag, expected_val) = if encoder == "libx264" {
+            ("tune", "fastdecode")
+        } else {
+            ("threads", "2")
+        };
+        encoder_options.insert(expected_flag.to_owned(), expected_val.to_owned());
+        let expected_cli_flag = format!("-{expected_flag}");
+        let config = ExportConfig {
+            output_path: path.to_string_lossy().into_owned(),
+            codec: "h264".to_owned(),
+            encoder: Some(encoder),
+            rate_control,
+            preset: Some("ultrafast".to_owned()),
+            range: Some((100_000, 300_000)),
+            encoder_options,
+            ..ExportConfig::default()
+        };
+        let plan = plan_export(&project, &config).expect("ranged plan_export");
+        assert_eq!(plan.total_frames, 6);
+        assert_eq!(plan.start_us, 100_000);
+        assert!(
+            plan.ffmpeg_args
+                .windows(2)
+                .any(|pair| pair == [expected_cli_flag.as_str(), expected_val])
+        );
+        let report = export_video(
+            &gpu,
+            &compositor,
+            &project,
+            &config,
+            &mut provider,
+            None,
+            &mut |_| {},
+        )
+        .expect("ranged export");
+        assert_eq!(report.frames_rendered, 6);
+        let info = probe_video(&path).expect("ffprobe ranged");
+        assert_stream_tags(&info, "320", "180", "h264", "yuv420p", "6");
+    }
+
+    // --- Unconditional byte-exact NV12 and P010LE readback pipeline via FFmpeg rawvideo ---
+    {
+        let color = [200_u8, 120, 60, 255];
+        let solid = solid_color_project(320, 180);
+
+        let nv12_path = dir.join("out_nv12.yuv");
+        let mut nv12_provider = MockProvider::new().with("src", solid_rgba(320, 180, color));
+        let nv12_config = ExportConfig {
+            output_path: nv12_path.to_string_lossy().into_owned(),
+            codec: "h264".to_owned(),
+            encoder: Some("rawvideo".to_owned()),
+            rate_control: RateControl::Vbr {
+                bitrate_kbps: 4000,
+                max_bitrate_kbps: None,
+            },
+            pixel_format: ExportPixelFormat::Nv12,
+            ..ExportConfig::default()
+        };
+        let nv12_plan = plan_export(&solid, &nv12_config).expect("raw nv12 plan");
+        assert_eq!(nv12_plan.raw_pixel_format, RawVideoFormat::Nv12);
+        let nv12_report = export_video(
+            &gpu,
+            &compositor,
+            &solid,
+            &nv12_config,
+            &mut nv12_provider,
+            None,
+            &mut |_| {},
+        )
+        .expect("raw nv12 export");
+        assert_eq!(nv12_report.frames_rendered, 1);
+        let actual_nv12 = std::fs::read(&nv12_path).expect("read out_nv12.yuv");
+        let mut exp_nv12_provider = MockProvider::new().with("src", solid_rgba(320, 180, color));
+        let expected_nv12 = compositor
+            .render_nv12_on(&gpu, &solid, 0, &mut exp_nv12_provider, 320, 180)
+            .expect("render_nv12_on");
+        assert_eq!(actual_nv12, expected_nv12.data());
+
+        let p010_path = dir.join("out_p010.yuv");
+        let mut p010_provider = MockProvider::new().with("src", solid_rgba(320, 180, color));
+        let p010_config = ExportConfig {
+            output_path: p010_path.to_string_lossy().into_owned(),
+            codec: "hevc".to_owned(),
+            encoder: Some("rawvideo".to_owned()),
+            rate_control: RateControl::Vbr {
+                bitrate_kbps: 8000,
+                max_bitrate_kbps: None,
+            },
+            pixel_format: ExportPixelFormat::P010le,
+            ..ExportConfig::default()
+        };
+        let p010_plan = plan_export(&solid, &p010_config).expect("raw p010 plan");
+        assert_eq!(p010_plan.raw_pixel_format, RawVideoFormat::P010le);
+        let p010_report = export_video(
+            &gpu,
+            &compositor,
+            &solid,
+            &p010_config,
+            &mut p010_provider,
+            None,
+            &mut |_| {},
+        )
+        .expect("raw p010 export");
+        assert_eq!(p010_report.frames_rendered, 1);
+        let actual_p010 = std::fs::read(&p010_path).expect("read out_p010.yuv");
+        let mut exp_p010_provider = MockProvider::new().with("src", solid_rgba(320, 180, color));
+        let expected_p010 = compositor
+            .render_p010le_on(&gpu, &solid, 0, &mut exp_p010_provider, 320, 180)
+            .expect("render_p010le_on");
+        assert_eq!(actual_p010, expected_p010.to_le_bytes());
+    }
+
+    // --- Hardware MP4 Nv12 / P010le encode verification when an HW encoder supports them ---
+    let detected = kerframe_media::detect_encoders();
+    if let Some(hw) = detected.iter().find(|info| {
+        info.available
+            && info.codec == "h264"
+            && !info.id.ends_with("_vaapi")
+            && info
+                .capabilities
+                .supported_pixel_formats
+                .contains(&ExportPixelFormat::Nv12)
+    }) {
+        let color = [200_u8, 120, 60, 255];
+        let solid = solid_color_project(320, 180);
+        let path = dir.join("hw_nv12.mp4");
+        let mut provider = MockProvider::new().with("src", solid_rgba(320, 180, color));
+        let config = ExportConfig {
+            output_path: path.to_string_lossy().into_owned(),
+            codec: "h264".to_owned(),
+            encoder: Some(hw.id.clone()),
+            rate_control: RateControl::Vbr {
+                bitrate_kbps: 4000,
+                max_bitrate_kbps: None,
+            },
+            pixel_format: ExportPixelFormat::Nv12,
+            ..ExportConfig::default()
+        };
+        let plan = plan_export(&solid, &config).expect("nv12 plan");
+        assert_eq!(plan.raw_pixel_format, RawVideoFormat::Nv12);
+        let report = export_video(
+            &gpu,
+            &compositor,
+            &solid,
+            &config,
+            &mut provider,
+            None,
+            &mut |_| {},
+        )
+        .expect("nv12 export");
+        assert_eq!(report.frames_rendered, 1);
+
+        let mut expected_provider = MockProvider::new().with("src", solid_rgba(320, 180, color));
+        let expected_nv12 = compositor
+            .render_nv12_on(&gpu, &solid, 0, &mut expected_provider, 320, 180)
+            .expect("render_nv12_on");
+        let expected = nv12_to_yuv420p(&expected_nv12);
+        let decoded = decode_video_frame_raw(&path, 0, "yuv420p");
+        assert_eq!(decoded.len(), expected.len());
+        let max_diff = max_channel_diff(&decoded, &expected);
+        assert!(max_diff <= 12, "HW NV12 max diff {max_diff}");
+    }
+    if let Some(hw_p010) = detected.iter().find(|info| {
+        info.available
+            && matches!(info.codec.as_str(), "hevc" | "av1")
+            && !info.id.ends_with("_vaapi")
+            && info
+                .capabilities
+                .supported_pixel_formats
+                .contains(&ExportPixelFormat::P010le)
+    }) {
+        let color = [180_u8, 90, 160, 255];
+        let solid = solid_color_project(320, 180);
+        let path = dir.join("hw_p010.mp4");
+        let mut provider = MockProvider::new().with("src", solid_rgba(320, 180, color));
+        let config = ExportConfig {
+            output_path: path.to_string_lossy().into_owned(),
+            codec: hw_p010.codec.clone(),
+            encoder: Some(hw_p010.id.clone()),
+            rate_control: RateControl::Vbr {
+                bitrate_kbps: 8000,
+                max_bitrate_kbps: None,
+            },
+            pixel_format: ExportPixelFormat::P010le,
+            ..ExportConfig::default()
+        };
+        let plan = plan_export(&solid, &config).expect("p010 plan");
+        assert_eq!(plan.raw_pixel_format, RawVideoFormat::P010le);
+        let report = export_video(
+            &gpu,
+            &compositor,
+            &solid,
+            &config,
+            &mut provider,
+            None,
+            &mut |_| {},
+        )
+        .expect("p010 export");
+        assert_eq!(report.frames_rendered, 1);
+
+        let mut expected_provider = MockProvider::new().with("src", solid_rgba(320, 180, color));
+        let expected_10 = compositor
+            .render_yuv420p10_on(&gpu, &solid, 0, &mut expected_provider, 320, 180)
+            .expect("render_yuv420p10_on");
+        let expected_bytes = expected_10.to_le_bytes();
+        let decoded = decode_video_frame_raw(&path, 0, "yuv420p10le");
+        assert_eq!(decoded.len(), expected_bytes.len());
+        let (decoded_words, _) = decoded.as_chunks::<2>();
+        let (expected_words, _) = expected_bytes.as_chunks::<2>();
+        let max_code_diff = decoded_words
+            .iter()
+            .zip(expected_words.iter())
+            .map(|(a, b)| {
+                (i32::from(u16::from_le_bytes(*a)) - i32::from(u16::from_le_bytes(*b))).abs()
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(max_code_diff <= 16, "HW P010 max code diff {max_code_diff}");
     }
 }

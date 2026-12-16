@@ -2,13 +2,14 @@
 //! `asset_from_probe` -> `MediaEngine` (FrameProvider) -> `Compositor` -> `export_video` ->
 //! re-decode of the exported MP4.
 //!
-//! Requires FFmpeg 8 (`ffmpeg`/`ffprobe`) on PATH; panics clearly instead of skipping when the
-//! tools or `libx264` are unavailable.
+//! Requires FFmpeg 8 (`ffmpeg`/`ffprobe`) on PATH; selects available H.264 encoders so
+//! tests run on both GPL (`libx264`) and LGPL (`libopenh264`/hardware) FFmpeg builds.
 
 mod common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use common::{
     TempDir, canvas, decode_video_frame_raw, linear_rgb_to_nv12_codes, max_channel_diff,
@@ -18,7 +19,9 @@ use common::{
 use kerframe_core::{
     Asset, AssetId, AssetKind, ExportConfig, PixelFormat, Project, RateControl, TrackKind,
 };
-use kerframe_media::{FrameProvider, FrameRequest, MediaEngine, asset_from_probe, probe_file};
+use kerframe_media::{
+    FrameOffsets, FrameProvider, FrameRequest, MediaEngine, asset_from_probe, probe_file,
+};
 use kerframe_render::export::{available_encoders, plan_export};
 use kerframe_render::{Compositor, RenderDevice, export_video};
 
@@ -34,27 +37,67 @@ fn setup() -> (RenderDevice, Compositor) {
     (gpu, compositor)
 }
 
-fn require_libx264() {
+fn pick_h264_encoder() -> (String, RateControl) {
     require_ffmpeg();
     let encoders = match available_encoders() {
         Ok(encoders) => encoders,
         Err(error) => panic!("ffmpeg -encoders failed: {error}"),
     };
-    assert!(
-        encoders.iter().any(|encoder| encoder == "libx264"),
-        "libx264 is required for real-media integration tests"
-    );
+    if encoders.iter().any(|encoder| encoder == "libx264") {
+        return ("libx264".to_owned(), RateControl::Crf { value: 12.0 });
+    }
+    if let Some(detected) = kerframe_media::detect_encoders()
+        .into_iter()
+        .find(|info| info.available && info.codec == "h264" && !info.id.ends_with("_vaapi"))
+    {
+        let rc = if detected
+            .capabilities
+            .supported_rate_controls
+            .contains(&kerframe_core::RateControlKind::Crf)
+        {
+            RateControl::Crf { value: 12.0 }
+        } else {
+            RateControl::Vbr {
+                bitrate_kbps: 6_000,
+                max_bitrate_kbps: None,
+            }
+        };
+        return (detected.id, rc);
+    }
+    panic!("no working H.264 FFmpeg encoder found in {encoders:?}");
 }
 
-fn decoded_pixel_rgba(frame: &kerframe_media::DecodedFrame, x: u32, y: u32) -> [u8; 4] {
-    let Some(plane) = frame.planes.first() else {
+fn require_fixture_h264_encoder() -> (&'static str, bool) {
+    require_ffmpeg();
+    let encoders = match available_encoders() {
+        Ok(encoders) => encoders,
+        Err(error) => panic!("ffmpeg -encoders failed: {error}"),
+    };
+    if encoders.iter().any(|encoder| encoder == "libx264") {
+        return ("libx264", true);
+    }
+    if encoders.iter().any(|encoder| encoder == "libopenh264") {
+        return ("libopenh264", false);
+    }
+    if let Some(detected) = kerframe_media::detect_encoders()
+        .into_iter()
+        .find(|info| info.available && info.codec == "h264" && !info.id.ends_with("_vaapi"))
+        && detected.id == "h264_videotoolbox"
+    {
+        return ("h264_videotoolbox", false);
+    }
+    ("mpeg4", false)
+}
+
+fn decoded_pixel_rgba(frame: &kerframe_media::VideoFrame, x: u32, y: u32) -> [u8; 4] {
+    let Some(plane) = frame.plane(0) else {
         panic!("decoded RGBA frame has no plane");
     };
     let bpp = 4_usize;
     let offset = (usize::try_from(y).unwrap_or(usize::MAX) * plane.stride)
         + usize::try_from(x).unwrap_or(usize::MAX).saturating_mul(bpp);
     let bytes = &plane.data[offset..offset + bpp];
-    match frame.format {
+    match frame.meta.format {
         PixelFormat::Rgba => [bytes[0], bytes[1], bytes[2], bytes[3]],
         PixelFormat::Bgra => [bytes[2], bytes[1], bytes[0], bytes[3]],
         PixelFormat::Argb => [bytes[1], bytes[2], bytes[3], bytes[0]],
@@ -154,7 +197,7 @@ fn expected_stream_tags(info: &BTreeMap<String, String>, frames: &str) {
 fn real_png_fixtures_probe_decode_composite_export_and_redecode() {
     require_ffmpeg();
     require_ffprobe();
-    require_libx264();
+    let (h264_encoder, h264_rc) = pick_h264_encoder();
     let (gpu, compositor) = setup();
     let dir = TempDir::new("real_png");
     let width = 160_u32;
@@ -180,12 +223,15 @@ fn real_png_fixtures_probe_decode_composite_export_and_redecode() {
         );
         let asset = asset_from_probe(AssetId::from(id), Path::new(path), dir.path(), &probe);
         assert_eq!(asset.status, kerframe_core::AssetStatus::Online);
-        let frame = match engine.frame(&FrameRequest::new(&asset, 0)) {
+        let frame = match engine
+            .frames(&FrameRequest::new(&asset, 0))
+            .and_then(|set| set.into_current(FrameOffsets::current()))
+        {
             Ok(frame) => frame,
             Err(error) => panic!("MediaEngine decode of {path} failed: {error}"),
         };
         assert!(frame.validate_layout().is_ok());
-        assert_eq!((frame.width, frame.height), (width, height));
+        assert_eq!((frame.meta.width, frame.meta.height), (width, height));
         let pixel = decoded_pixel_rgba(&frame, 80, 45);
         assert_eq!(
             &pixel[..3],
@@ -199,7 +245,9 @@ fn real_png_fixtures_probe_decode_composite_export_and_redecode() {
     let mut project = Project::new(canvas(width, height));
     let mut tracks = Vec::new();
     for asset in &assets {
-        project.assets.insert(asset.id.clone(), asset.clone());
+        project
+            .assets
+            .insert(asset.id.clone(), Arc::new(asset.clone()));
     }
     let mut red_clip = media_clip("red-clip", "red", 0, 500_000);
     red_clip.asset_id = Some(AssetId::from("red"));
@@ -232,8 +280,8 @@ fn real_png_fixtures_probe_decode_composite_export_and_redecode() {
     let config = ExportConfig {
         output_path,
         codec: "h264".to_owned(),
-        encoder: Some("libx264".to_owned()),
-        rate_control: RateControl::Crf { value: 12.0 },
+        encoder: Some(h264_encoder),
+        rate_control: h264_rc,
         preset: Some("ultrafast".to_owned()),
         ..ExportConfig::default()
     };
@@ -320,7 +368,38 @@ fn assert_pixel_exact(data: &[u8], width: u32, x: u32, y: u32, expected: [u8; 4]
 fn real_mp4_fixture_probe_decode_composite_export_and_redecode() {
     require_ffmpeg();
     require_ffprobe();
-    require_libx264();
+    let (fixture_encoder, fixture_lossless) = require_fixture_h264_encoder();
+    let (export_encoder, export_rc) = pick_h264_encoder();
+    run_real_mp4_fixture_pipeline(
+        fixture_encoder,
+        fixture_lossless,
+        &export_encoder,
+        export_rc,
+    );
+
+    if fixture_lossless
+        && kerframe_media::detect_encoders()
+            .into_iter()
+            .any(|info| info.available && info.id == "h264_videotoolbox")
+    {
+        run_real_mp4_fixture_pipeline(
+            "h264_videotoolbox",
+            false,
+            "h264_videotoolbox",
+            RateControl::Vbr {
+                bitrate_kbps: 6_000,
+                max_bitrate_kbps: None,
+            },
+        );
+    }
+}
+
+fn run_real_mp4_fixture_pipeline(
+    fixture_encoder: &str,
+    fixture_lossless: bool,
+    export_encoder: &str,
+    export_rc: RateControl,
+) {
     let (gpu, compositor) = setup();
     let dir = TempDir::new("real_mp4");
     let width = 160_u32;
@@ -357,49 +436,52 @@ fn real_mp4_fixture_probe_decode_composite_export_and_redecode() {
     let video_string = video_path.to_string_lossy().into_owned();
     let size = format!("{width}x{height}");
     let rate = format!("{fps}/1");
-    run_ffmpeg(
-        &[
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "yuv420p",
-            "-s",
-            &size,
-            "-r",
-            &rate,
-            "-color_range",
-            "tv",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-i",
-            "pipe:0",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "0",
-            "-pix_fmt",
-            "yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
-            &video_string,
-        ],
-        Some(&raw_video),
-    );
+    let mut ffmpeg_args = vec![
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        "-s",
+        &size,
+        "-r",
+        &rate,
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-i",
+        "pipe:0",
+        "-c:v",
+        fixture_encoder,
+    ];
+    if fixture_lossless {
+        ffmpeg_args.extend(["-preset", "ultrafast", "-crf", "0"]);
+    } else if fixture_encoder == "mpeg4" {
+        ffmpeg_args.extend(["-qscale:v", "1"]);
+    } else {
+        ffmpeg_args.extend(["-b:v", "8000k"]);
+    }
+    ffmpeg_args.extend([
+        "-pix_fmt",
+        "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+        &video_string,
+    ]);
+    run_ffmpeg(&ffmpeg_args, Some(&raw_video));
 
     let probe = match probe_file(&video_path) {
         Ok(probe) => probe,
@@ -414,27 +496,55 @@ fn real_mp4_fixture_probe_decode_composite_export_and_redecode() {
     assert_eq!(asset.status, kerframe_core::AssetStatus::Online);
 
     let mut engine = MediaEngine::new().with_hardware_decode(false);
-    let frame_start = match engine.frame(&FrameRequest::new(&asset, 0)) {
+    let frame_start = match engine
+        .frames(&FrameRequest::new(&asset, 0))
+        .and_then(|set| set.into_current(FrameOffsets::current()))
+    {
         Ok(frame) => frame,
         Err(error) => panic!("MediaEngine decode at start failed: {error}"),
     };
-    let frame_mid = match engine.frame(&FrameRequest::new(&asset, 500_000)) {
+    let frame_mid = match engine
+        .frames(&FrameRequest::new(&asset, 500_000))
+        .and_then(|set| set.into_current(FrameOffsets::current()))
+    {
         Ok(frame) => frame,
         Err(error) => panic!("MediaEngine decode at mid failed: {error}"),
     };
     assert!(frame_start.validate_layout().is_ok());
     assert!(frame_mid.validate_layout().is_ok());
-    assert_eq!((frame_start.width, frame_start.height), (width, height));
-    assert_eq!((frame_mid.width, frame_mid.height), (width, height));
-    // Lossless H.264 preserves the fixture's YUV codes at the center pixel.
-    let start_y = frame_start.planes[0].data[45 * width as usize + 80];
-    let mid_y = frame_mid.planes[0].data[45 * width as usize + 80];
-    assert_eq!(start_y, red_codes.0.round() as u8);
-    assert_eq!(mid_y, green_codes.0.round() as u8);
+    assert_eq!(
+        (frame_start.meta.width, frame_start.meta.height),
+        (width, height)
+    );
+    assert_eq!(
+        (frame_mid.meta.width, frame_mid.meta.height),
+        (width, height)
+    );
+    let Some(start_y_plane) = frame_start.plane(0) else {
+        panic!("start Y plane missing");
+    };
+    let Some(mid_y_plane) = frame_mid.plane(0) else {
+        panic!("mid Y plane missing");
+    };
+    let start_y = start_y_plane.data[45 * start_y_plane.stride + 80];
+    let mid_y = mid_y_plane.data[45 * mid_y_plane.stride + 80];
+    let tolerance = if fixture_lossless { 0_u8 } else { 4 };
+    assert!(
+        start_y.abs_diff(red_codes.0.round() as u8) <= tolerance,
+        "start_y={start_y}, expected={}",
+        red_codes.0.round()
+    );
+    assert!(
+        mid_y.abs_diff(green_codes.0.round() as u8) <= tolerance,
+        "mid_y={mid_y}, expected={}",
+        green_codes.0.round()
+    );
     assert_ne!(start_y, mid_y);
 
     let mut project = Project::new(canvas(width, height));
-    project.assets.insert(asset.id.clone(), asset.clone());
+    project
+        .assets
+        .insert(asset.id.clone(), Arc::new(asset.clone()));
     let mut clip = media_clip("fixture-clip", "fixture", 0, 1_000_000);
     clip.asset_id = Some(asset.id.clone());
     project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
@@ -473,8 +583,8 @@ fn real_mp4_fixture_probe_decode_composite_export_and_redecode() {
     let config = ExportConfig {
         output_path,
         codec: "h264".to_owned(),
-        encoder: Some("libx264".to_owned()),
-        rate_control: RateControl::Crf { value: 14.0 },
+        encoder: Some(export_encoder.to_owned()),
+        rate_control: export_rc,
         preset: Some("ultrafast".to_owned()),
         ..ExportConfig::default()
     };

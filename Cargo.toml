@@ -20,14 +20,17 @@ repository = "https://github.com/B0R9F3D9/kerframe"
 
 [workspace.dependencies]
 # Core
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 thiserror = "2.0"
 rustc-hash = "2.1"
+arc-swap = "1.9"
 
 # Media (all FFmpeg/rsmpeg FFI stays in kerframe-media)
 rsmpeg = { version = "0.18.0", features = ["link_system_ffmpeg"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+blake3 = "1"
+directories = "6"
 
 # Render — wgpu version is locked to iced_wgpu 0.14 (wgpu ^27.0).
 wgpu = { version = "27.0", default-features = false, features = ["std", "dx12", "metal", "gles", "vulkan", "wgsl"] }
@@ -40,6 +43,8 @@ clap = { version = "4.6", features = ["derive"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 crossbeam-channel = "0.5"
 mimalloc = { version = "0.1", default-features = false }
 

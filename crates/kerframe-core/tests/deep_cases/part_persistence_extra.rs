@@ -24,8 +24,9 @@ fn rich_project_json_roundtrip_preserves_all_features() {
         audio_asset("a1", 10_000_000, 1),
         image_asset("img"),
         image_sequence_asset("seq", 5_000_000),
+        lut_asset("film_lut"),
     ] {
-        project.assets.insert(asset.id.clone(), asset);
+        project.insert_asset(asset);
     }
 
     // Rich video clip on a Video track with all transform/crop/layer/effect features.
@@ -98,7 +99,11 @@ fn rich_project_json_roundtrip_preserves_all_features() {
         contrast,
         saturation,
         temperature,
-        lut_path,
+        tint,
+        lift,
+        gamma,
+        gain,
+        lut_asset_id,
     } = &mut grade.kind
     {
         *exposure = Animated::Keyframed(vec![
@@ -108,7 +113,11 @@ fn rich_project_json_roundtrip_preserves_all_features() {
         *contrast = Animated::Static(1.1);
         *saturation = Animated::Static(1.2);
         *temperature = Animated::Static(-0.1);
-        *lut_path = Some("film.cube".to_owned());
+        *tint = Animated::Static(0.05);
+        *lift = Animated::Static(-0.02);
+        *gamma = Animated::Static(1.05);
+        *gain = Animated::Static(1.1);
+        *lut_asset_id = Some(AssetId::from("film_lut"));
     }
     let mut key = chroma_key_effect("fx_key");
     if let EffectKind::ChromaKey {
@@ -188,16 +197,21 @@ fn rich_project_json_roundtrip_preserves_all_features() {
     };
 
     let mut video_track = track("t1", TrackKind::Video);
-    video_track.clips = vec![c1, cseq];
+    video_track.clips = vec![Arc::new(c1), Arc::new(cseq)];
     let mut image_track = track("t2", TrackKind::Video);
-    image_track.clips = vec![cimg];
+    image_track.clips = vec![Arc::new(cimg)];
     image_track.mute = true;
     let mut audio_track = track("ta", TrackKind::Audio);
-    audio_track.clips = vec![ca];
+    audio_track.clips = vec![Arc::new(ca)];
     audio_track.solo = true;
     let mut text_track = track("tt", TrackKind::OverlayText);
-    text_track.clips = vec![ct];
-    project.timeline.tracks = vec![video_track, image_track, audio_track, text_track];
+    text_track.clips = vec![Arc::new(ct)];
+    project.timeline.tracks = vec![
+        Arc::new(video_track),
+        Arc::new(image_track),
+        Arc::new(audio_track),
+        Arc::new(text_track),
+    ];
 
     assert!(project.validate().is_ok());
 
@@ -216,7 +230,8 @@ fn rich_project_json_roundtrip_preserves_all_features() {
         "\"drop_shadow\"",
         "\"color_grade\"",
         "\"chroma_key\"",
-        "\"film.cube\"",
+        "\"film_lut\"",
+        "\"lut\"",
         "\"image_sequence\"",
         "\"words\"",
         "\"fade_in_us\": 100000",
@@ -506,6 +521,7 @@ fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
             color_space: ColorSpace::Bt709,
             extra_ffmpeg_args: vec!["-tune".to_owned(), "animation".to_owned()],
             include_audio: false,
+            ..ExportConfig::default()
         };
         let json = serde_json::to_string(&config).unwrap();
         assert_eq!(serde_json::from_str::<ExportConfig>(&json).unwrap(), config);
@@ -529,10 +545,7 @@ fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
         speed: 1.5,
         eta_us: Some(2_000_000),
         bottleneck: Some(ExportBottleneck::Gpu),
-        error: None,
-        frames_rendered: 45,
-        total_frames: 60,
-        output_path: Some("out.mp4".to_owned()),
+        ..ExportStatus::default()
     };
     let json = serde_json::to_string(&status).unwrap();
     assert_eq!(serde_json::from_str::<ExportStatus>(&json).unwrap(), status);
@@ -544,6 +557,7 @@ fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
         available: true,
         reason: None,
         measured_ms: Some(23.5),
+        capabilities: Default::default(),
     };
     let json = serde_json::to_string(&encoder).unwrap();
     assert_eq!(serde_json::from_str::<EncoderInfo>(&json).unwrap(), encoder);
@@ -554,6 +568,7 @@ fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
         available: false,
         reason: Some("No capable devices found".to_owned()),
         measured_ms: None,
+        capabilities: Default::default(),
     };
     let json = serde_json::to_string(&unavailable).unwrap();
     assert_eq!(

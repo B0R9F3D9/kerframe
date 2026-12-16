@@ -42,6 +42,13 @@
 
 #![forbid(unsafe_code)]
 
+/// Reverse-DNS qualifier shared by `directories::ProjectDirs::from` across crates.
+pub const APP_QUALIFIER: &str = "com";
+/// Organization identifier shared by `directories::ProjectDirs::from` across crates.
+pub const APP_ORGANIZATION: &str = "kerframe";
+/// Application display name shared by `directories::ProjectDirs::from` across crates.
+pub const APP_APPLICATION: &str = "Kerframe";
+
 pub mod animation;
 pub mod command;
 pub mod effects;
@@ -56,12 +63,14 @@ pub mod persistence;
 pub mod time;
 
 pub use animation::{split_animated, trim_animated_end, trim_animated_start};
+pub use arc_swap::ArcSwapOption;
 pub use command::{
     AnimatedProperty, EditCommand, EditSource, PropertyChange, Transaction, TrimEdge,
 };
 pub use effects::{Effect, EffectKind, EffectParam};
 pub use engine::{
-    ApplyOutcome, ChangedEntities, EngineNotification, ProjectEngine, ProjectEvent, ProjectSnapshot,
+    ApplyOutcome, ChangedEntities, EngineNotification, MAX_UNDO_STEPS, ProjectEngine, ProjectEvent,
+    ProjectSnapshot,
 };
 pub use error::CoreError;
 pub use export::*;
@@ -81,4 +90,4 @@ pub use persistence::{
     from_json_str, load_project_file, refresh_asset_statuses, resolve_asset_path,
     save_project_atomic, to_json_string,
 };
-pub use time::{Rational, TimeUs, scale_time_us, seconds_to_us};
+pub use time::{Rational, TimeUs, round_i128, scale_time_us, seconds_to_us, us_to_sample};

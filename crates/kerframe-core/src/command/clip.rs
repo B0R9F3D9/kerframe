@@ -5,10 +5,11 @@
 //! splitting/rebuilding and deterministic generation of fresh clip/effect identifiers for
 //! split halves.
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use super::{
-    EditCommand, RetiredIds, TrimEdge, UndoOp, ensure_clip_id_unique, ensure_effect_id_unique,
-    locate_clip, locate_effect, locate_track,
+    RetiredIds, TrimEdge, ensure_clip_id_unique, ensure_effect_id_unique, locate_clip,
+    locate_effect, locate_track,
 };
 use crate::animation::{trim_animated_end_with, trim_animated_start_with};
 use crate::effects::Effect;
@@ -21,65 +22,29 @@ pub(super) fn apply_add_clip(
     project: &mut Project,
     track_id: &TrackId,
     clip: &Clip,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     ensure_clip_id_unique(project, &clip.id)?;
     let track_index = locate_track(project, track_id)?;
     let track = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
+        .track_mut(track_index)
         .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
-    insert_clip_sorted(track, clip.clone());
-    Ok(vec![UndoOp::Command(EditCommand::RemoveClip {
-        clip_id: clip.id.clone(),
-    })])
-}
-
-pub(super) fn apply_remove_clip(
-    project: &mut Project,
-    clip_id: &ClipId,
-) -> Result<Vec<UndoOp>, CoreError> {
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
-    let track = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
-        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-    let clip = track
-        .clips
-        .get(clip_index)
-        .cloned()
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
-    track.clips.remove(clip_index);
-    Ok(vec![UndoOp::Command(EditCommand::AddClip {
-        track_id: track.id.clone(),
-        clip: Box::new(clip),
-    })])
-}
-
-/// Internal undo helper: replaces an existing clip on `track_id` with the previous snapshot.
-pub(crate) fn apply_replace_clip(
-    project: &mut Project,
-    track_id: &TrackId,
-    clip: &Clip,
-) -> Result<(), CoreError> {
-    let track_index = locate_track(project, track_id)?;
-    let track = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
-        .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
-    let position = track
-        .clips
-        .iter()
-        .position(|existing| existing.id == clip.id)
-        .ok_or_else(|| CoreError::UnknownClip(clip.id.clone()))?;
-    track.clips.remove(position);
-    insert_clip_sorted(track, clip.clone());
+    insert_clip_sorted(track, Arc::new(clip.clone()));
     Ok(())
 }
 
-fn insert_clip_sorted(track: &mut Track, clip: Clip) {
+pub(super) fn apply_remove_clip(project: &mut Project, clip_id: &ClipId) -> Result<(), CoreError> {
+    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let track = project
+        .track_mut(track_index)
+        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+    if clip_index >= track.clips.len() {
+        return Err(CoreError::UnknownClip(clip_id.clone()));
+    }
+    track.clips.remove(clip_index);
+    Ok(())
+}
+
+fn insert_clip_sorted(track: &mut Track, clip: Arc<Clip>) {
     let position = track
         .clips
         .iter()
@@ -276,7 +241,7 @@ pub(super) fn apply_split_clip(
     clip_id: &ClipId,
     at_us: TimeUs,
     retired: &RetiredIds,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     let (track_index, clip_index) = locate_clip(project, clip_id)?;
     let track = project
         .timeline
@@ -306,7 +271,7 @@ pub(super) fn apply_split_clip(
         .checked_sub(cut)
         .ok_or_else(|| CoreError::validation("split duration overflows"))?;
 
-    let mut left = original.clone();
+    let mut left = (*original).clone();
     left.duration = cut;
     trim_clip_animations_end(&mut left, cut);
     if let Some(text) = &mut left.text {
@@ -315,7 +280,7 @@ pub(super) fn apply_split_clip(
         rebuild_text_from_words(text, had_words);
     }
 
-    let mut right = original.clone();
+    let mut right = (*original).clone();
     right.id = right_id.clone();
     right.timeline_start = at_us;
     right.duration = right_duration;
@@ -338,22 +303,13 @@ pub(super) fn apply_split_clip(
     }
 
     let track = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
-        .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
+        .track_mut(track_index)
+        .ok_or(CoreError::UnknownTrack(track_id))?;
     if let Some(slot) = track.clips.get_mut(clip_index) {
-        *slot = left;
+        *slot = Arc::new(left);
     }
-    insert_clip_sorted(track, right);
-
-    Ok(vec![
-        UndoOp::Command(EditCommand::RemoveClip { clip_id: right_id }),
-        UndoOp::ReplaceClip {
-            track_id,
-            clip: Box::new(original),
-        },
-    ])
+    insert_clip_sorted(track, Arc::new(right));
+    Ok(())
 }
 
 pub(super) fn apply_trim_clip(
@@ -361,7 +317,7 @@ pub(super) fn apply_trim_clip(
     clip_id: &ClipId,
     edge: TrimEdge,
     new_boundary: TimeUs,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     let (track_index, clip_index) = locate_clip(project, clip_id)?;
     let track = project
         .timeline
@@ -375,7 +331,7 @@ pub(super) fn apply_trim_clip(
         .cloned()
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
     let time_dependent = clip_is_time_dependent(project, &original);
-    let mut trimmed = original.clone();
+    let mut trimmed = (*original).clone();
     match edge {
         TrimEdge::Start => {
             let delta = new_boundary
@@ -442,19 +398,14 @@ pub(super) fn apply_trim_clip(
         }
     }
     let track = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
-        .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
+        .track_mut(track_index)
+        .ok_or(CoreError::UnknownTrack(track_id))?;
     if clip_index >= track.clips.len() {
         return Err(CoreError::UnknownClip(clip_id.clone()));
     }
     track.clips.remove(clip_index);
-    insert_clip_sorted(track, trimmed);
-    Ok(vec![UndoOp::ReplaceClip {
-        track_id,
-        clip: Box::new(original),
-    }])
+    insert_clip_sorted(track, Arc::new(trimmed));
+    Ok(())
 }
 
 pub(super) fn apply_move_clip(
@@ -462,7 +413,7 @@ pub(super) fn apply_move_clip(
     clip_id: &ClipId,
     target_track_id: &TrackId,
     timeline_start: TimeUs,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     if timeline_start < 0 {
         return Err(CoreError::validation(
             "clip timeline_start must be non-negative",
@@ -471,30 +422,18 @@ pub(super) fn apply_move_clip(
     let (source_track_index, clip_index) = locate_clip(project, clip_id)?;
     let target_track_index = locate_track(project, target_track_id)?;
     let source_track = project
-        .timeline
-        .tracks
-        .get_mut(source_track_index)
+        .track_mut(source_track_index)
         .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-    let old_track_id = source_track.id.clone();
-    let mut clip = source_track
-        .clips
-        .get(clip_index)
-        .cloned()
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
-    source_track.clips.remove(clip_index);
-    let old_start = clip.timeline_start;
-    clip.timeline_start = timeline_start;
+    if clip_index >= source_track.clips.len() {
+        return Err(CoreError::UnknownClip(clip_id.clone()));
+    }
+    let mut clip = source_track.clips.remove(clip_index);
+    Arc::make_mut(&mut clip).timeline_start = timeline_start;
     let target_track = project
-        .timeline
-        .tracks
-        .get_mut(target_track_index)
+        .track_mut(target_track_index)
         .ok_or_else(|| CoreError::UnknownTrack(target_track_id.clone()))?;
     insert_clip_sorted(target_track, clip);
-    Ok(vec![UndoOp::Command(EditCommand::MoveClip {
-        clip_id: clip_id.clone(),
-        target_track_id: old_track_id,
-        timeline_start: old_start,
-    })])
+    Ok(())
 }
 
 pub(super) fn apply_add_effect(
@@ -502,7 +441,7 @@ pub(super) fn apply_add_effect(
     clip_id: &ClipId,
     effect: &Effect,
     index: Option<usize>,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     ensure_effect_id_unique(project, &effect.id)?;
     let (track_index, clip_index) = locate_clip(project, clip_id)?;
     let clip = project
@@ -520,36 +459,25 @@ pub(super) fn apply_add_effect(
         )));
     }
     let clip = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
-        .and_then(|track| track.clips.get_mut(clip_index))
+        .track_mut(track_index)
+        .and_then(|track| track.clip_mut(clip_index))
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
     clip.effects.insert(insert_at, effect.clone());
-    Ok(vec![UndoOp::Command(EditCommand::RemoveEffect {
-        clip_id: clip_id.clone(),
-        effect_id: effect.id.clone(),
-    })])
+    Ok(())
 }
 
 pub(super) fn apply_remove_effect(
     project: &mut Project,
     clip_id: &ClipId,
     effect_id: &EffectId,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     let (track_index, clip_index, effect_index) = locate_effect(project, clip_id, effect_id)?;
     let clip = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
-        .and_then(|track| track.clips.get_mut(clip_index))
+        .track_mut(track_index)
+        .and_then(|track| track.clip_mut(clip_index))
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
-    let removed = clip.effects.remove(effect_index);
-    Ok(vec![UndoOp::Command(EditCommand::AddEffect {
-        clip_id: clip_id.clone(),
-        effect: removed,
-        index: Some(effect_index),
-    })])
+    clip.effects.remove(effect_index);
+    Ok(())
 }
 
 pub(super) fn apply_reorder_effect(
@@ -557,13 +485,11 @@ pub(super) fn apply_reorder_effect(
     clip_id: &ClipId,
     effect_id: &EffectId,
     new_index: usize,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     let (track_index, clip_index, old_index) = locate_effect(project, clip_id, effect_id)?;
     let clip = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
-        .and_then(|track| track.clips.get_mut(clip_index))
+        .track_mut(track_index)
+        .and_then(|track| track.clip_mut(clip_index))
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
     if new_index >= clip.effects.len() {
         return Err(CoreError::validation(format!(
@@ -573,18 +499,14 @@ pub(super) fn apply_reorder_effect(
     }
     let effect = clip.effects.remove(old_index);
     clip.effects.insert(new_index, effect);
-    Ok(vec![UndoOp::Command(EditCommand::ReorderEffect {
-        clip_id: clip_id.clone(),
-        effect_id: effect_id.clone(),
-        new_index: old_index,
-    })])
+    Ok(())
 }
 
 pub(super) fn apply_import_subtitles(
     project: &mut Project,
     track_id: &TrackId,
     clips: &[Clip],
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     if clips.is_empty() {
         return Err(CoreError::validation(
             "ImportSubtitles requires at least one clip",
@@ -620,20 +542,10 @@ pub(super) fn apply_import_subtitles(
         }
     }
     let track = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
+        .track_mut(track_index)
         .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
     for clip in clips {
-        insert_clip_sorted(track, clip.clone());
+        insert_clip_sorted(track, Arc::new(clip.clone()));
     }
-    Ok(clips
-        .iter()
-        .rev()
-        .map(|clip| {
-            UndoOp::Command(EditCommand::RemoveClip {
-                clip_id: clip.id.clone(),
-            })
-        })
-        .collect())
+    Ok(())
 }

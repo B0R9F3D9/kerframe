@@ -1,12 +1,14 @@
-//! End-to-end CLI tests: `probe` JSON output, `encoders` diagnostics and the Phase 1 DoD
-//! vertical slice (`render` a `.kerframe.json` with two video tracks, alpha, crop and transform
-//! through the GPU compositor into a valid H.264 MP4 with stage timings in the diagnostic log).
+//! End-to-end CLI tests: `probe` JSON output, `encoders` diagnostics, isolated probes,
+//! `doctor` Diagnostic Bundle generation and `render` (a `.kerframe.json` with two video tracks,
+//! alpha, crop and transform through the GPU compositor into a valid H.264 MP4 with stage timings
+//! in the diagnostic log).
 
 use std::error::Error;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kerframe_core::{
@@ -274,17 +276,21 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
         color_space: ColorSpace::Bt709,
     };
     let mut project = Project::new(canvas);
-    project.assets.insert(bg_asset.id.clone(), bg_asset);
-    project.assets.insert(fg_asset.id.clone(), fg_asset);
+    project
+        .assets
+        .insert(bg_asset.id.clone(), Arc::new(bg_asset));
+    project
+        .assets
+        .insert(fg_asset.id.clone(), Arc::new(fg_asset));
 
     let mut bg_track = Track::new(TrackId::from("bg"), TrackKind::Video, "Background");
-    bg_track.clips.push(Clip::new_media(
+    bg_track.clips.push(Arc::new(Clip::new_media(
         ClipId::from("bg-clip"),
         AssetId::from("bg"),
         0,
         0,
         500_000,
-    ));
+    )));
     let mut fg_track = Track::new(TrackId::from("fg"), TrackKind::Video, "Overlay");
     let mut fg_clip = Clip::new_media(ClipId::from("fg-clip"), AssetId::from("fg"), 0, 0, 500_000);
     fg_clip.transform.position = Animated::Static(Vec2::new(0.5, 0.0));
@@ -295,20 +301,22 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
         top: 0.05,
         bottom: 0.05,
     };
-    fg_track.clips.push(fg_clip);
-    project.timeline.tracks = vec![bg_track, fg_track];
+    fg_track.clips.push(Arc::new(fg_clip));
+    project.timeline.tracks = vec![Arc::new(bg_track), Arc::new(fg_track)];
 
     let project_path = dir.path().join("project.kerframe.json");
     save_project_atomic(&project, &project_path)?;
     let output_path = dir.path().join("out.mp4");
+    let diag_dir = dir.path().join("diag");
 
-    // No --encoder: exercises the default encoder auto-selection in export_video.
+    // No --encoder: exercises auto-selection with VBR (compatible with GPL and LGPL/HW encoders).
     let render_output = Command::new(env!("CARGO_BIN_EXE_kerframe"))
         .args(["render"])
         .arg(&project_path)
         .arg(&output_path)
-        .args(["--crf", "18"])
+        .args(["--bitrate", "4000"])
         .env("RUST_LOG", "info")
+        .env("KERFRAME_DIAGNOSTICS_DIR", &diag_dir)
         .output()?;
     if !render_output.status.success() {
         return Err(format!(
@@ -320,7 +328,8 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
     }
     let diagnostics = String::from_utf8_lossy(&render_output.stderr);
     for field in [
-        "export finished",
+        "kerframe startup banner",
+        "export completed",
         "decode_total_ms",
         "composite_total_ms",
         "encode_total_ms",
@@ -340,7 +349,7 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
     }
     if !exported.metadata.audio_streams.is_empty() {
         return Err(format!(
-            "Phase 1 export must be video-only, found audio streams: {:?}",
+            "video-only export must have no audio streams, found: {:?}",
             exported.metadata.audio_streams
         )
         .into());
@@ -435,6 +444,125 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
             )
             .into());
         }
+    }
+
+    // `kerframe doctor`: writes sanitized bundle zip and creates session logs in diag_dir.
+    let bundle_path = dir.path().join("bundle.zip");
+    let doctor_json = run_checked(
+        Command::new(env!("CARGO_BIN_EXE_kerframe"))
+            .args(["doctor", "--project"])
+            .arg(&project_path)
+            .args(["--output"])
+            .arg(&bundle_path)
+            .args(["--skip-encoder-probe", "--json"])
+            .env("KERFRAME_DIAGNOSTICS_DIR", &diag_dir),
+        "kerframe doctor",
+    )?;
+    let doctor_val: serde_json::Value = serde_json::from_str(&doctor_json)?;
+    if !bundle_path.exists() {
+        return Err("doctor bundle zip was not created".into());
+    }
+    if doctor_val["included_project"] != serde_json::Value::Bool(true) {
+        return Err(format!("expected sanitized project in doctor report: {doctor_val}").into());
+    }
+
+    let bundle_reader = fs::File::open(&bundle_path)?;
+    let mut archive = zip::ZipArchive::new(bundle_reader)?;
+    for required_entry in [
+        "banner.json",
+        "doctor_summary.txt",
+        "project.sanitized.kerframe.json",
+    ] {
+        let mut content = String::new();
+        archive
+            .by_name(required_entry)?
+            .read_to_string(&mut content)?;
+        if content.trim().is_empty() {
+            return Err(format!("empty doctor zip entry: {required_entry}").into());
+        }
+    }
+    let logs = doctor_val["logs_included"]
+        .as_array()
+        .ok_or("doctor report logs_included must be an array")?;
+    if logs.is_empty() {
+        return Err("doctor zip must include at least one session log".into());
+    }
+    for log_entry in logs {
+        let name = log_entry.as_str().ok_or("log filename must be a string")?;
+        let mut log_body = String::new();
+        archive
+            .by_name(&format!("logs/{name}"))?
+            .read_to_string(&mut log_body)?;
+        if !log_body.contains("kerframe") {
+            return Err(format!("unexpected empty/invalid log logs/{name}").into());
+        }
+    }
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx)?;
+        let name = entry.name()?;
+        if name.ends_with(".mp4") || name.ends_with(".png") {
+            return Err(format!("diagnostic zip must omit media files, found {name}").into());
+        }
+    }
+
+    // Internal guard mode must isolate single candidates and create no logs or recovery files.
+    let internal_diag = dir.path().join("internal_diag");
+    let single_candidate_stdout = run_checked(
+        Command::new(env!("CARGO_BIN_EXE_kerframe"))
+            .args(["--internal-probe-encoders", "--candidate", "h264_amf"])
+            .env("KERFRAME_DIAGNOSTICS_DIR", &internal_diag),
+        "kerframe --internal-probe-encoders --candidate h264_amf",
+    )?;
+    let single_candidate: serde_json::Value = serde_json::from_str(&single_candidate_stdout)?;
+    let arr = single_candidate
+        .as_array()
+        .ok_or("--internal-probe-encoders must print a JSON array")?;
+    if arr.len() != 1 || arr[0]["id"].as_str() != Some("h264_amf") {
+        return Err(format!("--candidate must isolate strictly one encoder, got: {arr:?}").into());
+    }
+    let _ = run_checked(
+        Command::new(env!("CARGO_BIN_EXE_kerframe"))
+            .args(["--internal-probe-decoders"])
+            .env("KERFRAME_DIAGNOSTICS_DIR", &internal_diag),
+        "kerframe --internal-probe-decoders",
+    )?;
+    if internal_diag.exists() {
+        return Err("--internal-probe-* must not create diagnostics directories".into());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn bench_command_outputs_valid_json_percentiles() -> TestResult {
+    let dir = TempDir::new("bench-cli")?;
+    let diag_dir = dir.path().join("diag");
+    let stdout = run_checked(
+        Command::new(env!("CARGO_BIN_EXE_kerframe"))
+            .args([
+                "bench",
+                "--resolution",
+                "1080p",
+                "--frames",
+                "2",
+                "--warmup",
+                "1",
+                "--format",
+                "nv12",
+                "--json",
+            ])
+            .env("KERFRAME_DIAGNOSTICS_DIR", &diag_dir),
+        "kerframe bench",
+    )?;
+    let parsed: serde_json::Value = serde_json::from_str(&stdout)?;
+    let results = parsed["results"]
+        .as_array()
+        .ok_or("bench results must be a JSON array")?;
+    if results.len() != 1 || results[0]["width"] != 1920 || results[0]["height"] != 1080 {
+        return Err(format!("unexpected bench payload: {parsed}").into());
+    }
+    if results[0]["fps"].as_f64().unwrap_or(0.0) <= 0.0 {
+        return Err(format!("expected positive bench FPS: {parsed}").into());
     }
     Ok(())
 }

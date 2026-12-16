@@ -13,10 +13,11 @@
 //!   `source_time_us` and `asset.metadata.fps`, cache the directory listing by parent-directory
 //!   mtime/size, fingerprint only the requested frame, and key cached frames by the quantized
 //!   frame timestamp (so requests inside one frame hit the cache).
-//! - Every cached frame is stored as an `Arc<DecodedFrame>` (avoiding a deep copy on insert and
-//!   cache hits; one clone remains at the `FrameProvider` API boundary) and invalidated when the
-//!   resolved source path, file fingerprint or sequence directory listing changes.
-//! - Every decoded frame is normalized to a contract layout by [`crate::frame_convert`].
+//! - Every cached frame stores `VideoFrame` (`FramePayload::Cpu(Arc<CpuPlanes>)`) without nested
+//!   `Arc` indirection and is invalidated when the resolved source path, file fingerprint or sequence
+//!   directory listing changes.
+//! - Native layouts capture a zero-copy FFmpeg `AVFrame` handle (`OwnedAvFrame`); planar 10-bit
+//!   repacking and `libswscale` conversions reuse a bounded [`crate::buffer_pool::ByteBufferPool`].
 //!
 //! Decode errors never panic: they are logged with `tracing::warn!` and returned as
 //! [`MediaError::Decode`] so the renderer can draw its placeholder.
@@ -29,13 +30,12 @@
 //! let probe = probe_file(Path::new("clip.mp4"))?;
 //! let asset = asset_from_probe(AssetId::from("a1"), Path::new("clip.mp4"), Path::new("."), &probe);
 //! let mut engine = MediaEngine::new();
-//! let frame = engine.frame(&FrameRequest::new(&asset, 500_000))?;
-//! assert!(frame.validate_layout().is_ok());
+//! let set = engine.frames(&FrameRequest::new(&asset, 500_000))?;
+//! assert!(set.frames[0].validate_layout().is_ok());
 //! # Ok::<(), kerframe_media::MediaError>(())
 //! ```
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, ColorMetadata, EncoderInfo, Rational, TimeUs,
@@ -47,9 +47,12 @@ use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 use rustc_hash::FxHashMap;
 
+use crate::buffer_pool::{BufferPoolStats, ByteBufferPool};
 use crate::cache::{CacheStats, FrameCache, FrameCacheConfig, FrameCacheKey};
-use crate::contract::{DecodedFrame, FrameProvider, FrameRequest, MediaError};
-use crate::frame_convert::decoded_from_frame;
+use crate::contract::{
+    FrameProvider, FrameRequest, FrameSet, MAX_FRAME_OFFSETS, MediaError, VideoFrame,
+};
+use crate::frame_convert::video_frame_from_av_frame;
 use crate::hwaccel::{HwDeviceCache, open_video_decoder};
 use crate::paths::{
     SourceFingerprint, ensure_online, fingerprint_file, is_image_path, open_media_input,
@@ -167,9 +170,11 @@ struct SequenceResolution {
 /// but not shared across threads.
 pub struct MediaEngine {
     cache: FrameCache,
+    buffer_pool: ByteBufferPool,
     sessions: FxHashMap<AssetId, SessionEntry>,
     allow_hw: bool,
     project_dir: Option<PathBuf>,
+    peaks_cache_dir: Option<PathBuf>,
     source_stamps: FxHashMap<AssetId, (SourceStamp, u64)>,
     sequence_cache: FxHashMap<SequenceKey, SequenceEntry>,
     sequence_frame_stamps: FxHashMap<(AssetId, usize), (SourceFingerprint, u64)>,
@@ -194,9 +199,11 @@ impl MediaEngine {
     pub fn with_cache_config(config: FrameCacheConfig) -> Self {
         Self {
             cache: FrameCache::new(config),
+            buffer_pool: ByteBufferPool::default(),
             sessions: FxHashMap::default(),
             allow_hw: true,
             project_dir: None,
+            peaks_cache_dir: None,
             source_stamps: FxHashMap::default(),
             sequence_cache: FxHashMap::default(),
             sequence_frame_stamps: FxHashMap::default(),
@@ -217,6 +224,12 @@ impl MediaEngine {
     /// Configures the project root used to resolve relative asset paths (builder style).
     pub fn with_project_dir(mut self, project_dir: impl Into<PathBuf>) -> Self {
         self.project_dir = Some(project_dir.into());
+        self
+    }
+
+    /// Overrides the `.peaks` cache directory (builder style; useful for isolated tests).
+    pub fn with_peaks_cache_dir(mut self, cache_dir: impl Into<PathBuf>) -> Self {
+        self.peaks_cache_dir = Some(cache_dir.into());
         self
     }
 
@@ -281,19 +294,28 @@ impl MediaEngine {
         crate::peaks::compute_peaks_in(asset, self.project_dir.as_deref(), stream_index, step_ms)
     }
 
-    /// Loads or computes waveform peaks using this engine's project directory.
+    /// Loads or computes waveform peaks using this engine's project and optional cache directory.
     pub fn load_or_compute_peaks(
         &self,
         asset: &Asset,
         stream_index: u32,
         step_ms: u32,
     ) -> Result<kerframe_core::AudioPeaks, MediaError> {
-        crate::peaks::load_or_compute_peaks_in(
-            asset,
-            self.project_dir.as_deref(),
-            stream_index,
-            step_ms,
-        )
+        match self.peaks_cache_dir.as_deref() {
+            Some(cache_dir) => crate::peaks::load_or_compute_peaks_in_cache_dir(
+                asset,
+                self.project_dir.as_deref(),
+                cache_dir,
+                stream_index,
+                step_ms,
+            ),
+            None => crate::peaks::load_or_compute_peaks_in(
+                asset,
+                self.project_dir.as_deref(),
+                stream_index,
+                step_ms,
+            ),
+        }
     }
 
     /// Resolves the `.peaks` cache path for an asset using this engine's project directory.
@@ -316,6 +338,11 @@ impl MediaEngine {
         )
     }
 
+    /// Current host repacking/swscale buffer-pool counters (`0` allocations on native zero-copy).
+    pub fn buffer_pool_stats(&self) -> BufferPoolStats {
+        self.buffer_pool.stats()
+    }
+
     /// Current frame-cache counters.
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
@@ -333,20 +360,20 @@ impl MediaEngine {
 
     /// Decodes the frame of `asset` at `source_time_us` (negative values are treated as `0`).
     ///
-    /// Repeated requests for the same request timestamp are served from the LRU cache as long as
-    /// the resolved source path and fingerprint are unchanged. Returns [`MediaError::AssetOffline`]
-    /// when the asset is marked missing or its file cannot be resolved, and [`MediaError::Decode`]
-    /// / [`MediaError::Unsupported`] for corrupt media.
+    /// Repeated requests for the same canonical frame key are served from the LRU cache via single-`Arc`
+    /// plane sharing as long as the resolved source path and fingerprint are unchanged. Returns
+    /// [`MediaError::AssetOffline`] when the asset is marked missing or its file cannot be resolved,
+    /// and [`MediaError::Decode`] / [`MediaError::Unsupported`] for corrupt or non-visual media.
     pub fn decode_frame_at(
         &mut self,
         asset: &Asset,
         source_time_us: TimeUs,
-    ) -> Result<DecodedFrame, MediaError> {
+    ) -> Result<VideoFrame, MediaError> {
         ensure_online(asset)?;
-        if asset.kind == AssetKind::Audio {
+        if matches!(asset.kind, AssetKind::Audio | AssetKind::Lut) {
             return Err(MediaError::Unsupported(format!(
-                "asset {} is audio-only and has no video frames",
-                asset.id
+                "asset {} ({:?}) has no video frames",
+                asset.id, asset.kind
             )));
         }
         let clamped = source_time_us.max(0);
@@ -361,13 +388,12 @@ impl MediaEngine {
                     self.sessions.remove(&asset.id);
                 }
                 let key: FrameCacheKey = (asset.id.clone(), 0);
-                if let Some(shared) = self.cache.get_shared(&key) {
-                    return Ok((*shared).clone());
+                if let Some(frame) = self.cache.get(&key) {
+                    return Ok(frame);
                 }
-                let frame = decode_first_frame(&path, asset.metadata.color)?;
-                let shared = Arc::new(frame);
-                self.cache.insert_shared(key, Arc::clone(&shared));
-                Ok((*shared).clone())
+                let frame = decode_first_frame(&path, asset.metadata.color, &self.buffer_pool)?;
+                self.cache.insert(key, frame.clone());
+                Ok(frame)
             }
             AssetKind::Video => {
                 let path = resolve_asset_file_in(asset, self.project_dir.as_deref())
@@ -379,18 +405,17 @@ impl MediaEngine {
                     self.sessions.remove(&asset.id);
                 }
                 let key: FrameCacheKey = (asset.id.clone(), clamped);
-                if let Some(shared) = self.cache.get_shared(&key) {
-                    return Ok((*shared).clone());
+                if let Some(frame) = self.cache.get(&key) {
+                    return Ok(frame);
                 }
                 let frame = self.decode_video_frame(asset, &path, &fingerprint, clamped)?;
-                let shared = Arc::new(frame);
-                self.cache.insert_shared(key, Arc::clone(&shared));
-                Ok((*shared).clone())
+                self.cache.insert(key, frame.clone());
+                Ok(frame)
             }
             AssetKind::ImageSequence => self.decode_sequence_frame(asset, clamped),
-            AssetKind::Audio => Err(MediaError::Unsupported(format!(
-                "asset {} is audio-only and has no video frames",
-                asset.id
+            AssetKind::Audio | AssetKind::Lut => Err(MediaError::Unsupported(format!(
+                "asset {} ({:?}) has no video frames",
+                asset.id, asset.kind
             ))),
         }
     }
@@ -399,7 +424,7 @@ impl MediaEngine {
         &mut self,
         asset: &Asset,
         source_time_us: TimeUs,
-    ) -> Result<DecodedFrame, MediaError> {
+    ) -> Result<VideoFrame, MediaError> {
         let fps = sequence_fps(asset);
         let frame_number = fps.us_to_frame_floor(source_time_us.max(0)).max(0);
         let resolution = self.resolve_sequence_request(asset, frame_number)?;
@@ -422,14 +447,17 @@ impl MediaEngine {
         if self.update_sequence_frame_stamp(&asset.id, resolution.frame_index, fingerprint) {
             self.cache.remove(&key);
         }
-        if let Some(shared) = self.cache.get_shared(&key) {
-            return Ok((*shared).clone());
+        if let Some(frame) = self.cache.get(&key) {
+            return Ok(frame);
         }
-        let mut decoded = decode_first_frame(&resolution.frame_path, asset.metadata.color)?;
-        decoded.pts_us = frame_pts_us;
-        let shared = Arc::new(decoded);
-        self.cache.insert_shared(key, Arc::clone(&shared));
-        Ok((*shared).clone())
+        let mut decoded = decode_first_frame(
+            &resolution.frame_path,
+            asset.metadata.color,
+            &self.buffer_pool,
+        )?;
+        decoded.meta.pts_us = frame_pts_us;
+        self.cache.insert(key, decoded.clone());
+        Ok(decoded)
     }
 
     fn resolve_sequence_request(
@@ -636,7 +664,7 @@ impl MediaEngine {
         path: &Path,
         fingerprint: &SourceFingerprint,
         source_time_us: TimeUs,
-    ) -> Result<DecodedFrame, MediaError> {
+    ) -> Result<VideoFrame, MediaError> {
         let fps_fallback_us = frame_period_us(asset.metadata.fps);
         let mut excluded: Vec<&'static str> = Vec::new();
         loop {
@@ -657,6 +685,7 @@ impl MediaEngine {
             }
             let clock = self.next_clock();
             let mut stats = self.stats.get();
+            let buffer_pool = &self.buffer_pool;
             let (hw_name, attempt) = match self.sessions.get_mut(&asset.id) {
                 Some(entry) => {
                     entry.last_used = clock;
@@ -665,6 +694,7 @@ impl MediaEngine {
                         source_time_us,
                         &asset.metadata,
                         fps_fallback_us,
+                        buffer_pool,
                         &mut stats,
                     );
                     (hw_name, result)
@@ -727,8 +757,60 @@ impl MediaEngine {
 }
 
 impl FrameProvider for MediaEngine {
-    fn frame(&mut self, request: &FrameRequest<'_>) -> Result<DecodedFrame, MediaError> {
-        self.decode_frame_at(request.asset, request.source_time_us)
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+        let offsets = request.offsets.as_slice();
+        if offsets.is_empty() {
+            return Ok(FrameSet { frames: Vec::new() });
+        }
+        if offsets == [0] {
+            return Ok(FrameSet::single(
+                self.decode_frame_at(request.asset, request.target_pts_us.max(0))?,
+            ));
+        }
+        let len = offsets.len();
+        if len > MAX_FRAME_OFFSETS {
+            return Err(MediaError::InvalidData(format!(
+                "frame offsets count must be within 1..={MAX_FRAME_OFFSETS}, got {len}"
+            )));
+        }
+        let step_us = frame_period_us(request.asset.metadata.fps);
+        let mut order: [(TimeUs, usize); MAX_FRAME_OFFSETS] = [(0, 0); MAX_FRAME_OFFSETS];
+        for (slot, &offset) in offsets.iter().enumerate() {
+            let target = if offset == 0 || matches!(request.asset.kind, AssetKind::Image) {
+                request.target_pts_us.max(0)
+            } else {
+                request
+                    .target_pts_us
+                    .saturating_add(i64::from(offset).saturating_mul(step_us))
+                    .max(0)
+            };
+            order[slot] = (target, slot);
+        }
+        let active = &mut order[..len];
+        active.sort_unstable_by_key(|&(target, slot)| (target, slot));
+
+        let mut slots: [Option<VideoFrame>; MAX_FRAME_OFFSETS] =
+            [const { None }; MAX_FRAME_OFFSETS];
+        let mut prev: Option<(TimeUs, VideoFrame)> = None;
+        for &(target_pts_us, slot) in active.iter() {
+            let decoded = match &prev {
+                Some((prev_pts, prev_frame)) if *prev_pts == target_pts_us => prev_frame.clone(),
+                _ => {
+                    let frame = self.decode_frame_at(request.asset, target_pts_us)?;
+                    prev = Some((target_pts_us, frame.clone()));
+                    frame
+                }
+            };
+            slots[slot] = Some(decoded);
+        }
+        let mut frames = Vec::with_capacity(len);
+        for slot in &mut slots[..len] {
+            frames.push(
+                slot.take()
+                    .ok_or_else(|| MediaError::Decode("missing decoded frame slot".to_owned()))?,
+            );
+        }
+        Ok(FrameSet { frames })
     }
 }
 
@@ -860,23 +942,24 @@ impl VideoSession {
         target_us: TimeUs,
         metadata: &AssetMetadata,
         fps_fallback_us: i64,
+        pool: &ByteBufferPool,
         stats: &mut DecodeStats,
-    ) -> Result<DecodedFrame, MediaError> {
+    ) -> Result<VideoFrame, MediaError> {
         let target = target_us.max(0);
         let can_continue = self.cursor_pts_us.is_some_and(|cursor| {
             target >= cursor && target.saturating_sub(cursor) <= FORWARD_DECODE_WINDOW_US
         });
         let frame = if !can_continue {
-            self.seek_and_decode(target, metadata, fps_fallback_us, stats)?
+            self.seek_and_decode(target, metadata, fps_fallback_us, pool, stats)?
         } else {
-            self.decode_forward(target, metadata, fps_fallback_us, stats)?
+            self.decode_forward(target, metadata, fps_fallback_us, pool, stats)?
         };
         if self.eof && metadata.duration_us > 0 && target <= metadata.duration_us {
             let tolerance = fps_fallback_us.max(1).saturating_mul(2).max(100_000);
-            if frame.pts_us.saturating_add(tolerance) < target {
+            if frame.meta.pts_us.saturating_add(tolerance) < target {
                 return Err(MediaError::Decode(format!(
                     "video stream ended at {}us before requested target {target}us (truncated or corrupt stream)",
-                    frame.pts_us
+                    frame.meta.pts_us
                 )));
             }
         }
@@ -888,8 +971,9 @@ impl VideoSession {
         target: TimeUs,
         metadata: &AssetMetadata,
         fps_fallback_us: i64,
+        pool: &ByteBufferPool,
         stats: &mut DecodeStats,
-    ) -> Result<DecodedFrame, MediaError> {
+    ) -> Result<VideoFrame, MediaError> {
         let mut from_start = false;
         loop {
             self.clear_cursor();
@@ -965,7 +1049,7 @@ impl VideoSession {
                     "no video frame decoded near {target}us"
                 )));
             };
-            return self.finish_candidate(frame, pts_us, metadata);
+            return self.finish_candidate(frame, pts_us, metadata, pool);
         }
     }
 
@@ -974,19 +1058,20 @@ impl VideoSession {
         target: TimeUs,
         metadata: &AssetMetadata,
         fps_fallback_us: i64,
+        pool: &ByteBufferPool,
         stats: &mut DecodeStats,
-    ) -> Result<DecodedFrame, MediaError> {
+    ) -> Result<VideoFrame, MediaError> {
         let mut candidate: Option<(AVFrame, TimeUs)> = None;
         if let Some((frame, pts)) = self.lookahead.take() {
             if pts <= target.saturating_add(1) {
                 candidate = Some((frame, pts));
             } else {
                 self.lookahead = Some((frame, pts));
-                return self.reuse_last_frame(target, metadata);
+                return self.reuse_last_frame(target, metadata, pool);
             }
         }
         if candidate.is_none() && self.eof {
-            return self.reuse_last_frame(target, metadata);
+            return self.reuse_last_frame(target, metadata, pool);
         }
         let mut stopped_early = false;
         let mut stream_error: Option<MediaError> = None;
@@ -1040,19 +1125,20 @@ impl VideoSession {
             }
         }
         let Some((frame, pts_us)) = candidate else {
-            return self.reuse_last_frame(target, metadata);
+            return self.reuse_last_frame(target, metadata, pool);
         };
-        self.finish_candidate(frame, pts_us, metadata)
+        self.finish_candidate(frame, pts_us, metadata, pool)
     }
 
     fn reuse_last_frame(
         &mut self,
         target: TimeUs,
         metadata: &AssetMetadata,
-    ) -> Result<DecodedFrame, MediaError> {
+        pool: &ByteBufferPool,
+    ) -> Result<VideoFrame, MediaError> {
         if let Some((last, last_pts)) = self.last_frame.take() {
             if last_pts <= target.saturating_add(1) {
-                let decoded = decoded_from_frame(&last, metadata.color, last_pts);
+                let decoded = video_frame_from_av_frame(&last, metadata.color, last_pts, pool);
                 self.last_frame = Some((last, last_pts));
                 return decoded;
             }
@@ -1068,8 +1154,9 @@ impl VideoSession {
         frame: AVFrame,
         pts_us: TimeUs,
         metadata: &AssetMetadata,
-    ) -> Result<DecodedFrame, MediaError> {
-        let decoded = decoded_from_frame(&frame, metadata.color, pts_us)?;
+        pool: &ByteBufferPool,
+    ) -> Result<VideoFrame, MediaError> {
+        let decoded = video_frame_from_av_frame(&frame, metadata.color, pts_us, pool)?;
         self.cursor_pts_us = Some(pts_us);
         self.last_frame = Some((frame, pts_us));
         Ok(decoded)
@@ -1216,7 +1303,8 @@ fn select_video_stream<'a>(streams: &'a [AVStreamRef<'a>]) -> Option<&'a AVStrea
 fn decode_first_frame(
     path: &Path,
     fallback_color: ColorMetadata,
-) -> Result<DecodedFrame, MediaError> {
+    pool: &ByteBufferPool,
+) -> Result<VideoFrame, MediaError> {
     let mut format = open_media_input(path)?;
     let (stream_index, time_base, codec_id, codecpar) = {
         let streams = format.streams();
@@ -1256,7 +1344,7 @@ fn decode_first_frame(
             continue;
         }
         match decoder.receive_frame() {
-            Ok(frame) => return decoded_from_frame(&frame, fallback_color, 0),
+            Ok(frame) => return video_frame_from_av_frame(&frame, fallback_color, 0, pool),
             Err(RsmpegError::DecoderDrainError) => continue,
             Err(err) => {
                 tracing::warn!(path = %path.display(), error = %err, "failed to decode image frame");
@@ -1270,7 +1358,7 @@ fn decode_first_frame(
     if decoder.send_packet(None).is_ok()
         && let Ok(frame) = decoder.receive_frame()
     {
-        return decoded_from_frame(&frame, fallback_color, 0);
+        return video_frame_from_av_frame(&frame, fallback_color, 0, pool);
     }
     Err(MediaError::Decode(format!(
         "no decodable frame in {}",

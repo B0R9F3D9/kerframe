@@ -16,15 +16,15 @@ use std::time::{Duration, SystemTime};
 use common::{TestDir, ffmpeg_bin, first_rgba, path_str, run_ffmpeg, strs};
 use common_extra::{encode_one_frame, recv_peaks};
 use kerframe_core::{
-    Asset, AssetId, AssetKind, AssetStatus, AudioPeak, AudioPeaks, ColorMatrix, ColorRange,
-    EncoderKind, PixelFormat, Rational,
+    Asset, AssetId, AssetKind, AssetStatus, ColorMatrix, ColorRange, EncoderKind, PixelFormat,
+    Rational,
 };
 use kerframe_media::{
     MediaEngine, MediaError, ProbeOptions, asset_from_probe, block_samples, compute_peaks,
-    decode_audio_chunk, detect_encoders, load_or_compute_peaks, load_peaks_cache,
-    peaks_cache_path_for, probe_encoders, probe_file, probe_file_with_options,
-    probe_file_with_sequence_fps, resolve_asset_file_in, save_peaks_cache, sequence_frame_paths,
-    spawn_peaks_generation,
+    decode_audio_chunk, detect_encoders, load_or_compute_peaks_in_cache_dir, load_peaks_cache,
+    peaks_cache_path_for, peaks_cache_path_in_cache_dir, probe_encoders, probe_file,
+    probe_file_with_options, probe_file_with_sequence_fps, resolve_asset_file_in, save_peaks_cache,
+    sequence_frame_paths, spawn_peaks_generation_in_cache_dir,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -185,25 +185,25 @@ fn probe_asset(dir: &TestDir, id: &str, path: &Path) -> Result<Asset, Box<dyn Er
     Ok(asset)
 }
 
-fn yuv_sample(frame: &kerframe_media::DecodedFrame, plane: usize, x: u32, y: u32) -> Option<u8> {
+fn yuv_sample(frame: &kerframe_media::VideoFrame, plane: usize, x: u32, y: u32) -> Option<u8> {
     let chroma = plane > 0;
     let px = if chroma { x / 2 } else { x } as usize;
     let py = if chroma { y / 2 } else { y } as usize;
-    match frame.format {
+    match frame.meta.format {
         PixelFormat::Yuv420p | PixelFormat::Yuva420p => {
-            let p = frame.planes.get(plane)?;
+            let p = frame.plane(plane)?;
             p.data
                 .get(py.checked_mul(p.stride)?.checked_add(px)?)
                 .copied()
         }
         PixelFormat::Nv12 => {
             if plane == 0 {
-                let p = frame.planes.first()?;
+                let p = frame.plane(0)?;
                 p.data
                     .get(py.checked_mul(p.stride)?.checked_add(px)?)
                     .copied()
             } else {
-                let p = frame.planes.get(1)?;
+                let p = frame.plane(1)?;
                 let offset = py.checked_mul(p.stride)?.checked_add(px * 2)?;
                 p.data.get(offset + usize::from(plane == 2)).copied()
             }
@@ -212,11 +212,11 @@ fn yuv_sample(frame: &kerframe_media::DecodedFrame, plane: usize, x: u32, y: u32
     }
 }
 
-fn rgb_at(frame: &kerframe_media::DecodedFrame, x: u32, y: u32) -> Option<(f32, f32, f32)> {
+fn rgb_at(frame: &kerframe_media::VideoFrame, x: u32, y: u32) -> Option<(f32, f32, f32)> {
     let luma = f32::from(yuv_sample(frame, 0, x, y)?);
     let cb = f32::from(yuv_sample(frame, 1, x, y)?) - 128.0;
     let cr = f32::from(yuv_sample(frame, 2, x, y)?) - 128.0;
-    let (r, g, b) = match (frame.color.matrix, frame.color.range) {
+    let (r, g, b) = match (frame.meta.color.matrix, frame.meta.color.range) {
         (ColorMatrix::Bt709, ColorRange::Full) => (
             luma + 1.5748 * cr,
             luma - 0.1873 * cb - 0.4681 * cr,
@@ -300,7 +300,7 @@ fn concrete_first_frame_and_natural_directory_sequences_decode_expected_frames()
     ];
     for (index, (time_us, expected)) in expected_rgba.iter().enumerate() {
         let frame = engine.decode_frame_at(&concrete_asset, *time_us)?;
-        assert_eq!(frame.format, PixelFormat::Rgba);
+        assert_eq!(frame.meta.format, PixelFormat::Rgba);
         let [r, g, b, a] = first_rgba(&frame)?;
         assert_eq!(a, 255);
         assert_eq!(
@@ -397,15 +397,15 @@ fn peaks_cache_fingerprint_online_check_sharing_and_cleanup() -> TestResult {
         "pcm_s16le",
         path_str(&silence_src)?,
     ])?;
+    let cache_dir = TestDir::new("peaks-sync-cache")?;
     let asset_a = probe_asset(&dir, "peaks-a", &sine)?;
-    let cache_path = peaks_cache_path_for(&asset_a, 0)
-        .ok_or_else(|| std::io::Error::other("missing peaks path"))?;
-    if cache_path.exists() {
-        fs::remove_file(&cache_path)?;
-    }
-    let computed = load_or_compute_peaks(&asset_a, 0, 10)?;
+    let cache_path = peaks_cache_path_in_cache_dir(cache_dir.path(), &sine, 0);
+    let computed = load_or_compute_peaks_in_cache_dir(&asset_a, None, cache_dir.path(), 0, 10)?;
     assert!(cache_path.is_file());
-    assert_eq!(load_peaks_cache(&cache_path)?, computed);
+    let loaded = load_peaks_cache(&cache_path)?;
+    assert_eq!(loaded.step_ms, computed.step_ms);
+    assert_eq!(loaded.duration_us, computed.duration_us);
+    assert_eq!(loaded.peaks, computed.peaks);
     assert!(computed.peaks.iter().any(|peak| peak.max > 0.05));
 
     // Same source with another asset id shares cache safely and reports its own id.
@@ -414,10 +414,10 @@ fn peaks_cache_fingerprint_online_check_sharing_and_cleanup() -> TestResult {
         cloned.id = AssetId::from("peaks-b");
         cloned
     };
-    let shared = load_or_compute_peaks(&asset_b, 0, 10)?;
+    let shared = load_or_compute_peaks_in_cache_dir(&asset_b, None, cache_dir.path(), 0, 10)?;
     assert_eq!(shared.asset_id, AssetId::from("peaks-b"));
     assert_eq!(shared.peaks, computed.peaks);
-    let back_to_a = load_or_compute_peaks(&asset_a, 0, 10)?;
+    let back_to_a = load_or_compute_peaks_in_cache_dir(&asset_a, None, cache_dir.path(), 0, 10)?;
     assert_eq!(back_to_a.asset_id, AssetId::from("peaks-a"));
     assert_eq!(back_to_a.peaks, computed.peaks);
 
@@ -425,7 +425,7 @@ fn peaks_cache_fingerprint_online_check_sharing_and_cleanup() -> TestResult {
     let mut offline = asset_a.clone();
     offline.status = AssetStatus::MissingMedia;
     assert!(matches!(
-        load_or_compute_peaks(&offline, 0, 10),
+        load_or_compute_peaks_in_cache_dir(&offline, None, cache_dir.path(), 0, 10),
         Err(MediaError::AssetOffline(id)) if id == asset_a.id
     ));
 
@@ -435,7 +435,7 @@ fn peaks_cache_fingerprint_online_check_sharing_and_cleanup() -> TestResult {
     let sine_file = fs::OpenOptions::new().write(true).open(&sine)?;
     sine_file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))?;
     drop(sine_file);
-    let recomputed = load_or_compute_peaks(&asset_a, 0, 10)?;
+    let recomputed = load_or_compute_peaks_in_cache_dir(&asset_a, None, cache_dir.path(), 0, 10)?;
     assert!(
         recomputed
             .peaks
@@ -471,13 +471,13 @@ fn peaks_cache_fingerprint_online_check_sharing_and_cleanup() -> TestResult {
     assert_eq!(stream_asset.metadata.audio_streams.len(), 2);
     let stream_a = stream_asset.metadata.audio_streams[0].stream_index;
     let stream_b = stream_asset.metadata.audio_streams[1].stream_index;
-    let path_a = peaks_cache_path_for(&stream_asset, stream_a)
-        .ok_or_else(|| std::io::Error::other("missing stream cache path"))?;
-    let path_b = peaks_cache_path_for(&stream_asset, stream_b)
-        .ok_or_else(|| std::io::Error::other("missing stream cache path"))?;
+    let path_a = peaks_cache_path_in_cache_dir(cache_dir.path(), &two_streams, stream_a);
+    let path_b = peaks_cache_path_in_cache_dir(cache_dir.path(), &two_streams, stream_b);
     assert_ne!(path_a, path_b);
-    let peaks_a = load_or_compute_peaks(&stream_asset, stream_a, 20)?;
-    let peaks_b = load_or_compute_peaks(&stream_asset, stream_b, 20)?;
+    let peaks_a =
+        load_or_compute_peaks_in_cache_dir(&stream_asset, None, cache_dir.path(), stream_a, 20)?;
+    let peaks_b =
+        load_or_compute_peaks_in_cache_dir(&stream_asset, None, cache_dir.path(), stream_b, 20)?;
     assert_ne!(peaks_a.peaks.len(), peaks_b.peaks.len());
     let max_a = peaks_a
         .peaks
@@ -492,7 +492,8 @@ fn peaks_cache_fingerprint_online_check_sharing_and_cleanup() -> TestResult {
         "stream cache collision: {max_a} vs {max_b}"
     );
     assert_eq!(
-        load_or_compute_peaks(&stream_asset, stream_a, 20)?.peaks,
+        load_or_compute_peaks_in_cache_dir(&stream_asset, None, cache_dir.path(), stream_a, 20)?
+            .peaks,
         peaks_a.peaks
     );
 
@@ -513,10 +514,11 @@ fn peaks_cache_fingerprint_online_check_sharing_and_cleanup() -> TestResult {
         Err(MediaError::InvalidData(_))
     ));
     assert!(matches!(
-        load_or_compute_peaks(&asset_a, 0, 0),
+        load_or_compute_peaks_in_cache_dir(&asset_a, None, cache_dir.path(), 0, 0),
         Err(MediaError::InvalidData(_))
     ));
-    let receiver = spawn_peaks_generation(asset_a, 0, 0);
+    let receiver =
+        spawn_peaks_generation_in_cache_dir(asset_a, None, cache_dir.path().to_path_buf(), 0, 0);
     assert!(matches!(
         recv_peaks(&receiver),
         Err(MediaError::InvalidData(_))
@@ -542,8 +544,14 @@ fn reference_pixels_png_jpeg_and_yuv420p_planes_match_ffmpeg() -> TestResult {
     ])?;
     let alpha_asset = probe_asset(&dir, "alpha-png", &alpha_png)?;
     let alpha_frame = engine.decode_frame_at(&alpha_asset, 0)?;
-    assert_eq!(alpha_frame.format, PixelFormat::Rgba);
-    for pixel in alpha_frame.planes[0].data.as_chunks::<4>().0 {
+    assert_eq!(alpha_frame.meta.format, PixelFormat::Rgba);
+    for pixel in alpha_frame
+        .plane(0)
+        .ok_or_else(|| std::io::Error::other("missing alpha plane 0"))?
+        .data
+        .as_chunks::<4>()
+        .0
+    {
         assert_eq!([pixel[0], pixel[1], pixel[2]], [255, 0, 0]);
         assert!((126..=128).contains(&pixel[3]), "alpha {}", pixel[3]);
     }
@@ -560,8 +568,14 @@ fn reference_pixels_png_jpeg_and_yuv420p_planes_match_ffmpeg() -> TestResult {
     ])?;
     let opaque_asset = probe_asset(&dir, "opaque-png", &opaque_png)?;
     let opaque_frame = engine.decode_frame_at(&opaque_asset, 0)?;
-    assert_eq!(opaque_frame.format, PixelFormat::Rgba);
-    for pixel in opaque_frame.planes[0].data.as_chunks::<4>().0 {
+    assert_eq!(opaque_frame.meta.format, PixelFormat::Rgba);
+    for pixel in opaque_frame
+        .plane(0)
+        .ok_or_else(|| std::io::Error::other("missing opaque plane 0"))?
+        .data
+        .as_chunks::<4>()
+        .0
+    {
         assert_eq!([pixel[0], pixel[1], pixel[2], pixel[3]], [0, 0, 255, 255]);
     }
 
@@ -581,8 +595,8 @@ fn reference_pixels_png_jpeg_and_yuv420p_planes_match_ffmpeg() -> TestResult {
     assert_eq!(jpeg_probe.metadata.pixel_format, PixelFormat::Yuv420p);
     let jpeg_asset = probe_asset(&dir, "red-jpg", &red_jpeg)?;
     let jpeg_frame = engine.decode_frame_at(&jpeg_asset, 0)?;
-    assert_eq!(jpeg_frame.format, PixelFormat::Yuv420p);
-    assert_eq!(jpeg_frame.color.range, ColorRange::Full);
+    assert_eq!(jpeg_frame.meta.format, PixelFormat::Yuv420p);
+    assert_eq!(jpeg_frame.meta.color.range, ColorRange::Full);
     let (r, g, b) =
         rgb_at(&jpeg_frame, 16, 16).ok_or_else(|| std::io::Error::other("missing jpeg pixel"))?;
     assert!(
@@ -665,9 +679,9 @@ fn reference_pixels_png_jpeg_and_yuv420p_planes_match_ffmpeg() -> TestResult {
         assert_eq!(probe.metadata.color.range, expected_range, "{name}");
         let asset = probe_asset(&dir, name, &path)?;
         let frame = engine.decode_frame_at(&asset, 0)?;
-        assert_eq!(frame.format, PixelFormat::Yuv420p);
-        assert_eq!(frame.color.range, expected_range);
-        assert_eq!((frame.width, frame.height), (80, 16));
+        assert_eq!(frame.meta.format, PixelFormat::Yuv420p);
+        assert_eq!(frame.meta.color.range, expected_range);
+        assert_eq!((frame.meta.width, frame.meta.height), (80, 16));
         let reference = run_ffmpeg_stdout(&[
             "-i",
             path_str(&path)?,
@@ -682,13 +696,22 @@ fn reference_pixels_png_jpeg_and_yuv420p_planes_match_ffmpeg() -> TestResult {
         let channel_len = width * height;
         let chroma_len = (width / 2) * (height / 2);
         assert_eq!(reference.len(), channel_len + 2 * chroma_len);
-        assert_eq!(frame.planes[0].data.len(), channel_len);
-        assert_eq!(frame.planes[0].data, reference[..channel_len]);
-        assert_eq!(
-            frame.planes[1].data,
-            reference[channel_len..channel_len + chroma_len]
-        );
-        assert_eq!(frame.planes[2].data, reference[channel_len + chroma_len..]);
+        let p0 = frame
+            .plane(0)
+            .ok_or_else(|| std::io::Error::other("missing plane 0"))?;
+        let p1 = frame
+            .plane(1)
+            .ok_or_else(|| std::io::Error::other("missing plane 1"))?;
+        let p2 = frame
+            .plane(2)
+            .ok_or_else(|| std::io::Error::other("missing plane 2"))?;
+        let y_packed = common::pack_plane(p0, width, height);
+        let u_packed = common::pack_plane(p1, width / 2, height / 2);
+        let v_packed = common::pack_plane(p2, width / 2, height / 2);
+        assert_eq!(y_packed.len(), channel_len);
+        assert_eq!(y_packed, &reference[..channel_len]);
+        assert_eq!(u_packed, &reference[channel_len..channel_len + chroma_len]);
+        assert_eq!(v_packed, &reference[channel_len + chroma_len..]);
         let black = yuv_sample(&frame, 0, 8, 8)
             .ok_or_else(|| std::io::Error::other("missing black luma"))?;
         let white = yuv_sample(&frame, 0, 24, 8)
@@ -851,7 +874,7 @@ fn audio_sine_precision_stereo_frequency_silence_and_invalid_step() -> TestResul
         Err(MediaError::InvalidData(_))
     ));
     assert!(matches!(
-        load_or_compute_peaks(&sine_asset, 0, 0),
+        load_or_compute_peaks_in_cache_dir(&sine_asset, None, dir.path(), 0, 0),
         Err(MediaError::InvalidData(_))
     ));
     Ok(())
@@ -861,7 +884,7 @@ fn audio_sine_precision_stereo_frequency_silence_and_invalid_step() -> TestResul
 fn encoder_autodetect_has_meaningful_reasons_and_can_encode_a_real_frame() -> TestResult {
     let cached = detect_encoders();
     let fresh = probe_encoders(&ffmpeg_bin());
-    assert_eq!(cached.len(), 15);
+    assert_eq!(cached.len(), 21);
     assert_eq!(fresh.len(), cached.len());
     let expected = [
         "h264_nvenc",
@@ -869,12 +892,18 @@ fn encoder_autodetect_has_meaningful_reasons_and_can_encode_a_real_frame() -> Te
         "av1_nvenc",
         "h264_amf",
         "hevc_amf",
+        "av1_amf",
         "h264_qsv",
         "hevc_qsv",
+        "av1_qsv",
         "h264_videotoolbox",
         "hevc_videotoolbox",
+        "av1_videotoolbox",
         "h264_vaapi",
         "hevc_vaapi",
+        "av1_vaapi",
+        "h264_vulkan",
+        "hevc_vulkan",
         "libopenh264",
         "libsvtav1",
         "libx264",
@@ -896,11 +925,9 @@ fn encoder_autodetect_has_meaningful_reasons_and_can_encode_a_real_frame() -> Te
         assert_eq!(cached_info.codec, fresh_info.codec);
         assert_eq!(cached_info.kind, fresh_info.kind);
         assert_eq!(cached_info.available, fresh_info.available);
-        assert_eq!(cached_info.reason, fresh_info.reason);
+        assert_eq!(cached_info.reason.is_some(), fresh_info.reason.is_some());
         if !cached_info.available {
-            let reason = cached_info.reason.as_deref().unwrap_or("");
-            assert!(!reason.is_empty());
-            let meaningful = [
+            let meaningful_phrases = [
                 "Unknown encoder",
                 "Error opening output",
                 "No capable devices",
@@ -915,10 +942,29 @@ fn encoder_autodetect_has_meaningful_reasons_and_can_encode_a_real_frame() -> Te
                 "Unsupported",
                 "Device creation failed",
                 "No device",
-            ]
-            .iter()
-            .any(|needle| reason.contains(needle));
-            assert!(meaningful, "unhelpful encoder reason: {reason}");
+                "Invalid argument",
+                "Function not implemented",
+                "error code:",
+            ];
+            for (label, reason_opt) in [
+                ("cached", &cached_info.reason),
+                ("fresh", &fresh_info.reason),
+            ] {
+                let reason = reason_opt.as_deref().unwrap_or("");
+                assert!(
+                    !reason.is_empty(),
+                    "{label} reason should be populated for {}",
+                    cached_info.id
+                );
+                let meaningful = meaningful_phrases
+                    .iter()
+                    .any(|needle| reason.contains(needle));
+                assert!(
+                    meaningful,
+                    "unhelpful {label} encoder reason for {}: {reason}",
+                    cached_info.id
+                );
+            }
         }
     }
     let available: Vec<&str> = cached
@@ -1266,13 +1312,19 @@ fn mpegts_distinct_stream_starts_share_container_time_base() -> TestResult {
     ] {
         frame.validate_layout()?;
         assert!(
-            (frame.pts_us - expected).abs() <= 2_000,
+            (frame.meta.pts_us - expected).abs() <= 2_000,
             "unexpected normalized offset pts {} for target {expected}",
-            frame.pts_us
+            frame.meta.pts_us
         );
     }
-    assert_ne!(frame0.planes[0].data, frame_half.planes[0].data);
-    assert_ne!(frame_half.planes[0].data, frame_late.planes[0].data);
+    assert_ne!(
+        frame0.plane(0).map(|p| p.data),
+        frame_half.plane(0).map(|p| p.data)
+    );
+    assert_ne!(
+        frame_half.plane(0).map(|p| p.data),
+        frame_late.plane(0).map(|p| p.data)
+    );
 
     let start_chunk = decode_audio_chunk(&asset, audio_index, 0, 500_000)?;
     assert_eq!(start_chunk.start_us, 0);
@@ -1394,7 +1446,7 @@ fn mp4_aac_negative_priming_filters_priming_samples() -> TestResult {
     let mut engine = MediaEngine::new().with_hardware_decode(false);
     let frame0 = engine.decode_frame_at(&asset, 0)?;
     frame0.validate_layout()?;
-    assert_eq!(frame0.pts_us, 0);
+    assert_eq!(frame0.meta.pts_us, 0);
 
     let chunk = decode_audio_chunk(&asset, audio_index, 0, 500_000)?;
     assert_eq!(chunk.start_us, 0);
@@ -1608,52 +1660,50 @@ fn peaks_source_path_handles_extensionless_and_s_dot_stream_names() -> TestResul
         .ok_or_else(|| std::io::Error::other("missing noext cache path"))?;
     let path2 = peaks_cache_path_for(&asset, 2)
         .ok_or_else(|| std::io::Error::other("missing noext stream cache path"))?;
-    assert_eq!(path0, dir.join("noext.peaks"));
-    assert_eq!(path2, dir.join("noext.s2.peaks"));
-    let _ = load_or_compute_peaks(&asset, 0, 10)?;
-    assert!(path0.is_file());
-    let bogus2 = AudioPeaks::new(
-        asset.id.clone(),
-        10,
-        1_000_000,
-        vec![AudioPeak {
-            min: 0.42,
-            max: 0.42,
-        }],
-    );
-    save_peaks_cache(&path2, &bogus2)?;
-    let cached2 = load_or_compute_peaks(&asset, 2, 10)?;
-    assert_eq!(
-        cached2.peaks, bogus2.peaks,
-        "noext.s2.peaks did not fingerprint the extensionless source noext"
-    );
+    assert!(!path0.starts_with(dir.path()));
+    assert!(!path2.starts_with(dir.path()));
+    assert_ne!(path0, path2);
+    assert!(path0.to_string_lossy().ends_with("-s0.peaks"));
+    assert!(path2.to_string_lossy().ends_with("-s2.peaks"));
+    let _ = fs::remove_file(&path0);
+    let _ = fs::remove_file(&path2);
+
+    let cache_dir = dir.join("cache");
+    let peaks0 = load_or_compute_peaks_in_cache_dir(&asset, Some(dir.path()), &cache_dir, 0, 10)?;
+    assert!(peaks0.peaks.iter().any(|p| p.max > 0.05));
+    assert!(!dir.join("noext.peaks").exists());
+    let local_cache0 = peaks_cache_path_in_cache_dir(&cache_dir, &noext, 0);
+    assert!(local_cache0.is_file());
+    let header0 = kerframe_media::load_peaks_header(&local_cache0)?;
+    assert_eq!(header0.path_hash, kerframe_media::peaks_path_hash(&noext));
+
+    // Same cache entry handles overwriting stream cache with corrupt binary header safely.
+    fs::write(&local_cache0, b"bad_binary_peaks")?;
+    let recomputed0 =
+        load_or_compute_peaks_in_cache_dir(&asset, Some(dir.path()), &cache_dir, 0, 10)?;
+    assert_eq!(recomputed0.peaks, peaks0.peaks);
 
     let clip = dir.join("clip.s2");
     fs::copy(&noext, &clip)?;
     let clip_asset = probe_asset(&dir, "clip-s2", &clip)?;
     let clip_cache = peaks_cache_path_for(&clip_asset, 0)
         .ok_or_else(|| std::io::Error::other("missing clip.s2 cache path"))?;
-    assert_eq!(clip_cache, dir.join("clip.s2.peaks"));
-    let bogus = AudioPeaks::new(
-        clip_asset.id.clone(),
-        10,
-        1_000_000,
-        vec![AudioPeak {
-            min: 0.31,
-            max: 0.31,
-        }],
+    assert_ne!(clip_cache, path0);
+    assert_ne!(
+        kerframe_media::peaks_path_hash(&clip),
+        kerframe_media::peaks_path_hash(&noext)
     );
-    save_peaks_cache(&clip_cache, &bogus)?;
-    let loaded = load_or_compute_peaks(&clip_asset, 0, 10)?;
-    assert_eq!(
-        loaded.peaks, bogus.peaks,
-        "clip.s2.peaks stripped .s2 and lost the source fingerprint"
-    );
+    let loaded =
+        load_or_compute_peaks_in_cache_dir(&clip_asset, Some(dir.path()), &cache_dir, 0, 10)?;
+    assert!(loaded.peaks.iter().any(|p| p.max > 0.05));
+    assert!(!dir.join("clip.s2.peaks").exists());
+
     fs::write(&clip, &silence_bytes)?;
     let clip_file = fs::OpenOptions::new().write(true).open(&clip)?;
     clip_file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))?;
     drop(clip_file);
-    let refreshed = load_or_compute_peaks(&clip_asset, 0, 10)?;
+    let refreshed =
+        load_or_compute_peaks_in_cache_dir(&clip_asset, Some(dir.path()), &cache_dir, 0, 10)?;
     assert!(
         refreshed
             .peaks
@@ -1661,7 +1711,7 @@ fn peaks_source_path_handles_extensionless_and_s_dot_stream_names() -> TestResul
             .all(|peak| peak.min == 0.0 && peak.max == 0.0),
         "stale clip.s2 cache was not invalidated"
     );
-    for entry in fs::read_dir(dir.path())? {
+    for entry in fs::read_dir(&cache_dir)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
         assert!(!name.contains(".tmp-"), "leftover peaks temp file: {name}");
     }

@@ -1,15 +1,22 @@
-//! `kerframe` command-line composition root: global allocator, tracing setup, CLI subcommands
-//! (`render`, `probe`, `encoders`), export orchestration and (later) GUI/MCP wiring.
+//! Command-line entrypoint for the `kerframe` NLE binary (`render`, `probe`, `encoders`,
+//! `doctor`, `bench` and isolated `--internal-*` self-spawn probe workers).
+
+mod bench;
+mod diagnostics;
+
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use kerframe_core::{ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, RateControl};
-use kerframe_media::{MediaEngine, detect_encoders, probe_file};
+use kerframe_core::{
+    ArcSwapOption, ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, ProjectSnapshot,
+    RateControl,
+};
+use kerframe_media::{MediaEngine, detect_encoder_candidate, detect_encoders, probe_file};
 use kerframe_render::{Compositor, RenderDevice, export_video};
 use mimalloc::MiMalloc;
-use tracing_subscriber::EnvFilter;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -18,11 +25,23 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[command(
     name = "kerframe",
     version,
-    about = "Kerframe headless renderer, media probe and encoder diagnostics"
+    about = "Native GPU-accelerated non-linear video editor"
 )]
 struct Cli {
+    /// Internal self-spawn mode: probe hardware/software encoders without logs/UI/audio init
+    #[arg(long = "internal-probe-encoders", hide = true)]
+    internal_probe_encoders: bool,
+    /// Internal self-spawn mode: probe hardware decoders without logs/UI/audio init
+    #[arg(long = "internal-probe-decoders", hide = true)]
+    internal_probe_decoders: bool,
+    /// Internal self-spawn mode: probe a single media file without logs/UI/audio init
+    #[arg(long = "internal-probe-asset", hide = true, value_name = "PATH")]
+    internal_probe_asset: Option<PathBuf>,
+    /// Candidate encoder/decoder identifier passed with `--internal-probe-*`
+    #[arg(long = "candidate", hide = true, value_name = "ID")]
+    candidate: Option<String>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -33,6 +52,10 @@ enum Command {
     Probe(ProbeArgs),
     /// Detect which FFmpeg encoders work on this machine with a real one-frame test
     Encoders(EncodersArgs),
+    /// Print system diagnostics and export a sanitized Diagnostic Bundle `.zip`
+    Doctor(DoctorArgs),
+    /// Run synthetic 1080p/4K pipeline benchmark reporting decode/composite/output percentiles and FPS
+    Bench(bench::BenchArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -50,10 +73,13 @@ struct RenderArgs {
     /// Constant-rate-factor value (overrides the default CRF 18)
     #[arg(long)]
     crf: Option<f32>,
+    /// Target video VBR bitrate in kbps (compatible with both LGPL and hardware encoders)
+    #[arg(long, conflicts_with = "crf")]
+    bitrate: Option<u32>,
     /// Encoder preset (for example medium or fast)
     #[arg(long)]
     preset: Option<String>,
-    /// Target output pixel format (yuv420p or yuv420p10le)
+    /// Target output pixel format (yuv420p, yuv420p10le, nv12, or p010le)
     #[arg(long, value_enum, default_value_t = PixelFormatArg::Yuv420p)]
     pixel_format: PixelFormatArg,
     /// Extra argument appended to the ffmpeg command line (repeatable)
@@ -66,6 +92,8 @@ struct RenderArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum PixelFormatArg {
+    Nv12,
+    P010le,
     Yuv420p,
     Yuv420p10le,
 }
@@ -73,6 +101,8 @@ enum PixelFormatArg {
 impl From<PixelFormatArg> for ExportPixelFormat {
     fn from(value: PixelFormatArg) -> Self {
         match value {
+            PixelFormatArg::Nv12 => Self::Nv12,
+            PixelFormatArg::P010le => Self::P010le,
             PixelFormatArg::Yuv420p => Self::Yuv420p,
             PixelFormatArg::Yuv420p10le => Self::Yuv420p10le,
         }
@@ -92,22 +122,125 @@ struct EncodersArgs {
     json: bool,
 }
 
-fn main() -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
+#[derive(Debug, Parser)]
+struct DoctorArgs {
+    /// Optional `.kerframe.json` project to include sanitized (without media or personal paths)
+    #[arg(long)]
+    project: Option<PathBuf>,
+    /// Destination path for the Diagnostic Bundle `.zip`
+    #[arg(long, default_value = "kerframe-doctor-bundle.zip")]
+    output: PathBuf,
+    /// Skip running functional one-frame encoder probes
+    #[arg(long)]
+    skip_encoder_probe: bool,
+    /// Print the full diagnostic banner as JSON instead of generating a bundle only
+    #[arg(long)]
+    json: bool,
+}
 
-    let cli = Cli::parse();
-    match cli.command {
-        Command::Render(args) => run_render(args),
-        Command::Probe(args) => run_probe(&args),
-        Command::Encoders(args) => run_encoders(&args),
+impl Cli {
+    fn is_internal_mode(&self) -> bool {
+        self.internal_probe_encoders
+            || self.internal_probe_decoders
+            || self.internal_probe_asset.is_some()
     }
 }
 
-fn run_render(args: RenderArgs) -> Result<()> {
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Isolated guard mode never creates log files, recovery artifacts, audio streams or UI state.
+    if cli.is_internal_mode() {
+        return run_internal_worker(&cli);
+    }
+
+    let Some(command) = cli.command else {
+        anyhow::bail!("a subcommand is required; run `kerframe --help` for usage");
+    };
+
+    let diag_paths = diagnostics::DiagnosticPaths::system();
+    let log_session = diagnostics::init_session_logging(&diag_paths)?;
+    tracing::debug!(log_path = %log_session.path.display(), "session log initialized");
+    let recovery_snapshot = Arc::new(ArcSwapOption::<ProjectSnapshot>::empty());
+    diagnostics::install_panic_hook(diag_paths.clone(), Arc::clone(&recovery_snapshot));
+
+    match command {
+        Command::Render(args) => run_render(args, &recovery_snapshot),
+        Command::Probe(args) => run_probe(&args),
+        Command::Encoders(args) => run_encoders(&args),
+        Command::Doctor(args) => run_doctor(&args, &diag_paths),
+        Command::Bench(args) => bench::run_bench(&args),
+    }
+}
+
+fn run_internal_worker(cli: &Cli) -> Result<()> {
+    if let Some(asset_path) = &cli.internal_probe_asset {
+        let probe = probe_file(asset_path)
+            .with_context(|| format!("internal asset probe failed for {}", asset_path.display()))?;
+        println!(
+            "{}",
+            serde_json::to_string(&probe).context("failed to serialize probe result")?
+        );
+        return Ok(());
+    }
+    if cli.internal_probe_encoders {
+        let filtered: Vec<_> = match &cli.candidate {
+            Some(candidate) => detect_encoder_candidate(candidate).into_iter().collect(),
+            None => detect_encoders(),
+        };
+        println!(
+            "{}",
+            serde_json::to_string(&filtered).context("failed to serialize encoder probes")?
+        );
+        return Ok(());
+    }
+    if cli.internal_probe_decoders {
+        let runtime = kerframe_media::ffmpeg_runtime_info();
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "candidate": cli.candidate,
+                "ffmpeg": runtime,
+            }))
+            .context("failed to serialize decoder probe stub")?
+        );
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn run_doctor(args: &DoctorArgs, diag_paths: &diagnostics::DiagnosticPaths) -> Result<()> {
+    let project = match &args.project {
+        Some(path) => Some(
+            kerframe_core::load_project_file(path)
+                .with_context(|| format!("failed to load project {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let report = diagnostics::build_diagnostic_bundle(
+        &args.output,
+        diag_paths,
+        &diagnostics::DoctorBundleOptions {
+            project: project.as_ref(),
+            export_config: None,
+            run_encoder_probe: !args.skip_encoder_probe,
+        },
+    )?;
+    if args.json {
+        let json =
+            serde_json::to_string_pretty(&report).context("failed to serialize doctor report")?;
+        println!("{json}");
+    } else {
+        print!("{}", diagnostics::format_doctor_summary(&report.banner));
+        println!(
+            "Diagnostic bundle written to {}",
+            report.output_zip.display()
+        );
+    }
+    Ok(())
+}
+
+fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapshot>) -> Result<()> {
     let output_path = args
         .output
         .to_str()
@@ -115,7 +248,10 @@ fn run_render(args: RenderArgs) -> Result<()> {
         .to_owned();
     let project = kerframe_core::load_project_file(&args.project)
         .with_context(|| format!("failed to load project {}", args.project.display()))?;
+    recovery_snapshot.store(Some(Arc::new(ProjectSnapshot::new(0, project.clone()))));
     let project_dir = project_dir_for(&args.project);
+    let gpu = RenderDevice::new_headless().context("failed to create headless wgpu device")?;
+    diagnostics::log_startup_banner(&diagnostics::collect_startup_banner(false, Some(&gpu)));
     log_tool_version("ffmpeg");
     log_tool_version("ffprobe");
 
@@ -130,54 +266,57 @@ fn run_render(args: RenderArgs) -> Result<()> {
     };
     if let Some(crf) = args.crf {
         config.rate_control = RateControl::Crf { value: crf };
+    } else if let Some(bitrate_kbps) = args.bitrate {
+        config.rate_control = RateControl::Vbr {
+            bitrate_kbps,
+            max_bitrate_kbps: None,
+        };
     }
     if let Some(preset) = args.preset {
         config.preset = Some(preset);
     }
 
-    let gpu = RenderDevice::new_headless().context("failed to create headless wgpu device")?;
     tracing::info!(
         adapter = %gpu.info.name,
         backend = ?gpu.info.backend,
-        "render device ready"
+        device_type = ?gpu.info.device_type,
+        driver = %gpu.info.driver,
+        driver_info = %gpu.info.driver_info,
+        "initialized headless GPU device"
     );
-    let compositor =
-        Compositor::new(&gpu.device).context("failed to build GPU compositor pipelines")?;
-    let mut provider = MediaEngine::new()
-        .with_project_dir(&project_dir)
+    let compositor = Compositor::new(&gpu.device).context("failed to initialize GPU compositor")?;
+    let mut engine = MediaEngine::new()
+        .with_project_dir(project_dir)
         .with_hardware_decode(!args.no_hardware_decode);
 
-    let mut last_stage: Option<ExportStage> = None;
-    let mut last_decile = 0_u32;
+    let mut last_logged_stage = ExportStage::Idle;
+    let mut next_log_percent = 10_u32;
     let mut on_status = |status: ExportStatus| {
-        if last_stage != Some(status.stage) {
-            last_stage = Some(status.stage);
-            last_decile = 0;
+        if status.stage != last_logged_stage {
+            last_logged_stage = status.stage;
             tracing::info!(
                 stage = ?status.stage,
                 frames = status.frames_rendered,
                 total_frames = status.total_frames,
-                progress = status.progress,
-                fps = status.current_fps,
-                speed = status.speed,
                 bottleneck = ?status.bottleneck,
-                error = status.error.as_deref(),
-                "export status"
+                "export stage changed"
             );
-        } else if status.stage == ExportStage::Rendering {
-            let decile = (status.progress * 10.0).floor().clamp(0.0, 10.0) as u32;
-            if decile > last_decile {
-                last_decile = decile;
+        }
+        if status.stage == ExportStage::Rendering {
+            let percent = ((status.progress * 100.0).floor() as u32).min(100);
+            if percent >= next_log_percent {
                 tracing::info!(
-                    progress = status.progress,
+                    progress_pct = percent,
                     frames = status.frames_rendered,
                     total_frames = status.total_frames,
                     fps = status.current_fps,
                     speed = status.speed,
                     eta_us = ?status.eta_us,
-                    bottleneck = ?status.bottleneck,
                     "export progress"
                 );
+                while next_log_percent <= percent {
+                    next_log_percent = next_log_percent.saturating_add(10);
+                }
             }
         }
     };
@@ -187,35 +326,31 @@ fn run_render(args: RenderArgs) -> Result<()> {
         &compositor,
         &project,
         &config,
-        &mut provider,
+        &mut engine,
         None,
         &mut on_status,
     );
-    // Release idle output/staging/work GPU buffers once the export has drained both on success
-    // and on failure (the CLI process may stay alive for diagnostics or future ExportService).
     compositor.clear_output_buffer_pool();
-    let report =
-        export_result.with_context(|| format!("failed to export {}", args.output.display()))?;
+    let report = export_result.context("video render failed")?;
+    let cache = engine.cache_stats();
+    let decode = engine.decode_stats();
 
-    tracing::info!(
-        output = %report.output_path,
-        encoder = %report.encoder,
-        width = report.width,
-        height = report.height,
-        frames = report.frames_rendered,
-        elapsed_ms = report.elapsed.as_secs_f64() * 1000.0,
-        fps = report.average_fps(),
-        decode_total_ms = report.timings.decode_total.as_secs_f64() * 1000.0,
-        decode_avg_ms = report.timings.decode_average().as_secs_f64() * 1000.0,
-        composite_total_ms = report.timings.composite_total.as_secs_f64() * 1000.0,
-        composite_avg_ms = report.timings.composite_average().as_secs_f64() * 1000.0,
-        encode_total_ms = report.timings.encode_total.as_secs_f64() * 1000.0,
-        encode_avg_ms = report.timings.encode_average().as_secs_f64() * 1000.0,
-        bottleneck = ?report.timings.bottleneck(),
-        ffmpeg_args = %report.ffmpeg_args.join(" "),
-        "export finished"
+    println!(
+        "Rendered {} frames ({}x{} @ {}) -> {} using {} in {:.2}s ({:.2} fps; bottleneck {:?}; cache hits {}/{}, decoded {} frames, {} seeks)",
+        report.frames_rendered,
+        report.width,
+        report.height,
+        report.fps.as_f64(),
+        report.output_path,
+        report.encoder,
+        report.elapsed.as_secs_f64(),
+        report.average_fps(),
+        report.timings.bottleneck(),
+        cache.hits,
+        cache.hits + cache.misses,
+        decode.frames_decoded,
+        decode.seeks,
     );
-
     Ok(())
 }
 
@@ -331,7 +466,8 @@ mod tests {
             "+faststart",
         ])
         .expect("valid render command line");
-        let Command::Render(args) = cli.command else {
+        assert!(!cli.is_internal_mode());
+        let Some(Command::Render(args)) = cli.command else {
             panic!("expected render subcommand");
         };
         assert_eq!(args.project, PathBuf::from("project.kerframe.json"));
@@ -339,6 +475,7 @@ mod tests {
         assert_eq!(args.codec, None);
         assert_eq!(args.encoder, None);
         assert_eq!(args.crf, None);
+        assert_eq!(args.bitrate, None);
         assert_eq!(args.preset, None);
         assert_eq!(args.pixel_format, PixelFormatArg::Yuv420p);
         assert_eq!(args.extra_ffmpeg_args, ["-movflags", "+faststart"]);
@@ -365,15 +502,78 @@ mod tests {
             "--no-hardware-decode",
         ])
         .expect("valid render command line");
-        let Command::Render(args) = cli.command else {
+        let Some(Command::Render(args)) = cli.command else {
             panic!("expected render subcommand");
         };
         assert_eq!(args.codec.as_deref(), Some("hevc"));
         assert_eq!(args.encoder.as_deref(), Some("hevc_videotoolbox"));
         assert_eq!(args.crf, Some(21.5));
+        assert_eq!(args.bitrate, None);
         assert_eq!(args.preset.as_deref(), Some("fast"));
+
+        let bitrate_cli = Cli::try_parse_from([
+            "kerframe",
+            "render",
+            "p.kerframe.json",
+            "out.mp4",
+            "--bitrate",
+            "4000",
+        ])
+        .expect("valid bitrate render command line");
+        let Some(Command::Render(bitrate_args)) = bitrate_cli.command else {
+            panic!("expected render subcommand");
+        };
+        assert_eq!(bitrate_args.bitrate, Some(4000));
+        assert_eq!(bitrate_args.crf, None);
         assert_eq!(args.pixel_format, PixelFormatArg::Yuv420p10le);
         assert!(args.no_hardware_decode);
+    }
+
+    #[test]
+    fn parse_doctor_bench_and_internal_guard_modes() {
+        let doctor = Cli::try_parse_from(["kerframe", "doctor", "--output", "bundle.zip"])
+            .expect("doctor parses");
+        assert!(!doctor.is_internal_mode());
+        assert!(matches!(doctor.command, Some(Command::Doctor(_))));
+
+        let bench = Cli::try_parse_from([
+            "kerframe",
+            "bench",
+            "--resolution",
+            "1080p",
+            "--frames",
+            "10",
+            "--format",
+            "p010le",
+            "--json",
+        ])
+        .expect("bench parses");
+        assert!(!bench.is_internal_mode());
+        assert!(matches!(bench.command, Some(Command::Bench(_))));
+
+        let internal_enc = Cli::try_parse_from([
+            "kerframe",
+            "--internal-probe-encoders",
+            "--candidate",
+            "h264_videotoolbox",
+        ])
+        .expect("internal encoder guard parses");
+        assert!(internal_enc.is_internal_mode());
+        assert_eq!(internal_enc.candidate.as_deref(), Some("h264_videotoolbox"));
+        assert!(internal_enc.command.is_none());
+
+        let internal_dec = Cli::try_parse_from(["kerframe", "--internal-probe-decoders"])
+            .expect("internal decoder guard parses");
+        assert!(internal_dec.is_internal_mode());
+
+        let internal_asset =
+            Cli::try_parse_from(["kerframe", "--internal-probe-asset", "/tmp/clip.mp4"])
+                .expect("internal asset guard parses");
+        assert!(internal_asset.is_internal_mode());
+        assert_eq!(
+            internal_asset.internal_probe_asset.as_deref(),
+            Some(Path::new("/tmp/clip.mp4"))
+        );
     }
 
     #[test]

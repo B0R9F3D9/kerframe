@@ -1,7 +1,6 @@
 //! Handler for `SetProperty`: validates and applies typed `PropertyChange` values to clips,
-//! tracks and project metadata, returning exact undo operations (clip snapshot replacement
-//! or the old scalar property value).
-use super::{EditCommand, PropertyChange, UndoOp, locate_clip, locate_track};
+//! tracks and project metadata using copy-on-write on touched `Track`/`Clip` `Arc`s.
+use super::{PropertyChange, locate_clip, locate_track};
 use crate::effects::EffectKind;
 use crate::error::CoreError;
 use crate::geometry::Animated;
@@ -10,69 +9,41 @@ use crate::model::{Clip, MAX_CLIP_SPEED, Project};
 pub(super) fn apply_set_property(
     project: &mut Project,
     change: &PropertyChange,
-) -> Result<Vec<UndoOp>, CoreError> {
+) -> Result<(), CoreError> {
     match change {
         PropertyChange::TrackMute { track_id, mute } => {
             let index = locate_track(project, track_id)?;
             let track = project
-                .timeline
-                .tracks
-                .get_mut(index)
+                .track_mut(index)
                 .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
-            let old = track.mute;
             track.mute = *mute;
-            Ok(vec![UndoOp::Command(EditCommand::SetProperty {
-                change: PropertyChange::TrackMute {
-                    track_id: track_id.clone(),
-                    mute: old,
-                },
-            })])
+            Ok(())
         }
         PropertyChange::TrackSolo { track_id, solo } => {
             let index = locate_track(project, track_id)?;
             let track = project
-                .timeline
-                .tracks
-                .get_mut(index)
+                .track_mut(index)
                 .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
-            let old = track.solo;
             track.solo = *solo;
-            Ok(vec![UndoOp::Command(EditCommand::SetProperty {
-                change: PropertyChange::TrackSolo {
-                    track_id: track_id.clone(),
-                    solo: old,
-                },
-            })])
+            Ok(())
         }
         PropertyChange::TrackName { track_id, name } => {
             let index = locate_track(project, track_id)?;
             let track = project
-                .timeline
-                .tracks
-                .get_mut(index)
+                .track_mut(index)
                 .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
-            let old = std::mem::replace(&mut track.name, name.clone());
-            Ok(vec![UndoOp::Command(EditCommand::SetProperty {
-                change: PropertyChange::TrackName {
-                    track_id: track_id.clone(),
-                    name: old,
-                },
-            })])
+            track.name = name.clone();
+            Ok(())
         }
         PropertyChange::ProjectMetadata { value } => {
-            let old = std::mem::replace(&mut project.metadata, value.clone());
-            Ok(vec![UndoOp::Command(EditCommand::SetProperty {
-                change: PropertyChange::ProjectMetadata { value: old },
-            })])
+            project.metadata = value.clone();
+            Ok(())
         }
         _ => apply_clip_property(project, change),
     }
 }
 
-fn apply_clip_property(
-    project: &mut Project,
-    change: &PropertyChange,
-) -> Result<Vec<UndoOp>, CoreError> {
+fn apply_clip_property(project: &mut Project, change: &PropertyChange) -> Result<(), CoreError> {
     let clip_id = change
         .clip_id()
         .ok_or_else(|| CoreError::validation("unsupported property change"))?;
@@ -81,30 +52,12 @@ fn apply_clip_property(
     }
     let (track_index, clip_index) = locate_clip(project, clip_id)?;
     let track = project
-        .timeline
-        .tracks
-        .get(track_index)
-        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-    let track_id = track.id.clone();
-    let old_clip = track
-        .clips
-        .get(clip_index)
-        .cloned()
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
-    let track = project
-        .timeline
-        .tracks
-        .get_mut(track_index)
+        .track_mut(track_index)
         .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
     let clip = track
-        .clips
-        .get_mut(clip_index)
+        .clip_mut(clip_index)
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
-    apply_property_to_clip(clip, change)?;
-    Ok(vec![UndoOp::ReplaceClip {
-        track_id,
-        clip: Box::new(old_clip),
-    }])
+    apply_property_to_clip(clip, change)
 }
 
 fn validate_audio_stream(
@@ -195,8 +148,10 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
                 .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
             *effect.kind.param_mut(*param)? = Animated::Static(*value);
         }
-        PropertyChange::EffectLutPath {
-            effect_id, path, ..
+        PropertyChange::EffectLutAssetId {
+            effect_id,
+            asset_id,
+            ..
         } => {
             let effect = clip
                 .effects
@@ -204,10 +159,10 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
                 .find(|effect| &effect.id == effect_id)
                 .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
             match &mut effect.kind {
-                EffectKind::ColorGrade { lut_path, .. } => *lut_path = path.clone(),
+                EffectKind::ColorGrade { lut_asset_id, .. } => *lut_asset_id = asset_id.clone(),
                 _ => {
                     return Err(CoreError::validation(
-                        "effect_lut_path only applies to color_grade effects",
+                        "effect_lut_asset_id only applies to color_grade effects",
                     ));
                 }
             }

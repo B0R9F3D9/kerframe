@@ -10,12 +10,12 @@
 //!
 //! ```
 //! use kerframe_core::{CanvasSettings, Project, Rational};
-//! use kerframe_media::{FrameProvider, FrameRequest, DecodedFrame, MediaError};
+//! use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError};
 //! use kerframe_render::{Compositor, RenderDevice};
 //!
 //! struct NoFrames;
 //! impl FrameProvider for NoFrames {
-//!     fn frame(&mut self, _request: &FrameRequest<'_>) -> Result<DecodedFrame, MediaError> {
+//!     fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
 //!         Err(MediaError::Other("no media".to_owned()))
 //!     }
 //! }
@@ -143,12 +143,12 @@ pub mod scene;
 pub mod shaders;
 
 pub use audio::AudioSampleSource;
-pub use compositor::{Compositor, FrameTimings};
+pub use compositor::{BenchFrameTimings, BenchOutputFormat, Compositor, FrameTimings};
 pub use device::RenderDevice;
 pub use error::RenderError;
 pub use export::{
     ExportOptions, ExportPlan, ExportReport, ExportTimings, RawVideoFormat, export_video,
     export_video_with_options, plan_export,
 };
-pub use frames::{Nv12Frame, RgbaFrame, Yuv420p10Frame};
+pub use frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
 pub use wgpu;

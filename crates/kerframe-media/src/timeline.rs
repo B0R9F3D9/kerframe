@@ -11,7 +11,7 @@ use kerframe_core::TimeUs;
 use rsmpeg::avutil::AVRational;
 use rsmpeg::ffi;
 
-/// Decode diagnostics for one [`crate::MediaEngine`].
+/// Decode diagnostics for one `MediaEngine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DecodeStats {
     /// Number of AV seek calls issued by video and audio decoding.

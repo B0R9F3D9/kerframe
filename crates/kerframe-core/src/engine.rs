@@ -24,19 +24,21 @@
 //! assert!(snapshot.timeline.tracks.is_empty());
 //! # Ok::<(), kerframe_core::CoreError>(())
 //! ```
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use arc_swap::ArcSwapOption;
 use serde::{Deserialize, Serialize};
 
-use crate::command::{
-    EditCommand, EditSource, RetiredIds, Transaction, UndoOp, apply_command, apply_undo_op,
-};
+use crate::command::{EditCommand, EditSource, RetiredIds, Transaction, apply_command};
 use crate::error::CoreError;
 use crate::ids::{AssetId, ClipId, EffectId, TrackId};
 use crate::model::{Clip, Project, Track};
+
+/// Maximum number of Undo snapshots retained in history (`CORE_SCHEMA.md` 4.3).
+pub const MAX_UNDO_STEPS: usize = 200;
 
 /// IDs of entities touched by a transaction, used for UI highlighting and diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -135,8 +137,9 @@ pub struct EngineNotification {
 
 #[derive(Debug, Clone)]
 struct HistoryEntry {
-    transaction: Transaction,
-    inverse: Vec<UndoOp>,
+    snapshot: Project,
+    label: String,
+    source: EditSource,
 }
 
 #[derive(Debug, Default)]
@@ -152,26 +155,35 @@ struct ActiveIds {
 pub struct ProjectEngine {
     project: Project,
     revision: u64,
-    undo_stack: Vec<HistoryEntry>,
-    redo_stack: Vec<HistoryEntry>,
+    undo_stack: VecDeque<HistoryEntry>,
+    redo_stack: VecDeque<HistoryEntry>,
     retired: RetiredIds,
     subscribers: Vec<Sender<EngineNotification>>,
     snapshot: Arc<ProjectSnapshot>,
+    recovery_snapshot: Arc<ArcSwapOption<ProjectSnapshot>>,
 }
 
 impl ProjectEngine {
     pub fn new(project: Project) -> Result<Self, CoreError> {
         project.validate()?;
         let snapshot = Arc::new(ProjectSnapshot::new(0, project.clone()));
+        let recovery_snapshot = Arc::new(ArcSwapOption::from(Some(Arc::clone(&snapshot))));
         Ok(Self {
             project,
             revision: 0,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
             retired: RetiredIds::default(),
             subscribers: Vec::new(),
             snapshot,
+            recovery_snapshot,
         })
+    }
+
+    /// Returns the lock-free snapshot slot read by the panic hook for crash recovery.
+    #[must_use]
+    pub fn recovery_snapshot(&self) -> Arc<ArcSwapOption<ProjectSnapshot>> {
+        Arc::clone(&self.recovery_snapshot)
     }
 
     pub fn project(&self) -> &Project {
@@ -209,33 +221,32 @@ impl ProjectEngine {
     }
 
     pub fn undo_label(&self) -> Option<&str> {
-        self.undo_stack
-            .last()
-            .map(|entry| entry.transaction.label.as_str())
+        self.undo_stack.back().map(|entry| entry.label.as_str())
     }
 
     pub fn redo_label(&self) -> Option<&str> {
-        self.redo_stack
-            .last()
-            .map(|entry| entry.transaction.label.as_str())
+        self.redo_stack.back().map(|entry| entry.label.as_str())
     }
 
     /// Atomically validates and applies a transaction.
     pub fn apply(&mut self, transaction: Transaction) -> Result<ApplyOutcome, CoreError> {
         validate_transaction(&transaction)?;
-        let (working, inverse) =
-            execute_commands(&self.project, &transaction.commands, &self.retired)?;
+        let working = execute_commands(&self.project, &transaction.commands, &self.retired)?;
         ensure_no_retired_ids_introduced(&self.retired, &self.project, &working)?;
         let changed_entities = diff_entities(&self.project, &working);
         update_retired(&mut self.retired, &self.project, &working);
+        let previous = std::mem::replace(&mut self.project, working);
         let entry = HistoryEntry {
-            transaction: transaction.clone(),
-            inverse,
+            snapshot: previous,
+            label: transaction.label.clone(),
+            source: transaction.source,
         };
-        self.project = working;
-        self.revision = self.revision.saturating_add(1);
-        self.undo_stack.push(entry);
+        self.undo_stack.push_back(entry);
+        while self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.pop_front();
+        }
         self.redo_stack.clear();
+        self.revision = self.revision.saturating_add(1);
         let event = ProjectEvent::TransactionApplied {
             revision: self.revision,
             label: transaction.label,
@@ -252,27 +263,24 @@ impl ProjectEngine {
 
     /// Undoes the top history entry as one atomic step.
     pub fn undo(&mut self) -> Result<ApplyOutcome, CoreError> {
-        let Some(entry) = self.undo_stack.pop() else {
+        let Some(entry) = self.undo_stack.pop_back() else {
             return Err(CoreError::NothingToUndo);
         };
-        let working = match execute_undo_ops(&self.project, &entry.inverse) {
-            Ok(working) => working,
-            Err(error) => {
-                self.undo_stack.push(entry);
-                return Err(error);
-            }
-        };
-        let changed_entities = diff_entities(&self.project, &working);
-        unretire_active(&mut self.retired, &working);
-        self.project = working;
+        let changed_entities = diff_entities(&self.project, &entry.snapshot);
+        unretire_active(&mut self.retired, &entry.snapshot);
+        let after_snapshot = std::mem::replace(&mut self.project, entry.snapshot);
         self.revision = self.revision.saturating_add(1);
         let event = ProjectEvent::Undone {
             revision: self.revision,
-            label: entry.transaction.label.clone(),
-            source: entry.transaction.source,
+            label: entry.label.clone(),
+            source: entry.source,
             changed_entities,
         };
-        self.redo_stack.push(entry);
+        self.redo_stack.push_back(HistoryEntry {
+            snapshot: after_snapshot,
+            label: entry.label,
+            source: entry.source,
+        });
         let snapshot = self.publish(event.clone());
         Ok(ApplyOutcome {
             revision: self.revision,
@@ -281,30 +289,35 @@ impl ProjectEngine {
         })
     }
 
-    /// Re-applies the last undone transaction as one atomic step.
+    /// Re-applies the last undone snapshot as one atomic step.
     pub fn redo(&mut self) -> Result<ApplyOutcome, CoreError> {
-        let Some(entry) = self.redo_stack.pop() else {
+        let Some(entry) = self.redo_stack.pop_back() else {
             return Err(CoreError::NothingToRedo);
         };
-        let working =
-            match execute_commands(&self.project, &entry.transaction.commands, &self.retired) {
-                Ok((working, _)) => working,
-                Err(error) => {
-                    self.redo_stack.push(entry);
-                    return Err(error);
-                }
-            };
-        let changed_entities = diff_entities(&self.project, &working);
-        update_retired(&mut self.retired, &self.project, &working);
-        self.project = working;
+        if let Err(error) =
+            ensure_no_retired_ids_introduced(&self.retired, &self.project, &entry.snapshot)
+        {
+            self.redo_stack.push_back(entry);
+            return Err(error);
+        }
+        let changed_entities = diff_entities(&self.project, &entry.snapshot);
+        update_retired(&mut self.retired, &self.project, &entry.snapshot);
+        let before_snapshot = std::mem::replace(&mut self.project, entry.snapshot);
         self.revision = self.revision.saturating_add(1);
         let event = ProjectEvent::Redone {
             revision: self.revision,
-            label: entry.transaction.label.clone(),
-            source: entry.transaction.source,
+            label: entry.label.clone(),
+            source: entry.source,
             changed_entities,
         };
-        self.undo_stack.push(entry);
+        self.undo_stack.push_back(HistoryEntry {
+            snapshot: before_snapshot,
+            label: entry.label,
+            source: entry.source,
+        });
+        while self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.pop_front();
+        }
         let snapshot = self.publish(event.clone());
         Ok(ApplyOutcome {
             revision: self.revision,
@@ -330,6 +343,7 @@ impl ProjectEngine {
     fn publish(&mut self, event: ProjectEvent) -> Arc<ProjectSnapshot> {
         self.snapshot = Arc::new(ProjectSnapshot::new(self.revision, self.project.clone()));
         let snapshot = Arc::clone(&self.snapshot);
+        self.recovery_snapshot.store(Some(Arc::clone(&snapshot)));
         self.subscribers.retain(|sender| {
             sender
                 .send(EngineNotification {
@@ -352,28 +366,16 @@ fn validate_transaction(transaction: &Transaction) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Applies commands to a clone of `base` and validates the final state once, allowing
-/// multi-step transactions with temporarily invalid intermediate states (e.g. clip swaps).
+/// Applies commands to a structurally-shared clone of `base` and validates the final state once,
+/// allowing multi-step transactions with temporarily invalid intermediate states (e.g. clip swaps).
 fn execute_commands(
     base: &Project,
     commands: &[EditCommand],
     retired: &RetiredIds,
-) -> Result<(Project, Vec<UndoOp>), CoreError> {
+) -> Result<Project, CoreError> {
     let mut working = base.clone();
-    let mut inverse_groups: Vec<Vec<UndoOp>> = Vec::with_capacity(commands.len());
     for command in commands {
-        let inverse = apply_command(&mut working, command, retired)?;
-        inverse_groups.push(inverse);
-    }
-    working.validate()?;
-    let inverse = inverse_groups.into_iter().rev().flatten().collect();
-    Ok((working, inverse))
-}
-
-fn execute_undo_ops(base: &Project, ops: &[UndoOp]) -> Result<Project, CoreError> {
-    let mut working = base.clone();
-    for op in ops {
-        apply_undo_op(&mut working, op)?;
+        apply_command(&mut working, command, retired)?;
     }
     working.validate()?;
     Ok(working)
@@ -489,7 +491,12 @@ fn diff_entities(before: &Project, after: &Project) -> ChangedEntities {
 fn diff_assets(before: &Project, after: &Project) -> Vec<AssetId> {
     let mut changed = BTreeSet::new();
     for asset_id in before.assets.keys().chain(after.assets.keys()) {
-        if before.assets.get(asset_id) != after.assets.get(asset_id) {
+        let different = match (before.assets.get(asset_id), after.assets.get(asset_id)) {
+            (Some(left), Some(right)) => !Arc::ptr_eq(left, right) && left != right,
+            (None, None) => false,
+            _ => true,
+        };
+        if different {
             changed.insert(asset_id.clone());
         }
     }
@@ -549,7 +556,7 @@ fn clip_contexts(project: &Project) -> BTreeMap<ClipId, (TrackId, &Clip)> {
     let mut map = BTreeMap::new();
     for track in &project.timeline.tracks {
         for clip in &track.clips {
-            map.insert(clip.id.clone(), (track.id.clone(), clip));
+            map.insert(clip.id.clone(), (track.id.clone(), clip.as_ref()));
         }
     }
     map

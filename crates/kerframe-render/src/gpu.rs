@@ -50,8 +50,15 @@ use kerframe_core::BlendMode;
 use crate::color::{AVCHROMA_LOC_LEFT_OFFSET, TransferKind, YuvConversion};
 use crate::shaders::{
     INPUT_P010_U32_WGSL, INPUT_P010_WGSL, INPUT_RGBA_WGSL, INPUT_YUV8_WGSL, LAYER_WGSL,
-    MIPGEN_WGSL, OUTPUT_ATOMIC_WGSL, OUTPUT_WGSL, P010Params, YuvParams,
+    MIPGEN_WGSL, OUTPUT_ATOMIC_WGSL, OUTPUT_SURFACE_NV12_WGSL, OUTPUT_SURFACE_P010_WGSL,
+    OUTPUT_WGSL, P010Params, YuvParams,
 };
+
+/// Optional Tier-1 direct HW storage-texture output layout + pipeline pair (`plane_y`, `plane_uv`).
+pub(crate) struct SurfaceOutputPipeline {
+    pub layout: wgpu::BindGroupLayout,
+    pub pipeline: wgpu::ComputePipeline,
+}
 
 /// Shader specialization variant of the Layer Uber-Shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,10 +178,17 @@ pub(crate) struct GpuResources {
     pub output_layout: wgpu::BindGroupLayout,
     pub output_rgba8_pipeline: wgpu::ComputePipeline,
     pub output_nv12_pipeline: wgpu::ComputePipeline,
+    pub output_p010le_pipeline: wgpu::ComputePipeline,
+    pub output_yuv420p_pipeline: wgpu::ComputePipeline,
     pub output_planar10_pipeline: wgpu::ComputePipeline,
-    /// Fallback for even YUV widths `width % 4 == 2` (atomic packed writes).
+    /// Fallbacks for even YUV widths outside non-atomic word alignment.
     pub output_nv12_atomic_pipeline: wgpu::ComputePipeline,
+    pub output_p010le_atomic_pipeline: wgpu::ComputePipeline,
+    pub output_yuv420p_atomic_pipeline: wgpu::ComputePipeline,
     pub output_planar10_atomic_pipeline: wgpu::ComputePipeline,
+    /// Tier-1 direct `texture_storage_2d` pipelines when supported by adapter format features.
+    pub output_surface_nv12: Option<SurfaceOutputPipeline>,
+    pub output_surface_p010: Option<SurfaceOutputPipeline>,
     pub staging_pool: StagingPool,
     pub linear_sampler: wgpu::Sampler,
     pub dummy_r8_view: wgpu::TextureView,
@@ -336,10 +350,6 @@ impl GpuResources {
                 texture_entry(0, wgpu::ShaderStages::COMPUTE, true),
                 uniform_entry(1, wgpu::ShaderStages::COMPUTE),
                 storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
-                // 64-bit pair view of the same dense output buffer for 10-bit Y stores.
-                // Aliasing binding 2 is safe by contract: binding 3 writes only the Y plane
-                // [0, 2*pixels) while binding 2 writes only U/V above it; never overlap.
-                storage_entry(3, wgpu::ShaderStages::COMPUTE, false),
             ],
         });
 
@@ -490,6 +500,20 @@ impl GpuResources {
             &output_shader,
             "cs_nv12",
         );
+        let output_p010le_pipeline = build_compute_pipeline(
+            device,
+            "kerframe-output-p010le",
+            &output_layout,
+            &output_shader,
+            "cs_p010le",
+        );
+        let output_yuv420p_pipeline = build_compute_pipeline(
+            device,
+            "kerframe-output-yuv420p",
+            &output_layout,
+            &output_shader,
+            "cs_yuv420p",
+        );
         let output_planar10_pipeline = build_compute_pipeline(
             device,
             "kerframe-output-planar10",
@@ -504,6 +528,20 @@ impl GpuResources {
             &output_atomic_shader,
             "cs_nv12",
         );
+        let output_p010le_atomic_pipeline = build_compute_pipeline(
+            device,
+            "kerframe-output-p010le-atomic",
+            &output_layout,
+            &output_atomic_shader,
+            "cs_p010le",
+        );
+        let output_yuv420p_atomic_pipeline = build_compute_pipeline(
+            device,
+            "kerframe-output-yuv420p-atomic",
+            &output_layout,
+            &output_atomic_shader,
+            "cs_yuv420p",
+        );
         let output_planar10_atomic_pipeline = build_compute_pipeline(
             device,
             "kerframe-output-planar10-atomic",
@@ -511,6 +549,29 @@ impl GpuResources {
             &output_atomic_shader,
             "cs_yuv420p10",
         );
+        let output_surface_nv12 = try_build_surface_pipeline(
+            device,
+            "kerframe-output-surface-nv12",
+            wgpu::TextureFormat::R8Unorm,
+            wgpu::TextureFormat::Rg8Unorm,
+            OUTPUT_SURFACE_NV12_WGSL,
+            "cs_nv12_storage",
+        );
+        let output_surface_p010 = if device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            try_build_surface_pipeline(
+                device,
+                "kerframe-output-surface-p010",
+                wgpu::TextureFormat::R16Unorm,
+                wgpu::TextureFormat::Rg16Unorm,
+                OUTPUT_SURFACE_P010_WGSL,
+                "cs_p010_storage",
+            )
+        } else {
+            None
+        };
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("kerframe-layer-sampler"),
@@ -564,9 +625,15 @@ impl GpuResources {
             output_layout,
             output_rgba8_pipeline,
             output_nv12_pipeline,
+            output_p010le_pipeline,
+            output_yuv420p_pipeline,
             output_planar10_pipeline,
             output_nv12_atomic_pipeline,
+            output_p010le_atomic_pipeline,
+            output_yuv420p_atomic_pipeline,
             output_planar10_atomic_pipeline,
+            output_surface_nv12,
+            output_surface_p010,
             staging_pool: StagingPool::new(),
             linear_sampler,
             dummy_r8_view,
@@ -640,6 +707,55 @@ fn storage_entry(
         },
         count: None,
     }
+}
+
+fn storage_texture_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    format: wgpu::TextureFormat,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn try_build_surface_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    y_format: wgpu::TextureFormat,
+    uv_format: wgpu::TextureFormat,
+    source: &'static str,
+    entry_point: &str,
+) -> Option<SurfaceOutputPipeline> {
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    {
+        return None;
+    }
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let shader = shader_module(device, label, source);
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[
+            texture_entry(0, wgpu::ShaderStages::COMPUTE, true),
+            uniform_entry(1, wgpu::ShaderStages::COMPUTE),
+            storage_texture_entry(2, wgpu::ShaderStages::COMPUTE, y_format),
+            storage_texture_entry(3, wgpu::ShaderStages::COMPUTE, uv_format),
+        ],
+    });
+    let pipeline = build_compute_pipeline(device, label, &layout, &shader, entry_point);
+    if pollster::block_on(device.pop_error_scope()).is_some() {
+        return None;
+    }
+    Some(SurfaceOutputPipeline { layout, pipeline })
 }
 
 fn sampler_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
@@ -1081,6 +1197,8 @@ mod tests {
             ("mipgen", MIPGEN_WGSL),
             ("output", OUTPUT_WGSL),
             ("output_atomic", OUTPUT_ATOMIC_WGSL),
+            ("output_surface_nv12", OUTPUT_SURFACE_NV12_WGSL),
+            ("output_surface_p010", OUTPUT_SURFACE_P010_WGSL),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|error| panic!("{name} failed to parse: {error}"));

@@ -54,10 +54,20 @@ fn load_linear(p: vec2<i32>) -> vec3<f32> {
 }
 
 // Vectorized 2x2 IGN in one vec4: (top-left, top-right, bottom-left, bottom-right).
-fn ign_2x2(ux0: u32, uy0: u32) -> vec4<f32> {
-    let base = fract(dot(vec2<f32>(f32(ux0), f32(uy0)), IGN_K));
-    let offsets = vec4<f32>(0.0, IGN_K.x, IGN_K.y, IGN_K.x + IGN_K.y);
-    return fract(IGN_MULT * fract(vec4<f32>(base) + offsets));
+// Matches `output.wgsl` pair-wise evaluation order when `width % 4 == 0`.
+fn ign_2x2(bx: u32, uy0: u32, is_aligned4: bool) -> vec4<f32> {
+    let is_odd_block = is_aligned4 && ((bx & 1u) != 0u);
+    let even_bx = select(bx, bx & ~1u, is_aligned4);
+    let base = fract(dot(vec2<f32>(f32(even_bx * 2u), f32(uy0)), IGN_K));
+    let lx0 = select(0.0, 2.0 * IGN_K.x, is_odd_block);
+    let lx1 = select(IGN_K.x, 3.0 * IGN_K.x, is_odd_block);
+    let bot_base = base + IGN_K.y;
+    return fract(IGN_MULT * fract(vec4<f32>(
+        base + lx0,
+        base + lx1,
+        select(base + IGN_K.y, bot_base + lx0, is_aligned4),
+        select(base + (IGN_K.x + IGN_K.y), bot_base + lx1, is_aligned4),
+    )));
 }
 
 fn quantize_luma4(values: vec4<f32>, ign: vec4<f32>) -> vec4<u32> {
@@ -84,6 +94,12 @@ fn quantize_chroma2(values: vec2<f32>, ign: vec2<f32>, scales: vec2<f32>) -> vec
         vec2<f32>(params.row1.y),
         vec2<f32>(params.row1.z),
     ));
+}
+
+fn write_u8_at(byte_offset: u32, byte_val: u32) {
+    let word_index = byte_offset / 4u;
+    let shift = (byte_offset % 4u) * 8u;
+    atomicOr(&out_words[word_index], (byte_val & 0xFFu) << shift);
 }
 
 fn write_u16_code_at(byte_offset: u32, code: u32) {
@@ -114,7 +130,11 @@ fn compute_atomic_block(bx: u32, by: u32) -> AtomicBlock {
     let c01 = ycbcr_raw(load_linear(vec2<i32>(x0, y0 + 1)));
     let c11 = ycbcr_raw(load_linear(vec2<i32>(x0 + 1, y0 + 1)));
 
-    let ign = ign_2x2(ux0, uy0);
+    let is_aligned4 = (params.row3.x & 3u) == 0u;
+    let is_odd_block = is_aligned4 && ((bx & 1u) != 0u);
+    let even_bx = select(bx, bx & ~1u, is_aligned4);
+
+    let ign = ign_2x2(bx, uy0, is_aligned4);
     let y = quantize_luma4(
         vec4<f32>(c00.x, c10.x, c01.x, c11.x),
         ign,
@@ -137,13 +157,11 @@ fn compute_atomic_block(bx: u32, by: u32) -> AtomicBlock {
         fma(vec2<f32>(w_right), sum_right, w_center * sum_left),
     );
 
-    // Note: for odd blocks (bx = 2*gx + 1) a direct fract(dot(2*bx, by)) base can differ by
-    // 1-2 ULP from the fast path's fract(dot(4*gx, by)) + 2*IGN_K.x. Near a whole-unit fract
-    // boundary the dither can jump by ~0.99 LSB; statistically identical and endpoints stay
-    // exact, but bitwise 320-vs-322 comparisons should account for this.
-    let block_base = fract(dot(vec2<f32>(f32(bx), f32(by)), IGN_K));
+    let block_base = fract(dot(vec2<f32>(f32(even_bx), f32(by)), IGN_K));
+    let uv_x_shift = select(0.0, IGN_K.x, is_odd_block);
+    let uv_y_shift = select(IGN_V_SHIFT, IGN_V_SHIFT + IGN_K.x, is_odd_block);
     let uv_ign = fract(
-        IGN_MULT * fract(vec2<f32>(block_base) + vec2<f32>(0.0, IGN_V_SHIFT))
+        IGN_MULT * fract(vec2<f32>(block_base) + vec2<f32>(uv_x_shift, uv_y_shift))
     );
     let uv = quantize_chroma2(
         chroma_raw,
@@ -202,4 +220,56 @@ fn cs_yuv420p10(@builtin(global_invocation_id) gid: vec3<u32>) {
     let chroma_sample_offset = by * width + 2u * bx;
     write_u16_code_at(u_base_bytes + chroma_sample_offset, block.uv.x);
     write_u16_code_at(v_base_bytes + chroma_sample_offset, block.uv.y);
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_p010le(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = params.row3.x;
+    let height = params.row3.y;
+    let chroma_w = width / 2u;
+    let chroma_h = height / 2u;
+    let bx = gid.x;
+    let by = gid.y;
+    if (bx >= chroma_w || by >= chroma_h) {
+        return;
+    }
+    let block = compute_atomic_block(bx, by);
+
+    let pixels = width * height;
+    let y_row0_word = by * width + bx;
+    let y_row1_word = by * width + chroma_w + bx;
+    atomicStore(&out_words[y_row0_word], (block.y.x << 6u) | (block.y.y << 22u));
+    atomicStore(&out_words[y_row1_word], (block.y.z << 6u) | (block.y.w << 22u));
+
+    let uv_base_words = pixels / 2u;
+    atomicStore(
+        &out_words[uv_base_words + by * chroma_w + bx],
+        (block.uv.x << 6u) | (block.uv.y << 22u),
+    );
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_yuv420p(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = params.row3.x;
+    let height = params.row3.y;
+    let chroma_w = width / 2u;
+    let chroma_h = height / 2u;
+    let bx = gid.x;
+    let by = gid.y;
+    if (bx >= chroma_w || by >= chroma_h) {
+        return;
+    }
+    let block = compute_atomic_block(bx, by);
+
+    let ux0 = bx * 2u;
+    let uy0 = by * 2u;
+    write_u16_pair_at(uy0 * width + ux0, block.y.x, block.y.y);
+    write_u16_pair_at((uy0 + 1u) * width + ux0, block.y.z, block.y.w);
+
+    let pixels = width * height;
+    let u_base_bytes = pixels;
+    let v_base_bytes = pixels + pixels / 4u;
+    let chroma_idx = by * chroma_w + bx;
+    write_u8_at(u_base_bytes + chroma_idx, block.uv.x);
+    write_u8_at(v_base_bytes + chroma_idx, block.uv.y);
 }

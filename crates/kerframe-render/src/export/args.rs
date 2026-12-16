@@ -6,8 +6,10 @@
 //! `None`). [`crate::export::plan_export`] is public so `kerframe-cli` can display or copy the
 //! final command before starting an export.
 //!
-//! Raw video layout piped to `ffmpeg` stdin:
-//! - `ExportPixelFormat::Yuv420p` -> `nv12` from the GPU NV12 output pass;
+//! Rawvideo pixel format piped to `ffmpeg` stdin:
+//! - `ExportPixelFormat::Nv12` -> `nv12` from the GPU NV12 output pass;
+//! - `ExportPixelFormat::P010le` -> `p010le` from the GPU P010LE output pass;
+//! - `ExportPixelFormat::Yuv420p` -> `yuv420p` from the GPU YUV420P output pass;
 //! - `ExportPixelFormat::Yuv420p10le` -> `yuv420p10le` from the GPU 10-bit planar output pass.
 //!
 //! Always emitted input-side rawvideo color flags BEFORE `-i` (`-color_range tv -colorspace
@@ -15,15 +17,15 @@
 //! planar stream as already in the target colorspace instead of auto-inserting an unknown→bt709
 //! scale conversion. Matching output flags are emitted after the video options:
 //! `-colorspace bt709`, `-color_primaries bt709`, `-color_trc bt709`, `-color_range tv`.
-//! Software encoders (and all non-VAAPI hardware wrappers) emit `-pix_fmt yuv420p|yuv420p10le`;
+//! Non-VAAPI encoders emit `-pix_fmt nv12|p010le|yuv420p|yuv420p10le`;
 //! explicit VAAPI encoders upload frames with `-vf format=nv12,hwupload` (8-bit) or
 //! `-vf format=p010le,hwupload` (10-bit) through the first discovered `/dev/dri/renderD*` node
 //! (falling back to `/dev/dri/renderD128` only when planning without any visible node). VAAPI is
 //! never auto-selected because it requires an explicit device configuration. Auto encoder
 //! selection uses `kerframe_media::detect_encoders` functional one-frame probes and validates
-//! explicit encoder ids against the requested codec. `-an` is always emitted and `-movflags +faststart` is added
-//! for `.mp4`/`.m4v`/`.mov` outputs. `extra_ffmpeg_args` are appended immediately before the
-//! output path.
+//! explicit encoder ids against the requested codec and encoder capabilities. `-an` is always emitted
+//! and `-movflags +faststart` is added for `.mp4`/`.m4v`/`.mov` outputs. `encoder_options` and
+//! `extra_ffmpeg_args` are appended immediately before the output path.
 //!
 //! Rate control, preset and profile values are validated and mapped per encoder family; invalid
 //! combinations return [`RenderError::ExportConfig`] instead of leaking rejected FFmpeg options.
@@ -52,8 +54,10 @@
 
 use std::process::Command;
 
-use kerframe_core::{ExportConfig, ExportPixelFormat, Project, RateControl, Rational, TimeUs};
-use kerframe_media::detect_encoders;
+use kerframe_core::{
+    EncoderSpeed, ExportConfig, ExportPixelFormat, Project, RateControl, Rational, TimeUs,
+};
+use kerframe_media::{detect_encoders, encoder_capabilities};
 
 use crate::error::RenderError;
 
@@ -70,6 +74,10 @@ const VAAPI_FILTER_DEVICE: &str = "va";
 pub enum RawVideoFormat {
     /// 8-bit BT.709 limited NV12 (`yuv` 4:2:0 semi-planar).
     Nv12,
+    /// 10-bit BT.709 limited semi-planar P010LE (`sample << 6`).
+    P010le,
+    /// 8-bit BT.709 limited planar YUV 4:2:0 (`yuv420p`).
+    Yuv420p,
     /// 10-bit BT.709 limited planar YUV 4:2:0, 16-bit little-endian samples.
     Yuv420p10le,
 }
@@ -79,12 +87,14 @@ impl RawVideoFormat {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Nv12 => "nv12",
+            Self::P010le => "p010le",
+            Self::Yuv420p => "yuv420p",
             Self::Yuv420p10le => "yuv420p10le",
         }
     }
 }
 
-/// Resolved export plan: dimensions, frame count, selected encoder and final FFmpeg arguments.
+/// Resolved export plan: dimensions, range, frame count, selected encoder and final FFmpeg arguments.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportPlan {
     /// Output width in pixels (validated even and positive).
@@ -93,7 +103,9 @@ pub struct ExportPlan {
     pub height: u32,
     /// Project frame rate as an exact rational.
     pub fps: Rational,
-    /// Project duration derived from the maximum clip `timeline_end` (microseconds).
+    /// Timeline start timestamp (microseconds) from `config.range` or `0`.
+    pub start_us: TimeUs,
+    /// Export duration derived from `config.range` or maximum clip `timeline_end` (microseconds).
     pub duration_us: TimeUs,
     /// Number of frames to render: `ceil(duration * fps)`, at least 1.
     pub total_frames: u64,
@@ -201,7 +213,13 @@ impl CodecFamily {
                 "hevc_videotoolbox",
                 "libx265",
             ],
-            Self::Av1 => &["av1_nvenc", "av1_amf", "av1_qsv", "libsvtav1"],
+            Self::Av1 => &[
+                "av1_nvenc",
+                "av1_amf",
+                "av1_qsv",
+                "av1_videotoolbox",
+                "libsvtav1",
+            ],
         }
     }
 }
@@ -341,6 +359,29 @@ fn validate_project_and_config(
             "canvas fps must be a positive rational with den > 0".to_owned(),
         ));
     }
+    config
+        .validate()
+        .map_err(|error| RenderError::ExportConfig(error.to_string()))?;
+    Ok(())
+}
+
+fn validate_encoder_capabilities(
+    encoder: &str,
+    config: &ExportConfig,
+    width: u32,
+    height: u32,
+) -> Result<(), RenderError> {
+    if let Some(capabilities) = encoder_capabilities(encoder) {
+        capabilities
+            .validate_target(
+                encoder,
+                config.pixel_format,
+                config.rate_control.kind(),
+                width,
+                height,
+            )
+            .map_err(|error| RenderError::ExportConfig(error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -349,14 +390,19 @@ pub fn plan_export(project: &Project, config: &ExportConfig) -> Result<ExportPla
     validate_project_and_config(project, config)?;
 
     let codec = CodecFamily::parse(&config.codec)?;
-    let encoder = select_encoder(config, codec)?;
+    let encoder = select_encoder(project, config, codec)?;
 
-    let duration_us = project_duration_us(project);
+    let (start_us, duration_us) = match config.range {
+        Some((start_us, end_us)) => (start_us, end_us - start_us),
+        None => (0, project_duration_us(project)),
+    };
     let canvas = &project.canvas;
     let total_frames_i64 = canvas.fps.frames_ceil(duration_us).max(1);
     let total_frames = u64::try_from(total_frames_i64).unwrap_or(1).max(1);
     let raw_pixel_format = match config.pixel_format {
-        ExportPixelFormat::Yuv420p => RawVideoFormat::Nv12,
+        ExportPixelFormat::Nv12 => RawVideoFormat::Nv12,
+        ExportPixelFormat::P010le => RawVideoFormat::P010le,
+        ExportPixelFormat::Yuv420p => RawVideoFormat::Yuv420p,
         ExportPixelFormat::Yuv420p10le => RawVideoFormat::Yuv420p10le,
     };
     let ffmpeg_args = build_ffmpeg_args(project, config, &encoder, codec, raw_pixel_format)?;
@@ -364,6 +410,7 @@ pub fn plan_export(project: &Project, config: &ExportConfig) -> Result<ExportPla
         width: canvas.width,
         height: canvas.height,
         fps: canvas.fps,
+        start_us,
         duration_us,
         total_frames,
         encoder,
@@ -436,10 +483,21 @@ fn select_encoder_from_available(
 
 /// Selects an encoder from functional one-frame probe results, never trusting compile-time
 /// listings of encoders whose hardware/driver is unavailable.
+#[cfg(test)]
 fn select_encoder_from_detected(
     config: &ExportConfig,
     codec: CodecFamily,
     detected: &[kerframe_core::EncoderInfo],
+) -> Result<String, RenderError> {
+    select_encoder_from_detected_for(config, codec, detected, 0, 0)
+}
+
+fn select_encoder_from_detected_for(
+    config: &ExportConfig,
+    codec: CodecFamily,
+    detected: &[kerframe_core::EncoderInfo],
+    width: u32,
+    height: u32,
 ) -> Result<String, RenderError> {
     let available: Vec<String> = detected
         .iter()
@@ -447,20 +505,40 @@ fn select_encoder_from_detected(
             info.available
                 && info.codec.eq_ignore_ascii_case(codec.as_str())
                 && !info.id.ends_with("_vaapi")
+                && info
+                    .capabilities
+                    .validate_target(
+                        &info.id,
+                        config.pixel_format,
+                        config.rate_control.kind(),
+                        width,
+                        height,
+                    )
+                    .is_ok()
         })
         .map(|info| info.id.clone())
         .collect();
     select_encoder_from_available(config, codec, &available)
 }
 
-fn select_encoder(config: &ExportConfig, codec: CodecFamily) -> Result<String, RenderError> {
+fn select_encoder(
+    project: &Project,
+    config: &ExportConfig,
+    codec: CodecFamily,
+) -> Result<String, RenderError> {
     if let Some(explicit) = &config.encoder
         && !explicit.trim().is_empty()
     {
         return validate_explicit_encoder(explicit, codec);
     }
     let detected = detect_encoders();
-    select_encoder_from_detected(config, codec, &detected)
+    select_encoder_from_detected_for(
+        config,
+        codec,
+        &detected,
+        project.canvas.width,
+        project.canvas.height,
+    )
 }
 
 fn resolve_vaapi_device() -> String {
@@ -506,6 +584,7 @@ pub fn build_ffmpeg_args(
     let encoder = validate_explicit_encoder(encoder, codec)?;
     let encoder = encoder.as_str();
     let canvas = &project.canvas;
+    validate_encoder_capabilities(encoder, config, canvas.width, canvas.height)?;
     let fps = canvas.fps;
     let family = encoder_family(encoder, codec);
     let fps_f64 = fps.as_f64();
@@ -565,6 +644,17 @@ pub fn build_ffmpeg_args(
         fps_f64,
     )?;
     append_preset(&mut args, config.preset.as_deref(), family)?;
+    if config.encoder_speed == EncoderSpeed::Quality && family == EncoderFamily::Nvenc {
+        if config.preset.is_none() && !has_encoder_option(&config.encoder_options, "preset") {
+            push_args(&mut args, &["-preset", "p6"]);
+        }
+        if !has_encoder_option(&config.encoder_options, "multipass") {
+            push_args(&mut args, &["-multipass", "qres"]);
+        }
+        if !has_encoder_option(&config.encoder_options, "rc-lookahead") {
+            push_args(&mut args, &["-rc-lookahead", "24"]);
+        }
+    }
     if let Some(profile) = validate_profile(
         config.profile.as_deref(),
         family,
@@ -576,16 +666,12 @@ pub fn build_ffmpeg_args(
     }
     if is_vaapi {
         let filter = match config.pixel_format {
-            ExportPixelFormat::Yuv420p => "format=nv12,hwupload",
-            ExportPixelFormat::Yuv420p10le => "format=p010le,hwupload",
+            ExportPixelFormat::Nv12 | ExportPixelFormat::Yuv420p => "format=nv12,hwupload",
+            ExportPixelFormat::P010le | ExportPixelFormat::Yuv420p10le => "format=p010le,hwupload",
         };
         push_args(&mut args, &["-vf", filter]);
     } else {
-        let output_pix_fmt = match config.pixel_format {
-            ExportPixelFormat::Yuv420p => "yuv420p",
-            ExportPixelFormat::Yuv420p10le => "yuv420p10le",
-        };
-        push_args(&mut args, &["-pix_fmt", output_pix_fmt]);
+        push_args(&mut args, &["-pix_fmt", config.pixel_format.as_str()]);
     }
     push_args(
         &mut args,
@@ -603,11 +689,29 @@ pub fn build_ffmpeg_args(
     if has_mp4_family_extension(&config.output_path) {
         push_args(&mut args, &["-movflags", "+faststart"]);
     }
+    for (key, value) in &config.encoder_options {
+        let trimmed = key.trim();
+        let flag = if trimmed.starts_with('-') {
+            trimmed.to_owned()
+        } else {
+            format!("-{trimmed}")
+        };
+        args.push(flag);
+        if !value.is_empty() {
+            args.push(value.clone());
+        }
+    }
     for extra in &config.extra_ffmpeg_args {
         args.push(extra.clone());
     }
     args.push(config.output_path.clone());
     Ok(args)
+}
+
+fn has_encoder_option(options: &std::collections::BTreeMap<String, String>, name: &str) -> bool {
+    options
+        .keys()
+        .any(|key| key.trim().trim_start_matches('-') == name)
 }
 
 fn push_args(args: &mut Vec<String>, values: &[&str]) {
@@ -878,7 +982,7 @@ fn validate_profile(
             allowed.join(", ")
         )));
     }
-    if (lower == "main10" || lower == "high10") && pixel_format != ExportPixelFormat::Yuv420p10le {
+    if (lower == "main10" || lower == "high10") && !pixel_format.is_10bit() {
         return Err(RenderError::ExportConfig(format!(
             "profile '{raw}' requires pixel_format yuv420p10le (the export pipeline cannot silently downgrade 10-bit profiles)"
         )));
@@ -928,14 +1032,14 @@ fn append_preset(
             args.push(lower);
         }
         EncoderFamily::Qsv => {
-            if !qsv_presets().contains(&lower.as_str()) {
+            let Some(mapped) = map_qsv_preset(&lower) else {
                 return Err(RenderError::ExportConfig(format!(
-                    "unsupported QSV preset '{raw}'; supported: {}",
+                    "unsupported QSV preset '{raw}'; supported: {} (or x264-style preset names)",
                     qsv_presets().join(", ")
                 )));
-            }
+            };
             args.push("-preset".to_owned());
-            args.push(lower);
+            args.push(mapped.to_owned());
         }
         EncoderFamily::Libsvtav1 => {
             let Some(mapped) = map_svtav1_preset(&lower) else {
@@ -973,6 +1077,19 @@ fn append_preset(
         }
     }
     Ok(())
+}
+
+fn map_qsv_preset(preset: &str) -> Option<&'static str> {
+    match preset {
+        "ultrafast" | "superfast" | "veryfast" => Some("veryfast"),
+        "faster" => Some("faster"),
+        "fast" => Some("fast"),
+        "medium" => Some("medium"),
+        "slow" => Some("slow"),
+        "slower" => Some("slower"),
+        "veryslow" | "placebo" => Some("veryslow"),
+        _ => None,
+    }
 }
 
 fn map_svtav1_preset(preset: &str) -> Option<&'static str> {
@@ -1035,660 +1152,5 @@ fn map_amf_quality(preset: &str) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use kerframe_core::{CanvasSettings, ColorSpace, ExportConfig, Project, Rational};
-
-    const SAMPLE_ENCODERS: &str = "Encoders:\n ------\n V..... = Video\n ------\n V....D libx264              libx264 H.264\n V....D h264_videotoolbox    VideoToolbox H.264\n V..... libsvtav1            SVT-AV1\n A..... aac                  AAC\n ------";
-
-    fn sample_project(width: u32, height: u32, fps: Rational, duration_us: TimeUs) -> Project {
-        let mut project = Project::new(CanvasSettings {
-            width,
-            height,
-            fps,
-            sample_rate: 48_000,
-            color_space: ColorSpace::Bt709,
-        });
-        project.timeline.tracks.push(kerframe_core::Track {
-            id: kerframe_core::TrackId::from("t1"),
-            kind: kerframe_core::TrackKind::Video,
-            name: "V1".to_owned(),
-            clips: vec![kerframe_core::Clip::new_media(
-                kerframe_core::ClipId::from("c1"),
-                kerframe_core::AssetId::from("a1"),
-                0,
-                0,
-                duration_us,
-            )],
-            mute: false,
-            solo: false,
-        });
-        project
-    }
-
-    fn config_for(codec: &str, encoder: &str) -> ExportConfig {
-        ExportConfig {
-            output_path: "out.mp4".to_owned(),
-            codec: codec.to_owned(),
-            encoder: Some(encoder.to_owned()),
-            ..ExportConfig::default()
-        }
-    }
-
-    #[test]
-    fn parses_encoder_listing_and_skips_audio_and_headers() {
-        let encoders = parse_encoder_list(SAMPLE_ENCODERS);
-        assert!(encoders.contains(&"libx264".to_owned()));
-        assert!(encoders.contains(&"h264_videotoolbox".to_owned()));
-        assert!(encoders.contains(&"libsvtav1".to_owned()));
-        assert!(!encoders.contains(&"Video".to_owned()));
-        assert!(!encoders.contains(&"Encoders:".to_owned()));
-    }
-
-    #[test]
-    fn duration_and_frame_count_use_ceil_and_minimum_one() {
-        let empty = Project::new(CanvasSettings {
-            width: 320,
-            height: 180,
-            fps: Rational::new(30, 1),
-            sample_rate: 48_000,
-            color_space: ColorSpace::Bt709,
-        });
-        let plan = plan_export(&empty, &config_for("h264", "libx264")).unwrap();
-        assert_eq!(plan.total_frames, 1);
-        assert_eq!(
-            plan.duration_us,
-            project_duration_us(&empty).max(0),
-            "empty timeline duration is 0"
-        );
-
-        let project = sample_project(320, 180, Rational::new(30, 1), 333_333);
-        let plan = plan_export(&project, &config_for("h264", "libx264")).unwrap();
-        assert_eq!(plan.duration_us, 333_333);
-        assert_eq!(plan.total_frames, 10);
-
-        let ntsc = sample_project(320, 180, Rational::new(30000, 1001), 1_000_000);
-        let plan = plan_export(&ntsc, &config_for("h264", "libx264")).unwrap();
-        assert_eq!(plan.total_frames, 30);
-    }
-
-    #[test]
-    fn libx264_args_include_color_flags_rate_control_and_extra_args() {
-        let project = sample_project(320, 180, Rational::new(30, 1), 333_333);
-        let mut config = config_for("h264", "libx264");
-        config.rate_control = RateControl::Crf { value: 18.0 };
-        config.preset = Some("fast".to_owned());
-        config.profile = Some("high".to_owned());
-        config.extra_ffmpeg_args = vec!["-tune".to_owned(), "film".to_owned()];
-        let plan = plan_export(&project, &config).unwrap();
-        let args = &plan.ffmpeg_args;
-        let joined = args.join(" ");
-        assert!(
-            joined.contains(
-                "-f rawvideo -pix_fmt nv12 -s 320x180 -r 30/1 -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -i pipe:0 -an -c:v libx264"
-            ),
-            "{joined}"
-        );
-        assert!(joined.contains("-crf 18"));
-        assert!(joined.contains("-preset fast"));
-        assert!(joined.contains("-profile:v high"));
-        assert!(joined.contains("-pix_fmt yuv420p"));
-        assert!(
-            joined.contains(
-                "-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"
-            )
-        );
-        assert!(joined.contains("-movflags +faststart"));
-        assert!(joined.contains("-tune film out.mp4"));
-        assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
-
-        config.pixel_format = ExportPixelFormat::Yuv420p10le;
-        let plan = plan_export(&project, &config).unwrap();
-        let joined = plan.ffmpeg_args.join(" ");
-        assert!(joined.contains("-f rawvideo -pix_fmt yuv420p10le"));
-        assert!(joined.contains("-pix_fmt yuv420p10le"));
-    }
-
-    #[test]
-    fn encoder_family_rate_control_and_preset_mapping() {
-        let project = sample_project(1920, 1080, Rational::new(30, 1), 1_000_000);
-        let matrix = [
-            ("hevc", "libx265", RateControl::Cqp { qp: 20 }),
-            (
-                "hevc",
-                "hevc_videotoolbox",
-                RateControl::Crf { value: 20.0 },
-            ),
-            ("hevc", "hevc_nvenc", RateControl::Crf { value: 21.0 }),
-            (
-                "h264",
-                "h264_amf",
-                RateControl::Vbr {
-                    bitrate_kbps: 6000,
-                    max_bitrate_kbps: Some(8000),
-                },
-            ),
-            ("h264", "h264_qsv", RateControl::Crf { value: 23.0 }),
-            ("h264", "h264_vaapi", RateControl::Cqp { qp: 24 }),
-            ("av1", "libsvtav1", RateControl::Crf { value: 30.0 }),
-            ("h264", "libopenh264", RateControl::Crf { value: 18.0 }),
-        ];
-        for (codec, encoder, rate) in matrix {
-            let mut config = config_for(codec, encoder);
-            config.rate_control = rate;
-            config.preset = Some("slow".to_owned());
-            let plan = plan_export(&project, &config).unwrap();
-            let joined = plan.ffmpeg_args.join(" ");
-            assert!(joined.contains("-c:v"), "{encoder}: missing encoder flag");
-            assert!(joined.contains("-colorspace bt709"), "{encoder}");
-            assert!(joined.contains("-color_range tv"), "{encoder}");
-            match encoder {
-                "hevc_nvenc" => {
-                    assert!(joined.contains("-rc vbr -cq 21 -b:v 0"), "{joined}");
-                    assert!(joined.contains("-preset p6"), "{joined}");
-                }
-                "hevc_videotoolbox" => assert!(joined.contains("-q:v 60"), "{joined}"),
-                "h264_amf" => {
-                    assert!(
-                        joined.contains("-rc vbr_peak -b:v 6000k -maxrate 8000k -bufsize 16000k"),
-                        "{joined}"
-                    );
-                    assert!(joined.contains("-quality quality"), "{joined}");
-                }
-                "h264_qsv" => assert!(
-                    joined.contains("-global_quality 23 -preset slow"),
-                    "{joined}"
-                ),
-                "h264_vaapi" => assert!(joined.contains("-qp 24"), "{joined}"),
-                "libsvtav1" => assert!(joined.contains("-crf 30 -preset 4"), "{joined}"),
-                "libopenh264" => assert!(
-                    joined.contains("-b:v") && !joined.contains("-crf"),
-                    "{joined}"
-                ),
-                "libx265" => assert!(joined.contains("-qp 20 -preset slow"), "{joined}"),
-                other => panic!("unexpected encoder {other}"),
-            }
-        }
-    }
-
-    #[test]
-    fn rejects_odd_canvas_empty_path_and_bad_rate_control() {
-        let mut project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
-        let config = config_for("h264", "libx264");
-
-        let mut empty_path = config.clone();
-        empty_path.output_path = "  ".to_owned();
-        assert!(matches!(
-            plan_export(&project, &empty_path),
-            Err(RenderError::ExportConfig(_))
-        ));
-
-        let mut bad_codec = config.clone();
-        bad_codec.codec = "vp9".to_owned();
-        assert!(matches!(
-            plan_export(&project, &bad_codec),
-            Err(RenderError::ExportConfig(_))
-        ));
-
-        let mut bad_rate = config.clone();
-        bad_rate.rate_control = RateControl::Vbr {
-            bitrate_kbps: 0,
-            max_bitrate_kbps: None,
-        };
-        assert!(matches!(
-            plan_export(&project, &bad_rate),
-            Err(RenderError::ExportConfig(_))
-        ));
-
-        let mut bad_qp = config.clone();
-        bad_qp.rate_control = RateControl::Cqp { qp: 99 };
-        assert!(matches!(
-            plan_export(&project, &bad_qp),
-            Err(RenderError::ExportConfig(_))
-        ));
-
-        project.canvas.width = 321;
-        assert!(matches!(
-            plan_export(&project, &config),
-            Err(RenderError::OddDimensions {
-                width: 321,
-                height: 180
-            })
-        ));
-    }
-
-    #[test]
-    fn mkv_output_omits_faststart() {
-        let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
-        let mut config = config_for("h264", "libx264");
-        config.output_path = "out.mkv".to_owned();
-        let plan = plan_export(&project, &config).unwrap();
-        assert!(!plan.ffmpeg_args.iter().any(|arg| arg == "+faststart"));
-    }
-
-    #[test]
-    fn input_color_flags_precede_input_and_output_flags_are_retained() {
-        let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
-        for (codec, encoder) in [("h264", "libx264"), ("hevc", "libx265")] {
-            for pixel_format in [ExportPixelFormat::Yuv420p, ExportPixelFormat::Yuv420p10le] {
-                let mut config = config_for(codec, encoder);
-                config.pixel_format = pixel_format;
-                let plan = plan_export(&project, &config).unwrap();
-                let args = &plan.ffmpeg_args;
-                let input_index = args.iter().position(|arg| arg == "-i").unwrap();
-                for flag in [
-                    "-color_range",
-                    "-colorspace",
-                    "-color_primaries",
-                    "-color_trc",
-                ] {
-                    let input_pos = args[..input_index]
-                        .iter()
-                        .position(|arg| arg == flag)
-                        .unwrap_or_else(|| panic!("{flag} missing before -i in {args:?}"));
-                    assert!(input_pos + 1 < input_index);
-                    let expected_value = if flag == "-color_range" {
-                        "tv"
-                    } else {
-                        "bt709"
-                    };
-                    assert_eq!(args[input_pos + 1], expected_value);
-                    let output_pos = args[input_index..]
-                        .iter()
-                        .position(|arg| arg == flag)
-                        .map(|pos| pos + input_index)
-                        .unwrap_or_else(|| panic!("{flag} missing after -i in {args:?}"));
-                    assert!(output_pos > input_index);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn build_ffmpeg_args_validates_dimensions_and_output_path() {
-        let config = config_for("h264", "libx264");
-        let mut project = sample_project(321, 180, Rational::new(30, 1), 1_000_000);
-        assert!(matches!(
-            build_ffmpeg_args(
-                &project,
-                &config,
-                "libx264",
-                CodecFamily::H264,
-                RawVideoFormat::Nv12
-            ),
-            Err(RenderError::OddDimensions {
-                width: 321,
-                height: 180
-            })
-        ));
-        project.canvas.width = 0;
-        assert!(matches!(
-            build_ffmpeg_args(
-                &project,
-                &config,
-                "libx264",
-                CodecFamily::H264,
-                RawVideoFormat::Nv12
-            ),
-            Err(RenderError::ExportConfig(_))
-        ));
-        let mut zero_height = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
-        zero_height.canvas.height = 0;
-        assert!(matches!(
-            build_ffmpeg_args(
-                &zero_height,
-                &config,
-                "libx264",
-                CodecFamily::H264,
-                RawVideoFormat::Nv12
-            ),
-            Err(RenderError::ExportConfig(_))
-        ));
-        let mut bad_path = config;
-        bad_path.output_path = "   ".to_owned();
-        let valid = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
-        assert!(matches!(
-            build_ffmpeg_args(
-                &valid,
-                &bad_path,
-                "libx264",
-                CodecFamily::H264,
-                RawVideoFormat::Nv12
-            ),
-            Err(RenderError::ExportConfig(_))
-        ));
-    }
-
-    #[test]
-    fn qsv_rate_control_never_emits_amf_options() {
-        let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
-        let cases = [
-            (RateControl::Crf { value: 23.0 }, "-global_quality 23"),
-            (RateControl::Cqp { qp: 24 }, "-global_quality 24"),
-            (
-                RateControl::Vbr {
-                    bitrate_kbps: 4000,
-                    max_bitrate_kbps: Some(6000),
-                },
-                "-b:v 4000k -maxrate 6000k -bufsize 12000k",
-            ),
-        ];
-        for (rate, expected) in cases {
-            let mut config = config_for("h264", "h264_qsv");
-            config.rate_control = rate;
-            config.preset = Some("slow".to_owned());
-            let plan = plan_export(&project, &config).unwrap();
-            let joined = plan.ffmpeg_args.join(" ");
-            assert!(joined.contains(expected), "{joined}");
-            assert!(
-                !joined.contains("-rc "),
-                "QSV must not receive -rc: {joined}"
-            );
-            assert!(
-                !joined.contains("-qp_i"),
-                "QSV must not receive -qp_i: {joined}"
-            );
-            assert!(
-                !joined.contains("-qp_p"),
-                "QSV must not receive -qp_p: {joined}"
-            );
-        }
-    }
-
-    #[test]
-    fn vaapi_is_never_auto_selected_and_explicit_args_upload_hardware_frames() {
-        for codec in [CodecFamily::H264, CodecFamily::Hevc, CodecFamily::Av1] {
-            for candidate in codec.candidates() {
-                assert!(
-                    !candidate.contains("vaapi"),
-                    "{codec:?} auto candidates must exclude VAAPI, found {candidate}"
-                );
-            }
-        }
-        let available = vec![
-            "h264_vaapi".to_owned(),
-            "hevc_vaapi".to_owned(),
-            "libx264".to_owned(),
-        ];
-        let auto_config = ExportConfig {
-            output_path: "out.mp4".to_owned(),
-            codec: "h264".to_owned(),
-            encoder: None,
-            ..ExportConfig::default()
-        };
-        assert_eq!(
-            select_encoder_from_available(&auto_config, CodecFamily::H264, &available).unwrap(),
-            "libx264"
-        );
-        let explicit_vaapi = ExportConfig {
-            encoder: Some("h264_vaapi".to_owned()),
-            ..config_for("h264", "h264_vaapi")
-        };
-        assert_eq!(
-            select_encoder_from_available(&explicit_vaapi, CodecFamily::H264, &available).unwrap(),
-            "h264_vaapi"
-        );
-
-        let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
-        let mut config = config_for("h264", "h264_vaapi");
-        config.rate_control = RateControl::Cqp { qp: 24 };
-        let plan = plan_export(&project, &config).unwrap();
-        let joined = plan.ffmpeg_args.join(" ");
-        assert!(joined.contains("-init_hw_device vaapi=va:"), "{joined}");
-        assert!(joined.contains("-filter_hw_device va"), "{joined}");
-        assert!(joined.contains("-vf format=nv12,hwupload"), "{joined}");
-        assert!(joined.contains("-qp 24"), "{joined}");
-        assert!(!joined.contains("-pix_fmt yuv420p"), "{joined}");
-
-        let mut config10 = config_for("hevc", "hevc_vaapi");
-        config10.pixel_format = ExportPixelFormat::Yuv420p10le;
-        config10.rate_control = RateControl::Crf { value: 24.0 };
-        let plan10 = plan_export(&project, &config10).unwrap();
-        let joined10 = plan10.ffmpeg_args.join(" ");
-        assert!(joined10.contains("-pix_fmt yuv420p10le"), "{joined10}");
-        assert!(
-            joined10.contains("-vf format=p010le,hwupload"),
-            "{joined10}"
-        );
-        assert!(joined10.contains("-global_quality 24"), "{joined10}");
-    }
-
-    #[test]
-    fn profile_preset_and_rate_control_validation_table() {
-        let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
-
-        // HEVC encoders must reject H.264's `high` profile.
-        for encoder in [
-            "libx265",
-            "hevc_nvenc",
-            "hevc_qsv",
-            "hevc_vaapi",
-            "hevc_amf",
-        ] {
-            let mut config = config_for("hevc", encoder);
-            config.profile = Some("high".to_owned());
-            config.preset = Some("slow".to_owned());
-            assert!(
-                matches!(
-                    plan_export(&project, &config),
-                    Err(RenderError::ExportConfig(_))
-                ),
-                "{encoder} must reject profile high"
-            );
-            config.profile = Some("main".to_owned());
-            assert!(plan_export(&project, &config).is_ok(), "{encoder} main");
-        }
-
-        // libx264 valid profiles are accepted and emitted canonically.
-        for profile in ["baseline", "main", "high"] {
-            let mut config = config_for("h264", "libx264");
-            config.profile = Some(profile.to_owned());
-            let plan = plan_export(&project, &config).unwrap();
-            assert!(
-                plan.ffmpeg_args
-                    .windows(2)
-                    .any(|pair| pair == ["-profile:v", profile]),
-                "missing -profile:v {profile} in {:?}",
-                plan.ffmpeg_args
-            );
-        }
-        // 10-bit profiles require 10-bit pixel format; 4:2:2/4:4:4 and AV1 high/professional
-        // profiles are impossible with the fixed 4:2:0 pipeline.
-        for (codec, encoder, profile, pixel_format) in [
-            ("h264", "libx264", "high10", ExportPixelFormat::Yuv420p),
-            ("h264", "libx264", "high422", ExportPixelFormat::Yuv420p10le),
-            ("h264", "libx264", "high444", ExportPixelFormat::Yuv420p10le),
-            ("hevc", "libx265", "main10", ExportPixelFormat::Yuv420p),
-            ("av1", "libsvtav1", "high", ExportPixelFormat::Yuv420p),
-            (
-                "av1",
-                "libsvtav1",
-                "professional",
-                ExportPixelFormat::Yuv420p10le,
-            ),
-            (
-                "hevc",
-                "hevc_videotoolbox",
-                "main10",
-                ExportPixelFormat::Yuv420p,
-            ),
-        ] {
-            let mut config = config_for(codec, encoder);
-            config.profile = Some(profile.to_owned());
-            config.pixel_format = pixel_format;
-            assert!(
-                matches!(
-                    plan_export(&project, &config),
-                    Err(RenderError::ExportConfig(_))
-                ),
-                "{encoder} must reject profile {profile} with {pixel_format:?}"
-            );
-        }
-        let mut ten_bit = config_for("hevc", "libx265");
-        ten_bit.profile = Some("main10".to_owned());
-        ten_bit.pixel_format = ExportPixelFormat::Yuv420p10le;
-        assert!(plan_export(&project, &ten_bit).is_ok());
-        let mut ten_bit_x264 = config_for("h264", "libx264");
-        ten_bit_x264.profile = Some("high10".to_owned());
-        ten_bit_x264.pixel_format = ExportPixelFormat::Yuv420p10le;
-        assert!(plan_export(&project, &ten_bit_x264).is_ok());
-
-        // Invalid presets are rejected per family.
-        for (codec, encoder, preset) in [
-            ("h264", "libx264", "bogus"),
-            ("hevc", "libx265", "bogus"),
-            ("h264", "h264_qsv", "ultrafast"),
-            ("h264", "h264_qsv", "superfast"),
-            ("h264", "h264_nvenc", "bogus"),
-            ("h264", "h264_amf", "bogus"),
-            ("av1", "libsvtav1", "bogus"),
-        ] {
-            let mut config = config_for(codec, encoder);
-            config.preset = Some(preset.to_owned());
-            assert!(
-                matches!(
-                    plan_export(&project, &config),
-                    Err(RenderError::ExportConfig(_))
-                ),
-                "{encoder} must reject preset {preset}"
-            );
-        }
-
-        // QP upper bounds are per encoder family.
-        for (codec, encoder, ok_qp, bad_qp) in [
-            ("h264", "libx264", 51, 52),
-            ("hevc", "libx265", 51, 52),
-            ("av1", "libsvtav1", 63, 64),
-            ("h264", "h264_amf", 51, 52),
-            ("h264", "h264_vaapi", 52, 53),
-            ("h264", "h264_qsv", 51, 52),
-        ] {
-            let mut ok = config_for(codec, encoder);
-            ok.rate_control = RateControl::Cqp { qp: ok_qp };
-            assert!(plan_export(&project, &ok).is_ok(), "{encoder} qp {ok_qp}");
-            let mut bad = config_for(codec, encoder);
-            bad.rate_control = RateControl::Cqp { qp: bad_qp };
-            assert!(
-                matches!(
-                    plan_export(&project, &bad),
-                    Err(RenderError::ExportConfig(_))
-                ),
-                "{encoder} must reject qp {bad_qp}"
-            );
-        }
-
-        // CRF ranges: x264/x265 0..=51, SVT-AV1 0..=63, finite/non-negative.
-        for (codec, encoder, ok_crf, bad_crf) in [
-            ("h264", "libx264", 51.0, 51.5),
-            ("hevc", "libx265", 51.0, 52.0),
-            ("av1", "libsvtav1", 63.0, 64.0),
-            ("h264", "h264_qsv", 51.0, 52.0),
-            ("h264", "h264_amf", 51.0, 52.0),
-            ("h264", "h264_vaapi", 51.0, 52.0),
-        ] {
-            let mut ok = config_for(codec, encoder);
-            ok.rate_control = RateControl::Crf { value: ok_crf };
-            assert!(plan_export(&project, &ok).is_ok(), "{encoder} crf {ok_crf}");
-            let mut bad = config_for(codec, encoder);
-            bad.rate_control = RateControl::Crf { value: bad_crf };
-            assert!(
-                matches!(
-                    plan_export(&project, &bad),
-                    Err(RenderError::ExportConfig(_))
-                ),
-                "{encoder} must reject crf {bad_crf}"
-            );
-        }
-        let mut negative = config_for("h264", "libx264");
-        negative.rate_control = RateControl::Crf { value: -1.0 };
-        assert!(matches!(
-            plan_export(&project, &negative),
-            Err(RenderError::ExportConfig(_))
-        ));
-        let mut nan = config_for("h264", "libx264");
-        nan.rate_control = RateControl::Crf { value: f32::NAN };
-        assert!(matches!(
-            plan_export(&project, &nan),
-            Err(RenderError::ExportConfig(_))
-        ));
-    }
-    #[test]
-    fn auto_selection_uses_functional_probe_and_explicit_encoder_must_match_codec() {
-        use kerframe_core::{EncoderInfo, EncoderKind};
-
-        let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
-        let auto_config = ExportConfig {
-            output_path: "out.mp4".to_owned(),
-            codec: "h264".to_owned(),
-            encoder: None,
-            ..ExportConfig::default()
-        };
-        let detected = vec![
-            EncoderInfo {
-                id: "h264_nvenc".to_owned(),
-                codec: "h264".to_owned(),
-                kind: EncoderKind::Hardware,
-                available: false,
-                reason: Some("No capable devices found".to_owned()),
-                measured_ms: Some(5.0),
-            },
-            EncoderInfo {
-                id: "h264_vaapi".to_owned(),
-                codec: "h264".to_owned(),
-                kind: EncoderKind::Hardware,
-                available: true,
-                reason: None,
-                measured_ms: Some(5.0),
-            },
-            EncoderInfo {
-                id: "libx264".to_owned(),
-                codec: "h264".to_owned(),
-                kind: EncoderKind::Software,
-                available: true,
-                reason: None,
-                measured_ms: Some(12.0),
-            },
-            EncoderInfo {
-                id: "libx265".to_owned(),
-                codec: "hevc".to_owned(),
-                kind: EncoderKind::Software,
-                available: true,
-                reason: None,
-                measured_ms: Some(20.0),
-            },
-        ];
-        assert_eq!(
-            select_encoder_from_detected(&auto_config, CodecFamily::H264, &detected).unwrap(),
-            "libx264"
-        );
-        let only_hevc: Vec<EncoderInfo> = detected
-            .iter()
-            .filter(|info| info.id == "libx265")
-            .cloned()
-            .collect();
-        assert!(matches!(
-            select_encoder_from_detected(&auto_config, CodecFamily::H264, &only_hevc),
-            Err(RenderError::EncoderUnavailable(_))
-        ));
-
-        let mismatched = config_for("hevc", "libx264");
-        assert!(matches!(
-            plan_export(&project, &mismatched),
-            Err(RenderError::ExportConfig(_))
-        ));
-        let mismatched_hw = config_for("h264", "hevc_videotoolbox");
-        assert!(matches!(
-            plan_export(&project, &mismatched_hw),
-            Err(RenderError::ExportConfig(_))
-        ));
-        // Known-good pairs still plan.
-        for (codec, encoder) in [
-            ("h264", "libx264"),
-            ("h264", "h264_videotoolbox"),
-            ("hevc", "hevc_videotoolbox"),
-            ("av1", "libsvtav1"),
-        ] {
-            assert!(plan_export(&project, &config_for(codec, encoder)).is_ok());
-        }
-    }
-}
+#[path = "args_tests.rs"]
+mod tests;

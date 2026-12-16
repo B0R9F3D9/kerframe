@@ -261,25 +261,25 @@ fn make_hevc_main10(path: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(false)
 }
 
-fn yuv_sample(frame: &kerframe_media::DecodedFrame, plane: usize, x: u32, y: u32) -> Option<u8> {
+fn yuv_sample(frame: &kerframe_media::VideoFrame, plane: usize, x: u32, y: u32) -> Option<u8> {
     let chroma = plane > 0;
     let px = if chroma { x / 2 } else { x } as usize;
     let py = if chroma { y / 2 } else { y } as usize;
-    match frame.format {
+    match frame.meta.format {
         PixelFormat::Yuv420p | PixelFormat::Yuva420p => {
-            let p = frame.planes.get(plane)?;
+            let p = frame.plane(plane)?;
             p.data
                 .get(py.checked_mul(p.stride)?.checked_add(px)?)
                 .copied()
         }
         PixelFormat::Nv12 => {
             if plane == 0 {
-                let p = frame.planes.first()?;
+                let p = frame.plane(0)?;
                 p.data
                     .get(py.checked_mul(p.stride)?.checked_add(px)?)
                     .copied()
             } else {
-                let p = frame.planes.get(1)?;
+                let p = frame.plane(1)?;
                 let offset = py.checked_mul(p.stride)?.checked_add(px * 2)?;
                 p.data.get(offset + usize::from(plane == 2)).copied()
             }
@@ -288,11 +288,11 @@ fn yuv_sample(frame: &kerframe_media::DecodedFrame, plane: usize, x: u32, y: u32
     }
 }
 
-fn rgb_at(frame: &kerframe_media::DecodedFrame, x: u32, y: u32) -> Option<(f32, f32, f32)> {
+fn rgb_at(frame: &kerframe_media::VideoFrame, x: u32, y: u32) -> Option<(f32, f32, f32)> {
     let luma = f32::from(yuv_sample(frame, 0, x, y)?);
     let cb = f32::from(yuv_sample(frame, 1, x, y)?) - 128.0;
     let cr = f32::from(yuv_sample(frame, 2, x, y)?) - 128.0;
-    let (r, g, b) = match (frame.color.matrix, frame.color.range) {
+    let (r, g, b) = match (frame.meta.color.matrix, frame.meta.color.range) {
         (ColorMatrix::Bt709, ColorRange::Full) => (
             luma + 1.5748 * cr,
             luma - 0.1873 * cb - 0.4681 * cr,
@@ -338,17 +338,23 @@ fn p010_hevc_main10_words_stay_msb_aligned() -> TestResult {
         let mut engine = MediaEngine::new().with_hardware_decode(allow_hw);
         let frame = engine.decode_frame_at(&asset, 0)?;
         assert_eq!(
-            frame.format,
+            frame.meta.format,
             PixelFormat::P010,
             "HEVC Main10 should convert to P010 (hw={allow_hw})"
         );
         frame.validate_layout()?;
-        assert_eq!((frame.width, frame.height), (32, 32));
-        assert_eq!(frame.color.bit_depth, 10);
+        assert_eq!((frame.meta.width, frame.meta.height), (32, 32));
+        assert_eq!(frame.meta.color.bit_depth, 10);
+        let plane0 = frame
+            .plane(0)
+            .ok_or_else(|| std::io::Error::other("missing P010 plane 0"))?;
+        let plane1 = frame
+            .plane(1)
+            .ok_or_else(|| std::io::Error::other("missing P010 plane 1"))?;
         let mut luma_sum = 0u64;
         let mut luma_count = 0u64;
         let mut luma_raw_sum = 0u64;
-        for pair in frame.planes[0].data.as_chunks::<2>().0 {
+        for pair in plane0.data.as_chunks::<2>().0 {
             let word = u16::from_le_bytes(*pair);
             // P010 low 6 bits are padding/undefined (software decoders zero them, some HW
             // decoders may replicate/garbage); only the MSB-aligned 10-bit sample is defined.
@@ -359,7 +365,7 @@ fn p010_hevc_main10_words_stay_msb_aligned() -> TestResult {
         let mut chroma_sum = 0u64;
         let mut chroma_count = 0u64;
         let mut chroma_raw_sum = 0u64;
-        for pair in frame.planes[1].data.as_chunks::<2>().0 {
+        for pair in plane1.data.as_chunks::<2>().0 {
             let word = u16::from_le_bytes(*pair);
             // Low 6 padding bits are ignored for the same reason as luma above.
             chroma_sum += u64::from(word >> 6);
@@ -467,21 +473,30 @@ fn mpegts_nonzero_start_time_normalizes_video_and_audio() -> TestResult {
         frame.validate_layout()?;
         let expected = expected_frame(target);
         assert!(
-            (frame.pts_us - expected).abs() <= 2_000,
+            (frame.meta.pts_us - expected).abs() <= 2_000,
             "unexpected normalized pts {} for target {target} (expected {expected})",
-            frame.pts_us
+            frame.meta.pts_us
         );
     }
-    assert_ne!(frame0.pts_us, frame_half.pts_us);
-    assert_ne!(frame0.pts_us, frame_late.pts_us);
-    assert_ne!(frame0.planes[0].data, frame_half.planes[0].data);
-    assert_ne!(frame_half.planes[0].data, frame_late.planes[0].data);
+    assert_ne!(frame0.meta.pts_us, frame_half.meta.pts_us);
+    assert_ne!(frame0.meta.pts_us, frame_late.meta.pts_us);
+    assert_ne!(
+        frame0.plane(0).map(|p| p.data),
+        frame_half.plane(0).map(|p| p.data)
+    );
+    assert_ne!(
+        frame_half.plane(0).map(|p| p.data),
+        frame_late.plane(0).map(|p| p.data)
+    );
     // Backward seeks must normalize the same way.
     let back = engine.decode_frame_at(&asset, 500_000)?;
-    assert_eq!(back.pts_us, frame_half.pts_us);
-    assert_eq!(back.planes[0].data, frame_half.planes[0].data);
+    assert_eq!(back.meta.pts_us, frame_half.meta.pts_us);
+    assert_eq!(
+        back.plane(0).map(|p| p.data),
+        frame_half.plane(0).map(|p| p.data)
+    );
     let negative = engine.decode_frame_at(&asset, -250_000)?;
-    assert_eq!(negative.pts_us, frame0.pts_us);
+    assert_eq!(negative.meta.pts_us, frame0.meta.pts_us);
 
     for start_us in [0i64, 500_000, 1_500_000] {
         let chunk = decode_audio_chunk(&asset, audio_index, start_us, 200_000)?;
@@ -530,20 +545,21 @@ fn cache_key_uses_request_time_forward_and_reverse_on_cfr_30fps() -> TestResult 
         let frame = forward_engine.decode_frame_at(&asset, time_us)?;
         frame.validate_layout()?;
         assert!(
-            (frame.pts_us - time_us).abs() <= 2_000,
+            (frame.meta.pts_us - time_us).abs() <= 2_000,
             "request {time_us} decoded pts {}",
-            frame.pts_us
+            frame.meta.pts_us
         );
         forward_frames.push(frame);
     }
     for left in 0..forward_frames.len() {
         for right in (left + 1)..forward_frames.len() {
             assert_ne!(
-                forward_frames[left].pts_us, forward_frames[right].pts_us,
+                forward_frames[left].meta.pts_us, forward_frames[right].meta.pts_us,
                 "distinct requests produced duplicate pts"
             );
             assert_ne!(
-                forward_frames[left].planes[0].data, forward_frames[right].planes[0].data,
+                forward_frames[left].plane(0).map(|p| p.data),
+                forward_frames[right].plane(0).map(|p| p.data),
                 "distinct requests produced duplicate content"
             );
         }
@@ -569,10 +585,10 @@ fn cache_key_uses_request_time_forward_and_reverse_on_cfr_30fps() -> TestResult 
     for (reverse_index, &time_us) in times.iter().rev().enumerate() {
         let frame = reverse_engine.decode_frame_at(&asset, time_us)?;
         let forward_index = times.len() - 1 - reverse_index;
-        assert_eq!(frame.pts_us, forward_frames[forward_index].pts_us);
+        assert_eq!(frame.meta.pts_us, forward_frames[forward_index].meta.pts_us);
         assert_eq!(
-            frame.planes[0].data,
-            forward_frames[forward_index].planes[0].data
+            frame.plane(0).map(|p| p.data),
+            forward_frames[forward_index].plane(0).map(|p| p.data)
         );
     }
     assert_eq!(reverse_engine.cache_stats().hits, 0);
@@ -582,9 +598,12 @@ fn cache_key_uses_request_time_forward_and_reverse_on_cfr_30fps() -> TestResult 
     let mut alias_engine = MediaEngine::new().with_hardware_decode(false);
     let frame_one = alias_engine.decode_frame_at(&asset, 33_333)?;
     let frame_zero = alias_engine.decode_frame_at(&asset, 0)?;
-    assert!((frame_one.pts_us - 33_333).abs() <= 2_000);
-    assert_eq!(frame_zero.pts_us, 0);
-    assert_ne!(frame_one.planes[0].data, frame_zero.planes[0].data);
+    assert!((frame_one.meta.pts_us - 33_333).abs() <= 2_000);
+    assert_eq!(frame_zero.meta.pts_us, 0);
+    assert_ne!(
+        frame_one.plane(0).map(|p| p.data),
+        frame_zero.plane(0).map(|p| p.data)
+    );
     assert_eq!(alias_engine.cache_stats().misses, 2);
     Ok(())
 }
@@ -696,21 +715,39 @@ fn vp9_and_vp8_alpha_webm_probe_and_decode_yuva420p() -> TestResult {
         let mut engine = MediaEngine::new();
         let frame = engine.decode_frame_at(&asset, 0)?;
         assert_eq!(
-            frame.format,
+            frame.meta.format,
             PixelFormat::Yuva420p,
             "{codec} decoded as {} instead of Yuva420p",
-            frame.format
+            frame.meta.format
         );
         frame.validate_layout()?;
-        assert_eq!(frame.planes.len(), 4);
-        let alpha = &frame.planes[3].data;
+        let cpu = frame
+            .cpu_planes()
+            .ok_or_else(|| std::io::Error::other("missing CPU planes"))?;
+        assert_eq!(cpu.len(), 4);
+        let w = usize::try_from(frame.meta.width)?;
+        let h = usize::try_from(frame.meta.height)?;
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let alpha_plane = cpu
+            .plane(3)
+            .ok_or_else(|| std::io::Error::other("missing alpha plane 3"))?;
+        let alpha = common::pack_plane(alpha_plane, w, h);
         assert!(
             alpha.iter().all(|value| (126..=128).contains(value)),
             "{codec} alpha values unexpected: {:?}",
             alpha.iter().min()
         );
-        let mean = |plane: usize| -> f64 {
-            let data = &frame.planes[plane].data;
+        let mean = |plane_idx: usize| -> f64 {
+            let (rw, rh) = if matches!(plane_idx, 1 | 2) {
+                (cw, ch)
+            } else {
+                (w, h)
+            };
+            let data = cpu
+                .plane(plane_idx)
+                .map(|p| common::pack_plane(p, rw, rh))
+                .unwrap_or_default();
             data.iter().map(|value| f64::from(*value)).sum::<f64>() / data.len() as f64
         };
         assert!(
@@ -764,21 +801,24 @@ fn make_yuv444p_ffv1(
 }
 
 fn assert_rgba_matches_ffmpeg_reference(
-    frame: &kerframe_media::DecodedFrame,
+    frame: &kerframe_media::VideoFrame,
     reference: &[u8],
 ) -> TestResult {
-    assert_eq!(frame.format, PixelFormat::Rgba);
-    let width = usize::try_from(frame.width)?;
-    let height = usize::try_from(frame.height)?;
+    assert_eq!(frame.meta.format, PixelFormat::Rgba);
+    let width = usize::try_from(frame.meta.width)?;
+    let height = usize::try_from(frame.meta.height)?;
     assert_eq!(reference.len(), width * height * 4);
+    let plane0 = frame
+        .plane(0)
+        .ok_or_else(|| std::io::Error::other("missing RGBA plane 0"))?;
     let mut max_difference = 0i32;
     let mut total_difference = 0i64;
     for row in 0..height {
         for column in 0..width {
-            let frame_offset = row * frame.planes[0].stride + column * 4;
+            let frame_offset = row * plane0.stride + column * 4;
             let reference_offset = (row * width + column) * 4;
             for channel in 0..4 {
-                let actual = i32::from(frame.planes[0].data[frame_offset + channel]);
+                let actual = i32::from(plane0.data[frame_offset + channel]);
                 let expected = i32::from(reference[reference_offset + channel]);
                 let difference = (actual - expected).abs();
                 max_difference = max_difference.max(difference);
@@ -840,12 +880,18 @@ fn swscale_fallback_honors_matrix_and_range_for_yuv444p() -> TestResult {
         let asset = probe_asset(&dir, name, &path)?;
         let mut engine = MediaEngine::new().with_hardware_decode(false);
         let frame = engine.decode_frame_at(&asset, 0)?;
-        assert_eq!(frame.format, PixelFormat::Rgba, "{name}");
-        assert_eq!(frame.color.bit_depth, 8, "{name}");
-        assert_eq!(frame.color.range, ColorRange::Full, "{name}");
-        assert_eq!(frame.color.matrix, ColorMatrix::Unknown, "{name}");
+        assert_eq!(frame.meta.format, PixelFormat::Rgba, "{name}");
+        assert_eq!(frame.meta.color.bit_depth, 8, "{name}");
+        assert_eq!(frame.meta.color.range, ColorRange::Full, "{name}");
+        assert_eq!(frame.meta.color.matrix, ColorMatrix::Unknown, "{name}");
         assert_rgba_matches_ffmpeg_reference(&frame, &reference)?;
-        outputs.push(frame.planes[0].data.clone());
+        outputs.push(
+            frame
+                .plane(0)
+                .ok_or_else(|| std::io::Error::other("missing plane 0"))?
+                .data
+                .to_vec(),
+        );
     }
     assert_ne!(
         outputs[0], outputs[1],
@@ -901,10 +947,10 @@ fn swscale_handles_10_bit_yuv444p_fallback_with_color_metadata() -> TestResult {
     let asset = probe_asset(&dir, "yuv444p10", &path)?;
     let mut engine = MediaEngine::new().with_hardware_decode(false);
     let frame = engine.decode_frame_at(&asset, 0)?;
-    assert_eq!(frame.format, PixelFormat::Rgba);
-    assert_eq!(frame.color.bit_depth, 8);
-    assert_eq!(frame.color.range, ColorRange::Full);
-    assert_eq!(frame.color.matrix, ColorMatrix::Unknown);
+    assert_eq!(frame.meta.format, PixelFormat::Rgba);
+    assert_eq!(frame.meta.color.bit_depth, 8);
+    assert_eq!(frame.meta.color.range, ColorRange::Full);
+    assert_eq!(frame.meta.color.matrix, ColorMatrix::Unknown);
     assert_rgba_matches_ffmpeg_reference(&frame, &reference)?;
     Ok(())
 }
@@ -956,19 +1002,22 @@ fn swscale_ya8_png_preserves_gray_values_and_alpha() -> TestResult {
     let asset = probe_asset(&dir, "ya8-png", &png)?;
     let mut engine = MediaEngine::new().with_hardware_decode(false);
     let frame = engine.decode_frame_at(&asset, 0)?;
-    assert_eq!(frame.format, PixelFormat::Rgba);
-    assert_eq!(frame.color.bit_depth, 8);
-    assert_eq!(frame.color.range, ColorRange::Full);
-    assert_eq!(frame.color.matrix, ColorMatrix::Unknown);
+    assert_eq!(frame.meta.format, PixelFormat::Rgba);
+    assert_eq!(frame.meta.color.bit_depth, 8);
+    assert_eq!(frame.meta.color.range, ColorRange::Full);
+    assert_eq!(frame.meta.color.matrix, ColorMatrix::Unknown);
     assert_rgba_matches_ffmpeg_reference(&frame, &reference)?;
-    let stride = frame.planes[0].stride;
+    let plane0 = frame
+        .plane(0)
+        .ok_or_else(|| std::io::Error::other("missing plane 0"))?;
+    let stride = plane0.stride;
     let pixel = |x: usize, y: usize| -> [u8; 4] {
         let offset = y * stride + x * 4;
         [
-            frame.planes[0].data[offset],
-            frame.planes[0].data[offset + 1],
-            frame.planes[0].data[offset + 2],
-            frame.planes[0].data[offset + 3],
+            plane0.data[offset],
+            plane0.data[offset + 1],
+            plane0.data[offset + 2],
+            plane0.data[offset + 3],
         ]
     };
     let black = pixel(2, 2);
@@ -1052,10 +1101,10 @@ fn swscale_16_bit_rgb_png_normalizes_to_rgba8_full_metadata() -> TestResult {
         ])?;
         let asset = probe_asset(&dir, pix_fmt, &png)?;
         let frame = engine.decode_frame_at(&asset, 0)?;
-        assert_eq!(frame.format, PixelFormat::Rgba, "{pix_fmt}");
-        assert_eq!(frame.color.bit_depth, 8, "{pix_fmt}");
-        assert_eq!(frame.color.range, ColorRange::Full, "{pix_fmt}");
-        assert_eq!(frame.color.matrix, ColorMatrix::Unknown, "{pix_fmt}");
+        assert_eq!(frame.meta.format, PixelFormat::Rgba, "{pix_fmt}");
+        assert_eq!(frame.meta.color.bit_depth, 8, "{pix_fmt}");
+        assert_eq!(frame.meta.color.range, ColorRange::Full, "{pix_fmt}");
+        assert_eq!(frame.meta.color.matrix, ColorMatrix::Unknown, "{pix_fmt}");
         assert_rgba_matches_ffmpeg_reference(&frame, &reference)?;
         let [r, g, b, a] = first_rgba(&frame)?;
         assert_eq!((r, g, b), (0, 0, 0));
@@ -1063,8 +1112,11 @@ fn swscale_16_bit_rgb_png_normalizes_to_rgba8_full_metadata() -> TestResult {
             assert_eq!(a, 255);
         } else {
             assert_eq!(a, 0);
-            let pixel_offset = 10 * frame.planes[0].stride + 10 * 4;
-            let alpha = frame.planes[0].data[pixel_offset + 3];
+            let plane0 = frame
+                .plane(0)
+                .ok_or_else(|| std::io::Error::other("missing plane 0"))?;
+            let pixel_offset = 10 * plane0.stride + 10 * 4;
+            let alpha = plane0.data[pixel_offset + 3];
             assert!((alpha as i32 - 128).abs() <= 2, "16-bit alpha {alpha}");
         }
     }
@@ -1118,7 +1170,7 @@ fn swscale_unknown_matrix_falls_back_bt709_for_hd_and_bt601_for_sd() -> TestResu
         );
         default_asset.metadata.color = ColorMetadata::default();
         let fallback_frame = engine.decode_frame_at(&default_asset, 0)?;
-        assert_eq!(fallback_frame.format, PixelFormat::Rgba);
+        assert_eq!(fallback_frame.meta.format, PixelFormat::Rgba);
 
         let mut explicit_reference = default_asset.clone();
         explicit_reference.id = AssetId::from(format!("{name}-reference"));
@@ -1130,7 +1182,8 @@ fn swscale_unknown_matrix_falls_back_bt709_for_hd_and_bt601_for_sd() -> TestResu
         };
         let reference_frame = engine.decode_frame_at(&explicit_reference, 0)?;
         assert_eq!(
-            fallback_frame.planes[0].data, reference_frame.planes[0].data,
+            fallback_frame.plane(0).map(|p| p.data),
+            reference_frame.plane(0).map(|p| p.data),
             "{name}: unknown matrix did not use {fallback_matrix:?}"
         );
 
@@ -1145,7 +1198,8 @@ fn swscale_unknown_matrix_falls_back_bt709_for_hd_and_bt601_for_sd() -> TestResu
             };
             let wrong_frame = engine.decode_frame_at(&wrong, 0)?;
             assert_ne!(
-                fallback_frame.planes[0].data, wrong_frame.planes[0].data,
+                fallback_frame.plane(0).map(|p| p.data),
+                wrong_frame.plane(0).map(|p| p.data),
                 "HD fallback must differ from BT.601"
             );
         }
@@ -1182,18 +1236,24 @@ fn mp4_nonzero_start_time_normalizes_and_seeks_backward() -> TestResult {
     let early = engine.decode_frame_at(&asset, 200_000)?;
     let zero = engine.decode_frame_at(&asset, 0)?;
     assert!(
-        (late.pts_us - 1_000_000).abs() <= 2_000,
+        (late.meta.pts_us - 1_000_000).abs() <= 2_000,
         "late pts {}",
-        late.pts_us
+        late.meta.pts_us
     );
     assert!(
-        (early.pts_us - 200_000).abs() <= 2_000,
+        (early.meta.pts_us - 200_000).abs() <= 2_000,
         "early pts {}",
-        early.pts_us
+        early.meta.pts_us
     );
-    assert_eq!(zero.pts_us, 0);
-    assert_ne!(late.planes[0].data, early.planes[0].data);
-    assert_ne!(early.planes[0].data, zero.planes[0].data);
+    assert_eq!(zero.meta.pts_us, 0);
+    assert_ne!(
+        late.plane(0).map(|p| p.data),
+        early.plane(0).map(|p| p.data)
+    );
+    assert_ne!(
+        early.plane(0).map(|p| p.data),
+        zero.plane(0).map(|p| p.data)
+    );
     Ok(())
 }
 
@@ -1296,7 +1356,9 @@ fn project_dir_resolution_prefers_relative_then_fallback_everywhere() -> TestRes
     );
     tone_asset.fallback_absolute_path = dir.join("gone.wav").to_string_lossy().into_owned();
     assert_eq!(tone_asset.relative_path, "tone.wav");
-    let audio_engine = MediaEngine::new().with_project_dir(&project_a);
+    let audio_engine = MediaEngine::new()
+        .with_project_dir(&project_a)
+        .with_peaks_cache_dir(dir.join("peaks-cache"));
     let chunk = decode_audio_chunk_in(&tone_asset, audio_engine.project_dir(), 0, 0, 50_000)?;
     assert_eq!(chunk.start_us, 0);
     assert!(!chunk.samples.is_empty());
@@ -1321,20 +1383,20 @@ fn hardware_and_cpu_decode_agree_on_color_metadata_with_cleared_fallback() -> Te
     let cpu_frame = cpu_engine.decode_frame_at(&asset, 100_000)?;
     hw_frame.validate_layout()?;
     cpu_frame.validate_layout()?;
-    assert_eq!(hw_frame.color, cpu_frame.color);
-    assert_eq!(hw_frame.color.matrix, ColorMatrix::Bt709);
-    assert_eq!(hw_frame.color.range, ColorRange::Limited);
-    assert_eq!(hw_frame.color.bit_depth, 8);
+    assert_eq!(hw_frame.meta.color, cpu_frame.meta.color);
+    assert_eq!(hw_frame.meta.color.matrix, ColorMatrix::Bt709);
+    assert_eq!(hw_frame.meta.color.range, ColorRange::Limited);
+    assert_eq!(hw_frame.meta.color.bit_depth, 8);
     assert_eq!(
-        (hw_frame.width, hw_frame.height),
-        (cpu_frame.width, cpu_frame.height)
+        (hw_frame.meta.width, hw_frame.meta.height),
+        (cpu_frame.meta.width, cpu_frame.meta.height)
     );
     assert!(matches!(
-        hw_frame.format,
+        hw_frame.meta.format,
         PixelFormat::Nv12 | PixelFormat::Yuv420p
     ));
     assert!(matches!(
-        cpu_frame.format,
+        cpu_frame.meta.format,
         PixelFormat::Nv12 | PixelFormat::Yuv420p
     ));
     Ok(())
@@ -1367,7 +1429,7 @@ fn h264_yuv444p_decodes_with_hardware_decode_enabled() -> TestResult {
     let mut engine = MediaEngine::new().with_hardware_decode(true);
     let frame = engine.decode_frame_at(&asset, 0)?;
     frame.validate_layout()?;
-    assert_eq!(frame.format, PixelFormat::Rgba);
+    assert_eq!(frame.meta.format, PixelFormat::Rgba);
     Ok(())
 }
 
@@ -1402,16 +1464,19 @@ fn truncated_and_corrupt_streams_error_instead_of_returning_stale_frames() -> Te
     let late = bf_engine.decode_frame_at(&full_asset, 1_500_000)?;
     let early = bf_engine.decode_frame_at(&full_asset, 200_000)?;
     assert!(
-        (late.pts_us - 1_500_000).abs() <= 2_000,
+        (late.meta.pts_us - 1_500_000).abs() <= 2_000,
         "late pts {}",
-        late.pts_us
+        late.meta.pts_us
     );
     assert!(
-        (early.pts_us - 200_000).abs() <= 2_000,
+        (early.meta.pts_us - 200_000).abs() <= 2_000,
         "early pts {}",
-        early.pts_us
+        early.meta.pts_us
     );
-    assert_ne!(late.planes[0].data, early.planes[0].data);
+    assert_ne!(
+        late.plane(0).map(|p| p.data),
+        early.plane(0).map(|p| p.data)
+    );
     let late_again = bf_engine.decode_frame_at(&full_asset, 1_500_000)?;
     assert_eq!(late, late_again);
 
@@ -1433,9 +1498,9 @@ fn truncated_and_corrupt_streams_error_instead_of_returning_stale_frames() -> Te
             Err(MediaError::Decode(_)) => {}
             Ok(frame) => {
                 assert!(
-                    (frame.pts_us - 1_800_000).abs() <= 100_000,
+                    (frame.meta.pts_us - 1_800_000).abs() <= 100_000,
                     "stale frame {} from truncated stream",
-                    frame.pts_us
+                    frame.meta.pts_us
                 );
             }
             Err(other) => {
@@ -1462,9 +1527,9 @@ fn truncated_and_corrupt_streams_error_instead_of_returning_stale_frames() -> Te
             Err(MediaError::Decode(_)) => {}
             Ok(frame) => {
                 assert!(
-                    (frame.pts_us - 1_700_000).abs() <= 100_000,
+                    (frame.meta.pts_us - 1_700_000).abs() <= 100_000,
                     "stale frame {} from corrupt stream",
-                    frame.pts_us
+                    frame.meta.pts_us
                 );
             }
             Err(other) => {

@@ -153,7 +153,7 @@ fn unknown_fields_ignored_and_asset_status_not_serialized() {
     let parsed = from_json_str(&serde_json::to_string(&value).unwrap()).unwrap();
     let mut expected = project;
     for asset in expected.assets.values_mut() {
-        asset.status = AssetStatus::MissingMedia;
+        Arc::make_mut(asset).status = AssetStatus::MissingMedia;
     }
     assert_eq!(parsed, expected);
     assert_eq!(
@@ -199,22 +199,19 @@ fn persistence_load_priority_status_atomic_save_and_roundtrip() {
         video_metadata(3_000_000),
     );
     missing_asset.status = AssetStatus::Online;
-    project.assets.insert(rel_asset.id.clone(), rel_asset);
-    project
-        .assets
-        .insert(fallback_asset.id.clone(), fallback_asset);
-    project
-        .assets
-        .insert(missing_asset.id.clone(), missing_asset);
+    project.insert_asset(rel_asset);
+    project.insert_asset(fallback_asset);
+    project.insert_asset(missing_asset);
     project.metadata = ProjectMetadata {
         name: "Persist".to_owned(),
         author: Some("Author".to_owned()),
         description: Some("Desc".to_owned()),
     };
-    project.timeline.tracks.push(track("t1", TrackKind::Video));
-    project.timeline.tracks[0]
-        .clips
-        .push(media_clip("c1", "missing", 0, 0, 1_000_000));
+    project.push_track(track("t1", TrackKind::Video));
+    project
+        .track_mut(0)
+        .unwrap()
+        .push_clip(media_clip("c1", "missing", 0, 0, 1_000_000));
 
     let project_path = project_dir.join("my.kerframe.json");
     save_project_atomic(&project, &project_path).unwrap();
@@ -276,7 +273,7 @@ fn persistence_load_priority_status_atomic_save_and_roundtrip() {
     let parsed = from_json_str(&json).unwrap();
     let mut expected_roundtrip = loaded;
     for asset in expected_roundtrip.assets.values_mut() {
-        asset.status = AssetStatus::MissingMedia;
+        Arc::make_mut(asset).status = AssetStatus::MissingMedia;
     }
     assert_eq!(parsed, expected_roundtrip);
     assert_eq!(to_json_string(&parsed).unwrap(), json);
@@ -699,28 +696,25 @@ fn clip_exclusivity_text_track_and_audio_stream_invariants() {
         .unwrap();
     let c_late = media_clip("late", "mv", 5_000_000, 0, 500_000);
     let c_early = media_clip("early", "mv", 0, 0, 500_000);
-    project.timeline.tracks[track_index].clips = vec![c_late, c_early];
+    project.track_mut(track_index).unwrap().clips = vec![Arc::new(c_late), Arc::new(c_early)];
     assert!(matches!(project.validate(), Err(CoreError::Validation(_))));
-    project.timeline.tracks[track_index].clips = vec![
-        media_clip("one", "mv", 0, 0, 1_000_000),
-        media_clip("two", "mv", 500_000, 0, 1_000_000),
+    project.track_mut(track_index).unwrap().clips = vec![
+        Arc::new(media_clip("one", "mv", 0, 0, 1_000_000)),
+        Arc::new(media_clip("two", "mv", 500_000, 0, 1_000_000)),
     ];
     assert!(matches!(project.validate(), Err(CoreError::Overlap { .. })));
-    project.timeline.tracks[track_index].clips = vec![
-        media_clip("one", "mv", 0, 0, 1_000_000),
-        media_clip("two", "mv", 1_000_000, 0, 1_000_000),
+    project.track_mut(track_index).unwrap().clips = vec![
+        Arc::new(media_clip("one", "mv", 0, 0, 1_000_000)),
+        Arc::new(media_clip("two", "mv", 1_000_000, 0, 1_000_000)),
     ];
     assert!(project.validate().is_ok());
 
     let mut mismatch = project.clone();
-    let asset = mismatch.assets.get(&AssetId::from("mv")).unwrap().clone();
+    let asset = Arc::clone(mismatch.assets.get(&AssetId::from("mv")).unwrap());
     mismatch.assets.insert(AssetId::from("wrong_key"), asset);
     assert!(matches!(mismatch.validate(), Err(CoreError::Validation(_))));
     let mut duplicate_tracks = project.clone();
-    duplicate_tracks
-        .timeline
-        .tracks
-        .push(track("v1", TrackKind::Video));
+    duplicate_tracks.push_track(track("v1", TrackKind::Video));
     assert!(matches!(
         duplicate_tracks.validate(),
         Err(CoreError::DuplicateId { kind: "track", .. })

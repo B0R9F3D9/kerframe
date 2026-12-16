@@ -19,3 +19,5 @@ serde_json.workspace = true
 rustc-hash.workspace = true
 tracing.workspace = true
 crossbeam-channel.workspace = true
+blake3.workspace = true
+directories.workspace = true
