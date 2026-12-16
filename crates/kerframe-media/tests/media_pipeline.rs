@@ -702,23 +702,24 @@ fn computes_peaks_and_decodes_audio_chunks() -> TestResult {
     assert_eq!(chunk.channels, 2);
     assert_eq!(chunk.start_us, 0);
     assert!(
-        (chunk.samples.len() as i64 - 48_000).abs() <= 4,
-        "unexpected sample count {}",
-        chunk.samples.len()
+        (chunk.channel_stride as i64 - 24_000).abs() <= 2,
+        "unexpected frames per channel {}",
+        chunk.channel_stride
     );
     assert!(chunk.samples.iter().any(|sample| sample.abs() > 0.05));
 
     let later = decode_audio_chunk(&sine, 0, 250_000, 100_000)?;
     assert_eq!(later.start_us, 250_000);
     assert!(
-        (later.samples.len() as i64 - 9_600).abs() <= 4,
-        "unexpected sample count {}",
-        later.samples.len()
+        (later.channel_stride as i64 - 4_800).abs() <= 2,
+        "unexpected frames per channel {}",
+        later.channel_stride
     );
     assert!(later.samples.iter().any(|sample| sample.abs() > 0.05));
 
     let empty = decode_audio_chunk(&sine, 0, 0, 0)?;
     assert!(empty.samples.is_empty());
+    assert_eq!(empty.channel_stride, 0);
     assert_eq!(empty.start_us, 0);
     assert_eq!(empty.sample_rate, 48_000);
     assert_eq!(empty.channels, 2);
@@ -758,9 +759,9 @@ fn computes_peaks_and_decodes_audio_chunks() -> TestResult {
     assert_eq!(stream_one_mid.start_us, 500_000);
     assert_eq!(stream_one_mid.sample_rate, 48_000);
     assert!(
-        (stream_one_mid.samples.len() as i64 - 9_600).abs() <= 8,
-        "unexpected mid-stream sample count {}",
-        stream_one_mid.samples.len()
+        (stream_one_mid.channel_stride as i64 - 4_800).abs() <= 4,
+        "unexpected mid-stream frames per channel {}",
+        stream_one_mid.channel_stride
     );
     assert!(
         stream_one_mid

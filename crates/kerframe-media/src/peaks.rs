@@ -292,36 +292,42 @@ fn compute_peaks_from_file(
                 sample_rate, channels, frame.sample_rate, frame.channels
             )));
         }
-        let channel_count = usize::from(frame.channels.max(1));
-        for frame_values in frame.samples.chunks_exact(channel_count) {
-            while total_frames >= next_block_end {
-                if block_frames > 0 {
-                    peaks.push(AudioPeak {
-                        min: block_min,
-                        max: block_max,
-                    });
-                    block_min = f32::INFINITY;
-                    block_max = f32::NEG_INFINITY;
-                    block_frames = 0;
-                }
-                block_index = block_index.saturating_add(1);
-                next_block_end = block_boundary(block_index + 1, sample_rate, step_ms);
+        let frame_count = frame.frame_count();
+        let mut offset = 0;
+        while offset < frame_count {
+            if advance_peak_blocks(
+                total_frames,
+                &mut block_index,
+                &mut next_block_end,
+                |index| block_boundary(index, sample_rate, step_ms),
+            )? && block_frames > 0
+            {
+                peaks.push(AudioPeak {
+                    min: block_min,
+                    max: block_max,
+                });
+                block_min = f32::INFINITY;
+                block_max = f32::NEG_INFINITY;
+                block_frames = 0;
             }
-            for &raw_sample in frame_values {
-                let value = if raw_sample.is_finite() {
-                    raw_sample
-                } else {
-                    0.0
-                };
-                if value < block_min {
-                    block_min = value;
-                }
-                if value > block_max {
-                    block_max = value;
+            let until_boundary =
+                usize::try_from(next_block_end - total_frames).unwrap_or(usize::MAX);
+            let count = (frame_count - offset).min(until_boundary);
+            let end = offset + count;
+            for plane in frame.planes() {
+                for &sample in &plane[offset..end] {
+                    let value = if sample.is_finite() { sample } else { 0.0 };
+                    if value < block_min {
+                        block_min = value;
+                    }
+                    if value > block_max {
+                        block_max = value;
+                    }
                 }
             }
-            block_frames = block_frames.saturating_add(1);
-            total_frames = total_frames.saturating_add(1);
+            block_frames += count as u64;
+            total_frames += count as u64;
+            offset = end;
         }
         Ok(true)
     })?;
@@ -918,6 +924,25 @@ fn validate_step_ms(step_ms: u32) -> Result<(), MediaError> {
     Ok(())
 }
 
+// Any intervening blocks contain no new samples. Advance far enough that the
+// next contiguous run consumes at least one sample.
+fn advance_peak_blocks(
+    total_frames: u64,
+    block_index: &mut u64,
+    next_block_end: &mut u64,
+    boundary_at: impl Fn(u64) -> u64,
+) -> Result<bool, MediaError> {
+    let initial_index = *block_index;
+    while total_frames >= *next_block_end {
+        if total_frames == u64::MAX || *block_index == u64::MAX {
+            return Err(MediaError::Decode("peak sample count overflow".to_owned()));
+        }
+        *block_index += 1;
+        *next_block_end = boundary_at(block_index.saturating_add(1));
+    }
+    Ok(*block_index != initial_index)
+}
+
 /// Exact cumulative sample boundary before block `block_index` (rounded half-up, monotonic).
 fn block_boundary(block_index: u64, sample_rate: u32, step_ms: u32) -> u64 {
     if block_index == 0 {
@@ -946,10 +971,10 @@ fn duration_from_samples(total_frames: u64, sample_rate: u32) -> TimeUs {
 #[cfg(test)]
 mod tests {
     use super::{
-        PEAKS_HEADER_SIZE, PEAKS_MAGIC, PEAKS_VERSION, PeaksHeader, PeaksPool, block_boundary,
-        block_samples, dequantize_peak_sample, duration_from_samples, load_peaks_cache,
-        load_peaks_header, load_peaks_level, peaks_cache_path_in_cache_dir, peaks_path_hash,
-        quantize_peak_sample, run_guarded_peaks_job, save_peaks_cache,
+        PEAKS_HEADER_SIZE, PEAKS_MAGIC, PEAKS_VERSION, PeaksHeader, PeaksPool, advance_peak_blocks,
+        block_boundary, block_samples, dequantize_peak_sample, duration_from_samples,
+        load_peaks_cache, load_peaks_header, load_peaks_level, peaks_cache_path_in_cache_dir,
+        peaks_path_hash, quantize_peak_sample, run_guarded_peaks_job, save_peaks_cache,
         select_peaks_level_for_viewport, write_binary_peaks_file,
     };
     use crate::contract::MediaError;
@@ -958,6 +983,33 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn peak_blocks_advance_past_repeated_boundaries_and_error_at_saturation()
+    -> Result<(), MediaError> {
+        let boundary_at = |index| match index {
+            0 => 0,
+            1..=3 => 1,
+            _ => 4,
+        };
+        let mut index = 0;
+        let mut end = boundary_at(1);
+        assert!(advance_peak_blocks(2, &mut index, &mut end, boundary_at)?);
+        assert_eq!((index, end), (3, 4));
+        assert!(!advance_peak_blocks(2, &mut index, &mut end, boundary_at)?);
+
+        let mut last_end = u64::MAX;
+        assert!(matches!(
+            advance_peak_blocks(u64::MAX, &mut index, &mut last_end, boundary_at),
+            Err(MediaError::Decode(_))
+        ));
+        let mut last_index = u64::MAX;
+        assert!(matches!(
+            advance_peak_blocks(4, &mut last_index, &mut end, boundary_at),
+            Err(MediaError::Decode(_))
+        ));
+        Ok(())
+    }
 
     fn temp_dir(name: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!(

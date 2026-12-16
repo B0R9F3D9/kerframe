@@ -503,7 +503,7 @@ fn mpegts_nonzero_start_time_normalizes_video_and_audio() -> TestResult {
         assert_eq!(chunk.start_us, start_us);
         assert_eq!(chunk.sample_rate, 48_000);
         assert_eq!(chunk.channels, 2);
-        let frames = chunk.samples.len() as i64 / 2;
+        let frames = chunk.channel_stride as i64;
         assert!(
             (frames - 9_600).abs() <= 4,
             "unexpected sample count {frames} at {start_us}us (expected 9600)"
