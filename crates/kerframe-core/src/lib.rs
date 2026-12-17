@@ -81,10 +81,11 @@ pub use geometry::{
 pub use ids::{AssetId, ClipId, EffectId, TrackId};
 pub use media::*;
 pub use model::{
-    Asset, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode, AudioParams, AudioStreamInfo,
-    CanvasSettings, Clip, ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange, ColorSpace,
-    MAX_CLIP_SPEED, PixelFormat, Project, ProjectMetadata, SCHEMA_VERSION, TextAlign, TextClipData,
-    TextStyle, Timeline, Track, TrackKind, TransferFunction, WordTiming, online_asset, vec2,
+    Asset, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode, AudioCrossfade, AudioParams,
+    AudioStreamInfo, CanvasSettings, Clip, ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange,
+    ColorSpace, CrossfadeCurve, MAX_CLIP_SPEED, PixelFormat, Project, ProjectMetadata,
+    SCHEMA_VERSION, TextAlign, TextClipData, TextStyle, Timeline, Track, TrackKind,
+    TransferFunction, WordTiming, online_asset, vec2,
 };
 pub use persistence::{
     from_json_str, load_project_file, refresh_asset_statuses, resolve_asset_path,

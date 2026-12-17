@@ -212,6 +212,12 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
         PropertyChange::AudioChannelMode { value, .. } => {
             clip.audio.channel_mode = *value;
         }
+        PropertyChange::AudioMicroFade { duration_us, .. } => {
+            clip.audio.micro_fade_us = *duration_us;
+        }
+        PropertyChange::AudioCrossfade { value, .. } => {
+            clip.audio.crossfade_out.clone_from(value);
+        }
         PropertyChange::TextClip { value, .. } => {
             if clip.text.is_none() {
                 return Err(CoreError::validation(

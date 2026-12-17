@@ -6,9 +6,9 @@ use kerframe_audio::{
 };
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode,
-    AudioStreamInfo, CanvasSettings, Clip, ClipId, EditCommand, EditSource, Interpolation,
-    Keyframe, Project, ProjectEngine, TimeUs, Track, TrackId, TrackKind, Transaction, online_asset,
-    round_i128, us_to_sample,
+    AudioCrossfade, AudioStreamInfo, CanvasSettings, Clip, ClipId, CrossfadeCurve, EditCommand,
+    EditSource, Interpolation, Keyframe, Project, ProjectEngine, PropertyChange, TimeUs, Track,
+    TrackId, TrackKind, Transaction, TrimEdge, online_asset, round_i128, us_to_sample,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -195,10 +195,12 @@ fn passthrough_is_block_invariant_and_respects_source_offset() -> TestResult {
             sign * frame as f32 / 8_192.0
         },
     )?;
-    project.timeline.tracks.push(Arc::new(track(
-        "audio",
-        [new_clip("first", &asset, 4_000, 5_000, 50_000)],
-    )));
+    let mut clip = new_clip("first", &asset, 4_000, 5_000, 50_000);
+    clip.audio.micro_fade_us = 0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [clip])));
 
     let pcm = assert_block_invariant(&project, &sources)?;
     assert_eq!(pcm[0].len(), 2_592);
@@ -277,10 +279,12 @@ fn split_clip_has_adjacent_absolute_sample_ranges_with_and_without_resampling() 
                 sign * (1_000 + index) as f32 / 8_192.0
             },
         )?;
-        project.timeline.tracks.push(Arc::new(track(
-            "a",
-            [new_clip("original", &a, 0, 0, 100_000)],
-        )));
+        let mut original = new_clip("original", &a, 0, 0, 100_000);
+        original.audio.micro_fade_us = 0;
+        project
+            .timeline
+            .tracks
+            .push(Arc::new(track("a", [original])));
         let unsplit = read_pcm(&project, &sources, BLOCKS)?;
         let mut boundary = ProjectEngine::new(project.clone())?;
         boundary.apply(Transaction::new(
@@ -393,7 +397,9 @@ fn mute_solo_and_disabled_clips_do_not_contribute_audio() -> TestResult {
     let mut disabled = new_clip("off", &asset, 20_000, 0, 10_000);
     disabled.enabled = false;
     disabled.speed = 2.0;
-    let mut audible = track("solo", [new_clip("on", &asset, 0, 0, 10_000), disabled]);
+    let mut on = new_clip("on", &asset, 0, 0, 10_000);
+    on.audio.micro_fade_us = 0;
+    let mut audible = track("solo", [on, disabled]);
     audible.solo = true;
     let mut muted = track("muted", [new_clip("muted-clip", &asset, 0, 0, 10_000)]);
     muted.solo = true;
@@ -419,7 +425,7 @@ fn mute_solo_and_disabled_clips_do_not_contribute_audio() -> TestResult {
 }
 
 #[test]
-fn unsupported_clip_fades_fail_explicitly() -> TestResult {
+fn explicit_fades_are_sample_exact_across_blocks() -> TestResult {
     let mut project = project_at(48_000);
     let mut sources = MemorySources::default();
     let asset = register(
@@ -430,19 +436,155 @@ fn unsupported_clip_fades_fail_explicitly() -> TestResult {
         48_000,
         4_800,
         1,
-        |_, _| 0.1,
+        |_, _| 0.5,
     )?;
-    let mut clip = new_clip("unsupported", &asset, 0, 0, 20_000);
-    clip.audio.fade_in_us = 200;
+    let mut clip = new_clip("faded", &asset, 0, 0, 40_000);
+    clip.audio.fade_in_us = 10_000;
+    clip.audio.fade_out_us = 5_000;
     project
         .timeline
         .tracks
         .push(Arc::new(track("audio", [clip])));
-    assert!(matches!(
-        OfflineMixer::new(&project, sources),
-        Err(AudioError::Unsupported { feature, clip_id })
-            if feature == "clip audio fades" && clip_id.as_str() == "unsupported"
-    ));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0][0], 0.0);
+    assert_eq!(pcm[0][240], 0.25);
+    assert_eq!(pcm[0][480], 0.5);
+    assert_eq!(pcm[0][1800], 0.25);
+    assert!((pcm[0][1919] - 0.5 / 240.0).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn auto_micro_fade_caps_short_clips_and_overlong_manual_fades_clamp() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "tone",
+        AssetKind::Audio,
+        48_000,
+        4_800,
+        1,
+        |_, _| 0.5,
+    )?;
+    let mut short = new_clip("short", &asset, 0, 10_000, 10_000);
+    short.audio.micro_fade_us = 20_000;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [short])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 480);
+    assert_eq!(pcm[0][0], 0.0);
+    assert_eq!(pcm[0][120], 0.25);
+    assert_eq!(pcm[0][240], 0.5);
+    assert_eq!(pcm[0][360], 0.25);
+
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "tone",
+        AssetKind::Audio,
+        48_000,
+        4_800,
+        1,
+        |_, _| 0.5,
+    )?;
+    let mut manual = new_clip("manual", &asset, 0, 0, 20_000);
+    manual.audio.micro_fade_us = 0;
+    manual.audio.fade_in_us = 30_000;
+    manual.audio.fade_out_us = 30_000;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [manual])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 960);
+    assert_eq!(pcm[0][0], 0.0);
+    assert_eq!(pcm[0][240], 0.25);
+    assert_eq!(pcm[0][480], 0.5);
+    assert_eq!(pcm[0][720], 0.25);
+
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "tone",
+        AssetKind::Audio,
+        48_000,
+        4_800,
+        1,
+        |_, _| 0.5,
+    )?;
+    let mut tail = new_clip("tail", &asset, 0, 0, 20_000);
+    tail.audio.micro_fade_us = 0;
+    tail.audio.fade_out_us = 30_000;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [tail])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0][0], 0.5);
+    assert_eq!(pcm[0][480], 0.25);
+    assert!((pcm[0][959] - 0.5 / 960.0).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn disabled_crossfade_neighbor_falls_back_to_micro_fade() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let a = register(
+        &mut project,
+        &mut sources,
+        "a",
+        AssetKind::Audio,
+        48_000,
+        2_880,
+        1,
+        |_, _| 0.5,
+    )?;
+    let b = register(
+        &mut project,
+        &mut sources,
+        "b",
+        AssetKind::Audio,
+        48_000,
+        4_800,
+        1,
+        |_, _| -0.5,
+    )?;
+    let mut right = new_clip("right", &b, 20_000, 5_000, 20_000);
+    right.enabled = false;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("left", &a, 0, 0, 20_000), right],
+    )));
+    let mut engine = ProjectEngine::new(project)?;
+    engine.apply(Transaction::new(
+        "Crossfade",
+        EditSource::Human,
+        vec![EditCommand::SetProperty {
+            change: PropertyChange::AudioCrossfade {
+                clip_id: ClipId::from("left"),
+                value: Some(AudioCrossfade {
+                    next_clip_id: ClipId::from("right"),
+                    duration_us: 4_000,
+                    curve: CrossfadeCurve::Linear,
+                }),
+            },
+        }],
+    ))?;
+    let pcm = assert_block_invariant(engine.project(), &sources)?;
+    assert_eq!(pcm[0][0], 0.5);
+    assert_eq!(pcm[0][720], 0.5);
+    assert_eq!(pcm[0][840], 0.25);
+    assert!((pcm[0][959] - 0.5 / 240.0).abs() < 1e-6);
+    assert!(pcm[0][960..].iter().all(|&sample| sample == 0.0));
     Ok(())
 }
 
@@ -942,10 +1084,12 @@ fn short_or_empty_window_keeps_later_source_audio_audible() -> TestResult {
         1,
         |_, _| 0.0,
     )?;
-    project.timeline.tracks.push(Arc::new(track(
-        "audio",
-        [new_clip("clip", &asset, 0, 0, 2_200_000)],
-    )));
+    let mut clip = new_clip("clip", &asset, 0, 0, 2_200_000);
+    clip.audio.micro_fade_us = 0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [clip])));
     let mut mixer = OfflineMixer::new(&project, GappedSource)?;
     let pcm = mixer.next_block(6600)?;
     let left = pcm.channel(0).ok_or("missing gapped plane")?;
@@ -977,6 +1121,7 @@ fn clip_varispeed_preserves_absolute_phase_at_split_and_is_block_invariant() -> 
     )?;
     let mut clip = new_clip("speed", &asset, 10_000, 20_000, 75_000);
     clip.speed = 2.0;
+    clip.audio.micro_fade_us = 0;
     project
         .timeline
         .tracks
@@ -1016,6 +1161,7 @@ fn non_integer_clip_speed_has_exact_output_length_at_coprime_rates() -> TestResu
     )?;
     let mut clip = new_clip("noninteger", &asset, 11_001, 15_002, 50_001);
     clip.speed = 1.234_567;
+    clip.audio.micro_fade_us = 0;
     project
         .timeline
         .tracks
@@ -1080,6 +1226,7 @@ fn direct_lane_handles_matched_speed_and_rate_conversion() -> TestResult {
         )?;
         let mut clip = new_clip("direct", &asset, 0, 0, 50_000);
         clip.speed = speed;
+        clip.audio.micro_fade_us = 0;
         project
             .timeline
             .tracks
@@ -1161,5 +1308,338 @@ fn long_timeline_varispeed_sinc_does_not_overflow() -> TestResult {
     let block = mixer.next_block(usize::MAX)?;
     assert_eq!(block.channel_stride, 2_400);
     assert!(block.samples.iter().all(|sample| sample.is_finite()));
+    Ok(())
+}
+
+#[test]
+fn discontinuous_cut_uses_automatic_micro_fades_and_trim_creates_a_fade() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let a = register(
+        &mut project,
+        &mut sources,
+        "a",
+        AssetKind::Audio,
+        48_000,
+        2400,
+        1,
+        |_, _| 0.5,
+    )?;
+    let b = register(
+        &mut project,
+        &mut sources,
+        "b",
+        AssetKind::Audio,
+        48_000,
+        2400,
+        1,
+        |_, _| -0.5,
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [
+            new_clip("left", &a, 0, 0, 20_000),
+            new_clip("right", &b, 20_000, 0, 20_000),
+        ],
+    )));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0][840], 0.25);
+    assert!((pcm[0][959] - 0.5 / 240.0).abs() < 1e-6);
+    assert_eq!(pcm[0][960], 0.0);
+    assert_eq!(pcm[0][1080], -0.25);
+    let mut engine = ProjectEngine::new(project)?;
+    engine.apply(Transaction::new(
+        "Trim",
+        EditSource::Human,
+        vec![EditCommand::TrimClip {
+            clip_id: ClipId::from("left"),
+            edge: TrimEdge::Start,
+            new_boundary: 5_000,
+        }],
+    ))?;
+    let trimmed = assert_block_invariant(engine.project(), &sources)?;
+    assert_eq!(trimmed[0][240], 0.0);
+    assert_eq!(trimmed[0][360], 0.25);
+    Ok(())
+}
+
+#[test]
+fn trimming_clip_end_creates_an_automatic_micro_fade() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "tone",
+        AssetKind::Audio,
+        48_000,
+        4_800,
+        1,
+        |_, _| 0.5,
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("clip", &asset, 0, 0, 20_000)],
+    )));
+    let mut engine = ProjectEngine::new(project)?;
+    engine.apply(Transaction::new(
+        "Trim end",
+        EditSource::Human,
+        vec![EditCommand::TrimClip {
+            clip_id: ClipId::from("clip"),
+            edge: TrimEdge::End,
+            new_boundary: 15_000,
+        }],
+    ))?;
+    let trimmed = assert_block_invariant(engine.project(), &sources)?;
+    assert_eq!(trimmed[0].len(), 720);
+    assert_eq!(trimmed[0][0], 0.5);
+    assert_eq!(trimmed[0][480], 0.5);
+    assert_eq!(trimmed[0][600], 0.25);
+    assert!((trimmed[0][719] - 0.5 / 240.0).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn explicit_crossfade_renders_both_handles_and_undoes_cleanly() -> TestResult {
+    let cases = [
+        (
+            CrossfadeCurve::Linear,
+            0.25_f32,
+            0.75_f32,
+            0.5_f32,
+            0.5_f32,
+            0.75_f32,
+            0.25_f32,
+        ),
+        (
+            CrossfadeCurve::EqualPower,
+            0.382_683_43,
+            0.923_879_5,
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+            0.923_879_5,
+            0.382_683_43,
+        ),
+        (
+            CrossfadeCurve::Exponential,
+            8.0 / 15.0,
+            7.0 / 15.0,
+            0.8,
+            0.2,
+            14.0 / 15.0,
+            1.0 / 15.0,
+        ),
+    ];
+    for (curve, in_q1, out_q1, in_mid, out_mid, in_q3, out_q3) in cases {
+        let mut project = project_at(48_000);
+        let mut sources = MemorySources::default();
+        let ramp = |_, frame: usize| frame as f32 * 0.0005;
+        let a = register(
+            &mut project,
+            &mut sources,
+            "a",
+            AssetKind::Audio,
+            48_000,
+            4800,
+            1,
+            ramp,
+        )?;
+        let b = register(
+            &mut project,
+            &mut sources,
+            "b",
+            AssetKind::Audio,
+            48_000,
+            4800,
+            1,
+            ramp,
+        )?;
+        project.timeline.tracks.push(Arc::new(track(
+            "audio",
+            [
+                new_clip("left", &a, 0, 5_000, 20_000),
+                new_clip("right", &b, 20_000, 10_000, 20_000),
+            ],
+        )));
+        let mut engine = ProjectEngine::new(project)?;
+        engine.apply(Transaction::new(
+            "Crossfade",
+            EditSource::Human,
+            vec![EditCommand::SetProperty {
+                change: PropertyChange::AudioCrossfade {
+                    clip_id: ClipId::from("left"),
+                    value: Some(AudioCrossfade {
+                        next_clip_id: ClipId::from("right"),
+                        duration_us: 10_000,
+                        curve,
+                    }),
+                },
+            }],
+        ))?;
+        let pcm = assert_block_invariant(engine.project(), &sources)?;
+        let sample = |media_frame: i64| media_frame as f32 * 0.0005;
+        // Left reads media frame 240 + timeline_frame; right reads
+        // timeline_frame - 480 (head handle 0..480 before its source_in).
+        assert!((pcm[0][720] - sample(960)).abs() < 1e-5, "{curve:?} start");
+        let expected_q1 = sample(1_080) * out_q1 + sample(360) * in_q1;
+        assert!(
+            (pcm[0][840] - expected_q1).abs() < 1e-5,
+            "{curve:?} q1: {} vs {expected_q1}",
+            pcm[0][840]
+        );
+        let expected_mid = sample(1_200) * out_mid + sample(480) * in_mid;
+        assert!(
+            (pcm[0][960] - expected_mid).abs() < 1e-5,
+            "{curve:?} mid: {} vs {expected_mid}",
+            pcm[0][960]
+        );
+        let expected_q3 = sample(1_320) * out_q3 + sample(600) * in_q3;
+        assert!(
+            (pcm[0][1_080] - expected_q3).abs() < 1e-5,
+            "{curve:?} q3: {} vs {expected_q3}",
+            pcm[0][1_080]
+        );
+        assert!((pcm[0][1_200] - sample(720)).abs() < 1e-5, "{curve:?} end");
+        engine.undo()?;
+        let undone = assert_block_invariant(engine.project(), &sources)?;
+        assert_eq!(undone[0][960], 0.0);
+        engine.redo()?;
+        assert_eq!(read_pcm(engine.project(), &sources, BLOCKS)?, pcm);
+    }
+    Ok(())
+}
+
+#[test]
+fn crossfade_handles_follow_keyframed_volume_and_clip_speed() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let ramp = |_, frame: usize| frame as f32 * 0.001;
+    let a = register(
+        &mut project,
+        &mut sources,
+        "a",
+        AssetKind::Audio,
+        24_000,
+        2_400,
+        1,
+        ramp,
+    )?;
+    let b = register(
+        &mut project,
+        &mut sources,
+        "b",
+        AssetKind::Audio,
+        24_000,
+        2_400,
+        1,
+        ramp,
+    )?;
+    let mut left = new_clip("left", &a, 0, 5_000, 20_000);
+    left.speed = 2.0;
+    left.audio.volume = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.4, Interpolation::Linear),
+        Keyframe::new(20_000, 0.8, Interpolation::Linear),
+    ]);
+    let mut right = new_clip("right", &b, 20_000, 10_000, 20_000);
+    right.speed = 2.0;
+    right.audio.volume = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.2, Interpolation::Linear),
+        Keyframe::new(20_000, 0.6, Interpolation::Linear),
+    ]);
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [left, right])));
+    let mut engine = ProjectEngine::new(project)?;
+    engine.apply(Transaction::new(
+        "Crossfade",
+        EditSource::Human,
+        vec![EditCommand::SetProperty {
+            change: PropertyChange::AudioCrossfade {
+                clip_id: ClipId::from("left"),
+                value: Some(AudioCrossfade {
+                    next_clip_id: ClipId::from("right"),
+                    duration_us: 10_000,
+                    curve: CrossfadeCurve::Linear,
+                }),
+            },
+        }],
+    ))?;
+    let pcm = assert_block_invariant(engine.project(), &sources)?;
+    let sample = |source_frame: i64| source_frame as f32 * 0.001;
+    // With 24 kHz source, 48 kHz output and 2x speed, left reads
+    // media frame 120 + timeline_frame, right reads timeline_frame - 720.
+    let expected_720 = sample(840) * 0.7;
+    assert!(
+        (pcm[0][720] - expected_720).abs() < 1e-5,
+        "frame 720: {} vs {expected_720}",
+        pcm[0][720]
+    );
+    let expected_840 = sample(960) * 0.75 * 0.75 + sample(120) * 0.2 * 0.25;
+    assert!(
+        (pcm[0][840] - expected_840).abs() < 1e-5,
+        "frame 840: {} vs {expected_840}",
+        pcm[0][840]
+    );
+    let expected_960 = sample(1_080) * 0.8 * 0.5 + sample(240) * 0.2 * 0.5;
+    assert!(
+        (pcm[0][960] - expected_960).abs() < 1e-5,
+        "frame 960: {} vs {expected_960}",
+        pcm[0][960]
+    );
+    let expected_1080 = sample(1_200) * 0.8 * 0.25 + sample(360) * 0.25 * 0.75;
+    assert!(
+        (pcm[0][1_080] - expected_1080).abs() < 1e-5,
+        "frame 1080: {} vs {expected_1080}",
+        pcm[0][1_080]
+    );
+    let expected_1200 = sample(480) * 0.3;
+    assert!(
+        (pcm[0][1_200] - expected_1200).abs() < 1e-5,
+        "frame 1200: {} vs {expected_1200}",
+        pcm[0][1_200]
+    );
+    Ok(())
+}
+
+#[test]
+fn crossfade_with_missing_source_handle_is_rejected_atomically() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "audio",
+        AssetKind::Audio,
+        48_000,
+        4800,
+        1,
+        |_, _| 0.5,
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [
+            new_clip("left", &asset, 0, 0, 20_000),
+            new_clip("right", &asset, 20_000, 0, 20_000),
+        ],
+    )));
+    let mut engine = ProjectEngine::new(project)?;
+    let transaction = Transaction::new(
+        "Bad crossfade",
+        EditSource::Human,
+        vec![EditCommand::SetProperty {
+            change: PropertyChange::AudioCrossfade {
+                clip_id: ClipId::from("left"),
+                value: Some(AudioCrossfade {
+                    next_clip_id: ClipId::from("right"),
+                    duration_us: 10_000,
+                    curve: CrossfadeCurve::Linear,
+                }),
+            },
+        }],
+    );
+    assert!(engine.apply(transaction).is_err());
+    assert_eq!(engine.revision(), 0);
     Ok(())
 }

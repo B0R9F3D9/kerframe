@@ -4,7 +4,7 @@
 //! This module also owns animation trimming across all clip properties, word-level subtitle
 //! splitting/rebuilding and deterministic generation of fresh clip/effect identifiers for
 //! split halves.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::{
@@ -14,8 +14,10 @@ use super::{
 use crate::animation::{trim_animated_end_with, trim_animated_start_with};
 use crate::effects::Effect;
 use crate::error::CoreError;
-use crate::ids::{ClipId, EffectId, TrackId};
-use crate::model::{Clip, Project, TextClipData, Track, TrackKind, WordTiming};
+use crate::ids::{AssetId, ClipId, EffectId, TrackId};
+use crate::model::{
+    Asset, AudioCrossfade, Clip, Project, TextClipData, Track, TrackKind, WordTiming,
+};
 use crate::time::{TimeUs, scale_time_us};
 
 pub(super) fn apply_add_clip(
@@ -34,14 +36,147 @@ pub(super) fn apply_add_clip(
 
 pub(super) fn apply_remove_clip(project: &mut Project, clip_id: &ClipId) -> Result<(), CoreError> {
     let (track_index, clip_index) = locate_clip(project, clip_id)?;
-    let track = project
-        .track_mut(track_index)
-        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-    if clip_index >= track.clips.len() {
-        return Err(CoreError::UnknownClip(clip_id.clone()));
+    {
+        let track = project
+            .track_mut(track_index)
+            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+        if clip_index >= track.clips.len() {
+            return Err(CoreError::UnknownClip(clip_id.clone()));
+        }
+        track.clips.remove(clip_index);
     }
-    track.clips.remove(clip_index);
+    repair_track_crossfades(project, track_index);
     Ok(())
+}
+
+fn clear_crossfade(slot: &mut Arc<Clip>) {
+    if slot.audio.crossfade_out.is_some() {
+        Arc::make_mut(slot).audio.crossfade_out = None;
+    }
+}
+
+fn crossfade_duration_fits(
+    assets: &BTreeMap<AssetId, Arc<Asset>>,
+    left: &Clip,
+    right: &Clip,
+    incoming_after: TimeUs,
+    duration_us: TimeUs,
+) -> bool {
+    let (before, after) = AudioCrossfade::lengths_for(duration_us);
+    if before.saturating_add(incoming_after) > left.duration || after > right.duration {
+        return false;
+    }
+    let source_end = left
+        .duration
+        .checked_add(after)
+        .and_then(|duration| scale_time_us(duration, left.speed))
+        .and_then(|consumed| left.source_in.checked_add(consumed));
+    let source_len = left
+        .asset_id
+        .as_ref()
+        .and_then(|id| assets.get(id))
+        .map(|asset| asset.metadata.duration_us);
+    if source_end
+        .zip(source_len)
+        .is_none_or(|(end, len)| end > len)
+    {
+        return false;
+    }
+    let handle_start = scale_time_us(before, right.speed)
+        .and_then(|consumed| right.source_in.checked_sub(consumed));
+    handle_start.is_some_and(|start| start >= 0)
+}
+
+fn max_fitting_crossfade(
+    assets: &BTreeMap<AssetId, Arc<Asset>>,
+    left: &Clip,
+    right: &Clip,
+    incoming_after: TimeUs,
+    current: TimeUs,
+) -> TimeUs {
+    if current <= 0 {
+        return 0;
+    }
+    if crossfade_duration_fits(assets, left, right, incoming_after, current) {
+        return current;
+    }
+    let mut low = 0;
+    let mut high = current;
+    while low < high {
+        let mid = low + (high - low + 1) / 2;
+        if crossfade_duration_fits(assets, left, right, incoming_after, mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+fn repair_track_crossfades(project: &mut Project, track_index: usize) {
+    let Project {
+        assets, timeline, ..
+    } = project;
+    let Some(track) = timeline.tracks.get_mut(track_index).map(Arc::make_mut) else {
+        return;
+    };
+    if track.kind != TrackKind::Audio {
+        for clip in &mut track.clips {
+            clear_crossfade(clip);
+        }
+        return;
+    }
+    for index in 0..track.clips.len() {
+        let Some(current_duration) = track.clips[index]
+            .audio
+            .crossfade_out
+            .as_ref()
+            .map(|transition| transition.duration_us)
+        else {
+            continue;
+        };
+        let left = Arc::clone(&track.clips[index]);
+        let Some(right) = track.clips.get(index + 1).map(Arc::clone) else {
+            clear_crossfade(&mut track.clips[index]);
+            continue;
+        };
+        let target_matches = left
+            .audio
+            .crossfade_out
+            .as_ref()
+            .is_some_and(|transition| transition.next_clip_id == right.id);
+        if !target_matches || left.timeline_end() != right.timeline_start {
+            clear_crossfade(&mut track.clips[index]);
+            continue;
+        }
+        let incoming_after = if index > 0 {
+            let previous = &track.clips[index - 1];
+            if previous.timeline_end() == left.timeline_start {
+                previous
+                    .audio
+                    .crossfade_out
+                    .as_ref()
+                    .filter(|transition| transition.next_clip_id == left.id)
+                    .map_or(0, |transition| transition.lengths().1)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let max_duration =
+            max_fitting_crossfade(assets, &left, &right, incoming_after, current_duration);
+        if max_duration <= 0 {
+            clear_crossfade(&mut track.clips[index]);
+        } else if max_duration < current_duration
+            && let Some(transition) = Arc::make_mut(&mut track.clips[index])
+                .audio
+                .crossfade_out
+                .as_mut()
+        {
+            transition.duration_us = max_duration;
+        }
+    }
 }
 
 fn insert_clip_sorted(track: &mut Track, clip: Arc<Clip>) {
@@ -273,6 +408,7 @@ pub(super) fn apply_split_clip(
 
     let mut left = (*original).clone();
     left.duration = cut;
+    left.audio.crossfade_out = None;
     trim_clip_animations_end(&mut left, cut);
     if let Some(text) = &mut left.text {
         let had_words = !text.words.is_empty();
@@ -309,6 +445,7 @@ pub(super) fn apply_split_clip(
         *slot = Arc::new(left);
     }
     insert_clip_sorted(track, Arc::new(right));
+    repair_track_crossfades(project, track_index);
     Ok(())
 }
 
@@ -405,6 +542,7 @@ pub(super) fn apply_trim_clip(
     }
     track.clips.remove(clip_index);
     insert_clip_sorted(track, Arc::new(trimmed));
+    repair_track_crossfades(project, track_index);
     Ok(())
 }
 
@@ -433,6 +571,10 @@ pub(super) fn apply_move_clip(
         .track_mut(target_track_index)
         .ok_or_else(|| CoreError::UnknownTrack(target_track_id.clone()))?;
     insert_clip_sorted(target_track, clip);
+    repair_track_crossfades(project, source_track_index);
+    if target_track_index != source_track_index {
+        repair_track_crossfades(project, target_track_index);
+    }
     Ok(())
 }
 

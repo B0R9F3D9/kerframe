@@ -4,6 +4,7 @@
 
 mod clock;
 mod device_render;
+mod fade;
 mod mixer;
 #[cfg(feature = "playback")]
 mod playback;

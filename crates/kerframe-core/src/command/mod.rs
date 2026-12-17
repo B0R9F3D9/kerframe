@@ -12,7 +12,8 @@ use crate::error::CoreError;
 use crate::geometry::{BlendMode, Crop, LayerParam, Rgba, Vec2};
 use crate::ids::{AssetId, ClipId, EffectId, TrackId};
 use crate::model::{
-    Asset, AssetMetadata, AudioChannelMode, CanvasSettings, Clip, ProjectMetadata, TextClipData,
+    Asset, AssetMetadata, AudioChannelMode, AudioCrossfade, CanvasSettings, Clip, ProjectMetadata,
+    TextClipData,
 };
 use crate::time::TimeUs;
 
@@ -166,6 +167,14 @@ pub enum PropertyChange {
         clip_id: ClipId,
         value: AudioChannelMode,
     },
+    AudioMicroFade {
+        clip_id: ClipId,
+        duration_us: TimeUs,
+    },
+    AudioCrossfade {
+        clip_id: ClipId,
+        value: Option<AudioCrossfade>,
+    },
     TextClip {
         clip_id: ClipId,
         value: TextClipData,
@@ -214,6 +223,8 @@ impl PropertyChange {
             | Self::AudioFade { clip_id, .. }
             | Self::AudioStreamIndex { clip_id, .. }
             | Self::AudioChannelMode { clip_id, .. }
+            | Self::AudioMicroFade { clip_id, .. }
+            | Self::AudioCrossfade { clip_id, .. }
             | Self::TextClip { clip_id, .. } => Some(clip_id),
         }
     }

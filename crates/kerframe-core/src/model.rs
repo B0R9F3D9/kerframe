@@ -609,6 +609,54 @@ pub enum AudioChannelMode {
     RightOnly,
 }
 
+/// Shape of the overlap between two touching audio clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossfadeCurve {
+    #[default]
+    EqualPower,
+    Linear,
+    Exponential,
+}
+
+/// An outgoing transition to the next clip on the same audio track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioCrossfade {
+    pub next_clip_id: ClipId,
+    pub duration_us: TimeUs,
+    #[serde(default)]
+    pub curve: CrossfadeCurve,
+}
+
+impl AudioCrossfade {
+    /// Timeline lengths around the edit point: the incoming clip's head handle
+    /// before the cut (`ceil(D/2)`) and the outgoing clip's tail handle after
+    /// the cut (`floor(D/2)`).
+    #[must_use]
+    pub fn lengths(&self) -> (TimeUs, TimeUs) {
+        Self::lengths_for(self.duration_us)
+    }
+
+    /// Splits a positive crossfade duration into head and tail handle lengths.
+    #[must_use]
+    pub fn lengths_for(duration_us: TimeUs) -> (TimeUs, TimeUs) {
+        let after = duration_us / 2;
+        (duration_us - after, after)
+    }
+}
+
+const fn default_micro_fade_us() -> TimeUs {
+    5_000
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes a field reference to the skip predicate"
+)]
+fn is_default_micro_fade_us(value: &TimeUs) -> bool {
+    *value == default_micro_fade_us()
+}
+
 /// Per-clip audio parameters. Only relevant for clips on `Audio` tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioParams {
@@ -624,6 +672,13 @@ pub struct AudioParams {
     pub stream_index: u32,
     #[serde(default)]
     pub channel_mode: AudioChannelMode,
+    #[serde(
+        default = "default_micro_fade_us",
+        skip_serializing_if = "is_default_micro_fade_us"
+    )]
+    pub micro_fade_us: TimeUs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossfade_out: Option<AudioCrossfade>,
 }
 
 fn default_volume() -> Animated<f32> {
@@ -639,6 +694,8 @@ impl Default for AudioParams {
             fade_out_us: 0,
             stream_index: 0,
             channel_mode: AudioChannelMode::default(),
+            micro_fade_us: default_micro_fade_us(),
+            crossfade_out: None,
         }
     }
 }
@@ -649,6 +706,20 @@ impl AudioParams {
             finite_in_range(*value, 0.0, 16.0, "audio volume")
         })?;
         finite_in_range(self.pan, -1.0, 1.0, "audio pan")?;
+        if self.micro_fade_us != 0 && !(5_000..=20_000).contains(&self.micro_fade_us) {
+            return Err(CoreError::validation(
+                "automatic audio fade must be zero or between 5 and 20 ms",
+            ));
+        }
+        if self
+            .crossfade_out
+            .as_ref()
+            .is_some_and(|transition| transition.duration_us <= 0)
+        {
+            return Err(CoreError::validation(
+                "audio crossfade duration must be positive",
+            ));
+        }
         if self.fade_in_us < 0 || self.fade_out_us < 0 {
             return Err(CoreError::validation(
                 "audio fade_in_us and fade_out_us must be non-negative",
@@ -841,6 +912,56 @@ impl Project {
             self.validate_clip(track.kind, clip)?;
         }
         validate_track_sequence(track)?;
+        self.validate_audio_crossfades(track)
+    }
+
+    fn validate_audio_crossfades(&self, track: &Track) -> Result<(), CoreError> {
+        let mut previous_handle = 0;
+        for (index, left) in track.clips.iter().enumerate() {
+            let Some(transition) = &left.audio.crossfade_out else {
+                previous_handle = 0;
+                continue;
+            };
+            let Some(right) = track.clips.get(index + 1) else {
+                return Err(CoreError::validation("audio crossfade has no next clip"));
+            };
+            if track.kind != TrackKind::Audio
+                || right.id != transition.next_clip_id
+                || left.timeline_end() != right.timeline_start
+            {
+                return Err(CoreError::validation(
+                    "audio crossfade needs touching adjacent clips on one audio track",
+                ));
+            }
+            let (before, after) = transition.lengths();
+            if before.saturating_add(previous_handle) > left.duration || after > right.duration {
+                return Err(CoreError::validation(
+                    "audio crossfades overlap or exceed clip durations",
+                ));
+            }
+            previous_handle = after;
+            let source_end = left
+                .duration
+                .checked_add(after)
+                .and_then(|duration| scale_time_us(duration, left.speed))
+                .and_then(|consumed| left.source_in.checked_add(consumed));
+            let handle_start = scale_time_us(before, right.speed)
+                .and_then(|consumed| right.source_in.checked_sub(consumed));
+            let source_len = left
+                .asset_id
+                .as_ref()
+                .and_then(|id| self.find_asset(id))
+                .map(|asset| asset.metadata.duration_us);
+            if source_end
+                .zip(source_len)
+                .is_none_or(|(end, len)| end > len)
+                || handle_start.is_none_or(|start| start < 0)
+            {
+                return Err(CoreError::validation(
+                    "audio crossfade requires source samples on both sides of the edit",
+                ));
+            }
+        }
         Ok(())
     }
 

@@ -219,7 +219,9 @@ fn adjacent_aac_windows_retain_codec_history_and_do_not_seek()
     let mut project = Project::new(CanvasSettings::default());
     project.assets.insert(id.clone(), Arc::new(asset));
     let mut track = Track::new(TrackId::from("audio"), TrackKind::Audio, "AAC");
-    track.push_clip(Clip::new_media(ClipId::from("tone"), id, 0, 0, 3_400_000));
+    let mut clip = Clip::new_media(ClipId::from("tone"), id, 0, 0, 3_400_000);
+    clip.audio.micro_fade_us = 0;
+    track.push_clip(clip);
     project.timeline.tracks.push(Arc::new(track));
     let mut mixer = OfflineMixer::new(&project, MediaAudioSource::new(Some(directory)))?;
     let mixed = mixer.next_block(200_000)?;
@@ -307,13 +309,15 @@ fn staggered_lanes_keep_separate_readers_for_the_same_aac_stream()
     project.assets.insert(asset_id.clone(), Arc::new(asset));
     for (name, source_in) in [("a", 0), ("b", 1_000_000)] {
         let mut track = Track::new(TrackId::from(name), TrackKind::Audio, name);
-        track.push_clip(Clip::new_media(
+        let mut clip = Clip::new_media(
             ClipId::from(name),
             asset_id.clone(),
             0,
             source_in,
             3_000_000,
-        ));
+        );
+        clip.audio.micro_fade_us = 0;
+        track.push_clip(clip);
         project.timeline.tracks.push(Arc::new(track));
     }
     let pcm =
@@ -344,6 +348,7 @@ fn delayed_aac_has_a_full_silent_first_window_and_plays_after_its_start()
     let mut track = Track::new(TrackId::from("delayed"), TrackKind::Audio, "Delayed audio");
     let mut clip = Clip::new_media(ClipId::from("delayed"), source, 0, 0, 2_000_000);
     clip.audio.stream_index = 1;
+    clip.audio.micro_fade_us = 0;
     track.push_clip(clip);
     project.timeline.tracks.push(Arc::new(track));
     let pcm =
