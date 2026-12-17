@@ -2,7 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+mod clock;
+mod device_render;
 mod mixer;
+#[cfg(feature = "playback")]
+mod playback;
+mod project_source;
+mod realtime;
 mod resample;
 mod source;
 
@@ -11,8 +17,14 @@ use std::collections::TryReserveError;
 use kerframe_core::{AssetId, ClipId, CoreError};
 use thiserror::Error;
 
+pub use clock::{ClockSeqlock, ClockState, ShuttleRate};
+pub use device_render::{DeviceRenderer, PlaybackSource};
 pub use kerframe_core::AudioChunk;
 pub use mixer::{OfflineMixer, PcmBlock};
+#[cfg(feature = "playback")]
+pub use playback::{DevicePlayback, PlaybackCommand, PlaybackError, PlaybackEvent};
+pub use project_source::ProjectPcmSource;
+pub use realtime::{AudioDeviceReader, AudioDeviceWriter, DeviceTiming, device_audio_ring};
 pub use source::AudioSourceProvider;
 
 #[derive(Debug, Error)]

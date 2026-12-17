@@ -69,7 +69,6 @@ impl<'project, P: AudioSourceProvider> OfflineMixer<'project, P> {
         range: Option<(TimeUs, TimeUs)>,
     ) -> Result<Self, AudioError> {
         project.validate()?;
-        let sample_rate = project.canvas.sample_rate;
         let end_us = project
             .timeline
             .tracks
@@ -82,8 +81,37 @@ impl<'project, P: AudioSourceProvider> OfflineMixer<'project, P> {
         if range_start < 0 || range_start > range_end {
             return Err(AudioError::InvalidRange);
         }
-        let position = us_to_sample(range_start, sample_rate);
-        let end_frame = us_to_sample(range_end, sample_rate);
+        let rate = project.canvas.sample_rate;
+        Self::build(
+            project,
+            provider,
+            us_to_sample(range_start, rate),
+            us_to_sample(range_end, rate),
+        )
+    }
+
+    /// Absolute half-open project sample interval, without a microsecond
+    /// conversion round-trip for transport or export readers.
+    pub fn with_frame_range(
+        project: &'project Project,
+        provider: P,
+        position: i64,
+        end_frame: i64,
+    ) -> Result<Self, AudioError> {
+        if position < 0 || end_frame < position {
+            return Err(AudioError::InvalidRange);
+        }
+        project.validate()?;
+        Self::build(project, provider, position, end_frame)
+    }
+
+    fn build(
+        project: &'project Project,
+        provider: P,
+        position: i64,
+        end_frame: i64,
+    ) -> Result<Self, AudioError> {
+        let sample_rate = project.canvas.sample_rate;
         let audio_tracks = project
             .timeline
             .tracks

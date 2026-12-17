@@ -34,6 +34,8 @@ directories = "6"
 
 # Offline audio resampling
 rubato = "5.1.1"
+cpal = "0.18.2"
+rtrb = "0.4.1"
 
 # Render — wgpu version is locked to iced_wgpu 0.14 (wgpu ^27.0).
 wgpu = { version = "27.0", default-features = false, features = ["std", "dx12", "metal", "gles", "vulkan", "wgsl"] }

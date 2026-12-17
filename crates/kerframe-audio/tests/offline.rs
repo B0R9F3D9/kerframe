@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use kerframe_audio::{AudioChunk, AudioError, AudioSourceProvider, OfflineMixer};
+use kerframe_audio::{
+    AudioChunk, AudioError, AudioSourceProvider, OfflineMixer, PlaybackSource, ProjectPcmSource,
+};
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode,
     AudioStreamInfo, CanvasSettings, Clip, ClipId, EditCommand, EditSource, Interpolation,
@@ -845,6 +847,65 @@ fn strong_fft_downsampling_rejects_the_out_of_band_tone() -> TestResult {
             "frame {offset}: {value} vs {expected}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn project_pcm_source_reads_across_windows_and_zero_fills_beyond_tail() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "ramp",
+        AssetKind::Audio,
+        48_000,
+        30_000,
+        2,
+        |ch, index| {
+            let sign = if ch == 0 { 1.0 } else { -1.0 };
+            sign * (index % 1_000) as f32 / 1_000.0
+        },
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [new_clip("clip", &asset, 0, 0, 600_000)],
+    )));
+    let whole = read_pcm(&project, &sources, BLOCKS)?;
+    let mut source = ProjectPcmSource::new(Arc::new(project), sources)?;
+    let total = source.total_frames();
+    assert_eq!(total, 28_800);
+
+    let mut read = [Vec::new(), Vec::new()];
+    let mut position = 0;
+    let mut block = 0;
+    while position < total {
+        let size = [17usize, 1_024, 2_500][block % 3];
+        block += 1;
+        let mut left = vec![0.0; size];
+        let mut right = vec![0.0; size];
+        let count = source.read_frames(position, &mut left, &mut right)?;
+        assert!(count > 0);
+        read[0].extend_from_slice(&left[..count]);
+        read[1].extend_from_slice(&right[..count]);
+        position += i64::try_from(count)?;
+    }
+    assert_eq!(read[0], whole[0]);
+    assert_eq!(read[1], whole[1]);
+
+    let mut left = vec![0.0; 32];
+    let mut right = vec![0.0; 32];
+    let start = 11_990;
+    assert_eq!(source.read_frames(start, &mut left, &mut right)?, 32);
+    let start_index = usize::try_from(start)?;
+    assert_eq!(left, whole[0][start_index..start_index + 32]);
+    assert_eq!(right, whole[1][start_index..start_index + 32]);
+
+    let mut left = [7.0; 4];
+    let mut right = [7.0; 4];
+    assert_eq!(source.read_frames(total + 10, &mut left, &mut right)?, 0);
+    assert_eq!(left, [0.0; 4]);
+    assert_eq!(right, [0.0; 4]);
     Ok(())
 }
 

@@ -50,8 +50,42 @@ impl VoiceResampler {
                 target_rate,
             });
         }
+        Self::new_ratio(source_rate, target_rate, channels)
+    }
+
+    pub(crate) fn new_scaled(
+        source_rate: u32,
+        target_rate: u32,
+        speed_num: u32,
+        speed_den: u32,
+        channels: usize,
+    ) -> Result<Self, AudioError> {
+        if !(MIN_RATE..=MAX_RATE).contains(&source_rate)
+            || !(MIN_RATE..=MAX_RATE).contains(&target_rate)
+        {
+            return Err(AudioError::ResampleRates {
+                source_rate,
+                target_rate,
+            });
+        }
+        let source = u64::from(source_rate) * u64::from(speed_num);
+        let target = u64::from(target_rate) * u64::from(speed_den);
+        let slower = source.min(target);
+        if slower == 0 || source.max(target) > slower * MAX_RATE_RATIO {
+            return Err(AudioError::ResampleRates {
+                source_rate,
+                target_rate,
+            });
+        }
+        let gcd = gcd64(source, target);
+        let source = u32::try_from(source / gcd).map_err(|_| AudioError::SizeOverflow)?;
+        let target = u32::try_from(target / gcd).map_err(|_| AudioError::SizeOverflow)?;
+        Self::new_ratio(source, target, channels)
+    }
+
+    fn new_ratio(source_rate: u32, target_rate: u32, channels: usize) -> Result<Self, AudioError> {
         let divisor = gcd(source_rate, target_rate);
-        let plan = if faster / divisor <= MAX_FFT_PERIOD {
+        let plan = if source_rate.max(target_rate) / divisor <= MAX_FFT_PERIOD {
             Plan::Fft(Box::new(FftPlan::new(
                 source_rate,
                 target_rate,
@@ -338,6 +372,13 @@ fn gcd(mut left: u32, mut right: u32) -> u32 {
     left
 }
 
+fn gcd64(mut left: u64, mut right: u64) -> u64 {
+    while right != 0 {
+        (left, right) = (right, left % right);
+    }
+    left
+}
+
 #[cfg(test)]
 mod tests {
     use super::VoiceResampler;
@@ -352,6 +393,24 @@ mod tests {
                 target_rate: 48_000
             })
         ));
+    }
+
+    #[test]
+    fn scaled_rates_reduce_before_conversion() -> Result<(), AudioError> {
+        let mut plan = VoiceResampler::new_scaled(48_000, 48_000, 8_192, 1_024, 2)?;
+        let (left, right) = plan.read_planar(16, |_, planes, frames| {
+            planes[0][..frames].fill(0.25);
+            planes[1][..frames].fill(0.25);
+            Ok(())
+        })?;
+        assert_eq!(left.len(), 16);
+        assert!(left.iter().all(|sample| sample.is_finite()));
+        assert_eq!(right.len(), 16);
+        assert!(matches!(
+            VoiceResampler::new_scaled(48_000, 48_000, u32::MAX, 1, 2),
+            Err(AudioError::ResampleRates { .. })
+        ));
+        Ok(())
     }
 
     #[test]

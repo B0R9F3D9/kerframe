@@ -1,0 +1,321 @@
+//! Device-frame timeline mapping and a lock-free, single-writer clock snapshot.
+
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
+
+use kerframe_core::TimeUs;
+
+const MICROS_PER_SEC: i128 = 1_000_000;
+pub(crate) const NANOS_PER_SEC: i128 = 1_000_000_000;
+
+/// Signed mapping from playback time to timeline time. Zero is paused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShuttleRate {
+    numerator: i32,
+    denominator: u32,
+}
+
+impl ShuttleRate {
+    pub const NORMAL: Self = Self {
+        numerator: 1,
+        denominator: 1,
+    };
+    pub const PAUSED: Self = Self {
+        numerator: 0,
+        denominator: 1,
+    };
+
+    /// Rates are restricted to the range supported by interactive shuttle.
+    /// Fractions are reduced so equal rates compare equal.
+    #[must_use]
+    pub const fn new(numerator: i32, denominator: u32) -> Option<Self> {
+        if denominator == 0
+            || denominator > 1024
+            || numerator.unsigned_abs() > 8 * denominator
+            || (numerator != 0 && numerator.unsigned_abs() * 8 < denominator)
+        {
+            None
+        } else if numerator == 0 {
+            Some(Self::PAUSED)
+        } else {
+            let mut left = numerator.unsigned_abs();
+            let mut right = denominator;
+            while right != 0 {
+                let rest = left % right;
+                left = right;
+                right = rest;
+            }
+            Some(Self {
+                numerator: numerator / left as i32,
+                denominator: denominator / left,
+            })
+        }
+    }
+
+    #[must_use]
+    pub const fn numerator(self) -> i32 {
+        self.numerator
+    }
+
+    #[must_use]
+    pub const fn denominator(self) -> u32 {
+        self.denominator
+    }
+}
+
+/// One publication at a device-buffer boundary. Only queued media frames count
+/// toward the clock; underrun silence is not advance on the timeline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClockState {
+    pub anchor_timeline_us: TimeUs,
+    pub anchor_samples: u64,
+    pub played_samples: u64,
+    /// Lower bound for `heard_since_anchor` within the current anchor.
+    pub heard_floor_samples: u64,
+    pub callback_monotonic_ns: u64,
+    pub output_latency_samples: u64,
+    pub device_rate: u32,
+    pub speed: ShuttleRate,
+    /// Interpolation horizon. Includes output latency so the audible position
+    /// can drain to the last delivered frame while the device plays silence.
+    pub callback_period_ns: u64,
+}
+
+impl ClockState {
+    pub const STOPPED: Self = Self {
+        anchor_timeline_us: 0,
+        anchor_samples: 0,
+        played_samples: 0,
+        heard_floor_samples: 0,
+        callback_monotonic_ns: 0,
+        output_latency_samples: 0,
+        device_rate: 0,
+        speed: ShuttleRate::PAUSED,
+        callback_period_ns: 0,
+    };
+
+    pub(crate) fn heard_since_anchor_samples(self, now_ns: u64) -> i128 {
+        if self.device_rate == 0 || self.speed.numerator == 0 {
+            return 0;
+        }
+        let delta_ns = now_ns
+            .saturating_sub(self.callback_monotonic_ns)
+            .min(self.callback_period_ns);
+        let sample_rate = i128::from(self.device_rate);
+        let estimated =
+            i128::from(self.played_samples) + i128::from(delta_ns) * sample_rate / NANOS_PER_SEC;
+        (estimated - i128::from(self.output_latency_samples) - i128::from(self.anchor_samples))
+            .max(i128::from(self.heard_floor_samples))
+    }
+
+    /// Audible timeline position on the same monotonic timebase as the callback.
+    #[must_use]
+    pub fn playhead_us(self, now_ns: u64) -> TimeUs {
+        if self.device_rate == 0 || self.speed.numerator == 0 {
+            return self.anchor_timeline_us.max(0);
+        }
+        let sample_rate = i128::from(self.device_rate);
+        let heard_since_anchor = self.heard_since_anchor_samples(now_ns);
+        let delta_us = heard_since_anchor * MICROS_PER_SEC * i128::from(self.speed.numerator)
+            / (sample_rate * i128::from(self.speed.denominator));
+        (i128::from(self.anchor_timeline_us) + delta_us).clamp(0, i128::from(TimeUs::MAX)) as TimeUs
+    }
+}
+
+/// A seqlock with atomic fields so contested reads remain defined in Rust.
+/// Only the running callback publishes while the stream exists; dropping the
+/// stream returns ownership to the transport thread before it publishes again.
+pub struct ClockSeqlock {
+    sequence: AtomicU64,
+    anchor_timeline_us: AtomicI64,
+    anchor_samples: AtomicU64,
+    played_samples: AtomicU64,
+    callback_monotonic_ns: AtomicU64,
+    output_latency_samples: AtomicU64,
+    device_rate: AtomicU32,
+    speed_num: AtomicI32,
+    speed_den: AtomicU32,
+    callback_period_ns: AtomicU64,
+    heard_floor_samples: AtomicU64,
+    anchor_generation: AtomicU64,
+}
+
+impl ClockSeqlock {
+    #[must_use]
+    pub const fn new(state: ClockState) -> Self {
+        Self {
+            sequence: AtomicU64::new(0),
+            anchor_timeline_us: AtomicI64::new(state.anchor_timeline_us),
+            anchor_samples: AtomicU64::new(state.anchor_samples),
+            played_samples: AtomicU64::new(state.played_samples),
+            callback_monotonic_ns: AtomicU64::new(state.callback_monotonic_ns),
+            output_latency_samples: AtomicU64::new(state.output_latency_samples),
+            device_rate: AtomicU32::new(state.device_rate),
+            speed_num: AtomicI32::new(state.speed.numerator),
+            speed_den: AtomicU32::new(state.speed.denominator),
+            callback_period_ns: AtomicU64::new(state.callback_period_ns),
+            heard_floor_samples: AtomicU64::new(state.heard_floor_samples),
+            anchor_generation: AtomicU64::new(0),
+        }
+    }
+
+    /// The caller can retain its previous snapshot if a callback is publishing.
+    #[must_use]
+    pub fn try_snapshot(&self) -> Option<ClockState> {
+        let before = self.sequence.load(Ordering::Acquire);
+        if before & 1 != 0 {
+            return None;
+        }
+        let state = ClockState {
+            anchor_timeline_us: self.anchor_timeline_us.load(Ordering::Relaxed),
+            anchor_samples: self.anchor_samples.load(Ordering::Relaxed),
+            played_samples: self.played_samples.load(Ordering::Relaxed),
+            heard_floor_samples: self.heard_floor_samples.load(Ordering::Relaxed),
+            callback_monotonic_ns: self.callback_monotonic_ns.load(Ordering::Relaxed),
+            output_latency_samples: self.output_latency_samples.load(Ordering::Relaxed),
+            device_rate: self.device_rate.load(Ordering::Relaxed),
+            speed: ShuttleRate {
+                numerator: self.speed_num.load(Ordering::Relaxed),
+                denominator: self.speed_den.load(Ordering::Relaxed),
+            },
+            callback_period_ns: self.callback_period_ns.load(Ordering::Relaxed),
+        };
+        fence(Ordering::Acquire);
+        (before == self.sequence.load(Ordering::Relaxed)).then_some(state)
+    }
+
+    /// Retries until a publication is not in progress.
+    #[must_use]
+    pub fn snapshot(&self) -> ClockState {
+        loop {
+            if let Some(state) = self.try_snapshot() {
+                return state;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Anchor generation currently published by the device callback.
+    #[must_use]
+    pub(crate) fn try_anchor_generation(&self) -> Option<u64> {
+        let before = self.sequence.load(Ordering::Acquire);
+        if before & 1 != 0 {
+            return None;
+        }
+        let generation = self.anchor_generation.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        (before == self.sequence.load(Ordering::Relaxed)).then_some(generation)
+    }
+
+    pub(crate) fn publish(&self, state: ClockState) {
+        self.publish_with_generation(state, 0);
+    }
+
+    pub(crate) fn publish_with_generation(&self, state: ClockState, generation: u64) {
+        // These are a handful of operations per callback, never per sample.
+        self.sequence.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.anchor_timeline_us
+            .store(state.anchor_timeline_us, Ordering::Relaxed);
+        self.anchor_samples
+            .store(state.anchor_samples, Ordering::Relaxed);
+        self.played_samples
+            .store(state.played_samples, Ordering::Relaxed);
+        self.heard_floor_samples
+            .store(state.heard_floor_samples, Ordering::Relaxed);
+        self.callback_monotonic_ns
+            .store(state.callback_monotonic_ns, Ordering::Relaxed);
+        self.output_latency_samples
+            .store(state.output_latency_samples, Ordering::Relaxed);
+        self.device_rate.store(state.device_rate, Ordering::Relaxed);
+        self.speed_num
+            .store(state.speed.numerator, Ordering::Relaxed);
+        self.speed_den
+            .store(state.speed.denominator, Ordering::Relaxed);
+        self.callback_period_ns
+            .store(state.callback_period_ns, Ordering::Relaxed);
+        self.anchor_generation.store(generation, Ordering::Relaxed);
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClockSeqlock, ClockState, ShuttleRate};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    #[test]
+    fn audible_position_clamps_interpolation_subtracts_latency_and_reverses()
+    -> Result<(), &'static str> {
+        let reverse = ShuttleRate::new(-2, 1).ok_or("reverse")?;
+        let mut state = ClockState {
+            anchor_timeline_us: 8_000_000,
+            anchor_samples: 24_000,
+            played_samples: 72_000,
+            heard_floor_samples: 0,
+            callback_monotonic_ns: 2_000_000_000,
+            output_latency_samples: 480,
+            device_rate: 48_000,
+            speed: reverse,
+            callback_period_ns: 20_000_000,
+        };
+        assert_eq!(state.playhead_us(1_000_000_000), 6_020_000);
+        assert_eq!(state.playhead_us(2_010_000_000), 6_000_000);
+        assert_eq!(state.playhead_us(3_000_000_000), 5_980_000);
+        state.played_samples = state.anchor_samples;
+        assert_eq!(state.playhead_us(2_000_000_000), 8_000_000);
+        state.speed = ShuttleRate::PAUSED;
+        assert_eq!(state.playhead_us(u64::MAX), 8_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn shuttle_rates_reduce_fractions_and_reject_out_of_range_values() {
+        assert_eq!(ShuttleRate::new(2, 2), Some(ShuttleRate::NORMAL));
+        assert_eq!(
+            ShuttleRate::new(-4, 2),
+            ShuttleRate::new(-2, 1),
+            "equal fractions reduce to equal values"
+        );
+        assert_eq!(ShuttleRate::new(0, 8), Some(ShuttleRate::PAUSED));
+        assert_eq!(ShuttleRate::new(1, 0), None);
+        assert_eq!(ShuttleRate::new(9, 1), None);
+        assert_eq!(ShuttleRate::new(1, 9), None);
+    }
+
+    #[test]
+    fn anchor_generation_tracks_device_publications_and_resets_while_paused() {
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        clock.publish_with_generation(ClockState::STOPPED, 3);
+        assert_eq!(clock.try_anchor_generation(), Some(3));
+        clock.publish(ClockState::STOPPED);
+        assert_eq!(clock.try_anchor_generation(), Some(0));
+    }
+
+    #[test]
+    fn no_mixed_payload_is_observable_across_callback_publications() {
+        let snapshot = |tag: u64| ClockState {
+            played_samples: tag,
+            anchor_samples: tag / 2,
+            anchor_timeline_us: tag as i64,
+            callback_monotonic_ns: tag * 100,
+            ..ClockState::STOPPED
+        };
+        let clock = ClockSeqlock::new(snapshot(0));
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for tag in 1..50_000 {
+                    clock.publish(snapshot(tag));
+                }
+                done.store(true, Ordering::Release);
+            });
+            while !done.load(Ordering::Acquire) {
+                if let Some(state) = clock.try_snapshot() {
+                    assert_eq!(state, snapshot(state.played_samples));
+                }
+            }
+        });
+        assert_eq!(clock.try_snapshot(), Some(snapshot(49_999)));
+    }
+}

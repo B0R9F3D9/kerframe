@@ -22,6 +22,19 @@ pub trait AudioSourceProvider {
     ) -> Result<AudioChunk, AudioError>;
 }
 
+impl<P: AudioSourceProvider + ?Sized> AudioSourceProvider for &mut P {
+    fn decode(
+        &mut self,
+        lane: &TrackId,
+        asset: &Asset,
+        stream_index: u32,
+        source_in_us: TimeUs,
+        duration_us: TimeUs,
+    ) -> Result<AudioChunk, AudioError> {
+        (**self).decode(lane, asset, stream_index, source_in_us, duration_us)
+    }
+}
+
 struct SourceWindow<'project> {
     lane: &'project TrackId,
     subject: Option<(&'project Asset, u32)>,
