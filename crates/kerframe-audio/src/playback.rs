@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use crate::{
     AudioDeviceReader, AudioDeviceWriter, AudioError, ClockSeqlock, ClockState, DeviceRenderer,
-    DeviceTiming, PlaybackSource, ShuttleRate, device_audio_ring,
+    DeviceTiming, LoudnessMeter, LoudnessReading, PlaybackSource, ShuttleRate, device_audio_ring,
 };
 
 const BLOCK: usize = 1024;
@@ -73,6 +73,7 @@ pub struct DevicePlayback {
     commands: Option<SyncSender<PlaybackCommand>>,
     events: Receiver<PlaybackEvent>,
     shutdown: Arc<AtomicBool>,
+    loudness: Arc<Mutex<LoudnessReading>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -102,12 +103,20 @@ impl DevicePlayback {
         let (event_tx, events) = mpsc::sync_channel(16);
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
+        let loudness = Arc::new(Mutex::new(LoudnessReading::default()));
+        let shared_meter = Arc::clone(&loudness);
         let worker = thread::Builder::new()
             .name("kerframe-audio-out".to_owned())
             .spawn(move || {
                 let _lease = lease;
                 let result = match source() {
-                    Ok(mut source) => run(&mut source, &command_rx, &event_tx, &worker_shutdown),
+                    Ok(mut source) => run(
+                        &mut source,
+                        &command_rx,
+                        &event_tx,
+                        &worker_shutdown,
+                        &shared_meter,
+                    ),
                     Err(error) => {
                         publish_paused(0);
                         Err(PlaybackError::from(error))
@@ -121,6 +130,7 @@ impl DevicePlayback {
             commands: Some(commands),
             events,
             shutdown,
+            loudness,
             worker: Some(worker),
         })
     }
@@ -139,6 +149,12 @@ impl DevicePlayback {
     #[must_use]
     pub fn try_event(&self) -> Option<PlaybackEvent> {
         self.events.try_recv().ok()
+    }
+
+    /// Last worker-side EBU R128 reading. The CPAL callback never locks or meters.
+    #[must_use]
+    pub fn try_loudness(&self) -> Option<LoudnessReading> {
+        self.loudness.try_lock().ok().map(|value| *value)
     }
 
     #[must_use]
@@ -179,6 +195,12 @@ struct Drain {
     generation: u64,
 }
 
+fn reset_loudness(loudness: &Mutex<LoudnessReading>) {
+    if let Ok(mut snapshot) = loudness.try_lock() {
+        *snapshot = LoudnessReading::default();
+    }
+}
+
 fn refresh_awaiting(awaiting: &mut Option<u64>) {
     let Some(generation) = *awaiting else {
         return;
@@ -202,10 +224,13 @@ fn run(
     commands: &Receiver<PlaybackCommand>,
     events: &SyncSender<PlaybackEvent>,
     shutdown: &AtomicBool,
+    loudness: &Mutex<LoudnessReading>,
 ) -> Result<(), PlaybackError> {
     let host = cpal::default_host();
     let mut outlet: Option<Outlet> = None;
     let mut renderer: Option<DeviceRenderer> = None;
+    let mut meter: Option<LoudnessMeter> = None;
+    let mut meter_due = Instant::now();
     let mut inbox: Option<PlaybackCommand> = None;
     let mut pending: Option<TimeUs> = None;
     let mut awaiting: Option<u64> = None;
@@ -271,6 +296,8 @@ fn run(
                 PlaybackCommand::Pause => {
                     outlet = None;
                     renderer = None;
+                    meter = None;
+                    reset_loudness(loudness);
                     draining = None;
                     let position = paused_position(pending, &mut awaiting, retired);
                     pending = None;
@@ -293,6 +320,8 @@ fn run(
                     awaiting_notice = false;
                     if rate == ShuttleRate::PAUSED {
                         outlet = None;
+                        meter = None;
+                        reset_loudness(loudness);
                         pending = None;
                         publish_paused(retired);
                     } else {
@@ -385,6 +414,15 @@ fn run(
                         if output.writer.try_set_anchor(position, speed) {
                             let generation = output.writer.generation();
                             renderer = Some(new_renderer);
+                            meter = match LoudnessMeter::new(output.rate) {
+                                Ok(new_meter) => Some(new_meter),
+                                Err(error) => {
+                                    tracing::warn!(%error, "playback loudness meter disabled");
+                                    None
+                                }
+                            };
+                            reset_loudness(loudness);
+                            meter_due = now;
                             anchor_us = position;
                             active_generation = generation;
                             rendered_frames = 0;
@@ -458,6 +496,30 @@ fn run(
             }
             let written = output.writer.push_planar(&left[..count], &right[..count]);
             debug_assert_eq!(written, count, "reader only frees space");
+            let mut meter_error = false;
+            if let Some(active_meter) = &mut meter {
+                if let Err(error) = active_meter.push(&left[..written], &right[..written]) {
+                    tracing::warn!(%error, "playback loudness meter disabled");
+                    meter_error = true;
+                } else if now >= meter_due {
+                    match active_meter.reading() {
+                        Ok(reading) => {
+                            if let Ok(mut snapshot) = loudness.try_lock() {
+                                *snapshot = reading;
+                            }
+                            meter_due = now + Duration::from_millis(100);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "playback loudness meter disabled");
+                            meter_error = true;
+                        }
+                    }
+                }
+            }
+            if meter_error {
+                meter = None;
+                reset_loudness(loudness);
+            }
             rendered_frames = rendered_frames.saturating_add(written as i64);
         }
         if let Some(error) = render_error {

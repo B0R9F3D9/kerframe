@@ -20,3 +20,8 @@ rubato.workspace = true
 rtrb.workspace = true
 cpal = { workspace = true, optional = true }
 thiserror.workspace = true
+audio-stretch.workspace = true
+ebur128.workspace = true
+rayon.workspace = true
+tempfile.workspace = true
+tracing.workspace = true

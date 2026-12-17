@@ -11,6 +11,26 @@ pub(super) fn apply_set_property(
     change: &PropertyChange,
 ) -> Result<(), CoreError> {
     match change {
+        PropertyChange::TrackAudioEffects { track_id, value } => {
+            let index = locate_track(project, track_id)?;
+            let track = project
+                .track_mut(index)
+                .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
+            track.audio_effects.clone_from(value);
+            Ok(())
+        }
+        PropertyChange::TrackDucking { track_id, value } => {
+            let index = locate_track(project, track_id)?;
+            let track = project
+                .track_mut(index)
+                .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
+            track.ducking.clone_from(value);
+            Ok(())
+        }
+        PropertyChange::AudioMaster { value } => {
+            project.audio_master = *value;
+            Ok(())
+        }
         PropertyChange::TrackMute { track_id, mute } => {
             let index = locate_track(project, track_id)?;
             let track = project
@@ -218,6 +238,8 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
         PropertyChange::AudioCrossfade { value, .. } => {
             clip.audio.crossfade_out.clone_from(value);
         }
+        PropertyChange::ClipAudioEffects { value, .. } => clip.audio.effects.clone_from(value),
+        PropertyChange::AudioTimeStretch { value, .. } => clip.audio.time_stretch = *value,
         PropertyChange::TextClip { value, .. } => {
             if clip.text.is_none() {
                 return Err(CoreError::validation(
@@ -227,6 +249,9 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
             clip.text = Some(value.clone());
         }
         PropertyChange::TrackMute { .. }
+        | PropertyChange::TrackDucking { .. }
+        | PropertyChange::TrackAudioEffects { .. }
+        | PropertyChange::AudioMaster { .. }
         | PropertyChange::TrackSolo { .. }
         | PropertyChange::TrackName { .. }
         | PropertyChange::ProjectMetadata { .. } => {

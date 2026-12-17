@@ -50,6 +50,7 @@ pub const APP_ORGANIZATION: &str = "kerframe";
 pub const APP_APPLICATION: &str = "Kerframe";
 
 pub mod animation;
+pub mod audio_dsp;
 pub mod command;
 pub mod effects;
 pub mod engine;
@@ -64,6 +65,7 @@ pub mod time;
 
 pub use animation::{split_animated, trim_animated_end, trim_animated_start};
 pub use arc_swap::ArcSwapOption;
+pub use audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking, audio_dsp_levels};
 pub use command::{
     AnimatedProperty, EditCommand, EditSource, PropertyChange, Transaction, TrimEdge,
 };

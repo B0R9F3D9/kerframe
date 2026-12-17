@@ -1,8 +1,11 @@
-use kerframe_core::{Asset, AudioChannelMode, TimeUs, TrackId, round_i128};
+use std::sync::Arc;
+
+use kerframe_core::{Asset, AudioChannelMode, AudioTimeStretch, TimeUs, TrackId, round_i128};
 
 use crate::resample::{
     CLIP_SPEED_GRID_FEATURE, CLIP_SPEED_RATIO_FEATURE, ClipRate, VoiceResampler, media_output_frame,
 };
+use crate::stretch::PitchPlan;
 use crate::{AudioChunk, AudioError, finite, silent_samples};
 
 const WINDOW_US: TimeUs = 1_000_000;
@@ -37,15 +40,15 @@ impl<P: AudioSourceProvider + ?Sized> AudioSourceProvider for &mut P {
     }
 }
 
-struct SourceWindow<'project> {
-    lane: &'project TrackId,
-    subject: Option<(&'project Asset, u32)>,
+struct SourceWindow {
+    lane: TrackId,
+    subject: Option<(Arc<Asset>, u32)>,
     chunk: Option<AudioChunk>,
     previous: Option<AudioChunk>,
 }
 
-impl<'project> SourceWindow<'project> {
-    fn new(lane: &'project TrackId) -> Self {
+impl SourceWindow {
+    fn new(lane: TrackId) -> Self {
         Self {
             lane,
             subject: None,
@@ -57,15 +60,16 @@ impl<'project> SourceWindow<'project> {
     fn select(
         &mut self,
         provider: &mut impl AudioSourceProvider,
-        asset: &'project Asset,
+        asset: &Arc<Asset>,
         stream: u32,
         at_us: TimeUs,
     ) -> Result<(u32, u16), AudioError> {
         if !self
             .subject
-            .is_some_and(|(old, index)| old.id == asset.id && index == stream)
+            .as_ref()
+            .is_some_and(|(old, index)| old.id == asset.id && *index == stream)
         {
-            self.subject = Some((asset, stream));
+            self.subject = Some((Arc::clone(asset), stream));
             self.chunk = None;
             self.previous = None;
         }
@@ -86,12 +90,13 @@ impl<'project> SourceWindow<'project> {
     ) -> Result<(), AudioError> {
         let (asset, stream) = self
             .subject
+            .as_ref()
             .ok_or(AudioError::InvalidPcm("no selected source"))?;
         let start_us = window
             .checked_mul(WINDOW_US)
             .ok_or(AudioError::SizeOverflow)?;
         let duration_us = WINDOW_US.min(TimeUs::MAX - start_us);
-        let chunk = provider.decode(self.lane, asset, stream, start_us, duration_us)?;
+        let chunk = provider.decode(&self.lane, asset, *stream, start_us, duration_us)?;
         if chunk.start_us != start_us || chunk.sample_rate == 0 || chunk.channels == 0 {
             return Err(AudioError::InvalidPcm(
                 "source window is not aligned or has no format",
@@ -207,11 +212,12 @@ fn copy_finite(dst: &mut [f32], src: &[f32]) {
     }
 }
 
-pub(crate) struct LanePcm<'project> {
-    source: SourceWindow<'project>,
+pub(crate) struct LanePcm {
+    source: SourceWindow,
     plans: Vec<VoiceResampler>,
     scratch: Vec<Vec<f32>>,
     active: Option<ActivePcm>,
+    pitch: Option<PitchPlan>,
 }
 
 struct ActivePcm {
@@ -222,24 +228,30 @@ struct ActivePcm {
     frame: i64,
 }
 
-impl<'project> LanePcm<'project> {
-    pub(crate) fn new(lane: &'project TrackId) -> Self {
+impl LanePcm {
+    pub(crate) fn new(lane: TrackId) -> Self {
         Self {
             source: SourceWindow::new(lane),
             plans: Vec::new(),
             scratch: Vec::new(),
             active: None,
+            pitch: None,
         }
     }
 
     pub(crate) fn release(&mut self) {
-        *self = Self::new(self.source.lane);
+        self.source.subject = None;
+        self.source.chunk = None;
+        self.source.previous = None;
+        self.plans.clear();
+        self.scratch.clear();
+        self.finish();
     }
 
     pub(crate) fn start(
         &mut self,
         provider: &mut impl AudioSourceProvider,
-        asset: &'project Asset,
+        asset: &Arc<Asset>,
         clip: &kerframe_core::Clip,
         target_rate: u32,
         timeline_frame: i64,
@@ -248,7 +260,9 @@ impl<'project> LanePcm<'project> {
             clip_id: clip.id.clone(),
             feature: CLIP_SPEED_GRID_FEATURE,
         })?;
-        let frame = media_output_frame(
+        let preserve =
+            clip.audio.time_stretch == AudioTimeStretch::PitchPreserved && speed != ClipRate::UNITY;
+        let mut frame = media_output_frame(
             clip.source_in,
             clip.timeline_start,
             target_rate,
@@ -263,7 +277,8 @@ impl<'project> LanePcm<'project> {
         let (source_rate, channels) =
             self.source
                 .select(provider, asset, clip.audio.stream_index, start_us)?;
-        if !speed.fits_rates(source_rate, target_rate) {
+        let resample_speed = if preserve { ClipRate::UNITY } else { speed };
+        if !resample_speed.fits_rates(source_rate, target_rate) {
             return Err(AudioError::Unsupported {
                 clip_id: clip.id.clone(),
                 feature: CLIP_SPEED_RATIO_FEATURE,
@@ -275,8 +290,27 @@ impl<'project> LanePcm<'project> {
         } else {
             1
         };
-        let plan = if u64::from(source_rate) * u64::from(speed.num)
-            == u64::from(target_rate) * u64::from(speed.den)
+        self.pitch = if preserve {
+            let pitch = PitchPlan::new(channels, target_rate, speed)?;
+            // Read real source context before the edit when available. The processor
+            // pre-roll is discarded, so it never shifts the clip's timeline bounds.
+            frame = i64::try_from(round_i128(
+                i128::from(clip.source_in) * i128::from(target_rate) * i128::from(speed.den)
+                    + (i128::from(timeline_frame) * 1_000_000
+                        - i128::from(clip.timeline_start) * i128::from(target_rate))
+                        * i128::from(speed.num),
+                1_000_000 * i128::from(speed.den),
+            ))
+            .map_err(|_| AudioError::SizeOverflow)?;
+            frame = frame
+                .checked_sub(pitch.source_preroll())
+                .ok_or(AudioError::SizeOverflow)?;
+            Some(pitch)
+        } else {
+            None
+        };
+        let plan = if u64::from(source_rate) * u64::from(resample_speed.num)
+            == u64::from(target_rate) * u64::from(resample_speed.den)
         {
             while self.scratch.len() < channels {
                 self.scratch.push(silent_samples(DIRECT_BLOCK)?);
@@ -286,20 +320,24 @@ impl<'project> LanePcm<'project> {
             let mut plan = if let Some(index) = self
                 .plans
                 .iter()
-                .position(|plan| plan.matches(source_rate, channels, speed))
+                .position(|plan| plan.matches(source_rate, channels, resample_speed))
             {
                 self.plans.remove(index)
             } else {
                 if self.plans.len() == PLANS_PER_LANE {
                     self.plans.remove(0);
                 }
-                VoiceResampler::new_scaled(
-                    source_rate,
-                    target_rate,
-                    speed.num,
-                    speed.den,
-                    channels,
-                )?
+                if resample_speed == ClipRate::UNITY {
+                    VoiceResampler::new(source_rate, target_rate, channels)?
+                } else {
+                    VoiceResampler::new_scaled(
+                        source_rate,
+                        target_rate,
+                        resample_speed.num,
+                        resample_speed.den,
+                        channels,
+                    )?
+                }
             };
             plan.reset_at(frame)?;
             self.plans.push(plan);
@@ -317,6 +355,7 @@ impl<'project> LanePcm<'project> {
 
     pub(crate) fn finish(&mut self) {
         self.active = None;
+        self.pitch = None;
     }
 
     pub(crate) fn is_started(&self) -> bool {
@@ -324,6 +363,41 @@ impl<'project> LanePcm<'project> {
     }
 
     pub(crate) fn read_planar(
+        &mut self,
+        provider: &mut impl AudioSourceProvider,
+        max_frames: usize,
+    ) -> Result<(&[f32], &[f32]), AudioError> {
+        if let Some(mut pitch) = self.pitch.take() {
+            let result = pitch.prepare(|input, frames| {
+                let mut written = 0;
+                while written < frames {
+                    let (left, right) = self.read_raw(provider, frames - written)?;
+                    if left.is_empty() {
+                        return Err(AudioError::InvalidPcm(
+                            "no progress priming pitch processor",
+                        ));
+                    }
+                    let end = written + left.len();
+                    input[0][written..end].copy_from_slice(left);
+                    if let Some(plane) = input.get_mut(1) {
+                        plane[written..end].copy_from_slice(right);
+                    }
+                    written = end;
+                }
+                Ok(())
+            });
+            self.pitch = Some(pitch);
+            result?;
+            return self
+                .pitch
+                .as_mut()
+                .map(|pitch| pitch.take(max_frames))
+                .ok_or(AudioError::InvalidPcm("no pitch-preserving processor"));
+        }
+        self.read_raw(provider, max_frames)
+    }
+
+    fn read_raw(
         &mut self,
         provider: &mut impl AudioSourceProvider,
         max_frames: usize,

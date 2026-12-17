@@ -99,6 +99,15 @@ pub(super) fn apply_remove_track(
 ) -> Result<(), CoreError> {
     let index = locate_track(project, track_id)?;
     project.timeline.tracks.remove(index);
+    for track in &mut project.timeline.tracks {
+        if track
+            .ducking
+            .as_ref()
+            .is_some_and(|duck| &duck.source_track_id == track_id)
+        {
+            Arc::make_mut(track).ducking = None;
+        }
+    }
     Ok(())
 }
 

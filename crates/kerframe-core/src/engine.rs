@@ -545,6 +545,8 @@ fn track_meta_equal(old: &Track, new: &Track) -> bool {
         && old.name == new.name
         && old.mute == new.mute
         && old.solo == new.solo
+        && old.audio_effects == new.audio_effects
+        && old.ducking == new.ducking
         && old
             .clips
             .iter()

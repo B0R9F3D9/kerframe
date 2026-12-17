@@ -1,6 +1,6 @@
 //! Absolute-frame gain envelopes for trim edges, seams and source handles.
 
-use kerframe_core::{AudioCrossfade, Clip, CrossfadeCurve, TimeUs, us_to_sample};
+use kerframe_core::{AudioCrossfade, AudioTimeStretch, Clip, CrossfadeCurve, TimeUs, us_to_sample};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Transition {
@@ -212,7 +212,50 @@ pub(crate) fn is_contiguous_source(left: &Clip, right: &Clip) -> bool {
         && left.audio.fade_out_us == 0
         && right.audio.fade_in_us == 0
         && left.audio.volume.sample(left.duration) == right.audio.volume.sample(0)
+        && left.audio.effects.is_empty()
+        && right.audio.effects.is_empty()
+        && left.audio.time_stretch == AudioTimeStretch::Varispeed
+        && right.audio.time_stretch == AudioTimeStretch::Varispeed
         && kerframe_core::scale_time_us(left.duration, left.speed)
             .and_then(|consumed| left.source_in.checked_add(consumed))
             == Some(right.source_in)
+}
+
+#[cfg(test)]
+mod tests {
+    use kerframe_core::{AssetId, AudioEffect, AudioTimeStretch, Clip, ClipId, TimeUs};
+
+    use super::is_contiguous_source;
+
+    fn clip(id: &str, timeline_start: TimeUs, source_in: TimeUs, duration: TimeUs) -> Clip {
+        Clip::new_media(
+            ClipId::from(id),
+            AssetId::from("asset"),
+            timeline_start,
+            source_in,
+            duration,
+        )
+    }
+
+    #[test]
+    fn clip_fx_and_pitch_preserved_break_source_continuity() {
+        let left = clip("left", 0, 0, 20_000);
+        let right = clip("right", 20_000, 20_000, 20_000);
+        assert!(is_contiguous_source(&left, &right));
+
+        let mut boosted = left.clone();
+        boosted.audio.effects.push(AudioEffect::Eq3Band {
+            low_db: 3.0,
+            mid_db: 0.0,
+            high_db: 0.0,
+        });
+        assert!(!is_contiguous_source(&boosted, &right));
+        assert!(!is_contiguous_source(&left, &boosted));
+
+        let mut preserved_left = left;
+        preserved_left.audio.time_stretch = AudioTimeStretch::PitchPreserved;
+        let mut preserved_right = right;
+        preserved_right.audio.time_stretch = AudioTimeStretch::PitchPreserved;
+        assert!(!is_contiguous_source(&preserved_left, &preserved_right));
+    }
 }

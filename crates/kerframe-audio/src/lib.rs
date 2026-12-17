@@ -5,6 +5,8 @@
 mod clock;
 mod device_render;
 mod fade;
+mod fx;
+mod loudness;
 mod mixer;
 #[cfg(feature = "playback")]
 mod playback;
@@ -12,6 +14,7 @@ mod project_source;
 mod realtime;
 mod resample;
 mod source;
+mod stretch;
 
 use std::collections::TryReserveError;
 
@@ -21,6 +24,7 @@ use thiserror::Error;
 pub use clock::{ClockSeqlock, ClockState, ShuttleRate};
 pub use device_render::{DeviceRenderer, PlaybackSource};
 pub use kerframe_core::AudioChunk;
+pub use loudness::{LoudnessMeter, LoudnessReading, NormalizationOptions, NormalizedAudio};
 pub use mixer::{OfflineMixer, PcmBlock};
 #[cfg(feature = "playback")]
 pub use playback::{DevicePlayback, PlaybackCommand, PlaybackError, PlaybackEvent};
@@ -59,6 +63,10 @@ pub enum AudioError {
     ResamplerConstruction(#[from] rubato::ResamplerConstructionError),
     #[error("audio resampling failed: {0}")]
     Resampling(#[from] rubato::ResampleError),
+    #[error("loudness measurement failed: {0}")]
+    Loudness(#[from] ebur128::Error),
+    #[error("premaster PCM I/O failed: {0}")]
+    PremasterIo(#[from] std::io::Error),
     #[error("cannot continue a mixer after a rendering error")]
     MixerFailed,
 }

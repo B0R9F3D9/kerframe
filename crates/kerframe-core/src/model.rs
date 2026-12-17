@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking, audio_dsp_levels};
 use crate::effects::{Effect, EffectKind};
 use crate::error::CoreError;
 use crate::geometry::{Animated, Crop, LayerParams, Rgba, Transform, Vec2, finite_in_range};
@@ -469,6 +470,10 @@ pub struct Track {
     pub mute: bool,
     #[serde(default)]
     pub solo: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_effects: Vec<AudioEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ducking: Option<Ducking>,
 }
 
 impl Track {
@@ -480,6 +485,8 @@ impl Track {
             clips: Vec::new(),
             mute: false,
             solo: false,
+            audio_effects: Vec::new(),
+            ducking: None,
         }
     }
 
@@ -679,6 +686,10 @@ pub struct AudioParams {
     pub micro_fade_us: TimeUs,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crossfade_out: Option<AudioCrossfade>,
+    #[serde(default)]
+    pub time_stretch: AudioTimeStretch,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<AudioEffect>,
 }
 
 fn default_volume() -> Animated<f32> {
@@ -696,12 +707,25 @@ impl Default for AudioParams {
             channel_mode: AudioChannelMode::default(),
             micro_fade_us: default_micro_fade_us(),
             crossfade_out: None,
+            time_stretch: AudioTimeStretch::Varispeed,
+            effects: Vec::new(),
         }
     }
 }
 
 impl AudioParams {
     fn validate(&self, duration_us: TimeUs) -> Result<(), CoreError> {
+        if self.effects.len() > crate::audio_dsp::MAX_AUDIO_EFFECTS {
+            return Err(CoreError::validation("too many clip audio effects"));
+        }
+        for effect in &self.effects {
+            effect.validate()?;
+            if effect.lookahead_ms() > 0 {
+                return Err(CoreError::validation(
+                    "a lookahead limiter belongs on an audio track or master",
+                ));
+            }
+        }
         self.volume.validate_with(duration_us, |value| {
             finite_in_range(*value, 0.0, 16.0, "audio volume")
         })?;
@@ -827,6 +851,8 @@ pub struct Project {
     pub assets: BTreeMap<AssetId, Arc<Asset>>,
     #[serde(default)]
     pub timeline: Timeline,
+    #[serde(default)]
+    pub audio_master: AudioMaster,
 }
 
 impl Project {
@@ -837,6 +863,7 @@ impl Project {
             canvas,
             assets: BTreeMap::new(),
             timeline: Timeline::default(),
+            audio_master: AudioMaster::default(),
         }
     }
 
@@ -888,6 +915,7 @@ impl Project {
             });
         }
         self.canvas.validate()?;
+        self.audio_master.validate()?;
         for (asset_id, asset) in &self.assets {
             if asset_id != &asset.id {
                 return Err(CoreError::validation(format!(
@@ -901,12 +929,26 @@ impl Project {
         for track in &self.timeline.tracks {
             self.validate_track(track)?;
         }
+        audio_dsp_levels(self)?;
         Ok(())
     }
 
     fn validate_track(&self, track: &Track) -> Result<(), CoreError> {
         if track.id.as_str().is_empty() {
             return Err(CoreError::validation("track id must not be empty"));
+        }
+        if track.kind != TrackKind::Audio
+            && (!track.audio_effects.is_empty() || track.ducking.is_some())
+        {
+            return Err(CoreError::validation(
+                "audio effects and ducking require an audio track",
+            ));
+        }
+        if track.audio_effects.len() > crate::audio_dsp::MAX_AUDIO_EFFECTS {
+            return Err(CoreError::validation("too many track audio effects"));
+        }
+        for effect in &track.audio_effects {
+            effect.validate()?;
         }
         for clip in &track.clips {
             self.validate_clip(track.kind, clip)?;
@@ -1003,6 +1045,7 @@ impl Project {
         clip.crop.validate()?;
         clip.layer_params.validate(clip.duration)?;
         clip.audio.validate(clip.duration)?;
+        clip.audio.time_stretch.validate_speed(clip.speed)?;
         self.validate_effects(clip)?;
         if let Some(text) = &clip.text {
             validate_text_clip(track_kind, clip, text)?;

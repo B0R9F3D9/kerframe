@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use kerframe_audio::{
-    AudioChunk, AudioError, AudioSourceProvider, OfflineMixer, PlaybackSource, ProjectPcmSource,
+    AudioChunk, AudioError, AudioSourceProvider, LoudnessMeter, NormalizationOptions,
+    NormalizedAudio, OfflineMixer, PlaybackSource, ProjectPcmSource,
 };
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode,
-    AudioCrossfade, AudioStreamInfo, CanvasSettings, Clip, ClipId, CrossfadeCurve, EditCommand,
-    EditSource, Interpolation, Keyframe, Project, ProjectEngine, PropertyChange, TimeUs, Track,
-    TrackId, TrackKind, Transaction, TrimEdge, online_asset, round_i128, us_to_sample,
+    AudioCrossfade, AudioEffect, AudioStreamInfo, AudioTimeStretch, CanvasSettings, Clip, ClipId,
+    CrossfadeCurve, Ducking, EditCommand, EditSource, Interpolation, Keyframe, Project,
+    ProjectEngine, PropertyChange, TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge,
+    online_asset, round_i128, us_to_sample,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -1641,5 +1643,434 @@ fn crossfade_with_missing_source_handle_is_rejected_atomically() -> TestResult {
     );
     assert!(engine.apply(transaction).is_err());
     assert_eq!(engine.revision(), 0);
+    Ok(())
+}
+
+#[test]
+fn branch_and_master_lookahead_compensate_impulses() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let source = register(
+        &mut project,
+        &mut sources,
+        "impulse",
+        AssetKind::Audio,
+        48_000,
+        4_800,
+        1,
+        |_, i| {
+            if i == 1_201 || i == 4_799 { 0.125 } else { 0.0 }
+        },
+    )?;
+    let mut delayed = track(
+        "delayed",
+        [new_clip("delayed-clip", &source, 0, 0, 100_000)],
+    );
+    delayed.audio_effects.push(AudioEffect::PeakLimiter {
+        ceiling_dbfs: -1.0,
+        release_ms: 80.0,
+        lookahead_ms: 10,
+    });
+    let direct = track("dry", [new_clip("dry-clip", &source, 0, 0, 100_000)]);
+    project
+        .timeline
+        .tracks
+        .extend([Arc::new(delayed), Arc::new(direct)]);
+    project.audio_master.true_peak_dbtp = Some(-1.0);
+    let pcm = read_pcm(&project, &sources, &[257, 99, 1024])?;
+    assert_eq!(pcm, read_pcm(&project, &sources, &[1024])?);
+    let expected = (0..4_800)
+        .map(|i| if i == 1_201 || i == 4_799 { 0.25 } else { 0.0 })
+        .collect::<Vec<_>>();
+    assert_eq!(pcm[0], expected);
+    assert_eq!(pcm[1], expected);
+    let mut middle = OfflineMixer::with_frame_range(&project, sources, 1_201, 2_000)?;
+    assert_eq!(middle.next_block(1)?.samples, vec![0.25, 0.25]);
+    Ok(())
+}
+
+#[test]
+fn sidechain_follows_post_fx_and_mute_and_is_block_invariant() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let voice = register(
+        &mut project,
+        &mut sources,
+        "voice",
+        AssetKind::Audio,
+        48_000,
+        12_000,
+        1,
+        |_, _| 0.25,
+    )?;
+    let music = register(
+        &mut project,
+        &mut sources,
+        "music",
+        AssetKind::Audio,
+        48_000,
+        12_000,
+        1,
+        |_, _| 0.125,
+    )?;
+    let mut voice_clip = new_clip("vc", &voice, 0, 0, 250_000);
+    voice_clip.audio.pan = -1.0;
+    let mut music_clip = new_clip("mc", &music, 0, 0, 250_000);
+    music_clip.audio.pan = 1.0;
+    let vocal = track("vocal", [voice_clip]);
+    let mut background = track("music-track", [music_clip]);
+    background.ducking = Some(Ducking {
+        source_track_id: vocal.id.clone(),
+        threshold_db: -30.0,
+        ratio: 8.0,
+        attack_ms: 1.0,
+        release_ms: 50.0,
+    });
+    project
+        .timeline
+        .tracks
+        .extend([Arc::new(background), Arc::new(vocal)]);
+    let ducks = read_pcm(&project, &sources, &[257, 1024])?;
+    assert_eq!(ducks, read_pcm(&project, &sources, &[8192])?);
+    assert!(ducks[1][10_000] < 0.035);
+    let cv = Arc::make_mut(&mut project.timeline.tracks[1]);
+    cv.audio_effects.push(AudioEffect::NoiseGate {
+        threshold_db: -4.0,
+        reduction_db: 100.0,
+        attack_ms: 1.0,
+        release_ms: 50.0,
+    });
+    let gated = read_pcm(&project, &sources, &[1024])?;
+    assert!((gated[1][10_000] - 0.125).abs() < 1e-5);
+    Arc::make_mut(&mut project.timeline.tracks[1]).mute = true;
+    let muted = read_pcm(&project, &sources, &[1024])?;
+    assert!(muted[0].iter().all(|&x| x == 0.0));
+    assert!(muted[1].iter().all(|&x| x == 0.125));
+    Ok(())
+}
+
+#[test]
+fn pitch_preserved_retains_tone_and_continuous_preview_matches_offline() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let tone = register(
+        &mut project,
+        &mut sources,
+        "stretch-tone",
+        AssetKind::Audio,
+        48_000,
+        96_000,
+        1,
+        |_, i| 0.25 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin(),
+    )?;
+    let mut clip = new_clip("stretch", &tone, 0, 150_000, 700_000);
+    clip.audio.time_stretch = AudioTimeStretch::PitchPreserved;
+    clip.speed = 2.0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("pitch", [clip])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 33_600);
+    let middle = &pcm[0][12_000..28_000];
+    let upcrossings = middle
+        .windows(2)
+        .filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0)
+        .count();
+    let hz = upcrossings as f32 * 48_000.0 / middle.len() as f32;
+    assert!((hz - 440.0).abs() < 10.0, "fundamental: {hz} Hz");
+    assert!(middle.iter().any(|&v| v.abs() > 0.15));
+    let mut preview = ProjectPcmSource::new(Arc::new(project), sources)?;
+    let mut left = vec![0.0; 33_600];
+    let mut right = left.clone();
+    for start in (0..left.len()).step_by(733) {
+        let end = (start + 733).min(left.len());
+        assert_eq!(
+            preview.read_frames(start as i64, &mut left[start..end], &mut right[start..end])?,
+            end - start
+        );
+    }
+    assert_eq!(left, pcm[0]);
+    assert_eq!(right, pcm[1]);
+    Ok(())
+}
+
+#[test]
+fn lufs_pass2_matches_memory_spill_and_hits_target_without_decoding_again() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let frames = 48_000 * 4;
+    let tone = register(
+        &mut project,
+        &mut sources,
+        "lufs-tone",
+        AssetKind::Audio,
+        48_000,
+        frames,
+        1,
+        |_, i| 0.032 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin(),
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "tone",
+        [new_clip("tone-clip", &tone, 0, 0, 4_000_000)],
+    )));
+    let config = NormalizationOptions::default();
+    let mut memory =
+        NormalizedAudio::prepare(&project, sources.clone(), 0, frames as i64, &config)?;
+    let cache_dir = tempfile::tempdir()?;
+    let mut disk = NormalizedAudio::prepare(
+        &project,
+        sources,
+        0,
+        frames as i64,
+        &NormalizationOptions {
+            memory_bytes: 64,
+            temp_dir: cache_dir.path().to_owned(),
+            ..config
+        },
+    )?;
+    assert!(!memory.is_spilled());
+    assert!(disk.is_spilled());
+    assert_eq!(memory.measurement(), disk.measurement());
+    assert!(memory.gain_db() > 10.0);
+    let mut left = vec![0.0; frames];
+    let mut right = left.clone();
+    assert_eq!(memory.read_into(&mut left, &mut right)?, frames);
+    let mut expected = [Vec::new(), Vec::new()];
+    let mut l = [0.0; 737];
+    let mut r = l;
+    loop {
+        let count = disk.read_into(&mut l, &mut r)?;
+        if count == 0 {
+            break;
+        }
+        expected[0].extend_from_slice(&l[..count]);
+        expected[1].extend_from_slice(&r[..count]);
+    }
+    let mut measured = LoudnessMeter::new(48_000)?;
+    assert_eq!(left, expected[0]);
+    assert_eq!(right, expected[1]);
+    measured.push(&left, &right)?;
+    let reading = measured.reading()?;
+    let lufs = reading.integrated_lufs.ok_or("no integrated reading")?;
+    assert!((lufs + 14.0).abs() < 0.2, "output {lufs} LUFS");
+    assert!(reading.momentary_lufs.is_some() && reading.short_term_lufs.is_some());
+    assert!(reading.true_peak_dbtp.is_some_and(|db| db <= -1.0));
+    drop(disk);
+    assert_eq!(cache_dir.path().read_dir()?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn master_limits_intersample_peak_checked_by_ebu_meter() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let tone = register(
+        &mut project,
+        &mut sources,
+        "peak-tone",
+        AssetKind::Audio,
+        48_000,
+        24_000,
+        1,
+        |_, i| {
+            // Quarter-rate cosine of 45° phase: intersample peaks exceed the samples.
+            if i % 4 == 0 || i % 4 == 3 { 1.3 } else { -1.3 }
+        },
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "peak",
+        [new_clip("peak-clip", &tone, 0, 0, 500_000)],
+    )));
+    project.audio_master.true_peak_dbtp = Some(-1.0);
+    let [left, right] = read_pcm(&project, &sources, &[1024])?;
+    let mut measured = LoudnessMeter::new(48_000)?;
+    measured.push(&left, &right)?;
+    let db = measured
+        .reading()?
+        .true_peak_dbtp
+        .ok_or("no peak reading")?;
+    assert!(db <= -1.0, "true peak was {db} dBTP");
+    Ok(())
+}
+
+#[test]
+fn pitch_preserved_resampled_source_retains_tone() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let tone = register(
+        &mut project,
+        &mut sources,
+        "stretch-441",
+        AssetKind::Audio,
+        44_100,
+        88_200,
+        2,
+        |ch, i| {
+            let s = 0.25 * (std::f32::consts::TAU * 440.0 * i as f32 / 44_100.0).sin();
+            if ch == 0 { s } else { -s }
+        },
+    )?;
+    let mut clip = new_clip("stretch-441", &tone, 10_000, 150_000, 700_000);
+    clip.audio.time_stretch = AudioTimeStretch::PitchPreserved;
+    clip.audio.micro_fade_us = 0;
+    clip.speed = 2.0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("pitch", [clip])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 34_080);
+    let middle = &pcm[0][12_000..28_000];
+    let upcrossings = middle
+        .windows(2)
+        .filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0)
+        .count();
+    let hz = upcrossings as f32 * 48_000.0 / middle.len() as f32;
+    assert!((hz - 440.0).abs() < 10.0, "fundamental: {hz} Hz");
+    assert!(middle.iter().all(|v| v.is_finite()));
+    assert!(middle.iter().any(|&v| v.abs() > 0.15));
+    for (&left, &right) in pcm[0].iter().zip(&pcm[1]) {
+        assert!((left + right).abs() < 1e-4, "{left} vs {right}");
+    }
+    Ok(())
+}
+
+#[test]
+fn pitch_preserved_zero_source_in_starts_without_gap() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let tone = register(
+        &mut project,
+        &mut sources,
+        "zero-in",
+        AssetKind::Audio,
+        48_000,
+        48_000,
+        1,
+        |_, i| 0.25 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin(),
+    )?;
+    let mut clip = new_clip("zero-in", &tone, 10_000, 0, 100_000);
+    clip.audio.time_stretch = AudioTimeStretch::PitchPreserved;
+    clip.audio.micro_fade_us = 0;
+    clip.speed = 2.0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("pitch", [clip])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 5_280);
+    assert!(pcm[0][..480].iter().all(|&sample| sample == 0.0));
+    let startup = &pcm[0][480..2_880];
+    let rms =
+        (startup.iter().map(|sample| sample * sample).sum::<f32>() / startup.len() as f32).sqrt();
+    assert!(rms > 0.08, "startup gap: rms {rms}");
+    Ok(())
+}
+
+#[test]
+fn pitch_preserved_slowdown_resampled_source_retains_tone() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let tone = register(
+        &mut project,
+        &mut sources,
+        "slow-pitch",
+        AssetKind::Audio,
+        44_100,
+        88_200,
+        1,
+        |_, i| 0.25 * (std::f32::consts::TAU * 440.0 * i as f32 / 44_100.0).sin(),
+    )?;
+    let mut clip = new_clip("slow-pitch", &tone, 10_000, 0, 500_000);
+    clip.audio.time_stretch = AudioTimeStretch::PitchPreserved;
+    clip.audio.micro_fade_us = 0;
+    clip.speed = 0.5;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("pitch", [clip])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 24_480);
+    let middle = &pcm[0][8_000..16_000];
+    let upcrossings = middle
+        .windows(2)
+        .filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0)
+        .count();
+    let hz = upcrossings as f32 * 48_000.0 / middle.len() as f32;
+    assert!((hz - 440.0).abs() < 10.0, "fundamental: {hz} Hz");
+    assert!(middle.iter().any(|&sample| sample.abs() > 0.15));
+    Ok(())
+}
+
+#[test]
+fn touching_pitch_preserved_clips_have_no_gap_at_seam() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let tone = register(
+        &mut project,
+        &mut sources,
+        "seam-pitch",
+        AssetKind::Audio,
+        48_000,
+        96_000,
+        1,
+        |_, i| 0.25 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin(),
+    )?;
+    let mut left = new_clip("left", &tone, 0, 0, 200_000);
+    left.audio.time_stretch = AudioTimeStretch::PitchPreserved;
+    left.audio.micro_fade_us = 0;
+    left.speed = 2.0;
+    let mut right = new_clip("right", &tone, 200_000, 400_000, 200_000);
+    right.audio.time_stretch = AudioTimeStretch::PitchPreserved;
+    right.audio.micro_fade_us = 0;
+    right.speed = 2.0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("pitch", [left, right])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 19_200);
+    let seam = 9_600usize;
+    for start in [seam - 1_000, seam - 512, seam, seam + 512] {
+        let window = &pcm[0][start..start + 1_024];
+        let rms =
+            (window.iter().map(|sample| sample * sample).sum::<f32>() / window.len() as f32).sqrt();
+        assert!(rms > 0.08, "gap at {start}: rms {rms}");
+    }
+    Ok(())
+}
+
+#[test]
+fn clip_effects_run_before_fade_so_gate_does_not_choke_tail() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "dc-gate",
+        AssetKind::Audio,
+        48_000,
+        9_600,
+        1,
+        |_, _| 0.5,
+    )?;
+    let mut clip = new_clip("gated", &asset, 0, 0, 100_000);
+    clip.audio.micro_fade_us = 0;
+    clip.audio.fade_out_us = 50_000;
+    clip.audio.effects.push(AudioEffect::NoiseGate {
+        threshold_db: -14.0,
+        reduction_db: 100.0,
+        attack_ms: 1.0,
+        release_ms: 20.0,
+    });
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [clip])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 4_800);
+    assert!((pcm[0][4_320] - 0.1).abs() < 1e-3, "tail {}", pcm[0][4_320]);
+    assert!((pcm[0][4_799] - 0.5 / 2_400.0).abs() < 1e-4);
     Ok(())
 }

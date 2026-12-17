@@ -6,23 +6,44 @@ use kerframe_core::{Project, us_to_sample};
 
 use crate::{AudioError, AudioSourceProvider, OfflineMixer, PlaybackSource, silent_samples};
 
-/// Keeps a bounded mixed window at the worker's current position. It renders
-/// through the same mixer as offline export, including source-side filter handles.
+/// Sequential previews retain the same stateful DSP graph and pitch processor
+/// as offline rendering. A genuine discontinuity reconstructs the graph with
+/// bounded pre-roll; two PCM windows cover adjacent filter reads.
 pub struct ProjectPcmSource<P> {
     project: Arc<Project>,
-    provider: P,
+    mixer: Option<OfflineMixer<P>>,
     rate: u32,
     end: i64,
     window_frames: i64,
-    window_start: i64,
+    next_frame: i64,
+    current: Window,
+    prior: Window,
+}
+
+struct Window {
+    start: i64,
     len: usize,
     left: Vec<f32>,
     right: Vec<f32>,
 }
 
+impl Window {
+    fn new(frames: usize) -> Result<Self, AudioError> {
+        Ok(Self {
+            start: 0,
+            len: 0,
+            left: silent_samples(frames)?,
+            right: silent_samples(frames)?,
+        })
+    }
+
+    fn includes(&self, frame: i64) -> bool {
+        frame >= self.start && frame - self.start < self.len as i64
+    }
+}
+
 impl<P: AudioSourceProvider> ProjectPcmSource<P> {
     pub fn new(project: Arc<Project>, provider: P) -> Result<Self, AudioError> {
-        project.validate()?;
         let rate = project.canvas.sample_rate;
         let window_frames = i64::from(rate.div_ceil(4)).clamp(1, 96_000);
         let frames = usize::try_from(window_frames).map_err(|_| AudioError::SizeOverflow)?;
@@ -34,39 +55,31 @@ impl<P: AudioSourceProvider> ProjectPcmSource<P> {
             .map(|clip| clip.timeline_end())
             .max()
             .unwrap_or(0);
+        let end = us_to_sample(end_us, rate);
+        let mixer = OfflineMixer::with_frame_range_preview(&project, provider, 0, end)?;
         Ok(Self {
             project,
-            provider,
+            mixer: Some(mixer),
             rate,
             window_frames,
-            end: us_to_sample(end_us, rate),
-            window_start: 0,
-            len: 0,
-            left: silent_samples(frames)?,
-            right: silent_samples(frames)?,
+            end,
+            next_frame: 0,
+            current: Window::new(frames)?,
+            prior: Window::new(frames)?,
         })
     }
 
-    fn fetch(&mut self, start: i64) -> Result<(), AudioError> {
-        let start = start / self.window_frames * self.window_frames;
-        let end = start.saturating_add(self.window_frames).min(self.end);
-        let total =
-            usize::try_from(end.saturating_sub(start)).map_err(|_| AudioError::SizeOverflow)?;
-        let mut mixer =
-            OfflineMixer::with_frame_range(&self.project, &mut self.provider, start, end)?;
-        let mut filled = 0;
-        while filled < total {
-            let count = mixer.mix_into(
-                &mut self.left[filled..total],
-                &mut self.right[filled..total],
-            )?;
-            if count == 0 {
-                break;
-            }
-            filled += count;
+    fn fetch(&mut self, frame: i64) -> Result<(), AudioError> {
+        let start = frame / self.window_frames * self.window_frames;
+        let mixer = self.mixer.as_mut().ok_or(AudioError::MixerFailed)?;
+        if start != self.next_frame {
+            mixer.reconfigure(&self.project, start, self.end)?;
         }
-        self.len = filled;
-        self.window_start = start;
+        let len = mixer.mix_into(&mut self.prior.left, &mut self.prior.right)?;
+        self.prior.start = start;
+        self.prior.len = len;
+        self.next_frame = start + len as i64;
+        std::mem::swap(&mut self.current, &mut self.prior);
         Ok(())
     }
 }
@@ -75,6 +88,7 @@ impl<P: AudioSourceProvider> PlaybackSource for ProjectPcmSource<P> {
     fn sample_rate(&self) -> u32 {
         self.rate
     }
+
     fn total_frames(&self) -> i64 {
         self.end
     }
@@ -94,17 +108,22 @@ impl<P: AudioSourceProvider> PlaybackSource for ProjectPcmSource<P> {
         let mut pos = start;
         let mut written = 0;
         while pos < self.end && written < left.len() {
-            if pos < self.window_start || pos - self.window_start >= self.len as i64 {
+            if !self.current.includes(pos) && !self.prior.includes(pos) {
                 self.fetch(pos)?;
             }
+            let window = if self.prior.includes(pos) {
+                &self.prior
+            } else {
+                &self.current
+            };
             let offset =
-                usize::try_from(pos - self.window_start).map_err(|_| AudioError::SizeOverflow)?;
-            let count = self.len.saturating_sub(offset).min(left.len() - written);
+                usize::try_from(pos - window.start).map_err(|_| AudioError::SizeOverflow)?;
+            let count = (window.len - offset).min(left.len() - written);
             if count == 0 {
-                break;
+                return Err(AudioError::InvalidPcm("no progress reading project PCM"));
             }
-            left[written..written + count].copy_from_slice(&self.left[offset..offset + count]);
-            right[written..written + count].copy_from_slice(&self.right[offset..offset + count]);
+            left[written..written + count].copy_from_slice(&window.left[offset..offset + count]);
+            right[written..written + count].copy_from_slice(&window.right[offset..offset + count]);
             pos += count as i64;
             written += count;
         }

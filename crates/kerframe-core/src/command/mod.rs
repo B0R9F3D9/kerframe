@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking};
 use crate::effects::{Effect, EffectParam};
 use crate::error::CoreError;
 use crate::geometry::{BlendMode, Crop, LayerParam, Rgba, Vec2};
@@ -179,6 +180,25 @@ pub enum PropertyChange {
         clip_id: ClipId,
         value: TextClipData,
     },
+    ClipAudioEffects {
+        clip_id: ClipId,
+        value: Vec<AudioEffect>,
+    },
+    AudioTimeStretch {
+        clip_id: ClipId,
+        value: AudioTimeStretch,
+    },
+    TrackAudioEffects {
+        track_id: TrackId,
+        value: Vec<AudioEffect>,
+    },
+    TrackDucking {
+        track_id: TrackId,
+        value: Option<Ducking>,
+    },
+    AudioMaster {
+        value: AudioMaster,
+    },
     TrackMute {
         track_id: TrackId,
         mute: bool,
@@ -200,6 +220,9 @@ impl PropertyChange {
     pub fn clip_id(&self) -> Option<&ClipId> {
         match self {
             Self::TrackMute { .. }
+            | Self::TrackAudioEffects { .. }
+            | Self::TrackDucking { .. }
+            | Self::AudioMaster { .. }
             | Self::TrackSolo { .. }
             | Self::TrackName { .. }
             | Self::ProjectMetadata { .. } => None,
@@ -225,6 +248,8 @@ impl PropertyChange {
             | Self::AudioChannelMode { clip_id, .. }
             | Self::AudioMicroFade { clip_id, .. }
             | Self::AudioCrossfade { clip_id, .. }
+            | Self::ClipAudioEffects { clip_id, .. }
+            | Self::AudioTimeStretch { clip_id, .. }
             | Self::TextClip { clip_id, .. } => Some(clip_id),
         }
     }

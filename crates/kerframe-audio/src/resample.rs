@@ -35,6 +35,14 @@ enum Plan {
 }
 
 impl VoiceResampler {
+    pub(crate) fn new(
+        source_rate: u32,
+        target_rate: u32,
+        channels: usize,
+    ) -> Result<Self, AudioError> {
+        Self::new_scaled(source_rate, target_rate, 1, 1, channels)
+    }
+
     pub(crate) fn new_scaled(
         source_rate: u32,
         target_rate: u32,
@@ -366,6 +374,8 @@ pub(crate) struct ClipRate {
 }
 
 impl ClipRate {
+    pub(crate) const UNITY: Self = Self { num: 1, den: 1 };
+
     pub(crate) fn from_speed(speed: f64) -> Option<Self> {
         const STEPS: u32 = 1_000_000;
         let steps = (speed * f64::from(STEPS)).round();

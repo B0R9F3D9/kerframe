@@ -785,6 +785,8 @@ mod tests {
             ))],
             mute: false,
             solo: false,
+            audio_effects: Vec::new(),
+            ducking: None,
         });
         project.timeline.tracks.push(track);
 
@@ -836,6 +838,8 @@ mod tests {
             ))],
             mute: false,
             solo: false,
+            audio_effects: Vec::new(),
+            ducking: None,
         }));
         let mut provider = SlowProvider {
             delay: Duration::from_millis(8),
