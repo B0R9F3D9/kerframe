@@ -419,36 +419,30 @@ fn mute_solo_and_disabled_clips_do_not_contribute_audio() -> TestResult {
 }
 
 #[test]
-fn unsupported_clip_speed_and_fades_fail_explicitly() -> TestResult {
-    for (speed, fade, expected) in [
-        (1.5, 0, "clip speed other than 1.0"),
-        (1.0, 200, "clip audio fades"),
-    ] {
-        let mut project = project_at(48_000);
-        let mut sources = MemorySources::default();
-        let asset = register(
-            &mut project,
-            &mut sources,
-            "tone",
-            AssetKind::Audio,
-            48_000,
-            4_800,
-            1,
-            |_, _| 0.1,
-        )?;
-        let mut clip = new_clip("unsupported", &asset, 0, 0, 20_000);
-        clip.speed = speed;
-        clip.audio.fade_in_us = fade;
-        project
-            .timeline
-            .tracks
-            .push(Arc::new(track("audio", [clip])));
-        assert!(matches!(
-            OfflineMixer::new(&project, sources),
-            Err(AudioError::Unsupported { feature, clip_id })
-                if feature == expected && clip_id.as_str() == "unsupported"
-        ));
-    }
+fn unsupported_clip_fades_fail_explicitly() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "tone",
+        AssetKind::Audio,
+        48_000,
+        4_800,
+        1,
+        |_, _| 0.1,
+    )?;
+    let mut clip = new_clip("unsupported", &asset, 0, 0, 20_000);
+    clip.audio.fade_in_us = 200;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [clip])));
+    assert!(matches!(
+        OfflineMixer::new(&project, sources),
+        Err(AudioError::Unsupported { feature, clip_id })
+            if feature == "clip audio fades" && clip_id.as_str() == "unsupported"
+    ));
     Ok(())
 }
 
@@ -961,5 +955,211 @@ fn short_or_empty_window_keeps_later_source_audio_audible() -> TestResult {
     assert!(left[3400..6000].iter().all(|&x| x == 0.0));
     assert!(left[6000..].iter().all(|&x| x == 0.5));
     assert_eq!(pcm.channel(1), Some(left));
+    Ok(())
+}
+
+#[test]
+fn clip_varispeed_preserves_absolute_phase_at_split_and_is_block_invariant() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let hz = 1000.0;
+    let input_wave =
+        |frame: usize| (std::f64::consts::TAU * hz * frame as f64 / 48_000.0).sin() as f32 * 0.375;
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "speed",
+        AssetKind::Audio,
+        48_000,
+        9600,
+        1,
+        |_, frame| input_wave(frame),
+    )?;
+    let mut clip = new_clip("speed", &asset, 10_000, 20_000, 75_000);
+    clip.speed = 2.0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [clip])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), 4080);
+    for (i, &actual) in pcm[0][512..3800].iter().enumerate() {
+        let timeline_frame = i + 512;
+        assert!((actual - input_wave(timeline_frame * 2)).abs() < 3e-4);
+    }
+    let mut engine = ProjectEngine::new(project)?;
+    engine.apply(Transaction::new(
+        "Split",
+        EditSource::Human,
+        vec![EditCommand::SplitClip {
+            clip_id: ClipId::from("speed"),
+            at_us: 45_000,
+        }],
+    ))?;
+    assert_eq!(read_pcm(engine.project(), &sources, BLOCKS)?, pcm);
+    Ok(())
+}
+
+#[test]
+fn non_integer_clip_speed_has_exact_output_length_at_coprime_rates() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "coprime",
+        AssetKind::Audio,
+        44_099,
+        4410,
+        1,
+        |_, _| 0.25,
+    )?;
+    let mut clip = new_clip("noninteger", &asset, 11_001, 15_002, 50_001);
+    clip.speed = 1.234_567;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [clip])));
+    let pcm = assert_block_invariant(&project, &sources)?;
+    assert_eq!(pcm[0].len(), usize::try_from(us_to_sample(61_002, 48_000))?);
+    assert!(pcm[0][600..2700].iter().all(|&x| (x - 0.25).abs() < 0.0003));
+    Ok(())
+}
+
+#[test]
+fn unsupported_clip_speeds_fail_upfront_explicitly() -> TestResult {
+    for (speed, frames, duration, expected) in [
+        (0.000_000_4, 480, 20_000, "rate grid"),
+        (200.0, 9_600, 1_000, "128x"),
+    ] {
+        let mut project = project_at(48_000);
+        let mut sources = MemorySources::default();
+        let asset = register(
+            &mut project,
+            &mut sources,
+            "speed-error",
+            AssetKind::Audio,
+            48_000,
+            frames,
+            1,
+            |_, _| 0.1,
+        )?;
+        let mut clip = new_clip("speed-error", &asset, 0, 0, duration);
+        clip.speed = speed;
+        project
+            .timeline
+            .tracks
+            .push(Arc::new(track("audio", [clip])));
+        assert!(matches!(
+            OfflineMixer::new(&project, sources),
+            Err(AudioError::Unsupported { feature, clip_id })
+                if clip_id.as_str() == "speed-error" && feature.contains(expected)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_lane_handles_matched_speed_and_rate_conversion() -> TestResult {
+    for (source_rate, speed) in [(24_000_u32, 2.0_f64), (96_000, 0.5)] {
+        let mut project = project_at(48_000);
+        let mut sources = MemorySources::default();
+        let input_wave = |frame: usize| {
+            (std::f64::consts::TAU * 1_000.0 * frame as f64 / f64::from(source_rate)).sin() as f32
+                * 0.375
+        };
+        let asset = register(
+            &mut project,
+            &mut sources,
+            "direct",
+            AssetKind::Audio,
+            source_rate,
+            4_800,
+            1,
+            |_, frame| input_wave(frame),
+        )?;
+        let mut clip = new_clip("direct", &asset, 0, 0, 50_000);
+        clip.speed = speed;
+        project
+            .timeline
+            .tracks
+            .push(Arc::new(track("audio", [clip])));
+        let pcm = read_pcm(&project, &sources, BLOCKS)?;
+        assert_eq!(pcm[0].len(), 2_400);
+        for (frame, &actual) in pcm[0].iter().enumerate() {
+            let expected = input_wave(frame);
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "{source_rate} Hz @ {speed}x frame {frame}: {actual} vs {expected}"
+            );
+        }
+        assert_eq!(pcm[1], pcm[0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn slow_motion_sinc_resampling_preserves_sine_phase() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let input_wave = |frame: usize| {
+        (std::f64::consts::TAU * 1_000.0 * frame as f64 / 48_000.0).sin() as f32 * 0.375
+    };
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "slow",
+        AssetKind::Audio,
+        48_000,
+        12_000,
+        1,
+        |_, frame| input_wave(frame),
+    )?;
+    let mut clip = new_clip("slow", &asset, 0, 0, 800_000);
+    clip.speed = 0.250_001;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [clip])));
+    let pcm = read_pcm(&project, &sources, BLOCKS)?;
+    assert_eq!(pcm[0].len(), 38_400);
+    for frame in [512, 1_024, 8_000, 20_000, 36_000] {
+        let source_position = frame as f64 * 250_001.0 / 1_000_000.0;
+        let expected =
+            (std::f64::consts::TAU * 1_000.0 * source_position / 48_000.0).sin() as f32 * 0.375;
+        let actual = pcm[0][frame];
+        assert!(
+            (actual - expected).abs() < 0.005,
+            "frame {frame}: {actual} vs {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn long_timeline_varispeed_sinc_does_not_overflow() -> TestResult {
+    let start = 3_600_000_000;
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let asset = register(
+        &mut project,
+        &mut sources,
+        "late",
+        AssetKind::Audio,
+        44_099,
+        4_800,
+        1,
+        |_, frame| (std::f64::consts::TAU * 1_000.0 * frame as f64 / 44_099.0).sin() as f32 * 0.375,
+    )?;
+    let mut clip = new_clip("late", &asset, start, 0, 50_000);
+    clip.speed = 1.234_567;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [clip])));
+    let mut mixer = OfflineMixer::with_range(&project, sources, Some((start, start + 50_000)))?;
+    let block = mixer.next_block(usize::MAX)?;
+    assert_eq!(block.channel_stride, 2_400);
+    assert!(block.samples.iter().all(|sample| sample.is_finite()));
     Ok(())
 }

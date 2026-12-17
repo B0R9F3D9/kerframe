@@ -2,8 +2,32 @@ use kerframe_core::{
     Animated, Asset, AssetStatus, Clip, Keyframe, Project, TimeUs, TrackKind, us_to_sample,
 };
 
+use crate::resample::{CLIP_SPEED_GRID_FEATURE, CLIP_SPEED_RATIO_FEATURE, ClipRate};
 use crate::source::LanePcm;
 use crate::{AudioError, AudioSourceProvider, STEREO_CHANNELS, finite, silent_samples};
+
+fn validate_clip_speed(clip: &Clip, asset: &Asset, target_rate: u32) -> Result<(), AudioError> {
+    let speed = ClipRate::from_speed(clip.speed).ok_or_else(|| AudioError::Unsupported {
+        clip_id: clip.id.clone(),
+        feature: CLIP_SPEED_GRID_FEATURE,
+    })?;
+    let source_rate = asset
+        .metadata
+        .audio_streams
+        .iter()
+        .find(|stream| stream.stream_index == clip.audio.stream_index)
+        .map(|stream| stream.sample_rate)
+        .ok_or(AudioError::InvalidPcm(
+            "audio clip stream metadata is missing",
+        ))?;
+    if !speed.fits_rates(source_rate, target_rate) {
+        return Err(AudioError::Unsupported {
+            clip_id: clip.id.clone(),
+            feature: CLIP_SPEED_RATIO_FEATURE,
+        });
+    }
+    Ok(())
+}
 
 /// Stereo PCM with the left plane followed by the right plane.
 #[derive(Debug, PartialEq)]
@@ -138,12 +162,7 @@ impl<'project, P: AudioSourceProvider> OfflineMixer<'project, P> {
                     if asset.status == AssetStatus::MissingMedia {
                         continue;
                     }
-                    if clip.speed != 1.0 {
-                        return Err(AudioError::Unsupported {
-                            clip_id: clip.id.clone(),
-                            feature: "clip speed other than 1.0",
-                        });
-                    }
+                    validate_clip_speed(clip, asset, sample_rate)?;
                     if clip.audio.fade_in_us != 0 || clip.audio.fade_out_us != 0 {
                         return Err(AudioError::Unsupported {
                             clip_id: clip.id.clone(),

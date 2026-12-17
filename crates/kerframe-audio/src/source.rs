@@ -1,6 +1,8 @@
 use kerframe_core::{Asset, AudioChannelMode, TimeUs, TrackId, round_i128};
 
-use crate::resample::{VoiceResampler, media_output_frame};
+use crate::resample::{
+    CLIP_SPEED_GRID_FEATURE, CLIP_SPEED_RATIO_FEATURE, ClipRate, VoiceResampler, media_output_frame,
+};
 use crate::{AudioChunk, AudioError, finite, silent_samples};
 
 const WINDOW_US: TimeUs = 1_000_000;
@@ -242,27 +244,40 @@ impl<'project> LanePcm<'project> {
         target_rate: u32,
         timeline_frame: i64,
     ) -> Result<(), AudioError> {
+        let speed = ClipRate::from_speed(clip.speed).ok_or_else(|| AudioError::Unsupported {
+            clip_id: clip.id.clone(),
+            feature: CLIP_SPEED_GRID_FEATURE,
+        })?;
         let frame = media_output_frame(
             clip.source_in,
             clip.timeline_start,
             target_rate,
             timeline_frame,
+            speed,
         )?;
         let start_us = TimeUs::try_from(round_i128(
-            i128::from(frame) * i128::from(WINDOW_US),
-            i128::from(target_rate),
+            i128::from(frame) * i128::from(WINDOW_US) * i128::from(speed.num),
+            i128::from(target_rate) * i128::from(speed.den),
         ))
         .unwrap_or(TimeUs::MAX);
         let (source_rate, channels) =
             self.source
                 .select(provider, asset, clip.audio.stream_index, start_us)?;
+        if !speed.fits_rates(source_rate, target_rate) {
+            return Err(AudioError::Unsupported {
+                clip_id: clip.id.clone(),
+                feature: CLIP_SPEED_RATIO_FEATURE,
+            });
+        }
         let mode = clip.audio.channel_mode;
         let channels = if mode == AudioChannelMode::Stereo {
             usize::from(channels)
         } else {
             1
         };
-        let plan = if source_rate == target_rate {
+        let plan = if u64::from(source_rate) * u64::from(speed.num)
+            == u64::from(target_rate) * u64::from(speed.den)
+        {
             while self.scratch.len() < channels {
                 self.scratch.push(silent_samples(DIRECT_BLOCK)?);
             }
@@ -271,14 +286,20 @@ impl<'project> LanePcm<'project> {
             let mut plan = if let Some(index) = self
                 .plans
                 .iter()
-                .position(|plan| plan.matches(source_rate, channels))
+                .position(|plan| plan.matches(source_rate, channels, speed))
             {
                 self.plans.remove(index)
             } else {
                 if self.plans.len() == PLANS_PER_LANE {
                     self.plans.remove(0);
                 }
-                VoiceResampler::new(source_rate, target_rate, channels)?
+                VoiceResampler::new_scaled(
+                    source_rate,
+                    target_rate,
+                    speed.num,
+                    speed.den,
+                    channels,
+                )?
             };
             plan.reset_at(frame)?;
             self.plans.push(plan);

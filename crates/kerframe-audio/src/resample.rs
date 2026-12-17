@@ -9,7 +9,7 @@ use crate::{AudioError, silent_samples};
 
 const FFT_MIN_CHUNK: usize = 256;
 const FFT_MAX_CHUNK: usize = 32_768;
-const MAX_FFT_PERIOD: u32 = 1024;
+const MAX_FFT_PERIOD: u64 = 1024;
 const SINC_OUTPUT_BLOCK: usize = 256;
 const SINC_MIN_TAPS: usize = 256;
 const SINC_MAX_TAPS: usize = 4096;
@@ -25,6 +25,7 @@ type FillInput<'a> = dyn FnMut(i64, &mut [Vec<f32>], usize) -> Result<(), AudioE
 pub(crate) struct VoiceResampler {
     source_rate: u32,
     channels: usize,
+    speed: ClipRate,
     plan: Plan,
 }
 
@@ -34,25 +35,6 @@ enum Plan {
 }
 
 impl VoiceResampler {
-    pub(crate) fn new(
-        source_rate: u32,
-        target_rate: u32,
-        channels: usize,
-    ) -> Result<Self, AudioError> {
-        let faster = source_rate.max(target_rate);
-        let slower = source_rate.min(target_rate);
-        if slower < MIN_RATE
-            || faster > MAX_RATE
-            || u64::from(faster) > u64::from(slower) * MAX_RATE_RATIO
-        {
-            return Err(AudioError::ResampleRates {
-                source_rate,
-                target_rate,
-            });
-        }
-        Self::new_ratio(source_rate, target_rate, channels)
-    }
-
     pub(crate) fn new_scaled(
         source_rate: u32,
         target_rate: u32,
@@ -68,42 +50,42 @@ impl VoiceResampler {
                 target_rate,
             });
         }
-        let source = u64::from(source_rate) * u64::from(speed_num);
-        let target = u64::from(target_rate) * u64::from(speed_den);
-        let slower = source.min(target);
-        if slower == 0 || source.max(target) > slower * MAX_RATE_RATIO {
+        let speed =
+            ClipRate::from_ratio(speed_num, speed_den).ok_or(AudioError::ResampleRates {
+                source_rate,
+                target_rate,
+            })?;
+        if !speed.fits_rates(source_rate, target_rate) {
             return Err(AudioError::ResampleRates {
                 source_rate,
                 target_rate,
             });
         }
-        let gcd = gcd64(source, target);
-        let source = u32::try_from(source / gcd).map_err(|_| AudioError::SizeOverflow)?;
-        let target = u32::try_from(target / gcd).map_err(|_| AudioError::SizeOverflow)?;
-        Self::new_ratio(source, target, channels)
-    }
-
-    fn new_ratio(source_rate: u32, target_rate: u32, channels: usize) -> Result<Self, AudioError> {
-        let divisor = gcd(source_rate, target_rate);
-        let plan = if source_rate.max(target_rate) / divisor <= MAX_FFT_PERIOD {
+        let source = u64::from(source_rate) * u64::from(speed.num);
+        let target = u64::from(target_rate) * u64::from(speed.den);
+        let divisor = gcd(source, target);
+        let reduced_in = source / divisor;
+        let reduced_out = target / divisor;
+        let plan = if reduced_in.max(reduced_out) <= MAX_FFT_PERIOD {
             Plan::Fft(Box::new(FftPlan::new(
-                source_rate,
-                target_rate,
-                divisor,
+                reduced_in as u32,
+                reduced_out as u32,
+                1,
                 channels,
             )?))
         } else {
-            Plan::Sinc(SincPlan::new(source_rate, target_rate, channels)?)
+            Plan::Sinc(SincPlan::new(reduced_in, reduced_out, channels)?)
         };
         Ok(Self {
             source_rate,
             channels,
+            speed,
             plan,
         })
     }
 
-    pub(crate) fn matches(&self, source_rate: u32, channels: usize) -> bool {
-        self.source_rate == source_rate && self.channels == channels
+    pub(crate) fn matches(&self, source_rate: u32, channels: usize, speed: ClipRate) -> bool {
+        self.source_rate == source_rate && self.channels == channels && self.speed == speed
     }
 
     pub(crate) fn reset_at(&mut self, output_frame: i64) -> Result<(), AudioError> {
@@ -270,29 +252,34 @@ struct SincPlan {
 }
 
 impl SincPlan {
-    fn new(source: u32, target: u32, channels: usize) -> Result<Self, AudioError> {
-        let src = source as usize;
-        let dst = target as usize;
+    fn new(source: u64, target: u64, channels: usize) -> Result<Self, AudioError> {
+        let src = u128::from(source);
+        let dst = u128::from(target);
         // A downsampling filter needs more input taps for the same output
         // bandwidth. The cap still keeps memory bounded for extreme rates.
-        let taps = (SINC_MIN_TAPS * src)
+        let taps = (SINC_MIN_TAPS as u128 * src)
             .div_ceil(dst)
-            .clamp(SINC_MIN_TAPS, SINC_MAX_TAPS)
-            .next_multiple_of(8);
+            .clamp(SINC_MIN_TAPS as u128, SINC_MAX_TAPS as u128);
+        let taps = usize::try_from(taps).map_err(|_| AudioError::SizeOverflow)?;
+        let taps = taps.next_multiple_of(8);
         let kernel = make_interpolator(
             taps,
-            f64::from(target) / f64::from(source),
+            target as f64 / source as f64,
             None,
             SINC_PHASES,
             WindowFunction::BlackmanHarris2,
         );
-        let capacity = (SINC_OUTPUT_BLOCK * src).div_ceil(dst) + kernel.nbr_points() + 2;
+        let capacity = usize::try_from((SINC_OUTPUT_BLOCK as u128 * src).div_ceil(dst))
+            .map_err(|_| AudioError::SizeOverflow)?
+            .checked_add(kernel.nbr_points())
+            .and_then(|value| value.checked_add(2))
+            .ok_or(AudioError::SizeOverflow)?;
         Ok(Self {
             kernel: Box::new(kernel),
             input: buffers(channels, capacity)?,
             output: PlanarOutput::new(channels, SINC_OUTPUT_BLOCK)?,
-            source_rate: i64::from(source),
-            target_rate: i64::from(target),
+            source_rate: i64::try_from(source).map_err(|_| AudioError::SizeOverflow)?,
+            target_rate: i64::try_from(target).map_err(|_| AudioError::SizeOverflow)?,
             frame: 0,
         })
     }
@@ -302,21 +289,28 @@ impl SincPlan {
         let position = i128::from(self.frame) * i128::from(self.source_rate);
         let input_centre = i64::try_from(position.div_euclid(denominator))
             .map_err(|_| AudioError::SizeOverflow)?;
-        let mut remainder = position.rem_euclid(denominator) as i64;
+        let mut remainder = position.rem_euclid(denominator);
         let taps = self.kernel.nbr_points();
         let first = input_centre
-            .checked_sub((taps / 2) as i64)
+            .checked_sub(i64::try_from(taps / 2).map_err(|_| AudioError::SizeOverflow)?)
             .ok_or(AudioError::SizeOverflow)?;
-        let last =
-            (remainder + (SINC_OUTPUT_BLOCK as i64 - 1) * self.source_rate) / self.target_rate;
-        fill_input(first, &mut self.input, last as usize + taps + 1)?;
+        let last = (remainder
+            + i128::from(SINC_OUTPUT_BLOCK as i64 - 1) * i128::from(self.source_rate))
+            / denominator;
+        let count = usize::try_from(last)
+            .map_err(|_| AudioError::SizeOverflow)?
+            .checked_add(taps)
+            .and_then(|value| value.checked_add(1))
+            .ok_or(AudioError::SizeOverflow)?;
+        fill_input(first, &mut self.input, count)?;
 
-        let mut centre_offset = 0;
+        let mut centre_offset = 0usize;
         let phases = self.kernel.get_sincs();
         for frame in 0..SINC_OUTPUT_BLOCK {
-            let fraction = remainder * SINC_PHASES as i64;
-            let phase = (fraction / self.target_rate) as usize;
-            let weight = (fraction % self.target_rate) as f32 / self.target_rate as f32;
+            let fraction = remainder * i128::from(SINC_PHASES as i64);
+            let phase =
+                usize::try_from(fraction / denominator).map_err(|_| AudioError::SizeOverflow)?;
+            let weight = (fraction % denominator) as f32 / self.target_rate as f32;
             // Rubato's final table row is centred at N/2; after it we shift
             // the input by one sample and continue at the first fractional row.
             let (low_offset, low_phase) = if phase == 0 {
@@ -337,9 +331,13 @@ impl SincPlan {
                     low * (1.0 - weight) + high * weight
                 };
             }
-            remainder += self.source_rate;
-            centre_offset += (remainder / self.target_rate) as usize;
-            remainder %= self.target_rate;
+            remainder += i128::from(self.source_rate);
+            let advance =
+                usize::try_from(remainder / denominator).map_err(|_| AudioError::SizeOverflow)?;
+            centre_offset = centre_offset
+                .checked_add(advance)
+                .ok_or(AudioError::SizeOverflow)?;
+            remainder %= denominator;
         }
         self.frame = self
             .frame
@@ -354,25 +352,63 @@ fn buffers(channels: usize, frames: usize) -> Result<Vec<Vec<f32>>, AudioError> 
     (0..channels).map(|_| silent_samples(frames)).collect()
 }
 
+pub(crate) const CLIP_SPEED_GRID_FEATURE: &str =
+    "clip speed outside the representable audio rate grid";
+pub(crate) const CLIP_SPEED_RATIO_FEATURE: &str =
+    "clip speed and audio rate ratio outside the 128x resampler range";
+
+/// A clip's scalar speed on an exact rational sample lattice. A millionth
+/// resolves decimal project speed settings without cumulative float drift.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ClipRate {
+    pub(crate) num: u32,
+    pub(crate) den: u32,
+}
+
+impl ClipRate {
+    pub(crate) fn from_speed(speed: f64) -> Option<Self> {
+        const STEPS: u32 = 1_000_000;
+        let steps = (speed * f64::from(STEPS)).round();
+        if !(1.0..=f64::from(u32::MAX)).contains(&steps) {
+            return None;
+        }
+        Self::from_ratio(steps as u32, STEPS)
+    }
+
+    pub(crate) fn from_ratio(num: u32, den: u32) -> Option<Self> {
+        if num == 0 || den == 0 {
+            return None;
+        }
+        let divisor = u32::try_from(gcd(u64::from(num), u64::from(den))).ok()?;
+        Some(Self {
+            num: num / divisor,
+            den: den / divisor,
+        })
+    }
+
+    pub(crate) fn fits_rates(self, source_rate: u32, target_rate: u32) -> bool {
+        let source = u128::from(source_rate) * u128::from(self.num);
+        let target = u128::from(target_rate) * u128::from(self.den);
+        let slower = source.min(target);
+        slower != 0 && source.max(target) <= slower * u128::from(MAX_RATE_RATIO)
+    }
+}
+
 pub(crate) fn media_output_frame(
     source_in: i64,
     timeline_start: i64,
     target_rate: u32,
     timeline_frame: i64,
+    rate: ClipRate,
 ) -> Result<i64, AudioError> {
-    let offset = (i128::from(source_in) - i128::from(timeline_start)) * i128::from(target_rate);
-    i64::try_from(i128::from(timeline_frame) + round_i128(offset, 1_000_000))
+    let n = i128::from(rate.num);
+    let offset = (i128::from(source_in) * i128::from(rate.den) - i128::from(timeline_start) * n)
+        * i128::from(target_rate);
+    i64::try_from(i128::from(timeline_frame) + round_i128(offset, 1_000_000 * n))
         .map_err(|_| AudioError::SizeOverflow)
 }
 
-fn gcd(mut left: u32, mut right: u32) -> u32 {
-    while right != 0 {
-        (left, right) = (right, left % right);
-    }
-    left
-}
-
-fn gcd64(mut left: u64, mut right: u64) -> u64 {
+fn gcd(mut left: u64, mut right: u64) -> u64 {
     while right != 0 {
         (left, right) = (right, left % right);
     }
@@ -381,13 +417,13 @@ fn gcd64(mut left: u64, mut right: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::VoiceResampler;
+    use super::{ClipRate, VoiceResampler};
     use crate::AudioError;
 
     #[test]
     fn rejects_rates_whose_filter_would_span_multiple_pcm_windows() {
         assert!(matches!(
-            VoiceResampler::new(383, 48_000, 1),
+            VoiceResampler::new_scaled(383, 48_000, 1, 1, 1),
             Err(AudioError::ResampleRates {
                 source_rate: 383,
                 target_rate: 48_000
@@ -398,6 +434,11 @@ mod tests {
     #[test]
     fn scaled_rates_reduce_before_conversion() -> Result<(), AudioError> {
         let mut plan = VoiceResampler::new_scaled(48_000, 48_000, 8_192, 1_024, 2)?;
+        assert!(plan.matches(48_000, 2, ClipRate { num: 8, den: 1 }));
+        assert_eq!(
+            ClipRate::from_ratio(8_192, 1_024),
+            Some(ClipRate { num: 8, den: 1 })
+        );
         let (left, right) = plan.read_planar(16, |_, planes, frames| {
             planes[0][..frames].fill(0.25);
             planes[1][..frames].fill(0.25);
@@ -414,8 +455,23 @@ mod tests {
     }
 
     #[test]
+    fn sinc_plan_handles_hour_long_output_frames() -> Result<(), AudioError> {
+        let mut plan = VoiceResampler::new_scaled(44_099, 48_000, 1_234_567, 1_000_000, 1)?;
+        plan.reset_at(3_600 * 48_000)?;
+        let (left, right) = plan.read_planar(16, |start, planes, frames| {
+            assert!(start > 0);
+            planes[0][..frames].fill(0.25);
+            Ok(())
+        })?;
+        assert_eq!(left.len(), 16);
+        assert!(left.iter().all(|sample| sample.is_finite()));
+        assert_eq!(right.len(), 16);
+        Ok(())
+    }
+
+    #[test]
     fn coprime_start_reads_near_input_position_not_the_previous_second() -> Result<(), AudioError> {
-        let mut plan = VoiceResampler::new(44_099, 48_000, 1)?;
+        let mut plan = VoiceResampler::new_scaled(44_099, 48_000, 1, 1, 1)?;
         plan.reset_at(47_999)?;
         let mut reads = 0;
         let (left, right) = plan.read_planar(16, |start, planes, frames| {
