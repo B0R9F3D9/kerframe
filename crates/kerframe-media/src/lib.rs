@@ -35,9 +35,11 @@
 //! ```
 pub mod audio;
 pub mod cache;
+mod conform;
 pub mod encoders;
 pub mod peaks;
 pub mod probe;
+mod stream_audio;
 
 mod buffer_pool;
 mod contract;
@@ -52,6 +54,10 @@ mod util;
 pub use audio::{AudioChunk, MixerAudioDecoder, decode_audio_chunk, decode_audio_chunk_in};
 pub use buffer_pool::{BufferPoolStats, ByteBufferPool};
 pub use cache::{CacheStats, FrameCache, FrameCacheConfig, FrameCacheKey};
+pub use conform::{
+    AudioConformCache, AudioPreparation, ConformEncoding, ConformedAudio, prepare_audio,
+    spawn_audio_prepare,
+};
 pub use contract::{
     CpuPlanes, ExternalSurface, FrameMeta, FrameOffsets, FramePayload, FrameProvider, FrameRequest,
     FrameSet, MAX_FRAME_OFFSETS, MediaError, Plane, PlaneIter, PlaneRef, VideoFrame,
@@ -78,4 +84,5 @@ pub use probe::{
     DEFAULT_IMAGE_SEQUENCE_FPS, ProbeOptions, ProbeResult, asset_from_probe, probe_file,
     probe_file_with_options, probe_file_with_sequence_fps,
 };
+pub use stream_audio::{AudioStreamHub, AudioStreamSession, PreparedAudioWindow, ReadyAudioWindow};
 pub use timeline::DecodeStats;

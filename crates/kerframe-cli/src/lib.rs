@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod audio_source;
+#[cfg(feature = "playback")]
+mod stream_source;
 
 pub use audio_source::MediaAudioSource;
 
@@ -12,6 +14,9 @@ pub fn project_playback(
     project_dir: Option<std::path::PathBuf>,
 ) -> Result<kerframe_audio::DevicePlayback, kerframe_audio::PlaybackError> {
     kerframe_audio::DevicePlayback::spawn(move || {
-        kerframe_audio::ProjectPcmSource::new(project, MediaAudioSource::new(project_dir))
+        kerframe_audio::ProjectPcmSource::new(
+            project,
+            stream_source::StreamingMediaSource::new(project_dir)?,
+        )
     })
 }

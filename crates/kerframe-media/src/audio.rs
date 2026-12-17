@@ -39,7 +39,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use kerframe_core::{Asset, TimeUs, TrackId, round_i128, us_to_sample};
-use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters};
+use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters, AVPacket};
 use rsmpeg::avformat::AVFormatContextInput;
 use rsmpeg::avutil::{AVChannelLayout, AVFrame, AVRational};
 use rsmpeg::error::RsmpegError;
@@ -134,7 +134,7 @@ pub(crate) fn decode_audio_chunk_in_with_stats(
     decode_audio_chunk_with_input(asset, &mut input, start_us, duration_us, stats)
 }
 
-const MAX_MIXER_DECODERS: usize = 8;
+const MAX_MIXER_DECODERS: usize = 16;
 
 /// Bounded cache of audio readers for offline PCM windows. Consecutive reads
 /// retain decoder, priming and sample-clock state; discontinuities still seek.
@@ -142,6 +142,7 @@ const MAX_MIXER_DECODERS: usize = 8;
 pub struct MixerAudioDecoder {
     inputs: VecDeque<MixerReader>,
     stats: DecodeStats,
+    buffer_packets: bool,
 }
 
 impl std::fmt::Debug for MixerAudioDecoder {
@@ -153,6 +154,13 @@ impl std::fmt::Debug for MixerAudioDecoder {
 }
 
 impl MixerAudioDecoder {
+    pub(crate) fn for_prefetch() -> Self {
+        Self {
+            buffer_packets: true,
+            ..Self::default()
+        }
+    }
+
     /// Snapshot of seeks performed by these offline PCM readers.
     #[must_use]
     pub fn decode_stats(&self) -> DecodeStats {
@@ -243,7 +251,8 @@ impl MixerAudioDecoder {
             }
             MixerReader {
                 lane: lane.cloned(),
-                input: AudioFile::new(path, stream_index, AudioOutput::Mixer),
+                input: AudioFile::new(path, stream_index, AudioOutput::Mixer)
+                    .buffer_packets(self.buffer_packets),
             }
         };
         let chunk = decode_audio_chunk_with_input(
@@ -502,6 +511,7 @@ struct AudioFile {
     output: AudioOutput,
     reader: Option<OpenedAudio>,
     resume_at: Option<TimeUs>,
+    buffer_packets: bool,
 }
 
 impl AudioFile {
@@ -512,7 +522,13 @@ impl AudioFile {
             output,
             reader: None,
             resume_at: None,
+            buffer_packets: false,
         }
+    }
+
+    fn buffer_packets(mut self, enabled: bool) -> Self {
+        self.buffer_packets = enabled;
+        self
     }
 
     fn resume_position(&self, start_us: TimeUs) -> Option<TimeUs> {
@@ -566,7 +582,11 @@ impl AudioFile {
         self.resume_at = None;
         // Preserve the exact rewind/priming behavior after a coarse seek.
         if self.reader.is_none() || !seek {
-            self.reader = Some(OpenedAudio::open(&self.path, self.stream_index)?);
+            let mut reader = OpenedAudio::open(&self.path, self.stream_index)?;
+            if self.buffer_packets {
+                reader.packets = Some(PacketRing::default());
+            }
+            self.reader = Some(reader);
         }
         self.reader
             .as_mut()
@@ -678,6 +698,7 @@ struct OpenedAudio {
     channels: u32,
     named_layout: bool,
     state: Option<DrainState>,
+    packets: Option<PacketRing>,
 }
 
 impl OpenedAudio {
@@ -753,6 +774,7 @@ impl OpenedAudio {
             channels,
             named_layout: native_speaker_layout(&codecpar.ch_layout()),
             state: None,
+            packets: None,
         })
     }
 
@@ -800,6 +822,9 @@ impl OpenedAudio {
             }
         }
         self.decoder.flush_buffers();
+        if let Some(packets) = &mut self.packets {
+            *packets = PacketRing::default();
+        }
         let normalized_seek_ts = if seek_used {
             seek_ts.saturating_sub(base_ts)
         } else {
@@ -851,7 +876,11 @@ impl OpenedAudio {
                 state.eof = true;
                 break;
             }
-            match self.format.read_packet() {
+            let packet = match &mut self.packets {
+                Some(queue) => queue.next(&mut self.format, self.stream_idx, self.time_base),
+                None => self.format.read_packet(),
+            };
+            match packet {
                 Ok(Some(packet)) => {
                     if packet.stream_index == self.stream_idx
                         && let Err(error) = self.decoder.send_packet(Some(&packet))
@@ -889,6 +918,61 @@ impl OpenedAudio {
             }
         };
         Ok((params, outcome))
+    }
+}
+
+const PACKET_HORIZON_US: TimeUs = 3_000_000;
+const PACKET_BYTE_LIMIT: usize = 8 * 1024 * 1024;
+const PACKET_SLOT_LIMIT: usize = 8192;
+
+/// Bounded compressed audio lookahead owned by the shared I/O worker's reader.
+/// It is reset on seeks; while the cursor advances the codec sees original order.
+#[derive(Default)]
+struct PacketRing {
+    pending: VecDeque<AVPacket>,
+    pending_error: Option<RsmpegError>,
+    done: bool,
+}
+
+impl PacketRing {
+    fn next(
+        &mut self,
+        input: &mut AVFormatContextInput,
+        stream: i32,
+        time_base: AVRational,
+    ) -> Result<Option<AVPacket>, RsmpegError> {
+        if let Some(packet) = self.pending.pop_front() {
+            return Ok(Some(packet));
+        }
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        let mut duration = 0i64;
+        let mut bytes = 0usize;
+        while !self.done
+            && duration < PACKET_HORIZON_US
+            && bytes < PACKET_BYTE_LIMIT
+            && self.pending.len() < PACKET_SLOT_LIMIT
+        {
+            match input.read_packet() {
+                Ok(Some(packet)) if packet.stream_index == stream => {
+                    let packet_us = crate::timeline::stream_ts_to_us(packet.duration, time_base);
+                    duration =
+                        duration.saturating_add(if packet_us > 0 { packet_us } else { 10_000 });
+                    bytes = bytes.saturating_add(usize::try_from(packet.size).unwrap_or(0));
+                    self.pending.push_back(packet);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => self.done = true,
+                Err(error) if self.pending.is_empty() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "audio packet lookahead stopped after a read error");
+                    self.pending_error = Some(error);
+                    self.done = true;
+                }
+            }
+        }
+        Ok(self.pending.pop_front())
     }
 }
 

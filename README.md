@@ -10,8 +10,8 @@ Kerframe — открытый видеоредактор (NLE) на Rust для 
 
 | Что работает сейчас | Что в разработке |
 | :--- | :--- |
-| Ядро проекта `kerframe-core`: `Project`, таймлайн, `Animated<T>`, транзакции, `Undo/Redo`, `.kerframe.json` | Audio Conform, DSP, прямой экспорт через `rsmpeg` без `ffmpeg` CLI и VFR PTS-маппинг |
-| `kerframe-media`: probe, декодер видео и планарного PCM, `.peaks`, автодетект энкодеров; `kerframe-audio`: офлайн-стереомикс и ресемплинг, `cpal` playback на `rtrb` с `ClockSeqlock`, J/K/L shuttle/reverse и выходным ресемплером | GUI-редактор на `iced`: таймлайн, плеер, инспектор, темы, HUD |
+| Ядро проекта `kerframe-core`: `Project`, таймлайн, `Animated<T>`, транзакции, `Undo/Redo`, `.kerframe.json` | Общий PacketRing, DSP, прямой экспорт через `rsmpeg` без `ffmpeg` CLI и VFR PTS-маппинг |
+| `kerframe-media`: probe, декодер видео и планарного PCM, `.peaks`, автодетект энкодеров, позиционный Audio Conform Cache; `kerframe-audio`: офлайн-стереомикс и ресемплинг, `cpal` playback на `rtrb` с `ClockSeqlock`, J/K/L shuttle/reverse и выходным ресемплером | GUI-редактор на `iced`: таймлайн, плеер, инспектор, темы, HUD |
 | `kerframe-render`: GPU-композитор `wgpu`, WGSL-шейдеры, color pipeline, экспорт NV12/10-bit | Эффекты, цветокоррекция/LUT, маски, переходы, кейфреймы, субтитры |
 | `kerframe-cli`: подкоманды `render`, `probe`, `encoders` | Live MCP и headless MCP для ИИ-агентов (Claude Code / Cursor), zero-copy GPU-конвейер |
 

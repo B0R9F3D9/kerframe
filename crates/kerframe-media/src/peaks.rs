@@ -233,11 +233,11 @@ pub fn select_peaks_level_for_viewport(base_count: u32, viewport_width_px: u32) 
 }
 
 #[derive(Debug, Clone)]
-struct ComputedPeaksData {
-    peaks: AudioPeaks,
-    channels: u16,
-    sample_rate: u32,
-    total_samples: u64,
+pub(crate) struct ComputedPeaksData {
+    pub peaks: AudioPeaks,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub total_samples: u64,
 }
 
 /// Computes waveform peaks for `stream_index` (real `ffprobe` index) with `step_ms` resolution.
@@ -269,6 +269,17 @@ fn compute_peaks_from_file(
     stream_index: u32,
     step_ms: u32,
 ) -> Result<ComputedPeaksData, MediaError> {
+    compute_peaks_from_file_observed(asset, path, stream_index, step_ms, |_| Ok(()))
+}
+
+pub(crate) fn compute_peaks_from_file_observed(
+    asset: &Asset,
+    path: &Path,
+    stream_index: u32,
+    step_ms: u32,
+    mut observe: impl FnMut(&crate::audio::PcmFrame) -> Result<(), MediaError>,
+) -> Result<ComputedPeaksData, MediaError> {
+    validate_step_ms(step_ms)?;
     let mut peaks: Vec<AudioPeak> = Vec::new();
     let mut sample_rate = 0u32;
     let mut channels = 0u32;
@@ -292,6 +303,7 @@ fn compute_peaks_from_file(
                 sample_rate, channels, frame.sample_rate, frame.channels
             )));
         }
+        observe(frame)?;
         let frame_count = frame.frame_count();
         let mut offset = 0;
         while offset < frame_count {
@@ -580,7 +592,7 @@ fn quantize_and_build_pyramid(peaks: &[AudioPeak]) -> Vec<Vec<(i16, i16)>> {
     levels
 }
 
-fn write_binary_peaks_file(
+pub(crate) fn write_binary_peaks_file(
     path: &Path,
     peaks: &AudioPeaks,
     path_hash: [u8; 8],
@@ -808,7 +820,9 @@ impl PeaksPool {
                 .name(format!("kerframe-peaks-{index}"))
                 .spawn(move || {
                     while let Ok(job) = jobs.recv() {
-                        job();
+                        if std::panic::catch_unwind(AssertUnwindSafe(job)).is_err() {
+                            tracing::warn!("audio worker job panicked");
+                        }
                     }
                 }) {
                 Ok(_) => workers += 1,
@@ -829,6 +843,12 @@ impl PeaksPool {
 }
 
 static PEAKS_POOL: OnceLock<PeaksPool> = OnceLock::new();
+
+pub(crate) fn submit_audio_job(job: PeaksJob) -> Result<(), PeaksJob> {
+    PEAKS_POOL
+        .get_or_init(|| PeaksPool::new(MAX_PEAKS_WORKERS))
+        .submit(job)
+}
 
 /// Computes (or loads) peaks on a bounded global worker pool and sends the single result through
 /// the returned bounded(1) channel. Worker panics are caught and converted into an error message.
@@ -883,8 +903,7 @@ fn spawn_peaks_generation_with_cache(
         });
         let _ = sender.send(result);
     });
-    let pool = PEAKS_POOL.get_or_init(|| PeaksPool::new(MAX_PEAKS_WORKERS));
-    if pool.submit(job).is_err() {
+    if submit_audio_job(job).is_err() {
         let _ = error_sender.send(Err(MediaError::Other(
             "peaks worker pool is unavailable".to_owned(),
         )));
@@ -905,7 +924,7 @@ where
     }
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_owned()
     } else if let Some(message) = payload.downcast_ref::<String>() {
