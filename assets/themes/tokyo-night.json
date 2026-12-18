@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "id": "tokyo-night",
+  "name": "Tokyo Night",
+  "appearance": "dark",
+  "ui": {
+    "bg_base": "#16161e",
+    "bg_panel": "#1a1b26",
+    "bg_surface": "#24283b",
+    "bg_hover": "#292e42",
+    "border_subtle": "#292e42",
+    "border_strong": "#3b4261",
+    "text_primary": "#c0caf5",
+    "text_secondary": "#a9b1d6",
+    "text_muted": "#565f89",
+    "accent": "#7aa2f7",
+    "accent_foreground": "#16161e",
+    "danger": "#f7768e",
+    "warning": "#e0af68",
+    "success": "#9ece6a"
+  },
+  "metrics": {
+    "radius_sm": 4.0,
+    "radius_md": 6.0,
+    "border_width": 1.0,
+    "panel_gap": 1.0,
+    "ui_scale": 1.0
+  },
+  "nle": {
+    "viewport_bg": "#16161e",
+    "playhead": "#f7768e",
+    "selection_ring": "#7aa2f7",
+    "snap_guide": "#e0af68",
+    "ruler_text": "#565f89",
+    "ruler_tick": "#292e42",
+    "clip_video_bg": "#1f2335",
+    "clip_video_border": "#3b4261",
+    "clip_audio_bg": "#1b2a2a",
+    "clip_audio_border": "#3d8c6a",
+    "clip_text_bg": "#2a2433",
+    "clip_text_border": "#6a5a8c",
+    "waveform_fill": "#9ece6a",
+    "keyframe_diamond": "#e0af68",
+    "agent_highlight": "#bb9af7"
+  }
+}

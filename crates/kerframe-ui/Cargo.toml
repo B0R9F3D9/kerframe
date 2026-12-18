@@ -9,3 +9,20 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+kerframe-core.workspace = true
+kerframe-media.workspace = true
+kerframe-render.workspace = true
+kerframe-audio.workspace = true
+bytemuck.workspace = true
+wgpu.workspace = true
+iced.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc.workspace = true

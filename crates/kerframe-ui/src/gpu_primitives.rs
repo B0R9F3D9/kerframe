@@ -1,0 +1,1245 @@
+//! GPU instanced waveform/filmstrip primitives and `ThumbnailAtlas` metadata.
+
+use std::collections::BTreeMap;
+use std::mem::size_of;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytemuck::{Pod, Zeroable};
+use iced::widget::shader::{Pipeline, Primitive, Viewport};
+use iced::{Color, Rectangle};
+use kerframe_core::{AudioPeak, Clip, TimeUs};
+
+static NEXT_PRIMITIVE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_primitive_id() -> u64 {
+    NEXT_PRIMITIVE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Shared per-frame slots for a `Pipeline` type: each primitive instance owns a slot keyed by
+/// its stable id so multiple prepares in one frame never overwrite each other's vertex data.
+struct SlotBuffers {
+    buffers: Vec<wgpu::Buffer>,
+    capacities: Vec<usize>,
+    allocations: BTreeMap<u64, (usize, u32)>,
+    next_slot: usize,
+}
+
+impl SlotBuffers {
+    fn new() -> Self {
+        Self {
+            buffers: Vec::new(),
+            capacities: Vec::new(),
+            allocations: BTreeMap::new(),
+            next_slot: 0,
+        }
+    }
+
+    fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u64, data: &[T]) {
+        let slot = self.next_slot;
+        self.next_slot = self.next_slot.saturating_add(1);
+        let count = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        if self.buffers.len() <= slot {
+            let capacity = data.len().max(1).next_power_of_two();
+            self.buffers
+                .push(create_vertex_buffer::<T>(device, capacity));
+            self.capacities.push(capacity);
+        } else if self.capacities[slot] < data.len() {
+            let capacity = data.len().next_power_of_two();
+            self.buffers[slot] = create_vertex_buffer::<T>(device, capacity);
+            self.capacities[slot] = capacity;
+        }
+        if !data.is_empty() {
+            queue.write_buffer(
+                &self.buffers[slot],
+                0,
+                bytemuck::cast_slice(&data[..count as usize]),
+            );
+        }
+        self.allocations.insert(id, (slot, count));
+    }
+
+    fn allocation(&self, id: u64) -> Option<(&wgpu::Buffer, u32)> {
+        let (slot, count) = *self.allocations.get(&id)?;
+        self.buffers
+            .get(slot)
+            .map(|buffer| (buffer, count))
+            .filter(|(_, count)| *count > 0)
+    }
+
+    fn trim(&mut self) {
+        self.allocations.clear();
+        self.next_slot = 0;
+    }
+}
+
+fn create_vertex_buffer<T>(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("kerframe-instanced-vertices"),
+        size: (capacity * size_of::<T>()).max(1) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// One instanced waveform bar in clip-space coordinates `[x0, y0, x1, y1]` + straight RGBA.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+pub struct PeakInstance {
+    pub rect: [f32; 4],
+    pub color: [f32; 4],
+}
+
+impl PeakInstance {
+    #[must_use]
+    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32, color: Color) -> Self {
+        Self {
+            rect: [x0, y0, x1, y1],
+            color: [color.r, color.g, color.b, color.a],
+        }
+    }
+}
+
+const PEAKS_WGSL: &str = r#"
+struct VsOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) color: vec4<f32>,
+) -> VsOutput {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let corner = corners[vertex_index % 6u];
+    let x = rect.x + (rect.z - rect.x) * corner.x;
+    let y = rect.y + (rect.w - rect.y) * corner.y;
+    var out: VsOutput;
+    out.position = vec4<f32>(x, y, 0.0, 1.0);
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color.rgb * in.color.a, in.color.a);
+}
+"#;
+
+pub struct PeaksPipeline {
+    pipeline: wgpu::RenderPipeline,
+    slots: SlotBuffers,
+}
+
+impl std::fmt::Debug for PeaksPipeline {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PeaksPipeline")
+            .field("slots", &self.slots.buffers.len())
+            .finish()
+    }
+}
+
+impl Pipeline for PeaksPipeline {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kerframe-peaks-shader"),
+            source: wgpu::ShaderSource::Wgsl(PEAKS_WGSL.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kerframe-peaks-pipeline-layout"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kerframe-peaks-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: size_of::<PeakInstance>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 16,
+                            shader_location: 1,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            slots: SlotBuffers::new(),
+        }
+    }
+
+    fn trim(&mut self) {
+        self.slots.trim();
+    }
+}
+
+/// Instanced bar primitive for one audio clip waveform.
+#[derive(Debug)]
+pub struct PeaksPrimitive {
+    bars: Vec<PeakInstance>,
+    count: u32,
+    id: u64,
+}
+
+impl Clone for PeaksPrimitive {
+    fn clone(&self) -> Self {
+        Self {
+            bars: self.bars.clone(),
+            count: self.count,
+            id: next_primitive_id(),
+        }
+    }
+}
+
+impl PeaksPrimitive {
+    #[must_use]
+    pub fn new(bars: Vec<PeakInstance>) -> Self {
+        let count = u32::try_from(bars.len()).unwrap_or(u32::MAX);
+        Self {
+            bars,
+            count,
+            id: next_primitive_id(),
+        }
+    }
+
+    #[must_use]
+    pub fn bars(&self) -> &[PeakInstance] {
+        &self.bars
+    }
+
+    #[must_use]
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+}
+
+impl Primitive for PeaksPrimitive {
+    type Pipeline = PeaksPipeline;
+
+    fn prepare(
+        &self,
+        pipeline: &mut Self::Pipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _bounds: &Rectangle,
+        _viewport: &Viewport,
+    ) {
+        pipeline
+            .slots
+            .write(device, queue, self.id, &self.bars[..self.count as usize]);
+    }
+
+    fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let Some((buffer, count)) = pipeline.slots.allocation(self.id) else {
+            return true;
+        };
+        render_pass.set_pipeline(&pipeline.pipeline);
+        render_pass.set_vertex_buffer(0, buffer.slice(..));
+        render_pass.draw(0..6, 0..count);
+        true
+    }
+}
+
+/// Encodes visible audio peaks into clip-space GPU bars, mapping source peaks through
+/// `clip.source_in` and clipping bars to the viewport/clip rectangle.
+#[must_use]
+pub fn encode_peak_bars(
+    peaks: &[AudioPeak],
+    step_us: TimeUs,
+    clip: &Clip,
+    viewport_start_us: TimeUs,
+    viewport_end_us: TimeUs,
+    viewport_x: Rectangle,
+    color: Color,
+) -> Vec<PeakInstance> {
+    if peaks.is_empty()
+        || step_us <= 0
+        || clip.duration <= 0
+        || viewport_end_us <= viewport_start_us
+        || viewport_x.width <= 0.0
+        || viewport_x.height <= 0.0
+    {
+        return Vec::new();
+    }
+    let clip_timeline_start = clip.timeline_start;
+    let clip_timeline_end = clip.timeline_end();
+    let visible_start = viewport_start_us.max(clip_timeline_start);
+    let visible_end = viewport_end_us.min(clip_timeline_end);
+    if visible_end <= visible_start {
+        return Vec::new();
+    }
+    let speed = if clip.speed.is_finite() && clip.speed > 0.0 {
+        clip.speed
+    } else {
+        1.0
+    };
+    let local_to_source = |local_us: TimeUs| -> TimeUs {
+        kerframe_core::scale_time_us(local_us, speed).unwrap_or(local_us)
+    };
+    let source_to_local = |source_offset_us: TimeUs| -> TimeUs {
+        (source_offset_us as f64 / speed).round() as TimeUs
+    };
+    let source_visible_start = clip
+        .source_in
+        .saturating_add(local_to_source(visible_start - clip_timeline_start));
+    let source_visible_end = clip
+        .source_in
+        .saturating_add(local_to_source(visible_end - clip_timeline_start));
+    if source_visible_end <= 0 {
+        return Vec::new();
+    }
+    let first = usize::try_from(source_visible_start.max(0) / step_us).unwrap_or(usize::MAX);
+    let last = usize::try_from(source_visible_end.max(0).saturating_add(step_us - 1) / step_us)
+        .unwrap_or(usize::MAX);
+    let start = first.min(peaks.len());
+    let end = last.min(peaks.len());
+    if start >= end {
+        return Vec::new();
+    }
+    let span_us = viewport_end_us - viewport_start_us;
+    let viewport_x0 = f64::from(viewport_x.x);
+    let viewport_y0 = f64::from(viewport_x.y);
+    let width = f64::from(viewport_x.width);
+    let height = f64::from(viewport_x.height);
+    let center_y = viewport_y0 + height * 0.5;
+    let half_height = height * 0.46;
+    let mut bars = Vec::with_capacity(end - start);
+    for (peak_index, peak) in peaks[start..end].iter().enumerate() {
+        let peak_index = start + peak_index;
+        let peak_source_start = (peak_index as i64).saturating_mul(step_us);
+        let sample_start = clip_timeline_start.saturating_add(source_to_local(
+            peak_source_start.saturating_sub(clip.source_in),
+        ));
+        let sample_end = clip_timeline_start.saturating_add(source_to_local(
+            peak_source_start
+                .saturating_add(step_us)
+                .saturating_sub(clip.source_in),
+        ));
+        let bar_start = sample_start.max(visible_start);
+        let bar_end = sample_end.min(visible_end);
+        if bar_end <= bar_start {
+            continue;
+        }
+        let x0 = viewport_x0 + width * (bar_start - viewport_start_us) as f64 / span_us as f64;
+        let x1 = viewport_x0 + width * (bar_end - viewport_start_us) as f64 / span_us as f64;
+        let mut y_top = center_y - f64::from(peak.max.clamp(-1.0, 1.0)) * half_height;
+        let mut y_bottom = center_y - f64::from(peak.min.clamp(-1.0, 1.0)) * half_height;
+        let min_height = 1.0_f64.min(height);
+        if y_bottom - y_top < min_height {
+            let middle = (y_top + y_bottom) * 0.5;
+            y_top = middle - min_height * 0.5;
+            y_bottom = middle + min_height * 0.5;
+        }
+        y_top = y_top.clamp(viewport_y0, viewport_y0 + height);
+        y_bottom = y_bottom.clamp(viewport_y0, viewport_y0 + height);
+        let (clip_x0, clip_x1) = (
+            ((x0 - viewport_x0) / width * 2.0 - 1.0) as f32,
+            ((x1 - viewport_x0) / width * 2.0 - 1.0) as f32,
+        );
+        let (clip_y_top, clip_y_bottom) = (
+            (1.0 - (y_top - viewport_y0) / height * 2.0) as f32,
+            (1.0 - (y_bottom - viewport_y0) / height * 2.0) as f32,
+        );
+        bars.push(PeakInstance::new(
+            clip_x0,
+            clip_y_top,
+            clip_x1,
+            clip_y_bottom,
+            color,
+        ));
+    }
+    bars
+}
+
+/// Fixed 2048×2048 tile atlas metadata for I-frame filmstrip thumbnails.
+pub const ATLAS_SIZE: u32 = 2048;
+pub const ATLAS_TILE_WIDTH: u32 = 160;
+pub const ATLAS_TILE_HEIGHT: u32 = 90;
+pub const ATLAS_TILE_BYTES: usize = ATLAS_TILE_WIDTH as usize * ATLAS_TILE_HEIGHT as usize * 4;
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TileKey {
+    pub asset_fingerprint: u64,
+    pub stream_index: u32,
+    pub pts_us: TimeUs,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AtlasTile {
+    pub slot: usize,
+    pub x: u32,
+    pub y: u32,
+    pub generation: u64,
+}
+
+#[derive(Debug)]
+struct Slot {
+    key: Option<TileKey>,
+    last_used: u64,
+    generation: u64,
+}
+
+/// LRU metadata over a `2048×2048` Rgba8UnormSrgb UI-device texture with `160×90` tiles.
+#[derive(Debug)]
+pub struct ThumbnailAtlas {
+    slots: Vec<Slot>,
+    lookup: BTreeMap<TileKey, usize>,
+    clock: u64,
+    next_generation: u64,
+}
+
+impl Default for ThumbnailAtlas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThumbnailAtlas {
+    #[must_use]
+    pub fn new() -> Self {
+        let columns = ATLAS_SIZE / ATLAS_TILE_WIDTH;
+        let rows = ATLAS_SIZE / ATLAS_TILE_HEIGHT;
+        let capacity = (columns * rows) as usize;
+        Self {
+            slots: (0..capacity)
+                .map(|_| Slot {
+                    key: None,
+                    last_used: 0,
+                    generation: 0,
+                })
+                .collect(),
+            lookup: BTreeMap::new(),
+            clock: 0,
+            next_generation: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn columns() -> u32 {
+        ATLAS_SIZE / ATLAS_TILE_WIDTH
+    }
+
+    #[must_use]
+    pub const fn rows() -> u32 {
+        ATLAS_SIZE / ATLAS_TILE_HEIGHT
+    }
+
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lookup.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lookup.is_empty()
+    }
+
+    /// Returns an existing tile or evicts the least recently used slot for `key`.
+    /// `generation` changes only when a slot receives new tile content.
+    pub fn allocate(&mut self, key: TileKey) -> AtlasTile {
+        self.clock = self.clock.saturating_add(1);
+        if let Some(&slot) = self.lookup.get(&key) {
+            self.slots[slot].last_used = self.clock;
+            return Self::tile(slot, self.slots[slot].generation);
+        }
+        let slot = self
+            .slots
+            .iter()
+            .enumerate()
+            .find(|(_, slot)| slot.key.is_none())
+            .map(|(index, _)| index)
+            .unwrap_or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, slot)| slot.last_used)
+                    .map(|(index, _)| index)
+                    .unwrap_or(0)
+            });
+        if let Some(old) = self.slots[slot].key.take() {
+            self.lookup.remove(&old);
+        }
+        self.next_generation = self.next_generation.saturating_add(1);
+        self.slots[slot].key = Some(key.clone());
+        self.slots[slot].last_used = self.clock;
+        self.slots[slot].generation = self.next_generation;
+        self.lookup.insert(key, slot);
+        Self::tile(slot, self.slots[slot].generation)
+    }
+
+    fn tile(slot: usize, generation: u64) -> AtlasTile {
+        let columns = Self::columns();
+        let column = slot as u32 % columns;
+        let row = slot as u32 / columns;
+        AtlasTile {
+            slot,
+            x: column * ATLAS_TILE_WIDTH,
+            y: row * ATLAS_TILE_HEIGHT,
+            generation,
+        }
+    }
+
+    /// Pixels of the atlas texture as `(width, height, rgba8_len)`.
+    #[must_use]
+    pub const fn texture_descriptor() -> (u32, u32, usize) {
+        (
+            ATLAS_SIZE,
+            ATLAS_SIZE,
+            (ATLAS_SIZE as usize) * (ATLAS_SIZE as usize) * 4,
+        )
+    }
+}
+
+/// One `160×90` RGBA8 tile with the monotonic content generation of its atlas slot.
+#[derive(Clone, Debug)]
+pub struct FilmstripTileUpdate {
+    pub x: u32,
+    pub y: u32,
+    pub generation: u64,
+    pub rgba: Arc<[u8]>,
+}
+
+impl FilmstripTileUpdate {
+    #[must_use]
+    pub fn new(x: u32, y: u32, generation: u64, rgba: Arc<[u8]>) -> Self {
+        Self {
+            x,
+            y,
+            generation,
+            rgba,
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.rgba.len() == ATLAS_TILE_BYTES
+            && self.x.is_multiple_of(ATLAS_TILE_WIDTH)
+            && self.y.is_multiple_of(ATLAS_TILE_HEIGHT)
+    }
+}
+
+/// Snapshot of live filmstrip atlas tiles for one UI frame.
+///
+/// `tiles` carries all currently cached tiles with per-tile slot generations. The pipeline
+/// uploads every tile newer than its applied generation, so a skipped UI frame cannot strand
+/// a dirty tile, and a stale primitive cannot overwrite newer GPU tiles.
+#[derive(Clone, Debug)]
+pub struct FilmstripAtlas {
+    pub generation: u64,
+    pub tiles: Arc<[FilmstripTileUpdate]>,
+}
+
+impl FilmstripAtlas {
+    #[must_use]
+    pub fn new(generation: u64, tiles: impl Into<Arc<[FilmstripTileUpdate]>>) -> Self {
+        Self {
+            generation,
+            tiles: tiles.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn should_publish_to(&self, uploaded_generation: u64) -> bool {
+        self.generation > uploaded_generation
+    }
+
+    pub fn tiles_after(
+        &self,
+        uploaded_generation: u64,
+    ) -> impl Iterator<Item = &FilmstripTileUpdate> + '_ {
+        self.tiles
+            .iter()
+            .filter(move |tile| tile.generation > uploaded_generation)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+pub struct FilmstripInstance {
+    pub rect: [f32; 4],
+    pub uv: [f32; 4],
+}
+
+impl FilmstripInstance {
+    #[must_use]
+    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4]) -> Self {
+        Self {
+            rect: [x0, y0, x1, y1],
+            uv,
+        }
+    }
+}
+
+const FILMSTRIP_WGSL: &str = r#"
+struct VsOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+) -> VsOutput {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let corner = corners[vertex_index % 6u];
+    let x = rect.x + (rect.z - rect.x) * corner.x;
+    let y = rect.y + (rect.w - rect.y) * corner.y;
+    var out: VsOutput;
+    out.position = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(
+        mix(uv_rect.x, uv_rect.z, corner.x),
+        mix(uv_rect.y, uv_rect.w, corner.y),
+    );
+    return out;
+}
+
+@group(0) @binding(0) var atlas_texture: texture_2d<f32>;
+@group(0) @binding(1) var atlas_sampler: sampler;
+
+@fragment
+fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
+    let sample = textureSample(atlas_texture, atlas_sampler, in.uv);
+    return vec4<f32>(sample.rgb * sample.a, sample.a);
+}
+"#;
+
+pub struct FilmstripPipeline {
+    pipeline: wgpu::RenderPipeline,
+    slots: SlotBuffers,
+    atlas_texture: wgpu::Texture,
+    atlas_generation: u64,
+    bind_group: wgpu::BindGroup,
+}
+
+impl std::fmt::Debug for FilmstripPipeline {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FilmstripPipeline")
+            .field("slots", &self.slots.buffers.len())
+            .field("atlas_generation", &self.atlas_generation)
+            .finish()
+    }
+}
+
+impl Pipeline for FilmstripPipeline {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kerframe-filmstrip-shader"),
+            source: wgpu::ShaderSource::Wgsl(FILMSTRIP_WGSL.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kerframe-filmstrip-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kerframe-filmstrip-pipeline-layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kerframe-filmstrip-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: size_of::<FilmstripInstance>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 16,
+                            shader_location: 1,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kerframe-filmstrip-atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS_SIZE,
+                height: ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kerframe-filmstrip-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..wgpu::SamplerDescriptor::default()
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerframe-filmstrip-bind-group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        Self {
+            pipeline,
+            slots: SlotBuffers::new(),
+            atlas_texture,
+            atlas_generation: 0,
+            bind_group,
+        }
+    }
+
+    fn trim(&mut self) {
+        self.slots.trim();
+    }
+}
+
+/// Instanced filmstrip primitive sampling tiles from the UI-device `ThumbnailAtlas`.
+#[derive(Debug)]
+pub struct FilmstripPrimitive {
+    tiles: Vec<FilmstripInstance>,
+    atlas: Option<FilmstripAtlas>,
+    count: u32,
+    id: u64,
+}
+
+impl Clone for FilmstripPrimitive {
+    fn clone(&self) -> Self {
+        Self {
+            tiles: self.tiles.clone(),
+            atlas: self.atlas.clone(),
+            count: self.count,
+            id: next_primitive_id(),
+        }
+    }
+}
+
+impl FilmstripPrimitive {
+    #[must_use]
+    pub fn new(tiles: Vec<FilmstripInstance>, atlas: Option<FilmstripAtlas>) -> Self {
+        let count = u32::try_from(tiles.len()).unwrap_or(u32::MAX);
+        Self {
+            tiles,
+            atlas,
+            count,
+            id: next_primitive_id(),
+        }
+    }
+
+    #[must_use]
+    pub fn tiles(&self) -> &[FilmstripInstance] {
+        &self.tiles
+    }
+}
+
+impl Primitive for FilmstripPrimitive {
+    type Pipeline = FilmstripPipeline;
+
+    fn prepare(
+        &self,
+        pipeline: &mut Self::Pipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _bounds: &Rectangle,
+        _viewport: &Viewport,
+    ) {
+        if let Some(atlas) = &self.atlas
+            && atlas.should_publish_to(pipeline.atlas_generation)
+        {
+            for tile in atlas.tiles_after(pipeline.atlas_generation) {
+                if !tile.is_valid()
+                    || tile.x > ATLAS_SIZE - ATLAS_TILE_WIDTH
+                    || tile.y > ATLAS_SIZE - ATLAS_TILE_HEIGHT
+                {
+                    continue;
+                }
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &pipeline.atlas_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: tile.x,
+                            y: tile.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &tile.rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(ATLAS_TILE_WIDTH * 4),
+                        rows_per_image: Some(ATLAS_TILE_HEIGHT),
+                    },
+                    wgpu::Extent3d {
+                        width: ATLAS_TILE_WIDTH,
+                        height: ATLAS_TILE_HEIGHT,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            pipeline.atlas_generation = atlas.generation;
+        }
+        pipeline
+            .slots
+            .write(device, queue, self.id, &self.tiles[..self.count as usize]);
+    }
+
+    fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let Some((buffer, count)) = pipeline.slots.allocation(self.id) else {
+            return true;
+        };
+        render_pass.set_pipeline(&pipeline.pipeline);
+        render_pass.set_bind_group(0, &pipeline.bind_group, &[]);
+        render_pass.set_vertex_buffer(0, buffer.slice(..));
+        render_pass.draw(0..6, 0..count);
+        true
+    }
+}
+
+/// Encodes visible atlas tiles as GPU instances clipped to the viewport.
+#[must_use]
+pub fn encode_filmstrip_tiles(
+    tile_slots: &[(TimeUs, AtlasTile)],
+    viewport_start_us: TimeUs,
+    viewport_end_us: TimeUs,
+    viewport_width: f32,
+) -> Vec<FilmstripInstance> {
+    if viewport_end_us <= viewport_start_us || viewport_width <= 0.0 {
+        return Vec::new();
+    }
+    let span_us = (viewport_end_us - viewport_start_us) as f64;
+    let width_px = f64::from(viewport_width);
+    let tile_duration_us = (span_us * 0.08).max(1.0);
+    let mut out = Vec::new();
+    for &(pts_us, tile) in tile_slots {
+        let start = pts_us as f64;
+        let end = start + tile_duration_us;
+        if end <= viewport_start_us as f64 || start >= viewport_end_us as f64 {
+            continue;
+        }
+        let visible_start = start.max(viewport_start_us as f64);
+        let visible_end = end.min(viewport_end_us as f64);
+        if visible_end <= visible_start {
+            continue;
+        }
+        let x0 = (visible_start - viewport_start_us as f64) / span_us * width_px;
+        let x1 = (visible_end - viewport_start_us as f64) / span_us * width_px;
+        let frac0 = ((visible_start - start) / tile_duration_us) as f32;
+        let frac1 = ((visible_end - start) / tile_duration_us) as f32;
+        let clip_x0 = (x0 / width_px * 2.0 - 1.0) as f32;
+        let clip_x1 = (x1 / width_px * 2.0 - 1.0) as f32;
+        if clip_x1 <= clip_x0 {
+            continue;
+        }
+        let u0 = (tile.x as f32 + frac0 * ATLAS_TILE_WIDTH as f32) / ATLAS_SIZE as f32;
+        let u1 = (tile.x as f32 + frac1 * ATLAS_TILE_WIDTH as f32) / ATLAS_SIZE as f32;
+        let v0 = tile.y as f32 / ATLAS_SIZE as f32;
+        let v1 = (tile.y + ATLAS_TILE_HEIGHT) as f32 / ATLAS_SIZE as f32;
+        // Top NDC is +y and texture v=0 is the top row, so both axes run top-to-bottom.
+        out.push(FilmstripInstance::new(
+            clip_x0,
+            0.9,
+            clip_x1,
+            -0.9,
+            [u0, v0, u1, v1],
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ATLAS_TILE_BYTES, ATLAS_TILE_HEIGHT, ATLAS_TILE_WIDTH, AtlasTile, FilmstripAtlas,
+        FilmstripPrimitive, FilmstripTileUpdate, PeaksPrimitive, ThumbnailAtlas, TileKey,
+        encode_filmstrip_tiles, encode_peak_bars,
+    };
+    use iced::Color;
+    use iced::Rectangle;
+    use kerframe_core::{AssetId, AudioPeak, Clip, ClipId};
+
+    #[test]
+    fn peak_bars_cull_to_viewport_and_stay_inside_non_zero_bounds() {
+        let peaks = vec![
+            AudioPeak {
+                min: -0.5,
+                max: 0.5
+            };
+            100
+        ];
+        let clip = Clip::new_media(
+            ClipId::from("clip"),
+            AssetId::from("asset"),
+            0,
+            0,
+            1_000_000,
+        );
+        let bars = encode_peak_bars(
+            &peaks,
+            10_000,
+            &clip,
+            200_000,
+            400_000,
+            Rectangle {
+                x: 100.0,
+                y: 40.0,
+                width: 400.0,
+                height: 100.0,
+            },
+            Color::WHITE,
+        );
+        assert_eq!(bars.len(), 20);
+        assert!(
+            bars.iter()
+                .all(|bar| bar.rect[0] >= -1.0 && bar.rect[2] <= 1.0)
+        );
+        assert!(
+            bars.iter()
+                .all(|bar| bar.rect[1] >= -1.0 && bar.rect[3] <= 1.0)
+        );
+        assert!(PeaksPrimitive::new(bars).count() > 0);
+    }
+
+    #[test]
+    fn peak_bars_respect_source_in_and_keep_silence_visible() {
+        let peaks = vec![
+            AudioPeak {
+                min: -0.2,
+                max: 0.2
+            };
+            30
+        ];
+        let clip = Clip::new_media(
+            ClipId::from("clip"),
+            AssetId::from("asset"),
+            500_000,
+            100_000,
+            100_000,
+        );
+        let bars = encode_peak_bars(
+            &peaks,
+            10_000,
+            &clip,
+            500_000,
+            600_000,
+            Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 500.0,
+                height: 100.0,
+            },
+            Color::WHITE,
+        );
+        assert_eq!(bars.len(), 10);
+        assert!((bars[0].rect[0] + 1.0).abs() < 1e-4);
+        assert!((bars[9].rect[2] - 1.0).abs() < 1e-4);
+
+        let silence = vec![AudioPeak { min: 0.0, max: 0.0 }; 5];
+        let silent_clip =
+            Clip::new_media(ClipId::from("silent"), AssetId::from("asset"), 0, 0, 50_000);
+        let silent_bars = encode_peak_bars(
+            &silence,
+            10_000,
+            &silent_clip,
+            0,
+            50_000,
+            Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 40.0,
+            },
+            Color::WHITE,
+        );
+        assert_eq!(silent_bars.len(), 5);
+        assert!(
+            silent_bars
+                .iter()
+                .all(|bar| (bar.rect[1] - bar.rect[3]).abs() > 0.0)
+        );
+    }
+
+    #[test]
+    fn peak_bars_compress_source_timeline_for_sped_up_clips() {
+        let peaks = vec![
+            AudioPeak {
+                min: -0.3,
+                max: 0.3
+            };
+            100
+        ];
+        let mut clip = Clip::new_media(ClipId::from("clip"), AssetId::from("asset"), 0, 0, 500_000);
+        clip.speed = 2.0;
+        let bars = encode_peak_bars(
+            &peaks,
+            10_000,
+            &clip,
+            0,
+            500_000,
+            Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 500.0,
+                height: 100.0,
+            },
+            Color::WHITE,
+        );
+        assert_eq!(bars.len(), 100);
+        assert!((bars[0].rect[0] + 1.0).abs() < 1e-4);
+        assert!((bars[99].rect[2] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn thumbnail_atlas_evicts_lru_and_keeps_generation_on_hit() {
+        let mut atlas = ThumbnailAtlas::new();
+        assert_eq!(ATLAS_TILE_WIDTH, 160);
+        assert_eq!(ATLAS_TILE_HEIGHT, 90);
+        assert_eq!(ATLAS_TILE_BYTES, 57_600);
+        let capacity = atlas.capacity();
+        assert_eq!(
+            ThumbnailAtlas::columns() * ThumbnailAtlas::rows(),
+            capacity as u32
+        );
+        let mut first = None;
+        let mut third = None;
+        for index in 0..capacity {
+            let tile = atlas.allocate(TileKey {
+                asset_fingerprint: 7,
+                stream_index: 0,
+                pts_us: index as i64,
+            });
+            if index == 0 {
+                first = Some(tile);
+            }
+            if index == 2 {
+                third = Some(tile);
+            }
+        }
+        assert_eq!(atlas.len(), capacity);
+        let Some(first) = first else {
+            return;
+        };
+        let Some(third) = third else {
+            return;
+        };
+        let first_key = TileKey {
+            asset_fingerprint: 7,
+            stream_index: 0,
+            pts_us: 0,
+        };
+        let hit = atlas.allocate(first_key);
+        assert_eq!(hit.generation, first.generation);
+        let reused = atlas.allocate(TileKey {
+            asset_fingerprint: 7,
+            stream_index: 0,
+            pts_us: 1,
+        });
+        assert_eq!(reused.generation, hit.generation.saturating_add(1));
+        let evicted = atlas.allocate(TileKey {
+            asset_fingerprint: 7,
+            stream_index: 0,
+            pts_us: 10_000,
+        });
+        assert_eq!(evicted.slot, third.slot);
+        assert_ne!(evicted.generation, third.generation);
+        assert_eq!(atlas.len(), capacity);
+    }
+
+    #[test]
+    fn filmstrip_tiles_clip_left_edge_and_map_dirty_tile_uploads() {
+        let tiles = vec![
+            (
+                950_000,
+                AtlasTile {
+                    slot: 0,
+                    x: 0,
+                    y: 0,
+                    generation: 1,
+                },
+            ),
+            (
+                1_000_000,
+                AtlasTile {
+                    slot: 1,
+                    x: ATLAS_TILE_WIDTH,
+                    y: ATLAS_TILE_HEIGHT,
+                    generation: 1,
+                },
+            ),
+        ];
+        let instances = encode_filmstrip_tiles(&tiles, 1_000_000, 2_000_000, 1_000.0);
+        assert_eq!(instances.len(), 2);
+        assert!(
+            instances
+                .iter()
+                .all(|tile| tile.rect[0] >= -1.0 && tile.rect[2] <= 1.0)
+        );
+        assert!(
+            instances[0].uv[0] > 0.0,
+            "left-clipped tile crops its atlas UV"
+        );
+        assert_eq!(instances[0].rect[1], 0.9);
+        assert_eq!(instances[0].rect[3], -0.9);
+        assert!(instances[0].uv[1] < instances[0].uv[3]);
+        assert!(
+            FilmstripTileUpdate::new(
+                0,
+                0,
+                1,
+                std::sync::Arc::from(vec![0u8; ATLAS_TILE_BYTES].into_boxed_slice())
+            )
+            .is_valid()
+        );
+        let atlas = FilmstripAtlas::new(
+            1,
+            vec![FilmstripTileUpdate::new(
+                0,
+                0,
+                1,
+                std::sync::Arc::from(vec![0u8; ATLAS_TILE_BYTES].into_boxed_slice()),
+            )],
+        );
+        let primitive = FilmstripPrimitive::new(instances, Some(atlas));
+        assert_eq!(primitive.tiles().len(), 2);
+    }
+
+    #[test]
+    fn filmstrip_atlas_generation_filters_skipped_frames_and_rejects_stale_primitive() {
+        let tile_a = FilmstripTileUpdate::new(
+            0,
+            0,
+            1,
+            std::sync::Arc::from(vec![1u8; ATLAS_TILE_BYTES].into_boxed_slice()),
+        );
+        let tile_b = FilmstripTileUpdate::new(
+            ATLAS_TILE_WIDTH,
+            0,
+            2,
+            std::sync::Arc::from(vec![2u8; ATLAS_TILE_BYTES].into_boxed_slice()),
+        );
+        let frame_one = FilmstripAtlas::new(1, vec![tile_a.clone()]);
+        let frame_two = FilmstripAtlas::new(2, vec![tile_a, tile_b]);
+
+        // Pipeline missed generation 1; generation 2 snapshot still carries tile A (gen 1).
+        assert!(frame_two.should_publish_to(0));
+        let generations: Vec<u64> = frame_two
+            .tiles_after(0)
+            .map(|tile| tile.generation)
+            .collect();
+        assert_eq!(generations, vec![1, 2]);
+
+        // Stale primitive with generation 1 must not overwrite applied generation 2.
+        assert!(!frame_one.should_publish_to(2));
+        assert_eq!(frame_one.tiles_after(2).count(), 0);
+        assert_eq!(frame_two.tiles_after(1).count(), 1);
+    }
+}

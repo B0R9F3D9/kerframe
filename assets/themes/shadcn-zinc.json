@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "id": "shadcn-zinc",
+  "name": "Shadcn Zinc",
+  "appearance": "dark",
+  "ui": {
+    "bg_base": "#09090b",
+    "bg_panel": "#111113",
+    "bg_surface": "#18181b",
+    "bg_hover": "#27272a",
+    "border_subtle": "#27272a",
+    "border_strong": "#3f3f46",
+    "text_primary": "#fafafa",
+    "text_secondary": "#a1a1aa",
+    "text_muted": "#71717a",
+    "accent": "#fafafa",
+    "accent_foreground": "#09090b",
+    "danger": "#ef4444",
+    "warning": "#eab308",
+    "success": "#22c55e"
+  },
+  "metrics": {
+    "radius_sm": 4.0,
+    "radius_md": 6.0,
+    "border_width": 1.0,
+    "panel_gap": 1.0,
+    "ui_scale": 1.0
+  },
+  "nle": {
+    "viewport_bg": "#050505",
+    "playhead": "#ef4444",
+    "selection_ring": "#fafafa",
+    "snap_guide": "#eab308",
+    "ruler_text": "#71717a",
+    "ruler_tick": "#27272a",
+    "clip_video_bg": "#1e293b",
+    "clip_video_border": "#334155",
+    "clip_audio_bg": "#142e25",
+    "clip_audio_border": "#1f4d3d",
+    "clip_text_bg": "#2e241b",
+    "clip_text_border": "#4f3c2b",
+    "waveform_fill": "#4ade80",
+    "keyframe_diamond": "#fbbf24",
+    "agent_highlight": "#818cf8"
+  }
+}

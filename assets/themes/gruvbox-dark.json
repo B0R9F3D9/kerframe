@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "id": "gruvbox-dark",
+  "name": "Gruvbox Dark",
+  "appearance": "dark",
+  "ui": {
+    "bg_base": "#1d2021",
+    "bg_panel": "#282828",
+    "bg_surface": "#3c3836",
+    "bg_hover": "#504945",
+    "border_subtle": "#3c3836",
+    "border_strong": "#665c54",
+    "text_primary": "#ebdbb2",
+    "text_secondary": "#d5c4a1",
+    "text_muted": "#928374",
+    "accent": "#fabd2f",
+    "accent_foreground": "#1d2021",
+    "danger": "#fb4934",
+    "warning": "#fabd2f",
+    "success": "#b8bb26"
+  },
+  "metrics": {
+    "radius_sm": 4.0,
+    "radius_md": 6.0,
+    "border_width": 1.0,
+    "panel_gap": 1.0,
+    "ui_scale": 1.0
+  },
+  "nle": {
+    "viewport_bg": "#1d2021",
+    "playhead": "#fb4934",
+    "selection_ring": "#fabd2f",
+    "snap_guide": "#fabd2f",
+    "ruler_text": "#928374",
+    "ruler_tick": "#3c3836",
+    "clip_video_bg": "#2b3a42",
+    "clip_video_border": "#458588",
+    "clip_audio_bg": "#2a3523",
+    "clip_audio_border": "#98971a",
+    "clip_text_bg": "#3b2b23",
+    "clip_text_border": "#d65d0e",
+    "waveform_fill": "#b8bb26",
+    "keyframe_diamond": "#fabd2f",
+    "agent_highlight": "#83a598"
+  }
+}

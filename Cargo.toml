@@ -47,6 +47,10 @@ wgpu = { version = "27.0", default-features = false, features = ["std", "dx12", 
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "1.0"
 
+# UI (iced_wgpu 0.14 pairs with wgpu 27.0)
+iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
+objc = "0.2"
+
 # CLI / async / diagnostics
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }

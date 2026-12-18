@@ -1,2 +1,12 @@
-//! Iced GUI for Kerframe: player viewport, custom timeline canvas, property inspector,
-//! export monitor, command palette and theme system (Phase 3).
+//! Iced GUI for Kerframe: theme tokens, custom timeline/player primitives, property
+//! inspector, export monitor, command palette and HUD (Phase 3).
+
+pub mod app;
+pub mod fonts;
+pub mod gpu_primitives;
+pub mod macos;
+pub mod player;
+pub mod settings;
+pub mod style;
+pub mod theme;
+pub mod timeline;

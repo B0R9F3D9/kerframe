@@ -1,0 +1,264 @@
+//! Pure `iced` style functions driven exclusively by [`ThemeTokens`].
+
+use iced::widget::{button, container, text_input};
+use iced::{Background, Border, Shadow};
+
+use crate::theme::{ThemeTokens, UiTokens};
+
+fn border(tokens: &ThemeTokens, color: iced::Color) -> Border {
+    Border {
+        color,
+        width: tokens.metrics.border_width,
+        radius: tokens.metrics.radius_sm.into(),
+    }
+}
+
+fn button_style(
+    tokens: &ThemeTokens,
+    background: iced::Color,
+    text: iced::Color,
+    border_color: iced::Color,
+) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: text,
+        border: border(tokens, border_color),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+#[must_use]
+pub fn button_primary(tokens: &ThemeTokens, status: button::Status) -> button::Style {
+    let ui = &tokens.ui;
+    let (background, text) = match status {
+        button::Status::Active | button::Status::Pressed => {
+            (ui.accent.to_iced(), ui.accent_foreground.to_iced())
+        }
+        button::Status::Hovered => (
+            ui.accent.to_iced().scale_alpha(0.9),
+            ui.accent_foreground.to_iced(),
+        ),
+        button::Status::Disabled => (ui.bg_hover.to_iced(), ui.text_secondary.to_iced()),
+    };
+    button_style(tokens, background, text, background)
+}
+
+#[must_use]
+pub fn button_secondary(tokens: &ThemeTokens, status: button::Status) -> button::Style {
+    let ui = &tokens.ui;
+    let (background, text) = match status {
+        button::Status::Active | button::Status::Pressed => {
+            (ui.bg_surface.to_iced(), ui.text_primary.to_iced())
+        }
+        button::Status::Hovered => (ui.bg_hover.to_iced(), ui.text_primary.to_iced()),
+        button::Status::Disabled => (ui.bg_surface.to_iced(), ui.text_muted.to_iced()),
+    };
+    button_style(tokens, background, text, ui.border_subtle.to_iced())
+}
+
+#[must_use]
+pub fn button_ghost(tokens: &ThemeTokens, status: button::Status) -> button::Style {
+    let ui = &tokens.ui;
+    let border = Border {
+        color: iced::Color::TRANSPARENT,
+        width: tokens.metrics.border_width,
+        radius: tokens.metrics.radius_sm.into(),
+    };
+    match status {
+        button::Status::Active | button::Status::Pressed => button::Style {
+            background: None,
+            text_color: ui.text_secondary.to_iced(),
+            border,
+            shadow: Shadow::default(),
+            snap: true,
+        },
+        button::Status::Hovered => button::Style {
+            background: Some(Background::Color(ui.bg_hover.to_iced())),
+            text_color: ui.text_primary.to_iced(),
+            border,
+            shadow: Shadow::default(),
+            snap: true,
+        },
+        button::Status::Disabled => button::Style {
+            background: None,
+            text_color: ui.text_muted.to_iced(),
+            border,
+            shadow: Shadow::default(),
+            snap: true,
+        },
+    }
+}
+
+#[must_use]
+pub fn button_danger(tokens: &ThemeTokens, status: button::Status) -> button::Style {
+    let ui = &tokens.ui;
+    let (background, text) = match status {
+        button::Status::Active | button::Status::Pressed => {
+            (ui.danger.to_iced(), ui.bg_base.to_iced())
+        }
+        button::Status::Hovered => (ui.danger.to_iced().scale_alpha(0.9), ui.bg_base.to_iced()),
+        button::Status::Disabled => (ui.bg_hover.to_iced(), ui.text_secondary.to_iced()),
+    };
+    button_style(tokens, background, text, background)
+}
+
+fn container_style(
+    tokens: &ThemeTokens,
+    background: iced::Color,
+    border_color: iced::Color,
+    radius: f32,
+    text: iced::Color,
+) -> container::Style {
+    container::Style {
+        text_color: Some(text),
+        background: Some(Background::Color(background)),
+        border: Border {
+            color: border_color,
+            width: tokens.metrics.border_width,
+            radius: radius.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+#[must_use]
+pub fn panel_container(tokens: &ThemeTokens) -> container::Style {
+    container_style(
+        tokens,
+        tokens.ui.bg_panel.to_iced(),
+        tokens.ui.border_subtle.to_iced(),
+        tokens.metrics.radius_md,
+        tokens.ui.text_primary.to_iced(),
+    )
+}
+
+#[must_use]
+pub fn card_surface(tokens: &ThemeTokens) -> container::Style {
+    container_style(
+        tokens,
+        tokens.ui.bg_surface.to_iced(),
+        tokens.ui.border_subtle.to_iced(),
+        tokens.metrics.radius_sm,
+        tokens.ui.text_primary.to_iced(),
+    )
+}
+
+#[must_use]
+pub fn modal_backdrop(tokens: &ThemeTokens) -> container::Style {
+    container_style(
+        tokens,
+        tokens.ui.bg_base.to_iced().scale_alpha(0.8),
+        tokens.ui.border_strong.to_iced(),
+        tokens.metrics.radius_md,
+        tokens.ui.text_primary.to_iced(),
+    )
+}
+
+#[must_use]
+pub fn tooltip_box(tokens: &ThemeTokens) -> container::Style {
+    container_style(
+        tokens,
+        tokens.ui.bg_surface.to_iced(),
+        tokens.ui.border_strong.to_iced(),
+        tokens.metrics.radius_sm,
+        tokens.ui.text_primary.to_iced(),
+    )
+}
+
+#[must_use]
+pub fn segmented_item(tokens: &ThemeTokens, active: bool) -> container::Style {
+    let ui = &tokens.ui;
+    let (background, border_color, text) = if active {
+        (
+            ui.accent.to_iced(),
+            ui.accent.to_iced(),
+            ui.accent_foreground.to_iced(),
+        )
+    } else {
+        (
+            ui.bg_surface.to_iced(),
+            ui.border_subtle.to_iced(),
+            ui.text_secondary.to_iced(),
+        )
+    };
+    container_style(
+        tokens,
+        background,
+        border_color,
+        tokens.metrics.radius_sm,
+        text,
+    )
+}
+
+#[must_use]
+pub fn input_text(tokens: &ThemeTokens, focused: bool) -> text_input::Style {
+    let ui: &UiTokens = &tokens.ui;
+    let border_color = if focused {
+        ui.accent.to_iced()
+    } else {
+        ui.border_strong.to_iced()
+    };
+    text_input::Style {
+        background: Background::Color(ui.bg_surface.to_iced()),
+        border: border(tokens, border_color),
+        icon: ui.text_secondary.to_iced(),
+        placeholder: ui.text_muted.to_iced(),
+        value: ui.text_primary.to_iced(),
+        selection: ui.accent.to_iced().scale_alpha(0.35),
+    }
+}
+
+#[must_use]
+pub fn input_numeric(tokens: &ThemeTokens, focused: bool) -> text_input::Style {
+    input_text(tokens, focused)
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::widget::button;
+
+    use super::{button_ghost, button_primary, input_text, panel_container, segmented_item};
+    use crate::theme::{ThemeOverrides, ThemeRegistry};
+
+    #[test]
+    fn styles_use_theme_tokens_and_change_with_theme() -> Result<(), Box<dyn std::error::Error>> {
+        let registry = ThemeRegistry::builtin();
+        let zinc = registry.resolve("shadcn-zinc", &ThemeOverrides::default())?;
+        let oled = registry.resolve("shadcn-oled", &ThemeOverrides::default())?;
+        let primary = button_primary(&zinc, button::Status::Active);
+        assert_eq!(primary.text_color, zinc.ui.accent_foreground.to_iced());
+        assert_eq!(primary.border.radius.top_left, zinc.metrics.radius_sm);
+        assert_eq!(
+            panel_container(&zinc).text_color,
+            Some(zinc.ui.text_primary.to_iced())
+        );
+        assert_eq!(
+            input_text(&zinc, true).border.color,
+            zinc.ui.accent.to_iced()
+        );
+        assert_eq!(
+            segmented_item(&zinc, true).text_color,
+            Some(zinc.ui.accent_foreground.to_iced())
+        );
+
+        let primary_oled = button_primary(&oled, button::Status::Active);
+        assert_eq!(primary_oled.text_color, oled.ui.accent_foreground.to_iced());
+        for status in [
+            button::Status::Active,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ] {
+            let ghost = button_ghost(&zinc, status);
+            assert!(ghost.background.is_none());
+            assert_eq!(ghost.border.color, iced::Color::TRANSPARENT);
+        }
+        let ghost_hovered = button_ghost(&zinc, button::Status::Hovered);
+        assert_eq!(
+            ghost_hovered.background,
+            Some(iced::Background::Color(zinc.ui.bg_hover.to_iced()))
+        );
+        Ok(())
+    }
+}

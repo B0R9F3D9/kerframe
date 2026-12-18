@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "id": "catppuccin-latte",
+  "name": "Catppuccin Latte",
+  "appearance": "light",
+  "ui": {
+    "bg_base": "#eff1f5",
+    "bg_panel": "#e6e9ef",
+    "bg_surface": "#dce0e8",
+    "bg_hover": "#ccd0da",
+    "border_subtle": "#bcc0cc",
+    "border_strong": "#9ca0b0",
+    "text_primary": "#4c4f69",
+    "text_secondary": "#5c5f77",
+    "text_muted": "#7c7f93",
+    "accent": "#1e66f5",
+    "accent_foreground": "#eff1f5",
+    "danger": "#d20f39",
+    "warning": "#df8e1d",
+    "success": "#40a02b"
+  },
+  "metrics": {
+    "radius_sm": 4.0,
+    "radius_md": 6.0,
+    "border_width": 1.0,
+    "panel_gap": 1.0,
+    "ui_scale": 1.0
+  },
+  "nle": {
+    "viewport_bg": "#dce0e8",
+    "playhead": "#d20f39",
+    "selection_ring": "#1e66f5",
+    "snap_guide": "#df8e1d",
+    "ruler_text": "#7c7f93",
+    "ruler_tick": "#bcc0cc",
+    "clip_video_bg": "#d7def5",
+    "clip_video_border": "#7287fd",
+    "clip_audio_bg": "#d9ead9",
+    "clip_audio_border": "#40a02b",
+    "clip_text_bg": "#f4e3d4",
+    "clip_text_border": "#df8e1d",
+    "waveform_fill": "#40a02b",
+    "keyframe_diamond": "#df8e1d",
+    "agent_highlight": "#7287fd"
+  }
+}

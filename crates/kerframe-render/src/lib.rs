@@ -135,8 +135,10 @@ pub mod error;
 pub mod export;
 pub mod frames;
 mod gpu;
+mod gpu_context;
 mod layer_pass;
 mod output_pass;
+mod preview;
 pub mod scene;
 pub mod shaders;
 
@@ -149,4 +151,9 @@ pub use export::{
     export_video_prefetched, export_video_with_options, plan_export,
 };
 pub use frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
+pub use gpu_context::GpuContext;
+pub use preview::{
+    PREVIEW_QUEUE_DEPTH, PREVIEW_RING_SLOTS, PreviewFrame, PreviewRenderer, PreviewRequest,
+    PreviewScale,
+};
 pub use wgpu;
