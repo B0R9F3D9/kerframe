@@ -10,10 +10,10 @@ Kerframe — открытый видеоредактор (NLE) на Rust для 
 
 | Что работает сейчас | Что в разработке |
 | :--- | :--- |
-| Ядро проекта `kerframe-core`: `Project`, таймлайн, `Animated<T>`, транзакции, `Undo/Redo`, `.kerframe.json` | Общий PacketRing, DSP, прямой экспорт через `rsmpeg` без `ffmpeg` CLI и VFR PTS-маппинг |
-| `kerframe-media`: probe, декодер видео и планарного PCM, `.peaks`, автодетект энкодеров, позиционный Audio Conform Cache; `kerframe-audio`: офлайн-стереомикс и ресемплинг, `cpal` playback на `rtrb` с `ClockSeqlock`, J/K/L shuttle/reverse и выходным ресемплером | GUI-редактор на `iced`: таймлайн, плеер, инспектор, темы, HUD |
-| `kerframe-render`: GPU-композитор `wgpu`, WGSL-шейдеры, color pipeline, экспорт NV12/10-bit | Эффекты, цветокоррекция/LUT, маски, переходы, кейфреймы, субтитры |
-| `kerframe-cli`: подкоманды `render`, `probe`, `encoders` | Live MCP и headless MCP для ИИ-агентов (Claude Code / Cursor), zero-copy GPU-конвейер |
+| Ядро проекта `kerframe-core`: `Project`, таймлайн, `Animated<T>`, транзакции, `Undo/Redo`, `.kerframe.json` | GUI-редактор на `iced` (Фаза 3): темы `Shadcn Zinc`, плеер с shared-handle кольцом, `Canvas`-таймлайн, инспектор с живыми VU/LUFS, HUD |
+| `kerframe-media`: probe и VFR `FramePtsIndex`, декодер видео/планарного PCM, `.peaks`, автодетект кодеков, нативный `MediaEncoder` (`AAC`/`Opus`, `faststart`), позиционный Audio Conform Cache | Эффекты, цветокоррекция/LUT, маски, переходы, кейфреймы, субтитры (Фаза 4) |
+| `kerframe-audio`: planar `f32` PCM, ресемплинг/varispeed, EQ/компрессор/gate/limiter/ducking с PDC, micro-fades/кроссфейды, pitch-preserved stretch, живой LUFS-метр и 2-pass нормализация `-14 LUFS`, `cpal` playback на `rtrb` с `ClockSeqlock` и J/K/L shuttle/reverse | Live MCP и headless MCP для ИИ-агентов, zero-copy GPU-конвейер и кэш рендера (Фазы 5–6) |
+| `kerframe-render`: GPU-композитор `wgpu`, WGSL-шейдеры, color pipeline, экспорт NV12/10-bit; `kerframe-cli`: `render`, `probe`, `encoders`, `doctor`, `bench` | Общий `(AssetId, time_cluster)` `PacketRing`, асинхронный планировщик декода (3.9) |
 
 ## Ключевые возможности
 

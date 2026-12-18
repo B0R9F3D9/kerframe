@@ -2074,3 +2074,351 @@ fn clip_effects_run_before_fade_so_gate_does_not_choke_tail() -> TestResult {
     assert!((pcm[0][4_799] - 0.5 / 2_400.0).abs() < 1e-4);
     Ok(())
 }
+
+fn seek_parity_project(pitch_preserved: bool) -> TestResult<(Project, MemorySources)> {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let voice = register(
+        &mut project,
+        &mut sources,
+        "seek-voice",
+        AssetKind::Audio,
+        48_000,
+        300_000,
+        1,
+        |_, frame| {
+            let t = frame as f64 / 48_000.0;
+            let tone = (std::f64::consts::TAU * 180.0 * t).sin() * 0.22
+                + (std::f64::consts::TAU * 720.0 * t).sin() * 0.08;
+            let envelope = if ((frame / 7_000) % 3) == 0 {
+                0.35
+            } else {
+                1.0
+            };
+            (tone * envelope) as f32
+        },
+    )?;
+    let music = register(
+        &mut project,
+        &mut sources,
+        "seek-music",
+        AssetKind::Audio,
+        48_000,
+        300_000,
+        2,
+        |channel, frame| {
+            let t = frame as f64 / 48_000.0;
+            let hz = if channel == 0 { 330.0 } else { 440.0 };
+            let tone = (std::f64::consts::TAU * hz * t).sin() * 0.20;
+            let pulse = 0.08 * ((std::f64::consts::TAU * 2.5 * t).sin() > 0.0) as u8 as f64;
+            (tone + pulse) as f32
+        },
+    )?;
+    let mut voice_clip = new_clip("seek-voice-clip", &voice, 100_000, 150_000, 3_000_000);
+    voice_clip.audio.time_stretch = if pitch_preserved {
+        AudioTimeStretch::PitchPreserved
+    } else {
+        AudioTimeStretch::Varispeed
+    };
+    voice_clip.speed = 1.25;
+    let mut voice_track = track("seek-voice-track", [voice_clip]);
+    voice_track.audio_effects = vec![
+        AudioEffect::Eq3Band {
+            low_db: 2.5,
+            mid_db: -1.5,
+            high_db: 1.0,
+        },
+        AudioEffect::Compressor {
+            threshold_db: -24.0,
+            ratio: 4.0,
+            attack_ms: 5.0,
+            release_ms: 80.0,
+        },
+        AudioEffect::NoiseGate {
+            threshold_db: -46.0,
+            reduction_db: 36.0,
+            attack_ms: 2.0,
+            release_ms: 60.0,
+        },
+        AudioEffect::PeakLimiter {
+            ceiling_dbfs: -2.0,
+            release_ms: 100.0,
+            lookahead_ms: 5,
+        },
+    ];
+    let mut music_clip = new_clip("seek-music-clip", &music, 0, 50_000, 3_200_000);
+    music_clip.audio.volume = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.35, Interpolation::Linear),
+        Keyframe::new(1_200_000, 0.85, Interpolation::EaseInOut),
+        Keyframe::new(3_200_000, 0.55, Interpolation::Linear),
+    ]);
+    let mut music_track = track("seek-music-track", [music_clip]);
+    music_track.audio_effects = vec![
+        AudioEffect::Eq3Band {
+            low_db: -1.0,
+            mid_db: 1.5,
+            high_db: -1.0,
+        },
+        AudioEffect::Compressor {
+            threshold_db: -18.0,
+            ratio: 3.0,
+            attack_ms: 8.0,
+            release_ms: 90.0,
+        },
+    ];
+    music_track.ducking = Some(Ducking {
+        source_track_id: TrackId::from("seek-voice-track"),
+        threshold_db: -26.0,
+        ratio: 6.0,
+        attack_ms: 10.0,
+        release_ms: 120.0,
+    });
+    project
+        .timeline
+        .tracks
+        .extend([Arc::new(music_track), Arc::new(voice_track)]);
+    project.audio_master = kerframe_core::AudioMaster {
+        gain_db: 1.5,
+        true_peak_dbtp: Some(-1.5),
+    };
+    Ok((project, sources))
+}
+
+const SEEK_RANGES: [(usize, usize); 3] = [(29_771, 12_000), (67_123, 15_000), (120_007, 9_000)];
+
+fn read_seek_range(
+    project: &Project,
+    sources: &MemorySources,
+    start_frame: usize,
+    length: usize,
+) -> TestResult<(Vec<f32>, Vec<f32>)> {
+    let end_frame = start_frame + length;
+    let mut mixer = OfflineMixer::with_frame_range(
+        project,
+        sources.clone(),
+        i64::try_from(start_frame)?,
+        i64::try_from(end_frame)?,
+    )?;
+    let mut left = vec![0.0; length];
+    let mut right = left.clone();
+    let mut offset = 0usize;
+    for &block in [1usize, 17, 128, 513, 1024, 137, 512].iter().cycle() {
+        if offset == left.len() {
+            break;
+        }
+        let count = block.min(left.len() - offset);
+        let read = mixer.mix_into(
+            &mut left[offset..offset + count],
+            &mut right[offset..offset + count],
+        )?;
+        assert_eq!(read, count);
+        offset += count;
+    }
+    assert_eq!(offset, length);
+    Ok((left, right))
+}
+
+fn tone_magnitude(project: &Project, channel: &[f32], hz: f64) -> f64 {
+    let w = std::f64::consts::TAU * hz / f64::from(project.canvas.sample_rate);
+    let (mut re, mut im) = (0.0, 0.0);
+    for (i, &sample) in channel.iter().enumerate() {
+        let phase = w * i as f64;
+        re += f64::from(sample) * phase.cos();
+        im -= f64::from(sample) * phase.sin();
+    }
+    (re * re + im * im).sqrt() / channel.len() as f64
+}
+
+#[test]
+fn random_seek_with_stateful_dsp_pdc_and_varispeed_matches_continuous_render() -> TestResult {
+    let (project, sources) = seek_parity_project(false)?;
+    let full = read_pcm(&project, &sources, BLOCKS)?;
+    assert_eq!(full[0].len(), 153_600);
+    for (start_frame, length) in SEEK_RANGES {
+        let (left, right) = read_seek_range(&project, &sources, start_frame, length)?;
+        let mut max_error = 0.0f32;
+        let mut sum_sq = 0.0f64;
+        let mut tail_max = 0.0f32;
+        for (frame, ((l, r), (full_l, full_r))) in left
+            .iter()
+            .zip(&right)
+            .zip(
+                full[0][start_frame..start_frame + length]
+                    .iter()
+                    .zip(&full[1][start_frame..start_frame + length]),
+            )
+            .enumerate()
+        {
+            let error = (l - full_l).abs().max((r - full_r).abs());
+            max_error = max_error.max(error);
+            sum_sq += f64::from(error).powi(2);
+            if frame >= length - 2_000 {
+                tail_max = tail_max.max(error);
+            }
+        }
+        let rms = (sum_sq / length as f64).sqrt() as f32;
+        assert!(
+            max_error <= 1.5e-2,
+            "warmup seek error {max_error} at start {start_frame}"
+        );
+        assert!(rms <= 6e-3, "warmup seek RMS {rms} at start {start_frame}");
+        assert!(
+            tail_max <= 2e-4,
+            "settled seek error {tail_max} at start {start_frame}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn random_seek_pitch_preserved_preserves_envelope_and_pitch_with_stateful_dsp() -> TestResult {
+    let (project, sources) = seek_parity_project(true)?;
+    let full = read_pcm(&project, &sources, BLOCKS)?;
+    assert_eq!(full[0].len(), 153_600);
+    for (start_frame, length) in SEEK_RANGES {
+        let (left, right) = read_seek_range(&project, &sources, start_frame, length)?;
+        assert!(left.iter().chain(&right).all(|sample| sample.is_finite()));
+        let window = 2_400usize;
+        let mut offset = 0usize;
+        while offset + window <= length {
+            let rms = |samples: &[f32]| {
+                (samples
+                    .iter()
+                    .map(|sample| f64::from(*sample).powi(2))
+                    .sum::<f64>()
+                    / samples.len() as f64)
+                    .sqrt() as f32
+            };
+            let seek_left = rms(&left[offset..offset + window]);
+            let seek_right = rms(&right[offset..offset + window]);
+            let full_left = rms(&full[0][start_frame + offset..start_frame + offset + window]);
+            let full_right = rms(&full[1][start_frame + offset..start_frame + offset + window]);
+            let difference = (seek_left - full_left)
+                .abs()
+                .max((seek_right - full_right).abs());
+            assert!(
+                difference <= 2.5e-2,
+                "pitch-preserved window {offset} at start {start_frame}: {} vs {} / {} vs {}",
+                seek_left,
+                full_left,
+                seek_right,
+                full_right
+            );
+            offset += window;
+        }
+        let left_slice = &left[..length];
+        let full_left = &full[0][start_frame..start_frame + length];
+        for hz in [180.0, 720.0] {
+            let seek_tone = tone_magnitude(&project, left_slice, hz);
+            let full_tone = tone_magnitude(&project, full_left, hz);
+            assert!(
+                (seek_tone - full_tone).abs() <= 0.01,
+                "tone {hz} Hz parity at start {start_frame}: {seek_tone} vs {full_tone}"
+            );
+        }
+        let preserved = tone_magnitude(&project, left_slice, 180.0)
+            + tone_magnitude(&project, left_slice, 720.0);
+        let shifted = tone_magnitude(&project, left_slice, 225.0)
+            + tone_magnitude(&project, left_slice, 900.0);
+        assert!(
+            preserved > shifted * 4.0,
+            "pitch was not preserved at start {start_frame}: {preserved} vs {shifted}"
+        );
+    }
+    Ok(())
+}
+
+const PASS1_RATE: u32 = 48_000;
+const PASS1_TEN_MINUTES_FRAMES: usize = 600 * PASS1_RATE as usize;
+
+#[derive(Default)]
+struct ToneSource;
+
+impl AudioSourceProvider for ToneSource {
+    fn decode(
+        &mut self,
+        _lane: &TrackId,
+        _asset: &Asset,
+        _stream_index: u32,
+        start_us: TimeUs,
+        duration_us: TimeUs,
+    ) -> Result<AudioChunk, AudioError> {
+        let start = usize::try_from(us_to_sample(start_us, PASS1_RATE))
+            .map_err(|_| AudioError::SizeOverflow)?;
+        let frames = usize::try_from(us_to_sample(duration_us, PASS1_RATE))
+            .map_err(|_| AudioError::SizeOverflow)?;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for channel in 0..2usize {
+            for frame in start..start + frames {
+                let phase = frame % 48;
+                let sample = if phase < 24 { 0.2 } else { -0.2 };
+                samples.push(if channel == 0 { sample } else { sample * 0.75 });
+            }
+        }
+        Ok(AudioChunk {
+            sample_rate: PASS1_RATE,
+            channels: 2,
+            samples: samples.into(),
+            channel_stride: frames,
+            start_us,
+        })
+    }
+}
+
+#[test]
+fn pass1_ten_minute_stereo_lufs_meets_budget() -> TestResult {
+    let mut project = project_at(PASS1_RATE);
+    let id = AssetId::from("ten-minute-tone");
+    let duration_us = 600_000_000;
+    let asset = online_asset(Asset::new(
+        id.clone(),
+        AssetKind::Audio,
+        "tone.wav",
+        "/tone.wav",
+        AssetMetadata {
+            duration_us,
+            width: 16,
+            height: 16,
+            audio_streams: vec![AudioStreamInfo {
+                stream_index: STREAM,
+                codec: "pcm_f32le".to_owned(),
+                sample_rate: PASS1_RATE,
+                channels: 2,
+                language: None,
+            }],
+            ..AssetMetadata::default()
+        },
+    ));
+    project.assets.insert(id.clone(), Arc::new(asset));
+    let mut clip = new_clip("ten-minute-clip", &id, 0, 0, duration_us);
+    clip.audio.micro_fade_us = 0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("ten-minute-track", [clip])));
+    let started = std::time::Instant::now();
+    let prepared = NormalizedAudio::prepare(
+        &project,
+        ToneSource,
+        0,
+        i64::try_from(PASS1_TEN_MINUTES_FRAMES)?,
+        &NormalizationOptions::default(),
+    )?;
+    let elapsed = started.elapsed();
+    assert_eq!(prepared.total_frames(), PASS1_TEN_MINUTES_FRAMES as i64);
+    let measurement = prepared.measurement();
+    assert!(measurement.integrated_lufs.is_some());
+    assert!(prepared.gain_db().is_finite());
+    eprintln!(
+        "10-minute stereo Pass 1: {elapsed:?}, integrated {:?} LUFS, gain {} dB",
+        measurement.integrated_lufs,
+        prepared.gain_db()
+    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "Pass 1 missed 0.3 s budget: {elapsed:?}"
+        );
+    }
+    Ok(())
+}
