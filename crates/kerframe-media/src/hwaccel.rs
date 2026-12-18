@@ -83,6 +83,12 @@ const HW_CANDIDATES: &[HwCandidate] = &[HwCandidate {
 #[cfg(target_os = "windows")]
 const HW_CANDIDATES: &[HwCandidate] = &[
     HwCandidate {
+        name: "d3d12va",
+        device_name: c"d3d12va",
+        pix_fmt: ffi::AV_PIX_FMT_D3D12,
+        select: select_d3d12va,
+    },
+    HwCandidate {
         name: "d3d11va",
         device_name: c"d3d11va",
         pix_fmt: ffi::AV_PIX_FMT_D3D11,
@@ -99,16 +105,22 @@ const HW_CANDIDATES: &[HwCandidate] = &[
 #[cfg(target_os = "linux")]
 const HW_CANDIDATES: &[HwCandidate] = &[
     HwCandidate {
-        name: "vaapi",
-        device_name: c"vaapi",
-        pix_fmt: ffi::AV_PIX_FMT_VAAPI,
-        select: select_vaapi,
+        name: "vulkan",
+        device_name: c"vulkan",
+        pix_fmt: ffi::AV_PIX_FMT_VULKAN,
+        select: select_vulkan,
     },
     HwCandidate {
         name: "cuda",
         device_name: c"cuda",
         pix_fmt: ffi::AV_PIX_FMT_CUDA,
         select: select_cuda,
+    },
+    HwCandidate {
+        name: "vaapi",
+        device_name: c"vaapi",
+        pix_fmt: ffi::AV_PIX_FMT_VAAPI,
+        select: select_vaapi,
     },
 ];
 
@@ -209,7 +221,10 @@ pub(crate) fn open_video_decoder(
 ) -> Result<OpenedDecoder, MediaError> {
     if allow_hw {
         for candidate in HW_CANDIDATES {
-            if excluded.contains(&candidate.name) || !candidate_runtime_available(candidate.name) {
+            if excluded.contains(&candidate.name)
+                || crate::codec_probe::decoder_was_rejected(candidate.name)
+                || !candidate_runtime_available(candidate.name)
+            {
                 continue;
             }
             // SAFETY: `device_name` is a valid static NUL-terminated C string.
@@ -276,11 +291,27 @@ fn base_context(
     codecpar: &AVCodecParameters,
     time_base: AVRational,
 ) -> Result<AVCodecContext, MediaError> {
+    if codecpar.width > 0
+        && codecpar.height > 0
+        && !crate::frame_limits::within_frame_budget(
+            i64::from(codecpar.width),
+            i64::from(codecpar.height),
+        )
+    {
+        return Err(MediaError::Decode(
+            "codec dimensions exceed the frame budget".to_owned(),
+        ));
+    }
     let mut context = AVCodecContext::new(codec);
     context
         .apply_codecpar(codecpar)
         .map_err(|err| MediaError::Decode(format!("failed to apply codec parameters: {err}")))?;
     context.set_pkt_timebase(time_base);
+    // SAFETY: context is an owned, initialized AVCodecContext and has not
+    // been opened or shared. The limit is checked by FFmpeg before frame allocation.
+    unsafe {
+        (*context.as_mut_ptr()).max_pixels = crate::frame_limits::MAX_VIDEO_PIXELS;
+    }
     Ok(context)
 }
 
@@ -292,6 +323,16 @@ unsafe extern "C" fn select_videotoolbox(
     // SAFETY: FFmpeg passes a NUL-terminated (`AV_PIX_FMT_NONE`) pixel-format list valid for the
     // duration of the get_format callback.
     unsafe { pick_format(formats, ffi::AV_PIX_FMT_VIDEOTOOLBOX) }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "C" fn select_d3d12va(
+    _context: *mut ffi::AVCodecContext,
+    formats: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    // SAFETY: FFmpeg passes a NUL-terminated (`AV_PIX_FMT_NONE`) pixel-format list valid for the
+    // duration of the get_format callback.
+    unsafe { pick_format(formats, ffi::AV_PIX_FMT_D3D12) }
 }
 
 #[cfg(target_os = "windows")]
@@ -312,6 +353,16 @@ unsafe extern "C" fn select_cuda(
     // SAFETY: FFmpeg passes a NUL-terminated (`AV_PIX_FMT_NONE`) pixel-format list valid for the
     // duration of the get_format callback.
     unsafe { pick_format(formats, ffi::AV_PIX_FMT_CUDA) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn select_vulkan(
+    _context: *mut ffi::AVCodecContext,
+    formats: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    // SAFETY: FFmpeg passes a NUL-terminated (`AV_PIX_FMT_NONE`) pixel-format list valid for the
+    // duration of the get_format callback.
+    unsafe { pick_format(formats, ffi::AV_PIX_FMT_VULKAN) }
 }
 
 #[cfg(target_os = "linux")]
@@ -372,7 +423,9 @@ fn is_hwaccel_format(format: ffi::AVPixelFormat) -> bool {
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
 mod tests {
-    use super::pick_format;
+    use super::{base_context, pick_format};
+    use rsmpeg::avcodec::{AVCodec, AVCodecParameters};
+    use rsmpeg::avutil::AVRational;
     use rsmpeg::ffi;
 
     #[test]
@@ -404,4 +457,84 @@ mod tests {
             c"libkerframe_nonexistent_va_drm.so.99"
         ));
     }
+
+    #[test]
+    fn base_context_rejects_codec_dimensions_over_frame_budget() {
+        let Some(codec) = AVCodec::find_decoder(ffi::AV_CODEC_ID_H264) else {
+            return;
+        };
+        let mut params = AVCodecParameters::new();
+        // SAFETY: freshly allocated, exclusively owned codec parameter set.
+        unsafe {
+            let raw = params.as_mut_ptr();
+            (*raw).codec_type = ffi::AVMEDIA_TYPE_VIDEO;
+            (*raw).codec_id = ffi::AV_CODEC_ID_H264;
+            (*raw).width = 16_385;
+            (*raw).height = 1;
+        }
+        let result = base_context(&codec, &params, AVRational { num: 1, den: 30 });
+        assert!(result.is_err());
+    }
+}
+
+/// Probe a genuine hardware decode of a synthetic H.264 reference packet in
+/// the disposable process. The CPU fallback during setup is not a success.
+pub(crate) fn probe_hardware_decoder(name: &str) -> Result<(), String> {
+    let candidate = HW_CANDIDATES
+        .iter()
+        .find(|candidate| candidate.name == name)
+        .ok_or_else(|| format!("{name} decoder is not available on this platform"))?;
+    if !candidate_runtime_available(candidate.name) {
+        return Err(format!("{name} decoder runtime is not available"));
+    }
+    let (params, packet, time_base) = crate::native_codec::h264_reference()?;
+    let codec = AVCodec::find_decoder(params.codec_id)
+        .ok_or_else(|| "linked FFmpeg has no H.264 reference decoder".to_owned())?;
+    let mut devices = HwDeviceCache::new();
+    let excluded: Vec<_> = HW_CANDIDATES
+        .iter()
+        .map(|candidate| candidate.name)
+        .filter(|&other| other != name)
+        .collect();
+    let mut opened = open_video_decoder(&codec, &params, time_base, true, &mut devices, &excluded)
+        .map_err(|error| error.to_string())?;
+    if opened.hw_name != Some(candidate.name) {
+        return Err(format!(
+            "{name} hardware decode setup failed; only the software decoder opened"
+        ));
+    }
+    opened
+        .context
+        .send_packet(Some(&packet))
+        .map_err(|error| format!("{name} probe packet submission failed: {error}"))?;
+    let frame = match opened.context.receive_frame() {
+        Err(RsmpegError::DecoderDrainError) => {
+            opened
+                .context
+                .send_packet(None)
+                .map_err(|error| format!("{name} hardware decoder flush failed: {error}"))?;
+            opened.context.receive_frame()
+        }
+        result => result,
+    }
+    .map_err(|error| format!("{name} hardware decode produced no frame: {error}"))?;
+    if frame.format != candidate.pix_fmt || frame.width != 256 || frame.height != 256 {
+        return Err(format!(
+            "{name} probe did not produce the expected hardware frame"
+        ));
+    }
+    let mut software = rsmpeg::avutil::AVFrame::new();
+    software
+        .hwframe_transfer_data(&frame)
+        .map_err(|error| format!("{name} hardware-to-software transfer failed: {error}"))?;
+    if software.width != 256
+        || software.height != 256
+        || software.data[0].is_null()
+        || software.linesize[0] <= 0
+    {
+        return Err(format!(
+            "{name} probe hardware transfer produced an invalid software frame"
+        ));
+    }
+    Ok(())
 }

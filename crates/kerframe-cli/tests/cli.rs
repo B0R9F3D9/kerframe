@@ -15,9 +15,18 @@ use kerframe_core::{
     Animated, AssetId, CanvasSettings, Clip, ClipId, ColorSpace, Crop, Project, Rational, Track,
     TrackId, TrackKind, Vec2, save_project_atomic,
 };
-use kerframe_media::{asset_from_probe, probe_file};
+use kerframe_media::{INTERNAL_WORKER_JSON_PREFIX, asset_from_probe, probe_file};
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+fn parse_worker_json(stdout: &str) -> Result<serde_json::Value, Box<dyn Error>> {
+    for line in stdout.lines().rev() {
+        if let Some(payload) = line.trim().strip_prefix(INTERNAL_WORKER_JSON_PREFIX) {
+            return Ok(serde_json::from_str(payload)?);
+        }
+    }
+    Ok(serde_json::from_str(stdout)?)
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -513,7 +522,7 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
             .env("KERFRAME_DIAGNOSTICS_DIR", &internal_diag),
         "kerframe --internal-probe-encoders --candidate h264_amf",
     )?;
-    let single_candidate: serde_json::Value = serde_json::from_str(&single_candidate_stdout)?;
+    let single_candidate: serde_json::Value = parse_worker_json(&single_candidate_stdout)?;
     let arr = single_candidate
         .as_array()
         .ok_or("--internal-probe-encoders must print a JSON array")?;

@@ -1,11 +1,5 @@
-//! `ffprobe` CLI probe: runs `ffprobe -v error -print_format json -show_format -show_streams`,
-//! parses the JSON safely and maps it into [`ProbeResult`] (`AssetKind` + `AssetMetadata`).
-//!
-//! Detects codec, dimensions, rational FPS (`avg_frame_rate`, falling back to `r_frame_rate`),
-//! VFR by comparing average and real frame rates, alpha pixel formats, pixel format via
-//! `PixelFormat::from_str` (`yuvj420p` becomes `Yuv420p` with `ColorRange::Full`), bit depth,
-//! color metadata, rotation, real `ffprobe` audio `stream_index` values and image sequences
-//! (printf patterns such as `%04d` or sequence directories, with a documented fallback FPS).
+//! Native FFmpeg import metadata via rsmpeg; never launches ffprobe.
+//! Carries stream indices, timing, pixel/color metadata and image-sequence hints.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -17,10 +11,10 @@
 //! ```
 #![expect(
     unsafe_code,
-    reason = "pixel-format descriptors are queried through FFmpeg FFI isolated in kerframe-media"
+    reason = "stream metadata and pixel-format descriptors use FFmpeg FFI in kerframe-media"
 )]
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString, OsStr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -29,21 +23,23 @@ use kerframe_core::{
     ColorMetadata, ColorPrimaries, ColorRange, PixelFormat, Rational, TimeUs, TransferFunction,
     seconds_to_us,
 };
+use rsmpeg::avcodec::AVCodecParameters;
+use rsmpeg::avformat::AVStreamRef;
+use rsmpeg::ffi;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::contract::MediaError;
 use crate::paths::{
-    concrete_sequence_frames, is_image_path, media_file_url_string, parse_printf_pattern,
+    concrete_sequence_frames, is_image_path, open_media_input, parse_printf_pattern,
     sequence_frame_paths,
 };
-use crate::util::{CommandError, run_command_with_timeout, summarize_stderr};
+use crate::util::{
+    CommandError, child_failure, parse_isolated_json, run_command_with_timeout, summarize_stderr,
+};
 
 /// Frame rate assumed for still-image sequences that do not carry timing metadata.
 pub const DEFAULT_IMAGE_SEQUENCE_FPS: Rational = Rational::new(30, 1);
-
-/// Upper bound for one `ffprobe` invocation before it is killed and reaped.
-const FFPROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Result of probing one media file: asset kind plus validated metadata shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,7 +75,7 @@ impl Default for ProbeOptions {
     }
 }
 
-/// Probes a media file or image sequence with the active `ffprobe` from `PATH`.
+/// Probes a media file or image sequence through the FFmpeg libraries.
 ///
 /// Image sequences use [`DEFAULT_IMAGE_SEQUENCE_FPS`] (30 fps) to derive a positive duration
 /// from the frame count; use [`probe_file_with_sequence_fps`] or [`probe_file_with_options`] to
@@ -151,7 +147,7 @@ pub fn probe_file_with_options(
         let hint = KindHint::Sequence {
             frame_count: frames.len(),
         };
-        let json = run_ffprobe(path, first_frame)?;
+        let json = read_stream_metadata(path, first_frame)?;
         return parse_probe_json(path, &json, &hint, sequence_fps);
     }
     if options.auto_detect_concrete_sequence && concrete_frames.len() > 1 {
@@ -167,9 +163,9 @@ pub fn probe_file_with_options(
                 message: "image sequence has no matching frame files".to_owned(),
             });
         };
-        let first_json = run_ffprobe(path, first_frame)?;
+        let first_json = read_stream_metadata(path, first_frame)?;
         let first_dims = visual_dimensions(&first_json);
-        let second_dims = run_ffprobe(path, next_frame)
+        let second_dims = read_stream_metadata(path, next_frame)
             .ok()
             .and_then(|json| visual_dimensions(&json));
         if first_dims.is_some() && first_dims == second_dims {
@@ -178,7 +174,7 @@ pub fn probe_file_with_options(
             };
             return parse_probe_json(path, &first_json, &hint, sequence_fps);
         }
-        let json = run_ffprobe(path, path)?;
+        let json = read_stream_metadata(path, path)?;
         return parse_probe_json(path, &json, &KindHint::Image, sequence_fps);
     }
     let (probe_target, hint) = if is_image_path(path) {
@@ -186,7 +182,7 @@ pub fn probe_file_with_options(
     } else {
         (path.to_path_buf(), KindHint::Auto)
     };
-    let json = run_ffprobe(path, &probe_target)?;
+    let json = read_stream_metadata(path, &probe_target)?;
     parse_probe_json(path, &json, &hint, sequence_fps)
 }
 
@@ -270,64 +266,216 @@ fn normalize_relative_separators(path: &str) -> String {
     }
 }
 
-fn run_ffprobe(path: &Path, probe_target: &Path) -> Result<Value, MediaError> {
-    let mut args: Vec<std::ffi::OsString> = [
-        "-v",
-        "error",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-    ]
-    .into_iter()
-    .map(std::ffi::OsString::from)
-    .collect();
-    args.push(std::ffi::OsString::from("-protocol_whitelist"));
-    args.push(std::ffi::OsString::from("file"));
-    let target_url = media_file_url_string(probe_target)?;
-    args.push(std::ffi::OsString::from(target_url));
-    let output =
-        run_command_with_timeout(Path::new("ffprobe"), args, FFPROBE_TIMEOUT).map_err(|err| {
-            match err {
-                CommandError::Spawn(io_err) => {
-                    if io_err.kind() == std::io::ErrorKind::NotFound {
-                        MediaError::ExecutableNotFound("ffprobe".to_owned())
-                    } else {
-                        MediaError::Io(io_err)
-                    }
-                }
-                CommandError::Wait(io_err) => MediaError::Io(io_err),
-                CommandError::Timeout { timeout, stderr } => {
-                    let stderr_text = String::from_utf8_lossy(&stderr);
-                    let detail = summarize_stderr(
-                        &stderr_text,
-                        &format!("ffprobe timed out after {} ms", timeout.as_millis()),
-                    );
-                    MediaError::Probe {
-                        path: path.display().to_string(),
-                        message: if detail.contains("timed out") {
-                            detail
-                        } else {
-                            format!(
-                                "ffprobe timed out after {} ms: {detail}",
-                                timeout.as_millis()
-                            )
-                        },
-                    }
-                }
-            }
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(MediaError::Probe {
-            path: path.display().to_string(),
-            message: summarize_stderr(&stderr, "ffprobe exited with a non-zero status"),
-        });
-    }
-    serde_json::from_slice::<Value>(&output.stdout).map_err(|err| MediaError::Probe {
+/// Isolates import in the app's own bounded worker. Use this at the app
+/// boundary for user-selected media; the worker's entry point calls probe_file.
+pub fn probe_file_isolated(
+    executable: &Path,
+    path: &Path,
+    timeout: Duration,
+) -> Result<ProbeResult, MediaError> {
+    let absolute = std::path::absolute(path)?;
+    let output = run_command_with_timeout(
+        executable,
+        [OsStr::new("--internal-probe-asset"), absolute.as_os_str()],
+        timeout,
+    );
+    let output = match output {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            let failure = child_failure(out.status);
+            let stderr = summarize_stderr(&String::from_utf8_lossy(&out.stderr), "");
+            let message = if stderr.is_empty() {
+                failure
+            } else {
+                format!("{failure}: {stderr}")
+            };
+            return Err(probe_error(path, message));
+        }
+        Err(CommandError::Spawn(error) | CommandError::Wait(error)) => {
+            return Err(MediaError::Io(error));
+        }
+        Err(CommandError::Timeout { timeout, stderr }) => {
+            return Err(probe_error(
+                path,
+                format!(
+                    "import worker timed out after {} ms: {}",
+                    timeout.as_millis(),
+                    summarize_stderr(&String::from_utf8_lossy(&stderr), "no additional detail")
+                ),
+            ));
+        }
+        Err(CommandError::Cancelled) => {
+            return Err(probe_error(path, "import worker cancelled"));
+        }
+    };
+    parse_isolated_json(&output.stdout).map_err(|error| probe_error(path, error))
+}
+
+fn probe_error(path: &Path, message: impl Into<String>) -> MediaError {
+    MediaError::Probe {
         path: path.display().to_string(),
-        message: format!("invalid ffprobe JSON output: {err}"),
-    })
+        message: message.into(),
+    }
+}
+
+fn read_stream_metadata(path: &Path, target: &Path) -> Result<Value, MediaError> {
+    if !target.is_file() {
+        return Err(probe_error(path, "media source is not a regular file"));
+    }
+    let format = open_media_input(target).map_err(|error| probe_error(path, error.to_string()))?;
+    let streams = format
+        .streams()
+        .iter()
+        .filter_map(native_stream)
+        .collect::<Vec<_>>();
+    // Preserve container duration on its native microsecond lattice; unknown duration is null.
+    let duration_us =
+        (format.duration > 0 && format.duration != ffi::AV_NOPTS_VALUE).then_some(format.duration);
+    Ok(json!({ "format": { "duration_us": duration_us }, "streams": streams }))
+}
+
+fn native_stream(stream: &AVStreamRef<'_>) -> Option<Value> {
+    let params = stream.codecpar();
+    let kind = match params.codec_type {
+        ffi::AVMEDIA_TYPE_VIDEO => "video",
+        ffi::AVMEDIA_TYPE_AUDIO => "audio",
+        _ => return None,
+    };
+    let is_video = params.codec_type == ffi::AVMEDIA_TYPE_VIDEO;
+    let mut tags = serde_json::Map::new();
+    if let Some(dict) = stream.metadata() {
+        for key in [c"language", c"rotate", c"alpha_mode"] {
+            if let Some(value) = dict.get(key, None, 0) {
+                tags.insert(
+                    key.to_string_lossy().into_owned(),
+                    json!(value.value().to_string_lossy()),
+                );
+            }
+        }
+    }
+    // SAFETY: These library lookups accept any enum values supplied by the
+    // AVCodecParameters and return either null or a static NUL-terminated name.
+    let [codec, pixel, matrix, primaries, transfer, range] = unsafe {
+        [
+            ffi::avcodec_get_name(params.codec_id),
+            if is_video {
+                ffi::av_get_pix_fmt_name(params.format)
+            } else {
+                std::ptr::null()
+            },
+            if is_video {
+                ffi::av_color_space_name(params.color_space)
+            } else {
+                std::ptr::null()
+            },
+            if is_video {
+                ffi::av_color_primaries_name(params.color_primaries)
+            } else {
+                std::ptr::null()
+            },
+            if is_video {
+                ffi::av_color_transfer_name(params.color_trc)
+            } else {
+                std::ptr::null()
+            },
+            if is_video {
+                ffi::av_color_range_name(params.color_range)
+            } else {
+                std::ptr::null()
+            },
+        ]
+        .map(ffmpeg_name)
+    };
+    let bits_per_sample = if is_video {
+        None
+    } else {
+        let coded = u32::try_from(params.bits_per_coded_sample)
+            .ok()
+            .filter(|&bits| bits > 0 && bits <= 64);
+        // SAFETY: `av_get_bits_per_sample` is a pure lookup by codec id.
+        let decoded = unsafe { ffi::av_get_bits_per_sample(params.codec_id) };
+        coded.or_else(|| {
+            u32::try_from(decoded)
+                .ok()
+                .filter(|&bits| bits > 0 && bits <= 64)
+        })
+    };
+    let attached =
+        (i64::from(stream.disposition) & i64::from(ffi::AV_DISPOSITION_ATTACHED_PIC)) != 0;
+    let rate = |rate: ffi::AVRational| format!("{}/{}", rate.num, rate.den);
+    let side = native_display_rotation(&params).map(|rotation| json!([{ "rotation": rotation }]));
+    let duration_ts = valid_stream_duration_ts(stream.duration);
+    let nb_frames = (stream.nb_frames > 0).then_some(stream.nb_frames);
+    Some(json!({
+        "index": stream.index,
+        "codec_type": kind,
+        "codec_name": codec,
+        "width": params.width,
+        "height": params.height,
+        "sample_rate": params.sample_rate,
+        "channels": params.ch_layout.nb_channels,
+        "pix_fmt": pixel,
+        "color_space": matrix,
+        "color_primaries": primaries,
+        "color_transfer": transfer,
+        "color_range": range,
+        "bits_per_raw_sample": params.bits_per_raw_sample,
+        "bits_per_sample": bits_per_sample,
+        "avg_frame_rate": rate(stream.avg_frame_rate),
+        "r_frame_rate": rate(stream.r_frame_rate),
+        "time_base": rate(stream.time_base),
+        "duration_ts": duration_ts,
+        "nb_frames": nb_frames,
+        "disposition": {"attached_pic": u32::from(attached)},
+        "side_data_list": side,
+        "tags": tags,
+    }))
+}
+
+fn valid_stream_duration_ts(duration: i64) -> Option<i64> {
+    (duration > 0 && duration != ffi::AV_NOPTS_VALUE).then_some(duration)
+}
+
+// Called only with FFmpeg's static enum-name pointers above.
+fn ffmpeg_name(raw: *const std::ffi::c_char) -> Option<String> {
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null name from one of the documented FFmpeg lookups
+    // points to a static NUL-terminated string.
+    Some(
+        unsafe { CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn native_display_rotation(params: &AVCodecParameters) -> Option<i64> {
+    if params.coded_side_data.is_null() || params.nb_coded_side_data <= 0 {
+        return None;
+    }
+    // SAFETY: params remains borrowed and owns nb_coded_side_data entries.
+    let side = unsafe {
+        ffi::av_packet_side_data_get(
+            params.coded_side_data,
+            params.nb_coded_side_data,
+            ffi::AV_PKT_DATA_DISPLAYMATRIX,
+        )
+        .as_ref()
+    }?;
+    if side.data.is_null() || side.size < size_of::<[i32; 9]>() {
+        return None;
+    }
+    // SAFETY: the display-matrix entry contains at least 36 initialized bytes.
+    // Read without assuming alignment of the byte storage and give FFmpeg an aligned copy.
+    let matrix = unsafe { side.data.cast::<[i32; 9]>().read_unaligned() };
+    display_rotation_deg(&matrix)
+}
+
+fn display_rotation_deg(matrix: &[i32; 9]) -> Option<i64> {
+    // SAFETY: av_display_rotation_get reads exactly nine i32 values.
+    let angle = unsafe { ffi::av_display_rotation_get(matrix.as_ptr()) };
+    angle.is_finite().then(|| angle.round() as i64)
 }
 
 fn parse_probe_json(
@@ -359,6 +507,16 @@ fn parse_probe_json(
             }
         }
     };
+    if let Some(video) = visual_stream {
+        let width = value_to_i64(video.get("width")).unwrap_or(0);
+        let height = value_to_i64(video.get("height")).unwrap_or(0);
+        if width > 0 && height > 0 && !crate::frame_limits::within_frame_budget(width, height) {
+            return Err(probe_error(
+                path,
+                "visual stream exceeds the 16384 × 16384 frame budget",
+            ));
+        }
+    }
     let metadata = match kind {
         AssetKind::Image => {
             let stream = require_visual_stream(path, visual_stream)?;
@@ -616,13 +774,13 @@ fn stream_alpha_marker(stream: &Value) -> bool {
 fn pixfmt_descriptor(pix_fmt: &str) -> Option<(u8, bool)> {
     let c_name = CString::new(pix_fmt).ok()?;
     // SAFETY: `c_name` is a valid NUL-terminated C string for the duration of the call.
-    let format = unsafe { rsmpeg::ffi::av_get_pix_fmt(c_name.as_ptr()) };
-    if format == rsmpeg::ffi::AV_PIX_FMT_NONE {
+    let format = unsafe { ffi::av_get_pix_fmt(c_name.as_ptr()) };
+    if format == ffi::AV_PIX_FMT_NONE {
         return None;
     }
     // SAFETY: `format` is a valid FFmpeg pixel format id; the descriptor getter returns either
     // null or a pointer to a static, immutable descriptor table entry.
-    let descriptor = unsafe { rsmpeg::ffi::av_pix_fmt_desc_get(format) };
+    let descriptor = unsafe { ffi::av_pix_fmt_desc_get(format) };
     if descriptor.is_null() {
         return None;
     }
@@ -633,7 +791,7 @@ fn pixfmt_descriptor(pix_fmt: &str) -> Option<(u8, bool)> {
         .first()
         .and_then(|component| u8::try_from(component.depth).ok())
         .unwrap_or(0);
-    let has_alpha = descriptor.flags & u64::from(rsmpeg::ffi::AV_PIX_FMT_FLAG_ALPHA) != 0;
+    let has_alpha = descriptor.flags & u64::from(ffi::AV_PIX_FMT_FLAG_ALPHA) != 0;
     Some((depth, has_alpha))
 }
 
@@ -677,11 +835,12 @@ fn parse_color(stream: &Value, pix: &PixFormatInfo) -> ColorMetadata {
 }
 
 fn stream_bit_depth(stream: &Value) -> Option<u8> {
-    let raw = value_to_u32(stream.get("bits_per_raw_sample"))
-        .or_else(|| value_to_u32(stream.get("bits_per_sample")))?;
-    u8::try_from(raw)
-        .ok()
-        .filter(|depth| (1..=16).contains(depth))
+    let valid = |field| {
+        value_to_u32(stream.get(field))
+            .filter(|depth| (1..=16).contains(depth))
+            .and_then(|depth| u8::try_from(depth).ok())
+    };
+    valid("bits_per_raw_sample").or_else(|| valid("bits_per_sample"))
 }
 
 fn detect_vfr(avg: Option<Rational>, real: Option<Rational>) -> bool {
@@ -721,6 +880,11 @@ fn parse_rotation(stream: &Value) -> i32 {
 }
 
 fn format_duration_us(format: Option<&Value>, stream: Option<&Value>) -> TimeUs {
+    if let Some(us) = format.and_then(|format| value_to_i64(format.get("duration_us")))
+        && us > 0
+    {
+        return us;
+    }
     if let Some(us) = format
         .and_then(|format| value_to_f64(format.get("duration")))
         .and_then(seconds_to_us)
@@ -791,11 +955,171 @@ fn value_to_i64(value: Option<&Value>) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_vfr, parse_rotation, parse_visual, pix_format_info, stream_duration_us};
+    use super::{
+        KindHint, detect_vfr, display_rotation_deg, parse_probe_json, parse_rotation, parse_visual,
+        pix_format_info, probe_file_isolated, read_stream_metadata, stream_bit_depth,
+        stream_duration_us, valid_stream_duration_ts,
+    };
+    use crate::contract::MediaError;
     use kerframe_core::{
         ColorMatrix, ColorPrimaries, ColorRange, PixelFormat, Rational, TransferFunction,
     };
+    use rsmpeg::ffi;
     use serde_json::json;
+
+    fn write_pcm16_wav(path: &std::path::Path) -> Result<(), std::io::Error> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&68u32.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8_000u32.to_le_bytes());
+        bytes.extend_from_slice(&16_000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&32u32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 32]);
+        std::fs::write(path, bytes)
+    }
+
+    #[test]
+    fn native_audio_stream_does_not_query_pixel_formats_or_sample_format_as_pixfmt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let work = tempfile::tempdir()?;
+        let wav = work.path().join("pcm.wav");
+        write_pcm16_wav(&wav)?;
+        let json = read_stream_metadata(&wav, &wav).map_err(|error| error.to_string())?;
+        let stream = &json["streams"][0];
+        assert_eq!(stream["codec_type"], "audio");
+        assert!(
+            stream
+                .get("pix_fmt")
+                .is_some_and(serde_json::Value::is_null)
+        );
+        assert!(
+            stream
+                .get("color_space")
+                .is_some_and(serde_json::Value::is_null)
+        );
+        assert!(
+            stream
+                .get("bits_per_sample")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|bits| bits > 0 && bits <= 64)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bit_depth_ignores_container_bits_per_sample_for_video() {
+        assert_eq!(
+            stream_bit_depth(&json!({"bits_per_raw_sample": "0", "bits_per_sample": 24})),
+            None
+        );
+        assert_eq!(
+            stream_bit_depth(&json!({"bits_per_raw_sample": 10, "bits_per_sample": 24})),
+            Some(10)
+        );
+        assert_eq!(
+            stream_bit_depth(&json!({"bits_per_raw_sample": 0, "bits_per_sample": 8})),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn unknown_duration_and_frame_count_do_not_overflow() {
+        let stream = json!({
+            "index": 0,
+            "codec_type": "video",
+            "codec_name": "h264",
+            "width": 16,
+            "height": 16,
+            "pix_fmt": "yuv420p",
+            "avg_frame_rate": "30/1",
+            "r_frame_rate": "30/1",
+            "time_base": "1/90000",
+            "duration_ts": i64::MIN,
+            "nb_frames": 0
+        });
+        assert_eq!(stream_duration_us(&stream), None);
+        assert_eq!(valid_stream_duration_ts(i64::MIN), None);
+        assert_eq!(valid_stream_duration_ts(ffi::AV_NOPTS_VALUE), None);
+        assert_eq!(valid_stream_duration_ts(-5), None);
+        assert_eq!(valid_stream_duration_ts(42), Some(42));
+        let json = json!({"format": {"duration_us": null}, "streams": [stream]});
+        let probe = parse_probe_json(
+            std::path::Path::new("clip.mp4"),
+            &json,
+            &KindHint::Auto,
+            Rational::new(30, 1),
+        )
+        .expect("unknown duration must fall back to zero");
+        assert_eq!(probe.metadata.duration_us, 0);
+    }
+
+    #[test]
+    fn probe_rejects_oversized_visual_dimensions_before_decoding() {
+        let json = json!({
+            "format": {},
+            "streams": [{
+                "index": 0,
+                "codec_type": "video",
+                "width": 20_000,
+                "height": 1_000,
+                "pix_fmt": "yuv420p"
+            }]
+        });
+        let result = parse_probe_json(
+            std::path::Path::new("wide.mp4"),
+            &json,
+            &KindHint::Auto,
+            Rational::new(30, 1),
+        );
+        assert!(matches!(result, Err(MediaError::Probe { .. })));
+    }
+
+    #[test]
+    fn display_matrix_rotation_rounds_to_integer_degrees() {
+        let mut matrix = [0i32; 9];
+        // SAFETY: `av_display_rotation_set` writes nine initialized i32 values.
+        unsafe {
+            ffi::av_display_rotation_set(matrix.as_mut_ptr(), 90.0);
+        }
+        let rotation = display_rotation_deg(&matrix).expect("finite rotation");
+        assert_eq!(rotation, -90);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_probe_reports_worker_crash_and_timeout() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let work = tempfile::tempdir()?;
+        let crash = work.path().join("crash-worker");
+        std::fs::write(&crash, "#!/bin/sh\nkill -SEGV $$\n")?;
+        std::fs::set_permissions(&crash, std::fs::Permissions::from_mode(0o700))?;
+        let error = probe_file_isolated(
+            &crash,
+            std::path::Path::new("clip.mp4"),
+            std::time::Duration::from_secs(2),
+        )
+        .expect_err("crashing worker must fail");
+        assert!(error.to_string().contains("signal"), "{error}");
+
+        let slow = work.path().join("slow-worker");
+        std::fs::write(&slow, "#!/bin/sh\nexec sleep 5\n")?;
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700))?;
+        let error = probe_file_isolated(
+            &slow,
+            std::path::Path::new("clip.mp4"),
+            std::time::Duration::from_millis(100),
+        )
+        .expect_err("slow worker must time out");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        Ok(())
+    }
 
     #[test]
     fn maps_yuvj420p_to_yuv420p_with_full_range() {

@@ -5,7 +5,6 @@ mod bench;
 mod diagnostics;
 
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -14,7 +13,12 @@ use kerframe_core::{
     ArcSwapOption, ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, ProjectSnapshot,
     RateControl,
 };
-use kerframe_media::{MediaEngine, detect_encoder_candidate, detect_encoders, probe_file};
+use kerframe_media::{
+    CodecProbeIdentity, CodecProbeTask, INTERNAL_WORKER_JSON_PREFIX, MediaEngine,
+    configure_internal_worker_process, decoder_candidate_ids, detect_decoder_candidate,
+    detect_encoder_candidate, detect_encoder_candidate_with_device, detect_encoders,
+    encoder_candidate_ids, probe_file, probe_file_isolated, spawn_codec_probe,
+};
 use kerframe_render::{Compositor, RenderDevice, export_video};
 use mimalloc::MiMalloc;
 
@@ -40,6 +44,9 @@ struct Cli {
     /// Candidate encoder/decoder identifier passed with `--internal-probe-*`
     #[arg(long = "candidate", hide = true, value_name = "ID")]
     candidate: Option<String>,
+    /// VAAPI render node pinned for one disposable `--internal-probe-encoders` worker
+    #[arg(long = "vaapi-device", hide = true, value_name = "PATH")]
+    vaapi_device: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -48,7 +55,7 @@ struct Cli {
 enum Command {
     /// Render a `.kerframe.json` project to a video file through the GPU compositor and ffmpeg
     Render(RenderArgs),
-    /// Probe a media file, image sequence or directory with ffprobe and print JSON metadata
+    /// Probe a media file, image sequence or directory with native FFmpeg libraries and print JSON metadata
     Probe(ProbeArgs),
     /// Detect which FFmpeg encoders work on this machine with a real one-frame test
     Encoders(EncodersArgs),
@@ -151,6 +158,7 @@ fn main() -> Result<()> {
 
     // Isolated guard mode never creates log files, recovery artifacts, audio streams or UI state.
     if cli.is_internal_mode() {
+        configure_worker_process();
         return run_internal_worker(&cli);
     }
 
@@ -173,37 +181,51 @@ fn main() -> Result<()> {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "single-threaded internal worker FFI initialization"
+)]
+fn configure_worker_process() {
+    // SAFETY: single-threaded worker startup before FFmpeg or worker threads exist.
+    unsafe {
+        configure_internal_worker_process();
+    }
+}
+
 fn run_internal_worker(cli: &Cli) -> Result<()> {
     if let Some(asset_path) = &cli.internal_probe_asset {
         let probe = probe_file(asset_path)
             .with_context(|| format!("internal asset probe failed for {}", asset_path.display()))?;
-        println!(
-            "{}",
-            serde_json::to_string(&probe).context("failed to serialize probe result")?
-        );
+        let payload = serde_json::to_string(&probe).context("failed to serialize probe result")?;
+        println!("\n{INTERNAL_WORKER_JSON_PREFIX}{payload}");
         return Ok(());
     }
     if cli.internal_probe_encoders {
         let filtered: Vec<_> = match &cli.candidate {
-            Some(candidate) => detect_encoder_candidate(candidate).into_iter().collect(),
-            None => detect_encoders(),
+            Some(candidate) => {
+                detect_encoder_candidate_with_device(candidate, cli.vaapi_device.as_deref())
+                    .into_iter()
+                    .collect()
+            }
+            None => encoder_candidate_ids()
+                .filter_map(detect_encoder_candidate)
+                .collect(),
         };
-        println!(
-            "{}",
-            serde_json::to_string(&filtered).context("failed to serialize encoder probes")?
-        );
+        let payload =
+            serde_json::to_string(&filtered).context("failed to serialize encoder probes")?;
+        println!("\n{INTERNAL_WORKER_JSON_PREFIX}{payload}");
         return Ok(());
     }
     if cli.internal_probe_decoders {
-        let runtime = kerframe_media::ffmpeg_runtime_info();
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "candidate": cli.candidate,
-                "ffmpeg": runtime,
-            }))
-            .context("failed to serialize decoder probe stub")?
-        );
+        let filtered: Vec<_> = match &cli.candidate {
+            Some(candidate) => detect_decoder_candidate(candidate).into_iter().collect(),
+            None => decoder_candidate_ids()
+                .filter_map(detect_decoder_candidate)
+                .collect(),
+        };
+        let payload =
+            serde_json::to_string(&filtered).context("failed to serialize decoder probes")?;
+        println!("\n{INTERNAL_WORKER_JSON_PREFIX}{payload}");
         return Ok(());
     }
     Ok(())
@@ -252,8 +274,7 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
     let project_dir = project_dir_for(&args.project);
     let gpu = RenderDevice::new_headless().context("failed to create headless wgpu device")?;
     diagnostics::log_startup_banner(&diagnostics::collect_startup_banner(false, Some(&gpu)));
-    log_tool_version("ffmpeg");
-    log_tool_version("ffprobe");
+    let codec_probe = begin_codec_probe(&gpu).ok();
 
     let codec = resolve_codec(args.codec, args.encoder.as_deref());
     let mut config = ExportConfig {
@@ -332,6 +353,17 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
     );
     compositor.clear_output_buffer_pool();
     let report = export_result.context("video render failed")?;
+    // On success let the background probe finish so its cache survives short renders.
+    if let Some(probe) = codec_probe
+        && let Ok(codec_report) = probe.recv()
+    {
+        tracing::debug!(
+            cache_hit = codec_report.from_cache,
+            encoders = ?codec_report.encoders,
+            decoders = ?codec_report.decoders,
+            "native codec probe complete"
+        );
+    }
     let cache = engine.cache_stats();
     let decode = engine.decode_stats();
 
@@ -355,15 +387,23 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
 }
 
 fn run_probe(args: &ProbeArgs) -> Result<()> {
-    let probe = probe_file(&args.path)
-        .with_context(|| format!("failed to probe {}", args.path.display()))?;
+    let probe = probe_file_isolated(
+        &std::env::current_exe()?,
+        &args.path,
+        std::time::Duration::from_secs(8),
+    )
+    .with_context(|| format!("failed to probe {}", args.path.display()))?;
     let json = serde_json::to_string_pretty(&probe).context("failed to serialize probe result")?;
     println!("{json}");
     Ok(())
 }
 
 fn run_encoders(args: &EncodersArgs) -> Result<()> {
-    let encoders = detect_encoders();
+    let encoders = RenderDevice::new_headless()
+        .ok()
+        .and_then(|gpu| begin_codec_probe(&gpu).ok())
+        .and_then(|receiver| receiver.recv().ok())
+        .map_or_else(detect_encoders, |report| report.encoders);
     if args.json {
         let json =
             serde_json::to_string_pretty(&encoders).context("failed to serialize encoder list")?;
@@ -422,31 +462,24 @@ fn resolve_codec(codec: Option<String>, encoder: Option<&str>) -> String {
     "h264".to_owned()
 }
 
-/// Logs the first line of `<tool> -version` into the diagnostic journal (ARCHITECTURE.md 5.2).
-/// Missing tools are reported as a warning; the subsequent export/probe call surfaces the
-/// actionable typed error.
-fn log_tool_version(tool: &str) {
-    match ProcessCommand::new(tool).arg("-version").output() {
-        Ok(output) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let version = stdout.lines().next().unwrap_or("").trim();
-            if version.is_empty() {
-                tracing::warn!(tool, "tool reported an empty version string");
-            } else {
-                tracing::info!(tool, version, "tool version");
-            }
-        }
-        Ok(output) => {
-            tracing::warn!(
-                tool,
-                status = %output.status,
-                "tool -version exited with a non-zero status"
-            );
-        }
-        Err(error) => {
-            tracing::warn!(tool, error = %error, "failed to query tool version");
-        }
-    }
+fn begin_codec_probe(gpu: &RenderDevice) -> std::io::Result<CodecProbeTask> {
+    let identity = CodecProbeIdentity::new(
+        format!(
+            "{}+{}",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("KERFRAME_GIT_COMMIT").unwrap_or("unknown")
+        ),
+        format!(
+            "{}:{:04x}:{:04x}:{:?}",
+            gpu.info.name, gpu.info.vendor, gpu.info.device, gpu.info.backend
+        ),
+        format!("{}:{}", gpu.info.driver, gpu.info.driver_info),
+    );
+    spawn_codec_probe(
+        std::env::current_exe()?,
+        identity,
+        diagnostics::codec_cache_path(),
+    )
 }
 
 #[cfg(test)]
@@ -527,6 +560,23 @@ mod tests {
         assert_eq!(bitrate_args.crf, None);
         assert_eq!(args.pixel_format, PixelFormatArg::Yuv420p10le);
         assert!(args.no_hardware_decode);
+    }
+
+    #[test]
+    fn parse_internal_vaapi_device_option() {
+        let cli = Cli::try_parse_from([
+            "kerframe",
+            "--internal-probe-encoders",
+            "--candidate",
+            "h264_vaapi",
+            "--vaapi-device",
+            "/dev/dri/renderD128",
+        ])
+        .expect("internal VAAPI worker parses");
+        assert_eq!(
+            cli.vaapi_device.as_deref(),
+            Some(Path::new("/dev/dri/renderD128"))
+        );
     }
 
     #[test]

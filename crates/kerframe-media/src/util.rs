@@ -1,15 +1,16 @@
-//! Small internal helpers shared by the probe and encoder-autodetect modules: compact stderr
+//! Small internal helpers for isolated native codec/import probes: compact stderr
 //! summaries for diagnostics and a bounded-timeout child-process runner with concurrent, capped
 //! pipe draining and clean kill/reap on timeout.
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Maximum stdout bytes retained from a child process (large enough for ffprobe JSON).
+/// Maximum stdout bytes retained from a child process (large enough for import metadata JSON).
 const STDOUT_CAP: usize = 8 * 1024 * 1024;
 /// Maximum stderr bytes retained, keeping the tail so diagnostics survive truncation.
 const STDERR_CAP: usize = 256 * 1024;
@@ -28,6 +29,7 @@ pub(crate) enum CommandError {
     Spawn(std::io::Error),
     Wait(std::io::Error),
     Timeout { timeout: Duration, stderr: Vec<u8> },
+    Cancelled,
 }
 
 /// Collapses the last few non-empty stderr lines into a bounded one-line diagnostic summary,
@@ -108,6 +110,22 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_command_with_timeout_cancellable(program, args, timeout, None)
+}
+
+pub(crate) fn run_command_with_timeout_cancellable<I, S>(
+    program: &Path,
+    args: I,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<CommandOutput, CommandError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(CommandError::Cancelled);
+    }
     let mut command = Command::new(program);
     command
         .args(args)
@@ -126,6 +144,13 @@ where
         .map(|stderr| spawn_capture(stderr, STDERR_CAP, true));
     let started = Instant::now();
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = finish_capture(stdout_reader);
+            let _ = finish_capture(stderr_reader);
+            return Err(CommandError::Cancelled);
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 let stdout = finish_capture(stdout_reader);
@@ -300,5 +325,159 @@ mod tests {
             Duration::from_millis(100),
         );
         assert!(matches!(result, Err(CommandError::Spawn(_))));
+    }
+}
+
+/// Runs one already-trusted application executable and validates its JSON
+/// transport. No shell is involved; each argument is passed literally.
+pub(crate) fn isolated_reply_cancellable<T, I, S>(
+    executable: &Path,
+    args: I,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned,
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    match run_command_with_timeout_cancellable(executable, args, timeout, cancel) {
+        Ok(reply) if reply.status.success() => parse_isolated_json(&reply.stdout),
+        Ok(reply) => {
+            let failure = child_failure(reply.status);
+            let stderr = summarize_stderr(&String::from_utf8_lossy(&reply.stderr), "");
+            if stderr.is_empty() {
+                Err(failure)
+            } else {
+                Err(format!("{failure}: {stderr}"))
+            }
+        }
+        Err(CommandError::Spawn(error)) => Err(format!("failed to start codec worker: {error}")),
+        Err(CommandError::Wait(error)) => Err(format!("failed waiting for codec worker: {error}")),
+        Err(CommandError::Timeout { timeout, stderr }) => {
+            let note = summarize_stderr(&String::from_utf8_lossy(&stderr), "");
+            let base = format!("codec worker timed out after {} ms", timeout.as_millis());
+            if note.is_empty() {
+                Err(base)
+            } else {
+                Err(format!("{base}: {note}"))
+            }
+        }
+        Err(CommandError::Cancelled) => Err("codec worker cancelled".to_owned()),
+    }
+}
+
+/// Accepts clean JSON, prefixed worker lines, and worker stdout polluted by
+/// driver diagnostics on separate lines.
+pub(crate) fn parse_isolated_json<T: serde::de::DeserializeOwned>(
+    stdout: &[u8],
+) -> Result<T, String> {
+    let trimmed = stdout.trim_ascii();
+    if let Ok(value) = serde_json::from_slice::<T>(trimmed) {
+        return Ok(value);
+    }
+    let prefix = crate::INTERNAL_WORKER_JSON_PREFIX.as_bytes();
+    let mut marker_error = None;
+    for line in trimmed.split(|&byte| byte == b'\n').rev() {
+        let line = line.trim_ascii();
+        let Some(payload) = line.strip_prefix(prefix) else {
+            continue;
+        };
+        match serde_json::from_slice::<T>(payload) {
+            Ok(value) => return Ok(value),
+            Err(error) => marker_error = Some(error),
+        }
+    }
+    if let Some(error) = marker_error {
+        return Err(format!("invalid native codec probe response: {error}"));
+    }
+    for line in trimmed.split(|&byte| byte == b'\n').rev() {
+        let line = line.trim_ascii();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_slice::<T>(line) {
+            return Ok(value);
+        }
+    }
+    match serde_json::from_slice::<T>(trimmed) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(format!("invalid native codec probe response: {error}")),
+    }
+}
+
+pub(crate) fn child_failure(status: ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(signal) = status.signal() {
+            return format!("codec/driver worker terminated by signal {signal}");
+        }
+    }
+    #[cfg(windows)]
+    if let Some(code) = status.code() {
+        let raw = code as u32;
+        if raw >= 0x4000_0000 {
+            return format!("codec/driver worker crashed (0x{raw:08X})");
+        }
+    }
+    format!("codec worker exited with {status}")
+}
+
+#[cfg(all(test, unix))]
+mod isolated_tests {
+    use super::{isolated_reply_cancellable, parse_isolated_json};
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    #[test]
+    fn native_worker_signal_is_reported_without_crashing_parent() -> Result<(), std::io::Error> {
+        let temp = tempfile::tempdir()?;
+        let worker = temp.path().join("fixture-worker");
+        std::fs::write(&worker, "#!/bin/sh\nkill -TERM $$\n")?;
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700))?;
+        let result = isolated_reply_cancellable::<serde_json::Value, _, _>(
+            &worker,
+            std::iter::empty::<&OsStr>(),
+            Duration::from_secs(2),
+            None,
+        );
+        let reason = result.expect_err("the disposable fixture worker must terminate");
+        assert!(reason.contains("signal 15"), "{reason}");
+        Ok(())
+    }
+
+    #[test]
+    fn polluted_stdout_still_finds_the_json_line() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let worker = temp.path().join("noisy-worker");
+        std::fs::write(
+            &worker,
+            "#!/bin/sh\nprintf 'driver: noisy diagnostic\\n{\"ok\":true}\\n'\n",
+        )?;
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700))?;
+        let reply: serde_json::Value = isolated_reply_cancellable(
+            &worker,
+            std::iter::empty::<&str>(),
+            Duration::from_secs(2),
+            None,
+        )?;
+        assert_eq!(reply, serde_json::json!({"ok": true}));
+        assert_eq!(
+            parse_isolated_json::<serde_json::Value>(b"noise\n[1,2]\n").unwrap(),
+            serde_json::json!([1, 2])
+        );
+        assert_eq!(
+            parse_isolated_json::<serde_json::Value>(b"driver warning[]\nKERFRAME_JSON:[1,2]\n")
+                .unwrap(),
+            serde_json::json!([1, 2])
+        );
+        assert!(
+            parse_isolated_json::<serde_json::Value>(b"driver warning[1,2]")
+                .unwrap_err()
+                .starts_with("invalid native codec probe response")
+        );
+        Ok(())
     }
 }

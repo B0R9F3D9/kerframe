@@ -61,6 +61,20 @@ impl DiagnosticPaths {
     }
 }
 
+pub(crate) fn codec_cache_path() -> PathBuf {
+    if let Some(custom) = std::env::var_os("KERFRAME_DIAGNOSTICS_DIR")
+        && !custom.is_empty()
+    {
+        return Path::new(&custom).join("cache").join("encoder_cache.json");
+    }
+    ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_APPLICATION)
+        .map_or_else(
+            || std::env::temp_dir().join("kerframe"),
+            |dirs| dirs.cache_dir().to_path_buf(),
+        )
+        .join("encoder_cache.json")
+}
+
 /// Active tracing file logging session; keep alive until process exit so buffered logs flush.
 pub struct LogSession {
     pub path: PathBuf,

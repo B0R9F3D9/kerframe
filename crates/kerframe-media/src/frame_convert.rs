@@ -34,12 +34,33 @@ pub(crate) fn video_frame_from_av_frame(
     pts_us: TimeUs,
     pool: &ByteBufferPool,
 ) -> Result<VideoFrame, MediaError> {
+    if !crate::frame_limits::within_frame_budget(i64::from(frame.width), i64::from(frame.height)) {
+        return Err(MediaError::Decode(
+            "decoded dimensions exceed the frame budget".to_owned(),
+        ));
+    }
+    if frame.flags & (ffi::AV_FRAME_FLAG_CORRUPT as i32) != 0 || frame.decode_error_flags != 0 {
+        tracing::warn!(
+            pts_us,
+            corrupt = frame.flags & (ffi::AV_FRAME_FLAG_CORRUPT as i32) != 0,
+            decode_error_flags = frame.decode_error_flags,
+            "FFmpeg reported decoded frame errors"
+        );
+    }
     let software;
     let source: &AVFrame = if frame_is_hardware(frame) {
         let mut transferred = AVFrame::new();
         transferred
             .hwframe_transfer_data(frame)
             .map_err(|err| MediaError::Decode(format!("hardware frame transfer failed: {err}")))?;
+        if !crate::frame_limits::within_frame_budget(
+            i64::from(transferred.width),
+            i64::from(transferred.height),
+        ) {
+            return Err(MediaError::Decode(
+                "transferred hardware frame exceeds the frame budget".to_owned(),
+            ));
+        }
         software = transferred;
         &software
     } else {
@@ -825,6 +846,32 @@ mod tests {
         let stats = pool.stats();
         assert_eq!(stats.allocations, 2);
         assert!(stats.reuses >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_flag_frame_is_still_converted_and_oversized_frame_is_rejected()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = ByteBufferPool::default();
+        let mut frame = AVFrame::new();
+        frame.set_width(4);
+        frame.set_height(4);
+        frame.set_format(ffi::AV_PIX_FMT_NV12);
+        frame.alloc_buffer()?;
+        // SAFETY: exclusive synthetic frame; setting a documented AVFrame flag for the test.
+        unsafe {
+            (*frame.as_mut_ptr()).flags |= ffi::AV_FRAME_FLAG_CORRUPT as i32;
+        }
+        let converted = video_frame_from_av_frame(&frame, ColorMetadata::default(), 0, &pool)?;
+        assert_eq!(converted.meta.format, PixelFormat::Nv12);
+
+        let mut oversized = AVFrame::new();
+        oversized.set_width(16_385);
+        oversized.set_height(1);
+        oversized.set_format(ffi::AV_PIX_FMT_NV12);
+        let error = video_frame_from_av_frame(&oversized, ColorMetadata::default(), 0, &pool)
+            .expect_err("oversized frame must be rejected");
+        assert!(error.to_string().contains("frame budget"), "{error}");
         Ok(())
     }
 }

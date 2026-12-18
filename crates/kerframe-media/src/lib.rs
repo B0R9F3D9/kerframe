@@ -14,10 +14,10 @@
 //! `ColorRange::Full`.
 //!
 //! Modules:
-//! - [`probe`] — `ffprobe` CLI import into [`ProbeResult`] / [`asset_from_probe`];
+//! - [`probe`] — native FFmpeg import into [`ProbeResult`] / [`asset_from_probe`];
 //! - [`decoder`](MediaEngine) — `rsmpeg` video/image/sequence decoder with LRU [`FrameCache`];
 //! - [`audio`] / [`peaks`] — `f32` PCM chunks and `.peaks` waveform generation/cache;
-//! - [`encoders`] — parallel one-frame [`detect_encoders`] autodetect for the active `ffmpeg`.
+//! - [`encoders`] — isolated, parallel one-frame [`detect_encoders`] probes.
 //!
 //! ```
 //! use kerframe_core::{ColorMetadata, PixelFormat};
@@ -33,6 +33,9 @@
 //! );
 //! assert!(frame.validate_layout().is_ok());
 //! ```
+/// Line prefix emitted by isolated `--internal-*` workers before their JSON payload.
+pub const INTERNAL_WORKER_JSON_PREFIX: &str = "KERFRAME_JSON:";
+
 pub mod audio;
 pub mod cache;
 mod conform;
@@ -42,11 +45,14 @@ pub mod probe;
 mod stream_audio;
 
 mod buffer_pool;
+mod codec_probe;
 mod contract;
 mod decoder;
 mod frame_convert;
+mod frame_limits;
 mod frame_owner;
 mod hwaccel;
+mod native_codec;
 mod paths;
 mod timeline;
 mod util;
@@ -54,6 +60,10 @@ mod util;
 pub use audio::{AudioChunk, MixerAudioDecoder, decode_audio_chunk, decode_audio_chunk_in};
 pub use buffer_pool::{BufferPoolStats, ByteBufferPool};
 pub use cache::{CacheStats, FrameCache, FrameCacheConfig, FrameCacheKey};
+pub use codec_probe::{
+    CodecProbeIdentity, CodecProbeReport, CodecProbeTask, DecoderProbeInfo, decoder_candidate_ids,
+    detect_decoder_candidate, probe_decoders, spawn_codec_probe,
+};
 pub use conform::{
     AudioConformCache, AudioPreparation, ConformEncoding, ConformedAudio, prepare_audio,
     spawn_audio_prepare,
@@ -64,9 +74,11 @@ pub use contract::{
 };
 pub use decoder::MediaEngine;
 pub use encoders::{
-    FfmpegRuntimeInfo, detect_encoder_candidate, detect_encoders, encoder_capabilities,
+    FfmpegRuntimeInfo, detect_encoder_candidate, detect_encoder_candidate_with_device,
+    detect_encoders, detect_software_encoders, encoder_candidate_ids, encoder_capabilities,
     ffmpeg_runtime_info, probe_encoder_candidate, probe_encoders, probe_encoders_with_timeout,
 };
+pub use native_codec::configure_internal_worker_process;
 pub use paths::{
     IMAGE_EXTENSIONS, is_image_path, resolve_asset_file, resolve_asset_file_in,
     sequence_frame_paths,
@@ -82,7 +94,7 @@ pub use peaks::{
 };
 pub use probe::{
     DEFAULT_IMAGE_SEQUENCE_FPS, ProbeOptions, ProbeResult, asset_from_probe, probe_file,
-    probe_file_with_options, probe_file_with_sequence_fps,
+    probe_file_isolated, probe_file_with_options, probe_file_with_sequence_fps,
 };
 pub use stream_audio::{AudioStreamHub, AudioStreamSession, PreparedAudioWindow, ReadyAudioWindow};
 pub use timeline::DecodeStats;

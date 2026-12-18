@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use common::{TestDir, ffmpeg_bin, first_rgba, path_str, run_ffmpeg, strs};
+use common::{TestDir, first_rgba, path_str, run_ffmpeg, strs};
 use common_extra::{encode_one_frame, recv_peaks};
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioPeaks, ColorMatrix, ColorRange,
@@ -21,8 +21,8 @@ use kerframe_core::{
 use kerframe_media::{
     CpuPlanes, DecodeStats, FrameCacheConfig, FrameOffsets, FrameProvider, FrameRequest,
     MediaEngine, MediaError, ProbeResult, asset_from_probe, compute_peaks, decode_audio_chunk,
-    detect_encoders, load_or_compute_peaks_in_cache_dir, load_peaks_cache,
-    peaks_cache_path_in_cache_dir, probe_encoders, probe_encoders_with_timeout, probe_file,
+    detect_encoders, detect_software_encoders, load_or_compute_peaks_in_cache_dir,
+    load_peaks_cache, peaks_cache_path_in_cache_dir, probe_encoders_with_timeout, probe_file,
     spawn_peaks_generation_in_cache_dir,
 };
 
@@ -838,7 +838,7 @@ fn peaks_cache_recovers_from_corruption_and_runs_in_background() -> TestResult {
 }
 
 #[test]
-fn encoder_autodetection_uses_active_ffmpeg_and_caches() -> TestResult {
+fn encoder_autodetection_uses_linked_libraries_and_caches() -> TestResult {
     let first = detect_encoders();
     assert_eq!(first.len(), 21);
     let expected = [
@@ -963,7 +963,7 @@ fn encoder_autodetection_uses_active_ffmpeg_and_caches() -> TestResult {
     assert_eq!(cached_again, first);
     let engine = MediaEngine::new();
     assert_eq!(engine.detect_encoders(), first);
-    let fresh = probe_encoders(&ffmpeg_bin());
+    let fresh = detect_software_encoders();
     assert_eq!(fresh.len(), first.len());
     for (cached_info, fresh_info) in first.iter().zip(fresh.iter()) {
         assert_eq!(cached_info.id, fresh_info.id);
@@ -1000,7 +1000,7 @@ fn encoder_autodetection_uses_active_ffmpeg_and_caches() -> TestResult {
 fn encoder_probe_respects_passed_timeout() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = TestDir::new("encoder-timeout")?;
-    let script = dir.join("slow-ffmpeg");
+    let script = dir.join("slow-kerframe-worker");
     fs::write(&script, "#!/bin/sh\nexec sleep 5\n")?;
     let mut permissions = fs::metadata(&script)?.permissions();
     permissions.set_mode(0o755);
@@ -1014,7 +1014,10 @@ fn encoder_probe_respects_passed_timeout() -> TestResult {
         started.elapsed()
     );
     for info in &results {
-        assert!(!info.available, "slow fake ffmpeg succeeded: {info:?}");
+        assert!(
+            !info.available,
+            "slow fake codec worker succeeded: {info:?}"
+        );
         let reason = info.reason.as_deref().unwrap_or("");
         assert!(
             reason.contains("timed out"),

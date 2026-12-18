@@ -21,10 +21,11 @@ use kerframe_core::{
 };
 use kerframe_media::{
     MediaEngine, MediaError, ProbeOptions, asset_from_probe, block_samples, compute_peaks,
-    decode_audio_chunk, detect_encoders, load_or_compute_peaks_in_cache_dir, load_peaks_cache,
-    peaks_cache_path_for, peaks_cache_path_in_cache_dir, probe_encoders, probe_file,
-    probe_file_with_options, probe_file_with_sequence_fps, resolve_asset_file_in, save_peaks_cache,
-    sequence_frame_paths, spawn_peaks_generation_in_cache_dir,
+    decode_audio_chunk, detect_encoders, detect_software_encoders,
+    load_or_compute_peaks_in_cache_dir, load_peaks_cache, peaks_cache_path_for,
+    peaks_cache_path_in_cache_dir, probe_file, probe_file_with_options,
+    probe_file_with_sequence_fps, resolve_asset_file_in, save_peaks_cache, sequence_frame_paths,
+    spawn_peaks_generation_in_cache_dir,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -875,7 +876,7 @@ fn audio_sine_precision_stereo_frequency_silence_and_invalid_step() -> TestResul
 #[test]
 fn encoder_autodetect_has_meaningful_reasons_and_can_encode_a_real_frame() -> TestResult {
     let cached = detect_encoders();
-    let fresh = probe_encoders(&ffmpeg_bin());
+    let fresh = detect_software_encoders();
     assert_eq!(cached.len(), 21);
     assert_eq!(fresh.len(), cached.len());
     let expected = [
