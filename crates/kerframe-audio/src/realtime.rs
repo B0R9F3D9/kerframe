@@ -1,14 +1,18 @@
 //! Wait-free handoff from the audio worker to a device callback.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use kerframe_core::TimeUs;
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::clock::{ClockSeqlock, ClockState, NANOS_PER_SEC, ShuttleRate};
+use crate::clock::{ClockSeqlock, ClockState, ClockTag, NANOS_PER_SEC, ShuttleRate};
 use crate::{AudioError, finite};
 
 const MAX_QUEUE_FRAMES: usize = 1 << 20;
 const CONTROL_SLOTS: usize = 4;
 const MAX_EXTRA_DROPS_PER_CALLBACK: usize = 65_536;
+
+static NEXT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
 
 fn ceil_samples_to_ns(samples: i128, rate: i128) -> u64 {
     if samples <= 0 {
@@ -23,6 +27,8 @@ struct Anchor {
     generation: u64,
     time_us: TimeUs,
     speed: ShuttleRate,
+    session_id: u64,
+    command_id: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -36,12 +42,14 @@ pub struct AudioDeviceWriter {
     controls: Producer<Anchor>,
     samples: Producer<Frame>,
     generation: u64,
+    writer_id: u64,
 }
 
 /// Callback-owned endpoints; work per invocation is bounded.
 pub struct AudioDeviceReader {
     controls: Consumer<Anchor>,
     samples: Consumer<Frame>,
+    writer_id: u64,
     anchor: Anchor,
     anchor_samples: u64,
     played_samples: u64,
@@ -61,19 +69,24 @@ pub fn device_audio_ring(
     }
     let (control_tx, control_rx) = RingBuffer::new(CONTROL_SLOTS);
     let (sample_tx, sample_rx) = RingBuffer::new(capacity_frames);
+    let writer_id = NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
     Ok((
         AudioDeviceWriter {
             controls: control_tx,
             samples: sample_tx,
             generation: 0,
+            writer_id,
         },
         AudioDeviceReader {
             controls: control_rx,
             samples: sample_rx,
+            writer_id,
             anchor: Anchor {
                 generation: 0,
                 time_us: 0,
                 speed: ShuttleRate::PAUSED,
+                session_id: 0,
+                command_id: 0,
             },
             anchor_samples: 0,
             played_samples: 0,
@@ -90,11 +103,25 @@ impl AudioDeviceWriter {
     /// Queue the transport boundary before the first sample of its generation.
     /// The caller retries or coalesces the command if the queue is full.
     pub fn try_set_anchor(&mut self, time_us: TimeUs, speed: ShuttleRate) -> bool {
+        self.try_set_anchor_tagged(time_us, speed, 0, 0)
+    }
+
+    /// Queues an anchor carrying the logical session and command identifiers published with
+    /// every callback snapshot.
+    pub fn try_set_anchor_tagged(
+        &mut self,
+        time_us: TimeUs,
+        speed: ShuttleRate,
+        session_id: u64,
+        command_id: u64,
+    ) -> bool {
         let generation = self.generation.wrapping_add(1);
         let anchor = Anchor {
             generation,
             time_us: time_us.max(0),
             speed,
+            session_id,
+            command_id,
         };
         if self.controls.push(anchor).is_err() {
             return false;
@@ -111,6 +138,11 @@ impl AudioDeviceWriter {
     #[must_use]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    #[must_use]
+    pub(crate) fn writer_id(&self) -> u64 {
+        self.writer_id
     }
 
     #[must_use]
@@ -239,7 +271,15 @@ impl AudioDeviceReader {
             callback_period_ns: period_ns,
         };
         self.last_published = Some(state);
-        clock.publish_with_generation(state, self.anchor.generation);
+        clock.publish_tagged(
+            state,
+            ClockTag {
+                session_id: self.anchor.session_id,
+                command_id: self.anchor.command_id,
+                writer_id: self.writer_id,
+                anchor_generation: self.anchor.generation,
+            },
+        );
     }
 
     fn drop_stale(&mut self, budget: &mut usize) {
@@ -532,6 +572,41 @@ mod tests {
         assert_eq!(out, [0.375, 0.375, 0.0]);
         let state = clock.try_snapshot().ok_or("seek snapshot")?;
         assert_eq!(state.playhead_us(2_000_000), 7_996_000);
+        Ok(())
+    }
+
+    #[test]
+    fn local_generations_are_distinguished_by_writer_ids_and_session_tags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut writer_one, mut reader_one) = device_audio_ring(8)?;
+        let (mut writer_two, mut reader_two) = device_audio_ring(8)?;
+        assert!(writer_one.try_set_anchor_tagged(1_000_000, ShuttleRate::NORMAL, 11, 21));
+        assert!(writer_two.try_set_anchor_tagged(2_000_000, ShuttleRate::NORMAL, 12, 22));
+        assert_eq!(writer_one.generation(), 1);
+        assert_eq!(writer_two.generation(), 1);
+        assert_ne!(writer_one.writer_id(), writer_two.writer_id());
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        let timing = DeviceTiming {
+            device_rate: 1000,
+            callback_monotonic_ns: 1_000_000_000,
+            output_latency_samples: 0,
+        };
+        let mut output = [0.0_f32; 2];
+        reader_one.render(&mut output, 1, timing, &clock, |sample| sample);
+        let first = clock.try_snapshot_full().ok_or("first snapshot")?;
+        assert_eq!(first.session_id, 11);
+        assert_eq!(first.command_id, 21);
+        assert_eq!(first.writer_id, writer_one.writer_id());
+        assert_eq!(first.anchor_generation, 1);
+        reader_two.render(&mut output, 1, timing, &clock, |sample| sample);
+        let second = clock.try_snapshot_full().ok_or("second snapshot")?;
+        assert_eq!(second.session_id, 12);
+        assert_eq!(second.command_id, 22);
+        assert_eq!(second.writer_id, writer_two.writer_id());
+        // Generation is local to each new writer: both are 1, but the coherent snapshot
+        // carries session/command/writer metadata to reject the previous writer's state.
+        assert_eq!(second.anchor_generation, 1);
+        assert_ne!(first.writer_id, second.writer_id);
         Ok(())
     }
 }

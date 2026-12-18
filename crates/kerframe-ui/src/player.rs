@@ -86,10 +86,21 @@ pub struct PlayerPipeline {
     sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     texture: wgpu::Texture,
-    frame_key: Option<[u8; 32]>,
+    frame_key: Option<PlayerFrameKey>,
+    active_session: Option<u64>,
+    upload_count: u64,
     sampled_size: (u32, u32),
     last_bounds: Option<(u32, u32)>,
     last_background: Option<Color>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PlayerFrameKey {
+    session: u64,
+    root_node_hash: [u8; 32],
+    pts_us: kerframe_core::TimeUs,
+    width: u32,
+    height: u32,
 }
 
 impl std::fmt::Debug for PlayerPipeline {
@@ -280,6 +291,8 @@ impl Pipeline for PlayerPipeline {
             bind_group,
             texture,
             frame_key: None,
+            active_session: None,
+            upload_count: 0,
             sampled_size: (1, 1),
             last_bounds: None,
             last_background: None,
@@ -356,18 +369,59 @@ fn fit_vertices(frame_width: u32, frame_height: u32, bounds: &Rectangle) -> [Pla
     ]
 }
 
+/// Presentation state resolved by the live player on each draw.
+#[derive(Clone, Debug)]
+pub enum PlayerFrameState {
+    /// A concrete preview frame is ready.
+    Frame(Arc<PreviewFrame>),
+    /// No new frame is ready yet (scrub/seek/pause waiting): keep the last uploaded GPU
+    /// texture on screen without re-uploading or retaining another `Arc<RgbaFrame>`.
+    Waiting,
+    /// Explicitly clear the viewport texture (empty project or project switch).
+    Clear,
+}
+
 /// Custom shader primitive drawing the latest preview frame, fitting it into the viewport
 /// over the neutral viewport background.
 #[derive(Debug, Clone)]
 pub struct PlayerPrimitive {
-    frame: Option<Arc<PreviewFrame>>,
+    state: PlayerFrameState,
+    session: u64,
     background: Color,
 }
 
 impl PlayerPrimitive {
     #[must_use]
     pub fn new(frame: Option<Arc<PreviewFrame>>, background: Color) -> Self {
-        Self { frame, background }
+        let state = match frame {
+            Some(frame) => PlayerFrameState::Frame(frame),
+            None => PlayerFrameState::Clear,
+        };
+        Self {
+            state,
+            session: 0,
+            background,
+        }
+    }
+
+    #[must_use]
+    pub fn from_state(state: PlayerFrameState, background: Color) -> Self {
+        Self {
+            state,
+            session: 0,
+            background,
+        }
+    }
+
+    #[must_use]
+    pub fn with_session(mut self, session: u64) -> Self {
+        self.session = session;
+        self
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &PlayerFrameState {
+        &self.state
     }
 }
 
@@ -391,80 +445,105 @@ impl Primitive for PlayerPrimitive {
             );
             pipeline.last_background = Some(self.background);
         }
-        let Some(frame) = &self.frame else {
-            return;
-        };
-        let data = &frame.image;
-        let expected = usize::try_from(data.width).ok().and_then(|width| {
-            usize::try_from(data.height)
-                .ok()
-                .map(|height| width * height * 4)
-        });
-        if data.width == 0 || data.height == 0 || expected != Some(data.data.len()) {
+        if pipeline.active_session != Some(self.session) {
+            pipeline.active_session = Some(self.session);
             pipeline.frame_key = None;
-            return;
-        }
-        let new_frame = pipeline.frame_key != Some(frame.root_node_hash);
-        if new_frame {
-            pipeline.frame_key = None;
+            pipeline.last_bounds = None;
         }
         let bounds_key = (bounds.width.to_bits(), bounds.height.to_bits());
-        if new_frame || pipeline.last_bounds != Some(bounds_key) {
-            let vertices = fit_vertices(data.width, data.height, bounds);
-            queue.write_buffer(&pipeline.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-            pipeline.last_bounds = Some(bounds_key);
-        }
-        if !new_frame {
-            return;
-        }
-        if pipeline.sampled_size != (data.width, data.height) {
-            let texture = create_player_texture(device, data.width, data.height);
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("kerframe-player-bind-group"),
-                layout: &pipeline.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
+        match &self.state {
+            PlayerFrameState::Clear => {
+                pipeline.frame_key = None;
+            }
+            PlayerFrameState::Waiting => {
+                if pipeline.frame_key.is_some() && pipeline.last_bounds != Some(bounds_key) {
+                    let (width, height) = pipeline.sampled_size;
+                    let vertices = fit_vertices(width, height, bounds);
+                    queue.write_buffer(&pipeline.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+                    pipeline.last_bounds = Some(bounds_key);
+                }
+            }
+            PlayerFrameState::Frame(frame) => {
+                let data = &frame.image;
+                let expected = usize::try_from(data.width).ok().and_then(|width| {
+                    usize::try_from(data.height)
+                        .ok()
+                        .map(|height| width * height * 4)
+                });
+                if data.width == 0 || data.height == 0 || expected != Some(data.data.len()) {
+                    pipeline.frame_key = None;
+                    return;
+                }
+                let key = PlayerFrameKey {
+                    session: self.session,
+                    root_node_hash: frame.root_node_hash,
+                    pts_us: frame.pts_us,
+                    width: data.width,
+                    height: data.height,
+                };
+                let new_frame = pipeline.frame_key != Some(key);
+                if new_frame {
+                    pipeline.frame_key = None;
+                }
+                if new_frame || pipeline.last_bounds != Some(bounds_key) {
+                    let vertices = fit_vertices(data.width, data.height, bounds);
+                    queue.write_buffer(&pipeline.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+                    pipeline.last_bounds = Some(bounds_key);
+                }
+                if !new_frame {
+                    return;
+                }
+                if pipeline.sampled_size != (data.width, data.height) {
+                    let texture = create_player_texture(device, data.width, data.height);
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("kerframe-player-bind-group"),
+                        layout: &pipeline.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
+                            },
+                        ],
+                    });
+                    pipeline.texture = texture;
+                    pipeline.bind_group = bind_group;
+                    pipeline.sampled_size = (data.width, data.height);
+                }
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &pipeline.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
+                    &data.data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(data.width * 4),
+                        rows_per_image: Some(data.height),
                     },
-                ],
-            });
-            pipeline.texture = texture;
-            pipeline.bind_group = bind_group;
-            pipeline.sampled_size = (data.width, data.height);
+                    wgpu::Extent3d {
+                        width: data.width,
+                        height: data.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                pipeline.upload_count = pipeline.upload_count.saturating_add(1);
+                pipeline.frame_key = Some(key);
+            }
         }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &pipeline.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &data.data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(data.width * 4),
-                rows_per_image: Some(data.height),
-            },
-            wgpu::Extent3d {
-                width: data.width,
-                height: data.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        pipeline.frame_key = Some(frame.root_node_hash);
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
         render_pass.set_pipeline(&pipeline.background_pipeline);
         render_pass.set_vertex_buffer(0, pipeline.background_buffer.slice(..));
         render_pass.draw(0..6, 0..1);
-        if self.frame.is_none() || pipeline.frame_key.is_none() {
+        if matches!(self.state, PlayerFrameState::Clear) || pipeline.frame_key.is_none() {
             return true;
         }
         render_pass.set_pipeline(&pipeline.pipeline);
@@ -475,17 +554,80 @@ impl Primitive for PlayerPrimitive {
     }
 }
 
+struct LivePlayerSource {
+    state: Arc<dyn Fn(kerframe_core::TimeUs) -> PlayerFrameState + Send + Sync>,
+    playhead: Arc<dyn Fn() -> kerframe_core::TimeUs + Send + Sync>,
+    is_playing: Arc<dyn Fn() -> bool + Send + Sync>,
+    needs_redraw: Arc<dyn Fn() -> bool + Send + Sync>,
+    session: u64,
+}
+
 /// `iced::widget::shader::Program` displaying a `PreviewFrame` through the player pipeline.
-#[derive(Clone, Debug)]
+/// The live mode resolves the frame from the preview renderer on every draw without rebuilding
+/// `App::view`, and requests redraws only while playing or waiting for a paused frame.
+#[derive(Clone)]
 pub struct PlayerProgram {
     frame: Option<Arc<PreviewFrame>>,
+    live: Option<Arc<LivePlayerSource>>,
     background: Color,
+}
+
+impl std::fmt::Debug for PlayerProgram {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PlayerProgram")
+            .field("live", &self.live.is_some())
+            .field("has_frame", &self.frame.is_some())
+            .field("background", &self.background)
+            .finish()
+    }
 }
 
 impl PlayerProgram {
     #[must_use]
     pub fn new(frame: Option<Arc<PreviewFrame>>, background: Color) -> Self {
-        Self { frame, background }
+        Self {
+            frame,
+            live: None,
+            background,
+        }
+    }
+
+    #[must_use]
+    pub fn live(
+        frame: Arc<dyn Fn(kerframe_core::TimeUs) -> Option<Arc<PreviewFrame>> + Send + Sync>,
+        playhead: Arc<dyn Fn() -> kerframe_core::TimeUs + Send + Sync>,
+        is_playing: Arc<dyn Fn() -> bool + Send + Sync>,
+        needs_redraw: Arc<dyn Fn() -> bool + Send + Sync>,
+        background: Color,
+    ) -> Self {
+        let state = Arc::new(move |playhead_us| match frame(playhead_us) {
+            Some(frame) => PlayerFrameState::Frame(frame),
+            None => PlayerFrameState::Clear,
+        });
+        Self::live_state(state, playhead, is_playing, needs_redraw, 0, background)
+    }
+
+    #[must_use]
+    pub fn live_state(
+        state: Arc<dyn Fn(kerframe_core::TimeUs) -> PlayerFrameState + Send + Sync>,
+        playhead: Arc<dyn Fn() -> kerframe_core::TimeUs + Send + Sync>,
+        is_playing: Arc<dyn Fn() -> bool + Send + Sync>,
+        needs_redraw: Arc<dyn Fn() -> bool + Send + Sync>,
+        session: u64,
+        background: Color,
+    ) -> Self {
+        Self {
+            frame: None,
+            live: Some(Arc::new(LivePlayerSource {
+                state,
+                playhead,
+                is_playing,
+                needs_redraw,
+                session,
+            })),
+            background,
+        }
     }
 
     pub fn set_frame(&mut self, frame: Option<Arc<PreviewFrame>>) {
@@ -502,13 +644,46 @@ impl<Message> shader::Program<Message> for PlayerProgram {
     type State = ();
     type Primitive = PlayerPrimitive;
 
+    fn update(
+        &self,
+        _state: &mut Self::State,
+        event: &iced::Event,
+        _bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Option<shader::Action<Message>> {
+        if let Some(live) = &self.live
+            && matches!(
+                event,
+                iced::Event::Window(iced::window::Event::RedrawRequested(_))
+            )
+            && ((live.is_playing)() || (live.needs_redraw)())
+        {
+            return Some(shader::Action::request_redraw_at(
+                iced::time::Instant::now() + std::time::Duration::from_millis(8),
+            ));
+        }
+        None
+    }
+
     fn draw(
         &self,
         _state: &Self::State,
         _cursor: iced::mouse::Cursor,
         _bounds: Rectangle,
     ) -> Self::Primitive {
-        PlayerPrimitive::new(self.frame.clone(), self.background)
+        match &self.live {
+            Some(live) => {
+                let state = (live.state)((live.playhead)());
+                PlayerPrimitive::from_state(state, self.background).with_session(live.session)
+            }
+            None => {
+                let state = match &self.frame {
+                    Some(frame) => PlayerFrameState::Frame(Arc::clone(frame)),
+                    None => PlayerFrameState::Clear,
+                };
+                PlayerPrimitive::from_state(state, self.background)
+            }
+        }
     }
 }
 
@@ -539,12 +714,14 @@ impl MetersProgram {
         let meters = (self.meters)().unwrap_or_default();
         let width = bounds.width.max(1.0);
         let height = bounds.height.max(1.0);
+        let scale = tokens.metrics.ui_scale;
         let left_zone = width * 0.35;
-        let margin = 6.0_f32.min(left_zone * 0.1);
-        let gap = 4.0_f32;
+        let padding = 6.0_f32 * scale;
+        let margin = padding.min(left_zone * 0.1);
+        let gap = 4.0_f32 * scale;
         let bar_width = ((left_zone - margin * 2.0 - gap) * 0.5).max(1.0);
-        let top = 6.0_f32;
-        let bar_height = (height - 12.0).max(1.0);
+        let top = padding.min(height * 0.25);
+        let bar_height = (height - top * 2.0).max(1.0);
         for (index, level) in [meters.vu_left, meters.vu_right].into_iter().enumerate() {
             let x = margin + index as f32 * (bar_width + gap);
             frame.fill_rectangle(
@@ -564,7 +741,7 @@ impl MetersProgram {
             );
         }
         let text_x = width * 0.40;
-        let text_width = (width - text_x - 6.0).max(1.0);
+        let text_width = (width - text_x - padding).max(1.0);
         let line_height = height / 3.0;
         let readings = [
             ("M", meters.loudness.momentary_lufs),
@@ -577,9 +754,12 @@ impl MetersProgram {
                 None => format!("{prefix} -- LUFS"),
             };
             let mut label = canvas::Text::from(text);
-            label.position = Point::new(text_x, 1.0 + index as f32 * line_height);
+            label.position = Point::new(
+                text_x,
+                (tokens.metrics.panel_gap * 0.5).max(1.0) + index as f32 * line_height,
+            );
             label.color = tokens.ui.text_primary.to_iced();
-            label.size = 10.0.into();
+            label.size = (10.0 * scale).into();
             label.font = fonts::GEIST_MONO;
             label.max_width = text_width;
             frame.fill_text(label);
@@ -646,8 +826,10 @@ impl<Message> canvas::Program<Message> for MetersProgram {
             if changed {
                 state.last = current;
             }
-            if (self.is_playing)() || changed {
-                return Some(canvas::Action::request_redraw());
+            if (self.is_playing)() {
+                return Some(canvas::Action::request_redraw_at(
+                    iced::time::Instant::now() + std::time::Duration::from_millis(8),
+                ));
             }
         }
         None
@@ -763,6 +945,143 @@ mod tests {
             gpu.device(),
             gpu.queue(),
             wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn player_holds_last_texture_while_waiting_and_clears_for_empty_or_new_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(gpu) = kerframe_render::GpuContext::new() else {
+            return Ok(());
+        };
+        use super::{PlayerFrameState, PlayerPipeline, PlayerPrimitive};
+        use iced::widget::shader::{Pipeline, Primitive, Viewport};
+
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut pipeline = PlayerPipeline::new(gpu.device(), gpu.queue(), format);
+        let bounds = iced::Rectangle {
+            x: 10.0,
+            y: 20.0,
+            width: 160.0,
+            height: 90.0,
+        };
+        let viewport = Viewport::with_physical_size(iced::Size::new(160, 90), 1.0);
+        let frame = Arc::new(PreviewFrame {
+            pts_us: 0,
+            root_node_hash: [7; 32],
+            slot: 0,
+            image: Arc::new(kerframe_render::RgbaFrame {
+                width: 2,
+                height: 2,
+                data: vec![255; 16],
+            }),
+        });
+        let show =
+            PlayerPrimitive::from_state(PlayerFrameState::Frame(Arc::clone(&frame)), Color::BLACK)
+                .with_session(7);
+        show.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
+        assert!(pipeline.frame_key.is_some());
+        assert_eq!(pipeline.upload_count, 1);
+        let key_after_first = pipeline.frame_key;
+        drop(show);
+
+        // Waiting keeps the uploaded GPU texture without re-uploading.
+        let waiting =
+            PlayerPrimitive::from_state(PlayerFrameState::Waiting, Color::BLACK).with_session(7);
+        for _ in 0..4 {
+            waiting.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
+            assert_eq!(pipeline.frame_key, key_after_first);
+        }
+        assert_eq!(pipeline.upload_count, 1);
+
+        let rerendered = Arc::new(PreviewFrame {
+            image: Arc::new((*frame.image).clone()),
+            ..(*frame).clone()
+        });
+        let show_again =
+            PlayerPrimitive::from_state(PlayerFrameState::Frame(rerendered), Color::BLACK)
+                .with_session(7);
+        show_again.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
+        assert_eq!(pipeline.upload_count, 1);
+
+        // Explicit clear (empty project) drops the texture; waiting afterwards stays cleared.
+        let clear =
+            PlayerPrimitive::from_state(PlayerFrameState::Clear, Color::BLACK).with_session(7);
+        clear.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
+        assert!(pipeline.frame_key.is_none());
+        waiting.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
+        assert!(pipeline.frame_key.is_none());
+
+        // A session switch (project replacement) never shows the previous project's texture,
+        // even if the frame hash/points match.
+        show_again.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
+        assert!(pipeline.frame_key.is_some());
+        let waiting_new =
+            PlayerPrimitive::from_state(PlayerFrameState::Waiting, Color::BLACK).with_session(8);
+        waiting_new.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
+        assert!(pipeline.frame_key.is_none());
+        let new_session_show =
+            PlayerPrimitive::from_state(PlayerFrameState::Frame(Arc::clone(&frame)), Color::BLACK)
+                .with_session(8);
+        new_session_show.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
+        assert!(pipeline.frame_key.is_some());
+        assert_eq!(pipeline.upload_count, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn meters_canvas_does_not_self_redraw_when_paused_but_schedules_in_playback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::MetersProgram;
+        use crate::theme::{ThemeOverrides, ThemeRegistry};
+        use iced::widget::canvas;
+        let registry = ThemeRegistry::builtin();
+        let tokens =
+            registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+        let playing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&playing);
+        let meters = MetersProgram::new(
+            tokens,
+            Arc::new(|| {
+                Some(PlaybackMeters {
+                    vu_left: 0.5,
+                    vu_right: 0.25,
+                    ..PlaybackMeters::default()
+                })
+            }),
+            Arc::new(move || flag.load(std::sync::atomic::Ordering::Acquire)),
+        );
+        let mut state = Default::default();
+        let bounds = iced::Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 48.0,
+        };
+        let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        assert!(
+            <MetersProgram as canvas::Program<()>>::update(
+                &meters,
+                &mut state,
+                &redraw,
+                bounds,
+                iced::mouse::Cursor::Unavailable,
+            )
+            .is_none()
+        );
+        playing.store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            <MetersProgram as canvas::Program<()>>::update(
+                &meters,
+                &mut state,
+                &redraw,
+                bounds,
+                iced::mouse::Cursor::Unavailable,
+            )
+            .is_some()
         );
         Ok(())
     }

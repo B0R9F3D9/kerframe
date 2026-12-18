@@ -63,6 +63,15 @@ enum Command {
     Doctor(DoctorArgs),
     /// Run synthetic 1080p/4K pipeline benchmark reporting decode/composite/output percentiles and FPS
     Bench(bench::BenchArgs),
+    /// Open the native GUI editor, optionally loading an existing `.kerframe.json` project
+    #[command(alias = "open", alias = "ui")]
+    Editor(EditorArgs),
+}
+
+#[derive(Debug, Parser)]
+struct EditorArgs {
+    /// Path to an existing `.kerframe.json`; omit to open an empty project
+    project: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -240,6 +249,7 @@ fn main() -> Result<()> {
         Command::Encoders(args) => run_encoders(&args),
         Command::Doctor(args) => run_doctor(&args, &diag_paths),
         Command::Bench(args) => bench::run_bench(&args),
+        Command::Editor(args) => run_editor(args, &recovery_snapshot),
     }
 }
 
@@ -293,6 +303,53 @@ fn run_internal_worker(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn run_editor(
+    args: EditorArgs,
+    recovery_snapshot: &Arc<ArcSwapOption<ProjectSnapshot>>,
+) -> Result<()> {
+    let (project, project_dir) = match &args.project {
+        Some(path) => {
+            let project = kerframe_core::load_project_file(path)
+                .with_context(|| format!("failed to load project {}", path.display()))?;
+            (project, Some(project_dir_for(path)))
+        }
+        None => (
+            kerframe_core::Project::new(kerframe_core::CanvasSettings::default()),
+            None,
+        ),
+    };
+    let audio_project = project.clone();
+    let audio_dir = project_dir.clone();
+    let playback_factory: kerframe_ui::app::PlaybackFactory = Box::new(move || {
+        #[cfg(feature = "playback")]
+        {
+            kerframe_cli::project_playback(Arc::new(audio_project), audio_dir)
+                .map_err(|error| error.to_string())
+        }
+        #[cfg(not(feature = "playback"))]
+        {
+            let _ = (audio_project, audio_dir);
+            Err("audio playback feature is disabled".to_owned())
+        }
+    });
+    tracing::info!(
+        project = ?args.project,
+        "opening native editor window"
+    );
+    let options = kerframe_ui::app::EditorOptions {
+        project,
+        project_dir,
+        playback: None,
+        playback_error: None,
+    };
+    kerframe_ui::app::run_editor_with_init(
+        options,
+        Some(playback_factory),
+        Some(Arc::clone(recovery_snapshot)),
+    )
+    .map_err(|error| anyhow::anyhow!("editor failed: {error}"))
+}
+
 fn run_doctor(args: &DoctorArgs, diag_paths: &diagnostics::DiagnosticPaths) -> Result<()> {
     let project = match &args.project {
         Some(path) => Some(
@@ -324,15 +381,22 @@ fn run_doctor(args: &DoctorArgs, diag_paths: &diagnostics::DiagnosticPaths) -> R
     Ok(())
 }
 
-fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapshot>) -> Result<()> {
+fn run_render(
+    args: RenderArgs,
+    recovery_snapshot: &Arc<ArcSwapOption<ProjectSnapshot>>,
+) -> Result<()> {
     let output_path = args
         .output
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("output path must be valid UTF-8"))?
         .to_owned();
-    let project = kerframe_core::load_project_file(&args.project)
-        .with_context(|| format!("failed to load project {}", args.project.display()))?;
-    recovery_snapshot.store(Some(Arc::new(ProjectSnapshot::new(0, project.clone()))));
+    let engine = kerframe_core::ProjectEngine::new_with_recovery_snapshot(
+        kerframe_core::load_project_file(&args.project)
+            .with_context(|| format!("failed to load project {}", args.project.display()))?,
+        Arc::clone(recovery_snapshot),
+    )
+    .with_context(|| format!("failed to open project {}", args.project.display()))?;
+    let project = engine.project();
     let project_dir = project_dir_for(&args.project);
     let gpu = RenderDevice::new_headless().context("failed to create headless wgpu device")?;
     diagnostics::log_startup_banner(&diagnostics::collect_startup_banner(false, Some(&gpu)));
@@ -384,7 +448,7 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
     config.validate().context("invalid export options")?;
     let export_options = ExportOptions::default();
     let audio = kerframe_cli::start_export_audio(
-        &project,
+        project,
         project_dir.clone(),
         &config,
         export_options.cancel.clone(),
@@ -449,7 +513,7 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
     let export_result = export_video_prefetched(
         &gpu,
         &compositor,
-        &project,
+        project,
         &config,
         provider,
         audio,
@@ -729,6 +793,25 @@ mod tests {
         assert_eq!(
             internal_asset.internal_probe_asset.as_deref(),
             Some(Path::new("/tmp/clip.mp4"))
+        );
+    }
+
+    #[test]
+    fn parse_editor_accepts_optional_project_and_aliases() {
+        let empty = Cli::try_parse_from(["kerframe", "editor"]).expect("empty editor parses");
+        let Some(Command::Editor(args)) = empty.command else {
+            panic!("expected editor subcommand");
+        };
+        assert_eq!(args.project, None);
+
+        let loaded = Cli::try_parse_from(["kerframe", "open", "dir/project.kerframe.json"])
+            .expect("editor project parses");
+        let Some(Command::Editor(args)) = loaded.command else {
+            panic!("expected editor subcommand");
+        };
+        assert_eq!(
+            args.project.as_deref(),
+            Some(Path::new("dir/project.kerframe.json"))
         );
     }
 

@@ -451,22 +451,20 @@ fn engine_builds_packet_index_in_background_and_persists_cache() -> TestResult {
     let frame = engine.decode_frame_at(&asset, 100_000)?;
     frame.validate_layout()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut cache_ready = false;
-    while std::time::Instant::now() < deadline {
-        if let Ok(entries) = std::fs::read_dir(&cache)
-            && entries
-                .flatten()
-                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "ptsidx"))
-        {
-            cache_ready = true;
+    // The .ptsidx rename precedes delivery to the decoder. Only an adopted index
+    // maps a time between frames back to the cached frame's exact PTS.
+    let hits = engine.cache_stats().hits;
+    loop {
+        let probe = engine.decode_frame_at(&asset, frame.meta.pts_us + 1)?;
+        if engine.cache_stats().hits > hits {
+            assert_eq!(probe.meta.pts_us, frame.meta.pts_us);
             break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("engine did not adopt the background packet index".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(
-        cache_ready,
-        "background packet index did not persist .ptsidx"
-    );
     let cached = FramePtsIndex::open(&mkv, Some(0), Some(&cache))?;
     assert_eq!(cached.source(), PtsIndexSource::CachedPacketHeaders);
     let pts = cached.pts_us();

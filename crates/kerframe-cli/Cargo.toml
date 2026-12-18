@@ -26,6 +26,7 @@ kerframe-audio.workspace = true
 kerframe-core.workspace = true
 kerframe-media.workspace = true
 kerframe-render.workspace = true
+kerframe-ui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

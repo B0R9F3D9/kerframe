@@ -61,6 +61,22 @@ impl Rational {
         clamp_i64(num.div_euclid(den))
     }
 
+    /// Frame index whose rounded start boundary is the latest one `<= time_us`.
+    ///
+    /// Uses `frame_to_us_round`, so stepping between frame boundaries stays consistent with
+    /// rendering hashes and never skips or sticks on rounded microsecond boundaries.
+    pub fn us_to_rounded_frame_floor(&self, time_us: TimeUs) -> i64 {
+        if self.den <= 0 || self.num <= 0 {
+            return 0;
+        }
+        let frame = self.us_to_frame_floor(time_us);
+        if frame < i64::MAX && self.frame_to_us_round(frame.saturating_add(1)) <= time_us {
+            frame.saturating_add(1)
+        } else {
+            frame
+        }
+    }
+
     /// Start timestamp of a frame, rounded to the nearest microsecond (half-to-even).
     pub fn frame_to_us_round(&self, frame: i64) -> TimeUs {
         if self.den <= 0 || self.num <= 0 {

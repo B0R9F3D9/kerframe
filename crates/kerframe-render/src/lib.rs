@@ -153,7 +153,7 @@ pub use export::{
 pub use frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
 pub use gpu_context::GpuContext;
 pub use preview::{
-    PREVIEW_QUEUE_DEPTH, PREVIEW_RING_SLOTS, PreviewFrame, PreviewRenderer, PreviewRequest,
-    PreviewScale,
+    ClockSample, DEFAULT_VSYNC_INTERVAL, MasterClock, PREVIEW_QUEUE_DEPTH, PREVIEW_RING_SLOTS,
+    PreviewFrame, PreviewRenderer, PreviewRendererConfig, PreviewRequest, PreviewScale,
 };
 pub use wgpu;

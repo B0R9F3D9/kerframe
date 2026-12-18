@@ -27,6 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use arc_swap::ArcSwapOption;
@@ -91,16 +92,30 @@ impl ProjectEvent {
     }
 }
 
+static NEXT_SNAPSHOT_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
 /// Immutable project state at a specific revision, shared with subscribers.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ProjectSnapshot {
     revision: u64,
     project: Project,
+    identity: u64,
+}
+
+impl PartialEq for ProjectSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision && self.project == other.project
+    }
 }
 
 impl ProjectSnapshot {
     pub fn new(revision: u64, project: Project) -> Self {
-        Self { revision, project }
+        let identity = NEXT_SNAPSHOT_IDENTITY.fetch_add(1, Ordering::Relaxed);
+        Self {
+            revision,
+            project,
+            identity,
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -109,6 +124,13 @@ impl ProjectSnapshot {
 
     pub fn project(&self) -> &Project {
         &self.project
+    }
+
+    /// Process-unique identity used in preview/render cache keys so two projects with the same
+    /// revision can never share a cached frame or GPU texture.
+    #[must_use]
+    pub fn identity(&self) -> u64 {
+        self.identity
     }
 }
 
@@ -165,9 +187,19 @@ pub struct ProjectEngine {
 
 impl ProjectEngine {
     pub fn new(project: Project) -> Result<Self, CoreError> {
+        let recovery_snapshot = Arc::new(ArcSwapOption::empty());
+        Self::new_with_recovery_snapshot(project, recovery_snapshot)
+    }
+
+    /// Creates an engine that publishes its initial and every subsequent snapshot (apply,
+    /// undo, redo, load) into the provided lock-free recovery slot.
+    pub fn new_with_recovery_snapshot(
+        project: Project,
+        recovery_snapshot: Arc<ArcSwapOption<ProjectSnapshot>>,
+    ) -> Result<Self, CoreError> {
         project.validate()?;
         let snapshot = Arc::new(ProjectSnapshot::new(0, project.clone()));
-        let recovery_snapshot = Arc::new(ArcSwapOption::from(Some(Arc::clone(&snapshot))));
+        recovery_snapshot.store(Some(Arc::clone(&snapshot)));
         Ok(Self {
             project,
             revision: 0,

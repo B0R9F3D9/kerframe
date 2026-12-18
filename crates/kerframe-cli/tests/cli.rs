@@ -208,6 +208,24 @@ fn probe_missing_file_exits_nonzero_with_context() -> TestResult {
 }
 
 #[test]
+fn editor_missing_project_exits_nonzero_with_context() -> TestResult {
+    let dir = TempDir::new("missing_editor_project")?;
+    let missing = dir.path().join("absent.kerframe.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_kerframe"))
+        .arg("editor")
+        .arg(&missing)
+        .output()?;
+    if output.status.success() {
+        return Err("editor on a missing project must fail".into());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.contains("failed to load project") || !stderr.contains("absent.kerframe.json") {
+        return Err(format!("editor error is missing path context:\n{stderr}").into());
+    }
+    Ok(())
+}
+
+#[test]
 fn render_missing_project_exits_nonzero_with_context() -> TestResult {
     let dir = TempDir::new("missing_project")?;
     let missing = dir.path().join("absent.kerframe.json");

@@ -121,6 +121,26 @@ impl ClockState {
     }
 }
 
+/// Coherent clock snapshot including publication identity; every field is read under one
+/// seqlock sequence so readers never mix an anchor from one writer/session/command with the
+/// payload of another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClockSnapshot {
+    pub state: ClockState,
+    pub session_id: u64,
+    pub command_id: u64,
+    pub writer_id: u64,
+    pub anchor_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ClockTag {
+    pub session_id: u64,
+    pub command_id: u64,
+    pub writer_id: u64,
+    pub anchor_generation: u64,
+}
+
 /// A seqlock with atomic fields so contested reads remain defined in Rust.
 /// Only the running callback publishes while the stream exists; dropping the
 /// stream returns ownership to the transport thread before it publishes again.
@@ -137,6 +157,9 @@ pub struct ClockSeqlock {
     callback_period_ns: AtomicU64,
     heard_floor_samples: AtomicU64,
     anchor_generation: AtomicU64,
+    session_id: AtomicU64,
+    command_id: AtomicU64,
+    writer_id: AtomicU64,
 }
 
 impl ClockSeqlock {
@@ -155,12 +178,15 @@ impl ClockSeqlock {
             callback_period_ns: AtomicU64::new(state.callback_period_ns),
             heard_floor_samples: AtomicU64::new(state.heard_floor_samples),
             anchor_generation: AtomicU64::new(0),
+            session_id: AtomicU64::new(0),
+            command_id: AtomicU64::new(0),
+            writer_id: AtomicU64::new(0),
         }
     }
 
     /// The caller can retain its previous snapshot if a callback is publishing.
     #[must_use]
-    pub fn try_snapshot(&self) -> Option<ClockState> {
+    pub fn try_snapshot_full(&self) -> Option<ClockSnapshot> {
         let before = self.sequence.load(Ordering::Acquire);
         if before & 1 != 0 {
             return None;
@@ -179,38 +205,65 @@ impl ClockSeqlock {
             },
             callback_period_ns: self.callback_period_ns.load(Ordering::Relaxed),
         };
+        let snapshot = ClockSnapshot {
+            state,
+            session_id: self.session_id.load(Ordering::Relaxed),
+            command_id: self.command_id.load(Ordering::Relaxed),
+            writer_id: self.writer_id.load(Ordering::Relaxed),
+            anchor_generation: self.anchor_generation.load(Ordering::Relaxed),
+        };
         fence(Ordering::Acquire);
-        (before == self.sequence.load(Ordering::Relaxed)).then_some(state)
+        (before == self.sequence.load(Ordering::Relaxed)).then_some(snapshot)
     }
 
-    /// Retries until a publication is not in progress.
+    /// The caller can retain its previous snapshot if a callback is publishing.
     #[must_use]
-    pub fn snapshot(&self) -> ClockState {
+    pub fn try_snapshot(&self) -> Option<ClockState> {
+        self.try_snapshot_full().map(|snapshot| snapshot.state)
+    }
+
+    /// Retries until a coherent snapshot is not being published.
+    #[must_use]
+    pub fn snapshot_full(&self) -> ClockSnapshot {
         loop {
-            if let Some(state) = self.try_snapshot() {
-                return state;
+            if let Some(snapshot) = self.try_snapshot_full() {
+                return snapshot;
             }
             std::hint::spin_loop();
         }
     }
 
+    /// Retries until a publication is not in progress.
+    #[must_use]
+    pub fn snapshot(&self) -> ClockState {
+        self.snapshot_full().state
+    }
+
     /// Anchor generation currently published by the device callback.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn try_anchor_generation(&self) -> Option<u64> {
-        let before = self.sequence.load(Ordering::Acquire);
-        if before & 1 != 0 {
-            return None;
-        }
-        let generation = self.anchor_generation.load(Ordering::Relaxed);
-        fence(Ordering::Acquire);
-        (before == self.sequence.load(Ordering::Relaxed)).then_some(generation)
+        self.try_snapshot_full()
+            .map(|snapshot| snapshot.anchor_generation)
     }
 
+    #[cfg(test)]
     pub(crate) fn publish(&self, state: ClockState) {
-        self.publish_with_generation(state, 0);
+        self.publish_tagged(state, ClockTag::default());
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_with_generation(&self, state: ClockState, generation: u64) {
+        self.publish_tagged(
+            state,
+            ClockTag {
+                anchor_generation: generation,
+                ..ClockTag::default()
+            },
+        );
+    }
+
+    pub(crate) fn publish_tagged(&self, state: ClockState, tag: ClockTag) {
         // These are a handful of operations per callback, never per sample.
         self.sequence.fetch_add(1, Ordering::Relaxed);
         fence(Ordering::Release);
@@ -233,7 +286,11 @@ impl ClockSeqlock {
             .store(state.speed.denominator, Ordering::Relaxed);
         self.callback_period_ns
             .store(state.callback_period_ns, Ordering::Relaxed);
-        self.anchor_generation.store(generation, Ordering::Relaxed);
+        self.anchor_generation
+            .store(tag.anchor_generation, Ordering::Relaxed);
+        self.session_id.store(tag.session_id, Ordering::Relaxed);
+        self.command_id.store(tag.command_id, Ordering::Relaxed);
+        self.writer_id.store(tag.writer_id, Ordering::Relaxed);
         self.sequence.fetch_add(1, Ordering::Release);
     }
 }

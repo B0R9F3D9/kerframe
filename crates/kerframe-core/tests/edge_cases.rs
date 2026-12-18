@@ -265,6 +265,62 @@ fn rational_fps_conversions_are_deterministic() {
 }
 
 #[test]
+fn rounded_frame_boundary_index_steps_in_both_directions_without_gaps() {
+    for fps in [
+        Rational::new(30, 1),
+        Rational::new(60, 1),
+        Rational::new(30_000, 1_001),
+    ] {
+        assert_eq!(fps.us_to_rounded_frame_floor(0), 0);
+        assert_eq!(fps.us_to_rounded_frame_floor(-1), -1);
+        let mut current_us = 0;
+        for frame in 0..240_i64 {
+            assert_eq!(
+                fps.us_to_rounded_frame_floor(current_us),
+                frame,
+                "fps={fps:?} frame={frame} boundary"
+            );
+            if frame > 0 {
+                assert!(
+                    current_us > fps.frame_to_us_round(frame - 1),
+                    "fps={fps:?} frame={frame} boundary must advance"
+                );
+                assert_eq!(
+                    fps.us_to_rounded_frame_floor(current_us - 1),
+                    frame - 1,
+                    "fps={fps:?} just before frame={frame} boundary"
+                );
+            }
+            let index = fps.us_to_rounded_frame_floor(current_us);
+            let next_frame = index.saturating_add(1);
+            let next_us = fps.frame_to_us_round(next_frame);
+            assert!(
+                next_us > current_us,
+                "fps={fps:?} step +1 from frame={frame} must advance"
+            );
+            current_us = next_us;
+        }
+        assert_eq!(fps.us_to_rounded_frame_floor(current_us), 240);
+        for expected in (0..240_i64).rev() {
+            let index = fps.us_to_rounded_frame_floor(current_us);
+            assert_eq!(index, expected + 1, "fps={fps:?} before -1 step");
+            let previous_us = fps.frame_to_us_round(index.saturating_sub(1));
+            assert!(
+                previous_us < current_us,
+                "fps={fps:?} step -1 from frame={index} must go back"
+            );
+            current_us = previous_us;
+            assert_eq!(
+                fps.us_to_rounded_frame_floor(current_us),
+                expected,
+                "fps={fps:?} after -1 step"
+            );
+        }
+        assert_eq!(current_us, 0);
+    }
+}
+
+#[test]
 fn multi_step_transactions_tolerate_temporarily_invalid_states() {
     let mut engine = engine_with(vec![
         EditCommand::AddAsset {

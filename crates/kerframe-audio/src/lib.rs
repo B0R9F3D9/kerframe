@@ -22,14 +22,17 @@ use std::collections::TryReserveError;
 use kerframe_core::{AssetId, ClipId, CoreError};
 use thiserror::Error;
 
-pub use clock::{ClockSeqlock, ClockState, ShuttleRate};
+pub use clock::{ClockSeqlock, ClockSnapshot, ClockState, ShuttleRate};
 pub use device_render::{DeviceRenderer, PlaybackSource};
 pub use kerframe_core::AudioChunk;
 pub use loudness::{LoudnessMeter, LoudnessReading, NormalizationOptions, NormalizedAudio};
 pub use meters::PlaybackMeters;
 pub use mixer::{OfflineMixer, PcmBlock};
 #[cfg(feature = "playback")]
-pub use playback::{DevicePlayback, PlaybackCommand, PlaybackError, PlaybackEvent};
+pub use playback::{
+    DevicePlayback, PlaybackCommand, PlaybackError, PlaybackEvent, PlaybackEventEnvelope,
+    PlaybackSync,
+};
 pub use project_source::ProjectPcmSource;
 pub use realtime::{AudioDeviceReader, AudioDeviceWriter, DeviceTiming, device_audio_ring};
 pub use source::AudioSourceProvider;
