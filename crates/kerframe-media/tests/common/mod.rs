@@ -54,19 +54,23 @@ pub fn ffmpeg_bin() -> PathBuf {
             return path;
         }
     }
+    let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
     if let Some(path_var) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&path_var) {
-            let candidate = directory.join("ffmpeg");
+            let candidate = directory.join(&name);
             if candidate.is_file() {
                 return candidate;
             }
         }
     }
-    let pinned = PathBuf::from("/opt/homebrew/opt/ffmpeg@8/bin/ffmpeg");
+    let pinned = PathBuf::from(format!(
+        "/opt/homebrew/opt/ffmpeg@8/bin/ffmpeg{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     if pinned.is_file() {
         pinned
     } else {
-        PathBuf::from("ffmpeg")
+        PathBuf::from(name)
     }
 }
 

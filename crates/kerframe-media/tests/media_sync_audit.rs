@@ -119,24 +119,27 @@ fn ffprobe_bin() -> PathBuf {
     }
     let ffmpeg = ffmpeg_bin();
     if let Some(parent) = ffmpeg.parent() {
-        let sibling = parent.join("ffprobe");
+        let sibling = parent.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
         if sibling.is_file() {
             return sibling;
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&path_var) {
-            let candidate = directory.join("ffprobe");
+            let candidate = directory.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
             if candidate.is_file() {
                 return candidate;
             }
         }
     }
-    let pinned = PathBuf::from("/opt/homebrew/opt/ffmpeg@8/bin/ffprobe");
+    let pinned = PathBuf::from(format!(
+        "/opt/homebrew/opt/ffmpeg@8/bin/ffprobe{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     if pinned.is_file() {
         pinned
     } else {
-        PathBuf::from("ffprobe")
+        PathBuf::from(format!("ffprobe{}", std::env::consts::EXE_SUFFIX))
     }
 }
 
@@ -1294,7 +1297,9 @@ fn mpegts_distinct_stream_starts_share_container_time_base() -> TestResult {
 
     let asset = probe_asset(&dir, "ts-offset", &ts)?;
     let audio_index = asset.metadata.audio_streams[0].stream_index;
-    let mut engine = MediaEngine::new().with_hardware_decode(false);
+    let mut engine = MediaEngine::new()
+        .with_hardware_decode(false)
+        .with_pts_index_cache_dir(dir.join("pts-cache"));
     let frame0 = engine.decode_frame_at(&asset, 0)?;
     let frame_half = engine.decode_frame_at(&asset, 500_000)?;
     let frame_late = engine.decode_frame_at(&asset, 1_500_000)?;

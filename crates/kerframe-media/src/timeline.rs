@@ -93,6 +93,36 @@ pub(crate) fn normalized_pts_us(raw_pts_us: TimeUs, base_us: TimeUs) -> TimeUs {
     raw_pts_us.saturating_sub(base_us)
 }
 
+/// Minimum representable microsecond step for a clock at `ticks_per_second`.
+pub(crate) fn tick_us(tick_num: i64, tick_den: i64) -> TimeUs {
+    if tick_num <= 0 || tick_den <= 0 {
+        return 1;
+    }
+    let numerator = 1_000_000i128 * i128::from(tick_num);
+    let denominator = i128::from(tick_den);
+    let ceil = (numerator + denominator - 1) / denominator;
+    TimeUs::try_from(ceil)
+        .ok()
+        .filter(|&value| value > 0)
+        .unwrap_or(1)
+}
+
+/// True when PTS intervals vary beyond the clock's microsecond quantization step.
+pub(crate) fn is_vfr_pts(pts: &[TimeUs], tick_us: TimeUs) -> bool {
+    if pts.len() < 2 {
+        return false;
+    }
+    let mut min = TimeUs::MAX;
+    let mut max = TimeUs::MIN;
+    for pair in pts.windows(2) {
+        let delta = pair[1].saturating_sub(pair[0]);
+        min = min.min(delta);
+        max = max.max(delta);
+    }
+    let tolerance = tick_us.min(min / 4).saturating_add(2);
+    max.saturating_sub(min) > tolerance
+}
+
 fn clamp_i128_to_i64(value: i128) -> i64 {
     value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
@@ -148,5 +178,23 @@ mod tests {
         assert_eq!(seek_target_ts(1_400_000, tb, 500_000), 126_000 + 45_000);
         assert_eq!(normalized_pts_us(1_421_333, 1_400_000), 21_333);
         assert_eq!(normalized_pts_us(-21_334, 0), -21_334);
+    }
+
+    #[test]
+    fn vfr_detection_tolerates_timebase_quantization() {
+        use super::{is_vfr_pts, tick_us};
+
+        let cfr_1000 = [0, 33_000, 66_000, 100_000, 133_000, 167_000, 200_000];
+        assert!(!is_vfr_pts(&cfr_1000, tick_us(1, 1_000)));
+        let cfr_90k = [0, 41_711, 83_411, 125_122, 166_822];
+        assert!(!is_vfr_pts(&cfr_90k, tick_us(1, 90_000)));
+        let mut vfr = [0, 33_333, 100_000, 133_333];
+        vfr[2] += 1;
+        assert!(is_vfr_pts(&vfr, tick_us(1, 90_000)));
+        // A 30 -> 15 fps drop with media_scale == 30 has deltas of 1 and 2 ticks.
+        assert!(is_vfr_pts(
+            &[0, 33_333, 100_000, 133_333, 200_000],
+            tick_us(1, 30)
+        ));
     }
 }

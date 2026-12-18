@@ -323,11 +323,22 @@ fn read_stream_metadata(path: &Path, target: &Path) -> Result<Value, MediaError>
         return Err(probe_error(path, "media source is not a regular file"));
     }
     let format = open_media_input(target).map_err(|error| probe_error(path, error.to_string()))?;
-    let streams = format
-        .streams()
+
+    let source_streams = format.streams();
+    let mut streams = source_streams
         .iter()
         .filter_map(native_stream)
         .collect::<Vec<_>>();
+    if crate::pts_index::likely_mp4(target)
+        && let Some(stream) = crate::pts_index::select_video_stream(source_streams)
+        && let Ok(track) = u32::try_from(stream.id)
+        && let Ok(Some(is_vfr)) = crate::mp4_index::vfr_preview(target, track)
+        && let Some(metadata) = streams
+            .iter_mut()
+            .find(|metadata| value_to_i64(metadata.get("index")) == Some(i64::from(stream.index)))
+    {
+        metadata["pts_is_vfr"] = json!(is_vfr);
+    }
     // Preserve container duration on its native microsecond lattice; unknown duration is null.
     let duration_us =
         (format.duration > 0 && format.duration != ffi::AV_NOPTS_VALUE).then_some(format.duration);
@@ -603,6 +614,9 @@ fn parse_probe_json(
             )));
         }
     };
+    if metadata.is_vfr {
+        tracing::info!(path = %path.display(), "variable frame cadence; exact source timestamps will be used");
+    }
     Ok(ProbeResult { kind, metadata })
 }
 
@@ -711,7 +725,11 @@ fn parse_visual(stream: &Value) -> VisualFields {
         height,
         video_codec,
         fps: avg.or(real),
-        is_vfr: detect_vfr(avg, real),
+        is_vfr: detect_vfr(avg, real)
+            || stream
+                .get("pts_is_vfr")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         color,
         rotation_deg: parse_rotation(stream),
         pix,

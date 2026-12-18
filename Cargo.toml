@@ -31,6 +31,7 @@ rsmpeg = { version = "0.18.0", features = ["link_system_ffmpeg"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 blake3 = "1"
 directories = "6"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 
 # Offline audio resampling
 rubato = "5.1.1"

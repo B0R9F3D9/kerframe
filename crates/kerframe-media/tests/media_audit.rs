@@ -16,8 +16,9 @@ use kerframe_core::{
     Asset, AssetId, AssetKind, AssetStatus, ColorMatrix, ColorMetadata, ColorRange, PixelFormat,
 };
 use kerframe_media::{
-    MediaEngine, MediaError, asset_from_probe, decode_audio_chunk, decode_audio_chunk_in,
-    probe_file, resolve_asset_file, resolve_asset_file_in,
+    FrameOffsets, FrameProvider, FramePtsIndex, FrameRequest, MediaEngine, MediaError,
+    asset_from_probe, decode_audio_chunk, decode_audio_chunk_in, probe_file, resolve_asset_file,
+    resolve_asset_file_in,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -107,24 +108,27 @@ fn ffprobe_bin() -> PathBuf {
     }
     let ffmpeg = ffmpeg_bin();
     if let Some(parent) = ffmpeg.parent() {
-        let sibling = parent.join("ffprobe");
+        let sibling = parent.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
         if sibling.is_file() {
             return sibling;
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&path_var) {
-            let candidate = directory.join("ffprobe");
+            let candidate = directory.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
             if candidate.is_file() {
                 return candidate;
             }
         }
     }
-    let pinned = PathBuf::from("/opt/homebrew/opt/ffmpeg@8/bin/ffprobe");
+    let pinned = PathBuf::from(format!(
+        "/opt/homebrew/opt/ffmpeg@8/bin/ffprobe{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     if pinned.is_file() {
         pinned
     } else {
-        PathBuf::from("ffprobe")
+        PathBuf::from(format!("ffprobe{}", std::env::consts::EXE_SUFFIX))
     }
 }
 
@@ -454,8 +458,21 @@ fn mpegts_nonzero_start_time_normalizes_video_and_audio() -> TestResult {
     assert!(!asset.metadata.audio_streams.is_empty());
     let audio_index = asset.metadata.audio_streams[0].stream_index;
 
-    let mut engine = MediaEngine::new().with_hardware_decode(false);
+    let cache_dir = dir.join("pts-cache");
+    let index = FramePtsIndex::open(&ts, None, Some(&cache_dir))?;
+    let mut engine = MediaEngine::new()
+        .with_hardware_decode(false)
+        .with_pts_index_cache_dir(cache_dir);
+    let first = index.pts_us()[0];
+    assert!(
+        first.abs_diff(offset_us) <= 1,
+        "header PTS {first}, expected {offset_us}"
+    );
     let frame0 = engine.decode_frame_at(&asset, 0)?;
+    assert_eq!(
+        frame0.meta.pts_us, first,
+        "request before first video PTS must hold the first frame"
+    );
     let frame_half = engine.decode_frame_at(&asset, 500_000)?;
     let frame_late = engine.decode_frame_at(&asset, 1_500_000)?;
     let expected_frame = |target: i64| -> i64 {
@@ -472,6 +489,7 @@ fn mpegts_nonzero_start_time_normalizes_video_and_audio() -> TestResult {
     ] {
         frame.validate_layout()?;
         let expected = expected_frame(target);
+        assert!(frame.meta.pts_us <= target.max(first));
         assert!(
             (frame.meta.pts_us - expected).abs() <= 2_000,
             "unexpected normalized pts {} for target {target} (expected {expected})",
@@ -497,6 +515,11 @@ fn mpegts_nonzero_start_time_normalizes_video_and_audio() -> TestResult {
     );
     let negative = engine.decode_frame_at(&asset, -250_000)?;
     assert_eq!(negative.meta.pts_us, frame0.meta.pts_us);
+    let offsets = FrameOffsets::try_new(&[-1, 0, 1])?;
+    let held = engine.frames(&FrameRequest::with_offsets(&asset, 0, offsets))?;
+    assert_eq!(held.frames[0].meta.pts_us, index.pts_us()[0]);
+    assert_eq!(held.frames[1].meta.pts_us, index.pts_us()[0]);
+    assert_eq!(held.frames[2].meta.pts_us, index.pts_us()[1]);
 
     for start_us in [0i64, 500_000, 1_500_000] {
         let chunk = decode_audio_chunk(&asset, audio_index, start_us, 200_000)?;
@@ -519,7 +542,7 @@ fn mpegts_nonzero_start_time_normalizes_video_and_audio() -> TestResult {
 }
 
 #[test]
-fn cache_key_uses_request_time_forward_and_reverse_on_cfr_30fps() -> TestResult {
+fn cache_key_uses_exact_frame_pts_forward_and_reverse_on_cfr_30fps() -> TestResult {
     let dir = TestDir::new("cache-key")?;
     let video = dir.join("cfr30.mp4");
     let encoder = h264_choice()?;
@@ -536,7 +559,7 @@ fn cache_key_uses_request_time_forward_and_reverse_on_cfr_30fps() -> TestResult 
     run_ffmpeg(&args)?;
     let asset = probe_asset(&dir, "cfr", &video)?;
     let times = [
-        0i64, 33_333, 66_666, 99_999, 133_333, 166_666, 200_000, 266_666,
+        0i64, 33_333, 66_667, 100_000, 133_333, 166_667, 200_000, 266_667,
     ];
 
     let mut forward_engine = MediaEngine::new().with_hardware_decode(false);
@@ -544,10 +567,9 @@ fn cache_key_uses_request_time_forward_and_reverse_on_cfr_30fps() -> TestResult 
     for &time_us in &times {
         let frame = forward_engine.decode_frame_at(&asset, time_us)?;
         frame.validate_layout()?;
-        assert!(
-            (frame.meta.pts_us - time_us).abs() <= 2_000,
-            "request {time_us} decoded pts {}",
-            frame.meta.pts_us
+        assert_eq!(
+            frame.meta.pts_us, time_us,
+            "request at the actual CFR sample boundary"
         );
         forward_frames.push(frame);
     }
@@ -580,6 +602,9 @@ fn cache_key_uses_request_time_forward_and_reverse_on_cfr_30fps() -> TestResult 
     let stats_after_hits = forward_engine.cache_stats();
     assert_eq!(stats_after_hits.hits, times.len() as u64);
     assert_eq!(stats_after_hits.misses, times.len() as u64);
+    let just_before = forward_engine.decode_frame_at(&asset, 66_666)?;
+    assert_eq!(just_before, forward_frames[1]);
+    assert_eq!(forward_engine.cache_stats().hits, times.len() as u64 + 1);
 
     let mut reverse_engine = MediaEngine::new().with_hardware_decode(false);
     for (reverse_index, &time_us) in times.iter().rev().enumerate() {
@@ -712,7 +737,7 @@ fn vp9_and_vp8_alpha_webm_probe_and_decode_yuva420p() -> TestResult {
             probe.metadata
         );
         let asset = probe_asset(&dir, &format!("alpha-{codec}"), &path)?;
-        let mut engine = MediaEngine::new();
+        let mut engine = MediaEngine::new().with_pts_index_cache_dir(dir.join("pts-cache"));
         let frame = engine.decode_frame_at(&asset, 0)?;
         assert_eq!(
             frame.meta.format,
@@ -878,7 +903,9 @@ fn swscale_fallback_honors_matrix_and_range_for_yuv444p() -> TestResult {
             "-",
         ])?;
         let asset = probe_asset(&dir, name, &path)?;
-        let mut engine = MediaEngine::new().with_hardware_decode(false);
+        let mut engine = MediaEngine::new()
+            .with_hardware_decode(false)
+            .with_pts_index_cache_dir(dir.join("pts-cache"));
         let frame = engine.decode_frame_at(&asset, 0)?;
         assert_eq!(frame.meta.format, PixelFormat::Rgba, "{name}");
         assert_eq!(frame.meta.color.bit_depth, 8, "{name}");
@@ -945,7 +972,9 @@ fn swscale_handles_10_bit_yuv444p_fallback_with_color_metadata() -> TestResult {
         "-",
     ])?;
     let asset = probe_asset(&dir, "yuv444p10", &path)?;
-    let mut engine = MediaEngine::new().with_hardware_decode(false);
+    let mut engine = MediaEngine::new()
+        .with_hardware_decode(false)
+        .with_pts_index_cache_dir(dir.join("pts-cache"));
     let frame = engine.decode_frame_at(&asset, 0)?;
     assert_eq!(frame.meta.format, PixelFormat::Rgba);
     assert_eq!(frame.meta.color.bit_depth, 8);
@@ -1155,7 +1184,9 @@ fn make_yuv444p_unknown_fixture(
 #[test]
 fn swscale_unknown_matrix_falls_back_bt709_for_hd_and_bt601_for_sd() -> TestResult {
     let dir = TestDir::new("swscale-fallback-matrix")?;
-    let mut engine = MediaEngine::new().with_hardware_decode(false);
+    let mut engine = MediaEngine::new()
+        .with_hardware_decode(false)
+        .with_pts_index_cache_dir(dir.join("pts-cache"));
     for (name, width, height, fallback_matrix) in [
         ("hd444.mkv", 1280u32, 720u32, ColorMatrix::Bt709),
         ("sd444.mkv", 640u32, 480u32, ColorMatrix::Bt601),

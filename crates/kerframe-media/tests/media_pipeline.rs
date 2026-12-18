@@ -1139,13 +1139,12 @@ fn sequential_decode_tracks_seeks_and_frames() -> TestResult {
 
     let mut seen = BTreeSet::new();
     for index in 0..30i64 {
-        let time_us = index * 1_000_000 / 30;
+        let time_us = Rational::new(30, 1).frame_to_us_round(index);
         let frame = engine.decode_frame_at(&asset, time_us)?;
         frame.validate_layout()?;
-        assert!(
-            (frame.meta.pts_us - time_us).abs() <= 2_000,
-            "request {time_us} decoded pts {}",
-            frame.meta.pts_us
+        assert_eq!(
+            frame.meta.pts_us, time_us,
+            "request at the actual CFR sample boundary"
         );
         seen.insert(frame.meta.pts_us);
     }
@@ -1165,11 +1164,13 @@ fn sequential_decode_tracks_seeks_and_frames() -> TestResult {
     let far = engine.decode_frame_at(&asset, 2_500_000)?;
     far.validate_layout()?;
     assert!((far.meta.pts_us - 2_500_000).abs() <= 2_000);
+    engine.clear_cache();
+    let before_reverse = engine.decode_stats().seeks;
     let back = engine.decode_frame_at(&asset, 200_000)?;
     back.validate_layout()?;
     assert!((back.meta.pts_us - 200_000).abs() <= 2_000);
     assert!(
-        engine.decode_stats().seeks > 0,
+        engine.decode_stats().seeks > before_reverse,
         "backward seek did not trigger a seek"
     );
     assert_ne!(back.plane(0).map(|p| p.data), far.plane(0).map(|p| p.data));

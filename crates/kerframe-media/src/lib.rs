@@ -53,9 +53,11 @@ mod frame_limits;
 mod frame_owner;
 mod hwaccel;
 mod media_encoder;
+mod mp4_index;
 mod native_codec;
 mod packet_spool;
 mod paths;
+mod pts_index;
 mod timeline;
 mod util;
 
@@ -99,5 +101,6 @@ pub use probe::{
     DEFAULT_IMAGE_SEQUENCE_FPS, ProbeOptions, ProbeResult, asset_from_probe, probe_file,
     probe_file_isolated, probe_file_with_options, probe_file_with_sequence_fps,
 };
+pub use pts_index::{FramePtsIndex, PtsIndexSource};
 pub use stream_audio::{AudioStreamHub, AudioStreamSession, PreparedAudioWindow, ReadyAudioWindow};
 pub use timeline::DecodeStats;

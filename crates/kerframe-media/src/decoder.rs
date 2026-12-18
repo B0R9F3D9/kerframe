@@ -1,12 +1,12 @@
 //! `rsmpeg`-based frame decoder and [`MediaEngine`]: the real [`FrameProvider`] / decoder
 //! implementation for video, single images and image sequences.
 //!
-//! - Video sessions open the container once per asset, try platform hardware acceleration via
+//! - Video sessions own one decoder per asset/stream/lane, try platform hardware acceleration via
 //!   [`crate::hwaccel`] using shared per-engine device contexts (skipping codecs without a
 //!   matching `AVCodecHWConfig`), and retry the next hardware candidate before CPU fallback when
 //!   a hardware session fails mid-decode. Sequential forward requests continue decoding from the
-//!   current decoder position with a one-frame lookahead without seeking/flushing; only backward
-//!   jumps or far-forward jumps seek to a keyframe. All streams share one container time base
+//!   current decoder position with one-frame lookahead; indexed backward jumps or costlier
+//!   forward jumps seek to the previous keyframe. The returned PTS never exceeds the target. All streams share one container time base
 //!   from [`crate::timeline`]. Alpha-marked streams (WebM VP9/VP8) decode with the
 //!   alpha-preserving `libvpx` decoders on CPU so `yuva420p` planes survive.
 //! - Images decode once and ignore the requested time; image sequences pick the frame index from
@@ -36,12 +36,15 @@
 //! ```
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use directories::ProjectDirs;
 use kerframe_core::{
-    Asset, AssetId, AssetKind, AssetMetadata, ColorMetadata, EncoderInfo, Rational, TimeUs, TrackId,
+    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, AssetId, AssetKind, AssetMetadata,
+    ColorMetadata, EncoderInfo, Rational, TimeUs, TrackId,
 };
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters};
-use rsmpeg::avformat::{AVFormatContextInput, AVStreamRef};
+use rsmpeg::avformat::AVFormatContextInput;
 use rsmpeg::avutil::{AVFrame, AVRational};
 use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
@@ -59,6 +62,9 @@ use crate::paths::{
     parse_printf_pattern, resolve_asset_file_in, sequence_frame_paths, split_trailing_number,
 };
 use crate::probe::{DEFAULT_IMAGE_SEQUENCE_FPS, ProbeResult, probe_file};
+use crate::pts_index::{
+    FramePtsIndex, IndexStream, PtsIndexJob, resolve_stream, select_video_stream,
+};
 use crate::timeline::{
     DecodeStats, base_stream_ts, container_base_us, normalized_pts_us, seek_target_ts,
     stream_start_us, stream_ts_to_us,
@@ -66,6 +72,7 @@ use crate::timeline::{
 
 /// Maximum number of simultaneously open per-asset video decoder sessions.
 const MAX_OPEN_SESSIONS: usize = 8;
+const MAX_MEMORY_PTS_INDEXES: usize = 16;
 /// Forward sequential decode window before falling back to a keyframe seek.
 const FORWARD_DECODE_WINDOW_US: TimeUs = 2_000_000;
 /// Bound on per-asset source-stamp records.
@@ -83,9 +90,19 @@ struct VideoSessionKey {
     lane_slot: u8,
 }
 
+struct CachedVideoIndex {
+    index: Option<Arc<FramePtsIndex>>,
+    last_used: u64,
+}
+
 struct SessionEntry {
     session: VideoSession,
     last_used: u64,
+}
+
+struct StreamResolution {
+    is_primary: bool,
+    index: Option<Arc<FramePtsIndex>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +198,9 @@ pub struct MediaEngine {
     buffer_pool: ByteBufferPool,
     sessions: FxHashMap<VideoSessionKey, SessionEntry>,
     primary_streams: FxHashMap<AssetId, u32>,
+    pts_indexes: FxHashMap<(AssetId, i32), CachedVideoIndex>,
+    pts_index_jobs: FxHashMap<(AssetId, i32), PtsIndexJob>,
+    pts_cache_dir: Option<PathBuf>,
     allow_hw: bool,
     project_dir: Option<PathBuf>,
     peaks_cache_dir: Option<PathBuf>,
@@ -190,6 +210,16 @@ pub struct MediaEngine {
     hw_devices: HwDeviceCache,
     stats: Cell<DecodeStats>,
     clock: u64,
+}
+
+fn default_pts_cache_dir() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("KERFRAME_DIAGNOSTICS_DIR")
+        && !custom.is_empty()
+    {
+        return Some(Path::new(&custom).join("cache").join("ptsidx"));
+    }
+    ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_APPLICATION)
+        .map(|dirs| dirs.cache_dir().join("ptsidx"))
 }
 
 impl Default for MediaEngine {
@@ -211,6 +241,9 @@ impl MediaEngine {
             buffer_pool: ByteBufferPool::default(),
             sessions: FxHashMap::default(),
             primary_streams: FxHashMap::default(),
+            pts_indexes: FxHashMap::default(),
+            pts_index_jobs: FxHashMap::default(),
+            pts_cache_dir: default_pts_cache_dir(),
             allow_hw: true,
             project_dir: None,
             peaks_cache_dir: None,
@@ -348,6 +381,13 @@ impl MediaEngine {
         )
     }
 
+    /// Persists expensive packet-header PTS indexes in the caller's cache dir.
+    #[must_use]
+    pub fn with_pts_index_cache_dir(mut self, path: PathBuf) -> Self {
+        self.pts_cache_dir = Some(path);
+        self
+    }
+
     /// Current host repacking/swscale buffer-pool counters (`0` allocations on native zero-copy).
     pub fn buffer_pool_stats(&self) -> BufferPoolStats {
         self.buffer_pool.stats()
@@ -405,9 +445,7 @@ impl MediaEngine {
                 let fingerprint = fingerprint_file(&path)
                     .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
                 if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint)) {
-                    self.cache.remove_asset(&asset.id);
-                    self.sessions.retain(|key, _| key.asset != asset.id);
-                    self.primary_streams.remove(&asset.id);
+                    self.invalidate_asset_media(&asset.id);
                 }
                 let key: FrameCacheKey = (asset.id.clone(), 0);
                 if let Some(frame) = self.cache.get(&key) {
@@ -418,37 +456,38 @@ impl MediaEngine {
                 Ok(frame)
             }
             AssetKind::Video => {
-                let path = resolve_asset_file_in(asset, self.project_dir.as_deref())
-                    .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-                let fingerprint = fingerprint_file(&path)
-                    .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-                if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint.clone())) {
-                    self.cache.remove_asset(&asset.id);
-                    self.sessions.retain(|key, _| key.asset != asset.id);
-                    self.primary_streams.remove(&asset.id);
-                }
-                let key: FrameCacheKey = (asset.id.clone(), clamped);
-                let cache_eligible = match stream_index {
-                    None => true,
-                    Some(index) => self.primary_streams.get(&asset.id).copied() == Some(index),
-                };
-                if cache_eligible && let Some(frame) = self.cache.get(&key) {
-                    return Ok(frame);
-                }
-                let (frame, is_primary, from_cache) = self.decode_video_frame(
+                self.poll_pts_index_jobs();
+                let (path, fingerprint) = self.prepare_video_source(asset)?;
+                let resolution = self
+                    .resolve_request_resolution(
+                        asset,
+                        &path,
+                        &fingerprint,
+                        stream_index,
+                        lane,
+                        lane_slot,
+                    )
+                    .unwrap_or_else(|error| {
+                        tracing::debug!(
+                            asset = %asset.id,
+                            error = %error,
+                            "video stream metadata unavailable before decode"
+                        );
+                        StreamResolution {
+                            is_primary: stream_index.is_none(),
+                            index: None,
+                        }
+                    });
+                self.decode_video_resolved(
                     asset,
                     &path,
                     &fingerprint,
                     clamped,
                     stream_index,
+                    &resolution,
                     lane,
                     lane_slot,
-                )?;
-                // Frame cache is shared among lanes of the primary stream only.
-                if is_primary && !from_cache {
-                    self.cache.insert(key, frame.clone());
-                }
-                Ok(frame)
+                )
             }
             AssetKind::ImageSequence => self.decode_sequence_frame(asset, clamped),
             AssetKind::Audio | AssetKind::Lut => Err(MediaError::Unsupported(format!(
@@ -456,6 +495,263 @@ impl MediaEngine {
                 asset.id, asset.kind
             ))),
         }
+    }
+
+    fn prepare_video_source(
+        &mut self,
+        asset: &Asset,
+    ) -> Result<(PathBuf, SourceFingerprint), MediaError> {
+        let path = resolve_asset_file_in(asset, self.project_dir.as_deref())
+            .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+        let fingerprint =
+            fingerprint_file(&path).ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+        if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint.clone())) {
+            self.invalidate_asset_media(&asset.id);
+        }
+        Ok((path, fingerprint))
+    }
+
+    fn invalidate_asset_media(&mut self, asset_id: &AssetId) {
+        self.cache.remove_asset(asset_id);
+        self.sessions.retain(|key, _| key.asset != *asset_id);
+        self.primary_streams.remove(asset_id);
+        self.pts_indexes.retain(|(id, _), _| id != asset_id);
+        self.pts_index_jobs.retain(|(id, _), _| id != asset_id);
+    }
+
+    fn poll_pts_index_jobs(&mut self) {
+        let keys: Vec<_> = self.pts_index_jobs.keys().cloned().collect();
+        for key in keys {
+            let outcome = match self.pts_index_jobs.get(&key) {
+                Some(job) => match job.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Err(
+                        MediaError::Other("PTS index worker disconnected".to_owned()),
+                    )),
+                    Err(crossbeam_channel::TryRecvError::Empty) => None,
+                },
+                None => None,
+            };
+            if let Some(result) = outcome {
+                self.pts_index_jobs.remove(&key);
+                let clock = self.next_clock();
+                let index = match result {
+                    Ok(index) => Some(Arc::new(index)),
+                    Err(error) => {
+                        tracing::debug!(
+                            asset = %key.0,
+                            stream = key.1,
+                            error = %error,
+                            "packet PTS index unavailable; using decoder timestamps"
+                        );
+                        None
+                    }
+                };
+                self.store_pts_index(key, index, clock);
+            }
+        }
+    }
+
+    fn store_pts_index(
+        &mut self,
+        key: (AssetId, i32),
+        index: Option<Arc<FramePtsIndex>>,
+        clock: u64,
+    ) {
+        if let Some(cached) = self.pts_indexes.get_mut(&key) {
+            cached.index = index;
+            cached.last_used = clock;
+            return;
+        }
+        if self.pts_indexes.len() >= MAX_MEMORY_PTS_INDEXES
+            && let Some(oldest) = self
+                .pts_indexes
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(oldest_key, _)| oldest_key.clone())
+        {
+            self.pts_indexes.remove(&oldest);
+        }
+        self.pts_indexes.insert(
+            key,
+            CachedVideoIndex {
+                index,
+                last_used: clock,
+            },
+        );
+    }
+
+    fn attach_pts_index(
+        &mut self,
+        asset_id: &AssetId,
+        path: &Path,
+        fingerprint: &SourceFingerprint,
+        stream: IndexStream,
+    ) -> Option<Arc<FramePtsIndex>> {
+        let map_key = (asset_id.clone(), stream.index);
+        let clock = self.next_clock();
+        if let Some(cached) = self.pts_indexes.get_mut(&map_key) {
+            cached.last_used = clock;
+            return cached.index.clone();
+        }
+        if self.pts_index_jobs.contains_key(&map_key) {
+            return None;
+        }
+        match FramePtsIndex::load_indexed(path, fingerprint, stream, self.pts_cache_dir.as_deref())
+        {
+            Ok(Some(index)) => {
+                let index = Arc::new(index);
+                self.store_pts_index(map_key, Some(Arc::clone(&index)), clock);
+                Some(index)
+            }
+            Ok(None) => {
+                let job = FramePtsIndex::spawn_packet_index(
+                    path.to_path_buf(),
+                    fingerprint.clone(),
+                    stream,
+                    self.pts_cache_dir.clone(),
+                );
+                self.pts_index_jobs.insert(map_key, job);
+                None
+            }
+            Err(error) => {
+                tracing::debug!(
+                    asset = %asset_id,
+                    stream = stream.index,
+                    error = %error,
+                    "exact PTS index unavailable; using decoder timestamps"
+                );
+                self.store_pts_index(map_key, None, clock);
+                None
+            }
+        }
+    }
+
+    fn resolve_stream_and_index(
+        &mut self,
+        asset: &Asset,
+        path: &Path,
+        fingerprint: &SourceFingerprint,
+        requested_stream: Option<u32>,
+    ) -> Result<StreamResolution, MediaError> {
+        let mut resolved_primary: Option<(u32, IndexStream)> = None;
+        let primary = match self.primary_streams.get(&asset.id).copied() {
+            Some(primary) => primary,
+            None => {
+                let (primary, stream) = resolve_stream(path, None)?;
+                self.primary_streams.insert(asset.id.clone(), primary);
+                resolved_primary = Some((primary, stream));
+                primary
+            }
+        };
+        let stream_index = requested_stream.unwrap_or(primary);
+        let is_primary = stream_index == primary;
+        let key_i32 = i32::try_from(stream_index).map_err(|_| {
+            MediaError::Unsupported("video stream index is outside the supported range".to_owned())
+        })?;
+        let map_key = (asset.id.clone(), key_i32);
+        let clock = self.next_clock();
+        if let Some(cached) = self.pts_indexes.get_mut(&map_key) {
+            cached.last_used = clock;
+            return Ok(StreamResolution {
+                is_primary,
+                index: cached.index.clone(),
+            });
+        }
+        if self.pts_index_jobs.contains_key(&map_key) {
+            return Ok(StreamResolution {
+                is_primary,
+                index: None,
+            });
+        }
+        let stream = match resolved_primary {
+            Some((primary_index, stream)) if primary_index == stream_index => stream,
+            _ => resolve_stream(path, Some(stream_index))?.1,
+        };
+        let index = self.attach_pts_index(&asset.id, path, fingerprint, stream);
+        Ok(StreamResolution { is_primary, index })
+    }
+
+    fn resolve_request_resolution(
+        &mut self,
+        asset: &Asset,
+        path: &Path,
+        fingerprint: &SourceFingerprint,
+        requested_stream: Option<u32>,
+        lane: Option<&TrackId>,
+        lane_slot: u8,
+    ) -> Result<StreamResolution, MediaError> {
+        if self.primary_streams.contains_key(&asset.id) {
+            return self.resolve_stream_and_index(asset, path, fingerprint, requested_stream);
+        }
+        // Cold asset: no frame cache entry can exist yet. Open the decoder session once and
+        // build IndexStream from its already-open AVFormatContextInput.
+        self.ensure_video_session(
+            asset,
+            path,
+            fingerprint,
+            requested_stream,
+            lane,
+            lane_slot,
+            &[],
+        )?;
+        let primary = self
+            .primary_streams
+            .get(&asset.id)
+            .copied()
+            .ok_or_else(|| MediaError::Decode("primary video stream is unavailable".to_owned()))?;
+        let stream_index = requested_stream.unwrap_or(primary);
+        let is_primary = stream_index == primary;
+        let key_i32 = i32::try_from(stream_index).map_err(|_| {
+            MediaError::Unsupported("video stream index is outside the supported range".to_owned())
+        })?;
+        let index = self
+            .pts_indexes
+            .get(&(asset.id.clone(), key_i32))
+            .and_then(|entry| entry.index.clone());
+        Ok(StreamResolution { is_primary, index })
+    }
+
+    fn decode_video_resolved(
+        &mut self,
+        asset: &Asset,
+        path: &Path,
+        fingerprint: &SourceFingerprint,
+        source_time_us: TimeUs,
+        requested_stream: Option<u32>,
+        resolution: &StreamResolution,
+        lane: Option<&TrackId>,
+        lane_slot: u8,
+    ) -> Result<VideoFrame, MediaError> {
+        let clamped = source_time_us.max(0);
+        let target = match resolution.index.as_ref() {
+            Some(index) => index
+                .at(clamped)
+                .or_else(|| index.pts_us().first().copied())
+                .unwrap_or(clamped),
+            None => clamped,
+        };
+        if resolution.is_primary
+            && let Some(frame) = self.cache.get(&(asset.id.clone(), target))
+        {
+            return Ok(frame);
+        }
+        let (frame, is_primary) = self.decode_video_frame(
+            asset,
+            path,
+            fingerprint,
+            target,
+            requested_stream,
+            lane,
+            lane_slot,
+        )?;
+        // Cache only under the actual decoded PTS so an index/timestamp mismatch cannot poison
+        // entries for neighboring targets.
+        if is_primary {
+            self.cache
+                .insert((asset.id.clone(), frame.meta.pts_us), frame.clone());
+        }
+        Ok(frame)
     }
 
     fn decode_sequence_frame(
@@ -472,9 +768,7 @@ impl MediaEngine {
             frame_count: resolution.frame_count,
         };
         if self.update_source_stamp(&asset.id, stamp) {
-            self.cache.remove_asset(&asset.id);
-            self.sessions.retain(|key, _| key.asset != asset.id);
-            self.primary_streams.remove(&asset.id);
+            self.invalidate_asset_media(&asset.id);
             self.sequence_frame_stamps
                 .retain(|(asset_id, _), _| asset_id != &asset.id);
         }
@@ -706,70 +1000,34 @@ impl MediaEngine {
         requested_stream: Option<u32>,
         lane: Option<&TrackId>,
         lane_slot: u8,
-    ) -> Result<(VideoFrame, bool, bool), MediaError> {
+    ) -> Result<(VideoFrame, bool), MediaError> {
         let fps_fallback_us = frame_period_us(asset.metadata.fps);
         let mut excluded: Vec<&'static str> = Vec::new();
         loop {
-            let existing_key = self.sessions.iter().find_map(|(key, entry)| {
-                if key.asset != asset.id
-                    || key.lane.as_ref() != lane
-                    || key.lane_slot != lane_slot
-                    || entry.session.path != path
-                    || entry.session.fingerprint != *fingerprint
-                {
-                    return None;
-                }
-                let matches = match requested_stream {
-                    Some(index) => u32::try_from(entry.session.stream_index).ok() == Some(index),
-                    None => entry.session.stream_index == entry.session.primary_stream_index,
-                };
-                matches.then(|| key.clone())
-            });
-            let key = match existing_key {
-                Some(key) => key,
-                None => {
-                    let session = VideoSession::open(
-                        path,
-                        fingerprint.clone(),
-                        requested_stream,
-                        self.allow_hw,
-                        asset.metadata.has_alpha,
-                        &mut self.hw_devices,
-                        &excluded,
-                    )?;
-                    let stream_index = u32::try_from(session.stream_index).map_err(|_| {
-                        MediaError::Decode("video stream index is negative".to_owned())
-                    })?;
-                    let key = VideoSessionKey {
-                        asset: asset.id.clone(),
-                        stream_index,
-                        lane: lane.cloned(),
-                        lane_slot,
-                    };
-                    let clock = self.next_clock();
-                    self.insert_session(key.clone(), session, clock);
-                    key
-                }
-            };
-            let primary_stream = self
-                .sessions
-                .get(&key)
-                .and_then(|entry| u32::try_from(entry.session.primary_stream_index).ok());
-            if let Some(primary) = primary_stream {
-                self.primary_streams.insert(asset.id.clone(), primary);
-            }
+            let key = self.ensure_video_session(
+                asset,
+                path,
+                fingerprint,
+                requested_stream,
+                lane,
+                lane_slot,
+                &excluded,
+            )?;
             let is_primary = self.sessions.get(&key).is_some_and(|entry| {
                 entry.session.stream_index == entry.session.primary_stream_index
             });
-            if requested_stream.is_some()
-                && is_primary
-                && let Some(frame) = self.cache.get(&(asset.id.clone(), source_time_us))
+            let indexed = self
+                .sessions
+                .get(&key)
+                .map(|entry| (asset.id.clone(), entry.session.stream_index));
+            if let Some(indexed) = indexed
+                && let Some(index) = self
+                    .pts_indexes
+                    .get(&indexed)
+                    .and_then(|entry| entry.index.clone())
+                && let Some(entry) = self.sessions.get_mut(&key)
             {
-                let clock = self.next_clock();
-                if let Some(entry) = self.sessions.get_mut(&key) {
-                    entry.last_used = clock;
-                }
-                return Ok((frame, true, true));
+                entry.session.pts_index = Some(index);
             }
             let clock = self.next_clock();
             let mut stats = self.stats.get();
@@ -796,7 +1054,7 @@ impl MediaEngine {
             };
             self.stats.set(stats);
             match attempt {
-                Ok(frame) => return Ok((frame, is_primary, false)),
+                Ok(frame) => return Ok((frame, is_primary)),
                 Err(err) => {
                     let Some(hw_name) = hw_name else {
                         return Err(err);
@@ -816,6 +1074,101 @@ impl MediaEngine {
                 }
             }
         }
+    }
+
+    fn ensure_video_session(
+        &mut self,
+        asset: &Asset,
+        path: &Path,
+        fingerprint: &SourceFingerprint,
+        requested_stream: Option<u32>,
+        lane: Option<&TrackId>,
+        lane_slot: u8,
+        excluded: &[&'static str],
+    ) -> Result<VideoSessionKey, MediaError> {
+        let existing = self.sessions.iter().find_map(|(key, entry)| {
+            if key.asset != asset.id
+                || key.lane.as_ref() != lane
+                || key.lane_slot != lane_slot
+                || entry.session.path != path
+                || entry.session.fingerprint != *fingerprint
+            {
+                return None;
+            }
+            let matches = match requested_stream {
+                Some(index) => u32::try_from(entry.session.stream_index).ok() == Some(index),
+                None => entry.session.stream_index == entry.session.primary_stream_index,
+            };
+            matches.then(|| key.clone())
+        });
+        if let Some(key) = existing {
+            let clock = self.next_clock();
+            if let Some(entry) = self.sessions.get_mut(&key) {
+                entry.last_used = clock;
+            }
+            let has_index = self
+                .sessions
+                .get(&key)
+                .is_some_and(|entry| entry.session.pts_index.is_some());
+            let stream = if has_index {
+                None
+            } else {
+                self.sessions.get(&key).map(|entry| IndexStream {
+                    index: entry.session.stream_index,
+                    track_id: entry.session.track_id,
+                    base: entry.session.base_us,
+                    time_base: entry.session.time_base,
+                    video_delay: entry.session.video_delay,
+                })
+            };
+            if let Some(stream) = stream
+                && let Some(index) = self.attach_pts_index(&asset.id, path, fingerprint, stream)
+                && let Some(entry) = self.sessions.get_mut(&key)
+            {
+                entry.session.pts_index = Some(index);
+            }
+            if let Some(primary) = self
+                .sessions
+                .get(&key)
+                .and_then(|entry| u32::try_from(entry.session.primary_stream_index).ok())
+            {
+                self.primary_streams.insert(asset.id.clone(), primary);
+            }
+            return Ok(key);
+        }
+
+        let mut session = VideoSession::open(
+            path,
+            fingerprint.clone(),
+            requested_stream,
+            self.allow_hw,
+            asset.metadata.has_alpha,
+            &mut self.hw_devices,
+            excluded,
+        )?;
+        let stream_index = u32::try_from(session.stream_index)
+            .map_err(|_| MediaError::Decode("video stream index is negative".to_owned()))?;
+        let key = VideoSessionKey {
+            asset: asset.id.clone(),
+            stream_index,
+            lane: lane.cloned(),
+            lane_slot,
+        };
+        let clock = self.next_clock();
+        let stream = IndexStream {
+            index: session.stream_index,
+            track_id: session.track_id,
+            base: session.base_us,
+            time_base: session.time_base,
+            video_delay: session.video_delay,
+        };
+        let index = self.attach_pts_index(&asset.id, path, fingerprint, stream);
+        session.pts_index = index;
+        if let Ok(primary) = u32::try_from(session.primary_stream_index) {
+            self.primary_streams.insert(asset.id.clone(), primary);
+        }
+        self.insert_session(key.clone(), session, clock);
+        Ok(key)
     }
 
     fn next_clock(&mut self) -> u64 {
@@ -854,10 +1207,11 @@ impl FrameProvider for MediaEngine {
         if offsets.is_empty() {
             return Ok(FrameSet { frames: Vec::new() });
         }
+        let target_us = request.target_pts_us.max(0);
         if offsets == [0] {
             return Ok(FrameSet::single(self.decode_frame_for(
                 request.asset,
-                request.target_pts_us.max(0),
+                target_us,
                 request.stream_index,
                 request.virtual_lane,
                 request.virtual_lane_slot,
@@ -870,13 +1224,46 @@ impl FrameProvider for MediaEngine {
             )));
         }
         let step_us = frame_period_us(request.asset.metadata.fps);
+        let video_context = if request.asset.kind == AssetKind::Video {
+            ensure_online(request.asset)?;
+            self.poll_pts_index_jobs();
+            let (path, fingerprint) = self.prepare_video_source(request.asset)?;
+            let resolution = self
+                .resolve_request_resolution(
+                    request.asset,
+                    &path,
+                    &fingerprint,
+                    request.stream_index,
+                    request.virtual_lane,
+                    request.virtual_lane_slot,
+                )
+                .unwrap_or_else(|error| {
+                    tracing::debug!(
+                        asset = %request.asset.id,
+                        error = %error,
+                        "video stream metadata unavailable before offset decode"
+                    );
+                    StreamResolution {
+                        is_primary: request.stream_index.is_none(),
+                        index: None,
+                    }
+                });
+            Some((path, fingerprint, resolution))
+        } else {
+            None
+        };
+        let index = video_context
+            .as_ref()
+            .and_then(|(_, _, resolution)| resolution.index.as_ref());
         let mut order: [(TimeUs, usize); MAX_FRAME_OFFSETS] = [(0, 0); MAX_FRAME_OFFSETS];
         for (slot, &offset) in offsets.iter().enumerate() {
-            let target = if offset == 0 || matches!(request.asset.kind, AssetKind::Image) {
-                request.target_pts_us.max(0)
+            let exact = index.and_then(|index| index.nearest_with_offset(target_us, offset));
+            let target = if let Some(time) = exact {
+                time
+            } else if offset == 0 || matches!(request.asset.kind, AssetKind::Image) {
+                target_us
             } else {
-                request
-                    .target_pts_us
+                target_us
                     .saturating_add(i64::from(offset).saturating_mul(step_us))
                     .max(0)
             };
@@ -892,13 +1279,26 @@ impl FrameProvider for MediaEngine {
             let decoded = match &prev {
                 Some((prev_pts, prev_frame)) if *prev_pts == target_pts_us => prev_frame.clone(),
                 _ => {
-                    let frame = self.decode_frame_for(
-                        request.asset,
-                        target_pts_us,
-                        request.stream_index,
-                        request.virtual_lane,
-                        request.virtual_lane_slot,
-                    )?;
+                    let frame = if let Some((path, fingerprint, resolution)) = &video_context {
+                        self.decode_video_resolved(
+                            request.asset,
+                            path,
+                            fingerprint,
+                            target_pts_us,
+                            request.stream_index,
+                            resolution,
+                            request.virtual_lane,
+                            request.virtual_lane_slot,
+                        )?
+                    } else {
+                        self.decode_frame_for(
+                            request.asset,
+                            target_pts_us,
+                            request.stream_index,
+                            request.virtual_lane,
+                            request.virtual_lane_slot,
+                        )?
+                    };
                     prev = Some((target_pts_us, frame.clone()));
                     frame
                 }
@@ -935,6 +1335,13 @@ fn sequence_frame_pts(fps: Rational, frame_index: i64) -> TimeUs {
     fps.frame_to_us_round(frame_index)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainOutcome {
+    NeedInput,
+    Stopped,
+    Flushed,
+}
+
 struct VideoSession {
     path: PathBuf,
     fingerprint: SourceFingerprint,
@@ -942,6 +1349,9 @@ struct VideoSession {
     decoder: AVCodecContext,
     stream_index: i32,
     primary_stream_index: i32,
+    track_id: i32,
+    video_delay: i32,
+    pts_index: Option<Arc<FramePtsIndex>>,
     time_base: AVRational,
     base_us: TimeUs,
     base_stream_ts: i64,
@@ -951,6 +1361,8 @@ struct VideoSession {
     last_frame: Option<(AVFrame, TimeUs)>,
     cursor_pts_us: Option<TimeUs>,
     next_fallback_pts_us: i64,
+    held_first_pts: Option<TimeUs>,
+    flush_sent: bool,
     eof: bool,
 }
 
@@ -973,6 +1385,8 @@ impl VideoSession {
         let (
             stream_index,
             primary_stream_index,
+            track_id,
+            video_delay,
             time_base,
             codec_id,
             codecpar,
@@ -1016,6 +1430,8 @@ impl VideoSession {
             (
                 stream.index,
                 primary_stream_index,
+                stream.id,
+                codecpar.video_delay,
                 time_base,
                 codecpar.codec_id,
                 codecpar,
@@ -1041,6 +1457,9 @@ impl VideoSession {
             decoder: opened.context,
             stream_index,
             primary_stream_index,
+            track_id,
+            video_delay,
+            pts_index: None,
             time_base,
             base_us,
             base_stream_ts: base_ts,
@@ -1050,6 +1469,8 @@ impl VideoSession {
             last_frame: None,
             cursor_pts_us: None,
             next_fallback_pts_us: 0,
+            held_first_pts: None,
+            flush_sent: false,
             eof: false,
         })
     }
@@ -1059,6 +1480,8 @@ impl VideoSession {
         self.last_frame = None;
         self.cursor_pts_us = None;
         self.next_fallback_pts_us = 0;
+        self.held_first_pts = None;
+        self.flush_sent = false;
         self.eof = false;
     }
 
@@ -1071,14 +1494,29 @@ impl VideoSession {
         stats: &mut DecodeStats,
     ) -> Result<VideoFrame, MediaError> {
         let target = target_us.max(0);
+        if let Some(first_pts) = self.held_first_pts
+            && target < first_pts
+            && let Some((last_frame, last_pts)) = self.last_frame.as_ref()
+            && *last_pts == first_pts
+        {
+            return video_frame_from_av_frame(last_frame, metadata.color, *last_pts, pool);
+        }
         let can_continue = self.cursor_pts_us.is_some_and(|cursor| {
-            target >= cursor && target.saturating_sub(cursor) <= FORWARD_DECODE_WINDOW_US
+            self.pts_index.as_ref().map_or_else(
+                || target >= cursor && target.saturating_sub(cursor) <= FORWARD_DECODE_WINDOW_US,
+                |index| index.should_continue(cursor, target),
+            )
         });
         let frame = if !can_continue {
             self.seek_and_decode(target, metadata, fps_fallback_us, pool, stats)?
         } else {
             self.decode_forward(target, metadata, fps_fallback_us, pool, stats)?
         };
+        if frame.meta.pts_us > target {
+            self.held_first_pts = Some(frame.meta.pts_us);
+        } else {
+            self.held_first_pts = None;
+        }
         if self.eof && metadata.duration_us > 0 && target <= metadata.duration_us {
             let tolerance = fps_fallback_us.max(1).saturating_mul(2).max(100_000);
             if frame.meta.pts_us.saturating_add(tolerance) < target {
@@ -1102,60 +1540,92 @@ impl VideoSession {
         let mut from_start = false;
         loop {
             self.clear_cursor();
-            if from_start {
+            let sought_start = if from_start {
                 self.seek_to_start(stats);
+                true
             } else {
-                self.seek_to(target, stats);
-            }
+                let keyframe = self.pts_index.as_ref().map(|index| {
+                    index
+                        .index_at(target)
+                        .and_then(|ordinal| index.previous_keyframe(ordinal))
+                        .map(|key| index.pts_us()[key])
+                });
+                match keyframe {
+                    Some(Some(keyframe_us)) if keyframe_us <= target => {
+                        self.seek_to_timestamp(keyframe_us, stats)
+                    }
+                    Some(_) => {
+                        // No displayed sync sample before the target (for example an elst cut
+                        // before the first indexed I-frame): let AVSEEK_FLAG_BACKWARD find the
+                        // preceding container keyframe at the exact request timestamp.
+                        self.seek_to_timestamp(target, stats)
+                    }
+                    None => self.seek_to(target, stats),
+                }
+            };
             self.decoder.flush_buffers();
             let mut candidate: Option<(AVFrame, TimeUs)> = None;
             let mut stopped_early = false;
             let mut stream_error: Option<MediaError> = None;
-            while !stopped_early {
-                let packet = match self.format.read_packet() {
-                    Ok(Some(packet)) => packet,
-                    Ok(None) => break,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to read video packet");
-                        stream_error = Some(MediaError::Decode(format!(
-                            "failed to read video packet: {err}"
-                        )));
-                        break;
+            if !self.flush_sent {
+                while !stopped_early {
+                    let packet = match self.format.read_packet() {
+                        Ok(Some(packet)) => packet,
+                        Ok(None) => break,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to read video packet");
+                            stream_error = Some(MediaError::Decode(format!(
+                                "failed to read video packet: {err}"
+                            )));
+                            break;
+                        }
+                    };
+                    if packet.stream_index != self.stream_index {
+                        continue;
                     }
-                };
-                if packet.stream_index != self.stream_index {
-                    continue;
-                }
-                if let Err(err) = self.decoder.send_packet(Some(&packet)) {
-                    tracing::warn!(error = %err, "corrupt video packet skipped");
-                    continue;
-                }
-                match self.drain_frames(target, fps_fallback_us, &mut candidate, stats) {
-                    Ok(stop) => stopped_early = stop,
-                    Err(err) => {
-                        stream_error = Some(err);
-                        break;
+                    if let Err(err) = self.decoder.send_packet(Some(&packet)) {
+                        tracing::warn!(error = %err, "corrupt video packet skipped");
+                        continue;
+                    }
+                    match self.drain_frames(target, fps_fallback_us, &mut candidate, stats) {
+                        Ok(DrainOutcome::Stopped) => stopped_early = true,
+                        Ok(DrainOutcome::Flushed) => {
+                            self.eof = true;
+                            stopped_early = true;
+                        }
+                        Ok(DrainOutcome::NeedInput) => {}
+                        Err(err) => {
+                            stream_error = Some(err);
+                            break;
+                        }
                     }
                 }
             }
-            if !stopped_early && stream_error.is_none() {
-                if let Err(err) = self.decoder.send_packet(None) {
-                    stream_error = Some(MediaError::Decode(format!(
-                        "failed to flush video decoder: {err}"
-                    )));
-                } else if let Err(err) =
-                    self.drain_frames(target, fps_fallback_us, &mut candidate, stats)
-                {
-                    stream_error = Some(err);
-                } else {
-                    self.eof = true;
+            if !stopped_early && stream_error.is_none() && !self.eof {
+                if !self.flush_sent {
+                    match self.decoder.send_packet(None) {
+                        Ok(()) => self.flush_sent = true,
+                        Err(err) => {
+                            stream_error = Some(MediaError::Decode(format!(
+                                "failed to flush video decoder: {err}"
+                            )));
+                        }
+                    }
+                }
+                if self.flush_sent && stream_error.is_none() {
+                    match self.drain_frames(target, fps_fallback_us, &mut candidate, stats) {
+                        Ok(DrainOutcome::Stopped) | Ok(DrainOutcome::NeedInput) => {}
+                        Ok(DrainOutcome::Flushed) => self.eof = true,
+                        Err(err) => stream_error = Some(err),
+                    }
                 }
             }
             let seek_missed_target = !from_start
+                && !sought_start
                 && stream_error.is_none()
                 && candidate
                     .as_ref()
-                    .is_none_or(|(_, pts_us)| *pts_us > target.saturating_add(1));
+                    .is_none_or(|(_, pts_us)| *pts_us > target);
             if seek_missed_target {
                 from_start = true;
                 continue;
@@ -1188,7 +1658,7 @@ impl VideoSession {
     ) -> Result<VideoFrame, MediaError> {
         let mut candidate: Option<(AVFrame, TimeUs)> = None;
         if let Some((frame, pts)) = self.lookahead.take() {
-            if pts <= target.saturating_add(1) {
+            if pts <= target {
                 candidate = Some((frame, pts));
             } else {
                 self.lookahead = Some((frame, pts));
@@ -1200,44 +1670,57 @@ impl VideoSession {
         }
         let mut stopped_early = false;
         let mut stream_error: Option<MediaError> = None;
-        while !stopped_early {
-            let packet = match self.format.read_packet() {
-                Ok(Some(packet)) => packet,
-                Ok(None) => break,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to read video packet");
-                    stream_error = Some(MediaError::Decode(format!(
-                        "failed to read video packet: {err}"
-                    )));
-                    break;
+        if !self.flush_sent {
+            while !stopped_early {
+                let packet = match self.format.read_packet() {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to read video packet");
+                        stream_error = Some(MediaError::Decode(format!(
+                            "failed to read video packet: {err}"
+                        )));
+                        break;
+                    }
+                };
+                if packet.stream_index != self.stream_index {
+                    continue;
                 }
-            };
-            if packet.stream_index != self.stream_index {
-                continue;
-            }
-            if let Err(err) = self.decoder.send_packet(Some(&packet)) {
-                tracing::warn!(error = %err, "corrupt video packet skipped");
-                continue;
-            }
-            match self.drain_frames(target, fps_fallback_us, &mut candidate, stats) {
-                Ok(stop) => stopped_early = stop,
-                Err(err) => {
-                    stream_error = Some(err);
-                    break;
+                if let Err(err) = self.decoder.send_packet(Some(&packet)) {
+                    tracing::warn!(error = %err, "corrupt video packet skipped");
+                    continue;
+                }
+                match self.drain_frames(target, fps_fallback_us, &mut candidate, stats) {
+                    Ok(DrainOutcome::Stopped) => stopped_early = true,
+                    Ok(DrainOutcome::Flushed) => {
+                        self.eof = true;
+                        stopped_early = true;
+                    }
+                    Ok(DrainOutcome::NeedInput) => {}
+                    Err(err) => {
+                        stream_error = Some(err);
+                        break;
+                    }
                 }
             }
         }
         if !stopped_early && stream_error.is_none() && !self.eof {
-            if let Err(err) = self.decoder.send_packet(None) {
-                stream_error = Some(MediaError::Decode(format!(
-                    "failed to flush video decoder: {err}"
-                )));
-            } else if let Err(err) =
-                self.drain_frames(target, fps_fallback_us, &mut candidate, stats)
-            {
-                stream_error = Some(err);
-            } else {
-                self.eof = true;
+            if !self.flush_sent {
+                match self.decoder.send_packet(None) {
+                    Ok(()) => self.flush_sent = true,
+                    Err(err) => {
+                        stream_error = Some(MediaError::Decode(format!(
+                            "failed to flush video decoder: {err}"
+                        )));
+                    }
+                }
+            }
+            if self.flush_sent && stream_error.is_none() {
+                match self.drain_frames(target, fps_fallback_us, &mut candidate, stats) {
+                    Ok(DrainOutcome::Stopped) | Ok(DrainOutcome::NeedInput) => {}
+                    Ok(DrainOutcome::Flushed) => self.eof = true,
+                    Err(err) => stream_error = Some(err),
+                }
             }
         }
         if let Some(err) = stream_error {
@@ -1262,7 +1745,7 @@ impl VideoSession {
         pool: &ByteBufferPool,
     ) -> Result<VideoFrame, MediaError> {
         if let Some((last, last_pts)) = self.last_frame.take() {
-            if last_pts <= target.saturating_add(1) {
+            if last_pts <= target {
                 let decoded = video_frame_from_av_frame(&last, metadata.color, last_pts, pool);
                 self.last_frame = Some((last, last_pts));
                 return decoded;
@@ -1287,11 +1770,11 @@ impl VideoSession {
         Ok(decoded)
     }
 
-    fn seek_to(&mut self, target_us: TimeUs, stats: &mut DecodeStats) {
+    fn seek_to(&mut self, target_us: TimeUs, stats: &mut DecodeStats) -> bool {
         const SEEK_MARGIN_US: TimeUs = 1_000_000;
         if target_us <= SEEK_MARGIN_US {
             self.seek_to_start(stats);
-            return;
+            return true;
         }
         let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
         let seek_ts = seek_target_ts(
@@ -1306,7 +1789,30 @@ impl VideoSession {
                 "seek to keyframe failed; rewinding to stream start"
             );
             self.seek_to_start(stats);
+            return true;
         }
+        false
+    }
+
+    fn seek_to_timestamp(&mut self, target_us: TimeUs, stats: &mut DecodeStats) -> bool {
+        let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
+        // Microsecond timestamps are rounded from stream ticks; +1 us avoids landing one tick
+        // before the intended keyframe when AVSEEK_FLAG_BACKWARD snaps to the previous GOP.
+        let seek_ts = seek_target_ts(
+            self.base_us,
+            self.time_base,
+            target_us.max(0).saturating_add(1),
+        );
+        stats.seeks = stats.seeks.saturating_add(1);
+        if let Err(err) = self.format.seek(self.stream_index, seek_ts, flags) {
+            tracing::debug!(
+                error = %err,
+                "seek to exact timestamp failed; rewinding to stream start"
+            );
+            self.seek_to_start(stats);
+            return true;
+        }
+        false
     }
 
     fn seek_to_start(&mut self, stats: &mut DecodeStats) {
@@ -1335,7 +1841,7 @@ impl VideoSession {
         fps_fallback_us: i64,
         candidate: &mut Option<(AVFrame, TimeUs)>,
         stats: &mut DecodeStats,
-    ) -> Result<bool, MediaError> {
+    ) -> Result<DrainOutcome, MediaError> {
         let mut consecutive_errors = 0u8;
         loop {
             match self.decoder.receive_frame() {
@@ -1354,26 +1860,31 @@ impl VideoSession {
                     if pts_us < 0 {
                         continue;
                     }
-                    if pts_us > target_us.saturating_add(1) {
+
+                    if pts_us > target_us {
                         if candidate.is_none() {
-                            let has_previous =
-                                self.last_frame.as_ref().is_some_and(|(_, last_pts)| {
-                                    *last_pts <= target_us.saturating_add(1)
-                                });
+                            let has_previous = self
+                                .last_frame
+                                .as_ref()
+                                .is_some_and(|(_, last_pts)| *last_pts <= target_us);
                             if has_previous {
                                 self.lookahead = Some((frame, pts_us));
                             } else {
+                                // Hold the first frame when the target precedes the first video
+                                // PTS (for example AAC priming lead in OBS/MPEG-TS sources).
                                 *candidate = Some((frame, pts_us));
                             }
                         } else {
                             self.lookahead = Some((frame, pts_us));
                         }
-                        return Ok(true);
+                        return Ok(DrainOutcome::Stopped);
                     }
-                    *candidate = Some((frame, pts_us));
+                    if candidate.as_ref().is_none_or(|(_, prior)| pts_us >= *prior) {
+                        *candidate = Some((frame, pts_us));
+                    }
                 }
-                Err(RsmpegError::DecoderDrainError) => return Ok(false),
-                Err(RsmpegError::DecoderFlushedError) => return Ok(true),
+                Err(RsmpegError::DecoderDrainError) => return Ok(DrainOutcome::NeedInput),
+                Err(RsmpegError::DecoderFlushedError) => return Ok(DrainOutcome::Flushed),
                 Err(err) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
                     tracing::warn!(error = %err, "error while receiving decoded video frame");
@@ -1411,18 +1922,6 @@ fn select_decoder(
             path.display()
         ))
     })
-}
-
-fn select_video_stream<'a>(streams: &'a [AVStreamRef<'a>]) -> Option<&'a AVStreamRef<'a>> {
-    let is_video =
-        |stream: &AVStreamRef<'a>| stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO;
-    let is_attached = |stream: &AVStreamRef<'a>| {
-        (i64::from(stream.disposition) & i64::from(ffi::AV_DISPOSITION_ATTACHED_PIC)) != 0
-    };
-    streams
-        .iter()
-        .find(|stream| is_video(stream) && !is_attached(stream))
-        .or_else(|| streams.iter().find(|stream| is_video(stream)))
 }
 
 fn decode_first_frame(
@@ -1570,5 +2069,19 @@ mod tests {
         assert_eq!(seek_target_ts(1_400_000, tb, 500_000), 126_000 + 45_000);
         assert_eq!(stream_ts_to_us(127_920 - 127_920, tb), 0);
         assert_eq!(ffi::AV_NOPTS_VALUE, i64::MIN);
+    }
+
+    #[test]
+    fn microsecond_keyframe_seek_rounding_does_not_undershoot_stream_tick() {
+        let tb = AVRational {
+            num: 1,
+            den: 90_000,
+        };
+        let tick = 52_554;
+        let keyframe_us = stream_ts_to_us(tick, tb);
+        assert_eq!(keyframe_us, 583_933);
+        assert_eq!(us_to_stream_ts(keyframe_us, tb), tick - 1);
+        assert_eq!(us_to_stream_ts(keyframe_us + 1, tb), tick);
+        assert_eq!(seek_target_ts(0, tb, keyframe_us + 1), tick);
     }
 }
