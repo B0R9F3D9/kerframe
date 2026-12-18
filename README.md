@@ -33,6 +33,7 @@ Kerframe — открытый видеоредактор (NLE) на Rust для 
 ```bash
 brew install ffmpeg@8
 make test          # Makefile сам подхватывает keg-only ffmpeg@8
+cargo test --workspace  # .cargo/config.toml также направляет pkg-config на ffmpeg@8
 ```
 
 **Windows x64 (PowerShell):**

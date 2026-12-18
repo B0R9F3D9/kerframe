@@ -1,0 +1,2 @@
+[env]
+PKG_CONFIG = { value = "scripts/pkg-config-ffmpeg8.sh", relative = true }

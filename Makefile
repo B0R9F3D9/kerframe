@@ -9,17 +9,25 @@ export PKG_CONFIG_PATH := $(FFMPEG8_PREFIX)/lib/pkgconfig$(if $(PKG_CONFIG_PATH)
 export PATH := $(FFMPEG8_PREFIX)/bin:$(PATH)
 endif
 
-.PHONY: help verify verify-full fmt fmt-check lint lint-default lint-release test test-fast test-release \
+.PHONY: help verify verify-full fmt fmt-check check-ffmpeg lint lint-default lint-release test test-fast test-release \
 	check-dag check-wgpu deny lint-deps deslop bench profile-build clean clean-stale
 
 ##@ Verify
 
-verify: fmt-check check-dag check-wgpu lint-default lint test deny lint-deps deslop ## Full verification gate (soft-runs deny/machete/deslop if installed)
+verify: fmt-check check-ffmpeg check-dag check-wgpu lint-default lint test deny lint-deps deslop ## Full verification gate (soft-runs deny/machete/deslop if installed)
 
 verify-full: verify lint-release test-release ## Verification gate including release clippy and tests
 
 fmt-check: ## Check formatting
 	cargo fmt --all -- --check
+
+check-ffmpeg: ## Verify pkg-config resolves FFmpeg 8 (libavcodec 62.x)
+	@set -eu; \
+	version="$$(./scripts/pkg-config-ffmpeg8.sh --modversion libavcodec)"; \
+	case "$$version" in \
+		62.*) echo "FFmpeg OK: libavcodec $$version" ;; \
+		*) echo "FFmpeg 8 is required (libavcodec 62.x), found $$version" >&2; exit 1 ;; \
+	esac
 
 lint-default: ## Clippy on default features (all targets, warnings denied)
 	cargo clippy --workspace --all-targets -- -D warnings
