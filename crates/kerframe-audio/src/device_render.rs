@@ -1,6 +1,8 @@
 //! Worker-side conversion to the hardware sample clock and shuttle rate.
 
-use kerframe_core::{TimeUs, us_to_sample};
+use std::sync::Arc;
+
+use kerframe_core::{ProjectSnapshot, TimeUs, us_to_sample};
 
 use crate::AudioError;
 use crate::clock::ShuttleRate;
@@ -17,6 +19,11 @@ pub trait PlaybackSource {
         left: &mut [f32],
         right: &mut [f32],
     ) -> Result<usize, AudioError>;
+
+    /// Applies an immutable project edit without reopening the output stream.
+    fn update_project(&mut self, _snapshot: Arc<ProjectSnapshot>) -> Result<(), AudioError> {
+        Ok(())
+    }
 }
 
 /// Reads in either direction and advances by an exact rational source/device

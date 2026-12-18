@@ -7,6 +7,7 @@ mod device_render;
 mod fade;
 mod fx;
 mod loudness;
+mod meters;
 mod mixer;
 #[cfg(feature = "playback")]
 mod playback;
@@ -25,6 +26,7 @@ pub use clock::{ClockSeqlock, ClockState, ShuttleRate};
 pub use device_render::{DeviceRenderer, PlaybackSource};
 pub use kerframe_core::AudioChunk;
 pub use loudness::{LoudnessMeter, LoudnessReading, NormalizationOptions, NormalizedAudio};
+pub use meters::PlaybackMeters;
 pub use mixer::{OfflineMixer, PcmBlock};
 #[cfg(feature = "playback")]
 pub use playback::{DevicePlayback, PlaybackCommand, PlaybackError, PlaybackEvent};

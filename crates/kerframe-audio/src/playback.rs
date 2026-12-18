@@ -2,18 +2,21 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
-use kerframe_core::TimeUs;
+use kerframe_core::{ProjectSnapshot, TimeUs};
 use thiserror::Error;
 
+use crate::meters::MeterSeqlock;
 use crate::{
     AudioDeviceReader, AudioDeviceWriter, AudioError, ClockSeqlock, ClockState, DeviceRenderer,
-    DeviceTiming, LoudnessMeter, LoudnessReading, PlaybackSource, ShuttleRate, device_audio_ring,
+    DeviceTiming, LoudnessMeter, LoudnessReading, PlaybackMeters, PlaybackSource, ShuttleRate,
+    device_audio_ring,
 };
 
 const BLOCK: usize = 1024;
@@ -23,6 +26,7 @@ const POLL: Duration = Duration::from_millis(3);
 const DEVICE_POLL: Duration = Duration::from_millis(500);
 const FIRST_RETRY: Duration = Duration::from_millis(50);
 const MAX_RETRY: Duration = Duration::from_secs(2);
+const VU_RELEASE_SECONDS: f32 = 0.3;
 
 static CLOCK: ClockSeqlock = ClockSeqlock::new(ClockState::STOPPED);
 static MONOTONIC_START: OnceLock<Instant> = OnceLock::new();
@@ -73,7 +77,8 @@ pub struct DevicePlayback {
     commands: Option<SyncSender<PlaybackCommand>>,
     events: Receiver<PlaybackEvent>,
     shutdown: Arc<AtomicBool>,
-    loudness: Arc<Mutex<LoudnessReading>>,
+    meters: Arc<MeterSeqlock>,
+    project: Arc<ArcSwapOption<ProjectSnapshot>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -103,8 +108,10 @@ impl DevicePlayback {
         let (event_tx, events) = mpsc::sync_channel(16);
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
-        let loudness = Arc::new(Mutex::new(LoudnessReading::default()));
-        let shared_meter = Arc::clone(&loudness);
+        let meters = Arc::new(MeterSeqlock::new());
+        let shared_meters = Arc::clone(&meters);
+        let project = Arc::new(ArcSwapOption::<ProjectSnapshot>::empty());
+        let worker_project = Arc::clone(&project);
         let worker = thread::Builder::new()
             .name("kerframe-audio-out".to_owned())
             .spawn(move || {
@@ -115,7 +122,8 @@ impl DevicePlayback {
                         &command_rx,
                         &event_tx,
                         &worker_shutdown,
-                        &shared_meter,
+                        &shared_meters,
+                        &worker_project,
                     ),
                     Err(error) => {
                         publish_paused(0);
@@ -130,7 +138,8 @@ impl DevicePlayback {
             commands: Some(commands),
             events,
             shutdown,
-            loudness,
+            meters,
+            project,
             worker: Some(worker),
         })
     }
@@ -151,10 +160,22 @@ impl DevicePlayback {
         self.events.try_recv().ok()
     }
 
+    /// Publishes a newer immutable project snapshot to the running worker
+    /// without reopening the CPAL stream.
+    pub fn update_project(&self, snapshot: Arc<ProjectSnapshot>) {
+        self.project.store(Some(snapshot));
+    }
+
+    /// Lock-free VU + EBU R128 snapshot published by the audio worker.
+    #[must_use]
+    pub fn try_meters(&self) -> Option<PlaybackMeters> {
+        self.meters.try_snapshot()
+    }
+
     /// Last worker-side EBU R128 reading. The CPAL callback never locks or meters.
     #[must_use]
     pub fn try_loudness(&self) -> Option<LoudnessReading> {
-        self.loudness.try_lock().ok().map(|value| *value)
+        self.try_meters().map(|meters| meters.loudness)
     }
 
     #[must_use]
@@ -195,10 +216,26 @@ struct Drain {
     generation: u64,
 }
 
-fn reset_loudness(loudness: &Mutex<LoudnessReading>) {
-    if let Ok(mut snapshot) = loudness.try_lock() {
-        *snapshot = LoudnessReading::default();
-    }
+fn reset_meters(meters: &MeterSeqlock, state: &mut PlaybackMeters) {
+    *state = PlaybackMeters::default();
+    meters.reset();
+}
+
+fn update_vu(state: &mut PlaybackMeters, left: &[f32], right: &[f32], rate: u32) {
+    let peak = |samples: &[f32]| {
+        samples
+            .iter()
+            .fold(0.0f32, |max, &sample| max.max(sample.abs()))
+    };
+    let peak_left = peak(left);
+    let peak_right = peak(right);
+    let decay = if rate == 0 || left.is_empty() {
+        1.0
+    } else {
+        (-(left.len() as f32) / (rate as f32 * VU_RELEASE_SECONDS)).exp()
+    };
+    state.vu_left = peak_left.max(state.vu_left * decay);
+    state.vu_right = peak_right.max(state.vu_right * decay);
 }
 
 fn refresh_awaiting(awaiting: &mut Option<u64>) {
@@ -224,7 +261,8 @@ fn run(
     commands: &Receiver<PlaybackCommand>,
     events: &SyncSender<PlaybackEvent>,
     shutdown: &AtomicBool,
-    loudness: &Mutex<LoudnessReading>,
+    meters: &MeterSeqlock,
+    project_snapshots: &ArcSwapOption<ProjectSnapshot>,
 ) -> Result<(), PlaybackError> {
     let host = cpal::default_host();
     let mut outlet: Option<Outlet> = None;
@@ -246,6 +284,8 @@ fn run(
     let mut awaiting_notice = false;
     let mut left = [0.0; BLOCK];
     let mut right = [0.0; BLOCK];
+    let mut meter_state = PlaybackMeters::default();
+    let mut applied_snapshot: Option<Arc<ProjectSnapshot>> = None;
     publish_paused(0);
 
     while !shutdown.load(Ordering::Acquire) {
@@ -269,6 +309,83 @@ fn run(
                 retired = drain.target_us;
                 publish_paused(drain.target_us);
                 let _ = events.try_send(PlaybackEvent::EndOfInput);
+            }
+        }
+        let observed_snapshot = project_snapshots.load_full();
+        if let Some(snapshot) = observed_snapshot.filter(|snapshot| {
+            applied_snapshot
+                .as_ref()
+                .is_none_or(|previous| !Arc::ptr_eq(previous, snapshot))
+        }) {
+            let playing = speed != ShuttleRate::PAUSED && renderer.is_some();
+            let can_reanchor = !playing
+                || outlet
+                    .as_ref()
+                    .is_some_and(|output| output.writer.has_anchor_slot());
+            if can_reanchor {
+                match source.update_project(Arc::clone(&snapshot)) {
+                    Ok(()) => {
+                        if playing {
+                            let position = CLOCK.snapshot().playhead_us(monotonic_ns()).max(0);
+                            let Some(output) = outlet.as_mut() else {
+                                continue;
+                            };
+                            if output.writer.try_set_anchor(position, speed) {
+                                let generation = output.writer.generation();
+                                match DeviceRenderer::new(source, position, output.rate, speed) {
+                                    Ok(new_renderer) => {
+                                        renderer = Some(new_renderer);
+                                        meter = match LoudnessMeter::new(output.rate) {
+                                            Ok(new_meter) => Some(new_meter),
+                                            Err(error) => {
+                                                tracing::warn!(
+                                                    %error,
+                                                    "playback loudness meter disabled"
+                                                );
+                                                None
+                                            }
+                                        };
+                                        reset_meters(meters, &mut meter_state);
+                                        meter_due = Instant::now();
+                                        anchor_us = position;
+                                        active_generation = generation;
+                                        rendered_frames = 0;
+                                        awaiting = Some(generation);
+                                        draining = None;
+                                        pending = None;
+                                    }
+                                    Err(error) => {
+                                        applied_snapshot = Some(snapshot);
+                                        let _ = events
+                                            .try_send(PlaybackEvent::Fault(error.to_string()));
+                                        outlet = None;
+                                        renderer = None;
+                                        draining = None;
+                                        pending = None;
+                                        awaiting = None;
+                                        speed = ShuttleRate::PAUSED;
+                                        retired = position;
+                                        publish_paused(position);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        applied_snapshot = Some(snapshot);
+                    }
+                    Err(error) => {
+                        applied_snapshot = Some(snapshot);
+                        let _ = events.try_send(PlaybackEvent::Fault(error.to_string()));
+                        outlet = None;
+                        renderer = None;
+                        draining = None;
+                        pending = None;
+                        awaiting = None;
+                        speed = ShuttleRate::PAUSED;
+                        publish_paused(retired);
+                        continue;
+                    }
+                }
             }
         }
         let can_fill = outlet
@@ -297,7 +414,7 @@ fn run(
                     outlet = None;
                     renderer = None;
                     meter = None;
-                    reset_loudness(loudness);
+                    reset_meters(meters, &mut meter_state);
                     draining = None;
                     let position = paused_position(pending, &mut awaiting, retired);
                     pending = None;
@@ -321,7 +438,7 @@ fn run(
                     if rate == ShuttleRate::PAUSED {
                         outlet = None;
                         meter = None;
-                        reset_loudness(loudness);
+                        reset_meters(meters, &mut meter_state);
                         pending = None;
                         publish_paused(retired);
                     } else {
@@ -421,7 +538,7 @@ fn run(
                                     None
                                 }
                             };
-                            reset_loudness(loudness);
+                            reset_meters(meters, &mut meter_state);
                             meter_due = now;
                             anchor_us = position;
                             active_generation = generation;
@@ -496,6 +613,12 @@ fn run(
             }
             let written = output.writer.push_planar(&left[..count], &right[..count]);
             debug_assert_eq!(written, count, "reader only frees space");
+            update_vu(
+                &mut meter_state,
+                &left[..written],
+                &right[..written],
+                output.rate,
+            );
             let mut meter_error = false;
             if let Some(active_meter) = &mut meter {
                 if let Err(error) = active_meter.push(&left[..written], &right[..written]) {
@@ -504,9 +627,7 @@ fn run(
                 } else if now >= meter_due {
                     match active_meter.reading() {
                         Ok(reading) => {
-                            if let Ok(mut snapshot) = loudness.try_lock() {
-                                *snapshot = reading;
-                            }
+                            meter_state.loudness = reading;
                             meter_due = now + Duration::from_millis(100);
                         }
                         Err(error) => {
@@ -518,7 +639,9 @@ fn run(
             }
             if meter_error {
                 meter = None;
-                reset_loudness(loudness);
+                reset_meters(meters, &mut meter_state);
+            } else {
+                meters.publish(meter_state);
             }
             rendered_frames = rendered_frames.saturating_add(written as i64);
         }

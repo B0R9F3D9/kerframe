@@ -1026,6 +1026,7 @@ dependencies = [
 name = "kerframe-audio"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "audio-stretch",
  "cpal",
  "ebur128",

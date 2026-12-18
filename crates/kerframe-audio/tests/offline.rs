@@ -2422,3 +2422,55 @@ fn pass1_ten_minute_stereo_lufs_meets_budget() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn project_playback_source_applies_live_snapshot_without_recreation() -> TestResult {
+    let mut first = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let tone = register(
+        &mut first,
+        &mut sources,
+        "live-tone",
+        AssetKind::Audio,
+        48_000,
+        48_000,
+        1,
+        |_, frame| if frame < 24_000 { 0.25 } else { -0.5 },
+    )?;
+    let mut clip = new_clip("live", &tone, 0, 0, 200_000);
+    clip.audio.micro_fade_us = 0;
+    first
+        .timeline
+        .tracks
+        .push(Arc::new(track("live-track", [clip])));
+    let expected_first = read_pcm(&first, &sources, &[512])?;
+
+    let mut second = first.clone();
+    let mut second_clip = new_clip("live", &tone, 50_000, 0, 400_000);
+    second_clip.audio.micro_fade_us = 0;
+    second_clip.audio.volume = Animated::Static(0.5);
+    second.timeline.tracks.clear();
+    second
+        .timeline
+        .tracks
+        .push(Arc::new(track("live-track", [second_clip])));
+    let expected_second = read_pcm(&second, &sources, &[512])?;
+
+    let mut source = ProjectPcmSource::new(Arc::new(first), sources)?;
+    let mut left = vec![0.0; 4_096];
+    let mut right = vec![0.0; 4_096];
+    let read = source.read_frames(0, &mut left, &mut right)?;
+    assert_eq!(read, 4_096);
+    assert_eq!(&left[..read], &expected_first[0][..read]);
+
+    let snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(1, second));
+    source.update_project(snapshot)?;
+    assert_eq!(source.total_frames(), 21_600);
+    let read = source.read_frames(0, &mut left, &mut right)?;
+    assert_eq!(read, 4_096);
+    assert_eq!(&left[..read], &expected_second[0][..read]);
+    assert_eq!(&right[..read], &expected_second[1][..read]);
+    // The updated project clips only start at 50 ms; earlier frames are silent.
+    assert!(left[..2_400].iter().all(|&sample| sample == 0.0));
+    Ok(())
+}

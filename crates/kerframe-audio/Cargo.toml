@@ -16,6 +16,7 @@ playback = ["dep:cpal"]
 
 [dependencies]
 kerframe-core.workspace = true
+arc-swap.workspace = true
 rubato.workspace = true
 rtrb.workspace = true
 cpal = { workspace = true, optional = true }
