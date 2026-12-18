@@ -67,6 +67,8 @@ pub enum AudioError {
     Loudness(#[from] ebur128::Error),
     #[error("premaster PCM I/O failed: {0}")]
     PremasterIo(#[from] std::io::Error),
+    #[error("audio preparation cancelled")]
+    Cancelled,
     #[error("cannot continue a mixer after a rendering error")]
     MixerFailed,
 }

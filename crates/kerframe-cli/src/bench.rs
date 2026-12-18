@@ -1,19 +1,22 @@
 //! Synthetic GPU compositor benchmark (`kerframe bench`): measures `decode`, `composite` and
 //! `output` stages at 1080p / 4K with p50 / p95 / p99 latencies and effective throughput FPS.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, BlendMode, CanvasSettings, Clip, ClipId,
-    ColorMetadata, ColorSpace, PixelFormat, Project, Rational, Track, TrackId, TrackKind,
-    Transform, Vec2, online_asset,
+    ColorMetadata, ColorSpace, ExportPixelFormat, PixelFormat, Project, Rational, Track, TrackId,
+    TrackKind, Transform, Vec2, online_asset,
 };
 use kerframe_media::{
-    FrameOffsets, FrameProvider, FrameRequest, FrameSet, MediaError, Plane, VideoFrame,
+    EncodeInputFrame, FrameOffsets, FrameProvider, FrameRequest, FrameSet, MediaEncoder,
+    MediaError, Plane, VideoEncodeSpec, VideoFrame,
 };
 use kerframe_render::{BenchOutputFormat, Compositor, RenderDevice};
 use serde::Serialize;
@@ -102,6 +105,8 @@ pub struct ResolutionBenchReport {
     pub decode: StagePercentiles,
     pub composite: StagePercentiles,
     pub output: StagePercentiles,
+    pub encode: StagePercentiles,
+    pub encode_finalize_ms: f64,
     pub total: StagePercentiles,
 }
 
@@ -162,9 +167,136 @@ pub fn execute_bench(
         adapter: gpu.info.name.clone(),
         backend: format!("{:?}", gpu.info.backend),
         format: format!("{format:?}").to_ascii_lowercase(),
-        note: "encode stage attaches with MediaEncoder".to_owned(),
+        note: "native MediaEncoder encode stage (per-resolution software encoder)".to_owned(),
         results,
     })
+}
+
+struct BenchEncoderSpec {
+    id: String,
+    pixel_format: ExportPixelFormat,
+    options: BTreeMap<String, String>,
+}
+
+fn select_bench_encoder(
+    width: u32,
+    height: u32,
+    format: BenchOutputFormat,
+) -> Option<BenchEncoderSpec> {
+    let target = match format {
+        BenchOutputFormat::Nv12 | BenchOutputFormat::Yuv420p | BenchOutputFormat::Rgba8 => {
+            ExportPixelFormat::Yuv420p
+        }
+        BenchOutputFormat::P010le | BenchOutputFormat::Yuv420p10le => {
+            ExportPixelFormat::Yuv420p10le
+        }
+    };
+    let detected = kerframe_media::detect_software_encoders();
+    let fits = |info: &kerframe_core::EncoderInfo| {
+        info.available
+            && (info.capabilities.max_width == 0 || info.capabilities.max_width >= width)
+            && (info.capabilities.max_height == 0 || info.capabilities.max_height >= height)
+            && (info.capabilities.supported_pixel_formats.is_empty()
+                || info.capabilities.supported_pixel_formats.contains(&target))
+    };
+    let preferred = ["libx264", "libopenh264", "libx265", "libsvtav1"]
+        .into_iter()
+        .find_map(|preferred| {
+            detected
+                .iter()
+                .find(|info| info.id == preferred && fits(info))
+        })
+        .cloned()
+        .or_else(|| detected.into_iter().find(fits))?;
+    let mut options = BTreeMap::new();
+    match preferred.id.as_str() {
+        "libx264" | "libx265" => {
+            options.insert("preset".to_owned(), "ultrafast".to_owned());
+        }
+        "libsvtav1" => {
+            options.insert("preset".to_owned(), "8".to_owned());
+        }
+        "libopenh264" => {
+            let bitrate = ((u64::from(width) * u64::from(height) * 30) / 12_800).max(1_500);
+            options.insert("b".to_owned(), format!("{bitrate}k"));
+        }
+        _ => {}
+    }
+    Some(BenchEncoderSpec {
+        id: preferred.id,
+        pixel_format: target,
+        options,
+    })
+}
+
+fn bench_encode_bytes(format: ExportPixelFormat, width: u32, height: u32) -> usize {
+    let pixels = width as usize * height as usize;
+    match format {
+        ExportPixelFormat::Nv12 | ExportPixelFormat::Yuv420p => pixels * 3 / 2,
+        ExportPixelFormat::P010le | ExportPixelFormat::Yuv420p10le => pixels * 3,
+    }
+}
+
+fn bench_encode_input(
+    target: ExportPixelFormat,
+    source: BenchOutputFormat,
+    width: u32,
+    height: u32,
+    data: &[u8],
+) -> Vec<u8> {
+    let pixels = width as usize * height as usize;
+    let chroma = pixels / 4;
+    let mut out = vec![0_u8; bench_encode_bytes(target, width, height)];
+    match (source, target) {
+        (BenchOutputFormat::Yuv420p, ExportPixelFormat::Yuv420p)
+        | (BenchOutputFormat::Yuv420p10le, ExportPixelFormat::Yuv420p10le) => {
+            let len = data.len().min(out.len());
+            out[..len].copy_from_slice(&data[..len]);
+        }
+        (BenchOutputFormat::Nv12, ExportPixelFormat::Yuv420p) => {
+            if data.len() >= pixels * 3 / 2 {
+                out[..pixels].copy_from_slice(&data[..pixels]);
+                let uv = &data[pixels..pixels + pixels / 2];
+                for i in 0..chroma {
+                    out[pixels + i] = uv[i * 2];
+                    out[pixels + chroma + i] = uv[i * 2 + 1];
+                }
+            }
+        }
+        (BenchOutputFormat::P010le, ExportPixelFormat::Yuv420p10le) => {
+            if data.len() >= pixels * 3 {
+                out[..pixels * 2].copy_from_slice(&data[..pixels * 2]);
+                let uv = &data[pixels * 2..pixels * 3];
+                for i in 0..chroma {
+                    let u = u16::from_le_bytes([uv[i * 4], uv[i * 4 + 1]]) >> 6;
+                    let v = u16::from_le_bytes([uv[i * 4 + 2], uv[i * 4 + 3]]) >> 6;
+                    out[pixels * 2 + i * 2..pixels * 2 + i * 2 + 2]
+                        .copy_from_slice(&u.to_le_bytes());
+                    out[pixels * 2 + chroma * 2 + i * 2..pixels * 2 + chroma * 2 + i * 2 + 2]
+                        .copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        _ => {
+            // RGBA8 bench readback has no direct planar YUV encoder input; feed a
+            // deterministic non-zero gradient instead of zero/skip frames.
+            for (index, sample) in out.iter_mut().enumerate() {
+                *sample = match index {
+                    i if i < pixels => (32 + ((i * 31) % 192)) as u8,
+                    _ => (64 + ((index * 17) % 128)) as u8,
+                };
+            }
+        }
+    }
+    out
+}
+
+struct BenchOutputGuard(PathBuf);
+
+impl Drop for BenchOutputGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn benchmark_single_resolution(
@@ -195,10 +327,58 @@ fn benchmark_single_resolution(
         )?;
     }
 
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let encode_choice = select_bench_encoder(width, height, format);
+    let encode_pixel_format = encode_choice.as_ref().map(|choice| choice.pixel_format);
+    let mut encode_stage = encode_choice
+        .map(
+            |choice| -> Result<(MediaEncoder, EncodeInputFrame, BenchOutputGuard)> {
+                let spec = VideoEncodeSpec {
+                    encoder: choice.id.clone(),
+                    width,
+                    height,
+                    fps,
+                    pixel_format: choice.pixel_format,
+                    expected_frames: u64::from(frames.saturating_add(warmup)),
+                    options: choice.options,
+                };
+                let safe_label: String = label
+                    .chars()
+                    .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                    .collect();
+                let path = std::env::temp_dir().join(format!(
+                    "kerframe-bench-{}-{safe_label}-{width}x{height}-{stamp}.mp4",
+                    std::process::id()
+                ));
+                let guard = BenchOutputGuard(path.clone());
+                let encoder = MediaEncoder::create(&path, &spec, None)?;
+                let input = EncodeInputFrame::new(&spec)?;
+                Ok((encoder, input, guard))
+            },
+        )
+        .transpose()?;
+    if let Some((encoder, input, _guard)) = &mut encode_stage {
+        let pixel_format =
+            encode_pixel_format.ok_or_else(|| anyhow::anyhow!("missing encode pixel format"))?;
+        let warmup_bytes =
+            bench_encode_input(pixel_format, BenchOutputFormat::Rgba8, width, height, &[]);
+        for _ in 0..warmup {
+            input
+                .copy_from(&warmup_bytes)
+                .context("benchmark encode warmup copy failed")?;
+            encoder
+                .write_prepared_video(input)
+                .context("benchmark encode warmup failed")?;
+        }
+    }
+
     let count = frames as usize;
     let mut decode_ms = Vec::with_capacity(count);
     let mut composite_ms = Vec::with_capacity(count);
     let mut output_ms = Vec::with_capacity(count);
+    let mut encode_ms = Vec::with_capacity(count);
     let mut total_ms = Vec::with_capacity(count);
     let mut frame_bytes = 0_usize;
 
@@ -222,10 +402,27 @@ fn benchmark_single_resolution(
         let d = duration_ms(measured.decode);
         let c = duration_ms(measured.composite);
         let o = duration_ms(measured.output);
+        let e = if let Some((encoder, input, _guard)) = &mut encode_stage {
+            let pixel_format = encode_pixel_format
+                .ok_or_else(|| anyhow::anyhow!("missing encode pixel format"))?;
+            let started = Instant::now();
+            let encode_bytes =
+                bench_encode_input(pixel_format, format, width, height, &measured.data);
+            input
+                .copy_from(&encode_bytes)
+                .context("benchmark encode input copy failed")?;
+            encoder
+                .write_prepared_video(input)
+                .context("benchmark encode failed")?;
+            duration_ms(started.elapsed())
+        } else {
+            0.0
+        };
         decode_ms.push(d);
         composite_ms.push(c);
         output_ms.push(o);
-        total_ms.push(d + c + o);
+        encode_ms.push(e);
+        total_ms.push(d + c + o + e);
     }
     let elapsed_secs = wall_start.elapsed().as_secs_f64();
     let fps_measured = if elapsed_secs > 0.0 {
@@ -233,6 +430,14 @@ fn benchmark_single_resolution(
     } else {
         0.0
     };
+    let mut encode_finalize_ms = 0.0;
+    if let Some((encoder, _input, _guard)) = encode_stage {
+        let started = Instant::now();
+        encoder
+            .finish()
+            .context("benchmark encode finalize failed")?;
+        encode_finalize_ms = duration_ms(started.elapsed());
+    }
 
     Ok(ResolutionBenchReport {
         label: label.to_owned(),
@@ -245,6 +450,8 @@ fn benchmark_single_resolution(
         decode: compute_percentiles(&decode_ms),
         composite: compute_percentiles(&composite_ms),
         output: compute_percentiles(&output_ms),
+        encode: compute_percentiles(&encode_ms),
+        encode_finalize_ms,
         total: compute_percentiles(&total_ms),
     })
 }
@@ -316,6 +523,7 @@ fn format_bench_report(report: &BenchReport) -> String {
             ("decode", r.decode),
             ("composite", r.composite),
             ("output", r.output),
+            ("encode", r.encode),
             ("total", r.total),
         ] {
             let _ = writeln!(
@@ -324,6 +532,11 @@ fn format_bench_report(report: &BenchReport) -> String {
                 stats.p50_ms, stats.p95_ms, stats.p99_ms, stats.mean_ms
             );
         }
+        let _ = writeln!(
+            out,
+            "  encode-finalize       {:.3}ms (excluded from per-frame p50/p95/p99)",
+            r.encode_finalize_ms
+        );
     }
     out
 }
@@ -480,6 +693,7 @@ mod tests {
         assert_eq!(entry.frames, 4);
         assert_eq!(entry.frame_bytes, 320 * 180 * 3 / 2);
         assert!(entry.fps.is_finite() && entry.fps > 0.0);
+        assert!(entry.encode.p50_ms > 0.0);
         assert!(entry.total.p50_ms > 0.0);
         assert!(entry.total.p99_ms >= entry.total.p50_ms);
     }

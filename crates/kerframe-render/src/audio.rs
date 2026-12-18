@@ -1,16 +1,12 @@
-//! Timeline-synchronous PCM source contract for video export.
+//! Timeline-synchronous PCM contract. The render crate has no dependency on
+//! the audio mixer; adapters may prepare their PCM asynchronously.
 //!
-//! `kerframe-render` never depends on `kerframe-audio`. The export API accepts an optional
-//! object-safe [`AudioSampleSource`]; in Phase 1 `kerframe-cli` passes `None` and any non-`None`
-//! source or `include_audio` request returns [`crate::RenderError::AudioUnsupported`].
-
 use crate::error::RenderError;
 
 /// Object-safe source of interleaved `f32` PCM samples synchronized with the export timeline.
 ///
 /// Implementations (created by the CLI adapter around the offline mixer) return blocks of
-/// `frames * channels` samples in timeline order starting at `t = 0`. Phase 1 export is
-/// video-only; implementations exist so the API and CLI wiring are ready for Phase 2.
+/// `frames * channels` samples in timeline order aligned to the selected interval's first sample.
 ///
 /// ```
 /// use kerframe_render::{AudioSampleSource, RenderError};
@@ -45,6 +41,12 @@ pub trait AudioSampleSource: Send {
 
     /// Number of interleaved channels per frame.
     fn channels(&self) -> u16;
+
+    /// Returns false while an asynchronous first pass is still preparing PCM.
+    /// Calling this method must not wait for IN/OUT mixing to finish.
+    fn is_ready(&mut self) -> Result<bool, RenderError> {
+        Ok(true)
+    }
 
     /// Produces the next `frames` interleaved `f32` frames (`frames * channels` samples).
     fn next_samples(&mut self, frames: usize) -> Result<Vec<f32>, RenderError>;

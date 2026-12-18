@@ -925,3 +925,100 @@ fn ultrafast_and_medium_presets_map_across_lgpl_and_hardware_encoders() {
         assert_eq!(plan.encoder, encoder_id);
     }
 }
+
+#[test]
+fn native_nvenc_uses_split_defaults_and_explicit_overrides() -> Result<(), RenderError> {
+    let project = Project::new(CanvasSettings::default());
+    let mut config = ExportConfig {
+        output_path: "out.mp4".to_owned(),
+        encoder: Some("h264_nvenc".to_owned()),
+        rate_control: RateControl::Vbr {
+            bitrate_kbps: 6_000,
+            max_bitrate_kbps: None,
+        },
+        ..ExportConfig::default()
+    };
+    let first = native_video_spec(&plan_export(&project, &config)?, &config)?;
+    let option = |spec: &kerframe_media::VideoEncodeSpec, key: &str| spec.options.get(key).cloned();
+    assert_eq!(option(&first, "preset").as_deref(), Some("p4"));
+    assert_eq!(option(&first, "multipass").as_deref(), Some("disabled"));
+    assert_eq!(option(&first, "rc-lookahead").as_deref(), Some("8"));
+    assert_eq!(option(&first, "bf").as_deref(), Some("2"));
+    config.encoder_speed = EncoderSpeed::Quality;
+    config
+        .encoder_options
+        .insert("bf".to_owned(), "4".to_owned());
+    let quality = native_video_spec(&plan_export(&project, &config)?, &config)?;
+    assert_eq!(option(&quality, "preset").as_deref(), Some("p6"));
+    assert_eq!(option(&quality, "multipass").as_deref(), Some("qres"));
+    assert_eq!(option(&quality, "rc-lookahead").as_deref(), Some("24"));
+    assert_eq!(option(&quality, "temporal-aq").as_deref(), Some("1"));
+    assert_eq!(option(&quality, "bf").as_deref(), Some("4"));
+    Ok(())
+}
+
+#[test]
+fn nvenc_uses_hardware_planes_cqp_disables_multipass_and_fast_omits_aq_strength()
+-> Result<(), RenderError> {
+    let project = Project::new(CanvasSettings::default());
+    let mut config = ExportConfig {
+        output_path: "out.mp4".to_owned(),
+        codec: "hevc".to_owned(),
+        encoder: Some("hevc_nvenc".to_owned()),
+        pixel_format: ExportPixelFormat::Yuv420p10le,
+        rate_control: RateControl::Cqp { qp: 20 },
+        encoder_speed: EncoderSpeed::Quality,
+        ..ExportConfig::default()
+    };
+    let quality = native_video_spec(&plan_export(&project, &config)?, &config)?;
+    assert_eq!(quality.pixel_format, ExportPixelFormat::P010le);
+    assert_eq!(
+        quality.options.get("multipass").map(String::as_str),
+        Some("disabled")
+    );
+    assert_eq!(
+        quality.options.get("spatial-aq").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        quality.options.get("temporal-aq").map(String::as_str),
+        Some("1")
+    );
+
+    config.rate_control = RateControl::Vbr {
+        bitrate_kbps: 6_000,
+        max_bitrate_kbps: None,
+    };
+    config.encoder_speed = EncoderSpeed::Fast;
+    let fast = native_video_spec(&plan_export(&project, &config)?, &config)?;
+    assert_eq!(fast.pixel_format, ExportPixelFormat::P010le);
+    assert!(!fast.options.contains_key("aq-strength"));
+    assert_eq!(
+        fast.options.get("spatial-aq").map(String::as_str),
+        Some("1")
+    );
+
+    config.pixel_format = ExportPixelFormat::Yuv420p;
+    let eight_bit = native_video_spec(&plan_export(&project, &config)?, &config)?;
+    assert_eq!(eight_bit.pixel_format, ExportPixelFormat::Nv12);
+    Ok(())
+}
+
+#[test]
+fn user_flags_codec_option_is_rejected() {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
+    let mut config = config_for("h264", "libx264");
+    config
+        .encoder_options
+        .insert("flags".to_owned(), "+global_header".to_owned());
+    assert!(matches!(
+        plan_export(&project, &config),
+        Err(RenderError::ExportConfig(_))
+    ));
+    let mut legacy = config_for("h264", "libx264");
+    legacy.extra_ffmpeg_args = vec!["-flags".to_owned(), "+qscale".to_owned()];
+    assert!(matches!(
+        plan_export(&project, &legacy),
+        Err(RenderError::ExportConfig(_))
+    ));
+}

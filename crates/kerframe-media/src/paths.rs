@@ -394,14 +394,21 @@ pub(crate) fn media_file_url(path: &Path) -> Result<CString, MediaError> {
 pub(crate) fn open_media_input(path: &Path) -> Result<AVFormatContextInput, MediaError> {
     let url = media_file_url(path)?;
     let mut options = Some(AVDictionary::new(c"protocol_whitelist", c"file", 0));
-    AVFormatContextInput::builder()
+    let input = AVFormatContextInput::builder()
         .url(&url)
         .options(&mut options)
         .open()
         .map_err(|err| {
             tracing::warn!(path = %path.display(), error = %err, "failed to open media input");
             MediaError::Decode(format!("failed to open {}: {err}", path.display()))
-        })
+        })?;
+    if input.nb_streams == 0 || input.streams.is_null() {
+        return Err(MediaError::Decode(format!(
+            "{} has no media streams",
+            path.display()
+        )));
+    }
+    Ok(input)
 }
 
 /// Identity of one resolved source file: path plus filesystem metadata.

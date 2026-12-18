@@ -659,3 +659,136 @@ fn run_real_mp4_fixture_pipeline(
         }
     }
 }
+
+#[test]
+fn prefetched_export_isolates_shared_asset_tracks_by_virtual_lane() {
+    require_ffmpeg();
+    let (fixture_encoder, _) = require_fixture_h264_encoder();
+    let (export_encoder, export_rc) = pick_h264_encoder();
+    let (gpu, compositor) = setup();
+    let dir = TempDir::new("lane_isolation");
+    let width = 160_u32;
+    let height = 90_u32;
+    let video_path = dir.join("lane.mp4");
+    let output = video_path.to_string_lossy().into_owned();
+    run_ffmpeg(
+        &[
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=30:duration=2",
+            "-c:v",
+            fixture_encoder,
+            "-pix_fmt",
+            "yuv420p",
+            &output,
+        ],
+        None,
+    );
+    let probe = probe_file(&video_path).expect("probe lane fixture");
+    let asset = asset_from_probe(AssetId::from("lane"), &video_path, dir.path(), &probe);
+    let mut project = Project::new(canvas(width, height));
+    project.assets.insert(asset.id.clone(), Arc::new(asset));
+    let mut top = media_clip("top", "lane", 0, 1_000_000);
+    top.source_in = 0;
+    let mut bottom = media_clip("bottom", "lane", 0, 1_000_000);
+    bottom.source_in = 500_000;
+    project.timeline.tracks = vec![
+        track("t-bottom", TrackKind::Video, vec![bottom]),
+        track("t-top", TrackKind::Video, vec![top]),
+    ];
+    let out_path = dir.join("lane_export.mp4");
+    let config = ExportConfig {
+        output_path: out_path.to_string_lossy().into_owned(),
+        encoder: Some(export_encoder),
+        rate_control: export_rc,
+        preset: Some("ultrafast".to_owned()),
+        ..ExportConfig::default()
+    };
+    let report = kerframe_render::export_video_prefetched(
+        &gpu,
+        &compositor,
+        &project,
+        &config,
+        || MediaEngine::new().with_hardware_decode(false),
+        None,
+        &kerframe_render::ExportOptions::default(),
+        &mut |_| {},
+    )
+    .expect("prefetched export with shared asset tracks");
+    assert_eq!(report.frames_rendered, 30);
+    let (_, decode) = report.source_stats.expect("provider stats");
+    assert!(
+        decode.seeks <= 8,
+        "shared asset tracks thrashed decoder seeks: {decode:?}"
+    );
+}
+
+#[test]
+fn prefetched_export_reuses_session_across_jump_cut_clips() {
+    require_ffmpeg();
+    let (fixture_encoder, _) = require_fixture_h264_encoder();
+    let (export_encoder, export_rc) = pick_h264_encoder();
+    let (gpu, compositor) = setup();
+    let dir = TempDir::new("jump_cuts");
+    let width = 160_u32;
+    let height = 90_u32;
+    let video_path = dir.join("jump.mp4");
+    let output = video_path.to_string_lossy().into_owned();
+    run_ffmpeg(
+        &[
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=30:duration=2",
+            "-c:v",
+            fixture_encoder,
+            "-pix_fmt",
+            "yuv420p",
+            &output,
+        ],
+        None,
+    );
+    let probe = probe_file(&video_path).expect("probe jump-cut fixture");
+    let asset = asset_from_probe(AssetId::from("lane"), &video_path, dir.path(), &probe);
+    let mut project = Project::new(canvas(width, height));
+    project.assets.insert(asset.id.clone(), Arc::new(asset));
+    let mut clips = Vec::new();
+    for index in 0..10_i64 {
+        let mut clip = media_clip(&format!("clip-{index}"), "lane", index * 100_000, 100_000);
+        clip.source_in = index * 100_000;
+        clips.push(clip);
+    }
+    project.timeline.tracks = vec![track("t1", TrackKind::Video, clips)];
+    let out_path = dir.join("jump_export.mp4");
+    let config = ExportConfig {
+        output_path: out_path.to_string_lossy().into_owned(),
+        encoder: Some(export_encoder),
+        rate_control: export_rc,
+        preset: Some("ultrafast".to_owned()),
+        ..ExportConfig::default()
+    };
+    let report = kerframe_render::export_video_prefetched(
+        &gpu,
+        &compositor,
+        &project,
+        &config,
+        || MediaEngine::new().with_hardware_decode(false),
+        None,
+        &kerframe_render::ExportOptions::default(),
+        &mut |_| {},
+    )
+    .expect("jump-cut export with shared asset");
+    assert_eq!(report.frames_rendered, 30);
+    let (_, decode) = report.source_stats.expect("provider stats");
+    assert!(
+        decode.seeks <= 2,
+        "sequential jump-cut clips reopened decoder sessions: {decode:?}"
+    );
+}

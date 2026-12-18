@@ -19,7 +19,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use kerframe_core::{Asset, AssetId, ColorMetadata, CoreError, PixelFormat, TimeUs};
+use kerframe_core::{Asset, AssetId, ColorMetadata, CoreError, PixelFormat, TimeUs, TrackId};
 use thiserror::Error;
 
 use crate::buffer_pool::PooledPlane;
@@ -546,6 +546,12 @@ pub struct FrameRequest<'a> {
     pub asset: &'a Asset,
     pub target_pts_us: TimeUs,
     pub offsets: FrameOffsets,
+    /// Optional container video stream; None selects the primary visual stream.
+    pub stream_index: Option<u32>,
+    /// Independent decode cursor for concurrent virtual timeline lanes.
+    pub virtual_lane: Option<&'a TrackId>,
+    /// Slot within a virtual lane for overlapping clips on the same track.
+    pub virtual_lane_slot: u8,
 }
 
 impl<'a> FrameRequest<'a> {
@@ -556,6 +562,9 @@ impl<'a> FrameRequest<'a> {
             asset,
             target_pts_us,
             offsets: FrameOffsets::current(),
+            stream_index: None,
+            virtual_lane: None,
+            virtual_lane_slot: 0,
         }
     }
 
@@ -566,7 +575,30 @@ impl<'a> FrameRequest<'a> {
             asset,
             target_pts_us,
             offsets,
+            stream_index: None,
+            virtual_lane: None,
+            virtual_lane_slot: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn in_lane(mut self, lane: &'a TrackId) -> Self {
+        self.virtual_lane = Some(lane);
+        self.virtual_lane_slot = 0;
+        self
+    }
+
+    #[must_use]
+    pub const fn in_lane_slot(mut self, lane: &'a TrackId, slot: u8) -> Self {
+        self.virtual_lane = Some(lane);
+        self.virtual_lane_slot = slot;
+        self
+    }
+
+    #[must_use]
+    pub const fn from_stream(mut self, stream_index: u32) -> Self {
+        self.stream_index = Some(stream_index);
+        self
     }
 }
 
@@ -618,12 +650,17 @@ impl FrameSet {
 /// Returning `Err` lets the renderer draw its deterministic MissingMedia/corrupt placeholder.
 pub trait FrameProvider {
     fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError>;
+
+    /// Optional decoder/cache diagnostics collected on the provider's owner.
+    fn export_stats(&self) -> Option<(crate::CacheStats, crate::DecodeStats)> {
+        None
+    }
 }
 
 /// Errors returned by the media crate.
 #[derive(Debug, Error)]
 pub enum MediaError {
-    #[error("ffprobe failed for {path}: {message}")]
+    #[error("media probe failed for {path}: {message}")]
     Probe { path: String, message: String },
 
     #[error("ffmpeg failed: {0}")]

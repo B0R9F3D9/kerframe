@@ -1487,3 +1487,33 @@ fn native_video_decode_uses_zero_copy_owned_av_frame_and_multi_offset_request() 
     ));
     Ok(())
 }
+
+#[test]
+fn explicit_primary_stream_reuses_primary_session_and_frame_cache() -> TestResult {
+    let fixtures = Fixtures::create()?;
+    let asset = probe_asset(&fixtures, "video", &fixtures.video)?;
+    let mut engine = MediaEngine::new().with_hardware_decode(false);
+    let from_default = engine
+        .frames(&FrameRequest::new(&asset, 0))?
+        .into_current(FrameOffsets::current())?;
+    assert_eq!(engine.cache_stats().misses, 1);
+    let from_explicit = engine
+        .frames(&FrameRequest::new(&asset, 0).from_stream(0))?
+        .into_current(FrameOffsets::current())?;
+    assert_eq!(from_default, from_explicit);
+    assert_eq!(engine.cache_stats().hits, 1);
+    assert_eq!(engine.cache_stats().misses, 1);
+
+    let mut reverse = MediaEngine::new().with_hardware_decode(false);
+    let explicit_first = reverse
+        .frames(&FrameRequest::new(&asset, 0).from_stream(0))?
+        .into_current(FrameOffsets::current())?;
+    assert_eq!(reverse.cache_stats().misses, 1);
+    let default_after = reverse
+        .frames(&FrameRequest::new(&asset, 0))?
+        .into_current(FrameOffsets::current())?;
+    assert_eq!(explicit_first, default_after);
+    assert_eq!(reverse.cache_stats().hits, 1);
+    assert_eq!(reverse.cache_stats().misses, 1);
+    Ok(())
+}

@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 
 mod audio_source;
+mod export_audio;
+
+pub use export_audio::start_export_audio;
 #[cfg(feature = "playback")]
 mod stream_source;
 

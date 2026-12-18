@@ -294,6 +294,17 @@ impl Drop for CodecProbeTask {
     }
 }
 
+/// Synchronously installs a valid warm cache snapshot before planning an
+/// encoder. Native worker launches still happen asynchronously.
+pub fn preload_codec_cache(identity: &CodecProbeIdentity, cache_path: &Path) -> bool {
+    let Some(report) = read_cache(cache_path, identity) else {
+        return false;
+    };
+    install_encoder_snapshot(&report.encoders);
+    install_decoder_snapshot(&report.decoders);
+    true
+}
+
 /// Call after the application's adapter/window is known. Cache reads and
 /// native child launches all occur off the caller's thread.
 pub fn spawn_codec_probe(
@@ -601,6 +612,28 @@ mod tests {
         assert!(decoder_was_rejected("test-rejected-decoder"));
         install_decoder_snapshot(&[]);
         assert!(!decoder_was_rejected("test-rejected-decoder"));
+    }
+
+    #[test]
+    fn preload_installs_warm_cache_for_detect_encoders() -> Result<(), std::io::Error> {
+        let work = tempfile::tempdir()?;
+        let cache = work.path().join("encoder_cache.json");
+        let identity = CodecProbeIdentity::new("0.1.0", "gpu", "preload-driver");
+        let mut report = valid_report();
+        report.encoders[0].available = true;
+        report.encoders[0].reason = None;
+        write_cache(&cache, identity.clone(), &report)?;
+        assert!(super::preload_codec_cache(&identity, &cache));
+        let detected = crate::encoders::detect_encoders();
+        assert_eq!(detected[0].id, report.encoders[0].id);
+        assert!(detected[0].available);
+        let other = CodecProbeIdentity {
+            gpu_driver_version: "different".to_owned(),
+            ..identity
+        };
+        let missing = work.path().join("missing.json");
+        assert!(!super::preload_codec_cache(&other, &missing));
+        Ok(())
     }
 
     #[cfg(unix)]

@@ -52,7 +52,9 @@ mod frame_convert;
 mod frame_limits;
 mod frame_owner;
 mod hwaccel;
+mod media_encoder;
 mod native_codec;
+mod packet_spool;
 mod paths;
 mod timeline;
 mod util;
@@ -62,7 +64,7 @@ pub use buffer_pool::{BufferPoolStats, ByteBufferPool};
 pub use cache::{CacheStats, FrameCache, FrameCacheConfig, FrameCacheKey};
 pub use codec_probe::{
     CodecProbeIdentity, CodecProbeReport, CodecProbeTask, DecoderProbeInfo, decoder_candidate_ids,
-    detect_decoder_candidate, probe_decoders, spawn_codec_probe,
+    detect_decoder_candidate, preload_codec_cache, probe_decoders, spawn_codec_probe,
 };
 pub use conform::{
     AudioConformCache, AudioPreparation, ConformEncoding, ConformedAudio, prepare_audio,
@@ -78,6 +80,7 @@ pub use encoders::{
     detect_encoders, detect_software_encoders, encoder_candidate_ids, encoder_capabilities,
     ffmpeg_runtime_info, probe_encoder_candidate, probe_encoders, probe_encoders_with_timeout,
 };
+pub use media_encoder::{AudioEncodeSpec, EncodeInputFrame, MediaEncoder, VideoEncodeSpec};
 pub use native_codec::configure_internal_worker_process;
 pub use paths::{
     IMAGE_EXTENSIONS, is_image_path, resolve_asset_file, resolve_asset_file_in,

@@ -195,3 +195,218 @@ fn release_cli_paths_do_not_require_external_ffmpeg_tools() -> TestResult {
     assert_eq!(encoders.len(), 21);
     Ok(())
 }
+
+fn make_tone_project(dir: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    use kerframe_core::{
+        AssetId, CanvasSettings, Clip, ClipId, Project, Track, TrackId, TrackKind,
+    };
+    let size = 48_000u32 * 2;
+    let wav = dir.join("sine.wav");
+    let mut file = std::fs::File::create(&wav)?;
+    file.write_all(b"RIFF")?;
+    file.write_all(&(36 + size).to_le_bytes())?;
+    file.write_all(b"WAVEfmt ")?;
+    file.write_all(&16u32.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
+    file.write_all(&48_000u32.to_le_bytes())?;
+    file.write_all(&96_000u32.to_le_bytes())?;
+    file.write_all(&2u16.to_le_bytes())?;
+    file.write_all(&16u16.to_le_bytes())?;
+    file.write_all(b"data")?;
+    file.write_all(&size.to_le_bytes())?;
+    for frame in 0..48_000 {
+        let sample = (std::f32::consts::TAU * 440.0 * frame as f32 / 48_000.0).sin();
+        file.write_all(&((sample * 900.0).round() as i16).to_le_bytes())?;
+    }
+    drop(file);
+    let probe = kerframe_media::probe_file(&wav)?;
+    let id = AssetId::from("tone");
+    let asset = kerframe_media::asset_from_probe(id.clone(), &wav, dir, &probe);
+    let mut project = Project::new(CanvasSettings {
+        width: 80,
+        height: 64,
+        sample_rate: 44_100,
+        ..CanvasSettings::default()
+    });
+    project.insert_asset(asset);
+    let mut track = Track::new(TrackId::from("audio"), TrackKind::Audio, "Tone");
+    track.push_clip(Clip::new_media(ClipId::from("clip"), id, 0, 0, 1_000_000));
+    project.push_track(track);
+    let path = dir.join("tone.kerframe.json");
+    kerframe_core::save_project_atomic(&project, &path)?;
+    Ok(path)
+}
+
+#[test]
+fn export_muxes_aac_and_opus_without_an_external_ffmpeg_and_normalizes_range() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let project = make_tone_project(dir.path())?;
+    let found = kerframe_media::detect_software_encoders()
+        .into_iter()
+        .find(|candidate| candidate.available && candidate.codec == "h264")
+        .ok_or("no linked CPU H.264 encoder")?;
+    for (name, codec) in [("selected.mp4", "aac"), ("selected.mkv", "opus")] {
+        let out = dir.path().join(name);
+        let mut command = worker(dir.path());
+        command.arg("render").arg(&project).arg(&out).args([
+            "--encoder",
+            &found.id,
+            "--bitrate",
+            "1200",
+            "--preset",
+            "ultrafast",
+            "--include-audio",
+            "--audio-codec",
+            codec,
+            "--in-us",
+            "50000",
+            "--out-us",
+            "790000",
+        ]);
+        if codec == "opus" {
+            command.arg("--no-normalization");
+        }
+        let status = command.output()?;
+        assert!(
+            status.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let probe = kerframe_media::probe_file(&out)?;
+        let track = probe
+            .metadata
+            .audio_streams
+            .first()
+            .ok_or("missing muxed audio")?;
+        assert_eq!(track.codec, codec);
+        assert_eq!(track.channels, 2);
+        assert_eq!(
+            track.sample_rate,
+            if codec == "opus" { 48_000 } else { 44_100 }
+        );
+        assert!((720_000..820_000).contains(&probe.metadata.duration_us));
+        let asset = kerframe_media::asset_from_probe(
+            kerframe_core::AssetId::from("muxed"),
+            &out,
+            dir.path(),
+            &probe,
+        );
+        let pcm = kerframe_media::decode_audio_chunk(&asset, track.stream_index, 0, 730_000)?;
+        let mut meter = kerframe_audio::LoudnessMeter::new(track.sample_rate)?;
+        meter.push(
+            pcm.channel(0).ok_or("left")?,
+            pcm.channel(1).ok_or("right")?,
+        )?;
+        let lufs = meter
+            .reading()?
+            .integrated_lufs
+            .ok_or("no output loudness")?;
+        if codec == "aac" {
+            assert!(
+                (lufs + 14.0).abs() < 1.0,
+                "normalized AAC output was {lufs} LUFS"
+            );
+            let bytes = std::fs::read(&out)?;
+            let moov = bytes
+                .windows(4)
+                .position(|w| w == b"moov")
+                .ok_or("missing moov")?;
+            let mdat = bytes
+                .windows(4)
+                .position(|w| w == b"mdat")
+                .ok_or("missing mdat")?;
+            assert!(moov < mdat, "MP4 is not faststart");
+        } else {
+            assert!(
+                lufs < -26.0,
+                "Opus was unexpectedly normalized: {lufs} LUFS"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn make_empty_project(dir: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    use kerframe_core::{CanvasSettings, Project};
+    let project = Project::new(CanvasSettings {
+        width: 64,
+        height: 64,
+        sample_rate: 48_000,
+        ..CanvasSettings::default()
+    });
+    let path = dir.join("empty.kerframe.json");
+    kerframe_core::save_project_atomic(&project, &path)?;
+    Ok(path)
+}
+
+#[test]
+fn render_cli_validates_audio_options_before_starting_and_handles_empty_project() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let tone = make_tone_project(root.path())?;
+    let found = kerframe_media::detect_software_encoders()
+        .into_iter()
+        .find(|candidate| candidate.available && candidate.codec == "h264")
+        .ok_or("no linked CPU H.264 encoder")?;
+    for (flag, value) in [("--crf", "NaN"), ("--bitrate", "0")] {
+        let out = root.path().join(format!("invalid-{flag}.mp4"));
+        let output = worker(root.path())
+            .arg("render")
+            .arg(&tone)
+            .arg(&out)
+            .args(["--encoder", &found.id, "--include-audio", flag, value])
+            .output()?;
+        assert!(!output.status.success(), "{flag} {value} must fail");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("invalid export options"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!out.exists());
+    }
+
+    let out = root.path().join("override.mp4");
+    let output = worker(root.path())
+        .arg("render")
+        .arg(&tone)
+        .arg(&out)
+        .args([
+            "--encoder",
+            &found.id,
+            "--bitrate",
+            "1200",
+            "--encoder-option",
+            "g=30",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "encoder option override failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(out.exists());
+
+    let empty = make_empty_project(root.path())?;
+    let out = root.path().join("empty.mp4");
+    let output = worker(root.path())
+        .arg("render")
+        .arg(&empty)
+        .arg(&out)
+        .args([
+            "--encoder",
+            &found.id,
+            "--bitrate",
+            "1200",
+            "--preset",
+            "ultrafast",
+            "--include-audio",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "empty project with audio failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(out.exists());
+    Ok(())
+}

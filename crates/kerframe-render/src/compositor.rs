@@ -131,7 +131,7 @@ pub enum BenchOutputFormat {
 }
 
 /// Per-stage measured wall-clock durations for a single benchmarked frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BenchFrameTimings {
     /// CPU/decoder acquisition time inside [`FrameProvider::frames`].
     pub decode: Duration,
@@ -141,6 +141,8 @@ pub struct BenchFrameTimings {
     pub output: Duration,
     /// Output byte payload size read back on host.
     pub byte_len: usize,
+    /// Dense bytes read back for the frame (in the requested bench format).
+    pub data: Vec<u8>,
 }
 
 /// Rendered output converted into its public frame container.
@@ -639,12 +641,13 @@ impl Compositor {
             )?;
             let out_sub = queue.submit(Some(out_encoder.finish()));
             pending.arm(out_sub);
-            let byte_len = pending.finish_with(
+            let data = pending.finish_with(
                 device,
                 &self.gpu.staging_pool,
                 &self.output_cache,
-                |bytes| Ok(bytes.len()),
+                |bytes| Ok(bytes.to_vec()),
             )?;
+            let byte_len = data.len();
             let output = output_started.elapsed();
 
             Ok(BenchFrameTimings {
@@ -652,6 +655,7 @@ impl Compositor {
                 composite,
                 output,
                 byte_len,
+                data,
             })
         })
     }
@@ -673,6 +677,34 @@ impl Compositor {
         height: u32,
         format: OutputFormat,
     ) -> Result<PendingFrame, RenderError> {
+        self.submit_scene_timed(device, queue, project, width, height, format, |limit| {
+            prepare_scene(project, time_us, provider, width, height, limit)
+        })
+    }
+
+    pub(crate) fn submit_prepared_timed(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        scene: PreparedScene,
+        width: u32,
+        height: u32,
+        format: OutputFormat,
+    ) -> Result<PendingFrame, RenderError> {
+        self.submit_scene_timed(device, queue, project, width, height, format, |_| scene)
+    }
+
+    fn submit_scene_timed(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        width: u32,
+        height: u32,
+        format: OutputFormat,
+        build: impl FnOnce(u32) -> PreparedScene,
+    ) -> Result<PendingFrame, RenderError> {
         match format {
             OutputFormat::Rgba8 => validate_dimensions(width, height)?,
             OutputFormat::Nv12
@@ -687,14 +719,7 @@ impl Compositor {
             let PreparedScene {
                 layers,
                 decode_time,
-            } = prepare_scene(
-                project,
-                time_us,
-                provider,
-                width,
-                height,
-                limits.max_texture_dimension_2d,
-            );
+            } = build(limits.max_texture_dimension_2d);
             let composite_started = Instant::now();
             let mut keep = KeepAlive::default();
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

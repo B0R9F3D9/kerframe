@@ -38,7 +38,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use kerframe_core::{
-    Asset, AssetId, AssetKind, AssetMetadata, ColorMetadata, EncoderInfo, Rational, TimeUs,
+    Asset, AssetId, AssetKind, AssetMetadata, ColorMetadata, EncoderInfo, Rational, TimeUs, TrackId,
 };
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters};
 use rsmpeg::avformat::{AVFormatContextInput, AVStreamRef};
@@ -74,6 +74,14 @@ const MAX_SOURCE_STAMPS: usize = 256;
 const MAX_SEQUENCE_LISTINGS: usize = 64;
 /// Bound on per-frame sequence fingerprints.
 const MAX_SEQUENCE_FRAME_STAMPS: usize = 4096;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VideoSessionKey {
+    asset: AssetId,
+    stream_index: u32,
+    lane: Option<TrackId>,
+    lane_slot: u8,
+}
 
 struct SessionEntry {
     session: VideoSession,
@@ -171,7 +179,8 @@ struct SequenceResolution {
 pub struct MediaEngine {
     cache: FrameCache,
     buffer_pool: ByteBufferPool,
-    sessions: FxHashMap<AssetId, SessionEntry>,
+    sessions: FxHashMap<VideoSessionKey, SessionEntry>,
+    primary_streams: FxHashMap<AssetId, u32>,
     allow_hw: bool,
     project_dir: Option<PathBuf>,
     peaks_cache_dir: Option<PathBuf>,
@@ -201,6 +210,7 @@ impl MediaEngine {
             cache: FrameCache::new(config),
             buffer_pool: ByteBufferPool::default(),
             sessions: FxHashMap::default(),
+            primary_streams: FxHashMap::default(),
             allow_hw: true,
             project_dir: None,
             peaks_cache_dir: None,
@@ -369,6 +379,17 @@ impl MediaEngine {
         asset: &Asset,
         source_time_us: TimeUs,
     ) -> Result<VideoFrame, MediaError> {
+        self.decode_frame_for(asset, source_time_us, None, None, 0)
+    }
+
+    fn decode_frame_for(
+        &mut self,
+        asset: &Asset,
+        source_time_us: TimeUs,
+        stream_index: Option<u32>,
+        lane: Option<&TrackId>,
+        lane_slot: u8,
+    ) -> Result<VideoFrame, MediaError> {
         ensure_online(asset)?;
         if matches!(asset.kind, AssetKind::Audio | AssetKind::Lut) {
             return Err(MediaError::Unsupported(format!(
@@ -385,7 +406,8 @@ impl MediaEngine {
                     .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
                 if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint)) {
                     self.cache.remove_asset(&asset.id);
-                    self.sessions.remove(&asset.id);
+                    self.sessions.retain(|key, _| key.asset != asset.id);
+                    self.primary_streams.remove(&asset.id);
                 }
                 let key: FrameCacheKey = (asset.id.clone(), 0);
                 if let Some(frame) = self.cache.get(&key) {
@@ -402,14 +424,30 @@ impl MediaEngine {
                     .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
                 if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint.clone())) {
                     self.cache.remove_asset(&asset.id);
-                    self.sessions.remove(&asset.id);
+                    self.sessions.retain(|key, _| key.asset != asset.id);
+                    self.primary_streams.remove(&asset.id);
                 }
                 let key: FrameCacheKey = (asset.id.clone(), clamped);
-                if let Some(frame) = self.cache.get(&key) {
+                let cache_eligible = match stream_index {
+                    None => true,
+                    Some(index) => self.primary_streams.get(&asset.id).copied() == Some(index),
+                };
+                if cache_eligible && let Some(frame) = self.cache.get(&key) {
                     return Ok(frame);
                 }
-                let frame = self.decode_video_frame(asset, &path, &fingerprint, clamped)?;
-                self.cache.insert(key, frame.clone());
+                let (frame, is_primary, from_cache) = self.decode_video_frame(
+                    asset,
+                    &path,
+                    &fingerprint,
+                    clamped,
+                    stream_index,
+                    lane,
+                    lane_slot,
+                )?;
+                // Frame cache is shared among lanes of the primary stream only.
+                if is_primary && !from_cache {
+                    self.cache.insert(key, frame.clone());
+                }
                 Ok(frame)
             }
             AssetKind::ImageSequence => self.decode_sequence_frame(asset, clamped),
@@ -435,7 +473,8 @@ impl MediaEngine {
         };
         if self.update_source_stamp(&asset.id, stamp) {
             self.cache.remove_asset(&asset.id);
-            self.sessions.remove(&asset.id);
+            self.sessions.retain(|key, _| key.asset != asset.id);
+            self.primary_streams.remove(&asset.id);
             self.sequence_frame_stamps
                 .retain(|(asset_id, _), _| asset_id != &asset.id);
         }
@@ -664,29 +703,78 @@ impl MediaEngine {
         path: &Path,
         fingerprint: &SourceFingerprint,
         source_time_us: TimeUs,
-    ) -> Result<VideoFrame, MediaError> {
+        requested_stream: Option<u32>,
+        lane: Option<&TrackId>,
+        lane_slot: u8,
+    ) -> Result<(VideoFrame, bool, bool), MediaError> {
         let fps_fallback_us = frame_period_us(asset.metadata.fps);
         let mut excluded: Vec<&'static str> = Vec::new();
         loop {
-            let needs_open = self.sessions.get(&asset.id).is_none_or(|entry| {
-                entry.session.path != path || entry.session.fingerprint != *fingerprint
+            let existing_key = self.sessions.iter().find_map(|(key, entry)| {
+                if key.asset != asset.id
+                    || key.lane.as_ref() != lane
+                    || key.lane_slot != lane_slot
+                    || entry.session.path != path
+                    || entry.session.fingerprint != *fingerprint
+                {
+                    return None;
+                }
+                let matches = match requested_stream {
+                    Some(index) => u32::try_from(entry.session.stream_index).ok() == Some(index),
+                    None => entry.session.stream_index == entry.session.primary_stream_index,
+                };
+                matches.then(|| key.clone())
             });
-            if needs_open {
-                let session = VideoSession::open(
-                    path,
-                    fingerprint.clone(),
-                    self.allow_hw,
-                    asset.metadata.has_alpha,
-                    &mut self.hw_devices,
-                    &excluded,
-                )?;
+            let key = match existing_key {
+                Some(key) => key,
+                None => {
+                    let session = VideoSession::open(
+                        path,
+                        fingerprint.clone(),
+                        requested_stream,
+                        self.allow_hw,
+                        asset.metadata.has_alpha,
+                        &mut self.hw_devices,
+                        &excluded,
+                    )?;
+                    let stream_index = u32::try_from(session.stream_index).map_err(|_| {
+                        MediaError::Decode("video stream index is negative".to_owned())
+                    })?;
+                    let key = VideoSessionKey {
+                        asset: asset.id.clone(),
+                        stream_index,
+                        lane: lane.cloned(),
+                        lane_slot,
+                    };
+                    let clock = self.next_clock();
+                    self.insert_session(key.clone(), session, clock);
+                    key
+                }
+            };
+            let primary_stream = self
+                .sessions
+                .get(&key)
+                .and_then(|entry| u32::try_from(entry.session.primary_stream_index).ok());
+            if let Some(primary) = primary_stream {
+                self.primary_streams.insert(asset.id.clone(), primary);
+            }
+            let is_primary = self.sessions.get(&key).is_some_and(|entry| {
+                entry.session.stream_index == entry.session.primary_stream_index
+            });
+            if requested_stream.is_some()
+                && is_primary
+                && let Some(frame) = self.cache.get(&(asset.id.clone(), source_time_us))
+            {
                 let clock = self.next_clock();
-                self.insert_session(asset.id.clone(), session, clock);
+                if let Some(entry) = self.sessions.get_mut(&key) {
+                    entry.last_used = clock;
+                }
+                return Ok((frame, true, true));
             }
             let clock = self.next_clock();
             let mut stats = self.stats.get();
             let buffer_pool = &self.buffer_pool;
-            let (hw_name, attempt) = match self.sessions.get_mut(&asset.id) {
+            let (hw_name, attempt) = match self.sessions.get_mut(&key) {
                 Some(entry) => {
                     entry.last_used = clock;
                     let hw_name = entry.session.hw_name();
@@ -708,7 +796,7 @@ impl MediaEngine {
             };
             self.stats.set(stats);
             match attempt {
-                Ok(frame) => return Ok(frame),
+                Ok(frame) => return Ok((frame, is_primary, false)),
                 Err(err) => {
                     let Some(hw_name) = hw_name else {
                         return Err(err);
@@ -719,7 +807,7 @@ impl MediaEngine {
                         error = %err,
                         "hardware video decode failed; trying next hardware candidate before CPU fallback"
                     );
-                    self.sessions.remove(&asset.id);
+                    self.sessions.remove(&key);
                     if !excluded.contains(&hw_name) {
                         excluded.push(hw_name);
                     } else {
@@ -735,8 +823,8 @@ impl MediaEngine {
         self.clock
     }
 
-    fn insert_session(&mut self, asset_id: AssetId, session: VideoSession, clock: u64) {
-        if !self.sessions.contains_key(&asset_id)
+    fn insert_session(&mut self, key: VideoSessionKey, session: VideoSession, clock: u64) {
+        if !self.sessions.contains_key(&key)
             && self.sessions.len() >= MAX_OPEN_SESSIONS
             && let Some(oldest) = self
                 .sessions
@@ -747,7 +835,7 @@ impl MediaEngine {
             self.sessions.remove(&oldest);
         }
         self.sessions.insert(
-            asset_id,
+            key,
             SessionEntry {
                 session,
                 last_used: clock,
@@ -757,15 +845,23 @@ impl MediaEngine {
 }
 
 impl FrameProvider for MediaEngine {
+    fn export_stats(&self) -> Option<(CacheStats, DecodeStats)> {
+        Some((self.cache_stats(), self.decode_stats()))
+    }
+
     fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
         let offsets = request.offsets.as_slice();
         if offsets.is_empty() {
             return Ok(FrameSet { frames: Vec::new() });
         }
         if offsets == [0] {
-            return Ok(FrameSet::single(
-                self.decode_frame_at(request.asset, request.target_pts_us.max(0))?,
-            ));
+            return Ok(FrameSet::single(self.decode_frame_for(
+                request.asset,
+                request.target_pts_us.max(0),
+                request.stream_index,
+                request.virtual_lane,
+                request.virtual_lane_slot,
+            )?));
         }
         let len = offsets.len();
         if len > MAX_FRAME_OFFSETS {
@@ -796,7 +892,13 @@ impl FrameProvider for MediaEngine {
             let decoded = match &prev {
                 Some((prev_pts, prev_frame)) if *prev_pts == target_pts_us => prev_frame.clone(),
                 _ => {
-                    let frame = self.decode_frame_at(request.asset, target_pts_us)?;
+                    let frame = self.decode_frame_for(
+                        request.asset,
+                        target_pts_us,
+                        request.stream_index,
+                        request.virtual_lane,
+                        request.virtual_lane_slot,
+                    )?;
                     prev = Some((target_pts_us, frame.clone()));
                     frame
                 }
@@ -839,6 +941,7 @@ struct VideoSession {
     format: AVFormatContextInput,
     decoder: AVCodecContext,
     stream_index: i32,
+    primary_stream_index: i32,
     time_base: AVRational,
     base_us: TimeUs,
     base_stream_ts: i64,
@@ -859,6 +962,7 @@ impl VideoSession {
     fn open(
         path: &Path,
         fingerprint: SourceFingerprint,
+        requested_stream: Option<u32>,
         allow_hw: bool,
         has_alpha: bool,
         hw_devices: &mut HwDeviceCache,
@@ -866,9 +970,28 @@ impl VideoSession {
     ) -> Result<Self, MediaError> {
         let format = open_media_input(path)?;
         let format_start_time = format.start_time;
-        let (stream_index, time_base, codec_id, codecpar, base_us, base_ts, seek_start_ts) = {
+        let (
+            stream_index,
+            primary_stream_index,
+            time_base,
+            codec_id,
+            codecpar,
+            base_us,
+            base_ts,
+            seek_start_ts,
+        ) = {
             let streams = format.streams();
-            let Some(stream) = select_video_stream(streams) else {
+            let primary_stream_index = select_video_stream(streams)
+                .map(|stream| stream.index)
+                .unwrap_or(-1);
+            let picked = match requested_stream {
+                Some(index) => streams.iter().find(|stream| {
+                    u32::try_from(stream.index).ok() == Some(index)
+                        && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO
+                }),
+                None => select_video_stream(streams),
+            };
+            let Some(stream) = picked else {
                 return Err(MediaError::Decode(format!(
                     "{} has no video stream",
                     path.display()
@@ -892,6 +1015,7 @@ impl VideoSession {
             let codecpar: AVCodecParameters = (*stream.codecpar()).clone();
             (
                 stream.index,
+                primary_stream_index,
                 time_base,
                 codecpar.codec_id,
                 codecpar,
@@ -916,6 +1040,7 @@ impl VideoSession {
             format,
             decoder: opened.context,
             stream_index,
+            primary_stream_index,
             time_base,
             base_us,
             base_stream_ts: base_ts,

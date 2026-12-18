@@ -640,12 +640,12 @@ fn export_solid_color_h264_and_10bit_hevc_preserve_yuv_codes_and_color_tags() {
 }
 
 #[test]
-fn export_reports_audio_unsupported_cancel_and_ffmpeg_failures() {
+fn export_reports_missing_audio_cancel_and_invalid_codec_options() {
     let (gpu, compositor) = setup();
     let project = export_project(160, 90, 133_333);
     let dir = TempDir::new("export_errors");
 
-    // --- Audio is unsupported in Phase 1: include_audio=true with None ---
+    // --- Audio config and adapter must agree: include_audio=true with None ---
     {
         let mut provider = export_provider(160, 90);
         let path = dir.join("audio_flag.mp4");
@@ -681,7 +681,7 @@ fn export_reports_audio_unsupported_cancel_and_ffmpeg_failures() {
         );
     }
 
-    // --- Audio is unsupported in Phase 1: Some(Box<dyn AudioSampleSource>) ---
+    // --- Audio config and adapter must agree: Some(Box<dyn AudioSampleSource>) ---
     {
         let mut provider = export_provider(160, 90);
         let path = dir.join("audio_source.mp4");
@@ -776,7 +776,7 @@ fn export_reports_audio_unsupported_cancel_and_ffmpeg_failures() {
         assert!(!missing.exists(), "pre-cancel must not create output");
     }
 
-    // --- ffmpeg failure surfaces stderr tail in RenderError::FfmpegFailed ---
+    // --- invalid options fail without publishing a destination ---
     {
         let mut provider = export_provider(160, 90);
         let path = dir.join("fail.mp4");
@@ -801,11 +801,10 @@ fn export_reports_audio_unsupported_cancel_and_ffmpeg_failures() {
             },
         );
         match result {
-            Err(RenderError::FfmpegFailed { stderr, status }) => {
-                assert!(!status.is_empty());
-                assert!(!stderr.trim().is_empty(), "stderr tail must be captured");
+            Err(RenderError::ExportConfig(message)) => {
+                assert!(message.contains("encoder_options"), "{message}");
             }
-            other => panic!("expected FfmpegFailed, got {other:?}"),
+            other => panic!("expected typed invalid codec arguments, got {other:?}"),
         }
         let Some(last) = statuses.last() else {
             panic!("failure must emit a status");
@@ -1052,4 +1051,283 @@ fn export_range_encoder_options_and_nv12_pipeline_work_end_to_end() {
             .unwrap_or(0);
         assert!(max_code_diff <= 16, "HW P010 max code diff {max_code_diff}");
     }
+}
+
+#[test]
+fn cancel_during_prefetched_export_keeps_existing_destination_intact() {
+    let (gpu, compositor) = setup();
+    let project = export_project(160, 90, 1_000_000);
+    let work = TempDir::new("prefetch_cancel");
+    let path = work.join("already.mp4");
+    let sentinel = b"previous file must survive";
+    std::fs::write(&path, sentinel).expect("sentinel");
+    let (encoder, rate_control) = pick_h264_encoder();
+    let config = ExportConfig {
+        output_path: path.to_string_lossy().into_owned(),
+        encoder: Some(encoder),
+        rate_control,
+        ..ExportConfig::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let options = ExportOptions {
+        cancel: Some(Arc::clone(&cancel)),
+        ..ExportOptions::default()
+    };
+    let called = Arc::new(AtomicBool::new(false));
+    let owner = Arc::clone(&called);
+    let main_thread = std::thread::current().id();
+    let mut last = ExportStage::Idle;
+    let result = kerframe_render::export_video_prefetched(
+        &gpu,
+        &compositor,
+        &project,
+        &config,
+        move || {
+            assert_ne!(std::thread::current().id(), main_thread);
+            owner.store(true, std::sync::atomic::Ordering::Release);
+            export_provider(160, 90)
+        },
+        None,
+        &options,
+        &mut |status| {
+            last = status.stage;
+            if status.stage == ExportStage::Rendering && status.frames_rendered == 2 {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+        },
+    );
+    assert!(
+        matches!(result, Err(RenderError::ExportCancelled)),
+        "{result:?}"
+    );
+    assert!(called.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(last, ExportStage::Cancelled);
+    assert_eq!(std::fs::read(path).expect("existing output"), sentinel);
+}
+
+struct SlowAudio {
+    ready_at: std::time::Instant,
+}
+
+impl AudioSampleSource for SlowAudio {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn is_ready(&mut self) -> Result<bool, RenderError> {
+        Ok(std::time::Instant::now() >= self.ready_at)
+    }
+
+    fn next_samples(&mut self, frames: usize) -> Result<Vec<f32>, RenderError> {
+        Ok(vec![0.0; frames * 2])
+    }
+}
+
+struct NeverReadyAudio;
+
+impl AudioSampleSource for NeverReadyAudio {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn is_ready(&mut self) -> Result<bool, RenderError> {
+        Ok(false)
+    }
+
+    fn next_samples(&mut self, frames: usize) -> Result<Vec<f32>, RenderError> {
+        Ok(vec![0.0; frames * 2])
+    }
+}
+
+struct ReadyFailureAudio;
+
+impl AudioSampleSource for ReadyFailureAudio {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn is_ready(&mut self) -> Result<bool, RenderError> {
+        Err(RenderError::AudioUnsupported("ready failed".to_owned()))
+    }
+
+    fn next_samples(&mut self, frames: usize) -> Result<Vec<f32>, RenderError> {
+        Ok(vec![0.0; frames * 2])
+    }
+}
+
+struct BlockFailureAudio;
+
+impl AudioSampleSource for BlockFailureAudio {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn next_samples(&mut self, _frames: usize) -> Result<Vec<f32>, RenderError> {
+        Err(RenderError::AudioUnsupported("block failed".to_owned()))
+    }
+}
+
+#[test]
+fn slow_audio_pass_spools_video_reports_audio_mix_and_muxes_audio() {
+    require_ffmpeg();
+    let (encoder, rate_control) = pick_h264_encoder();
+    let (gpu, compositor) = setup();
+    let dir = TempDir::new("slow_audio_pass");
+    for (index, (target_lufs, normalized)) in [(Some(-14.0_f32), true), (None, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let project = export_project(160, 90, 333_333);
+        let path = dir.join(&format!("slow_{index}.mp4"));
+        let config = ExportConfig {
+            output_path: path.to_string_lossy().into_owned(),
+            codec: "h264".to_owned(),
+            encoder: Some(encoder.clone()),
+            rate_control: rate_control.clone(),
+            preset: Some("ultrafast".to_owned()),
+            include_audio: true,
+            target_lufs,
+            ..ExportConfig::default()
+        };
+        let mut provider = export_provider(160, 90);
+        let source = SlowAudio {
+            ready_at: std::time::Instant::now() + Duration::from_millis(150),
+        };
+        let mut statuses: Vec<ExportStatus> = Vec::new();
+        let report = export_video(
+            &gpu,
+            &compositor,
+            &project,
+            &config,
+            &mut provider,
+            Some(Box::new(source)),
+            &mut |status| statuses.push(status),
+        )
+        .unwrap_or_else(|error| panic!("slow audio export {normalized} failed: {error}"));
+        assert_eq!(report.frames_rendered, report.total_frames);
+        assert!(
+            statuses
+                .iter()
+                .any(|status| status.bottleneck == Some(kerframe_core::ExportBottleneck::AudioMix)),
+            "AudioMix bottleneck was never reported: {statuses:?}"
+        );
+        if normalized {
+            assert!(statuses.iter().any(|status| status.audio_pass == Some(1)));
+            assert!(statuses.iter().any(|status| status.audio_pass == Some(2)));
+        }
+        assert!(report.timings.audio_total >= Duration::from_millis(80));
+        let probe = kerframe_media::probe_file(&path).expect("probe slow audio output");
+        assert_eq!(probe.kind, AssetKind::Video);
+        assert_eq!(probe.metadata.audio_streams.len(), 1);
+    }
+}
+
+#[test]
+fn audio_source_errors_and_cancel_clean_temp_files() {
+    require_ffmpeg();
+    let (encoder, rate_control) = pick_h264_encoder();
+    let (gpu, compositor) = setup();
+    let dir = TempDir::new("audio_source_errors");
+    let base_config = |name: &str| {
+        let path = dir.join(name);
+        ExportConfig {
+            output_path: path.to_string_lossy().into_owned(),
+            codec: "h264".to_owned(),
+            encoder: Some(encoder.clone()),
+            rate_control: rate_control.clone(),
+            preset: Some("ultrafast".to_owned()),
+            include_audio: true,
+            target_lufs: None,
+            ..ExportConfig::default()
+        }
+    };
+    let failures: [(&str, Box<dyn AudioSampleSource>, &str); 2] = [
+        (
+            "ready_error.mp4",
+            Box::new(ReadyFailureAudio),
+            "ready failed",
+        ),
+        (
+            "block_error.mp4",
+            Box::new(BlockFailureAudio),
+            "block failed",
+        ),
+    ];
+    for (name, source, needle) in failures {
+        let project = export_project(160, 90, 133_333);
+        let config = base_config(name);
+        let mut provider = export_provider(160, 90);
+        let result = export_video(
+            &gpu,
+            &compositor,
+            &project,
+            &config,
+            &mut provider,
+            Some(source),
+            &mut |_| {},
+        );
+        let error = result.expect_err("audio failure must propagate");
+        assert!(error.to_string().contains(needle), "{error}");
+        assert!(!dir.join(name).exists());
+    }
+
+    let project = export_project(160, 90, 333_333);
+    let config = base_config("cancelled.mp4");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let options = ExportOptions {
+        cancel: Some(cancel),
+        ..ExportOptions::default()
+    };
+    let mut provider = export_provider(160, 90);
+    let result = export_video_with_options(
+        &gpu,
+        &compositor,
+        &project,
+        &config,
+        &mut provider,
+        Some(Box::new(NeverReadyAudio)),
+        &options,
+        &mut |_| {},
+    );
+    trigger.join().expect("cancel trigger");
+    assert!(
+        matches!(result, Err(RenderError::ExportCancelled)),
+        "{result:?}"
+    );
+    assert!(!dir.join("cancelled.mp4").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read temp dir")
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            name.to_str()
+                .is_some_and(|name| name.starts_with(".kerframe-export-"))
+                .then(|| entry.path())
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover export temp files: {leftovers:?}"
+    );
 }

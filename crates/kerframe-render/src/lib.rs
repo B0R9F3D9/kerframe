@@ -51,8 +51,7 @@
 //! - [`frames`] — [`RgbaFrame`], [`Nv12Frame`], [`Yuv420p10Frame`] output containers.
 //! - [`export`] — [`export_video`], [`export_video_with_options`], [`plan_export`],
 //!   [`ExportPlan`], [`ExportReport`], [`ExportTimings`], [`ExportOptions`].
-//! - [`AudioSampleSource`] — object-safe PCM contract accepted by export (`None` in Phase 1;
-//!   a provided source returns [`RenderError::AudioUnsupported`]).
+//! - [`AudioSampleSource`] — object-safe timeline PCM contract for native export.
 //! - [`RenderError`] — `thiserror` error enum for every failure path.
 //!
 //! # Coordinate, color and layer semantics
@@ -124,9 +123,8 @@
 //!   output/staging buffer sizes are validated against `device.limits()` before resource
 //!   creation, and render operations run inside a validation error scope returning
 //!   [`RenderError::Validation`] instead of panicking.
-//! - Phase 1 limitations: clip `effects` are ignored, text clips render placeholders, audio
-//!   export is rejected with [`RenderError::AudioUnsupported`], and BT.2020 input matrices fall
-//!   back to BT.709 coefficients.
+//! - Current compositor limitations: clip effects/text are not fully rendered,
+//!   and unsupported color spaces use the renderer's documented fallbacks.
 
 pub mod audio;
 pub mod color;
@@ -148,7 +146,7 @@ pub use device::RenderDevice;
 pub use error::RenderError;
 pub use export::{
     ExportOptions, ExportPlan, ExportReport, ExportTimings, RawVideoFormat, export_video,
-    export_video_with_options, plan_export,
+    export_video_prefetched, export_video_with_options, plan_export,
 };
 pub use frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
 pub use wgpu;

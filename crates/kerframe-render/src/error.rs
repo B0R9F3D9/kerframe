@@ -56,8 +56,8 @@ pub enum RenderError {
     #[error("frame readback failed: {0}")]
     Readback(String),
 
-    /// Audio export was requested but Phase 1 is video-only.
-    #[error("audio export is not supported in Phase 1: {0}")]
+    /// The caller did not provide PCM matching the export settings.
+    #[error("audio export configuration: {0}")]
     AudioUnsupported(String),
 
     /// The [`kerframe_core::ExportConfig`] cannot be satisfied (empty path, odd canvas, ...).
@@ -68,7 +68,11 @@ pub enum RenderError {
     #[error("encoder unavailable: {0}")]
     EncoderUnavailable(String),
 
-    /// Spawning the `ffmpeg` CLI process failed.
+    /// A native codec or container step failed.
+    #[error("native media export failed: {0}")]
+    NativeEncode(#[from] kerframe_media::MediaError),
+
+    /// Spawning the legacy ffmpeg CLI process failed.
     #[error("failed to launch ffmpeg: {0}")]
     FfmpegSpawn(String),
 

@@ -10,16 +10,16 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kerframe_core::{
-    ArcSwapOption, ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, ProjectSnapshot,
-    RateControl,
+    ArcSwapOption, AudioCodec, EncoderSpeed, ExportConfig, ExportPixelFormat, ExportStage,
+    ExportStatus, ProjectSnapshot, RateControl,
 };
 use kerframe_media::{
     CodecProbeIdentity, CodecProbeTask, INTERNAL_WORKER_JSON_PREFIX, MediaEngine,
     configure_internal_worker_process, decoder_candidate_ids, detect_decoder_candidate,
     detect_encoder_candidate, detect_encoder_candidate_with_device, detect_encoders,
-    encoder_candidate_ids, probe_file, probe_file_isolated, spawn_codec_probe,
+    encoder_candidate_ids, preload_codec_cache, probe_file, probe_file_isolated, spawn_codec_probe,
 };
-use kerframe_render::{Compositor, RenderDevice, export_video};
+use kerframe_render::{Compositor, ExportOptions, RenderDevice, export_video_prefetched};
 use mimalloc::MiMalloc;
 
 #[global_allocator]
@@ -53,7 +53,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Render a `.kerframe.json` project to a video file through the GPU compositor and ffmpeg
+    /// Render a `.kerframe.json` project to a video file through the GPU compositor and native FFmpeg libraries
     Render(RenderArgs),
     /// Probe a media file, image sequence or directory with native FFmpeg libraries and print JSON metadata
     Probe(ProbeArgs),
@@ -69,7 +69,7 @@ enum Command {
 struct RenderArgs {
     /// Path to the `.kerframe.json` project file
     project: PathBuf,
-    /// Destination video file passed to ffmpeg
+    /// Destination video file
     output: PathBuf,
     /// Target codec family: h264, hevc or av1 (default h264; inferred from --encoder when omitted)
     #[arg(long)]
@@ -89,12 +89,59 @@ struct RenderArgs {
     /// Target output pixel format (yuv420p, yuv420p10le, nv12, or p010le)
     #[arg(long, value_enum, default_value_t = PixelFormatArg::Yuv420p)]
     pixel_format: PixelFormatArg,
-    /// Extra argument appended to the ffmpeg command line (repeatable)
+    /// Legacy codec option/value pair; prefer --encoder-option
     #[arg(long = "ffmpeg-arg", allow_hyphen_values = true)]
     extra_ffmpeg_args: Vec<String>,
+    /// Native FFmpeg codec option written as KEY=VALUE (repeatable)
+    #[arg(long = "encoder-option", value_name = "KEY=VALUE")]
+    encoder_options: Vec<String>,
+    /// Include timeline audio
+    #[arg(long)]
+    include_audio: bool,
+    /// Override the default audio codec for the selected container
+    #[arg(long, value_enum, requires = "include_audio")]
+    audio_codec: Option<AudioCodecArg>,
+    /// Target audio bitrate in kbps
+    #[arg(long, requires = "include_audio")]
+    audio_bitrate: Option<u32>,
+    /// Enable two-pass normalization at the given LUFS target (default -14)
+    #[arg(
+        long,
+        requires = "include_audio",
+        conflicts_with = "no_normalization",
+        allow_hyphen_values = true
+    )]
+    target_lufs: Option<f32>,
+    /// Export without two-pass loudness normalization
+    #[arg(long, requires = "include_audio")]
+    no_normalization: bool,
+    /// Start of the selected half-open timeline range, in microseconds
+    #[arg(long, requires = "out_us")]
+    in_us: Option<i64>,
+    /// End of the selected half-open timeline range, in microseconds
+    #[arg(long, requires = "in_us")]
+    out_us: Option<i64>,
+    /// Hardware encoder speed profile (fast or quality)
+    #[arg(long, value_enum)]
+    encoder_speed: Option<EncoderSpeedArg>,
     /// Disable hardware-accelerated video decoding and force CPU decode
     #[arg(long)]
     no_hardware_decode: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EncoderSpeedArg {
+    Fast,
+    Quality,
+}
+
+impl From<EncoderSpeedArg> for EncoderSpeed {
+    fn from(value: EncoderSpeedArg) -> Self {
+        match value {
+            EncoderSpeedArg::Fast => Self::Fast,
+            EncoderSpeedArg::Quality => Self::Quality,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -112,6 +159,21 @@ impl From<PixelFormatArg> for ExportPixelFormat {
             PixelFormatArg::P010le => Self::P010le,
             PixelFormatArg::Yuv420p => Self::Yuv420p,
             PixelFormatArg::Yuv420p10le => Self::Yuv420p10le,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum AudioCodecArg {
+    Aac,
+    Opus,
+}
+
+impl From<AudioCodecArg> for AudioCodec {
+    fn from(value: AudioCodecArg) -> Self {
+        match value {
+            AudioCodecArg::Aac => Self::Aac,
+            AudioCodecArg::Opus => Self::Opus,
         }
     }
 }
@@ -274,7 +336,10 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
     let project_dir = project_dir_for(&args.project);
     let gpu = RenderDevice::new_headless().context("failed to create headless wgpu device")?;
     diagnostics::log_startup_banner(&diagnostics::collect_startup_banner(false, Some(&gpu)));
-    let codec_probe = begin_codec_probe(&gpu).ok();
+    let (mut codec_probe, cache_warm) = match begin_codec_probe(&gpu) {
+        Ok((task, warm)) => (Some(task), warm),
+        Err(_) => (None, false),
+    };
 
     let codec = resolve_codec(args.codec, args.encoder.as_deref());
     let mut config = ExportConfig {
@@ -283,8 +348,28 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
         encoder: args.encoder,
         pixel_format: args.pixel_format.into(),
         extra_ffmpeg_args: args.extra_ffmpeg_args,
+        include_audio: args.include_audio,
+        audio_codec: args.audio_codec.map(Into::into),
+        audio_bitrate_kbps: args.audio_bitrate,
+        range: args.in_us.zip(args.out_us),
+        encoder_speed: args.encoder_speed.map(Into::into).unwrap_or_default(),
+        encoder_options: args
+            .encoder_options
+            .iter()
+            .map(|option| {
+                let (key, value) = option
+                    .split_once('=')
+                    .context("--encoder-option expects KEY=VALUE")?;
+                Ok((key.to_owned(), value.to_owned()))
+            })
+            .collect::<Result<_>>()?,
         ..ExportConfig::default()
     };
+    if args.no_normalization {
+        config.target_lufs = None;
+    } else if let Some(target) = args.target_lufs {
+        config.target_lufs = Some(target);
+    }
     if let Some(crf) = args.crf {
         config.rate_control = RateControl::Crf { value: crf };
     } else if let Some(bitrate_kbps) = args.bitrate {
@@ -296,6 +381,22 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
     if let Some(preset) = args.preset {
         config.preset = Some(preset);
     }
+    config.validate().context("invalid export options")?;
+    let export_options = ExportOptions::default();
+    let audio = kerframe_cli::start_export_audio(
+        &project,
+        project_dir.clone(),
+        &config,
+        export_options.cancel.clone(),
+    )?;
+    if config.encoder.is_none()
+        && !cache_warm
+        && let Some(probe) = codec_probe.take()
+    {
+        // Auto-selection requires the isolated probe snapshot on a cold cache;
+        // never fall back to in-process encoder probing from the render path.
+        let _ = probe.recv();
+    }
 
     tracing::info!(
         adapter = %gpu.info.name,
@@ -306,9 +407,12 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
         "initialized headless GPU device"
     );
     let compositor = Compositor::new(&gpu.device).context("failed to initialize GPU compositor")?;
-    let mut engine = MediaEngine::new()
-        .with_project_dir(project_dir)
-        .with_hardware_decode(!args.no_hardware_decode);
+    let allow_hw = !args.no_hardware_decode;
+    let provider = move || {
+        MediaEngine::new()
+            .with_project_dir(project_dir)
+            .with_hardware_decode(allow_hw)
+    };
 
     let mut last_logged_stage = ExportStage::Idle;
     let mut next_log_percent = 10_u32;
@@ -342,13 +446,14 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
         }
     };
 
-    let export_result = export_video(
+    let export_result = export_video_prefetched(
         &gpu,
         &compositor,
         &project,
         &config,
-        &mut engine,
-        None,
+        provider,
+        audio,
+        &export_options,
         &mut on_status,
     );
     compositor.clear_output_buffer_pool();
@@ -364,8 +469,7 @@ fn run_render(args: RenderArgs, recovery_snapshot: &ArcSwapOption<ProjectSnapsho
             "native codec probe complete"
         );
     }
-    let cache = engine.cache_stats();
-    let decode = engine.decode_stats();
+    let (cache, decode) = report.source_stats.unwrap_or_default();
 
     println!(
         "Rendered {} frames ({}x{} @ {}) -> {} using {} in {:.2}s ({:.2} fps; bottleneck {:?}; cache hits {}/{}, decoded {} frames, {} seeks)",
@@ -402,7 +506,7 @@ fn run_encoders(args: &EncodersArgs) -> Result<()> {
     let encoders = RenderDevice::new_headless()
         .ok()
         .and_then(|gpu| begin_codec_probe(&gpu).ok())
-        .and_then(|receiver| receiver.recv().ok())
+        .and_then(|(task, _)| task.recv().ok())
         .map_or_else(detect_encoders, |report| report.encoders);
     if args.json {
         let json =
@@ -462,7 +566,7 @@ fn resolve_codec(codec: Option<String>, encoder: Option<&str>) -> String {
     "h264".to_owned()
 }
 
-fn begin_codec_probe(gpu: &RenderDevice) -> std::io::Result<CodecProbeTask> {
+fn begin_codec_probe(gpu: &RenderDevice) -> std::io::Result<(CodecProbeTask, bool)> {
     let identity = CodecProbeIdentity::new(
         format!(
             "{}+{}",
@@ -475,11 +579,10 @@ fn begin_codec_probe(gpu: &RenderDevice) -> std::io::Result<CodecProbeTask> {
         ),
         format!("{}:{}", gpu.info.driver, gpu.info.driver_info),
     );
-    spawn_codec_probe(
-        std::env::current_exe()?,
-        identity,
-        diagnostics::codec_cache_path(),
-    )
+    let cache_path = diagnostics::codec_cache_path();
+    let warm = preload_codec_cache(&identity, &cache_path);
+    let task = spawn_codec_probe(std::env::current_exe()?, identity, cache_path)?;
+    Ok((task, warm))
 }
 
 #[cfg(test)]
@@ -497,6 +600,8 @@ mod tests {
             "-movflags",
             "--ffmpeg-arg",
             "+faststart",
+            "--encoder-speed",
+            "quality",
         ])
         .expect("valid render command line");
         assert!(!cli.is_internal_mode());
@@ -512,6 +617,7 @@ mod tests {
         assert_eq!(args.preset, None);
         assert_eq!(args.pixel_format, PixelFormatArg::Yuv420p);
         assert_eq!(args.extra_ffmpeg_args, ["-movflags", "+faststart"]);
+        assert_eq!(args.encoder_speed, Some(EncoderSpeedArg::Quality));
         assert!(!args.no_hardware_decode);
     }
 

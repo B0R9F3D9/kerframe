@@ -52,8 +52,6 @@
 //! assert!(plan.ffmpeg_args.contains(&"libx264".to_owned()));
 //! ```
 
-use std::process::Command;
-
 use kerframe_core::{
     EncoderSpeed, ExportConfig, ExportPixelFormat, Project, RateControl, Rational, TimeUs,
 };
@@ -302,23 +300,13 @@ pub fn parse_encoder_list(output: &str) -> Vec<String> {
     encoders
 }
 
-/// Lists encoder identifiers reported by the active `ffmpeg` binary.
+/// Lists functional encoders discovered from the linked native libraries.
 pub fn available_encoders() -> Result<Vec<String>, RenderError> {
-    let output = Command::new(FFMPEG_PROGRAM)
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .map_err(|error| {
-            RenderError::EncoderUnavailable(format!(
-                "could not run `{FFMPEG_PROGRAM} -encoders`: {error}"
-            ))
-        })?;
-    if !output.status.success() {
-        return Err(RenderError::EncoderUnavailable(format!(
-            "`{FFMPEG_PROGRAM} -encoders` exited with {}",
-            output.status
-        )));
-    }
-    Ok(parse_encoder_list(&String::from_utf8_lossy(&output.stdout)))
+    Ok(detect_encoders()
+        .into_iter()
+        .filter(|info| info.available)
+        .map(|info| info.id)
+        .collect())
 }
 
 /// Computes the project duration as the maximum `clip.timeline_end()` across all tracks.
@@ -330,6 +318,14 @@ pub fn project_duration_us(project: &Project) -> TimeUs {
         }
     }
     duration
+}
+
+/// Resolves the half-open `[start_us, end_us)` timeline range shared by audio preparation and export.
+pub fn export_range_us(project: &Project, config: &ExportConfig) -> (TimeUs, TimeUs) {
+    match config.range {
+        Some((start_us, end_us)) => (start_us, end_us),
+        None => (0, project_duration_us(project)),
+    }
 }
 
 fn validate_project_and_config(
@@ -392,10 +388,8 @@ pub fn plan_export(project: &Project, config: &ExportConfig) -> Result<ExportPla
     let codec = CodecFamily::parse(&config.codec)?;
     let encoder = select_encoder(project, config, codec)?;
 
-    let (start_us, duration_us) = match config.range {
-        Some((start_us, end_us)) => (start_us, end_us - start_us),
-        None => (0, project_duration_us(project)),
-    };
+    let (start_us, end_us) = export_range_us(project, config);
+    let duration_us = end_us - start_us;
     let canvas = &project.canvas;
     let total_frames_i64 = canvas.fps.frames_ceil(duration_us).max(1);
     let total_frames = u64::try_from(total_frames_i64).unwrap_or(1).max(1);
@@ -649,7 +643,12 @@ pub fn build_ffmpeg_args(
             push_args(&mut args, &["-preset", "p6"]);
         }
         if !has_encoder_option(&config.encoder_options, "multipass") {
-            push_args(&mut args, &["-multipass", "qres"]);
+            let multipass = if matches!(config.rate_control, RateControl::Cqp { .. }) {
+                "disabled"
+            } else {
+                "qres"
+            };
+            push_args(&mut args, &["-multipass", multipass]);
         }
         if !has_encoder_option(&config.encoder_options, "rc-lookahead") {
             push_args(&mut args, &["-rc-lookahead", "24"]);
@@ -691,6 +690,11 @@ pub fn build_ffmpeg_args(
     }
     for (key, value) in &config.encoder_options {
         let trimmed = key.trim();
+        if is_flags_option(trimmed) {
+            return Err(RenderError::ExportConfig(
+                "flags is not a native codec option".to_owned(),
+            ));
+        }
         let flag = if trimmed.starts_with('-') {
             trimmed.to_owned()
         } else {
@@ -702,6 +706,11 @@ pub fn build_ffmpeg_args(
         }
     }
     for extra in &config.extra_ffmpeg_args {
+        if extra.trim().starts_with('-') && is_flags_option(extra) {
+            return Err(RenderError::ExportConfig(
+                "flags is not a native codec option".to_owned(),
+            ));
+        }
         args.push(extra.clone());
     }
     args.push(config.output_path.clone());
@@ -1154,3 +1163,176 @@ fn map_amf_quality(preset: &str) -> Option<&'static str> {
 #[cfg(test)]
 #[path = "args_tests.rs"]
 mod tests;
+
+/// Builds native codec options using the same typed rate control/profile logic
+/// as the legacy diagnostic command representation. No CLI is executed.
+pub(super) fn native_video_spec(
+    plan: &ExportPlan,
+    config: &ExportConfig,
+) -> Result<kerframe_media::VideoEncodeSpec, RenderError> {
+    let codec = CodecFamily::parse(&config.codec)?;
+    let family = encoder_family(&plan.encoder, codec);
+    let mut defaults = Vec::new();
+    append_rate_control(
+        &mut defaults,
+        &config.rate_control,
+        family,
+        plan.width,
+        plan.height,
+        plan.fps.as_f64(),
+    )?;
+    if family == EncoderFamily::Nvenc {
+        let custom = config
+            .preset
+            .as_deref()
+            .filter(|preset| *preset != "medium");
+        let multipass = if matches!(config.rate_control, RateControl::Cqp { .. }) {
+            "disabled"
+        } else {
+            match config.encoder_speed {
+                EncoderSpeed::Fast => "disabled",
+                EncoderSpeed::Quality => "qres",
+            }
+        };
+        let (preset, lookahead, bf) = match config.encoder_speed {
+            EncoderSpeed::Fast => ("p4", "8", "2"),
+            EncoderSpeed::Quality => ("p6", "24", "3"),
+        };
+        push_args(
+            &mut defaults,
+            &[
+                "-preset",
+                preset,
+                "-multipass",
+                multipass,
+                "-rc-lookahead",
+                lookahead,
+                "-bf",
+                bf,
+            ],
+        );
+        if config.encoder_speed == EncoderSpeed::Quality {
+            push_args(&mut defaults, &["-spatial-aq", "1", "-temporal-aq", "1"]);
+        } else {
+            push_args(&mut defaults, &["-spatial-aq", "1"]);
+        }
+        append_preset(&mut defaults, custom, family)?;
+    } else {
+        append_preset(&mut defaults, config.preset.as_deref(), family)?;
+    }
+    if let Some(profile) = validate_profile(
+        config.profile.as_deref(),
+        family,
+        codec,
+        config.pixel_format,
+    )? {
+        defaults.extend(["-profile".to_owned(), profile]);
+    }
+    let mut options = std::collections::BTreeMap::new();
+    let (default_pairs, default_tail) = defaults.as_chunks::<2>();
+    if !default_tail.is_empty() {
+        return Err(RenderError::ExportConfig(
+            "internal encoder defaults must be option/value pairs".to_owned(),
+        ));
+    }
+    for [key, value] in default_pairs {
+        insert_codec_option(&mut options, key, value)?;
+    }
+    for (key, value) in &config.encoder_options {
+        insert_codec_option(&mut options, key, value)?;
+    }
+    // Old saved projects may still use the CLI option vector. Restrict its
+    // interpretation to literal codec key/value pairs; never parse a command.
+    let (legacy, suffix) = config.extra_ffmpeg_args.as_chunks::<2>();
+    if !suffix.is_empty() {
+        return Err(RenderError::ExportConfig(
+            "legacy ffmpeg arguments must be codec option/value pairs; use encoder_options"
+                .to_owned(),
+        ));
+    }
+    for [key, value] in legacy {
+        if !key.starts_with('-') {
+            return Err(RenderError::ExportConfig(
+                "legacy ffmpeg arguments must start with a codec option name".to_owned(),
+            ));
+        }
+        insert_codec_option(&mut options, key, value)?;
+    }
+    let hardware_planes = matches!(
+        family,
+        EncoderFamily::Vaapi
+            | EncoderFamily::Qsv
+            | EncoderFamily::Amf
+            | EncoderFamily::Nvenc
+            | EncoderFamily::VideoToolbox
+    ) || plan.encoder.ends_with("_vulkan");
+    let pixel_format = if hardware_planes {
+        match config.pixel_format {
+            ExportPixelFormat::Yuv420p | ExportPixelFormat::Nv12 => ExportPixelFormat::Nv12,
+            ExportPixelFormat::Yuv420p10le | ExportPixelFormat::P010le => ExportPixelFormat::P010le,
+        }
+    } else {
+        config.pixel_format
+    };
+    Ok(kerframe_media::VideoEncodeSpec {
+        encoder: plan.encoder.clone(),
+        width: plan.width,
+        height: plan.height,
+        fps: plan.fps,
+        pixel_format,
+        expected_frames: plan.total_frames,
+        options,
+    })
+}
+
+fn is_flags_option(key: &str) -> bool {
+    let key = key.trim().trim_start_matches('-').trim_end_matches(":v");
+    key.eq_ignore_ascii_case("flags")
+}
+
+fn insert_codec_option(
+    options: &mut std::collections::BTreeMap<String, String>,
+    key: &str,
+    value: &str,
+) -> Result<(), RenderError> {
+    let key = key.trim().trim_start_matches('-').trim_end_matches(":v");
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return Err(RenderError::ExportConfig(format!(
+            "invalid native codec option name {key:?}"
+        )));
+    }
+    if is_flags_option(key)
+        || matches!(
+            key,
+            "i" | "f"
+                | "vf"
+                | "filter_hw_device"
+                | "init_hw_device"
+                | "pix_fmt"
+                | "s"
+                | "r"
+                | "movflags"
+        )
+    {
+        return Err(RenderError::ExportConfig(format!(
+            "{key} is not a native codec option"
+        )));
+    }
+    if key == "q" {
+        let quality = value.parse::<i32>().map_err(|_| {
+            RenderError::ExportConfig("encoder quality expects an integer".to_owned())
+        })?;
+        options.insert(
+            "global_quality".to_owned(),
+            (quality.saturating_mul(118)).to_string(),
+        );
+        options.insert("flags".to_owned(), "+qscale".to_owned());
+    } else {
+        options.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(())
+}

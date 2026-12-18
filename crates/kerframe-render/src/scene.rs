@@ -444,6 +444,7 @@ pub fn prepare_scene(
         if track.kind == TrackKind::Audio {
             continue;
         }
+        let mut active_slot: u8 = 0;
         for clip in &track.clips {
             if !clip.enabled {
                 continue;
@@ -451,6 +452,8 @@ pub fn prepare_scene(
             if time_us < clip.timeline_start || time_us >= clip.timeline_end() {
                 continue;
             }
+            let lane_slot = active_slot;
+            active_slot = active_slot.saturating_add(1);
             let local_time = time_us.saturating_sub(clip.timeline_start);
             let sampled = clip.transform.sample(local_time);
             let opacity = sampled.opacity.clamp(0.0, 1.0);
@@ -462,6 +465,8 @@ pub fn prepare_scene(
             let (content, source_w, source_h, uv_rotation, cache_key) = resolve_content(
                 project,
                 clip,
+                &track.id,
+                lane_slot,
                 local_time,
                 provider,
                 &mut decode_time,
@@ -524,6 +529,8 @@ fn displayed_dimensions(width: u32, height: u32, quarters: u32) -> (u32, u32) {
 fn resolve_content(
     project: &Project,
     clip: &kerframe_core::Clip,
+    lane: &kerframe_core::TrackId,
+    lane_slot: u8,
     local_time: TimeUs,
     provider: &mut dyn FrameProvider,
     decode_time: &mut Duration,
@@ -575,7 +582,7 @@ fn resolve_content(
 
     let started = Instant::now();
     let decoded = provider
-        .frames(&FrameRequest::new(asset, source_time))
+        .frames(&FrameRequest::new(asset, source_time).in_lane_slot(lane, lane_slot))
         .and_then(|set| set.into_current(FrameOffsets::current()));
     *decode_time = decode_time.saturating_add(started.elapsed());
 

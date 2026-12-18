@@ -242,8 +242,20 @@ impl NormalizedAudio {
         end_sample: i64,
         options: &NormalizationOptions,
     ) -> Result<Self, AudioError> {
+        Self::prepare_cancellable(project, source, start_sample, end_sample, options, || false)
+    }
+
+    /// Like `prepare`, but observes cancellation before each bounded input block.
+    pub fn prepare_cancellable(
+        project: &Project,
+        source: impl AudioSourceProvider,
+        start_sample: i64,
+        end_sample: i64,
+        options: &NormalizationOptions,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Self, AudioError> {
         if !(-70.0..=0.0).contains(&options.target_lufs)
-            || !(-30.0..=0.0).contains(&options.ceiling_dbtp)
+            || !(-40.0..=0.0).contains(&options.ceiling_dbtp)
         {
             return Err(AudioError::InvalidPcm(
                 "invalid target loudness or true peak ceiling",
@@ -256,6 +268,9 @@ impl NormalizedAudio {
         let mut left = [0.0; BLOCK];
         let mut right = [0.0; BLOCK];
         loop {
+            if cancelled() {
+                return Err(AudioError::Cancelled);
+            }
             let frames = mixer.mix_into(&mut left, &mut right)?;
             if frames == 0 {
                 break;
