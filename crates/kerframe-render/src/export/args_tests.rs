@@ -939,7 +939,13 @@ fn native_nvenc_uses_split_defaults_and_explicit_overrides() -> Result<(), Rende
         ..ExportConfig::default()
     };
     let first = native_video_spec(&plan_export(&project, &config)?, &config)?;
-    let option = |spec: &kerframe_media::VideoEncodeSpec, key: &str| spec.options.get(key).cloned();
+    let option = |spec: &kerframe_media::VideoEncodeSpec, key: &str| {
+        spec.user_options
+            .get(key)
+            .or_else(|| spec.internal_options.get(key))
+            .cloned()
+    };
+    assert!(first.internal_options.contains_key("rc-lookahead"));
     assert_eq!(option(&first, "preset").as_deref(), Some("p4"));
     assert_eq!(option(&first, "multipass").as_deref(), Some("disabled"));
     assert_eq!(option(&first, "rc-lookahead").as_deref(), Some("8"));
@@ -954,6 +960,11 @@ fn native_nvenc_uses_split_defaults_and_explicit_overrides() -> Result<(), Rende
     assert_eq!(option(&quality, "rc-lookahead").as_deref(), Some("24"));
     assert_eq!(option(&quality, "temporal-aq").as_deref(), Some("1"));
     assert_eq!(option(&quality, "bf").as_deref(), Some("4"));
+    assert_eq!(
+        quality.user_options.get("bf").map(String::as_str),
+        Some("4")
+    );
+    assert!(!quality.internal_options.contains_key("bf"));
     Ok(())
 }
 
@@ -973,15 +984,24 @@ fn nvenc_uses_hardware_planes_cqp_disables_multipass_and_fast_omits_aq_strength(
     let quality = native_video_spec(&plan_export(&project, &config)?, &config)?;
     assert_eq!(quality.pixel_format, ExportPixelFormat::P010le);
     assert_eq!(
-        quality.options.get("multipass").map(String::as_str),
+        quality
+            .internal_options
+            .get("multipass")
+            .map(String::as_str),
         Some("disabled")
     );
     assert_eq!(
-        quality.options.get("spatial-aq").map(String::as_str),
+        quality
+            .internal_options
+            .get("spatial-aq")
+            .map(String::as_str),
         Some("1")
     );
     assert_eq!(
-        quality.options.get("temporal-aq").map(String::as_str),
+        quality
+            .internal_options
+            .get("temporal-aq")
+            .map(String::as_str),
         Some("1")
     );
 
@@ -992,9 +1012,9 @@ fn nvenc_uses_hardware_planes_cqp_disables_multipass_and_fast_omits_aq_strength(
     config.encoder_speed = EncoderSpeed::Fast;
     let fast = native_video_spec(&plan_export(&project, &config)?, &config)?;
     assert_eq!(fast.pixel_format, ExportPixelFormat::P010le);
-    assert!(!fast.options.contains_key("aq-strength"));
+    assert!(!fast.internal_options.contains_key("aq-strength"));
     assert_eq!(
-        fast.options.get("spatial-aq").map(String::as_str),
+        fast.internal_options.get("spatial-aq").map(String::as_str),
         Some("1")
     );
 

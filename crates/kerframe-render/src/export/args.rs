@@ -1228,18 +1228,19 @@ pub(super) fn native_video_spec(
     )? {
         defaults.extend(["-profile".to_owned(), profile]);
     }
-    let mut options = std::collections::BTreeMap::new();
     let (default_pairs, default_tail) = defaults.as_chunks::<2>();
     if !default_tail.is_empty() {
         return Err(RenderError::ExportConfig(
             "internal encoder defaults must be option/value pairs".to_owned(),
         ));
     }
+    let mut default_options = std::collections::BTreeMap::new();
     for [key, value] in default_pairs {
-        insert_codec_option(&mut options, key, value)?;
+        insert_codec_option(&mut default_options, key, value)?;
     }
+    let mut user_options = std::collections::BTreeMap::new();
     for (key, value) in &config.encoder_options {
-        insert_codec_option(&mut options, key, value)?;
+        insert_codec_option(&mut user_options, key, value)?;
     }
     // Old saved projects may still use the CLI option vector. Restrict its
     // interpretation to literal codec key/value pairs; never parse a command.
@@ -1256,8 +1257,12 @@ pub(super) fn native_video_spec(
                 "legacy ffmpeg arguments must start with a codec option name".to_owned(),
             ));
         }
-        insert_codec_option(&mut options, key, value)?;
+        insert_codec_option(&mut user_options, key, value)?;
     }
+    let internal_options = default_options
+        .into_iter()
+        .filter(|(key, _)| !user_options.contains_key(key))
+        .collect();
     let hardware_planes = matches!(
         family,
         EncoderFamily::Vaapi
@@ -1281,7 +1286,8 @@ pub(super) fn native_video_spec(
         fps: plan.fps,
         pixel_format,
         expected_frames: plan.total_frames,
-        options,
+        user_options,
+        internal_options,
     })
 }
 

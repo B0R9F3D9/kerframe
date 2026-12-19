@@ -342,7 +342,8 @@ fn benchmark_single_resolution(
                     fps,
                     pixel_format: choice.pixel_format,
                     expected_frames: u64::from(frames.saturating_add(warmup)),
-                    options: choice.options,
+                    user_options: BTreeMap::new(),
+                    internal_options: choice.options,
                 };
                 let safe_label: String = label
                     .chars()

@@ -24,3 +24,6 @@ directories.workspace = true
 rtrb.workspace = true
 tempfile.workspace = true
 lz4_flex.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
