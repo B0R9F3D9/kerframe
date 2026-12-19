@@ -1,0 +1,585 @@
+//! Single-clip move drag state, snapping, validation and ghost colors.
+
+use std::collections::BTreeSet;
+
+use iced::{Color, Point};
+use kerframe_core::{
+    Animated, AssetKind, Clip, ClipId, EffectKind, Project, TimeUs, Track, TrackId, TrackKind,
+};
+use kerframe_render::PreviewOverride;
+
+use crate::theme::ThemeTokens;
+use crate::timeline::{TimelineGeometry, TimelineMarker, TimelineViewport};
+
+pub(super) const MOVE_DRAG_THRESHOLD_PX: f32 = 4.0;
+pub(super) const SNAP_RADIUS_PX: f32 = 8.0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MoveSnapEdge {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ClipMoveSnap {
+    pub(super) time_us: TimeUs,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ClipMoveValidity {
+    Valid,
+    NoTrack,
+    Locked,
+    Incompatible,
+    Overlap,
+}
+
+impl ClipMoveValidity {
+    pub(super) fn is_valid(self) -> bool {
+        self == Self::Valid
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ClipMoveCandidate {
+    pub(super) target_track_index: Option<usize>,
+    pub(super) target_track_id: Option<TrackId>,
+    pub(super) timeline_start: TimeUs,
+    pub(super) snap: Option<ClipMoveSnap>,
+    pub(super) validity: ClipMoveValidity,
+}
+
+impl ClipMoveCandidate {
+    pub(super) fn is_valid(&self) -> bool {
+        self.validity.is_valid()
+            && self.target_track_index.is_some()
+            && self.target_track_id.is_some()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ClipDrag {
+    pub(super) base_revision: u64,
+    pub(super) base_identity: u64,
+    pub(super) clip_id: ClipId,
+    pub(super) source_track_id: TrackId,
+    pub(super) source_track_index: usize,
+    pub(super) source_track_kind: TrackKind,
+    pub(super) source_start: TimeUs,
+    pub(super) duration: TimeUs,
+    pub(super) grab_offset_us: TimeUs,
+    pub(super) press_x: f32,
+    pub(super) press_y: f32,
+    pub(super) clip_is_text: bool,
+    pub(super) last_position: Point,
+    pub(super) candidate: Option<ClipMoveCandidate>,
+}
+
+impl ClipDrag {
+    pub(super) fn is_stale(&self, revision: u64, identity: u64) -> bool {
+        self.base_revision != revision || self.base_identity != identity
+    }
+
+    pub(super) fn exceeds_threshold(&self, rel_x: f32, rel_y: f32, ui_scale: f32) -> bool {
+        let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+            ui_scale
+        } else {
+            1.0
+        };
+        let threshold = MOVE_DRAG_THRESHOLD_PX * scale;
+        let dx = rel_x - self.press_x;
+        let dy = rel_y - self.press_y;
+        dx * dx + dy * dy > threshold * threshold
+    }
+}
+
+fn raw_track_index(rel_y: f32, geometry: TimelineGeometry) -> Option<usize> {
+    if !rel_y.is_finite()
+        || !geometry.ruler_height.is_finite()
+        || !geometry.track_height.is_finite()
+        || geometry.track_height <= 0.0
+        || rel_y < geometry.ruler_height
+    {
+        return None;
+    }
+    let index = ((rel_y - geometry.ruler_height) / geometry.track_height).floor();
+    if !index.is_finite() || index < 0.0 {
+        return None;
+    }
+    Some(index as usize)
+}
+
+pub(super) fn exact_track_index(
+    rel_y: f32,
+    geometry: TimelineGeometry,
+    track_count: usize,
+) -> Option<usize> {
+    let index = raw_track_index(rel_y, geometry)?;
+    (index < track_count).then_some(index)
+}
+
+pub(super) fn locate_drag_clip<'a>(
+    project: &'a Project,
+    drag: &ClipDrag,
+) -> Option<(&'a Track, &'a Clip)> {
+    let track = project.timeline.tracks.get(drag.source_track_index)?;
+    if track.id != drag.source_track_id {
+        return None;
+    }
+    let index = track
+        .clips
+        .partition_point(|clip| clip.timeline_start < drag.source_start);
+    let clip = track.clips.get(index)?;
+    (clip.id == drag.clip_id && clip.timeline_start == drag.source_start)
+        .then_some((track, clip.as_ref()))
+}
+
+pub(super) fn compute_clip_move(
+    project: &Project,
+    viewport: TimelineViewport,
+    ui_scale: f32,
+    locked_tracks: &BTreeSet<TrackId>,
+    markers: &[TimelineMarker],
+    playhead_us: TimeUs,
+    drag: &ClipDrag,
+    source_clip: &Clip,
+    pointer_x: f32,
+    pointer_y: f32,
+) -> ClipMoveCandidate {
+    let geometry = TimelineGeometry::new(viewport, ui_scale);
+    let width = if viewport.width.is_finite() && viewport.width > 0.0 {
+        viewport.width
+    } else {
+        1.0
+    };
+    let pointer_time = viewport.x_to_time(pointer_x.clamp(0.0, width)).max(0);
+    let max_start = TimeUs::MAX.saturating_sub(drag.duration.max(0));
+    let raw = i128::from(pointer_time) - i128::from(drag.grab_offset_us);
+    let proposed = raw.clamp(0, i128::from(max_start)) as TimeUs;
+    let tracks = &project.timeline.tracks;
+    let Some((target_track_index, target_track)) = raw_track_index(pointer_y, geometry)
+        .and_then(|index| tracks.get(index).map(|track| (index, track)))
+    else {
+        return ClipMoveCandidate {
+            target_track_index: None,
+            target_track_id: None,
+            timeline_start: proposed,
+            snap: None,
+            validity: ClipMoveValidity::NoTrack,
+        };
+    };
+    let mut validity = if locked_tracks.contains(&target_track.id)
+        || locked_tracks.contains(&drag.source_track_id)
+    {
+        ClipMoveValidity::Locked
+    } else if !clip_compatible_with_track(project, source_clip, target_track.kind) {
+        ClipMoveValidity::Incompatible
+    } else {
+        ClipMoveValidity::Valid
+    };
+    let unchanged = target_track.id == drag.source_track_id && proposed == drag.source_start;
+    let (timeline_start, snap) = if validity.is_valid() && !unchanged {
+        snap_clip_move_start(
+            project,
+            target_track,
+            markers,
+            playhead_us,
+            &drag.clip_id,
+            raw,
+            drag.duration,
+            SNAP_RADIUS_PX,
+            viewport,
+            geometry.scale,
+        )
+    } else {
+        (proposed, None)
+    };
+    if validity.is_valid()
+        && overlaps_track(target_track, &drag.clip_id, timeline_start, drag.duration)
+    {
+        validity = ClipMoveValidity::Overlap;
+    }
+    ClipMoveCandidate {
+        target_track_index: Some(target_track_index),
+        target_track_id: Some(target_track.id.clone()),
+        timeline_start,
+        snap,
+        validity,
+    }
+}
+
+pub(super) fn clip_compatible_with_track(
+    project: &Project,
+    clip: &Clip,
+    track_kind: TrackKind,
+) -> bool {
+    if clip.text.is_some() {
+        return clip.asset_id.is_none() && track_kind == TrackKind::OverlayText;
+    }
+    let Some(asset_id) = &clip.asset_id else {
+        return false;
+    };
+    let Some(asset) = project.assets.get(asset_id) else {
+        return false;
+    };
+    match track_kind {
+        TrackKind::Video | TrackKind::OverlayText => asset.kind.is_visual(),
+        TrackKind::Audio => {
+            matches!(asset.kind, AssetKind::Video | AssetKind::Audio)
+                && asset.metadata.has_audio_stream(clip.audio.stream_index)
+        }
+    }
+}
+
+fn overlaps_track(track: &Track, clip_id: &ClipId, start: TimeUs, duration: TimeUs) -> bool {
+    if duration <= 0 || start < 0 || start.checked_add(duration).is_none() {
+        return true;
+    }
+    let end = start + duration;
+    let first = track
+        .clips
+        .partition_point(|clip| clip.timeline_end() <= start);
+    for clip in track.clips.iter().skip(first) {
+        if clip.timeline_start >= end {
+            break;
+        }
+        if &clip.id != clip_id {
+            return true;
+        }
+    }
+    false
+}
+
+fn pixel_radius_us(viewport: TimelineViewport, radius_px: f32, ui_scale: f32) -> TimeUs {
+    let span = viewport.span_us();
+    if span <= 0
+        || !viewport.width.is_finite()
+        || viewport.width <= 0.0
+        || !radius_px.is_finite()
+        || radius_px <= 0.0
+    {
+        return 0;
+    }
+    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+        ui_scale
+    } else {
+        1.0
+    };
+    let value =
+        (span as f64 * f64::from(radius_px) * f64::from(scale) / f64::from(viewport.width)).round();
+    if !value.is_finite() || value <= 0.0 {
+        0
+    } else if value >= TimeUs::MAX as f64 {
+        TimeUs::MAX
+    } else {
+        value as TimeUs
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SnapChoice {
+    distance: i128,
+    edge: MoveSnapEdge,
+    time_us: TimeUs,
+    new_start: TimeUs,
+}
+
+fn edge_rank(edge: MoveSnapEdge) -> u8 {
+    match edge {
+        MoveSnapEdge::Start => 0,
+        MoveSnapEdge::End => 1,
+    }
+}
+
+fn snap_is_better(candidate: &SnapChoice, current: Option<&SnapChoice>) -> bool {
+    current.is_none_or(|current| {
+        let candidate_key = (
+            candidate.distance,
+            edge_rank(candidate.edge),
+            candidate.time_us,
+            candidate.new_start,
+        );
+        let current_key = (
+            current.distance,
+            edge_rank(current.edge),
+            current.time_us,
+            current.new_start,
+        );
+        candidate_key < current_key
+    })
+}
+
+/// Only legal placements compete for the closest snap. For short clips both edges
+/// can be within the radius of the same cut, on opposite sides of its neighbor.
+pub(super) fn snap_clip_move_start(
+    project: &Project,
+    target_track: &Track,
+    markers: &[TimelineMarker],
+    playhead_us: TimeUs,
+    dragged_clip_id: &ClipId,
+    proposed_start: i128,
+    duration: TimeUs,
+    radius_px: f32,
+    viewport: TimelineViewport,
+    ui_scale: f32,
+) -> (TimeUs, Option<ClipMoveSnap>) {
+    let max_start = TimeUs::MAX - duration.max(0);
+    let raw_start = proposed_start.clamp(0, i128::from(max_start)) as TimeUs;
+    if duration <= 0 || proposed_start <= 0 || proposed_start > i128::from(max_start) {
+        return (raw_start, None);
+    }
+    let raw_end = raw_start + duration;
+    let threshold = pixel_radius_us(viewport, radius_px, ui_scale);
+    let mut best = None;
+    let mut consider = |target: TimeUs| {
+        for (edge, offset) in [(MoveSnapEdge::Start, 0), (MoveSnapEdge::End, duration)] {
+            let new_start = i128::from(target) - i128::from(offset);
+            let distance = (new_start - proposed_start).abs();
+            if distance > i128::from(threshold) || !(0..=i128::from(max_start)).contains(&new_start)
+            {
+                continue;
+            }
+            let choice = SnapChoice {
+                distance,
+                edge,
+                time_us: target,
+                new_start: new_start as TimeUs,
+            };
+            if snap_is_better(&choice, best.as_ref())
+                && !overlaps_track(target_track, dragged_clip_id, choice.new_start, duration)
+            {
+                best = Some(choice);
+            }
+        }
+    };
+    consider(0);
+    let start_low = raw_start.saturating_sub(threshold);
+    let start_high = raw_start.saturating_add(threshold);
+    let end_low = raw_end.saturating_sub(threshold);
+    let end_high = raw_end.saturating_add(threshold);
+    // Only the thin pixel-radius windows around both clip edges are scanned so dragging a
+    // long clip never walks clips across its whole duration.
+    if start_high >= end_low {
+        visit_snap_targets(
+            project,
+            markers,
+            playhead_us,
+            dragged_clip_id,
+            start_low,
+            end_high,
+            &mut consider,
+        );
+    } else {
+        visit_snap_targets(
+            project,
+            markers,
+            playhead_us,
+            dragged_clip_id,
+            start_low,
+            start_high,
+            &mut consider,
+        );
+        visit_snap_targets(
+            project,
+            markers,
+            playhead_us,
+            dragged_clip_id,
+            end_low,
+            end_high,
+            &mut consider,
+        );
+    }
+    match best {
+        Some(choice) => (
+            choice.new_start,
+            Some(ClipMoveSnap {
+                time_us: choice.time_us,
+            }),
+        ),
+        None => (raw_start, None),
+    }
+}
+
+fn visit_snap_targets(
+    project: &Project,
+    markers: &[TimelineMarker],
+    playhead_us: TimeUs,
+    dragged_clip_id: &ClipId,
+    low: TimeUs,
+    high: TimeUs,
+    consider: &mut impl FnMut(TimeUs),
+) {
+    if (low..=high).contains(&playhead_us) {
+        consider(playhead_us);
+    }
+    let first = markers.partition_point(|marker| marker.time_us < low);
+    for marker in markers[first..]
+        .iter()
+        .take_while(|marker| marker.time_us <= high)
+    {
+        consider(marker.time_us);
+    }
+    for track in &project.timeline.tracks {
+        collect_track_snap_targets(track, dragged_clip_id, low, high, consider);
+    }
+}
+
+fn collect_track_snap_targets(
+    track: &Track,
+    dragged_clip_id: &ClipId,
+    low: TimeUs,
+    high: TimeUs,
+    consider: &mut impl FnMut(TimeUs),
+) {
+    let first = track
+        .clips
+        .partition_point(|clip| clip.timeline_start < low);
+    let scan_start = first.saturating_sub(1);
+    for clip in track.clips.iter().skip(scan_start) {
+        if clip.timeline_start > high {
+            break;
+        }
+        let clip_end = clip.timeline_end();
+        if clip_end < low || &clip.id == dragged_clip_id {
+            continue;
+        }
+        if (low..=high).contains(&clip.timeline_start) {
+            consider(clip.timeline_start);
+        }
+        if (low..=high).contains(&clip_end) {
+            consider(clip_end);
+        }
+        let local_low = low.saturating_sub(clip.timeline_start).max(0);
+        let local_high = high.saturating_sub(clip.timeline_start).min(clip.duration);
+        if local_low > local_high {
+            continue;
+        }
+        let base = clip.timeline_start;
+        let mut visit = |local_time_us: TimeUs| consider(base.saturating_add(local_time_us));
+        visit_clip_keyframes(clip, local_low, local_high, &mut visit);
+    }
+}
+
+fn visit_keyframes_in_range<T>(
+    animated: &Animated<T>,
+    low: TimeUs,
+    high: TimeUs,
+    visit: &mut impl FnMut(TimeUs),
+) {
+    if let Animated::Keyframed(keyframes) = animated {
+        let start = keyframes.partition_point(|keyframe| keyframe.time_us < low);
+        for keyframe in keyframes.iter().skip(start) {
+            if keyframe.time_us > high {
+                break;
+            }
+            visit(keyframe.time_us);
+        }
+    }
+}
+
+fn visit_clip_keyframes(clip: &Clip, low: TimeUs, high: TimeUs, visit: &mut impl FnMut(TimeUs)) {
+    visit_keyframes_in_range(&clip.transform.position, low, high, visit);
+    visit_keyframes_in_range(&clip.transform.scale, low, high, visit);
+    visit_keyframes_in_range(&clip.transform.rotation, low, high, visit);
+    visit_keyframes_in_range(&clip.transform.opacity, low, high, visit);
+    visit_keyframes_in_range(&clip.layer_params.corner_radius, low, high, visit);
+    visit_keyframes_in_range(&clip.layer_params.border_width, low, high, visit);
+    visit_keyframes_in_range(&clip.audio.volume, low, high, visit);
+    for effect in &clip.effects {
+        visit_effect_keyframes(&effect.kind, low, high, visit);
+    }
+}
+
+fn visit_effect_keyframes(
+    kind: &EffectKind,
+    low: TimeUs,
+    high: TimeUs,
+    visit: &mut impl FnMut(TimeUs),
+) {
+    match kind {
+        EffectKind::DualKawaseBlur { radius } => {
+            visit_keyframes_in_range(radius, low, high, visit);
+        }
+        EffectKind::DropShadow {
+            offset_x,
+            offset_y,
+            blur,
+            opacity,
+        } => {
+            visit_keyframes_in_range(offset_x, low, high, visit);
+            visit_keyframes_in_range(offset_y, low, high, visit);
+            visit_keyframes_in_range(blur, low, high, visit);
+            visit_keyframes_in_range(opacity, low, high, visit);
+        }
+        EffectKind::ColorGrade {
+            exposure,
+            contrast,
+            saturation,
+            temperature,
+            tint,
+            lift,
+            gamma,
+            gain,
+            ..
+        } => {
+            visit_keyframes_in_range(exposure, low, high, visit);
+            visit_keyframes_in_range(contrast, low, high, visit);
+            visit_keyframes_in_range(saturation, low, high, visit);
+            visit_keyframes_in_range(temperature, low, high, visit);
+            visit_keyframes_in_range(tint, low, high, visit);
+            visit_keyframes_in_range(lift, low, high, visit);
+            visit_keyframes_in_range(gamma, low, high, visit);
+            visit_keyframes_in_range(gain, low, high, visit);
+        }
+        EffectKind::ChromaKey {
+            similarity,
+            smoothness,
+            spill,
+            ..
+        } => {
+            visit_keyframes_in_range(similarity, low, high, visit);
+            visit_keyframes_in_range(smoothness, low, high, visit);
+            visit_keyframes_in_range(spill, low, high, visit);
+        }
+    }
+}
+
+pub(super) fn preview_override_for(
+    drag: &ClipDrag,
+    candidate: &ClipMoveCandidate,
+) -> Option<PreviewOverride> {
+    if !candidate.is_valid() {
+        return None;
+    }
+    let target_track_id = candidate.target_track_id.as_ref()?;
+    let changed =
+        target_track_id != &drag.source_track_id || candidate.timeline_start != drag.source_start;
+    changed.then(|| PreviewOverride {
+        clip_id: drag.clip_id.clone(),
+        source_start: drag.source_start,
+        target_track_id: target_track_id.clone(),
+        timeline_start: candidate.timeline_start,
+    })
+}
+
+pub(super) fn ghost_colors(
+    tokens: &ThemeTokens,
+    clip_is_text: bool,
+    track_kind: TrackKind,
+    valid: bool,
+) -> (Color, Color) {
+    if !valid {
+        return (
+            tokens.ui.danger.to_iced().scale_alpha(0.18),
+            tokens.ui.danger.to_iced(),
+        );
+    }
+    let fill = if clip_is_text {
+        tokens.nle.clip_text_bg.to_iced()
+    } else if track_kind == TrackKind::Audio {
+        tokens.nle.clip_audio_bg.to_iced()
+    } else {
+        tokens.nle.clip_video_bg.to_iced()
+    };
+    (fill.scale_alpha(0.55), tokens.nle.selection_ring.to_iced())
+}

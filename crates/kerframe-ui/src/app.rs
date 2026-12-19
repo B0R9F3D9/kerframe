@@ -14,8 +14,8 @@ use kerframe_core::{
     Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId, Transaction,
 };
 use kerframe_render::{
-    DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewRenderer, PreviewRendererConfig,
-    PreviewRequest, PreviewScale,
+    DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewOverride, PreviewRenderer,
+    PreviewRendererConfig, PreviewRequest, PreviewScale,
 };
 
 use crate::fonts;
@@ -71,6 +71,13 @@ pub enum Message {
         clip_id: ClipId,
         at_us: TimeUs,
     },
+    ClipMovePreview(u64, Option<PreviewOverride>),
+    MoveClip {
+        snapshot_id: u64,
+        clip_id: ClipId,
+        target_track_id: TrackId,
+        timeline_start: TimeUs,
+    },
 }
 
 impl TimelineSeekMessage for Message {
@@ -84,6 +91,24 @@ impl TimelineSeekMessage for Message {
 
     fn split_clip(clip_id: ClipId, at_us: TimeUs) -> Option<Self> {
         Some(Self::SplitClip { clip_id, at_us })
+    }
+
+    fn preview_clip_move(snapshot_id: u64, preview: Option<PreviewOverride>) -> Option<Self> {
+        Some(Self::ClipMovePreview(snapshot_id, preview))
+    }
+
+    fn move_clip(
+        snapshot_id: u64,
+        clip_id: ClipId,
+        target_track_id: TrackId,
+        timeline_start: TimeUs,
+    ) -> Option<Self> {
+        Some(Self::MoveClip {
+            snapshot_id,
+            clip_id,
+            target_track_id,
+            timeline_start,
+        })
     }
 }
 
@@ -124,6 +149,7 @@ pub struct App {
     transport: Arc<Transport>,
     preview: Option<Arc<PreviewRenderer>>,
     preview_scale: PreviewScale,
+    preview_override: Option<PreviewOverride>,
     preview_error: Option<String>,
     project_generation: u64,
     project_dir: Option<PathBuf>,
@@ -238,6 +264,7 @@ impl App {
             transport,
             preview: None,
             preview_scale: PreviewScale::Full,
+            preview_override: None,
             preview_error: None,
             project_generation: 1,
             project_dir: None,
@@ -302,6 +329,7 @@ impl App {
             transport,
             preview: None,
             preview_scale: PreviewScale::Full,
+            preview_override: None,
             preview_error: None,
             project_generation: 1,
             project_dir,
@@ -387,6 +415,11 @@ impl App {
     }
 
     #[must_use]
+    pub fn preview_override(&self) -> Option<&PreviewOverride> {
+        self.preview_override.as_ref()
+    }
+
+    #[must_use]
     pub fn preview_error(&self) -> Option<&str> {
         self.preview_error.as_deref()
     }
@@ -428,6 +461,7 @@ impl App {
 
     pub fn set_timeline_tool(&mut self, tool: TimelineTool) {
         self.timeline_tool = tool;
+        self.set_preview_override(None);
     }
 
     /// Session-only lock for timeline editing.
@@ -496,6 +530,7 @@ impl App {
         if let Some(preview) = &self.preview {
             preview.clear();
         }
+        self.preview_override = None;
         self.transport.seek(0);
         self.action_error = None;
         self.locked_tracks.clear();
@@ -524,6 +559,40 @@ impl App {
         Ok(outcome)
     }
 
+    fn commit_clip_move(
+        &mut self,
+        clip_id: ClipId,
+        target_track_id: TrackId,
+        timeline_start: TimeUs,
+    ) {
+        let project = self.snapshot.project();
+        let Some((source_track, _, source_clip)) = project.find_clip(&clip_id) else {
+            self.set_preview_override(None);
+            return;
+        };
+        let source_locked = self.locked_tracks.contains(&source_track.id);
+        let target_locked = self.locked_tracks.contains(&target_track_id);
+        let target_exists = project.find_track(&target_track_id).is_some();
+        let unchanged =
+            source_track.id == target_track_id && source_clip.timeline_start == timeline_start;
+        if source_locked || target_locked || !target_exists || unchanged {
+            self.set_preview_override(None);
+            return;
+        }
+        let transaction = Transaction::new(
+            "Move clip",
+            EditSource::Human,
+            vec![EditCommand::MoveClip {
+                clip_id,
+                target_track_id,
+                timeline_start,
+            }],
+        );
+        if self.apply_transaction(transaction).is_err() {
+            self.set_preview_override(None);
+        }
+    }
+
     pub fn undo(&mut self) -> Result<ApplyOutcome, CoreError> {
         let outcome = match self.engine.undo() {
             Ok(outcome) => outcome,
@@ -550,8 +619,24 @@ impl App {
         Ok(outcome)
     }
 
+    fn set_preview_override(&mut self, placement: Option<PreviewOverride>) {
+        if self.preview_override == placement {
+            return;
+        }
+        self.preview_override = placement;
+        if let Some(renderer) = &self.preview {
+            let request = self.preview_request();
+            // The pointer can move many times without changing the displayed frame.
+            // Returning from a visible move to the base view must still wake the worker.
+            if renderer.current_view_key() != Some(request.view_key()) {
+                renderer.request(request);
+            }
+        }
+    }
+
     fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
         self.snapshot = Arc::clone(snapshot);
+        self.preview_override = None;
         self.transport
             .update_end_us(timeline_end_us(snapshot.project()));
         self.transport.update_project(Arc::clone(&self.snapshot));
@@ -568,13 +653,26 @@ impl App {
             preview.clear();
             return;
         }
-        preview.request(PreviewRequest {
+        preview.request(self.preview_request());
+    }
+
+    fn preview_request(&self) -> PreviewRequest {
+        let project = self.snapshot.project();
+        let mut request = PreviewRequest {
             snapshot: Arc::clone(&self.snapshot),
             playhead_us: self.transport.playhead_us(),
             preview_scale: self.preview_scale,
             viewport_width: project.canvas.width,
             viewport_height: project.canvas.height,
-        });
+            preview_override: None,
+        };
+        if let Some(placement) = &self.preview_override {
+            let paused_frame = (!self.transport.is_playing()).then(|| request.render_playhead_us());
+            if placement.affects_preview(project, paused_frame) {
+                request.preview_override = Some(placement.clone());
+            }
+        }
+        request
     }
 
     fn status_text(&self) -> String {
@@ -765,6 +863,27 @@ impl App {
                 let _ = self.apply_transaction(transaction);
                 Task::none()
             }
+            Message::ClipMovePreview(snapshot_id, preview) => {
+                if snapshot_id == self.snapshot.identity()
+                    && (preview.is_none() || self.timeline_tool == TimelineTool::Move)
+                {
+                    self.set_preview_override(preview);
+                }
+                Task::none()
+            }
+            Message::MoveClip {
+                snapshot_id,
+                clip_id,
+                target_track_id,
+                timeline_start,
+            } => {
+                if snapshot_id == self.snapshot.identity()
+                    && self.timeline_tool == TimelineTool::Move
+                {
+                    self.commit_clip_move(clip_id, target_track_id, timeline_start);
+                }
+                Task::none()
+            }
         }
     }
 
@@ -924,6 +1043,7 @@ impl App {
             let label = match tool {
                 TimelineTool::Scrub => "Scrub",
                 TimelineTool::Razor => "Razor",
+                TimelineTool::Move => "Move",
             };
             let active = self.timeline_tool == tool;
             let tokens = &self.tokens;
@@ -943,6 +1063,7 @@ impl App {
                 row![
                     tool_button(TimelineTool::Scrub),
                     tool_button(TimelineTool::Razor),
+                    tool_button(TimelineTool::Move),
                 ]
                 .spacing(5.0 * scale)
                 .align_y(Alignment::Center),
@@ -1255,7 +1376,7 @@ mod tests {
         TimelineViewport, timeline_bound_us,
     };
     use crate::transport::Transport;
-    use kerframe_render::PreviewScale;
+    use kerframe_render::{PreviewOverride, PreviewScale};
 
     fn test_app_with_project(project: Project) -> Result<App, Box<dyn std::error::Error>> {
         App::try_from_editor_options(
@@ -1554,6 +1675,7 @@ mod tests {
             preview_scale: app.preview_scale(),
             viewport_width: app.snapshot().project().canvas.width,
             viewport_height: app.snapshot().project().canvas.height,
+            preview_override: None,
         };
         let frame = preview
             .wait_for_request(&expected, Duration::from_secs(2))
@@ -2184,6 +2306,7 @@ mod tests {
             preview_scale: app.preview_scale(),
             viewport_width: app.snapshot().project().canvas.width,
             viewport_height: app.snapshot().project().canvas.height,
+            preview_override: None,
         };
         let frame = renderer
             .wait_for_request(&expected, Duration::from_secs(2))
@@ -2270,6 +2393,526 @@ mod tests {
         std::thread::sleep(Duration::from_millis(25));
         assert_eq!(renderer.rendered_count(), rendered);
         assert_eq!(renderer.current_view_key(), view_key);
+        Ok(())
+    }
+
+    fn move_test_project() -> Project {
+        let mut project = Project::new(CanvasSettings {
+            fps: Rational::new(30, 1),
+            ..CanvasSettings::default()
+        });
+        push_text_track(&mut project, "t1", &[("a", 1_000_000, 2_000_000)]);
+        push_text_track(&mut project, "t2", &[]);
+        project
+    }
+
+    fn move_drag_event(point: Point) -> canvas::Event {
+        canvas::Event::Mouse(mouse::Event::CursorMoved { position: point })
+    }
+
+    #[test]
+    fn move_messages_queued_before_switching_tools_are_ignored()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for tool in [TimelineTool::Scrub, TimelineTool::Razor] {
+            let mut app = test_app_with_project(move_test_project())?;
+            app.set_timeline_tool(TimelineTool::Move);
+            let snapshot_id = app.snapshot.identity();
+            let placement = PreviewOverride {
+                clip_id: ClipId::from("a"),
+                source_start: 1_000_000,
+                target_track_id: TrackId::from("t2"),
+                timeline_start: 3_000_000,
+            };
+            let _ = app.update(Message::SetTimelineTool(tool));
+            let _ = app.update(Message::ClipMovePreview(
+                snapshot_id,
+                Some(placement.clone()),
+            ));
+            assert!(app.preview_override().is_none());
+            let _ = app.update(Message::MoveClip {
+                snapshot_id,
+                clip_id: placement.clip_id,
+                target_track_id: placement.target_track_id,
+                timeline_start: placement.timeline_start,
+            });
+            assert_eq!(app.snapshot.identity(), snapshot_id);
+            assert!(!app.can_undo());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn move_preview_skips_audio_and_offscreen_moves_and_restores_base_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata, AudioStreamInfo};
+        let mut project = move_test_project();
+        let asset_id = AssetId::from("sound");
+        project.assets.insert(
+            asset_id.clone(),
+            Arc::new(Asset::new(
+                asset_id.clone(),
+                AssetKind::Audio,
+                "sound.wav",
+                "",
+                AssetMetadata {
+                    duration_us: 7_000_000,
+                    audio_streams: vec![AudioStreamInfo {
+                        stream_index: 0,
+                        codec: "pcm".into(),
+                        sample_rate: 48_000,
+                        channels: 2,
+                        language: None,
+                    }],
+                    ..AssetMetadata::default()
+                },
+            )),
+        );
+        let mut audio = Track::new(TrackId::from("audio"), TrackKind::Audio, "Audio");
+        audio.push_clip(Clip::new_media(
+            ClipId::from("sound-clip"),
+            asset_id,
+            0,
+            0,
+            7_000_000,
+        ));
+        project.push_track(audio);
+        let mut app = test_app_with_project(project)?;
+        let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(|_| {
+            Ok(kerframe_render::RgbaFrame {
+                width: 1,
+                height: 1,
+                data: vec![0; 4],
+            })
+        })?);
+        app.preview = Some(Arc::clone(&renderer));
+        app.set_timeline_tool(TimelineTool::Move);
+        let _ = app.update(Message::Seek(50_000));
+        let base = renderer
+            .wait_rendered(1, Duration::from_secs(2))
+            .ok_or("base")?;
+        assert_eq!(base.pts_us, 33_333);
+        let base_key = renderer.current_view_key();
+        let id = app.snapshot.identity();
+        let movement = |start| PreviewOverride {
+            clip_id: ClipId::from("a"),
+            source_start: 1_000_000,
+            target_track_id: TrackId::from("t2"),
+            timeline_start: start,
+        };
+        let audio = PreviewOverride {
+            clip_id: ClipId::from("sound-clip"),
+            source_start: 0,
+            target_track_id: TrackId::from("audio"),
+            timeline_start: 10_000,
+        };
+        assert!(!audio.affects_preview(app.snapshot.project(), None));
+        assert!(movement(4_000_000).affects_preview(app.snapshot.project(), None));
+        for placement in [audio, movement(4_000_000), movement(33_334)] {
+            let _ = app.update(Message::ClipMovePreview(id, Some(placement)));
+            assert_eq!(renderer.current_view_key(), base_key);
+        }
+        assert_eq!(renderer.rendered_count(), 1);
+        let _ = app.update(Message::ClipMovePreview(id, Some(movement(33_333))));
+        renderer
+            .wait_rendered(2, Duration::from_secs(2))
+            .ok_or("visible drop")?;
+        assert_ne!(renderer.current_view_key(), base_key);
+        let _ = app.update(Message::ClipMovePreview(id, Some(movement(4_000_000))));
+        let restored = renderer
+            .wait_rendered(3, Duration::from_secs(2))
+            .ok_or("restore")?;
+        assert_eq!(restored.root_node_hash, base.root_node_hash);
+        let _ = app.update(Message::Seek(1_000_000));
+        assert_ne!(renderer.current_view_key(), base_key);
+        let _ = app.update(Message::Seek(3_000_000));
+        assert_eq!(renderer.current_view_key(), base_key);
+        let _ = app.update(Message::Seek(4_000_000));
+        assert_ne!(renderer.current_view_key(), base_key);
+        let _ = app.update(Message::ClipMovePreview(id, None));
+        assert_eq!(renderer.current_view_key(), base_key);
+        Ok(())
+    }
+
+    #[test]
+    fn move_tool_drag_commits_single_transaction_and_preview_override_without_engine_churn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(move_test_project())?;
+        let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(
+            |request: &kerframe_render::PreviewRequest| {
+                let (width, height) = request.render_dimensions();
+                Ok(kerframe_render::RgbaFrame {
+                    width,
+                    height,
+                    data: vec![0; (width * height * 4) as usize],
+                })
+            },
+        )?);
+        *app.preview_slot
+            .lock()
+            .map_err(|_| "preview slot poisoned")? = Some(Ok(Arc::clone(&renderer)));
+        let _ = app.update(Message::Seek(1_500_000));
+        let _ = app.update(Message::PreviewInitialized);
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
+        assert_eq!(app.timeline_tool(), TimelineTool::Move);
+
+        let bounds = Rectangle {
+            x: 40.0,
+            y: 30.0,
+            width: 1_000.0,
+            height: 300.0,
+        };
+        let cache = canvas::Cache::new();
+        let mut state = TimelineState::default();
+        let press_point = Point::new(bounds.x + 120.0, bounds.y + 50.0);
+        let moved_point = Point::new(bounds.x + 310.0, bounds.y + 50.0);
+        let program = timeline_program(&app, &cache);
+        let (message, status) =
+            timeline_press(&program, &mut state, bounds, press_point).ok_or("move press")?;
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
+        let (message, status) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &move_drag_event(moved_point),
+            bounds,
+            moved_point,
+        )
+        .ok_or("move drag")?;
+        assert_eq!(status, iced::event::Status::Captured);
+        let preview_override = PreviewOverride {
+            clip_id: ClipId::from("a"),
+            source_start: 1_000_000,
+            target_track_id: TrackId::from("t1"),
+            timeline_start: 2_900_000,
+        };
+        assert_eq!(
+            message,
+            Some(Message::ClipMovePreview(
+                app.snapshot.identity(),
+                Some(preview_override.clone())
+            ))
+        );
+
+        let snapshot_before = app.snapshot();
+        let identity_before = snapshot_before.identity();
+        let revision_before = snapshot_before.revision();
+        let undo_before = app.engine.undo_depth();
+        let playhead_before = app.transport().playhead_us();
+        let _ = app.update(message.ok_or("preview message")?);
+        assert_eq!(app.snapshot().identity(), identity_before);
+        assert_eq!(app.snapshot().revision(), revision_before);
+        assert_eq!(app.engine.undo_depth(), undo_before);
+        assert_eq!(app.transport().playhead_us(), playhead_before);
+        assert_eq!(app.preview_override(), Some(&preview_override));
+        let expected_preview = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: app.transport().playhead_us(),
+            preview_scale: app.preview_scale(),
+            viewport_width: app.snapshot().project().canvas.width,
+            viewport_height: app.snapshot().project().canvas.height,
+            preview_override: Some(preview_override),
+        };
+        assert!(
+            renderer
+                .wait_for_request(&expected_preview, Duration::from_secs(2))
+                .is_some(),
+            "preview renderer must receive the transient override"
+        );
+
+        let program = timeline_program(&app, &cache);
+        let (message, status) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            moved_point,
+        )
+        .ok_or("move release")?;
+        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(
+            message,
+            Some(Message::MoveClip {
+                snapshot_id: app.snapshot.identity(),
+                clip_id: ClipId::from("a"),
+                target_track_id: TrackId::from("t1"),
+                timeline_start: 2_900_000,
+            })
+        );
+        let _ = app.update(message.ok_or("move commit message")?);
+        assert_eq!(app.snapshot().revision(), 1);
+        assert_eq!(app.engine.undo_depth(), 1);
+        assert_eq!(app.engine.undo_label(), Some("Move clip"));
+        assert!(app.preview_override().is_none());
+        assert!(app.action_error().is_none());
+        let committed_snapshot = app.snapshot();
+        let moved_clip = committed_snapshot
+            .project()
+            .find_clip(&ClipId::from("a"))
+            .ok_or("moved clip")?
+            .2;
+        assert_eq!(moved_clip.timeline_start, 2_900_000);
+        assert_eq!(revision_before, 0);
+
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.snapshot().revision(), 2);
+        assert_eq!(
+            app.snapshot()
+                .project()
+                .find_clip(&ClipId::from("a"))
+                .ok_or("undone clip")?
+                .2
+                .timeline_start,
+            1_000_000
+        );
+        assert!(app.can_redo());
+        let _ = app.update(Message::Redo);
+        assert_eq!(app.snapshot().revision(), 3);
+        assert_eq!(
+            app.snapshot()
+                .project()
+                .find_clip(&ClipId::from("a"))
+                .ok_or("redone clip")?
+                .2
+                .timeline_start,
+            2_900_000
+        );
+        assert_eq!(app.engine.undo_depth(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn move_commit_guards_ignore_locked_noop_and_surface_invalid_transactions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            fps: Rational::new(30, 1),
+            ..CanvasSettings::default()
+        });
+        push_text_track(
+            &mut project,
+            "t1",
+            &[("a", 1_000_000, 2_000_000), ("b", 4_000_000, 1_000_000)],
+        );
+        push_text_track(&mut project, "t2", &[]);
+        project.push_track(Track::new(TrackId::from("v1"), TrackKind::Video, "Video"));
+        let mut app = test_app_with_project(project)?;
+        app.set_timeline_tool(TimelineTool::Move);
+        let preview = PreviewOverride {
+            clip_id: ClipId::from("a"),
+            source_start: 1_000_000,
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 5_000_000,
+        };
+
+        app.set_track_locked(TrackId::from("t2"), true);
+        let _ = app.update(Message::ClipMovePreview(
+            app.snapshot.identity(),
+            Some(preview.clone()),
+        ));
+        let _ = app.update(Message::MoveClip {
+            snapshot_id: app.snapshot.identity(),
+            clip_id: ClipId::from("a"),
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 5_000_000,
+        });
+        assert_eq!(app.snapshot().revision(), 0);
+        assert_eq!(app.engine.undo_depth(), 0);
+        assert!(app.preview_override().is_none());
+        app.set_track_locked(TrackId::from("t2"), false);
+
+        let _ = app.update(Message::MoveClip {
+            snapshot_id: app.snapshot.identity(),
+            clip_id: ClipId::from("a"),
+            target_track_id: TrackId::from("t1"),
+            timeline_start: 1_000_000,
+        });
+        assert_eq!(
+            app.snapshot().revision(),
+            0,
+            "no-op move creates no transaction"
+        );
+        assert_eq!(app.engine.undo_depth(), 0);
+
+        app.set_track_locked(TrackId::from("t1"), true);
+        let _ = app.update(Message::MoveClip {
+            snapshot_id: app.snapshot.identity(),
+            clip_id: ClipId::from("a"),
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 5_000_000,
+        });
+        assert_eq!(app.snapshot().revision(), 0);
+        assert_eq!(app.engine.undo_depth(), 0);
+        app.set_track_locked(TrackId::from("t1"), false);
+
+        let _ = app.update(Message::ClipMovePreview(
+            app.snapshot.identity(),
+            Some(preview.clone()),
+        ));
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Scrub));
+        assert!(app.preview_override().is_none());
+        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        app.set_timeline_tool(TimelineTool::Move);
+
+        let _ = app.update(Message::MoveClip {
+            snapshot_id: app.snapshot.identity(),
+            clip_id: ClipId::from("a"),
+            target_track_id: TrackId::from("v1"),
+            timeline_start: 1_000_000,
+        });
+        assert_eq!(app.snapshot().revision(), 0);
+        assert_eq!(app.engine.undo_depth(), 0);
+        assert!(
+            app.action_error()
+                .is_some_and(|error| error.contains("Edit rejected"))
+        );
+        let _ = app.update(Message::DismissActionError);
+
+        let _ = app.update(Message::ClipMovePreview(
+            app.snapshot.identity(),
+            Some(preview),
+        ));
+        let _ = app.update(Message::MoveClip {
+            snapshot_id: app.snapshot.identity(),
+            clip_id: ClipId::from("a"),
+            target_track_id: TrackId::from("t1"),
+            timeline_start: 3_000_000,
+        });
+        assert_eq!(app.snapshot().revision(), 0);
+        assert_eq!(app.engine.undo_depth(), 0);
+        assert!(app.preview_override().is_none());
+        assert!(
+            app.action_error()
+                .is_some_and(|error| error.contains("Edit rejected"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_move_drag_after_edit_and_project_load_never_commits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(move_test_project())?;
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
+        let bounds = Rectangle {
+            x: 40.0,
+            y: 30.0,
+            width: 1_000.0,
+            height: 300.0,
+        };
+        let cache = canvas::Cache::new();
+        let mut state = TimelineState::default();
+        let press_point = Point::new(bounds.x + 120.0, bounds.y + 50.0);
+        let moved_point = Point::new(bounds.x + 310.0, bounds.y + 50.0);
+        let mut program = timeline_program(&app, &cache);
+        let (message, _) =
+            timeline_press(&program, &mut state, bounds, press_point).ok_or("stale press")?;
+        assert_eq!(message, None);
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &move_drag_event(moved_point),
+            bounds,
+            moved_point,
+        )
+        .ok_or("stale drag move")?;
+        let preview_message = message.ok_or("stale preview message")?;
+        assert!(matches!(
+            preview_message,
+            Message::ClipMovePreview(_, Some(_))
+        ));
+        let original_id = app.snapshot.identity();
+        let _ = app.update(preview_message.clone());
+        assert!(app.preview_override().is_some());
+
+        app.apply_transaction(Transaction::new(
+            "add overlay track",
+            EditSource::Human,
+            vec![EditCommand::AddTrack {
+                track: Track::new(TrackId::from("t3"), TrackKind::OverlayText, "T3"),
+            }],
+        ))?;
+        assert_eq!(app.snapshot().revision(), 1);
+        assert_eq!(app.engine.undo_depth(), 1);
+        assert!(
+            app.preview_override().is_none(),
+            "project edits clear transient preview override"
+        );
+
+        program = timeline_program(&app, &cache);
+        let (message, status) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &move_drag_event(moved_point),
+            bounds,
+            moved_point,
+        )
+        .ok_or("stale cancel after edit")?;
+        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(message, Some(Message::ClipMovePreview(original_id, None)));
+        let _ = app.update(preview_message);
+        assert!(app.preview_override().is_none());
+        let _ = app.update(Message::MoveClip {
+            snapshot_id: original_id,
+            clip_id: ClipId::from("a"),
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 2_900_000,
+        });
+        assert!(!state.has_clip_drag());
+        let _ = app.update(message.ok_or("stale preview cancel")?);
+        assert_eq!(app.snapshot().revision(), 1);
+        assert_eq!(app.engine.undo_depth(), 1);
+        assert_eq!(
+            app.snapshot()
+                .project()
+                .find_clip(&ClipId::from("a"))
+                .ok_or("clip after stale cancel")?
+                .2
+                .timeline_start,
+            1_000_000
+        );
+        assert!(
+            timeline_mouse_update(
+                &program,
+                &mut state,
+                &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                bounds,
+                moved_point,
+            )
+            .is_none(),
+            "release after stale cancel must not commit"
+        );
+
+        let (message, _) =
+            timeline_press(&program, &mut state, bounds, press_point).ok_or("load press")?;
+        assert_eq!(message, None);
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &move_drag_event(moved_point),
+            bounds,
+            moved_point,
+        )
+        .ok_or("load drag move")?;
+        let _ = app.update(message.ok_or("load preview message")?);
+        assert!(app.preview_override().is_some());
+        app.load_project(move_test_project())?;
+        assert!(app.preview_override().is_none());
+        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        let loaded_revision = app.snapshot().revision();
+        assert_eq!(app.engine.undo_depth(), 0);
+        let loaded_program = timeline_program(&app, &cache);
+        assert!(
+            timeline_mouse_update(
+                &loaded_program,
+                &mut state,
+                &move_drag_event(moved_point),
+                bounds,
+                moved_point,
+            )
+            .is_none(),
+            "project load invalidates the old drag instead of committing it"
+        );
+        assert!(!state.has_clip_drag());
+        assert_eq!(app.snapshot().revision(), loaded_revision);
+        assert_eq!(app.engine.undo_depth(), 0);
         Ok(())
     }
 }

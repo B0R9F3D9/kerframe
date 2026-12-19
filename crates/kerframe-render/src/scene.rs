@@ -60,13 +60,58 @@
 use std::time::{Duration, Instant};
 
 use kerframe_core::{
-    AssetId, AssetKind, AssetStatus, BlendMode, ColorMatrix, ColorMetadata, ColorPrimaries,
-    ColorRange, Crop, PixelFormat, Project, SampledTransform, TimeUs, TrackKind, TransferFunction,
-    scale_time_us,
+    AssetId, AssetKind, AssetStatus, BlendMode, Clip, ClipId, ColorMatrix, ColorMetadata,
+    ColorPrimaries, ColorRange, Crop, PixelFormat, Project, SampledTransform, TimeUs, TrackId,
+    TrackKind, TransferFunction, scale_time_us,
 };
+
 use kerframe_media::{FrameOffsets, FramePayload, FrameProvider, FrameRequest, VideoFrame};
 
 use crate::color::linear_premultiplied;
+
+/// Transient placement of a clip for the preview compositor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreviewOverride {
+    pub clip_id: ClipId,
+    /// Original start in the immutable snapshot, for binary lookup while dragging.
+    pub source_start: TimeUs,
+    pub target_track_id: TrackId,
+    pub timeline_start: TimeUs,
+}
+
+impl PreviewOverride {
+    fn resolve<'a>(&self, project: &'a Project) -> Option<(&'a Clip, TrackKind, TrackKind)> {
+        if self.timeline_start < 0 {
+            return None;
+        }
+        let (_, target) = project.find_track(&self.target_track_id)?;
+        project.timeline.tracks.iter().find_map(|track| {
+            let index = track
+                .clips
+                .partition_point(|clip| clip.timeline_start < self.source_start);
+            let clip = track.clips.get(index)?;
+            (clip.timeline_start == self.source_start
+                && clip.id == self.clip_id
+                && self.timeline_start.checked_add(clip.duration).is_some())
+            .then_some((clip.as_ref(), track.kind, target.kind))
+        })
+    }
+
+    /// During playback the worker can reach either interval before the next UI event.
+    /// A paused preview only needs the override for its quantized frame time.
+    #[must_use]
+    pub fn affects_preview(&self, project: &Project, paused_frame_us: Option<TimeUs>) -> bool {
+        let Some((clip, source, target)) = self.resolve(project) else {
+            return false;
+        };
+        let visible = |kind, start: TimeUs| {
+            kind != TrackKind::Audio
+                && paused_frame_us
+                    .is_none_or(|time| (start..start.saturating_add(clip.duration)).contains(&time))
+        };
+        clip.enabled && (visible(source, self.source_start) || visible(target, self.timeline_start))
+    }
+}
 
 /// CPU-computed clip-space affine and fragment parameters of one layer quad.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -422,6 +467,28 @@ pub fn prepare_scene(
     output_h: u32,
     max_texture_dimension_2d: u32,
 ) -> PreparedScene {
+    prepare_scene_with_override(
+        project,
+        time_us,
+        provider,
+        output_w,
+        output_h,
+        max_texture_dimension_2d,
+        None,
+    )
+}
+
+/// Prepares visible layers like [`prepare_scene`], optionally rendering a single transient clip
+/// move without mutating the project. Invalid source, target or time bounds leave the base scene intact.
+pub fn prepare_scene_with_override(
+    project: &Project,
+    time_us: TimeUs,
+    provider: &mut dyn FrameProvider,
+    output_w: u32,
+    output_h: u32,
+    max_texture_dimension_2d: u32,
+    preview_override: Option<&PreviewOverride>,
+) -> PreparedScene {
     let mut layers = Vec::new();
     let mut decode_time = Duration::ZERO;
     let logical_w = if project.canvas.width > 0 {
@@ -439,22 +506,41 @@ pub fn prepare_scene(
     let output_scale = (scale_x * scale_y).sqrt();
     let canvas_wf = logical_w as f32;
     let canvas_hf = logical_h as f32;
+    // Validated tracks are sorted and non-overlapping. Search the original positions
+    // and inject the moved clip separately so a move never invalidates the search order.
+    let moved = preview_override.and_then(|placement| {
+        placement
+            .resolve(project)
+            .map(|(clip, _, _)| (clip, placement))
+    });
 
     for track in &project.timeline.tracks {
         if track.kind == TrackKind::Audio {
             continue;
         }
+        let first = track
+            .clips
+            .partition_point(|clip| clip.timeline_end() <= time_us);
+        let original = track.clips[first..]
+            .iter()
+            .take_while(|clip| clip.timeline_start <= time_us)
+            .filter(|clip| moved.is_none_or(|(source, _)| source.id != clip.id))
+            .map(|clip| (clip.as_ref(), clip.timeline_start));
+        let inserted = moved
+            .filter(|(_, placement)| placement.target_track_id == track.id)
+            .map(|(clip, placement)| (clip, placement.timeline_start));
         let mut active_slot: u8 = 0;
-        for clip in &track.clips {
+        for (clip, timeline_start) in original.chain(inserted) {
             if !clip.enabled {
                 continue;
             }
-            if time_us < clip.timeline_start || time_us >= clip.timeline_end() {
+            let timeline_end = timeline_start.saturating_add(clip.duration);
+            if time_us < timeline_start || time_us >= timeline_end {
                 continue;
             }
             let lane_slot = active_slot;
             active_slot = active_slot.saturating_add(1);
-            let local_time = time_us.saturating_sub(clip.timeline_start);
+            let local_time = time_us.saturating_sub(timeline_start);
             let sampled = clip.transform.sample(local_time);
             let opacity = sampled.opacity.clamp(0.0, 1.0);
             if opacity <= 0.0 || !opacity.is_finite() {
@@ -528,8 +614,8 @@ fn displayed_dimensions(width: u32, height: u32, quarters: u32) -> (u32, u32) {
 
 fn resolve_content(
     project: &Project,
-    clip: &kerframe_core::Clip,
-    lane: &kerframe_core::TrackId,
+    clip: &Clip,
+    lane: &TrackId,
     lane_slot: u8,
     local_time: TimeUs,
     provider: &mut dyn FrameProvider,
@@ -650,7 +736,7 @@ fn frame_is_usable(frame: &VideoFrame, max_texture_dimension_2d: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kerframe_core::Vec2;
+    use kerframe_core::{Track, Vec2};
     use kerframe_media::{FrameSet, MediaError};
     use std::sync::Arc;
 
@@ -779,12 +865,12 @@ mod tests {
             },
         ));
         project.assets.insert(asset.id.clone(), Arc::new(asset));
-        let track = Arc::new(kerframe_core::Track {
-            id: kerframe_core::TrackId::from("t1"),
+        let track = Arc::new(Track {
+            id: TrackId::from("t1"),
             kind: TrackKind::Video,
             name: "Video".to_owned(),
-            clips: vec![Arc::new(kerframe_core::Clip::new_media(
-                kerframe_core::ClipId::from("c1"),
+            clips: vec![Arc::new(Clip::new_media(
+                ClipId::from("c1"),
                 AssetId::from("a1"),
                 0,
                 0,
@@ -832,12 +918,12 @@ mod tests {
             },
         ));
         project.assets.insert(asset.id.clone(), Arc::new(asset));
-        project.timeline.tracks.push(Arc::new(kerframe_core::Track {
-            id: kerframe_core::TrackId::from("t1"),
+        project.timeline.tracks.push(Arc::new(Track {
+            id: TrackId::from("t1"),
             kind: TrackKind::Video,
             name: "Video".to_owned(),
-            clips: vec![Arc::new(kerframe_core::Clip::new_media(
-                kerframe_core::ClipId::from("c1"),
+            clips: vec![Arc::new(Clip::new_media(
+                ClipId::from("c1"),
                 AssetId::from("a1"),
                 0,
                 0,
@@ -880,5 +966,127 @@ mod tests {
         assert_eq!(displayed_dimensions(160, 90, 1), (90, 160));
         assert_eq!(displayed_dimensions(160, 90, 2), (160, 90));
         assert_eq!(displayed_dimensions(160, 90, 3), (90, 160));
+    }
+
+    #[test]
+    fn move_across_another_clip_preserves_half_open_visibility() {
+        let mut project = Project::new(kerframe_core::CanvasSettings::default());
+        let mut track = Track::new(TrackId::from("titles"), TrackKind::OverlayText, "Titles");
+        for (id, start) in [("a", 0), ("b", 1_000_000)] {
+            track.push_clip(Clip::new_text(
+                ClipId::from(id),
+                kerframe_core::TextClipData::plain(id),
+                start,
+                1_000_000,
+            ));
+        }
+        project.push_track(track);
+        let placement = PreviewOverride {
+            clip_id: ClipId::from("a"),
+            source_start: 0,
+            target_track_id: TrackId::from("titles"),
+            timeline_start: 2_000_000,
+        };
+        let mut provider = FailingProvider;
+        for (time, count) in [
+            (0, 0),
+            (999_999, 0),
+            (1_000_000, 1),
+            (2_000_000, 1),
+            (2_999_999, 1),
+            (3_000_000, 0),
+        ] {
+            let frame = prepare_scene_with_override(
+                &project,
+                time,
+                &mut provider,
+                64,
+                36,
+                4096,
+                Some(&placement),
+            );
+            assert_eq!(frame.layers.len(), count, "at {time} us");
+        }
+    }
+
+    #[test]
+    fn preview_override_moves_clip_for_render_without_mutating_project() {
+        let mut project = Project::new(kerframe_core::CanvasSettings::default());
+        let mut first = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
+        first.clips.push(Arc::new(Clip::new_text(
+            ClipId::from("c1"),
+            kerframe_core::TextClipData::plain("title"),
+            0,
+            1_000_000,
+        )));
+        project.timeline.tracks.push(Arc::new(first));
+        project.timeline.tracks.push(Arc::new(Track::new(
+            TrackId::from("t2"),
+            TrackKind::OverlayText,
+            "T2",
+        )));
+        let mut provider = FailingProvider;
+        let base_early = prepare_scene(&project, 0, &mut provider, 64, 36, 4096);
+        assert_eq!(base_early.layers.len(), 1);
+        let base_late = prepare_scene(&project, 1_500_000, &mut provider, 64, 36, 4096);
+        assert!(base_late.layers.is_empty());
+
+        let moved = PreviewOverride {
+            clip_id: ClipId::from("c1"),
+            source_start: 0,
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 1_000_000,
+        };
+        let scene = prepare_scene_with_override(
+            &project,
+            1_500_000,
+            &mut provider,
+            64,
+            36,
+            4096,
+            Some(&moved),
+        );
+        assert_eq!(
+            scene.layers.len(),
+            1,
+            "override clip is active on target track"
+        );
+        let scene_early =
+            prepare_scene_with_override(&project, 0, &mut provider, 64, 36, 4096, Some(&moved));
+        assert!(scene_early.layers.is_empty(), "source slot is skipped");
+
+        let original = project.find_clip(&ClipId::from("c1")).unwrap().2;
+        assert_eq!(original.timeline_start, 0);
+        assert!(project.validate().is_ok());
+        for invalid_start in [-1_000_000, TimeUs::MAX] {
+            let invalid = PreviewOverride {
+                timeline_start: invalid_start,
+                ..moved.clone()
+            };
+            let fallback = prepare_scene_with_override(
+                &project,
+                0,
+                &mut provider,
+                64,
+                36,
+                4096,
+                Some(&invalid),
+            );
+            assert_eq!(fallback.layers.len(), 1);
+            assert!(!invalid.affects_preview(&project, None));
+        }
+        let unknown = PreviewOverride {
+            clip_id: ClipId::from("missing"),
+            source_start: 0,
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 5_000_000,
+        };
+        let fallback =
+            prepare_scene_with_override(&project, 0, &mut provider, 64, 36, 4096, Some(&unknown));
+        assert_eq!(
+            fallback.layers.len(),
+            1,
+            "unknown override falls back to base scene"
+        );
     }
 }

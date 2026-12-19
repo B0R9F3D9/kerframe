@@ -2,7 +2,7 @@
 
 use std::sync::{Condvar, Mutex, PoisonError};
 
-use crate::{Compositor, RenderDevice, RenderError, RgbaFrame};
+use crate::{Compositor, PreviewOverride, RenderDevice, RenderError, RgbaFrame};
 use kerframe_core::{Project, TimeUs};
 use kerframe_media::FrameProvider;
 
@@ -158,11 +158,25 @@ impl GpuContext {
         width: u32,
         height: u32,
     ) -> Result<RgbaFrame, RenderError> {
+        self.render_rgba8_with_override(project, time_us, provider, width, height, None)
+    }
+
+    /// Renders one RGBA8 preview frame with an optional transient clip move override that is
+    /// applied only to this render call and never mutates the project snapshot.
+    pub fn render_rgba8_with_override(
+        &self,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+        preview_override: Option<&PreviewOverride>,
+    ) -> Result<RgbaFrame, RenderError> {
         let compositor = self
             .compositor
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        compositor.render_rgba8_frame(
+        compositor.render_rgba8_frame_with_override(
             &self.device,
             &self.queue,
             project,
@@ -170,6 +184,7 @@ impl GpuContext {
             provider,
             width,
             height,
+            preview_override,
         )
     }
 

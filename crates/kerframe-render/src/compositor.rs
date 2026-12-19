@@ -106,7 +106,10 @@ use crate::output_pass::{
     OutputFormat, OutputPassCache, OutputRange, PendingReadback, SurfaceOutputFormat, align_up_4,
     check_poll_result, encode_output, encode_output_to_surface, unpack_p010le, unpack_planar10_le,
 };
-use crate::scene::{LayerContent, LayerFrameKey, PreparedLayer, PreparedScene, prepare_scene};
+use crate::scene::{
+    LayerContent, LayerFrameKey, PreparedLayer, PreparedScene, PreviewOverride, prepare_scene,
+    prepare_scene_with_override,
+};
 
 /// Wall-clock stage timings of one rendered frame.
 ///
@@ -288,8 +291,34 @@ impl Compositor {
         width: u32,
         height: u32,
     ) -> Result<RgbaFrame, RenderError> {
-        let (frame, _timings) =
-            self.render_rgba8_timed(device, queue, project, time_us, provider, width, height)?;
+        self.render_rgba8_frame_with_override(
+            device, queue, project, time_us, provider, width, height, None,
+        )
+    }
+
+    /// Renders straight-alpha sRGB RGBA8 while applying an optional transient clip move override
+    /// to scene preparation only. The caller's project is never mutated.
+    pub fn render_rgba8_frame_with_override(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+        preview_override: Option<&PreviewOverride>,
+    ) -> Result<RgbaFrame, RenderError> {
+        let (frame, _timings) = self.render_rgba8_timed_with_override(
+            device,
+            queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+            preview_override,
+        )?;
         Ok(frame)
     }
 
@@ -677,8 +706,33 @@ impl Compositor {
         height: u32,
         format: OutputFormat,
     ) -> Result<PendingFrame, RenderError> {
+        self.submit_output_timed_with_override(
+            device, queue, project, time_us, provider, width, height, format, None,
+        )
+    }
+
+    fn submit_output_timed_with_override(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+        format: OutputFormat,
+        preview_override: Option<&PreviewOverride>,
+    ) -> Result<PendingFrame, RenderError> {
         self.submit_scene_timed(device, queue, project, width, height, format, |limit| {
-            prepare_scene(project, time_us, provider, width, height, limit)
+            prepare_scene_with_override(
+                project,
+                time_us,
+                provider,
+                width,
+                height,
+                limit,
+                preview_override,
+            )
         })
     }
 
@@ -904,7 +958,23 @@ impl Compositor {
         width: u32,
         height: u32,
     ) -> Result<(RgbaFrame, FrameTimings), RenderError> {
-        let pending = self.submit_output_timed(
+        self.render_rgba8_timed_with_override(
+            device, queue, project, time_us, provider, width, height, None,
+        )
+    }
+
+    pub(crate) fn render_rgba8_timed_with_override(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+        preview_override: Option<&PreviewOverride>,
+    ) -> Result<(RgbaFrame, FrameTimings), RenderError> {
+        let pending = self.submit_output_timed_with_override(
             device,
             queue,
             project,
@@ -913,6 +983,7 @@ impl Compositor {
             width,
             height,
             OutputFormat::Rgba8,
+            preview_override,
         )?;
         let (output, timings) = self.finish_pending(device, pending)?;
         match output {

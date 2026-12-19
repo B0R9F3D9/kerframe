@@ -156,4 +156,5 @@ pub use preview::{
     ClockSample, DEFAULT_VSYNC_INTERVAL, MasterClock, PREVIEW_QUEUE_DEPTH, PREVIEW_RING_SLOTS,
     PreviewFrame, PreviewRenderer, PreviewRendererConfig, PreviewRequest, PreviewScale,
 };
+pub use scene::PreviewOverride;
 pub use wgpu;

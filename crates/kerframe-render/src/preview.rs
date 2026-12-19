@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use kerframe_core::{ProjectSnapshot, TimeUs};
 use kerframe_media::MediaEngine;
 
-use crate::{GpuContext, RenderError, RgbaFrame};
+use crate::{GpuContext, PreviewOverride, RenderError, RgbaFrame};
 
 /// Number of reusable output texture slots owned by a preview worker.
 pub const PREVIEW_RING_SLOTS: usize = 3;
@@ -79,6 +79,24 @@ pub struct PreviewRequest {
     pub preview_scale: PreviewScale,
     pub viewport_width: u32,
     pub viewport_height: u32,
+    pub preview_override: Option<PreviewOverride>,
+}
+
+fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&PreviewOverride>) {
+    let Some(preview_override) = preview_override else {
+        hasher.update(&[0]);
+        return;
+    };
+    hasher.update(&[1]);
+    for value in [
+        preview_override.clip_id.as_str(),
+        preview_override.target_track_id.as_str(),
+    ] {
+        hasher.update(&(value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+    hasher.update(&preview_override.source_start.to_le_bytes());
+    hasher.update(&preview_override.timeline_start.to_le_bytes());
 }
 
 impl PreviewRequest {
@@ -106,12 +124,13 @@ impl PreviewRequest {
     pub fn view_key(&self) -> [u8; 32] {
         let (width, height) = self.render_dimensions();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"kerframe-preview-view-v2");
+        hasher.update(b"kerframe-preview-view-v3");
         hasher.update(&self.snapshot.identity().to_le_bytes());
         hasher.update(&self.snapshot.revision().to_le_bytes());
         hasher.update(&width.to_le_bytes());
         hasher.update(&height.to_le_bytes());
         hasher.update(&self.preview_scale.factor().to_bits().to_le_bytes());
+        hash_preview_override(&mut hasher, self.preview_override.as_ref());
         *hasher.finalize().as_bytes()
     }
 
@@ -120,13 +139,14 @@ impl PreviewRequest {
         let (width, height) = self.render_dimensions();
         let playhead = self.render_playhead_us();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"kerframe-preview-v2");
+        hasher.update(b"kerframe-preview-v3");
         hasher.update(&self.snapshot.identity().to_le_bytes());
         hasher.update(&self.snapshot.revision().to_le_bytes());
         hasher.update(&playhead.to_le_bytes());
         hasher.update(&width.to_le_bytes());
         hasher.update(&height.to_le_bytes());
         hasher.update(&self.preview_scale.factor().to_bits().to_le_bytes());
+        hash_preview_override(&mut hasher, self.preview_override.as_ref());
         *hasher.finalize().as_bytes()
     }
 
@@ -402,12 +422,13 @@ impl PreviewRenderer {
                     }
                 });
                 let (width, height) = request.render_dimensions();
-                gpu.render_rgba8(
+                gpu.render_rgba8_with_override(
                     request.snapshot.project(),
                     request.playhead_us,
                     engine,
                     width,
                     height,
+                    request.preview_override.as_ref(),
                 )
             },
             config,
@@ -888,7 +909,7 @@ mod tests {
         ClockSample, MasterClock, PREVIEW_QUEUE_DEPTH, PREVIEW_RING_SLOTS, PreviewRenderer,
         PreviewRendererConfig, PreviewRequest, PreviewScale,
     };
-    use crate::{GpuContext, RenderError, RgbaFrame};
+    use crate::{GpuContext, PreviewOverride, RenderError, RgbaFrame};
 
     fn project_with_canvas(width: u32, height: u32) -> Project {
         Project::new(CanvasSettings {
@@ -913,6 +934,7 @@ mod tests {
             preview_scale,
             viewport_width: 16,
             viewport_height: 16,
+            preview_override: None,
         }
     }
 
@@ -923,6 +945,118 @@ mod tests {
             height,
             data: vec![0; (width * height * 4) as usize],
         })
+    }
+
+    #[test]
+    fn preview_override_changes_view_and_frame_hash_without_touching_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = snapshot(project_with_canvas(16, 16));
+        let base = request(&snapshot, 0, PreviewScale::Full);
+        let moved_override = PreviewOverride {
+            clip_id: ClipId::from("c1"),
+            source_start: 0,
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 100_000,
+        };
+        let mut moved = base.clone();
+        moved.preview_override = Some(moved_override.clone());
+        let mut moved_further = base.clone();
+        moved_further.preview_override = Some(PreviewOverride {
+            timeline_start: 200_000,
+            ..moved_override.clone()
+        });
+        assert_ne!(base.view_key(), moved.view_key());
+        assert_ne!(base.root_node_hash(), moved.root_node_hash());
+        assert_ne!(moved.view_key(), moved_further.view_key());
+        assert_ne!(moved.root_node_hash(), moved_further.root_node_hash());
+        assert_eq!(
+            moved.with_playhead(500_000).preview_override,
+            Some(moved_override)
+        );
+        assert_eq!(snapshot.revision(), 1);
+        assert!(snapshot.project().timeline.tracks.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn real_gpu_preview_applies_override_without_mutating_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(gpu) = GpuContext::new() else {
+            return Ok(());
+        };
+        let mut project = project_with_canvas(64, 36);
+        let mut track = Track::new(TrackId::from("text"), TrackKind::OverlayText, "Text");
+        track.clips.push(Arc::new(Clip::new_text(
+            ClipId::from("title"),
+            TextClipData::plain("preview"),
+            0,
+            1_000_000,
+        )));
+        project.timeline.tracks.push(Arc::new(track));
+        let snapshot = Arc::new(ProjectSnapshot::new(1, project));
+        let renderer = PreviewRenderer::spawn_gpu(
+            Arc::new(gpu),
+            None,
+            PreviewRendererConfig {
+                clock: None,
+                vsync_interval: Duration::from_millis(16),
+            },
+        )?;
+        let base = PreviewRequest {
+            snapshot: Arc::clone(&snapshot),
+            playhead_us: 0,
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+        };
+        renderer.request(base.clone());
+        let base_frame = renderer
+            .wait_for_request(&base, Duration::from_secs(5))
+            .ok_or("base GPU preview frame")?;
+        assert!(
+            base_frame
+                .image
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] == 255)
+        );
+
+        let moved = PreviewRequest {
+            snapshot: Arc::clone(&snapshot),
+            preview_override: Some(PreviewOverride {
+                clip_id: ClipId::from("title"),
+                source_start: 0,
+                target_track_id: TrackId::from("text"),
+                timeline_start: 1_000_000,
+            }),
+            ..base
+        };
+        renderer.request(moved.clone());
+        let moved_frame = renderer
+            .wait_for_request(&moved, Duration::from_secs(5))
+            .ok_or("overridden GPU preview frame")?;
+        assert_ne!(moved_frame.root_node_hash, base_frame.root_node_hash);
+        assert!(
+            moved_frame
+                .image
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 0),
+            "moved-away clip must disappear from the transient preview"
+        );
+        let original = snapshot
+            .project()
+            .find_clip(&ClipId::from("title"))
+            .ok_or("original clip")?
+            .2;
+        assert_eq!(original.timeline_start, 0);
+        assert_eq!(snapshot.revision(), 1);
+        Ok(())
     }
 
     struct TestClock {
@@ -1765,6 +1899,7 @@ mod tests {
             preview_scale: PreviewScale::Full,
             viewport_width: 64,
             viewport_height: 36,
+            preview_override: None,
         };
         renderer.request(full.clone());
         let frame = renderer
@@ -1795,6 +1930,7 @@ mod tests {
             preview_scale: PreviewScale::Half,
             viewport_width: 64,
             viewport_height: 36,
+            preview_override: None,
         };
         renderer.request(half.clone());
         assert!(
