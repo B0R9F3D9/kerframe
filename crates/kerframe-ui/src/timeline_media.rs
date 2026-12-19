@@ -1301,6 +1301,13 @@ fn apply_peak_event(
                 .states
                 .get(&pending.asset_id)
                 .and_then(|asset| asset.fingerprint);
+            if pending
+                .expected_fingerprint
+                .zip(current_fingerprint)
+                .is_some_and(|(expected, current)| expected != current)
+            {
+                return;
+            }
             let fingerprint_changed = pending
                 .expected_fingerprint
                 .is_some_and(|expected| expected != level.asset_fingerprint)
@@ -1404,6 +1411,13 @@ fn apply_thumbnail_event(
                 .states
                 .get(&pending.asset_id)
                 .and_then(|asset| asset.fingerprint);
+            if pending
+                .expected_fingerprint
+                .zip(current_fingerprint)
+                .is_some_and(|(expected, current)| expected != current)
+            {
+                return;
+            }
             let fingerprint_changed = pending
                 .expected_fingerprint
                 .is_some_and(|expected| expected != batch.asset_fingerprint)
@@ -1781,7 +1795,10 @@ mod tests {
         Asset, AssetId, AssetStatus, CanvasSettings, Clip, ClipId, Project, TimeRemap, Track,
         TrackId, TrackKind,
     };
-    use kerframe_media::{asset_from_probe, probe_file};
+    use kerframe_media::{
+        AssetFingerprint, PeakBlock, PeaksHeader, PeaksLevel, ThumbnailBatchResult, ThumbnailEntry,
+        ThumbnailTile, asset_from_probe, probe_file,
+    };
 
     use super::TimelineMediaService;
     use crate::timeline::TimelineViewport;
@@ -2281,6 +2298,303 @@ mod tests {
         prune_acked_tile_updates(&mut state);
         assert!(state.tile_updates_by_slot.is_empty());
         assert!(state.atlas_snapshot.tiles.is_empty());
+    }
+
+    #[test]
+    fn ten_zoomed_audio_tracks_emit_one_bounded_instanced_peak_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{AssetMediaState, PeaksLevelKey};
+        use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata};
+        use kerframe_media::{AssetFingerprint, PeakBlock, PeaksHeader, PeaksLevel};
+
+        let asset_id = AssetId::from("tone");
+        let mut project = Project::new(CanvasSettings::default());
+        let mut asset = Asset::new(
+            asset_id.clone(),
+            AssetKind::Audio,
+            "tone.wav",
+            "",
+            AssetMetadata {
+                duration_us: 12_000_000,
+                ..AssetMetadata::default()
+            },
+        );
+        asset.status = AssetStatus::Online;
+        project.assets.insert(asset_id.clone(), Arc::new(asset));
+        for index in 0..10usize {
+            let mut track = Track::new(
+                TrackId::from(format!("a{index}")),
+                TrackKind::Audio,
+                format!("Audio {index}"),
+            );
+            track.push_clip(Clip::new_media(
+                ClipId::from(format!("clip-{index}")),
+                asset_id.clone(),
+                0,
+                0,
+                12_000_000,
+            ));
+            project.push_track(track);
+        }
+        let snapshot = kerframe_core::ProjectSnapshot::new(1, project);
+        let registry = crate::theme::ThemeRegistry::builtin();
+        let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())?;
+        let service = TimelineMediaService::new();
+        {
+            let mut state = service.inner.state.lock().map_err(|_| "state poisoned")?;
+            state.session = 1;
+            let mut asset_state = AssetMediaState::new(1);
+            asset_state.fingerprint = Some(AssetFingerprint(42));
+            let blocks: Vec<PeakBlock> = (0..1200)
+                .map(|index| PeakBlock::new(-(index % 7) as i16 * 3000, (index % 5) as i16 * 4000))
+                .collect();
+            asset_state.peaks.insert(
+                PeaksLevelKey {
+                    stream_index: 0,
+                    step_ms: super::TIMELINE_PEAK_STEP_MS,
+                    desired_level: 0,
+                },
+                Arc::new(PeaksLevel {
+                    asset_fingerprint: AssetFingerprint(42),
+                    header: PeaksHeader {
+                        version: 1,
+                        header_size: 72,
+                        step_ms: super::TIMELINE_PEAK_STEP_MS,
+                        count: 1200,
+                        level_count: 1,
+                        channels: 2,
+                        sample_rate: 48_000,
+                        path_hash: [0; 8],
+                        file_size: 1,
+                        mtime_ns: 0,
+                        dev: 0,
+                        ino: 0,
+                        total_samples: 576_000,
+                    },
+                    level: 0,
+                    blocks,
+                }),
+            );
+            state.states.insert(asset_id, asset_state);
+        }
+        // Zoom to the full 12s clip over 1200px: 1200 10ms bars per track, 10 tracks.
+        let viewport = TimelineViewport::new(0, 12_000_000, 1200.0)?;
+        let frame = service.build_gpu_frame(&snapshot, &tokens, viewport, 1200.0, 600.0);
+        let peaks = frame.peaks.as_ref().ok_or("peaks primitive")?;
+        assert_eq!(peaks.count(), 12_000);
+        assert_eq!(peaks.bars().len(), 12_000);
+        assert!(
+            peaks.bars().iter().all(|bar| bar.rect[2] > bar.rect[0]
+                && bar.rect[1] > bar.rect[3]
+                && bar.rect[0] >= -1.001
+                && bar.rect[2] <= 1.001),
+            "instanced bars stay inside clip/viewport bounds"
+        );
+        let cached = service.build_gpu_frame(&snapshot, &tokens, viewport, 1200.0, 600.0);
+        assert!(
+            Arc::ptr_eq(&frame, &cached),
+            "unchanged zoom/viewport reuses the cached GPU frame without re-encoding"
+        );
+        let mut recolored = tokens.clone();
+        recolored.nle.waveform_fill.r ^= 1;
+        let changed = service.build_gpu_frame(&snapshot, &recolored, viewport, 1200.0, 600.0);
+        assert!(!Arc::ptr_eq(&frame, &changed));
+        // Zoomed in to 1s over 1200px: only 100 source bars per track are encoded (1000 total).
+        let zoomed = TimelineViewport::new(0, 1_000_000, 1200.0)?;
+        let frame = service.build_gpu_frame(&snapshot, &tokens, zoomed, 1200.0, 600.0);
+        assert_eq!(
+            frame
+                .peaks
+                .as_ref()
+                .map(crate::gpu_primitives::PeaksPrimitive::count),
+            Some(1000)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_session_generation_and_fingerprint_results_are_discarded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            AssetMediaState, PeaksLevelKey, PendingPeak, PendingThumbnail, TimelineMediaState,
+            apply_peak_event, apply_thumbnail_event,
+        };
+        let asset_id = AssetId::from("asset");
+        let fingerprint = AssetFingerprint(10);
+        let tile = Arc::new(ThumbnailTile {
+            asset_fingerprint: fingerprint,
+            stream_index: 0,
+            pts_us: 0,
+            rgba: Arc::from(vec![7u8; crate::gpu_primitives::ATLAS_TILE_BYTES].into_boxed_slice()),
+        });
+        let batch = ThumbnailBatchResult {
+            asset_id: asset_id.clone(),
+            asset_fingerprint: fingerprint,
+            stream_index: 0,
+            entries: vec![ThumbnailEntry {
+                requested_pts_us: 0,
+                keyframe_pts_us: 0,
+                tile,
+                from_cache: false,
+            }],
+            failures: Vec::new(),
+            keyframe_pts: vec![0],
+            decoded_keyframes: 1,
+            cached_keyframes: 0,
+        };
+        let mut state = TimelineMediaState::new(2);
+        let mut asset_state = AssetMediaState::new(3);
+        asset_state.fingerprint = Some(fingerprint);
+        state.states.insert(asset_id.clone(), asset_state);
+        state.wanted_thumbnails.insert((asset_id.clone(), 0));
+
+        // Old project session result arriving after reset/switch.
+        state.pending_thumbnails.insert(
+            1,
+            PendingThumbnail {
+                session: 1,
+                asset_id: asset_id.clone(),
+                generation: 3,
+                expected_fingerprint: Some(fingerprint),
+                targets: vec![0],
+                cancel: None,
+            },
+        );
+        apply_thumbnail_event(&mut state, 1, Ok(batch.clone()));
+        assert!(state.atlas.is_empty());
+
+        // Old asset generation (source replacement) result for the current session.
+        state.pending_thumbnails.insert(
+            2,
+            PendingThumbnail {
+                session: 2,
+                asset_id: asset_id.clone(),
+                generation: 2,
+                expected_fingerprint: Some(fingerprint),
+                targets: vec![0],
+                cancel: None,
+            },
+        );
+        apply_thumbnail_event(&mut state, 2, Ok(batch.clone()));
+        assert!(state.atlas.is_empty());
+
+        let old = AssetFingerprint(9);
+        let pending = || PendingThumbnail {
+            session: 2,
+            asset_id: asset_id.clone(),
+            generation: 3,
+            expected_fingerprint: Some(old),
+            targets: vec![0],
+            cancel: None,
+        };
+        let mut stale = batch.clone();
+        stale.asset_fingerprint = old;
+        state.pending_thumbnails.insert(3, pending());
+        apply_thumbnail_event(&mut state, 3, Ok(stale));
+        assert_eq!(state.states[&asset_id].fingerprint, Some(fingerprint));
+        assert_eq!(state.states[&asset_id].generation, 3);
+        assert!(state.atlas.is_empty());
+        state
+            .states
+            .get_mut(&asset_id)
+            .ok_or("asset state")?
+            .fingerprint = Some(old);
+        state.pending_thumbnails.insert(4, pending());
+        apply_thumbnail_event(&mut state, 4, Ok(batch));
+        assert!(state.atlas.is_empty());
+        let replaced = state.states.get(&asset_id).ok_or("asset state")?;
+        assert_eq!(replaced.fingerprint, Some(fingerprint));
+        assert_ne!(
+            replaced.generation, 3,
+            "fingerprint mismatch bumps generation"
+        );
+        assert!(!state.wanted_thumbnails.contains(&(asset_id.clone(), 0)));
+
+        // Peaks follow the same session/generation guards.
+        let key = PeaksLevelKey {
+            stream_index: 0,
+            step_ms: 10,
+            desired_level: 0,
+        };
+        let level = PeaksLevel {
+            asset_fingerprint: fingerprint,
+            header: PeaksHeader {
+                version: 1,
+                header_size: 72,
+                step_ms: 10,
+                count: 1,
+                level_count: 1,
+                channels: 2,
+                sample_rate: 48_000,
+                path_hash: [0; 8],
+                file_size: 1,
+                mtime_ns: 0,
+                dev: 0,
+                ino: 0,
+                total_samples: 480,
+            },
+            level: 0,
+            blocks: vec![PeakBlock::new(-100, 100)],
+        };
+        let mut peaks_state = TimelineMediaState::new(5);
+        peaks_state
+            .states
+            .insert(asset_id.clone(), AssetMediaState::new(4));
+        peaks_state.pending_peaks.insert(
+            11,
+            PendingPeak {
+                session: 4,
+                asset_id: asset_id.clone(),
+                generation: 4,
+                expected_fingerprint: Some(fingerprint),
+                key,
+            },
+        );
+        apply_peak_event(&mut peaks_state, 11, Ok(level.clone()));
+        assert!(peaks_state.states[&asset_id].peaks.is_empty());
+        peaks_state.pending_peaks.insert(
+            12,
+            PendingPeak {
+                session: 5,
+                asset_id: asset_id.clone(),
+                generation: 3,
+                expected_fingerprint: Some(fingerprint),
+                key,
+            },
+        );
+        apply_peak_event(&mut peaks_state, 12, Ok(level.clone()));
+        assert!(peaks_state.states[&asset_id].peaks.is_empty());
+        peaks_state.pending_peaks.insert(
+            13,
+            PendingPeak {
+                session: 5,
+                asset_id: asset_id.clone(),
+                generation: 4,
+                expected_fingerprint: Some(old),
+                key,
+            },
+        );
+        apply_peak_event(&mut peaks_state, 13, Ok(level.clone()));
+        let generation = peaks_state.states[&asset_id].generation;
+        let mut stale_level = level;
+        stale_level.asset_fingerprint = old;
+        peaks_state.pending_peaks.insert(
+            14,
+            PendingPeak {
+                session: 5,
+                asset_id: asset_id.clone(),
+                generation,
+                expected_fingerprint: Some(old),
+                key,
+            },
+        );
+        apply_peak_event(&mut peaks_state, 14, Ok(stale_level));
+        assert_eq!(peaks_state.states[&asset_id].generation, generation);
+        assert_eq!(peaks_state.states[&asset_id].fingerprint, Some(fingerprint));
+        assert_ne!(peaks_state.states[&asset_id].generation, 4);
+        assert!(peaks_state.states[&asset_id].peaks.is_empty());
+        assert!(peaks_state.pending_peaks.is_empty());
+        Ok(())
     }
 
     #[test]

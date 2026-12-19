@@ -1359,6 +1359,11 @@ mod tests {
     #[test]
     fn thumbnail_atlas_evicts_lru_and_keeps_generation_on_hit() {
         let mut atlas = ThumbnailAtlas::new();
+        assert_eq!(super::ATLAS_SIZE, 2048);
+        assert_eq!(
+            ThumbnailAtlas::texture_descriptor(),
+            (2048, 2048, 16_777_216)
+        );
         assert_eq!(ATLAS_TILE_WIDTH, 160);
         assert_eq!(ATLAS_TILE_HEIGHT, 90);
         assert_eq!(ATLAS_TILE_BYTES, 57_600);
@@ -1723,6 +1728,8 @@ mod tests {
             std::sync::Arc::from(vec![128u8; ATLAS_TILE_BYTES].into_boxed_slice()),
         );
         let mut filmstrip_pipeline = FilmstripPipeline::new(gpu.device(), gpu.queue(), format);
+        let atlas_size = filmstrip_pipeline.atlas_texture.size();
+        assert_eq!((atlas_size.width, atlas_size.height), (2048, 2048));
         let filmstrip = FilmstripPrimitive::new(
             vec![FilmstripInstance::new(
                 -0.5,

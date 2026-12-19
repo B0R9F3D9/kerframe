@@ -767,6 +767,7 @@ impl<'a> TimelineProgram<'a> {
         viewport: TimelineViewport,
     ) {
         let changed = self.snapshot.revision() != snapshot.revision()
+            || self.snapshot.identity() != snapshot.identity()
             || self.tokens != tokens
             || self.viewport != viewport;
         self.snapshot = snapshot;
@@ -774,12 +775,18 @@ impl<'a> TimelineProgram<'a> {
         self.viewport = viewport;
         if changed {
             self.cache.clear();
+            if let Some(label_cache) = self.label_cache {
+                label_cache.clear();
+            }
         }
     }
 
-    /// Clears cached static geometry after a theme/project/viewport change.
+    /// Clears cached static geometry and labels after a theme/project/viewport change.
     pub fn invalidate_cache(&self) {
         self.cache.clear();
+        if let Some(label_cache) = self.label_cache {
+            label_cache.clear();
+        }
     }
 
     pub(crate) fn draw_static_geometry(
@@ -1036,6 +1043,7 @@ pub struct TimelineState {
     last_bounds: Option<(u32, u32)>,
     scrubbing: bool,
     clip_drag: Option<ClipDrag>,
+    pending_cursor: Option<Point>,
 }
 
 impl TimelineState {
@@ -1051,8 +1059,8 @@ fn publish_clip_preview_action<Message: TimelineSeekMessage>(
     preview: Option<PreviewOverride>,
 ) -> canvas::Action<Message> {
     match Message::preview_clip_move(snapshot_id, preview) {
-        Some(message) => canvas::Action::publish(message).and_capture(),
-        None => canvas::Action::request_redraw().and_capture(),
+        Some(message) => canvas::Action::publish(message),
+        None => canvas::Action::request_redraw(),
     }
 }
 
@@ -1156,23 +1164,28 @@ fn handle_move_press<Message: TimelineSeekMessage>(
     }
 }
 
-fn handle_clip_drag_cursor<Message: TimelineSeekMessage>(
+fn cancel_clip_drag_if_visible<Message: TimelineSeekMessage>(
+    drag: &ClipDrag,
+) -> Option<canvas::Action<Message>> {
+    drag.candidate
+        .as_ref()
+        .map(|_| publish_clip_preview_action(drag.base_identity, None))
+}
+
+fn update_clip_drag_cursor<Message: TimelineSeekMessage>(
     program: &TimelineProgram<'_>,
     state: &mut TimelineState,
     position: Point,
     bounds: Rectangle,
-) -> canvas::Action<Message> {
-    let Some(mut drag) = state.clip_drag.take() else {
-        return canvas::Action::capture();
-    };
+) -> Option<canvas::Action<Message>> {
+    let mut drag = state.clip_drag.take()?;
     if drag.is_stale(program.snapshot.revision(), program.snapshot.identity())
-        || program.tool != TimelineTool::Move
         || program.locked_tracks.contains(&drag.source_track_id)
     {
-        return cancel_clip_drag_action(&drag);
+        return cancel_clip_drag_if_visible(&drag);
     }
     if !bounds.contains(position) {
-        return cancel_clip_drag_action(&drag);
+        return cancel_clip_drag_if_visible(&drag);
     }
     let rel_x = position.x - bounds.x;
     let rel_y = position.y - bounds.y;
@@ -1180,11 +1193,11 @@ fn handle_clip_drag_cursor<Message: TimelineSeekMessage>(
         && !drag.exceeds_threshold(rel_x, rel_y, program.tokens.metrics.ui_scale)
     {
         state.clip_drag = Some(drag);
-        return canvas::Action::capture();
+        return None;
     }
     let project = program.snapshot.project();
     let Some((_, source_clip)) = move_drag::locate_drag_clip(project, &drag) else {
-        return cancel_clip_drag_action(&drag);
+        return cancel_clip_drag_if_visible(&drag);
     };
     let viewport = program.viewport_for_bounds(bounds);
     let candidate = move_drag::compute_clip_move(
@@ -1204,11 +1217,36 @@ fn handle_clip_drag_cursor<Message: TimelineSeekMessage>(
     drag.last_position = position;
     drag.candidate = Some(candidate);
     state.clip_drag = Some(drag);
-    if let Some(preview) = preview {
-        publish_clip_preview_action(program.snapshot.identity(), preview)
-    } else {
-        canvas::Action::capture()
+    preview.map(|preview| publish_clip_preview_action(program.snapshot.identity(), preview))
+}
+
+fn take_bounds_message<Message: TimelineSeekMessage>(
+    state: &mut TimelineState,
+    bounds: Rectangle,
+) -> Option<Message> {
+    let key = (bounds.width.to_bits(), bounds.height.to_bits());
+    if bounds.width > 0.0 && bounds.height > 0.0 && state.last_bounds != Some(key) {
+        state.last_bounds = Some(key);
+        return Message::timeline_bounds_changed(bounds.width, bounds.height);
     }
+    None
+}
+
+fn process_pending_cursor<Message: TimelineSeekMessage>(
+    program: &TimelineProgram<'_>,
+    state: &mut TimelineState,
+    bounds: Rectangle,
+) -> Option<canvas::Action<Message>> {
+    let position = state.pending_cursor.take()?;
+    if state.clip_drag.is_some() {
+        return update_clip_drag_cursor(program, state, position, bounds);
+    }
+    if state.scrubbing {
+        let viewport = program.viewport_for_bounds(bounds);
+        let time = scrub_time_us(viewport, bounds.width, position.x - bounds.x);
+        return Some(canvas::Action::publish(Message::seek(time)));
+    }
+    None
 }
 
 fn finish_clip_drag_release<Message: TimelineSeekMessage>(
@@ -1217,6 +1255,7 @@ fn finish_clip_drag_release<Message: TimelineSeekMessage>(
     cursor: iced::mouse::Cursor,
     bounds: Rectangle,
 ) -> canvas::Action<Message> {
+    let pending = state.pending_cursor.take();
     let Some(mut drag) = state.clip_drag.take() else {
         return canvas::Action::capture();
     };
@@ -1226,20 +1265,34 @@ fn finish_clip_drag_release<Message: TimelineSeekMessage>(
     {
         return cancel_clip_drag_action(&drag);
     }
-    let Some(position) = cursor.position_over(bounds) else {
+    let Some(position) = (match cursor {
+        iced::mouse::Cursor::Unavailable => pending.filter(|p| bounds.contains(*p)),
+        _ => cursor.position_over(bounds),
+    }) else {
         return cancel_clip_drag_action(&drag);
     };
-    let Some(mut candidate) = drag.candidate.take() else {
+    if drag.candidate.is_none()
+        && !drag.exceeds_threshold(
+            position.x - bounds.x,
+            position.y - bounds.y,
+            program.tokens.metrics.ui_scale,
+        )
+    {
         return canvas::Action::capture();
-    };
-    // A moving playhead or a resize must not change the displayed snap on mouse-up.
-    // Some platforms deliver the final pointer position only with the release.
-    if position != drag.last_position {
+    }
+    // Preserve the displayed snap unless the release carries a newer position.
+    let candidate = if let Some(candidate) = drag
+        .candidate
+        .take()
+        .filter(|_| position == drag.last_position)
+    {
+        candidate
+    } else {
         let project = program.snapshot.project();
         let Some((_, source_clip)) = move_drag::locate_drag_clip(project, &drag) else {
             return publish_clip_preview_action(drag.base_identity, None);
         };
-        candidate = move_drag::compute_clip_move(
+        move_drag::compute_clip_move(
             project,
             program.viewport_for_bounds(bounds),
             program.tokens.metrics.ui_scale,
@@ -1250,8 +1303,8 @@ fn finish_clip_drag_release<Message: TimelineSeekMessage>(
             source_clip,
             position.x - bounds.x,
             position.y - bounds.y,
-        );
-    }
+        )
+    };
     let Some(target_track_id) = candidate
         .target_track_id
         .as_ref()
@@ -1281,11 +1334,13 @@ fn handle_mouse<Message: TimelineSeekMessage>(
     cursor: iced::mouse::Cursor,
 ) -> Option<canvas::Action<Message>> {
     match mouse_event {
-        iced::mouse::Event::CursorLeft => state
-            .clip_drag
-            .take()
-            .map(|drag| cancel_clip_drag_action(&drag)),
+        iced::mouse::Event::CursorLeft => {
+            let drag = state.clip_drag.take()?;
+            state.pending_cursor = None;
+            cancel_clip_drag_if_visible(&drag)
+        }
         iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left) => {
+            state.pending_cursor = None;
             if state.clip_drag.is_some() {
                 return Some(canvas::Action::capture());
             }
@@ -1308,23 +1363,24 @@ fn handle_mouse<Message: TimelineSeekMessage>(
             })
         }
         iced::mouse::Event::CursorMoved { position } => {
-            if state.clip_drag.is_some() {
-                return Some(handle_clip_drag_cursor(program, state, *position, bounds));
-            }
-            if state.scrubbing {
-                let viewport = program.viewport_for_bounds(bounds);
-                let time = scrub_time_us(viewport, bounds.width, position.x - bounds.x);
-                return Some(canvas::Action::publish(Message::seek(time)).and_capture());
+            if state.clip_drag.is_some() || state.scrubbing {
+                // Pointer events arrive at up to 4000 Hz on Windows; coalesce them into one
+                // drag/snap pass per displayed frame instead of waking App::update per sample.
+                state.pending_cursor = Some(*position);
+                return Some(canvas::Action::request_redraw().and_capture());
             }
             None
         }
         iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left) => {
             if state.clip_drag.is_some() {
-                return Some(finish_clip_drag_release(program, state, cursor, bounds));
+                return Some(
+                    finish_clip_drag_release(program, state, cursor, bounds).and_capture(),
+                );
             }
             if state.scrubbing {
                 state.scrubbing = false;
-                if let Some(position) = cursor.land().position() {
+                let pending = state.pending_cursor.take();
+                if let Some(position) = cursor.land().position().or(pending) {
                     let viewport = program.viewport_for_bounds(bounds);
                     let time = scrub_time_us(viewport, bounds.width, position.x - bounds.x);
                     return Some(canvas::Action::publish(Message::seek(time)).and_capture());
@@ -1436,19 +1492,22 @@ impl<Message: TimelineSeekMessage> canvas::Program<Message> for TimelineProgram<
         }) = event
             && let Some(drag) = state.clip_drag.take()
         {
-            return Some(cancel_clip_drag_action(&drag));
+            state.pending_cursor = None;
+            return Some(cancel_clip_drag_action(&drag).and_capture());
         }
         if let canvas::Event::Window(iced::window::Event::Unfocused) = event {
+            state.pending_cursor = None;
             if let Some(drag) = state.clip_drag.take() {
-                return Some(cancel_clip_drag_action(&drag));
+                return cancel_clip_drag_if_visible(&drag);
             }
             if state.scrubbing {
                 state.scrubbing = false;
-                return Some(canvas::Action::capture());
+                return None;
             }
         }
         if self.tool != TimelineTool::Move && state.clip_drag.is_some() {
             state.clip_drag = None;
+            state.pending_cursor = None;
         }
         if let canvas::Event::Mouse(mouse_event) = event
             && let Some(action) = handle_mouse(self, state, mouse_event, bounds, cursor)
@@ -1459,16 +1518,24 @@ impl<Message: TimelineSeekMessage> canvas::Program<Message> for TimelineProgram<
             event,
             canvas::Event::Window(iced::window::Event::RedrawRequested(_))
         ) {
-            if bounds.width > 0.0 && bounds.height > 0.0 {
-                let key = (bounds.width.to_bits(), bounds.height.to_bits());
-                if state.last_bounds != Some(key) {
-                    state.last_bounds = Some(key);
-                    if let Some(message) =
-                        Message::timeline_bounds_changed(bounds.width, bounds.height)
-                    {
-                        return Some(canvas::Action::publish(message));
-                    }
+            if state.clip_drag.as_ref().is_some_and(|drag| {
+                drag.is_stale(self.snapshot.revision(), self.snapshot.identity())
+            }) {
+                state.pending_cursor = None;
+                if let Some(action) = state
+                    .clip_drag
+                    .take()
+                    .as_ref()
+                    .and_then(cancel_clip_drag_if_visible)
+                {
+                    return Some(action);
                 }
+            }
+            if let Some(action) = process_pending_cursor(self, state, bounds) {
+                return Some(action);
+            }
+            if let Some(message) = take_bounds_message(state, bounds) {
+                return Some(canvas::Action::publish(message));
             }
             let playhead = (self.playhead)();
             if state.last_playhead_us != Some(playhead) {
@@ -1578,6 +1645,40 @@ pub struct TimelineWidget<'a, Message: TimelineSeekMessage> {
 }
 
 impl<'a, Message: TimelineSeekMessage> TimelineWidget<'a, Message> {
+    fn update_input(
+        &self,
+        state: &mut TimelineState,
+        event: &iced::Event,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if let Some(action) = <TimelineProgram<'_> as canvas::Program<Message>>::update(
+            &self.program,
+            state,
+            event,
+            bounds,
+            cursor,
+        ) {
+            let (message, redraw_request, event_status) = action.into_inner();
+            // A canvas action can carry only one message when input and resize coincide.
+            if matches!(
+                event,
+                iced::Event::Window(iced::window::Event::RedrawRequested(_))
+            ) && let Some(resized) = take_bounds_message(state, bounds)
+            {
+                shell.publish(resized);
+            }
+            shell.request_redraw_at(redraw_request);
+            if let Some(message) = message {
+                shell.publish(message);
+            }
+            if event_status == iced::event::Status::Captured {
+                shell.capture_event();
+            }
+        }
+    }
+
     #[must_use]
     pub fn new(program: TimelineProgram<'a>) -> Self {
         Self {
@@ -1641,22 +1742,7 @@ impl<'a, Message: TimelineSeekMessage + 'a> Widget<Message, Theme, iced::Rendere
     ) {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<TimelineState>();
-        if let Some(action) = <TimelineProgram<'_> as canvas::Program<Message>>::update(
-            &self.program,
-            state,
-            event,
-            bounds,
-            cursor,
-        ) {
-            let (message, redraw_request, event_status) = action.into_inner();
-            shell.request_redraw_at(redraw_request);
-            if let Some(message) = message {
-                shell.publish(message);
-            }
-            if event_status == iced::event::Status::Captured {
-                shell.capture_event();
-            }
-        }
+        self.update_input(state, event, bounds, cursor, shell);
     }
 
     fn mouse_interaction(
@@ -2080,9 +2166,27 @@ mod tests {
             iced::mouse::Cursor::Available(Point::new(200.0, 100.0)),
         )
         .ok_or("drag action")?;
+        let (message, redraw_request, status) = action.into_inner();
+        assert_eq!(message, None, "cursor motion must coalesce locally");
+        assert!(matches!(
+            redraw_request,
+            iced::window::RedrawRequest::NextFrame
+        ));
+        assert_eq!(status, iced::event::Status::Captured);
+        let _ = update_timeline(
+            &mut state,
+            &canvas::Event::Mouse(iced::mouse::Event::CursorLeft),
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(state.pending_cursor.is_some());
+        let redraw_event = canvas::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        let action = update_timeline(&mut state, &redraw_event, iced::mouse::Cursor::Unavailable)
+            .ok_or("drag redraw action")?;
         let (message, _, status) = action.into_inner();
         assert_eq!(message, Some(TestSeek(Some(2_500_000))));
-        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(status, iced::event::Status::Ignored);
         let release = canvas::Event::Mouse(iced::mouse::Event::ButtonReleased(
             iced::mouse::Button::Left,
         ));
@@ -2192,6 +2296,9 @@ mod tests {
         let drag_left = canvas::Event::Mouse(iced::mouse::Event::CursorMoved {
             position: Point::new(-400.0, 999.0),
         });
+        let redraw_event = canvas::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
         let action = <TimelineProgram<'_> as canvas::Program<TestSeek>>::update(
             &program,
             &mut state,
@@ -2200,6 +2307,21 @@ mod tests {
             iced::mouse::Cursor::Available(Point::new(-400.0, 999.0)),
         )
         .ok_or("drag left action")?;
+        let (message, redraw_request, status) = action.into_inner();
+        assert_eq!(message, None);
+        assert!(matches!(
+            redraw_request,
+            iced::window::RedrawRequest::NextFrame
+        ));
+        assert_eq!(status, iced::event::Status::Captured);
+        let action = <TimelineProgram<'_> as canvas::Program<TestSeek>>::update(
+            &program,
+            &mut state,
+            &redraw_event,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        )
+        .ok_or("drag left redraw")?;
         assert_eq!(action.into_inner().0, Some(TestSeek(Some(0))));
         // Drag past the right edge, also outside vertical bounds, clamps to end.
         let drag_right = canvas::Event::Mouse(iced::mouse::Event::CursorMoved {
@@ -2213,6 +2335,15 @@ mod tests {
             iced::mouse::Cursor::Available(Point::new(2_000.0, -100.0)),
         )
         .ok_or("drag right action")?;
+        assert_eq!(action.into_inner().0, None);
+        let action = <TimelineProgram<'_> as canvas::Program<TestSeek>>::update(
+            &program,
+            &mut state,
+            &redraw_event,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        )
+        .ok_or("drag right redraw")?;
         assert_eq!(action.into_inner().0, Some(TestSeek(Some(10_000_000))));
         // Release outside bounds still uses absolute x - bounds.x and ends the drag.
         let release = canvas::Event::Mouse(iced::mouse::Event::ButtonReleased(
@@ -2242,9 +2373,10 @@ mod tests {
             &unfocused,
             bounds,
             iced::mouse::Cursor::Unavailable,
-        )
-        .ok_or("unfocus capture release action")?;
-        assert_eq!(action.into_inner().2, iced::event::Status::Captured);
+        );
+        assert!(action.is_none());
+        assert!(!state.scrubbing);
+        assert!(state.pending_cursor.is_none());
         assert!(
             <TimelineProgram<'_> as canvas::Program<TestSeek>>::update(
                 &program,
@@ -3190,13 +3322,31 @@ mod tests {
         bounds: Rectangle,
         point: Point,
     ) -> Option<(Option<TestAction>, iced::event::Status)> {
-        move_mouse(
+        let cursor_action = move_mouse(
             program,
             state,
             iced::mouse::Event::CursorMoved { position: point },
             bounds,
             point,
+        )?;
+        assert_eq!(
+            cursor_action.0, None,
+            "CursorMoved must not publish drag/snap messages before RedrawRequested"
+        );
+        if cursor_action.1 != iced::event::Status::Captured {
+            return Some(cursor_action);
+        }
+        let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        test_update(
+            program,
+            state,
+            &redraw,
+            bounds,
+            iced::mouse::Cursor::Available(point),
         )
+        .or(Some(cursor_action))
     }
 
     fn move_release(
@@ -3212,6 +3362,110 @@ mod tests {
             bounds,
             point,
         )
+    }
+
+    #[test]
+    fn pending_cursor_coalesces_high_rate_moves_into_one_redraw_pass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tokens = tokens_for_timeline()?;
+        let snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(1, move_project()));
+        let viewport = TimelineViewport::new(0, 10_000_000, 1000.0)?;
+        let cache = canvas::Cache::new();
+        let locked = BTreeSet::new();
+        let program = move_program(
+            Arc::clone(&snapshot),
+            &tokens,
+            viewport,
+            &cache,
+            &locked,
+            Vec::new(),
+            0,
+        );
+        let bounds = move_bounds();
+        let mut state = super::TimelineState::default();
+        let press_point = point_at(bounds, 120.0, 50.0);
+        move_press(&program, &mut state, bounds, press_point).ok_or("press")?;
+        let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        for step in 0..100 {
+            let x = 130.0 + step as f32 * 1.5;
+            let point = point_at(bounds, x, 50.0);
+            let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+                &program,
+                &mut state,
+                &canvas::Event::Mouse(iced::mouse::Event::CursorMoved { position: point }),
+                bounds,
+                iced::mouse::Cursor::Available(point),
+            )
+            .ok_or("cursor move action")?;
+            let (message, redraw_request, status) = action.into_inner();
+            assert_eq!(message, None, "no message on pointer move {step}");
+            assert!(matches!(
+                redraw_request,
+                iced::window::RedrawRequest::NextFrame
+            ));
+            assert_eq!(status, iced::event::Status::Captured);
+        }
+        let last = point_at(bounds, 130.0 + 99.0 * 1.5, 50.0);
+        assert_eq!(state.pending_cursor, Some(last));
+        assert!(
+            state
+                .clip_drag
+                .as_ref()
+                .is_some_and(|drag| drag.candidate.is_none()),
+            "drag math is deferred until RedrawRequested"
+        );
+        let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+            &program,
+            &mut state,
+            &redraw,
+            bounds,
+            iced::mouse::Cursor::Available(last),
+        )
+        .ok_or("drag redraw action")?;
+        let (message, _, status) = action.into_inner();
+        assert_eq!(status, iced::event::Status::Ignored);
+        assert!(matches!(
+            message,
+            Some(TestAction::Preview(Some(PreviewOverride {
+                timeline_start: 2_585_000,
+                ..
+            })))
+        ));
+        assert!(state.pending_cursor.is_none());
+        assert!(
+            state
+                .clip_drag
+                .as_ref()
+                .and_then(|drag| drag.candidate.as_ref())
+                .is_some()
+        );
+        let (release_message, _) =
+            move_release(&program, &mut state, bounds, last).ok_or("release")?;
+        assert!(matches!(release_message, Some(TestAction::Move { .. })));
+        move_press(&program, &mut state, bounds, press_point).ok_or("quick press")?;
+        move_mouse(
+            &program,
+            &mut state,
+            iced::mouse::Event::CursorMoved { position: last },
+            bounds,
+            last,
+        )
+        .ok_or("quick move")?;
+        let (quick, _) = test_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        )
+        .ok_or("quick release")?;
+        assert_eq!(quick, release_message);
+        assert!(state.pending_cursor.is_none());
+        Ok(())
     }
 
     #[test]
@@ -3277,7 +3531,7 @@ mod tests {
                 timeline_start: 2_900_000,
             })))
         );
-        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(status, iced::event::Status::Ignored);
         let drag = state.clip_drag.as_ref().ok_or("active drag state")?;
         let candidate = drag.candidate.as_ref().ok_or("move candidate")?;
         assert_eq!(candidate.timeline_start, 2_900_000);
@@ -3360,7 +3614,7 @@ mod tests {
                 timeline_start: 3_000_000,
             })))
         );
-        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(status, iced::event::Status::Ignored);
         let drag = state.clip_drag.as_ref().ok_or("scaled drag state")?;
         let candidate = drag.candidate.as_ref().ok_or("scaled candidate")?;
         assert_eq!(candidate.target_track_index, Some(1));
@@ -3821,7 +4075,7 @@ mod tests {
                 result,
                 Some((
                     Some(TestAction::Preview(Some(_))),
-                    iced::event::Status::Captured
+                    iced::event::Status::Ignored
                 ))
             ));
         };
@@ -3849,6 +4103,18 @@ mod tests {
         assert!(state.clip_drag.is_none());
         assert!(move_release(&program, &mut state, bounds, active_point).is_none());
 
+        move_press(&program, &mut state, bounds, press_point).ok_or("arm drag")?;
+        assert_eq!(
+            test_update(
+                &program,
+                &mut state,
+                &escape,
+                bounds,
+                iced::mouse::Cursor::Unavailable
+            ),
+            Some((None, iced::event::Status::Captured))
+        );
+
         activate(&mut state);
         let unfocused = canvas::Event::Window(iced::window::Event::Unfocused);
         let (message, status) = test_update(
@@ -3860,7 +4126,7 @@ mod tests {
         )
         .ok_or("unfocus cancel action")?;
         assert_eq!(message, Some(TestAction::Preview(None)));
-        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(status, iced::event::Status::Ignored);
         assert!(state.clip_drag.is_none());
 
         for (event, cursor) in [
@@ -3874,6 +4140,7 @@ mod tests {
             ),
         ] {
             activate(&mut state);
+            state.pending_cursor = Some(active_point);
             let (message, _) = test_update(
                 &program,
                 &mut state,
@@ -3891,7 +4158,7 @@ mod tests {
         let (message, status) =
             move_move(&program, &mut state, bounds, outside).ok_or("outside cancel move")?;
         assert_eq!(message, Some(TestAction::Preview(None)));
-        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(status, iced::event::Status::Ignored);
         assert!(state.clip_drag.is_none());
         assert!(move_release(&program, &mut state, bounds, active_point).is_none());
 
@@ -3917,7 +4184,7 @@ mod tests {
         let (message, status) = move_move(&stale_program, &mut state, bounds, active_point)
             .ok_or("stale move cancel action")?;
         assert_eq!(message, Some(TestAction::Preview(None)));
-        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(status, iced::event::Status::Ignored);
         assert!(state.clip_drag.is_none());
         assert!(move_release(&stale_program, &mut state, bounds, active_point).is_none());
 
@@ -4003,7 +4270,7 @@ mod tests {
         assert_eq!(candidate.snap, None);
         assert_eq!(candidate.timeline_start, 2_900_000);
         assert_eq!(message, Some(TestAction::Preview(None)));
-        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(status, iced::event::Status::Ignored);
         let drag = state.clip_drag.as_ref().ok_or("locked target drag")?;
         assert_eq!(
             drag.candidate.as_ref().map(|candidate| candidate.validity),
@@ -4329,6 +4596,32 @@ mod tests {
             )
             .is_none(),
             "paused redraw with unchanged bounds does not self-schedule"
+        );
+        let resized = Rectangle {
+            width: 900.0,
+            ..bounds
+        };
+        state.scrubbing = true;
+        state.pending_cursor = Some(Point::new(200.0, 100.0));
+        let widget = super::TimelineWidget::<BoundsMessage>::new(program);
+        let mut messages = Vec::new();
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        for _ in 0..2 {
+            widget.update_input(
+                &mut state,
+                &redraw,
+                resized,
+                iced::mouse::Cursor::Unavailable,
+                &mut shell,
+            );
+            assert!(!shell.is_event_captured());
+        }
+        assert_eq!(
+            messages,
+            vec![
+                BoundsMessage(900f32.to_bits(), 300f32.to_bits()),
+                BoundsMessage(0, 0)
+            ]
         );
         Ok(())
     }

@@ -89,6 +89,7 @@ pub enum Message {
         height: f32,
     },
     TimelineMediaReady,
+    SetTheme(String),
     SystemFontsScan,
     SystemFontsLoaded,
 }
@@ -195,10 +196,12 @@ impl ScrubDebounceState {
     }
 }
 
+#[derive(Clone, Copy)]
 struct TimelineKey {
+    identity: u64,
     revision: u64,
     view: TimelineView,
-    tokens: ThemeTokens,
+    theme_generation: u64,
 }
 
 pub struct App {
@@ -206,6 +209,8 @@ pub struct App {
     snapshot: Arc<ProjectSnapshot>,
     tokens: ThemeTokens,
     settings: Settings,
+    theme_registry: ThemeRegistry,
+    theme_generation: u64,
     timeline_cache: canvas::Cache,
     timeline_label_cache: canvas::Cache,
     timeline_key: RefCell<Option<TimelineKey>>,
@@ -243,29 +248,27 @@ pub struct App {
     device_lost_handled: bool,
 }
 
-fn resolve_theme(registry: &ThemeRegistry, settings: &Settings) -> ThemeTokens {
-    match registry.resolve(&settings.theme, &settings.theme_overrides) {
-        Ok(tokens) => tokens,
-        Err(error) => {
-            tracing::warn!(
-                theme = %settings.theme,
-                %error,
-                "invalid theme override; loading selected theme without overrides"
-            );
-            registry
-                .resolve(&settings.theme, &ThemeOverrides::default())
-                .unwrap_or_else(|fallback_error| {
-                    tracing::warn!(
-                        theme = %settings.theme,
-                        %fallback_error,
-                        "selected theme unavailable; falling back to default"
-                    );
-                    registry
-                        .resolve(DEFAULT_THEME_ID, &ThemeOverrides::default())
-                        .unwrap_or_else(|_| fallback_shadcn_zinc())
-                })
-        }
+fn resolve_theme_for(
+    registry: &ThemeRegistry,
+    id: &str,
+    overrides: &ThemeOverrides,
+) -> Option<ThemeTokens> {
+    let base = registry.get(id)?;
+    let mut tokens = base.clone();
+    if let Err(error) = overrides.apply(&mut tokens) {
+        tracing::warn!(theme=id,%error,"invalid theme override; loading selected theme without overrides");
+        return Some(base.clone());
     }
+    Some(tokens)
+}
+
+fn resolve_theme(registry: &ThemeRegistry, settings: &Settings) -> ThemeTokens {
+    resolve_theme_for(registry, &settings.theme, &settings.theme_overrides)
+        .or_else(|| {
+            tracing::warn!(theme = %settings.theme, "unknown theme id; loading default theme");
+            resolve_theme_for(registry, DEFAULT_THEME_ID, &settings.theme_overrides)
+        })
+        .unwrap_or_else(fallback_shadcn_zinc)
 }
 
 fn blank_engine() -> ProjectEngine {
@@ -360,6 +363,7 @@ impl App {
         recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
     ) -> Self {
         let tokens = resolve_theme(&registry, &settings);
+        let theme_registry = registry;
         let engine = match recovery_snapshot {
             Some(slot) => {
                 match ProjectEngine::new_with_recovery_snapshot(
@@ -383,6 +387,8 @@ impl App {
             snapshot,
             tokens,
             settings,
+            theme_registry,
+            theme_generation: 0,
             timeline_cache: canvas::Cache::new(),
             timeline_label_cache: canvas::Cache::new(),
             timeline_key: RefCell::new(None),
@@ -466,6 +472,7 @@ impl App {
             playback_error,
         } = options;
         let tokens = resolve_theme(&registry, &settings);
+        let theme_registry = registry;
         let engine = match recovery_snapshot {
             Some(slot) => ProjectEngine::new_with_recovery_snapshot(project, slot)?,
             None => ProjectEngine::new(project)?,
@@ -484,6 +491,8 @@ impl App {
             snapshot,
             tokens,
             settings,
+            theme_registry,
+            theme_generation: 0,
             timeline_cache: canvas::Cache::new(),
             timeline_label_cache: canvas::Cache::new(),
             timeline_key: RefCell::new(None),
@@ -587,6 +596,30 @@ impl App {
     #[must_use]
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Switches the active runtime theme, invalidating cached Canvas geometry/labels while
+    /// leaving the GPU preview frame cache untouched. Unknown theme IDs keep the current theme.
+    pub fn set_theme(&mut self, theme_id: &str) -> bool {
+        let Some(tokens) = resolve_theme_for(
+            &self.theme_registry,
+            theme_id,
+            &self.settings.theme_overrides,
+        ) else {
+            tracing::warn!(theme = theme_id, "unknown theme id; keeping active theme");
+            return false;
+        };
+        if tokens == self.tokens && self.settings.theme == theme_id {
+            return false;
+        }
+        self.tokens = tokens;
+        self.theme_generation = self.theme_generation.wrapping_add(1);
+        self.settings.theme = theme_id.to_owned();
+        self.timeline_cache.clear();
+        self.timeline_label_cache.clear();
+        *self.timeline_key.borrow_mut() = None;
+        self.sync_timeline_media();
+        true
     }
 
     #[must_use]
@@ -1167,6 +1200,10 @@ impl App {
                 self.sync_timeline_media();
                 Task::none()
             }
+            Message::SetTheme(theme_id) => {
+                let _ = self.set_theme(&theme_id);
+                Task::none()
+            }
             Message::SystemFontsScan => {
                 if !self.system_fonts_scan_started {
                     self.system_fonts_scan_started = true;
@@ -1191,15 +1228,17 @@ impl App {
         let cache_changed = {
             let mut key = self.timeline_key.borrow_mut();
             let changed = key.as_ref().is_none_or(|previous| {
-                previous.revision != self.snapshot.revision()
+                previous.identity != self.snapshot.identity()
+                    || previous.revision != self.snapshot.revision()
                     || previous.view != self.timeline_view
-                    || previous.tokens != self.tokens
+                    || previous.theme_generation != self.theme_generation
             });
             if changed {
                 *key = Some(TimelineKey {
+                    identity: self.snapshot.identity(),
                     revision: self.snapshot.revision(),
                     view: self.timeline_view,
-                    tokens: self.tokens.clone(),
+                    theme_generation: self.theme_generation,
                 });
             }
             changed
@@ -2090,6 +2129,34 @@ mod tests {
     }
 
     #[test]
+    fn changing_theme_swaps_tokens_and_invalidates_cached_timeline_layers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = App::from_settings(Settings::default(), ThemeRegistry::builtin());
+        let original = app.tokens().clone();
+        *app.timeline_key.borrow_mut() = Some(super::TimelineKey {
+            identity: app.snapshot().identity(),
+            revision: app.snapshot().revision(),
+            view: app.timeline_view(),
+            theme_generation: app.theme_generation,
+        });
+        assert!(app.set_theme("catppuccin-latte"));
+        assert_ne!(app.tokens(), &original);
+        assert_eq!(app.tokens().id, "catppuccin-latte");
+        assert_eq!(app.settings().theme, "catppuccin-latte");
+        assert!(
+            app.timeline_key.borrow().is_none(),
+            "theme change must invalidate the cached static Canvas key"
+        );
+        assert!(!app.set_theme("catppuccin-latte"));
+        assert!(!app.set_theme("does-not-exist"));
+        assert_eq!(app.tokens().id, "catppuccin-latte");
+        let _ = app.update(Message::SetTheme("tokyo-night".to_owned()));
+        assert_eq!(app.tokens().id, "tokyo-night");
+        assert!(app.timeline_key.borrow().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn app_resolves_settings_overrides_and_falls_back_on_broken_override()
     -> Result<(), Box<dyn std::error::Error>> {
         let registry = ThemeRegistry::builtin();
@@ -2112,6 +2179,14 @@ mod tests {
             ..Settings::default()
         };
         let fallback = super::resolve_theme(&registry, &broken);
+        let mut app = App::from_settings(broken, registry);
+        assert!(app.set_theme("tokyo-night"));
+        assert_eq!(
+            app.tokens(),
+            app.theme_registry
+                .get("tokyo-night")
+                .ok_or("missing theme")?
+        );
         assert_eq!(fallback.id, "catppuccin-latte");
         assert_ne!(fallback.nle.playhead, HexColor::new(255, 0, 0));
         Ok(())
@@ -3655,6 +3730,34 @@ mod tests {
         canvas::Event::Mouse(mouse::Event::CursorMoved { position: point })
     }
 
+    fn timeline_redraw(
+        program: &TimelineProgram<'_>,
+        state: &mut TimelineState,
+        bounds: Rectangle,
+        point: Point,
+    ) -> Option<(Option<Message>, iced::event::Status)> {
+        let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        timeline_mouse_update(program, state, &redraw, bounds, point)
+    }
+
+    fn timeline_move_drag(
+        program: &TimelineProgram<'_>,
+        state: &mut TimelineState,
+        bounds: Rectangle,
+        point: Point,
+    ) -> Option<(Option<Message>, iced::event::Status)> {
+        let pointer =
+            timeline_mouse_update(program, state, &move_drag_event(point), bounds, point)?;
+        assert_eq!(
+            pointer.0, None,
+            "CursorMoved must not publish per-move messages"
+        );
+        assert_eq!(pointer.1, iced::event::Status::Captured);
+        timeline_redraw(program, state, bounds, point).or(Some(pointer))
+    }
+
     #[test]
     fn move_messages_queued_before_switching_tools_are_ignored()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3827,6 +3930,13 @@ mod tests {
         )
         .ok_or("move drag")?;
         assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(
+            message, None,
+            "drag movement is coalesced until RedrawRequested"
+        );
+        let (message, status) =
+            timeline_redraw(&program, &mut state, bounds, moved_point).ok_or("move redraw")?;
+        assert_eq!(status, iced::event::Status::Ignored);
         let preview_override = PreviewOverride {
             clip_id: ClipId::from("a"),
             source_start: 1_000_000,
@@ -4054,14 +4164,8 @@ mod tests {
         let (message, _) =
             timeline_press(&program, &mut state, bounds, press_point).ok_or("stale press")?;
         assert_eq!(message, None);
-        let (message, _) = timeline_mouse_update(
-            &program,
-            &mut state,
-            &move_drag_event(moved_point),
-            bounds,
-            moved_point,
-        )
-        .ok_or("stale drag move")?;
+        let (message, _) = timeline_move_drag(&program, &mut state, bounds, moved_point)
+            .ok_or("stale drag move")?;
         let preview_message = message.ok_or("stale preview message")?;
         assert!(matches!(
             preview_message,
@@ -4086,15 +4190,9 @@ mod tests {
         );
 
         program = timeline_program(&app, &cache);
-        let (message, status) = timeline_mouse_update(
-            &program,
-            &mut state,
-            &move_drag_event(moved_point),
-            bounds,
-            moved_point,
-        )
-        .ok_or("stale cancel after edit")?;
-        assert_eq!(status, iced::event::Status::Captured);
+        let (message, status) = timeline_move_drag(&program, &mut state, bounds, moved_point)
+            .ok_or("stale cancel after edit")?;
+        assert_eq!(status, iced::event::Status::Ignored);
         assert_eq!(message, Some(Message::ClipMovePreview(original_id, None)));
         let _ = app.update(preview_message);
         assert!(app.preview_override().is_none());
@@ -4132,14 +4230,8 @@ mod tests {
         let (message, _) =
             timeline_press(&program, &mut state, bounds, press_point).ok_or("load press")?;
         assert_eq!(message, None);
-        let (message, _) = timeline_mouse_update(
-            &program,
-            &mut state,
-            &move_drag_event(moved_point),
-            bounds,
-            moved_point,
-        )
-        .ok_or("load drag move")?;
+        let (message, _) = timeline_move_drag(&program, &mut state, bounds, moved_point)
+            .ok_or("load drag move")?;
         let _ = app.update(message.ok_or("load preview message")?);
         assert!(app.preview_override().is_some());
         app.load_project(move_test_project())?;
@@ -4149,14 +4241,7 @@ mod tests {
         assert_eq!(app.engine.undo_depth(), 0);
         let loaded_program = timeline_program(&app, &cache);
         assert!(
-            timeline_mouse_update(
-                &loaded_program,
-                &mut state,
-                &move_drag_event(moved_point),
-                bounds,
-                moved_point,
-            )
-            .is_none(),
+            timeline_move_drag(&loaded_program, &mut state, bounds, moved_point).is_none(),
             "project load invalidates the old drag instead of committing it"
         );
         assert!(!state.has_clip_drag());

@@ -84,6 +84,54 @@ fn strict_iframe_thumbnails_cache_roundtrip_and_reopen_without_decode() -> TestR
     assert_eq!(entry.keyframe_pts_us, entry.tile.pts_us);
     assert_eq!(first.decoded_keyframes, 1);
     assert_eq!(first.cached_keyframes, 0);
+    let reference = |time: &str| -> Result<Vec<u8>, Box<dyn Error>> {
+        let out = common::ffmpeg_command()
+            .arg("-i")
+            .arg(&video)
+            .args([
+                "-ss",
+                time,
+                "-frames:v",
+                "1",
+                "-s",
+                "160x90",
+                "-pix_fmt",
+                "rgba",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout.len(), THUMBNAIL_BYTES);
+        Ok(out.stdout)
+    };
+    assert_ne!(
+        reference("0")?,
+        reference("0.4")?,
+        "fixture must change within the first GOP"
+    );
+    let key = decode_thumbnail_tile(&asset, None, 0, 0, None)?;
+    assert_eq!(key.entries.len(), 1);
+    assert_eq!(entry.tile.rgba, key.entries[0].tile.rgba);
+    let uncached = decode_thumbnail_tile(&asset, None, 0, 400_000, None)?;
+    assert_eq!(uncached.entries.len(), 1);
+    assert_eq!(uncached.entries[0].keyframe_pts_us, 0);
+    assert_eq!(
+        uncached.entries[0].tile.rgba, entry.tile.rgba,
+        "mid-GOP target must show the preceding I-frame, not a P/B frame"
+    );
+    let next_gop = decode_thumbnail_tile(&asset, None, 0, 1_250_000, None)?;
+    assert_eq!(next_gop.entries.len(), 1);
+    assert_eq!(next_gop.entries[0].keyframe_pts_us, 1_000_000);
+    assert_ne!(
+        next_gop.entries[0].tile.rgba, entry.tile.rgba,
+        "fixture frames must differ between GOP keyframes"
+    );
     assert!(
         first.keyframe_pts.len() >= 4,
         "batch result exposes sorted keyframe PTS for local UI lookup"
