@@ -138,23 +138,23 @@
 | `ExportCommand` | `export` | `StartExport(ExportConfig)` / `CancelExport`; UI → `ExportService`; в MCP-схему не входит. |
 | `ExportStatus` | `export` | `job_id`, стадия (`Decode`/`Composite`/`Encode`/`AudioMix`; `AudioMix` может идти параллельно видео), `audio_pass: Option<u8>` (1 — анализ LUFS, 2 — gain/limiter/кодек), `render_cache_hit_rate: Option<f32>`, `smart_cut: Option<SmartCutStats>` (`None` при отключённом Smart Cut), прогресс, FPS, скорость `x`, скользящий ETA, узкое место, ошибка. |
 | `SmartCutStats` | `export` | `copied_gops: u64`, `reencoded_gops: u64`, `copied_frames: u64`, `total_frames: u64`, `fallback_reason: Option<String>`; статистика Smart Cut в `ExportStatus`. |
-| `EncoderInfo` | `export` | ID/кодек/вид кандидата, доступность, причина, `measured_ms`; `capabilities`: `supported_pixel_formats`, `supported_rate_controls`, `max_width`, `max_height`, `supports_alpha`, `supported_profiles`, `supported_levels`, `supports_b_frames`, `supports_lookahead`, `supports_aq` (например, `libopenh264` — только 8-bit `yuv420p`, bitrate/QP, без `CRF` и 10-bit). Пустые списки возможностей означают отсутствие подтверждённых ограничений; UI дизейблит недоступные поля с причиной в тултипе. |
+| `EncoderInfo` | `export` | ID/кодек/вид кандидата, доступность, причина, `measured_ms`; `capabilities`: `supported_pixel_formats`, `supported_rate_controls`, `max_width`, `max_height`, `supports_alpha`, `supported_profiles`, `supported_levels`, `supports_b_frames`, `supports_lookahead`, `supports_aq` (например, `libopenh264` — только 8-bit `yuv420p`, bitrate/QP, без `CRF` и 10-bit). Пустые списки и нулевые пределы размеров оставляют соответствующие параметры без ограничений. Альфа-канал и расширенные настройки требуют явного флага поддержки. Для проверки размеров используются габариты вывода из 3.7.1. UI отключает недоступные поля с причиной в тултипе. |
 | `AudioPeaks` | `media` | Пики амплитуды `asset_id` с шагом `step_ms` (min/max на блок) и mipmap-пирамида для отрисовки; источник — `kerframe-media`, файловый формат — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 1.3, потребители — UI и MCP. |
 
 #### 3.7.1. `ExportConfig`
 
 | Поле | Тип | Контракт |
 | :--- | :--- | :--- |
-| `output_path` | `String` | Путь выходного файла. |
+| `output_path` | `String` | Путь выходного файла. Расширение должно соответствовать контейнеру без учёта регистра. `.m4v` и `.mp4` обозначают `Mp4`. Встроенные пресеты выбирают контейнер по расширению и проверяют совместимость с кодеком. Пустой путь допустим в шаблоне до запуска экспорта. |
 | `container` | `ExportContainer` | `Mp4 \| Mkv \| Mov \| Webm`, по умолчанию `Mp4`; выбирает муксер. Аудиокодек по умолчанию: `AAC` для `Mp4`/`Mov`, `Opus` для `Mkv`/`Webm`. Совместимость контейнера с видео/аудиокодеком, `export_alpha` и главами проверяется до старта. |
-| `codec` | `String` | Семейство целевого видеокодека (`h264`, `hevc`, `av1`, `prores`, `dnxhr`); при `include_video = false` не используется. |
-| `encoder_id` | `EncoderSelection` | `AutoHw` (по умолчанию; доступный HW-энкодер для `codec`, затем software fallback) или `Specific(String)` (ID из `EncoderInfo`; недоступный энкодер или несовпадение кодека отклоняются). |
+| `codec` | `String` | Семейство целевого видеокодека (`h264`, `hevc`, `av1`, `prores`, `dnxhr`, `vp9`); при `include_video = false` не используется. |
+| `encoder_id` | `EncoderSelection` | `AutoHw` (по умолчанию; доступный HW-энкодер для `codec`, затем software fallback) или `Specific(String)` (ID из `EncoderInfo`; недоступный энкодер или несовпадение кодека отклоняются). При экспорте только аудио видеоэнкодер не проверяется. |
 | `rate_control` | `RateControl` | Tagged enum: `Cbr { bitrate_kbps }`, `Vbr { target_kbps, max_kbps }`, `Cqp { qp }`, `Crf { crf }`; по умолчанию `Crf { crf: 18.0 }`. Битрейты `> 0`, `max_kbps >= target_kbps`, `qp` в диапазоне энкодера, `crf >= 0`; режим проверяется против `capabilities.supported_rate_controls`. |
 | `encoder_speed` | `EncoderSpeed` | `Fast \| Quality`, по умолчанию `Fast`; `Quality` включает archival-дефолты `p6`/`multipass=qres`/`rc-lookahead=24` (`MEDIA_AND_RENDER.md` 2.1). |
-| `preset` | `Option<String>` | Имя пресета скорости кодека (например, `medium`), если энкодер его поддерживает. |
+| `preset` | `Option<String>` | Непустое имя пресета скорости кодека (например, `medium`), если энкодер его поддерживает. |
 | `export_preset` | `Option<ExportPreset>` | Встроенный пресет; `None` — пользовательская конфигурация. Пользовательские шаблоны хранятся как сериализованный `ExportConfig` в `export_presets/*.json` (`DESIGN_SYSTEM.md` 3). |
 | `profile`, `level` | `Option<String>` | Явный профиль (`Main`, `High`, …) и уровень (`4.1`, `5.1`, …); допустимость проверяется по capabilities и ограничениям кодека. |
-| `output_width`, `output_height` | `Option<u32>` | Переопределение размеров кадра; `None` — `canvas.width`/`canvas.height`; `Some` — положительные чётные, итоговый размер всегда чётный. |
+| `output_width`, `output_height` | `Option<u32>` | Ширина и высота задаются парой положительных чётных чисел. Если оба поля равны `None`, используются размеры холста. |
 | `output_fps` | `Option<Rational>` | Переопределение частоты кадров; `None` — `canvas.fps`; `Some` — положительная рациональная величина. |
 | `pixel_format` | `ExportPixelFormat` | `nv12`/`p010le` для HW-энкодеров, `yuv420p`/`yuv420p10le` для software-энкодеров; 8-bit для SDR-пресетов по умолчанию (HW `nv12`, software `yuv420p`), 10-bit (`p010le`/`yuv420p10le`) включается явно. Проверяется по `capabilities.supported_pixel_formats`. |
 | `color_space` | `ColorSpace` | Рабочее/выходное цветовое пространство; по умолчанию `bt709`. |

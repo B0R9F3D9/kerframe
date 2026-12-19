@@ -706,7 +706,7 @@ pub fn probe_video(path: &Path) -> Result<BTreeMap<String, String>, String> {
             "v:0",
             "-count_frames",
             "-show_entries",
-            "stream=width,height,codec_name,pix_fmt,nb_read_frames,color_space,color_range,color_primaries,color_transfer",
+            "stream=width,height,codec_name,pix_fmt,nb_read_frames,avg_frame_rate,color_space,color_range,color_primaries,color_transfer",
             "-of",
             "default=noprint_wrappers=1",
         ])

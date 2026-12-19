@@ -6,9 +6,10 @@ use super::support::*;
 use std::fs;
 
 use kerframe_core::{
-    AudioPeak, AudioPeaks, EncoderInfo, EncoderKind, ExportBottleneck, ExportCommand, ExportConfig,
-    ExportPixelFormat, ExportStage, ExportStatus, RateControl, TextAlign, from_json_str,
-    load_project_file, resolve_asset_path, save_project_atomic, to_json_string,
+    AudioPeak, AudioPeaks, EncoderInfo, EncoderKind, EncoderSelection, ExportBottleneck,
+    ExportCommand, ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, RateControl,
+    TextAlign, from_json_str, load_project_file, resolve_asset_path, save_project_atomic,
+    to_json_string,
 };
 
 #[test]
@@ -512,21 +513,24 @@ fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
     for rate_control in [
         RateControl::Cqp { qp: 24 },
         RateControl::Vbr {
-            bitrate_kbps: 6_000,
-            max_bitrate_kbps: Some(8_000),
+            target_kbps: 6_000,
+            max_kbps: Some(8_000),
         },
-        RateControl::Crf { value: 18.5 },
+        RateControl::Crf { crf: 18.5 },
     ] {
         let config = ExportConfig {
             output_path: "out.mp4".to_owned(),
             codec: "hevc".to_owned(),
-            encoder: Some("hevc_nvenc".to_owned()),
+            encoder_id: EncoderSelection::Specific("hevc_nvenc".to_owned()),
             rate_control,
             preset: Some("medium".to_owned()),
             profile: Some("main10".to_owned()),
             pixel_format: ExportPixelFormat::Yuv420p10le,
             color_space: ColorSpace::Bt709,
-            extra_ffmpeg_args: vec!["-tune".to_owned(), "animation".to_owned()],
+            encoder_options: std::collections::BTreeMap::from([(
+                "tune".to_owned(),
+                "animation".to_owned(),
+            )]),
             include_audio: false,
             ..ExportConfig::default()
         };

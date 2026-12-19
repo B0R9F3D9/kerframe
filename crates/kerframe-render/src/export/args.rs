@@ -1,10 +1,8 @@
 //! Export planning: validates [`ExportConfig`], selects an FFmpeg encoder and builds the exact
 //! `ffmpeg` argument vector for the chosen encoder family and rate-control mode.
 //!
-//! The plan is a pure function of `(Project, ExportConfig)` plus the active FFmpeg build's
-//! encoder list (queried through `ffmpeg -hide_banner -encoders` only when `config.encoder` is
-//! `None`). [`crate::export::plan_export`] is public so `kerframe-cli` can display or copy the
-//! final command before starting an export.
+//! `EncoderSelection::AutoHw` uses functional probes from the linked FFmpeg libraries.
+//! The diagnostic command describes video input and codec options for the selected encoder.
 //!
 //! Rawvideo pixel format piped to `ffmpeg` stdin:
 //! - `ExportPixelFormat::Nv12` -> `nv12` from the GPU NV12 output pass;
@@ -23,15 +21,14 @@
 //! (falling back to `/dev/dri/renderD128` only when planning without any visible node). VAAPI is
 //! never auto-selected because it requires an explicit device configuration. Auto encoder
 //! selection uses `kerframe_media::detect_encoders` functional one-frame probes and validates
-//! explicit encoder ids against the requested codec and encoder capabilities. `-an` is always emitted
-//! and `-movflags +faststart` is added for `.mp4`/`.m4v`/`.mov` outputs. `encoder_options` and
-//! `extra_ffmpeg_args` are appended immediately before the output path.
+//! explicit encoder ids against the requested codec and encoder capabilities. Diagnostic video
+//! commands use `-an`, audio-only commands use `-vn`. Progressive MP4/MOV outputs request faststart.
 //!
 //! Rate control, preset and profile values are validated and mapped per encoder family; invalid
 //! combinations return [`RenderError::ExportConfig`] instead of leaking rejected FFmpeg options.
 //!
 //! ```
-//! use kerframe_core::{CanvasSettings, ColorSpace, ExportConfig, Project, Rational};
+//! use kerframe_core::{CanvasSettings, ColorSpace, EncoderSelection, ExportConfig, Project, Rational};
 //! use kerframe_render::export::plan_export;
 //!
 //! let project = Project::new(CanvasSettings {
@@ -43,7 +40,7 @@
 //! });
 //! let config = ExportConfig {
 //!     output_path: "out.mp4".to_owned(),
-//!     encoder: Some("libx264".to_owned()),
+//!     encoder_id: EncoderSelection::Specific("libx264".to_owned()),
 //!     ..ExportConfig::default()
 //! };
 //! let plan = plan_export(&project, &config).unwrap();
@@ -53,7 +50,8 @@
 //! ```
 
 use kerframe_core::{
-    EncoderSpeed, ExportConfig, ExportPixelFormat, Project, RateControl, Rational, TimeUs,
+    EncoderSpeed, ExportConfig, ExportContainer, ExportPixelFormat, Project, RateControl, Rational,
+    TimeUs,
 };
 use kerframe_media::{detect_encoders, encoder_capabilities};
 
@@ -95,19 +93,19 @@ impl RawVideoFormat {
 /// Resolved export plan: dimensions, range, frame count, selected encoder and final FFmpeg arguments.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportPlan {
-    /// Output width in pixels (validated even and positive).
+    /// Video width in pixels, zero for audio-only output.
     pub width: u32,
-    /// Output height in pixels (validated even and positive).
+    /// Video height in pixels, zero for audio-only output.
     pub height: u32,
-    /// Project frame rate as an exact rational.
+    /// Output frame rate as an exact rational.
     pub fps: Rational,
     /// Timeline start timestamp (microseconds) from `config.range` or `0`.
     pub start_us: TimeUs,
     /// Export duration derived from `config.range` or maximum clip `timeline_end` (microseconds).
     pub duration_us: TimeUs,
-    /// Number of frames to render: `ceil(duration * fps)`, at least 1.
+    /// Number of video frames, zero for audio-only output.
     pub total_frames: u64,
-    /// Selected FFmpeg encoder id (explicit `config.encoder` or auto-detected).
+    /// Selected FFmpeg encoder id (explicit `config.encoder_id` or auto-detected).
     pub encoder: String,
     /// Rawvideo pixel format piped to `ffmpeg` stdin.
     pub raw_pixel_format: RawVideoFormat,
@@ -192,7 +190,7 @@ impl CodecFamily {
     /// Candidate encoders in priority order for auto-selection (hardware first, then software).
     ///
     /// VAAPI encoders are deliberately excluded: they require an explicit hardware device and
-    /// `hwupload` filter setup, so they are only used when `ExportConfig::encoder` explicitly
+    /// `hwupload` filter setup, so they are only used when `ExportConfig::encoder_id` explicitly
     /// names one.
     pub fn candidates(self) -> &'static [&'static str] {
         match self {
@@ -337,27 +335,27 @@ fn validate_project_and_config(
             "output_path must not be empty".to_owned(),
         ));
     }
-    let canvas = &project.canvas;
-    if canvas.width == 0 || canvas.height == 0 {
-        return Err(RenderError::ExportConfig(format!(
-            "canvas dimensions must be positive, got {}x{}",
-            canvas.width, canvas.height
-        )));
-    }
-    if !canvas.width.is_multiple_of(2) || !canvas.height.is_multiple_of(2) {
-        return Err(RenderError::OddDimensions {
-            width: canvas.width,
-            height: canvas.height,
-        });
-    }
-    if !canvas.fps.is_valid() {
-        return Err(RenderError::ExportConfig(
-            "canvas fps must be a positive rational with den > 0".to_owned(),
-        ));
-    }
     config
         .validate()
         .map_err(|error| RenderError::ExportConfig(error.to_string()))?;
+    if !config.include_video {
+        return Ok(());
+    }
+    let canvas = &project.canvas;
+    let (width, height) = config.resolved_dimensions(canvas.width, canvas.height);
+    if width == 0 || height == 0 {
+        return Err(RenderError::ExportConfig(format!(
+            "output dimensions must be positive, got {width}x{height}"
+        )));
+    }
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(RenderError::OddDimensions { width, height });
+    }
+    if !config.resolved_fps(canvas.fps).is_valid() {
+        return Err(RenderError::ExportConfig(
+            "output fps must be a positive rational".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -369,13 +367,7 @@ fn validate_encoder_capabilities(
 ) -> Result<(), RenderError> {
     if let Some(capabilities) = encoder_capabilities(encoder) {
         capabilities
-            .validate_target(
-                encoder,
-                config.pixel_format,
-                config.rate_control.kind(),
-                width,
-                height,
-            )
+            .validate_config(encoder, config, width, height)
             .map_err(|error| RenderError::ExportConfig(error.to_string()))?;
     }
     Ok(())
@@ -385,25 +377,31 @@ fn validate_encoder_capabilities(
 pub fn plan_export(project: &Project, config: &ExportConfig) -> Result<ExportPlan, RenderError> {
     validate_project_and_config(project, config)?;
 
-    let codec = CodecFamily::parse(&config.codec)?;
-    let encoder = select_encoder(project, config, codec)?;
-
     let (start_us, end_us) = export_range_us(project, config);
     let duration_us = end_us - start_us;
     let canvas = &project.canvas;
-    let total_frames_i64 = canvas.fps.frames_ceil(duration_us).max(1);
-    let total_frames = u64::try_from(total_frames_i64).unwrap_or(1).max(1);
+    let fps = config.resolved_fps(canvas.fps);
     let raw_pixel_format = match config.pixel_format {
         ExportPixelFormat::Nv12 => RawVideoFormat::Nv12,
         ExportPixelFormat::P010le => RawVideoFormat::P010le,
         ExportPixelFormat::Yuv420p => RawVideoFormat::Yuv420p,
         ExportPixelFormat::Yuv420p10le => RawVideoFormat::Yuv420p10le,
     };
-    let ffmpeg_args = build_ffmpeg_args(project, config, &encoder, codec, raw_pixel_format)?;
+    let (width, height, total_frames, encoder, ffmpeg_args) = if config.include_video {
+        let (width, height) = config.resolved_dimensions(canvas.width, canvas.height);
+        let total_frames = u64::try_from(fps.frames_ceil(duration_us).max(1)).unwrap_or(1);
+        let codec = CodecFamily::parse(&config.codec)?;
+        let encoder = select_encoder(project, config, codec)?;
+        let args = build_ffmpeg_args(project, config, &encoder, codec, raw_pixel_format)?;
+        (width, height, total_frames, encoder, args)
+    } else {
+        let (encoder, args) = audio_only_args(config);
+        (0, 0, 0, encoder, args)
+    };
     Ok(ExportPlan {
-        width: canvas.width,
-        height: canvas.height,
-        fps: canvas.fps,
+        width,
+        height,
+        fps,
         start_us,
         duration_us,
         total_frames,
@@ -458,7 +456,7 @@ fn select_encoder_from_available(
     codec: CodecFamily,
     available: &[String],
 ) -> Result<String, RenderError> {
-    if let Some(explicit) = &config.encoder
+    if let Some(explicit) = config.encoder_id.specific_id()
         && !explicit.trim().is_empty()
     {
         return validate_explicit_encoder(explicit, codec);
@@ -469,7 +467,7 @@ fn select_encoder_from_available(
         }
     }
     Err(RenderError::EncoderUnavailable(format!(
-        "no available encoder for codec {} (checked: {}); pass ExportConfig.encoder explicitly or install an FFmpeg build with one of these encoders",
+        "no available encoder for codec {} (checked: {}); pass ExportConfig.encoder_id explicitly or install an FFmpeg build with one of these encoders",
         config.codec,
         codec.candidates().join(", ")
     )))
@@ -501,13 +499,7 @@ fn select_encoder_from_detected_for(
                 && !info.id.ends_with("_vaapi")
                 && info
                     .capabilities
-                    .validate_target(
-                        &info.id,
-                        config.pixel_format,
-                        config.rate_control.kind(),
-                        width,
-                        height,
-                    )
+                    .validate_config(&info.id, config, width, height)
                     .is_ok()
         })
         .map(|info| info.id.clone())
@@ -520,7 +512,7 @@ fn select_encoder(
     config: &ExportConfig,
     codec: CodecFamily,
 ) -> Result<String, RenderError> {
-    if let Some(explicit) = &config.encoder
+    if let Some(explicit) = config.encoder_id.specific_id()
         && !explicit.trim().is_empty()
     {
         return validate_explicit_encoder(explicit, codec);
@@ -575,11 +567,15 @@ pub fn build_ffmpeg_args(
     raw_pixel_format: RawVideoFormat,
 ) -> Result<Vec<String>, RenderError> {
     validate_project_and_config(project, config)?;
+    if !config.include_video {
+        return Ok(audio_only_args(config).1);
+    }
     let encoder = validate_explicit_encoder(encoder, codec)?;
     let encoder = encoder.as_str();
     let canvas = &project.canvas;
+    let (width, height) = config.resolved_dimensions(canvas.width, canvas.height);
+    let fps = config.resolved_fps(canvas.fps);
     validate_encoder_capabilities(encoder, config, canvas.width, canvas.height)?;
-    let fps = canvas.fps;
     let family = encoder_family(encoder, codec);
     let fps_f64 = fps.as_f64();
     let is_vaapi = family == EncoderFamily::Vaapi;
@@ -611,7 +607,7 @@ pub fn build_ffmpeg_args(
             "-s",
         ],
     );
-    args.push(format!("{}x{}", canvas.width, canvas.height));
+    args.push(format!("{width}x{height}"));
     push_args(&mut args, &["-r"]);
     args.push(format!("{}/{}", fps.num, fps.den));
     push_args(
@@ -629,14 +625,16 @@ pub fn build_ffmpeg_args(
     );
     push_args(&mut args, &["-i", "pipe:0", "-an", "-c:v", encoder]);
 
+    let rate_start = args.len();
     append_rate_control(
         &mut args,
         &config.rate_control,
         family,
-        canvas.width,
-        canvas.height,
+        width,
+        height,
         fps_f64,
     )?;
+    let rate_options = rate_start..args.len();
     append_preset(&mut args, config.preset.as_deref(), family)?;
     if config.encoder_speed == EncoderSpeed::Quality && family == EncoderFamily::Nvenc {
         if config.preset.is_none() && !has_encoder_option(&config.encoder_options, "preset") {
@@ -685,9 +683,7 @@ pub fn build_ffmpeg_args(
             "tv",
         ],
     );
-    if has_mp4_family_extension(&config.output_path) {
-        push_args(&mut args, &["-movflags", "+faststart"]);
-    }
+    append_mux_options(&mut args, config);
     for (key, value) in &config.encoder_options {
         let trimmed = key.trim();
         if is_flags_option(trimmed) {
@@ -700,21 +696,67 @@ pub fn build_ffmpeg_args(
         } else {
             format!("-{trimmed}")
         };
+        let params = flag.trim_end_matches(":v");
+        if params.ends_with("-params")
+            && let Some(pair) = args[rate_options.clone()]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .find(|pair| pair[0] == params)
+        {
+            append_user_params(&mut pair[1], value);
+            continue;
+        }
         args.push(flag);
         if !value.is_empty() {
             args.push(value.clone());
         }
     }
-    for extra in &config.extra_ffmpeg_args {
-        if extra.trim().starts_with('-') && is_flags_option(extra) {
-            return Err(RenderError::ExportConfig(
-                "flags is not a native codec option".to_owned(),
-            ));
-        }
-        args.push(extra.clone());
-    }
     args.push(config.output_path.clone());
     Ok(args)
+}
+
+fn audio_only_args(config: &ExportConfig) -> (String, Vec<String>) {
+    let encoder = match config.resolved_audio_codec() {
+        kerframe_core::AudioCodec::Aac => "aac",
+        kerframe_core::AudioCodec::Opus => "libopus",
+    };
+    let mut args = Vec::new();
+    push_args(
+        &mut args,
+        &["-y", "-i", "pipe:0", "-vn", "-c:a", encoder, "-b:a"],
+    );
+    args.push(format!("{}k", config.resolved_audio_bitrate_kbps()));
+    append_mux_options(&mut args, config);
+    args.push(config.output_path.clone());
+    (encoder.to_owned(), args)
+}
+
+fn append_mux_options(args: &mut Vec<String>, config: &ExportConfig) {
+    if config.is_raw_yuv_output() {
+        return;
+    }
+    if config.progressive_download
+        && matches!(
+            config.container,
+            ExportContainer::Mp4 | ExportContainer::Mov
+        )
+    {
+        push_args(args, &["-movflags", "+faststart"]);
+    }
+    if config.container == ExportContainer::Mp4
+        && config.output_path.to_ascii_lowercase().ends_with(".m4v")
+    {
+        push_args(args, &["-f", "mp4"]);
+    }
+}
+
+// FFmpeg parses escaped dictionary values and keeps the last value for each subkey.
+fn append_user_params(defaults: &mut String, user: &str) {
+    if !user.is_empty() {
+        defaults.push(':');
+        defaults.push_str(user);
+    }
 }
 
 fn has_encoder_option(options: &std::collections::BTreeMap<String, String>, name: &str) -> bool {
@@ -727,11 +769,6 @@ fn push_args(args: &mut Vec<String>, values: &[&str]) {
     for value in values {
         args.push((*value).to_owned());
     }
-}
-
-fn has_mp4_family_extension(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".mp4") || lower.ends_with(".m4v") || lower.ends_with(".mov")
 }
 
 fn format_rate_value(value: f32) -> Result<String, RenderError> {
@@ -782,20 +819,20 @@ fn append_rate_control(
     fps: f64,
 ) -> Result<(), RenderError> {
     match rate_control {
-        RateControl::Crf { value } => {
-            if !value.is_finite() || *value < 0.0 {
+        RateControl::Crf { crf } => {
+            if !crf.is_finite() || *crf < 0.0 {
                 return Err(RenderError::ExportConfig(format!(
-                    "CRF value must be finite and non-negative, got {value}"
+                    "CRF value must be finite and non-negative, got {crf}"
                 )));
             }
             let max = max_crf(family);
-            if *value > max {
+            if *crf > max {
                 return Err(RenderError::ExportConfig(format!(
-                    "CRF value {value} is out of range 0..={max} for encoder family {family:?}"
+                    "CRF value {crf} is out of range 0..={max} for encoder family {family:?}"
                 )));
             }
-            let crf_text = format_rate_value(*value)?;
-            let crf_qp = value.round().clamp(0.0, 51.0) as u32;
+            let crf_text = format_rate_value(*crf)?;
+            let crf_qp = crf.round().clamp(0.0, 51.0) as u32;
             match family {
                 EncoderFamily::Libx264
                 | EncoderFamily::Libx265
@@ -808,11 +845,11 @@ fn append_rate_control(
                     args.push("-b:v".to_owned());
                     args.push(format!(
                         "{}k",
-                        estimated_bitrate_kbps(width, height, fps, *value)
+                        estimated_bitrate_kbps(width, height, fps, *crf)
                     ));
                 }
                 EncoderFamily::VideoToolbox => {
-                    let quality = (100.0 - value * 2.0).round().clamp(1.0, 100.0);
+                    let quality = (100.0 - crf * 2.0).round().clamp(1.0, 100.0);
                     args.push("-q:v".to_owned());
                     args.push(format!("{quality}"));
                 }
@@ -838,20 +875,57 @@ fn append_rate_control(
                 }
             }
         }
-        RateControl::Vbr {
-            bitrate_kbps,
-            max_bitrate_kbps,
-        } => {
+        RateControl::Cbr { bitrate_kbps } => {
             if *bitrate_kbps == 0 {
                 return Err(RenderError::ExportConfig(
-                    "VBR bitrate_kbps must be greater than zero".to_owned(),
+                    "CBR bitrate_kbps must be greater than zero".to_owned(),
                 ));
             }
-            if let Some(max) = max_bitrate_kbps
+            // The wrappers select different rate-control modes even with identical VBV limits.
+            match family {
+                EncoderFamily::Nvenc | EncoderFamily::Amf => push_args(args, &["-rc", "cbr"]),
+                EncoderFamily::Vaapi => push_args(args, &["-rc_mode", "CBR"]),
+                EncoderFamily::VideoToolbox => push_args(args, &["-constant_bit_rate", "1"]),
+                EncoderFamily::Libopenh264 => push_args(args, &["-rc_mode", "bitrate"]),
+                EncoderFamily::Libx264 => {
+                    push_args(args, &["-x264-params", "nal-hrd=cbr:filler=1"])
+                }
+                EncoderFamily::Libx265 => push_args(args, &["-x265-params", "strict-cbr=1"]),
+                EncoderFamily::Libsvtav1 => {
+                    push_args(args, &["-svtav1-params", "rc=2:pred-struct=1"])
+                }
+                EncoderFamily::Qsv | EncoderFamily::Generic(_) => {}
+            }
+            let rate = format!("{bitrate_kbps}k");
+            let buffer = format!("{}k", u64::from(*bitrate_kbps) * 2);
+            push_args(
+                args,
+                &[
+                    "-b:v", &rate, "-minrate", &rate, "-maxrate", &rate, "-bufsize", &buffer,
+                ],
+            );
+        }
+        RateControl::Vbr {
+            target_kbps,
+            max_kbps,
+        } => {
+            if *target_kbps == 0 {
+                return Err(RenderError::ExportConfig(
+                    "VBR target_kbps must be greater than zero".to_owned(),
+                ));
+            }
+            if let Some(max) = max_kbps
                 && *max == 0
             {
                 return Err(RenderError::ExportConfig(
-                    "VBR max_bitrate_kbps must be greater than zero when set".to_owned(),
+                    "VBR max_kbps must be greater than zero when set".to_owned(),
+                ));
+            }
+            if let Some(max) = max_kbps
+                && *max < *target_kbps
+            {
+                return Err(RenderError::ExportConfig(
+                    "VBR max_kbps must be >= target_kbps".to_owned(),
                 ));
             }
             match family {
@@ -866,8 +940,8 @@ fn append_rate_control(
                 _ => {}
             }
             args.push("-b:v".to_owned());
-            args.push(format!("{bitrate_kbps}k"));
-            if let Some(max) = max_bitrate_kbps {
+            args.push(format!("{target_kbps}k"));
+            if let Some(max) = max_kbps {
                 args.push("-maxrate".to_owned());
                 args.push(format!("{max}k"));
                 args.push("-bufsize".to_owned());
@@ -1242,27 +1316,15 @@ pub(super) fn native_video_spec(
     for (key, value) in &config.encoder_options {
         insert_codec_option(&mut user_options, key, value)?;
     }
-    // Old saved projects may still use the CLI option vector. Restrict its
-    // interpretation to literal codec key/value pairs; never parse a command.
-    let (legacy, suffix) = config.extra_ffmpeg_args.as_chunks::<2>();
-    if !suffix.is_empty() {
-        return Err(RenderError::ExportConfig(
-            "legacy ffmpeg arguments must be codec option/value pairs; use encoder_options"
-                .to_owned(),
-        ));
-    }
-    for [key, value] in legacy {
-        if !key.starts_with('-') {
-            return Err(RenderError::ExportConfig(
-                "legacy ffmpeg arguments must start with a codec option name".to_owned(),
-            ));
+    for (key, value) in &mut user_options {
+        if let Some(mut defaults) = default_options.remove(key)
+            && key.ends_with("-params")
+        {
+            append_user_params(&mut defaults, value);
+            *value = defaults;
         }
-        insert_codec_option(&mut user_options, key, value)?;
     }
-    let internal_options = default_options
-        .into_iter()
-        .filter(|(key, _)| !user_options.contains_key(key))
-        .collect();
+    let internal_options = default_options;
     let hardware_planes = matches!(
         family,
         EncoderFamily::Vaapi

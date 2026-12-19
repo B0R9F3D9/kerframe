@@ -33,11 +33,28 @@ struct Candidate {
 
 impl Candidate {
     fn capabilities(self) -> EncoderCapabilities {
+        let id = self.id;
+        let (supports_b_frames, supports_lookahead, supports_aq) = if id == "libopenh264" {
+            (false, false, false)
+        } else if id.ends_with("_videotoolbox") || id.ends_with("_vaapi") || id.ends_with("_vulkan")
+        {
+            (true, false, false)
+        } else if id == "libsvtav1" {
+            (true, true, false)
+        } else {
+            (true, true, true)
+        };
         EncoderCapabilities {
             supported_pixel_formats: self.pixel_formats.to_vec(),
             supported_rate_controls: self.rate_controls.to_vec(),
             max_width: self.max_width,
             max_height: self.max_height,
+            supports_alpha: false,
+            supported_profiles: Vec::new(),
+            supported_levels: Vec::new(),
+            supports_b_frames,
+            supports_lookahead,
+            supports_aq,
         }
     }
 }
@@ -50,16 +67,22 @@ const HEVC_AV1_HW_PIXELS: &[ExportPixelFormat] = &[
     ExportPixelFormat::Yuv420p10le,
 ];
 const ALL_RATES: &[RateControlKind] = &[
+    RateControlKind::Cbr,
     RateControlKind::Crf,
     RateControlKind::Vbr,
     RateControlKind::Cqp,
 ];
 const HW_RATES: &[RateControlKind] = &[
+    RateControlKind::Cbr,
     RateControlKind::Vbr,
     RateControlKind::Cqp,
     RateControlKind::Crf,
 ];
-const BITRATE_CQP_RATES: &[RateControlKind] = &[RateControlKind::Vbr, RateControlKind::Cqp];
+const BITRATE_CQP_RATES: &[RateControlKind] = &[
+    RateControlKind::Cbr,
+    RateControlKind::Vbr,
+    RateControlKind::Cqp,
+];
 const SW_10BIT_PIXELS: &[ExportPixelFormat] =
     &[ExportPixelFormat::Yuv420p, ExportPixelFormat::Yuv420p10le];
 

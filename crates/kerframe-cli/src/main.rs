@@ -4,14 +4,15 @@
 mod bench;
 mod diagnostics;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kerframe_core::{
-    ArcSwapOption, AudioCodec, EncoderSpeed, ExportConfig, ExportPixelFormat, ExportStage,
-    ExportStatus, ProjectSnapshot, RateControl,
+    ArcSwapOption, AudioCodec, EncoderSelection, EncoderSpeed, ExportConfig, ExportContainer,
+    ExportPixelFormat, ExportStage, ExportStatus, ProjectSnapshot, RateControl,
 };
 use kerframe_media::{
     CodecProbeIdentity, CodecProbeTask, INTERNAL_WORKER_JSON_PREFIX, MediaEngine,
@@ -381,10 +382,39 @@ fn run_doctor(args: &DoctorArgs, diag_paths: &diagnostics::DiagnosticPaths) -> R
     Ok(())
 }
 
+fn parse_encoder_options(
+    legacy: &[String],
+    options: &[String],
+) -> Result<BTreeMap<String, String>> {
+    fn option_key(key: &str) -> Result<String> {
+        let key = key.trim().trim_start_matches('-').trim_end_matches(":v");
+        anyhow::ensure!(!key.is_empty(), "encoder option name must not be empty");
+        Ok(key.to_owned())
+    }
+    let mut parsed = BTreeMap::new();
+    let (pairs, tail) = legacy.as_chunks::<2>();
+    anyhow::ensure!(tail.is_empty(), "--ffmpeg-arg expects option/value pairs");
+    for [key, value] in pairs {
+        anyhow::ensure!(
+            key.starts_with('-'),
+            "--ffmpeg-arg option {key:?} must start with '-'"
+        );
+        parsed.insert(option_key(key)?, value.clone());
+    }
+    for option in options {
+        let (key, value) = option
+            .split_once('=')
+            .context("--encoder-option expects KEY=VALUE")?;
+        parsed.insert(option_key(key)?, value.to_owned());
+    }
+    Ok(parsed)
+}
+
 fn run_render(
     args: RenderArgs,
     recovery_snapshot: &Arc<ArcSwapOption<ProjectSnapshot>>,
 ) -> Result<()> {
+    let encoder_options = parse_encoder_options(&args.extra_ffmpeg_args, &args.encoder_options)?;
     let output_path = args
         .output
         .to_str()
@@ -406,27 +436,23 @@ fn run_render(
     };
 
     let codec = resolve_codec(args.codec, args.encoder.as_deref());
+    let container = ExportContainer::from_output_path(&output_path);
+    let encoder_id = match args.encoder {
+        Some(id) => EncoderSelection::Specific(id),
+        None => EncoderSelection::AutoHw,
+    };
     let mut config = ExportConfig {
         output_path,
+        container,
         codec,
-        encoder: args.encoder,
+        encoder_id,
         pixel_format: args.pixel_format.into(),
-        extra_ffmpeg_args: args.extra_ffmpeg_args,
         include_audio: args.include_audio,
         audio_codec: args.audio_codec.map(Into::into),
         audio_bitrate_kbps: args.audio_bitrate,
         range: args.in_us.zip(args.out_us),
         encoder_speed: args.encoder_speed.map(Into::into).unwrap_or_default(),
-        encoder_options: args
-            .encoder_options
-            .iter()
-            .map(|option| {
-                let (key, value) = option
-                    .split_once('=')
-                    .context("--encoder-option expects KEY=VALUE")?;
-                Ok((key.to_owned(), value.to_owned()))
-            })
-            .collect::<Result<_>>()?,
+        encoder_options,
         ..ExportConfig::default()
     };
     if args.no_normalization {
@@ -435,11 +461,11 @@ fn run_render(
         config.target_lufs = Some(target);
     }
     if let Some(crf) = args.crf {
-        config.rate_control = RateControl::Crf { value: crf };
-    } else if let Some(bitrate_kbps) = args.bitrate {
+        config.rate_control = RateControl::Crf { crf };
+    } else if let Some(target_kbps) = args.bitrate {
         config.rate_control = RateControl::Vbr {
-            bitrate_kbps,
-            max_bitrate_kbps: None,
+            target_kbps,
+            max_kbps: None,
         };
     }
     if let Some(preset) = args.preset {
@@ -453,7 +479,7 @@ fn run_render(
         &config,
         export_options.cancel.clone(),
     )?;
-    if config.encoder.is_none()
+    if config.encoder_id.is_auto_hw()
         && !cache_warm
         && let Some(probe) = codec_probe.take()
     {
@@ -652,6 +678,23 @@ fn begin_codec_probe(gpu: &RenderDevice) -> std::io::Result<(CodecProbeTask, boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_options_override_legacy_pairs_after_normalization() {
+        let parsed = parse_encoder_options(
+            &["-bf:v".into(), "1".into(), "-threads".into(), "2".into()],
+            &["bf=3".into(), "x264-params=ref=1".into()],
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed["bf"], "3");
+        assert_eq!(parsed["threads"], "2");
+        assert_eq!(parsed["x264-params"], "ref=1");
+        for bad in ["bf", "-", "--", "-:v"] {
+            assert!(parse_encoder_options(&[bad.into(), "2".into()], &[]).is_err());
+        }
+        assert!(parse_encoder_options(&["-bf".into()], &[]).is_err());
+    }
 
     #[test]
     fn parse_render_accepts_hyphenated_ffmpeg_args_and_defaults() {

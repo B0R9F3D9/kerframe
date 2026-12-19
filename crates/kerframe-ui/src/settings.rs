@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use kerframe_core::HardwareSettings;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -30,6 +31,8 @@ pub struct Settings {
     pub theme_overrides: ThemeOverrides,
     #[serde(default)]
     pub keymap_layout: KeymapLayout,
+    #[serde(default)]
+    pub hardware: HardwareSettings,
 }
 
 const fn default_schema() -> u32 {
@@ -52,6 +55,7 @@ impl Default for Settings {
             lock_viewport_neutral: true,
             theme_overrides: ThemeOverrides::default(),
             keymap_layout: KeymapLayout::default(),
+            hardware: HardwareSettings::default(),
         }
     }
 }
@@ -78,6 +82,9 @@ impl Settings {
         if self.theme.trim().is_empty() {
             return Err(SettingsError::Invalid("theme must not be empty".to_owned()));
         }
+        self.hardware
+            .validate()
+            .map_err(|error| SettingsError::Invalid(error.to_string()))?;
         Ok(())
     }
 
@@ -176,6 +183,47 @@ mod tests {
                 .map(String::as_str),
             Some("#00ff00")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_section_defaults_roundtrips_and_validates() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use kerframe_core::{HardwareSettings, MemoryLimit, SessionLimit, ThreadLimit};
+        let settings = Settings::default();
+        assert_eq!(settings.hardware, HardwareSettings::default());
+        let json = serde_json::to_string(&settings)?;
+        assert_eq!(Settings::parse(&json)?, settings);
+
+        let legacy = r#"{"schema_version": 1, "theme": "shadcn-zinc"}"#;
+        let parsed = Settings::parse(legacy)?;
+        assert_eq!(parsed.hardware, HardwareSettings::default());
+
+        let configured = r#"{
+            "schema_version": 1,
+            "theme": "shadcn-zinc",
+            "hardware": {
+                "hw_decode": {"backend": "cuda"},
+                "hw_decode_sessions": {"limit": 3},
+                "cpu_decode_threads": {"manual": 4},
+                "cpu_export_threads": {"manual": 6},
+                "l1_vram_limit": {"mib": 512},
+                "l2_ram_limit": {"mib": 1024},
+                "l3_total_limit": {"mib": 0},
+                "auto_proxy_policy": "heavy_long_gop",
+                "proxy_codec": "h264_all_intra",
+                "proxy_scale": "quarter"
+            }
+        }"#;
+        let parsed = Settings::parse(configured)?;
+        assert_eq!(parsed.hardware.hw_decode_sessions, SessionLimit::Limit(3));
+        assert_eq!(parsed.hardware.cpu_decode_threads, ThreadLimit::Manual(4));
+        assert_eq!(parsed.hardware.l1_vram_limit, MemoryLimit::MiB(512));
+        assert!(parsed.hardware.l3_total_limit.mib() == Some(0));
+
+        let mut invalid = Settings::default();
+        invalid.hardware.l1_vram_limit = MemoryLimit::MiB(0);
+        assert!(invalid.validate().is_err());
         Ok(())
     }
 

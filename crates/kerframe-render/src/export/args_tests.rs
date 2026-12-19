@@ -42,7 +42,7 @@ fn config_for(codec: &str, encoder: &str) -> ExportConfig {
     ExportConfig {
         output_path: "out.mp4".to_owned(),
         codec: codec.to_owned(),
-        encoder: Some(encoder.to_owned()),
+        encoder_id: kerframe_core::EncoderSelection::Specific(encoder.to_owned()),
         ..ExportConfig::default()
     }
 }
@@ -88,10 +88,12 @@ fn duration_and_frame_count_use_ceil_and_minimum_one() {
 fn libx264_args_include_color_flags_rate_control_and_extra_args() {
     let project = sample_project(320, 180, Rational::new(30, 1), 333_333);
     let mut config = config_for("h264", "libx264");
-    config.rate_control = RateControl::Crf { value: 18.0 };
+    config.rate_control = RateControl::Crf { crf: 18.0 };
     config.preset = Some("fast".to_owned());
     config.profile = Some("high".to_owned());
-    config.extra_ffmpeg_args = vec!["-tune".to_owned(), "film".to_owned()];
+    config
+        .encoder_options
+        .insert("tune".to_owned(), "film".to_owned());
     let plan = plan_export(&project, &config).unwrap();
     let args = &plan.ffmpeg_args;
     let joined = args.join(" ");
@@ -125,29 +127,25 @@ fn encoder_family_rate_control_and_preset_mapping() {
     let project = sample_project(1920, 1080, Rational::new(30, 1), 1_000_000);
     let matrix = [
         ("hevc", "libx265", RateControl::Cqp { qp: 20 }),
-        (
-            "hevc",
-            "hevc_videotoolbox",
-            RateControl::Crf { value: 20.0 },
-        ),
-        ("hevc", "hevc_nvenc", RateControl::Crf { value: 21.0 }),
+        ("hevc", "hevc_videotoolbox", RateControl::Crf { crf: 20.0 }),
+        ("hevc", "hevc_nvenc", RateControl::Crf { crf: 21.0 }),
         (
             "h264",
             "h264_amf",
             RateControl::Vbr {
-                bitrate_kbps: 6000,
-                max_bitrate_kbps: Some(8000),
+                target_kbps: 6000,
+                max_kbps: Some(8000),
             },
         ),
-        ("h264", "h264_qsv", RateControl::Crf { value: 23.0 }),
+        ("h264", "h264_qsv", RateControl::Crf { crf: 23.0 }),
         ("h264", "h264_vaapi", RateControl::Cqp { qp: 24 }),
-        ("av1", "libsvtav1", RateControl::Crf { value: 30.0 }),
+        ("av1", "libsvtav1", RateControl::Crf { crf: 30.0 }),
         (
             "h264",
             "libopenh264",
             RateControl::Vbr {
-                bitrate_kbps: 4000,
-                max_bitrate_kbps: None,
+                target_kbps: 4000,
+                max_kbps: None,
             },
         ),
     ];
@@ -210,8 +208,8 @@ fn rejects_odd_canvas_empty_path_and_bad_rate_control() {
 
     let mut bad_rate = config.clone();
     bad_rate.rate_control = RateControl::Vbr {
-        bitrate_kbps: 0,
-        max_bitrate_kbps: None,
+        target_kbps: 0,
+        max_kbps: None,
     };
     assert!(matches!(
         plan_export(&project, &bad_rate),
@@ -240,6 +238,7 @@ fn mkv_output_omits_faststart() {
     let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
     let mut config = config_for("h264", "libx264");
     config.output_path = "out.mkv".to_owned();
+    config.container = ExportContainer::Mkv;
     let plan = plan_export(&project, &config).unwrap();
     assert!(!plan.ffmpeg_args.iter().any(|arg| arg == "+faststart"));
 }
@@ -341,12 +340,12 @@ fn build_ffmpeg_args_validates_dimensions_and_output_path() {
 fn qsv_rate_control_never_emits_amf_options() {
     let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
     let cases = [
-        (RateControl::Crf { value: 23.0 }, "-global_quality 23"),
+        (RateControl::Crf { crf: 23.0 }, "-global_quality 23"),
         (RateControl::Cqp { qp: 24 }, "-global_quality 24"),
         (
             RateControl::Vbr {
-                bitrate_kbps: 4000,
-                max_bitrate_kbps: Some(6000),
+                target_kbps: 4000,
+                max_kbps: Some(6000),
             },
             "-b:v 4000k -maxrate 6000k -bufsize 12000k",
         ),
@@ -391,7 +390,7 @@ fn vaapi_is_never_auto_selected_and_explicit_args_upload_hardware_frames() {
     let auto_config = ExportConfig {
         output_path: "out.mp4".to_owned(),
         codec: "h264".to_owned(),
-        encoder: None,
+        encoder_id: kerframe_core::EncoderSelection::AutoHw,
         ..ExportConfig::default()
     };
     assert_eq!(
@@ -399,7 +398,7 @@ fn vaapi_is_never_auto_selected_and_explicit_args_upload_hardware_frames() {
         "libx264"
     );
     let explicit_vaapi = ExportConfig {
-        encoder: Some("h264_vaapi".to_owned()),
+        encoder_id: kerframe_core::EncoderSelection::Specific("h264_vaapi".to_owned()),
         ..config_for("h264", "h264_vaapi")
     };
     assert_eq!(
@@ -421,7 +420,7 @@ fn vaapi_is_never_auto_selected_and_explicit_args_upload_hardware_frames() {
 
     let mut config10 = config_for("hevc", "hevc_vaapi");
     config10.pixel_format = ExportPixelFormat::Yuv420p10le;
-    config10.rate_control = RateControl::Crf { value: 24.0 };
+    config10.rate_control = RateControl::Crf { crf: 24.0 };
     let plan10 = plan_export(&project, &config10).unwrap();
     let joined10 = plan10.ffmpeg_args.join(" ");
     assert!(joined10.contains("-pix_fmt yuv420p10le"), "{joined10}");
@@ -581,10 +580,10 @@ fn profile_preset_and_rate_control_validation_table() {
         ("h264", "h264_vaapi", 51.0, 52.0),
     ] {
         let mut ok = config_for(codec, encoder);
-        ok.rate_control = RateControl::Crf { value: ok_crf };
+        ok.rate_control = RateControl::Crf { crf: ok_crf };
         assert!(plan_export(&project, &ok).is_ok(), "{encoder} crf {ok_crf}");
         let mut bad = config_for(codec, encoder);
-        bad.rate_control = RateControl::Crf { value: bad_crf };
+        bad.rate_control = RateControl::Crf { crf: bad_crf };
         assert!(
             matches!(
                 plan_export(&project, &bad),
@@ -594,13 +593,13 @@ fn profile_preset_and_rate_control_validation_table() {
         );
     }
     let mut negative = config_for("h264", "libx264");
-    negative.rate_control = RateControl::Crf { value: -1.0 };
+    negative.rate_control = RateControl::Crf { crf: -1.0 };
     assert!(matches!(
         plan_export(&project, &negative),
         Err(RenderError::ExportConfig(_))
     ));
     let mut nan = config_for("h264", "libx264");
-    nan.rate_control = RateControl::Crf { value: f32::NAN };
+    nan.rate_control = RateControl::Crf { crf: f32::NAN };
     assert!(matches!(
         plan_export(&project, &nan),
         Err(RenderError::ExportConfig(_))
@@ -614,7 +613,7 @@ fn auto_selection_uses_functional_probe_and_explicit_encoder_must_match_codec() 
     let auto_config = ExportConfig {
         output_path: "out.mp4".to_owned(),
         codec: "h264".to_owned(),
-        encoder: None,
+        encoder_id: kerframe_core::EncoderSelection::AutoHw,
         ..ExportConfig::default()
     };
     let detected = vec![
@@ -695,7 +694,7 @@ fn encoder_capabilities_options_range_and_speed_are_enforced() {
     let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
 
     let mut crf_openh264 = config_for("h264", "libopenh264");
-    crf_openh264.rate_control = RateControl::Crf { value: 20.0 };
+    crf_openh264.rate_control = RateControl::Crf { crf: 20.0 };
     assert!(matches!(
         plan_export(&project, &crf_openh264),
         Err(RenderError::ExportConfig(_))
@@ -806,7 +805,7 @@ fn encoder_capabilities_options_range_and_speed_are_enforced() {
         let mut preset_cfg = preset
             .build_config(out_name, 10_000_000, false)
             .expect("preset config");
-        preset_cfg.encoder = Some(encoder_id.to_owned());
+        preset_cfg.encoder_id = kerframe_core::EncoderSelection::Specific(encoder_id.to_owned());
         let preset_plan = plan_export(&project, &preset_cfg).expect("preset plan_export");
         assert_eq!(preset_plan.encoder, encoder_id);
     }
@@ -816,39 +815,35 @@ fn encoder_capabilities_options_range_and_speed_are_enforced() {
 fn ultrafast_and_medium_presets_map_across_lgpl_and_hardware_encoders() {
     let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
     for (codec, encoder, rc) in [
-        ("av1", "libsvtav1", RateControl::Crf { value: 18.0 }),
+        ("av1", "libsvtav1", RateControl::Crf { crf: 18.0 }),
         (
             "h264",
             "libopenh264",
             RateControl::Vbr {
-                bitrate_kbps: 4_000,
-                max_bitrate_kbps: None,
+                target_kbps: 4_000,
+                max_kbps: None,
             },
         ),
-        ("h264", "h264_nvenc", RateControl::Crf { value: 21.0 }),
-        ("hevc", "hevc_nvenc", RateControl::Crf { value: 21.0 }),
+        ("h264", "h264_nvenc", RateControl::Crf { crf: 21.0 }),
+        ("hevc", "hevc_nvenc", RateControl::Crf { crf: 21.0 }),
         (
             "h264",
             "h264_videotoolbox",
             RateControl::Vbr {
-                bitrate_kbps: 4_000,
-                max_bitrate_kbps: None,
+                target_kbps: 4_000,
+                max_kbps: None,
             },
         ),
-        (
-            "hevc",
-            "hevc_videotoolbox",
-            RateControl::Crf { value: 20.0 },
-        ),
+        ("hevc", "hevc_videotoolbox", RateControl::Crf { crf: 20.0 }),
         (
             "h264",
             "h264_amf",
             RateControl::Vbr {
-                bitrate_kbps: 4_000,
-                max_bitrate_kbps: None,
+                target_kbps: 4_000,
+                max_kbps: None,
             },
         ),
-        ("h264", "h264_qsv", RateControl::Crf { value: 23.0 }),
+        ("h264", "h264_qsv", RateControl::Crf { crf: 23.0 }),
     ] {
         for preset in ["ultrafast", "medium"] {
             let mut cfg = config_for(codec, encoder);
@@ -922,7 +917,7 @@ fn ultrafast_and_medium_presets_map_across_lgpl_and_hardware_encoders() {
             .build_config(out_name, 10_000_000, false)
             .expect("preset config");
         cfg.codec = codec.to_owned();
-        cfg.encoder = Some(encoder_id.to_owned());
+        cfg.encoder_id = kerframe_core::EncoderSelection::Specific(encoder_id.to_owned());
         let plan = plan_export(&project, &cfg)
             .unwrap_or_else(|e| panic!("{preset:?} / {encoder_id} failed: {e}"));
         assert_eq!(plan.encoder, encoder_id);
@@ -934,10 +929,10 @@ fn native_nvenc_uses_split_defaults_and_explicit_overrides() -> Result<(), Rende
     let project = Project::new(CanvasSettings::default());
     let mut config = ExportConfig {
         output_path: "out.mp4".to_owned(),
-        encoder: Some("h264_nvenc".to_owned()),
+        encoder_id: kerframe_core::EncoderSelection::Specific("h264_nvenc".to_owned()),
         rate_control: RateControl::Vbr {
-            bitrate_kbps: 6_000,
-            max_bitrate_kbps: None,
+            target_kbps: 6_000,
+            max_kbps: None,
         },
         ..ExportConfig::default()
     };
@@ -978,7 +973,7 @@ fn nvenc_uses_hardware_planes_cqp_disables_multipass_and_fast_omits_aq_strength(
     let mut config = ExportConfig {
         output_path: "out.mp4".to_owned(),
         codec: "hevc".to_owned(),
-        encoder: Some("hevc_nvenc".to_owned()),
+        encoder_id: kerframe_core::EncoderSelection::Specific("hevc_nvenc".to_owned()),
         pixel_format: ExportPixelFormat::Yuv420p10le,
         rate_control: RateControl::Cqp { qp: 20 },
         encoder_speed: EncoderSpeed::Quality,
@@ -1009,8 +1004,8 @@ fn nvenc_uses_hardware_planes_cqp_disables_multipass_and_fast_omits_aq_strength(
     );
 
     config.rate_control = RateControl::Vbr {
-        bitrate_kbps: 6_000,
-        max_bitrate_kbps: None,
+        target_kbps: 6_000,
+        max_kbps: None,
     };
     config.encoder_speed = EncoderSpeed::Fast;
     let fast = native_video_spec(&plan_export(&project, &config)?, &config)?;
@@ -1038,10 +1033,112 @@ fn user_flags_codec_option_is_rejected() {
         plan_export(&project, &config),
         Err(RenderError::ExportConfig(_))
     ));
-    let mut legacy = config_for("h264", "libx264");
-    legacy.extra_ffmpeg_args = vec!["-flags".to_owned(), "+qscale".to_owned()];
-    assert!(matches!(
-        plan_export(&project, &legacy),
-        Err(RenderError::ExportConfig(_))
-    ));
+}
+
+#[test]
+fn cbr_sets_vbv_in_diagnostic_and_native_options() -> Result<(), RenderError> {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
+    for (codec, encoder) in [
+        ("h264", "libx264"),
+        ("hevc", "libx265"),
+        ("av1", "libsvtav1"),
+        ("h264", "h264_nvenc"),
+        ("h264", "h264_amf"),
+        ("h264", "h264_qsv"),
+        ("h264", "h264_vaapi"),
+        ("h264", "h264_videotoolbox"),
+        ("h264", "libopenh264"),
+    ] {
+        let mut config = config_for(codec, encoder);
+        config.rate_control = RateControl::Cbr { bitrate_kbps: 4000 };
+        let plan = plan_export(&project, &config)?;
+        let spec = native_video_spec(&plan, &config)?;
+        for (flag, value) in [
+            ("-b:v", "4000k"),
+            ("-minrate", "4000k"),
+            ("-maxrate", "4000k"),
+            ("-bufsize", "8000k"),
+        ] {
+            assert!(
+                plan.ffmpeg_args.windows(2).any(|p| p == [flag, value]),
+                "{encoder}: {flag}"
+            );
+            let key = flag.trim_start_matches('-').trim_end_matches(":v");
+            assert_eq!(spec.internal_options[key], value, "{encoder}: {key}");
+        }
+        let options = &spec.internal_options;
+        match encoder {
+            "h264_nvenc" | "h264_amf" => assert_eq!(options["rc"], "cbr"),
+            "h264_videotoolbox" => assert_eq!(options["constant_bit_rate"], "1"),
+            "libsvtav1" => assert!(options["svtav1-params"].contains("rc=2")),
+            "libx264" => assert_eq!(options["x264-params"], "nal-hrd=cbr:filler=1"),
+            "libx265" => assert_eq!(options["x265-params"], "strict-cbr=1"),
+            "libopenh264" => assert_eq!(options["rc_mode"], "bitrate"),
+            "h264_vaapi" => assert_eq!(options["rc_mode"], "CBR"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn youtube_4k_preset_drives_plan_and_native_stream_on_a_1080p_canvas() {
+    let project = sample_project(1920, 1080, Rational::new(30, 1), 1_000_000);
+    let mut config = kerframe_core::ExportPreset::YouTube4k60
+        .build_config("out.mp4", 1_000_000, false)
+        .unwrap();
+    config.encoder_id = kerframe_core::EncoderSelection::Specific("libx265".into());
+    let plan = plan_export(&project, &config).unwrap();
+    let spec = native_video_spec(&plan, &config).unwrap();
+    assert_eq!((spec.width, spec.height), (3840, 2160));
+    assert_eq!(spec.fps, Rational::new(60, 1));
+    assert_eq!(spec.expected_frames, 60);
+    assert_eq!(super::super::frame_time(&plan, 30), 500_000);
+}
+
+#[test]
+fn cbr_preserves_defaults_and_appends_user_params_in_both_paths() -> Result<(), RenderError> {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
+    for (codec, encoder, key, custom, expected) in [
+        (
+            "h264",
+            "libx264",
+            "x264-params",
+            "ref=1:filler=0",
+            "nal-hrd=cbr:filler=1:ref=1:filler=0",
+        ),
+        (
+            "hevc",
+            "libx265",
+            "x265-params",
+            "ref=2",
+            "strict-cbr=1:ref=2",
+        ),
+        (
+            "av1",
+            "libsvtav1",
+            "svtav1-params",
+            "lp=2",
+            "rc=2:pred-struct=1:lp=2",
+        ),
+    ] {
+        let mut config = config_for(codec, encoder);
+        config.rate_control = RateControl::Cbr { bitrate_kbps: 1000 };
+        config
+            .encoder_options
+            .insert(format!("-{key}:v"), custom.into());
+        let plan = plan_export(&project, &config)?;
+        let spec = native_video_spec(&plan, &config)?;
+        assert!(!spec.internal_options.contains_key(key));
+        assert_eq!(spec.user_options[key], expected);
+        let flag = format!("-{key}");
+        let values: Vec<_> = plan
+            .ffmpeg_args
+            .windows(2)
+            .filter(|pair| pair[0].trim_end_matches(":v") == flag)
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(values, [expected]);
+    }
+    Ok(())
 }

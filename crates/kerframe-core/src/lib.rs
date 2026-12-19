@@ -61,6 +61,7 @@ pub mod ids;
 pub mod media;
 pub mod model;
 pub mod persistence;
+pub mod settings;
 pub mod time;
 
 pub use animation::{split_animated, trim_animated_end, trim_animated_start};
@@ -95,4 +96,5 @@ pub use persistence::{
     from_json_str, load_project_file, refresh_asset_statuses, resolve_asset_path,
     save_project_atomic, to_json_string,
 };
+pub use settings::*;
 pub use time::{Rational, TimeUs, round_i128, scale_time_us, seconds_to_us, us_to_sample};

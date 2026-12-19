@@ -44,7 +44,7 @@ fn pick_h264_encoder() -> (String, RateControl) {
         Err(error) => panic!("ffmpeg -encoders failed: {error}"),
     };
     if encoders.iter().any(|encoder| encoder == "libx264") {
-        return ("libx264".to_owned(), RateControl::Crf { value: 12.0 });
+        return ("libx264".to_owned(), RateControl::Crf { crf: 12.0 });
     }
     if let Some(detected) = kerframe_media::detect_encoders()
         .into_iter()
@@ -55,11 +55,11 @@ fn pick_h264_encoder() -> (String, RateControl) {
             .supported_rate_controls
             .contains(&kerframe_core::RateControlKind::Crf)
         {
-            RateControl::Crf { value: 12.0 }
+            RateControl::Crf { crf: 12.0 }
         } else {
             RateControl::Vbr {
-                bitrate_kbps: 6_000,
-                max_bitrate_kbps: None,
+                target_kbps: 6_000,
+                max_kbps: None,
             }
         };
         return (detected.id, rc);
@@ -278,7 +278,7 @@ fn real_png_fixtures_probe_decode_composite_export_and_redecode() {
     let config = ExportConfig {
         output_path,
         codec: "h264".to_owned(),
-        encoder: Some(h264_encoder),
+        encoder_id: kerframe_core::EncoderSelection::Specific(h264_encoder),
         rate_control: h264_rc,
         preset: Some("ultrafast".to_owned()),
         ..ExportConfig::default()
@@ -325,7 +325,7 @@ fn real_png_fixtures_probe_decode_composite_export_and_redecode() {
         assert_eq!(decoded_yuv.len(), expected_yuv.len());
         let max_diff = max_channel_diff(&decoded_yuv, &expected_yuv);
         let quality = psnr(&decoded_yuv, &expected_yuv);
-        let max_allowed_diff = if config.encoder.as_deref() == Some("libx264") {
+        let max_allowed_diff = if config.encoder_id.specific_id() == Some("libx264") {
             12
         } else {
             16
@@ -390,8 +390,8 @@ fn real_mp4_fixture_probe_decode_composite_export_and_redecode() {
             false,
             "h264_videotoolbox",
             RateControl::Vbr {
-                bitrate_kbps: 6_000,
-                max_bitrate_kbps: None,
+                target_kbps: 6_000,
+                max_kbps: None,
             },
         );
     }
@@ -585,7 +585,7 @@ fn run_real_mp4_fixture_pipeline(
     let config = ExportConfig {
         output_path,
         codec: "h264".to_owned(),
-        encoder: Some(export_encoder.to_owned()),
+        encoder_id: kerframe_core::EncoderSelection::Specific(export_encoder.to_owned()),
         rate_control: export_rc,
         preset: Some("ultrafast".to_owned()),
         ..ExportConfig::default()
@@ -700,7 +700,7 @@ fn prefetched_export_isolates_shared_asset_tracks_by_virtual_lane() {
     let out_path = dir.join("lane_export.mp4");
     let config = ExportConfig {
         output_path: out_path.to_string_lossy().into_owned(),
-        encoder: Some(export_encoder),
+        encoder_id: kerframe_core::EncoderSelection::Specific(export_encoder),
         rate_control: export_rc,
         preset: Some("ultrafast".to_owned()),
         ..ExportConfig::default()
@@ -766,7 +766,7 @@ fn prefetched_export_reuses_session_across_jump_cut_clips() {
     let out_path = dir.join("jump_export.mp4");
     let config = ExportConfig {
         output_path: out_path.to_string_lossy().into_owned(),
-        encoder: Some(export_encoder),
+        encoder_id: kerframe_core::EncoderSelection::Specific(export_encoder),
         rate_control: export_rc,
         preset: Some("ultrafast".to_owned()),
         ..ExportConfig::default()

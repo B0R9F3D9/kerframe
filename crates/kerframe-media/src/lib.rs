@@ -83,7 +83,9 @@ pub use encoders::{
     detect_encoders, detect_software_encoders, encoder_candidate_ids, encoder_capabilities,
     ffmpeg_runtime_info, probe_encoder_candidate, probe_encoders, probe_encoders_with_timeout,
 };
-pub use media_encoder::{AudioEncodeSpec, EncodeInputFrame, MediaEncoder, VideoEncodeSpec};
+pub use media_encoder::{
+    AudioEncodeSpec, EncodeInputFrame, MediaEncoder, MoovPlacement, VideoEncodeSpec,
+};
 pub use native_codec::configure_internal_worker_process;
 pub use paths::{
     AssetFingerprint, IMAGE_EXTENSIONS, asset_fingerprint, asset_fingerprint_path, is_image_path,

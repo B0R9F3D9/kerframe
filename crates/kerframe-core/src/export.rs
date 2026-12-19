@@ -1,6 +1,7 @@
-//! Shared serializable export DTOs: `ExportConfig`, `ExportPreset`, `ExportCommand`,
-//! `ExportStatus`, `ExportStage`, `ExportBottleneck`, `ExportPixelFormat`, `RateControl`,
-//! `EncoderSpeed`, `AudioCodec`, `EncoderInfo` and `EncoderCapabilities`.
+//! Shared serializable export DTOs: `ExportConfig`, `ExportPreset`, `ExportContainer`,
+//! `ExportCommand`, `ExportStatus`, `ExportStage`, `ExportBottleneck`, `ExportPixelFormat`,
+//! `RateControl`, `EncoderSelection`, `EncoderSpeed`, `AudioCodec`, `ResampleQuality`,
+//! `KeyframeInterval`, `EncoderInfo` and `EncoderCapabilities`.
 //!
 //! These types are defined once here and reused by `kerframe-render`, `kerframe-cli`,
 //! `kerframe-ui` and `kerframe-mcp`; they contain no GPU/FFmpeg/async types.
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::model::ColorSpace;
-use crate::time::TimeUs;
+use crate::time::{Rational, TimeUs};
 
 /// Default EBU R128 integrated loudness normalization target in LUFS.
 pub const DEFAULT_TARGET_LUFS: f32 = -14.0;
@@ -20,6 +21,102 @@ pub const DISCORD_10MB_BYTES: u64 = 10 * 1024 * 1024;
 const TARGET_SIZE_OVERHEAD_PERCENT: u128 = 5;
 /// Minimum allowed video bitrate returned by the target-size calculator.
 const MIN_TARGET_VIDEO_BITRATE_KBPS: u32 = 100;
+/// Upper QP bound accepted by the DTO before encoder-family validation.
+const MAX_DTO_QP: u32 = 63;
+
+/// Container (muxer) family for an export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportContainer {
+    #[default]
+    Mp4,
+    Mkv,
+    Mov,
+    Webm,
+}
+
+impl ExportContainer {
+    /// Default audio codec for this container (`AAC` for MP4/MOV, `Opus` for MKV/WebM).
+    #[must_use]
+    pub const fn default_audio_codec(self) -> AudioCodec {
+        match self {
+            Self::Mp4 | Self::Mov => AudioCodec::Aac,
+            Self::Mkv | Self::Webm => AudioCodec::Opus,
+        }
+    }
+
+    /// Whether this container supports embedded chapters.
+    #[must_use]
+    pub const fn supports_chapters(self) -> bool {
+        !matches!(self, Self::Webm)
+    }
+
+    /// File extension associated with this container.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::Mov => "mov",
+            Self::Webm => "webm",
+        }
+    }
+
+    /// Infers a container from an output path extension, defaulting to MP4.
+    #[must_use]
+    pub fn from_output_path(path: &str) -> Self {
+        Self::for_path(path).unwrap_or_default()
+    }
+
+    fn for_path(path: &str) -> Option<Self> {
+        let extension = std::path::Path::new(path).extension()?.to_str()?;
+        match extension.to_ascii_lowercase().as_str() {
+            "mp4" | "m4v" => Some(Self::Mp4),
+            "mov" => Some(Self::Mov),
+            "mkv" => Some(Self::Mkv),
+            "webm" => Some(Self::Webm),
+            _ => None,
+        }
+    }
+
+    fn supports_video_codec(self, codec: &str) -> bool {
+        match self {
+            Self::Mp4 => matches!(codec, "h264" | "hevc" | "av1"),
+            Self::Mov => matches!(codec, "h264" | "hevc" | "av1" | "prores" | "dnxhr"),
+            Self::Mkv => matches!(codec, "h264" | "hevc" | "av1" | "prores" | "dnxhr" | "vp9"),
+            Self::Webm => matches!(codec, "av1" | "vp9"),
+        }
+    }
+
+    fn supports_audio_codec(self, codec: AudioCodec) -> bool {
+        matches!(
+            (self, codec),
+            (Self::Mp4 | Self::Mov, AudioCodec::Aac)
+                | (Self::Mkv, AudioCodec::Aac | AudioCodec::Opus)
+                | (Self::Webm, AudioCodec::Opus)
+        )
+    }
+
+    fn supports_alpha_codec(self, codec: &str) -> bool {
+        matches!(
+            (self, codec),
+            (Self::Mov | Self::Mkv, "prores") | (Self::Mkv | Self::Webm, "vp9")
+        )
+    }
+}
+
+/// Canonicalizes supported video codec family aliases.
+fn canonical_video_codec(codec: &str) -> Option<&'static str> {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "h264" | "avc" | "h.264" => Some("h264"),
+        "hevc" | "h265" | "h.265" => Some("hevc"),
+        "av1" => Some("av1"),
+        "prores" => Some("prores"),
+        "dnxhr" => Some("dnxhr"),
+        "vp9" => Some("vp9"),
+        _ => None,
+    }
+}
 
 /// Output pixel format for YUV420 exports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -48,6 +145,12 @@ impl ExportPixelFormat {
     #[must_use]
     pub fn is_10bit(self) -> bool {
         matches!(self, Self::P010le | Self::Yuv420p10le)
+    }
+
+    /// Returns whether this format is an 8-bit format.
+    #[must_use]
+    pub fn is_8bit(self) -> bool {
+        !self.is_10bit()
     }
 }
 
@@ -91,18 +194,14 @@ impl AudioCodec {
 /// Infers the default container audio codec from `output_path` (`Opus` for MKV/WebM, else `Aac`).
 #[must_use]
 pub fn default_audio_codec_for_path(output_path: &str) -> AudioCodec {
-    let lower = output_path.trim().to_ascii_lowercase();
-    if lower.ends_with(".mkv") || lower.ends_with(".webm") {
-        AudioCodec::Opus
-    } else {
-        AudioCodec::Aac
-    }
+    ExportContainer::from_output_path(output_path).default_audio_codec()
 }
 
 /// Rate-control mode identifier paired with [`RateControl`] for capability checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RateControlKind {
+    Cbr,
     Cqp,
     Vbr,
     Crf,
@@ -112,16 +211,19 @@ pub enum RateControlKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum RateControl {
+    Cbr {
+        bitrate_kbps: u32,
+    },
+    Vbr {
+        target_kbps: u32,
+        #[serde(default)]
+        max_kbps: Option<u32>,
+    },
     Cqp {
         qp: u32,
     },
-    Vbr {
-        bitrate_kbps: u32,
-        #[serde(default)]
-        max_bitrate_kbps: Option<u32>,
-    },
     Crf {
-        value: f32,
+        crf: f32,
     },
 }
 
@@ -130,16 +232,126 @@ impl RateControl {
     #[must_use]
     pub fn kind(&self) -> RateControlKind {
         match self {
+            Self::Cbr { .. } => RateControlKind::Cbr,
             Self::Cqp { .. } => RateControlKind::Cqp,
             Self::Vbr { .. } => RateControlKind::Vbr,
             Self::Crf { .. } => RateControlKind::Crf,
         }
     }
+
+    /// Validates self-contained rate-control ranges.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        match self {
+            Self::Cbr { bitrate_kbps } => {
+                if *bitrate_kbps == 0 {
+                    return Err(CoreError::validation("cbr bitrate_kbps must be positive"));
+                }
+            }
+            Self::Vbr {
+                target_kbps,
+                max_kbps,
+            } => {
+                if *target_kbps == 0 {
+                    return Err(CoreError::validation("vbr target_kbps must be positive"));
+                }
+                if let Some(max_kbps) = max_kbps {
+                    if *max_kbps == 0 {
+                        return Err(CoreError::validation("vbr max_kbps must be positive"));
+                    }
+                    if *max_kbps < *target_kbps {
+                        return Err(CoreError::validation(format!(
+                            "vbr max_kbps {max_kbps} must be >= target_kbps {target_kbps}"
+                        )));
+                    }
+                }
+            }
+            Self::Cqp { qp } => {
+                if *qp > MAX_DTO_QP {
+                    return Err(CoreError::validation(format!(
+                        "cqp qp {qp} must be within 0..={MAX_DTO_QP}"
+                    )));
+                }
+            }
+            Self::Crf { crf } => {
+                if !crf.is_finite() || *crf < 0.0 {
+                    return Err(CoreError::validation(format!(
+                        "crf {crf} must be finite and non-negative"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for RateControl {
     fn default() -> Self {
-        Self::Crf { value: 18.0 }
+        Self::Crf { crf: 18.0 }
+    }
+}
+
+/// Explicit encoder selection policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderSelection {
+    #[default]
+    AutoHw,
+    Specific(String),
+}
+
+impl EncoderSelection {
+    /// Returns the explicitly selected encoder identifier, if any.
+    #[must_use]
+    pub fn specific_id(&self) -> Option<&str> {
+        match self {
+            Self::AutoHw => None,
+            Self::Specific(id) => Some(id.as_str()),
+        }
+    }
+
+    /// Returns whether the selection is automatic hardware-first selection.
+    #[must_use]
+    pub fn is_auto_hw(&self) -> bool {
+        matches!(self, Self::AutoHw)
+    }
+}
+
+/// Scaling quality used by export pipelines (`render_frame` always uses `HighQuality`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResampleQuality {
+    #[default]
+    Fast,
+    HighQuality,
+}
+
+/// Keyframe interval override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyframeInterval {
+    #[default]
+    Auto,
+    Frames(u32),
+}
+
+impl KeyframeInterval {
+    /// Returns explicit frame interval if configured.
+    #[must_use]
+    pub const fn frames(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Frames(frames) => Some(frames),
+        }
+    }
+
+    /// Validates that explicit keyframe intervals are positive.
+    pub fn validate(self) -> Result<(), CoreError> {
+        if matches!(self, Self::Frames(0)) {
+            return Err(CoreError::validation(
+                "keyframe_interval Frames must be positive",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -147,13 +359,14 @@ fn default_target_lufs() -> Option<f32> {
     Some(DEFAULT_TARGET_LUFS)
 }
 
-/// Named export preset with target-size bitrate calculation (`CORE_SCHEMA.md` 3.7).
+/// Named built-in export preset with target-size bitrate calculation (`CORE_SCHEMA.md` 3.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportPreset {
     YouTube1080p60,
     YouTube4k60,
     Discord10Mb,
+    Master10Bit,
 }
 
 impl ExportPreset {
@@ -195,6 +408,7 @@ impl ExportPreset {
     ) -> Result<ExportConfig, CoreError> {
         let output_path = output_path.into();
         let mut config = ExportConfig {
+            container: ExportContainer::from_output_path(&output_path),
             output_path,
             include_audio,
             export_preset: Some(self),
@@ -203,18 +417,24 @@ impl ExportPreset {
         match self {
             Self::YouTube1080p60 => {
                 config.codec = "h264".to_owned();
+                config.output_width = Some(1920);
+                config.output_height = Some(1080);
+                config.output_fps = Some(Rational::new(60, 1));
                 config.pixel_format = ExportPixelFormat::Yuv420p;
                 config.rate_control = RateControl::Vbr {
-                    bitrate_kbps: 15_000,
-                    max_bitrate_kbps: Some(20_000),
+                    target_kbps: 15_000,
+                    max_kbps: Some(20_000),
                 };
             }
             Self::YouTube4k60 => {
                 config.codec = "hevc".to_owned();
-                config.pixel_format = ExportPixelFormat::Yuv420p10le;
+                config.output_width = Some(3840);
+                config.output_height = Some(2160);
+                config.output_fps = Some(Rational::new(60, 1));
+                config.pixel_format = ExportPixelFormat::Yuv420p;
                 config.rate_control = RateControl::Vbr {
-                    bitrate_kbps: 45_000,
-                    max_bitrate_kbps: Some(60_000),
+                    target_kbps: 45_000,
+                    max_kbps: Some(60_000),
                 };
             }
             Self::Discord10Mb => {
@@ -225,84 +445,110 @@ impl ExportPreset {
                     Self::calculate_bitrate_kbps(DISCORD_10MB_BYTES, duration_us, audio_kbps)?;
                 config.audio_bitrate_kbps = include_audio.then_some(audio_kbps);
                 config.rate_control = RateControl::Vbr {
-                    bitrate_kbps: video_kbps,
-                    max_bitrate_kbps: Some(video_kbps.saturating_mul(5) / 4),
+                    target_kbps: video_kbps,
+                    max_kbps: Some(video_kbps.saturating_mul(5) / 4),
                 };
             }
+            Self::Master10Bit => {
+                config.codec = "hevc".to_owned();
+                config.pixel_format = ExportPixelFormat::Yuv420p10le;
+                config.encoder_speed = EncoderSpeed::Quality;
+            }
         }
+        config.validate()?;
         Ok(config)
     }
 }
 
-/// Full export configuration shared by UI, CLI, render and MCP.
+/// Full export configuration shared by UI, CLI, render and MCP (`CORE_SCHEMA.md` 3.7.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportConfig {
     pub output_path: String,
-    /// Target codec family: `h264`, `hevc` or `av1`.
+    pub container: ExportContainer,
+    /// Target codec family: `h264`, `hevc`, `av1`, `prores`, `dnxhr` or `vp9`.
     pub codec: String,
-    /// Explicit FFmpeg encoder id (for example `libopenh264`); `None` selects an available one.
-    pub encoder: Option<String>,
+    pub encoder_id: EncoderSelection,
     pub rate_control: RateControl,
     pub encoder_speed: EncoderSpeed,
     pub preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_preset: Option<ExportPreset>,
     pub profile: Option<String>,
+    pub level: Option<String>,
+    pub output_width: Option<u32>,
+    pub output_height: Option<u32>,
+    pub output_fps: Option<Rational>,
     pub pixel_format: ExportPixelFormat,
     pub color_space: ColorSpace,
+    pub include_video: bool,
+    pub include_audio: bool,
+    pub export_alpha: bool,
     pub range: Option<(TimeUs, TimeUs)>,
     pub audio_codec: Option<AudioCodec>,
     pub audio_bitrate_kbps: Option<u32>,
-    pub include_audio: bool,
     #[serde(default = "default_target_lufs")]
     pub target_lufs: Option<f32>,
-    #[serde(default)]
-    pub use_render_cache: bool,
+    pub resample_quality: ResampleQuality,
+    pub keyframe_interval: KeyframeInterval,
+    pub b_frames: Option<u8>,
+    pub lookahead_frames: Option<u16>,
+    pub aq_strength: Option<u8>,
+    pub progressive_download: bool,
+    pub chapters_from_markers: bool,
     /// Enables lossless GOP copy for unchanged segments with automatic GPU-encode fallback.
-    #[serde(default = "default_smart_cut")]
     pub smart_cut: bool,
     #[serde(default)]
+    pub use_render_cache: bool,
+    #[serde(default)]
     pub encoder_options: BTreeMap<String, String>,
-    pub extra_ffmpeg_args: Vec<String>,
-}
-
-fn default_smart_cut() -> bool {
-    true
 }
 
 impl Default for ExportConfig {
     fn default() -> Self {
         Self {
             output_path: String::new(),
+            container: ExportContainer::Mp4,
             codec: "h264".to_owned(),
-            encoder: None,
+            encoder_id: EncoderSelection::AutoHw,
             rate_control: RateControl::default(),
-            encoder_speed: EncoderSpeed::default(),
+            encoder_speed: EncoderSpeed::Fast,
             preset: Some("medium".to_owned()),
             export_preset: None,
             profile: None,
+            level: None,
+            output_width: None,
+            output_height: None,
+            output_fps: None,
             pixel_format: ExportPixelFormat::Yuv420p,
             color_space: ColorSpace::Bt709,
+            include_video: true,
+            include_audio: false,
+            export_alpha: false,
             range: None,
             audio_codec: None,
             audio_bitrate_kbps: None,
-            include_audio: false,
             target_lufs: Some(DEFAULT_TARGET_LUFS),
+            resample_quality: ResampleQuality::Fast,
+            keyframe_interval: KeyframeInterval::Auto,
+            b_frames: None,
+            lookahead_frames: None,
+            aq_strength: None,
+            progressive_download: true,
+            chapters_from_markers: false,
+            smart_cut: true,
             use_render_cache: false,
-            smart_cut: default_smart_cut(),
             encoder_options: BTreeMap::new(),
-            extra_ffmpeg_args: Vec::new(),
         }
     }
 }
 
 impl ExportConfig {
-    /// Returns the audio codec to use, defaulting to `Opus` for MKV/WebM and `Aac` otherwise.
+    /// Returns the audio codec to use, defaulting to the container mapping.
     #[must_use]
     pub fn resolved_audio_codec(&self) -> AudioCodec {
         self.audio_codec
-            .unwrap_or_else(|| default_audio_codec_for_path(&self.output_path))
+            .unwrap_or_else(|| self.container.default_audio_codec())
     }
 
     /// Returns the configured audio bitrate or the default bitrate for [`Self::resolved_audio_codec`].
@@ -312,8 +558,131 @@ impl ExportConfig {
             .unwrap_or_else(|| self.resolved_audio_codec().default_bitrate_kbps())
     }
 
+    /// Returns the effective output width and height for a canvas.
+    #[must_use]
+    pub fn resolved_dimensions(&self, canvas_width: u32, canvas_height: u32) -> (u32, u32) {
+        (
+            self.output_width.unwrap_or(canvas_width),
+            self.output_height.unwrap_or(canvas_height),
+        )
+    }
+
+    /// Returns the effective output frame rate for a canvas.
+    #[must_use]
+    pub fn resolved_fps(&self, canvas_fps: Rational) -> Rational {
+        self.output_fps.unwrap_or(canvas_fps)
+    }
+
+    /// A raw video elementary stream has no container header or audio track.
+    #[must_use]
+    pub fn is_raw_yuv_output(&self) -> bool {
+        self.include_video
+            && !self.include_audio
+            && !self.chapters_from_markers
+            && self.encoder_id.specific_id() == Some("rawvideo")
+            && std::path::Path::new(&self.output_path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("yuv"))
+    }
+
     /// Validates self-consistent configuration values prior to encoder matching.
     pub fn validate(&self) -> Result<(), CoreError> {
+        if !self.include_video && !self.include_audio {
+            return Err(CoreError::validation(
+                "at least one of include_video or include_audio must be true",
+            ));
+        }
+        // Templates can omit the destination until the export starts.
+        if !self.output_path.is_empty()
+            && !self.is_raw_yuv_output()
+            && ExportContainer::for_path(&self.output_path) != Some(self.container)
+        {
+            return Err(CoreError::validation(format!(
+                "output_path extension must match the {:?} container",
+                self.container
+            )));
+        }
+        if self.output_width.is_some() != self.output_height.is_some() {
+            return Err(CoreError::validation(
+                "output_width and output_height must be specified together",
+            ));
+        }
+        if let Some(width) = self.output_width
+            && (width == 0 || !width.is_multiple_of(2))
+        {
+            return Err(CoreError::validation(format!(
+                "output_width {width} must be positive and even"
+            )));
+        }
+        if let Some(height) = self.output_height
+            && (height == 0 || !height.is_multiple_of(2))
+        {
+            return Err(CoreError::validation(format!(
+                "output_height {height} must be positive and even"
+            )));
+        }
+        if let Some(fps) = self.output_fps
+            && !fps.is_valid()
+        {
+            return Err(CoreError::validation(format!(
+                "output_fps {}/{} must be a positive rational",
+                fps.num, fps.den
+            )));
+        }
+        if let EncoderSelection::Specific(id) = &self.encoder_id
+            && id.trim().is_empty()
+        {
+            return Err(CoreError::validation(
+                "encoder_id Specific must contain a non-empty encoder id",
+            ));
+        }
+        if self.preset.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            return Err(CoreError::validation("preset must not be empty"));
+        }
+        if self.profile.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            return Err(CoreError::validation("profile must not be empty"));
+        }
+        if self.level.as_deref().is_some_and(|l| l.trim().is_empty()) {
+            return Err(CoreError::validation("level must not be empty"));
+        }
+        if self.export_alpha && !self.include_video {
+            return Err(CoreError::validation("export_alpha requires include_video"));
+        }
+        if self.include_video {
+            let codec = canonical_video_codec(&self.codec).ok_or_else(|| {
+                CoreError::validation(format!("unsupported video codec '{}'", self.codec))
+            })?;
+            if !self.container.supports_video_codec(codec) {
+                return Err(CoreError::validation(format!(
+                    "container {:?} does not support video codec '{codec}'",
+                    self.container
+                )));
+            }
+            if self.export_alpha && !self.container.supports_alpha_codec(codec) {
+                return Err(CoreError::validation(format!(
+                    "container {:?} does not support export_alpha with codec '{codec}'",
+                    self.container
+                )));
+            }
+        }
+        if self.include_audio {
+            let audio_codec = self.resolved_audio_codec();
+            if !self.container.supports_audio_codec(audio_codec) {
+                return Err(CoreError::validation(format!(
+                    "container {:?} does not support audio codec {}",
+                    self.container,
+                    audio_codec.as_str()
+                )));
+            }
+        }
+        if self.chapters_from_markers && !self.container.supports_chapters() {
+            return Err(CoreError::validation(format!(
+                "container {:?} does not support chapters_from_markers",
+                self.container
+            )));
+        }
+        self.rate_control.validate()?;
+        self.keyframe_interval.validate()?;
         if let Some((start_us, end_us)) = self.range
             && (start_us < 0 || end_us <= start_us)
         {
@@ -335,29 +704,6 @@ impl ExportConfig {
                 "target_lufs {lufs} must be finite and within [-70.0; 0.0]"
             )));
         }
-        if let RateControl::Crf { value } = self.rate_control
-            && (!value.is_finite() || value < 0.0)
-        {
-            return Err(CoreError::validation(format!(
-                "crf value {value} must be finite and non-negative"
-            )));
-        }
-        if let RateControl::Vbr {
-            bitrate_kbps,
-            max_bitrate_kbps,
-        } = self.rate_control
-        {
-            if bitrate_kbps == 0 {
-                return Err(CoreError::validation("vbr bitrate_kbps must be positive"));
-            }
-            if let Some(max_kbps) = max_bitrate_kbps
-                && max_kbps < bitrate_kbps
-            {
-                return Err(CoreError::validation(format!(
-                    "vbr max_bitrate_kbps {max_kbps} must be >= bitrate_kbps {bitrate_kbps}"
-                )));
-            }
-        }
         for key in self.encoder_options.keys() {
             if key.trim().is_empty() {
                 return Err(CoreError::validation(
@@ -368,7 +714,8 @@ impl ExportConfig {
         Ok(())
     }
 
-    /// Validates `self` and output dimensions against `encoder.capabilities` before starting.
+    /// Validates the effective output against the selected encoder using the canvas dimensions
+    /// as defaults. Audio-only exports ignore the video encoder.
     pub fn validate_against_encoder(
         &self,
         encoder: &EncoderInfo,
@@ -376,6 +723,9 @@ impl ExportConfig {
         height: u32,
     ) -> Result<(), CoreError> {
         self.validate()?;
+        if !self.include_video {
+            return Ok(());
+        }
         if !encoder.available {
             return Err(CoreError::validation(format!(
                 "encoder {} is unavailable: {}",
@@ -383,19 +733,25 @@ impl ExportConfig {
                 encoder.reason.as_deref().unwrap_or("unknown reason")
             )));
         }
-        if !encoder.codec.eq_ignore_ascii_case(self.codec.trim()) {
+        if let EncoderSelection::Specific(id) = &self.encoder_id
+            && !id.trim().eq_ignore_ascii_case(encoder.id.trim())
+        {
+            return Err(CoreError::validation(format!(
+                "selected encoder_id {id} does not match encoder {}",
+                encoder.id
+            )));
+        }
+        let expected = canonical_video_codec(&self.codec).unwrap_or(self.codec.trim());
+        let actual = canonical_video_codec(&encoder.codec).unwrap_or(encoder.codec.trim());
+        if !actual.eq_ignore_ascii_case(expected) {
             return Err(CoreError::validation(format!(
                 "encoder {} outputs codec {}, expected {}",
                 encoder.id, encoder.codec, self.codec
             )));
         }
-        encoder.capabilities.validate_target(
-            &encoder.id,
-            self.pixel_format,
-            self.rate_control.kind(),
-            width,
-            height,
-        )
+        encoder
+            .capabilities
+            .validate_config(&encoder.id, self, width, height)
     }
 }
 
@@ -489,7 +845,6 @@ pub struct SmartCutStats {
     pub reencoded_gops: u64,
     pub copied_frames: u64,
     pub total_frames: u64,
-    #[serde(default)]
     pub fallback_reason: Option<String>,
 }
 
@@ -501,7 +856,8 @@ pub enum EncoderKind {
     Software,
 }
 
-/// Supported pixel formats, rate-control modes and dimensions declared for an encoder.
+/// Empty lists and zero size limits leave those constraints unspecified.
+/// Alpha and advanced controls require explicit support.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct EncoderCapabilities {
@@ -509,6 +865,12 @@ pub struct EncoderCapabilities {
     pub supported_rate_controls: Vec<RateControlKind>,
     pub max_width: u32,
     pub max_height: u32,
+    pub supports_alpha: bool,
+    pub supported_profiles: Vec<String>,
+    pub supported_levels: Vec<String>,
+    pub supports_b_frames: bool,
+    pub supports_lookahead: bool,
+    pub supports_aq: bool,
 }
 
 impl EncoderCapabilities {
@@ -546,6 +908,70 @@ impl EncoderCapabilities {
             return Err(CoreError::validation(format!(
                 "height {height} exceeds encoder {encoder_id} max_height {}",
                 self.max_height
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks full config compatibility including alpha, profile/level and advanced controls.
+    pub fn validate_config(
+        &self,
+        encoder_id: &str,
+        config: &ExportConfig,
+        width: u32,
+        height: u32,
+    ) -> Result<(), CoreError> {
+        if !config.include_video {
+            return Ok(());
+        }
+        let (width, height) = config.resolved_dimensions(width, height);
+        self.validate_target(
+            encoder_id,
+            config.pixel_format,
+            config.rate_control.kind(),
+            width,
+            height,
+        )?;
+        if config.export_alpha && !self.supports_alpha {
+            return Err(CoreError::validation(format!(
+                "encoder {encoder_id} does not support export_alpha"
+            )));
+        }
+        if let Some(profile) = config.profile.as_deref().map(str::trim)
+            && !self.supported_profiles.is_empty()
+            && !self
+                .supported_profiles
+                .iter()
+                .any(|supported| supported.eq_ignore_ascii_case(profile))
+        {
+            return Err(CoreError::validation(format!(
+                "encoder {encoder_id} does not support profile '{profile}'"
+            )));
+        }
+        if let Some(level) = config.level.as_deref().map(str::trim)
+            && !self.supported_levels.is_empty()
+            && !self
+                .supported_levels
+                .iter()
+                .any(|supported| supported.eq_ignore_ascii_case(level))
+        {
+            return Err(CoreError::validation(format!(
+                "encoder {encoder_id} does not support level '{level}'"
+            )));
+        }
+        if config.b_frames.is_some() && !self.supports_b_frames {
+            return Err(CoreError::validation(format!(
+                "encoder {encoder_id} does not support b_frames override"
+            )));
+        }
+        if config.lookahead_frames.is_some() && !self.supports_lookahead {
+            return Err(CoreError::validation(format!(
+                "encoder {encoder_id} does not support lookahead_frames override"
+            )));
+        }
+        if config.aq_strength.is_some() && !self.supports_aq {
+            return Err(CoreError::validation(format!(
+                "encoder {encoder_id} does not support aq_strength override"
             )));
         }
         Ok(())

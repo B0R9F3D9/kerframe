@@ -288,6 +288,7 @@ mod tests {
         });
         let config = ExportConfig {
             output_path: "cancelled.mkv".to_owned(),
+            container: kerframe_core::ExportContainer::Mkv,
             include_audio: true,
             target_lufs: None,
             ..ExportConfig::default()

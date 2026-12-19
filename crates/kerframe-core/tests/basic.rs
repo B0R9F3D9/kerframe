@@ -9,10 +9,10 @@ use kerframe_core::media::{AudioPeak, AudioPeaks};
 use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, Asset, AssetId, AssetKind, AssetMetadata,
     AssetStatus, AudioStreamInfo, CanvasSettings, Clip, ClipId, CoreError, Crop, EditCommand,
-    EditSource, Effect, EffectId, EffectKind, Interpolation, Keyframe, LayerParam, PixelFormat,
-    Project, ProjectEngine, ProjectEvent, PropertyChange, Rational, TextClipData, TextStyle,
-    TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge, Vec2, WordTiming, from_json_str,
-    online_asset, to_json_string,
+    EditSource, Effect, EffectId, EffectKind, ExportContainer, Interpolation, Keyframe, LayerParam,
+    PixelFormat, Project, ProjectEngine, ProjectEvent, PropertyChange, Rational, TextClipData,
+    TextStyle, TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge, Vec2, WordTiming,
+    from_json_str, online_asset, to_json_string,
 };
 
 fn video_metadata(duration_us: i64) -> AssetMetadata {
@@ -606,7 +606,7 @@ fn effects_properties_subtitles_and_assets() {
 fn shared_dto_serde_roundtrip() {
     let config = ExportConfig {
         output_path: "out.mp4".to_owned(),
-        rate_control: RateControl::Crf { value: 18.0 },
+        rate_control: RateControl::Crf { crf: 18.0 },
         ..ExportConfig::default()
     };
     let json = serde_json::to_string(&config).unwrap();
@@ -1063,15 +1063,26 @@ fn export_presets_defaults_and_encoder_capability_validation() {
 
     let webm = ExportConfig {
         output_path: "clip.WebM".to_owned(),
+        container: ExportContainer::Webm,
         ..ExportConfig::default()
     };
     assert_eq!(webm.resolved_audio_codec(), AudioCodec::Opus);
+    let mp4_opus = ExportConfig {
+        output_path: "clip.mp4".to_owned(),
+        container: ExportContainer::Mkv,
+        ..ExportConfig::default()
+    };
+    assert_eq!(mp4_opus.resolved_audio_codec(), AudioCodec::Opus);
 
     let yt1080 = ExportPreset::YouTube1080p60
         .build_config("yt1080.mp4", 60_000_000, true)
         .unwrap();
     assert_eq!(yt1080.export_preset, Some(ExportPreset::YouTube1080p60));
     assert_eq!(yt1080.preset.as_deref(), Some("medium"));
+    assert_eq!(yt1080.output_width, Some(1920));
+    assert_eq!(yt1080.output_height, Some(1080));
+    assert_eq!(yt1080.output_fps, Some(Rational::new(60, 1)));
+    assert!(yt1080.pixel_format.is_8bit());
     yt1080.validate().unwrap();
 
     let yt4k = ExportPreset::YouTube4k60
@@ -1079,8 +1090,19 @@ fn export_presets_defaults_and_encoder_capability_validation() {
         .unwrap();
     assert_eq!(yt4k.export_preset, Some(ExportPreset::YouTube4k60));
     assert_eq!(yt4k.preset.as_deref(), Some("medium"));
-    assert_eq!(yt4k.pixel_format, ExportPixelFormat::Yuv420p10le);
+    assert_eq!(yt4k.output_width, Some(3840));
+    assert_eq!(yt4k.output_height, Some(2160));
+    assert_eq!(yt4k.output_fps, Some(Rational::new(60, 1)));
+    assert!(yt4k.pixel_format.is_8bit());
     yt4k.validate().unwrap();
+
+    let master = ExportPreset::Master10Bit
+        .build_config("master.mp4", 60_000_000, true)
+        .unwrap();
+    assert_eq!(master.export_preset, Some(ExportPreset::Master10Bit));
+    assert!(master.pixel_format.is_10bit());
+    assert_eq!(master.encoder_speed, EncoderSpeed::Quality);
+    master.validate().unwrap();
 
     let discord = ExportPreset::Discord10Mb
         .build_config("discord.mp4", 60_000_000, true)
@@ -1098,14 +1120,14 @@ fn export_presets_defaults_and_encoder_capability_validation() {
         .unwrap();
     assert_eq!(discord_mute.audio_bitrate_kbps, None);
     let RateControl::Vbr {
-        bitrate_kbps: mute_kbps,
+        target_kbps: mute_kbps,
         ..
     } = discord_mute.rate_control
     else {
         panic!("expected vbr");
     };
     let RateControl::Vbr {
-        bitrate_kbps: audio_kbps,
+        target_kbps: audio_kbps,
         ..
     } = discord.rate_control
     else {
@@ -1120,11 +1142,11 @@ fn export_presets_defaults_and_encoder_capability_validation() {
     assert!(ExportPreset::calculate_bitrate_kbps(10 * 1024 * 1024, 1_000, 96).is_ok());
 
     let mut invalid = ExportConfig {
-        rate_control: RateControl::Crf { value: f32::NAN },
+        rate_control: RateControl::Crf { crf: f32::NAN },
         ..ExportConfig::default()
     };
     assert!(invalid.validate().is_err());
-    invalid.rate_control = RateControl::Crf { value: -1.0 };
+    invalid.rate_control = RateControl::Crf { crf: -1.0 };
     assert!(invalid.validate().is_err());
 
     invalid = ExportConfig {
@@ -1139,15 +1161,15 @@ fn export_presets_defaults_and_encoder_capability_validation() {
 
     invalid = ExportConfig {
         rate_control: RateControl::Vbr {
-            bitrate_kbps: 0,
-            max_bitrate_kbps: None,
+            target_kbps: 0,
+            max_kbps: None,
         },
         ..ExportConfig::default()
     };
     assert!(invalid.validate().is_err());
     invalid.rate_control = RateControl::Vbr {
-        bitrate_kbps: 5_000,
-        max_bitrate_kbps: Some(4_000),
+        target_kbps: 5_000,
+        max_kbps: Some(4_000),
     };
     assert!(invalid.validate().is_err());
 
@@ -1176,9 +1198,14 @@ fn export_presets_defaults_and_encoder_capability_validation() {
         measured_ms: Some(15.0),
         capabilities: EncoderCapabilities {
             supported_pixel_formats: vec![ExportPixelFormat::Yuv420p],
-            supported_rate_controls: vec![RateControlKind::Vbr, RateControlKind::Cqp],
+            supported_rate_controls: vec![
+                RateControlKind::Cbr,
+                RateControlKind::Vbr,
+                RateControlKind::Cqp,
+            ],
             max_width: 4096,
             max_height: 2304,
+            ..EncoderCapabilities::default()
         },
     };
     // Default ExportConfig uses Crf -> rejected against libopenh264 capabilities.
@@ -1187,8 +1214,8 @@ fn export_presets_defaults_and_encoder_capability_validation() {
     let valid_vbr = ExportConfig {
         output_path: "discord.mp4".to_owned(),
         rate_control: RateControl::Vbr {
-            bitrate_kbps: 2_000,
-            max_bitrate_kbps: None,
+            target_kbps: 2_000,
+            max_kbps: None,
         },
         ..ExportConfig::default()
     };

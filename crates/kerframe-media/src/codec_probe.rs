@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::encoders::{ffmpeg_runtime_info, install_encoder_snapshot, probe_encoders_cancellable};
 use crate::util::{isolated_reply_cancellable, summarize_stderr};
 
-const CACHE_SCHEMA: u32 = 2;
+const CACHE_SCHEMA: u32 = 3;
 const CACHE_LIMIT_BYTES: u64 = 512 * 1024;
 const DECODER_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DECODER_PROBE_WORKERS: usize = 4;
@@ -419,7 +419,11 @@ fn report_matches_catalog(report: &CodecProbeReport) -> bool {
             .encoders
             .iter()
             .zip(encoder_ids)
-            .all(|(info, expected)| info.id == expected);
+            .all(|(info, expected)| {
+                info.id == expected
+                    && crate::encoders::encoder_capabilities(expected).as_ref()
+                        == Some(&info.capabilities)
+            });
     let decoders_match = report.decoders.len() == DECODERS.len()
         && report
             .decoders
@@ -476,7 +480,7 @@ mod tests {
                     available: false,
                     reason: Some("test".to_owned()),
                     measured_ms: Some(0.0),
-                    capabilities: Default::default(),
+                    capabilities: crate::encoders::encoder_capabilities(id).unwrap(),
                 })
                 .collect(),
             decoders: decoder_candidate_ids()
@@ -544,6 +548,19 @@ mod tests {
         write_cache(&cache, identity.clone(), &valid_report())?;
         let mut tampered: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cache)?)?;
+        tampered["schema"] = serde_json::json!(2);
+        std::fs::write(&cache, serde_json::to_vec(&tampered)?)?;
+        assert!(read_cache(&cache, &identity).is_none());
+        let refreshed = cached_or_probe(&cache, identity.clone(), valid_report);
+        assert!(!refreshed.from_cache);
+        assert!(read_cache(&cache, &identity).is_some());
+        let mut stale = valid_report();
+        stale.encoders[0]
+            .capabilities
+            .supported_rate_controls
+            .retain(|kind| *kind != kerframe_core::RateControlKind::Cbr);
+        write_cache(&cache, identity.clone(), &stale)?;
+        assert!(read_cache(&cache, &identity).is_none());
         tampered["schema"] = serde_json::json!(CACHE_SCHEMA + 1);
         std::fs::write(&cache, serde_json::to_vec(&tampered)?)?;
         assert!(read_cache(&cache, &identity).is_none());

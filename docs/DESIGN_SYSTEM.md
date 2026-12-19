@@ -84,7 +84,7 @@
 
 ### `settings.json`: пользовательские файлы и секция `hardware`
 
-`settings.json` (`schema_version: 1`) хранит `theme`, `lock_viewport_neutral`, `theme_overrides`, `keymap_layout` и секцию `hardware`; отсутствующие поля секции заполняются дефолтами, невалидный файл логируется и заменяется дефолтами без падения при старте. Изменения лимитов памяти/кэшей и потоков применяются через `ResourceBroker` без перезапуска проекта; `gpu_adapter` и политика `hw_decode` действуют на новые устройства/сессии (при необходимости UI сообщает о перезапуске окна).
+`settings.json` (`schema_version: 1`) хранит `theme`, `lock_viewport_neutral`, `theme_overrides`, `keymap_layout` и секцию `hardware`; отсутствующие поля секции заполняются дефолтами, невалидный файл логируется и заменяется дефолтами без падения при старте. GUI, CLI и headless MCP используют `kerframe-core::HardwareSettings`. JSON хранит `MemoryLimit::MiB(512)` как `{"mib":512}`, а `HwDecodeBackend::VideoToolbox` как `"videotoolbox"`. При чтении допустимы также `mi_b` и `video_toolbox`. Изменения лимитов памяти/кэшей и потоков применяются через `ResourceBroker` без перезапуска проекта; `gpu_adapter` и политика `hw_decode` действуют на новые устройства/сессии (при необходимости UI сообщает о перезапуске окна).
 
 | Поле `hardware` | Тип | Контракт |
 | :--- | :--- | :--- |
@@ -95,7 +95,7 @@
 | `cpu_export_threads` | `Auto \| Manual(u16)` (`N >= 1`) | По умолчанию `Auto`; `Manual` ограничивает пул CPU-воркеров экспорта (audio pass, CPU-энкодер, JPEG/фоновые задачи), оставляя резерв для UI и декода. |
 | `l1_vram_limit` | `Auto \| MiB(u64)` | По умолчанию `Auto`; `MiB(0)` отклоняется; пользовательский лимит L1 VRAM (`MEDIA_AND_RENDER.md` 5.1), дополнительно клампится живым бюджетом ОС в `ResourceBroker`. |
 | `l2_ram_limit` | `Auto \| MiB(u64)` | По умолчанию `Auto`; `MiB(0)` отклоняется; пользовательский лимит L2 RAM (`MEDIA_AND_RENDER.md` 5.2), сжимается при memory pressure. |
-| `l3_cache_dir` | `PathBuf` | Каталог L3 (Audio Conform, прокси, `.peaks`/`.ptsidx`/`.tpack`, opt-in Render Cache); по умолчанию платформенный cache dir `ProjectDirs`. UI показывает свободное место выбранного диска; недоступный/незаписываемый каталог логируется и заменяется дефолтным. |
+| `l3_cache_dir` | `Option<PathBuf>` | В файл записывается только явно заданный непустой путь. При отсутствии поля или `null` каталог L3 определяется на текущей машине через `ProjectDirs::cache_dir()`. UI показывает свободное место выбранного диска; недоступный/незаписываемый каталог логируется и заменяется дефолтным. |
 | `l3_total_limit` | `Auto \| MiB(u64)` | По умолчанию `Auto` (адаптивный бюджет `MEDIA_AND_RENDER.md` 5.3); `MiB(0)` отключает L3. |
 | `l3_quotas` | `L3Quotas { audio_conform: Auto \| MiB(u64), proxies: Auto \| MiB(u64), thumbnails: Auto \| MiB(u64) }` | Отдельные квоты не дают импорту длинного VOD вытеснять прокси и миниатюры; `MiB(0)` отключает квоту; квота Render Cache резервируется только в opt-in v1.1. |
 | `auto_proxy_policy` | `Off \| Above4K \| HeavyLongGop \| Always` | По умолчанию `Off` (только ручной запуск). `Above4K` — ширина `> 3840` или высота `> 2160`; `HeavyLongGop` — Long-GOP источники 4K60/10-bit H.265/AV1, превышающие бюджет HW-декода; `Always` — все видеоассеты. Генерация идёт в фоне через `MEDIA_AND_RENDER.md` 1.4 с прогрессом/отменой. |

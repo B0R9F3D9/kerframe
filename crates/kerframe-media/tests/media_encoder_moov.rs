@@ -5,6 +5,9 @@
     reason = "integration test intercepts the process-global FFmpeg av_log callback"
 )]
 
+#[path = "../../../tests/support/mp4.rs"]
+mod mp4;
+
 use std::collections::BTreeMap;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::Mutex;
@@ -96,48 +99,6 @@ fn available_encoder() -> Option<&'static str> {
         })
 }
 
-fn top_level_boxes(bytes: &[u8]) -> Result<Vec<(&[u8], usize, usize)>, Box<dyn std::error::Error>> {
-    let mut boxes = Vec::new();
-    let mut offset = 0_usize;
-    while offset < bytes.len() {
-        let Some(header) = bytes.get(offset..offset + 8) else {
-            return Err(format!("truncated box header at offset {offset}").into());
-        };
-        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        let kind = &bytes[offset + 4..offset + 8];
-        let (header_len, size) = match size32 {
-            0 => (8_usize, bytes.len() - offset),
-            1 => {
-                let Some(extended) = bytes.get(offset + 8..offset + 16) else {
-                    return Err(format!("truncated 64-bit box header at offset {offset}").into());
-                };
-                let mut raw = [0_u8; 8];
-                raw.copy_from_slice(extended);
-                let size = usize::try_from(u64::from_be_bytes(raw))
-                    .map_err(|_| format!("box too large at offset {offset}"))?;
-                (16_usize, size)
-            }
-            value => (
-                8_usize,
-                usize::try_from(value)
-                    .map_err(|_| format!("invalid box size at offset {offset}"))?,
-            ),
-        };
-        if size < header_len {
-            return Err(format!("invalid box size {size} at offset {offset}").into());
-        }
-        let Some(end) = offset.checked_add(size) else {
-            return Err(format!("box end overflows at offset {offset}").into());
-        };
-        if end > bytes.len() {
-            return Err(format!("box at offset {offset} extends past EOF").into());
-        }
-        boxes.push((kind, offset, size));
-        offset = end;
-    }
-    Ok(boxes)
-}
-
 #[test]
 fn mp4_encoder_writes_front_moov_without_faststart_second_pass()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -198,7 +159,7 @@ fn mp4_encoder_writes_front_moov_without_faststart_second_pass()
     drop(capture);
 
     let bytes = std::fs::read(&path)?;
-    let boxes = top_level_boxes(&bytes)?;
+    let boxes = mp4::top_level_boxes(&bytes)?;
     let moovs: Vec<_> = boxes
         .iter()
         .filter(|(kind, _, _)| *kind == b"moov")

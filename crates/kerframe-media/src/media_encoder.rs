@@ -57,6 +57,13 @@ pub struct AudioEncodeSpec {
     pub expected_frames: u64,
 }
 
+/// Placement of the movie index in MP4 and MOV outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoovPlacement {
+    Front,
+    End,
+}
+
 /// Owns the muxer, both codecs, and the reusable host frame pool. Writes to a
 /// sibling temporary file and publishes the requested path only after trailer and close.
 ///
@@ -66,7 +73,7 @@ pub struct MediaEncoder {
     mux: AVFormatContextOutput,
     temporary: tempfile::TempPath,
     destination: PathBuf,
-    video: NativeVideo,
+    video: Option<NativeVideo>,
     audio: Option<NativeAudio>,
     write_spool: Option<PacketSpool>,
     read_spool: Option<PacketReader>,
@@ -150,6 +157,21 @@ impl MediaEncoder {
         video: &VideoEncodeSpec,
         audio: Option<AudioEncodeSpec>,
     ) -> Result<Self, MediaError> {
+        Self::create_with_streams(path, Some(video), audio, MoovPlacement::Front)
+    }
+
+    /// Opens only the requested streams. At least one stream must be present.
+    pub fn create_with_streams(
+        path: &Path,
+        video: Option<&VideoEncodeSpec>,
+        audio: Option<AudioEncodeSpec>,
+        moov: MoovPlacement,
+    ) -> Result<Self, MediaError> {
+        if video.is_none() && audio.is_none() {
+            return Err(MediaError::InvalidData(
+                "output requires at least one stream".to_owned(),
+            ));
+        }
         let destination = std::path::absolute(path)?;
         let parent = destination
             .parent()
@@ -162,6 +184,12 @@ impl MediaEncoder {
                     "output must name a supported container extension".to_owned(),
                 )
             })?;
+        // FFmpeg can also associate m4v with an elementary MPEG-4 stream.
+        let extension = if extension.eq_ignore_ascii_case("m4v") {
+            "mp4"
+        } else {
+            extension
+        };
         let temporary = tempfile::Builder::new()
             .prefix(".kerframe-export-")
             .suffix(&format!(".{extension}"))
@@ -171,27 +199,33 @@ impl MediaEncoder {
         let mut mux = open_output_mux(&url)?;
         let requires_headers =
             (i64::from(mux.oformat().flags) & i64::from(ffi::AVFMT_GLOBALHEADER)) != 0;
-        let mut video_context = NativeVideo::open(video, requires_headers)?;
+        let mut video_context = video
+            .map(|spec| NativeVideo::open(spec, requires_headers))
+            .transpose()?;
         let mut audio_context = audio
             .map(|spec| NativeAudio::open(spec, requires_headers))
             .transpose()?;
-        attach_streams(&mut mux, &mut video_context, audio_context.as_mut())?;
-        let expected_total_frames = moov_expected_total_frames(
-            video.expected_frames,
-            audio_context.as_ref().map(|track| track.expected_frames),
-            audio_context.as_ref().map_or(0, estimated_audio_packets),
-        );
-        let mov_family = is_mov_muxer(&mux);
+        attach_streams(&mut mux, video_context.as_mut(), audio_context.as_mut())?;
+        let audio_packets = audio_context.as_ref().map_or(0, estimated_audio_packets);
+        let expected_total_frames = match video {
+            Some(video) => moov_expected_total_frames(
+                video.expected_frames,
+                audio_context.as_ref().map(|track| track.expected_frames),
+                audio_packets,
+            ),
+            None => audio_packets,
+        };
+        let reserve_front = moov == MoovPlacement::Front && is_mov_muxer(&mux);
         let (leftovers, used_reserve) =
-            write_mux_header(&mut mux, mov_family, expected_total_frames, false)?;
+            write_mux_header(&mut mux, reserve_front, expected_total_frames, false)?;
         match mux_header_outcome(&leftovers, used_reserve)? {
             MuxHeaderOutcome::Ready => {}
             MuxHeaderOutcome::RetryFaststart => {
                 drop(mux);
                 let mut retry = open_output_mux(&url)?;
-                attach_streams(&mut retry, &mut video_context, audio_context.as_mut())?;
+                attach_streams(&mut retry, video_context.as_mut(), audio_context.as_mut())?;
                 let (retry_leftovers, retry_used_reserve) =
-                    write_mux_header(&mut retry, mov_family, expected_total_frames, true)?;
+                    write_mux_header(&mut retry, reserve_front, expected_total_frames, true)?;
                 match mux_header_outcome(&retry_leftovers, retry_used_reserve)? {
                     MuxHeaderOutcome::Ready => mux = retry,
                     MuxHeaderOutcome::RetryFaststart => {
@@ -202,7 +236,9 @@ impl MediaEncoder {
                 }
             }
         }
-        video_context.stream.mux_time_base = mux.streams()[video_context.stream.slot].time_base;
+        if let Some(track) = &mut video_context {
+            track.stream.mux_time_base = mux.streams()[track.stream.slot].time_base;
+        }
         if let Some(track) = &mut audio_context {
             track.stream.mux_time_base = mux.streams()[track.stream.slot].time_base;
         }
@@ -219,7 +255,7 @@ impl MediaEncoder {
 
     /// Starts bounded compressed packet deferral before audio Pass 1 completes.
     pub fn defer_video_packets(&mut self) {
-        if self.write_spool.is_none() && self.read_spool.is_none() {
+        if self.video.is_some() && self.write_spool.is_none() && self.read_spool.is_none() {
             let spool_dir = self
                 .destination
                 .parent()
@@ -245,9 +281,9 @@ impl MediaEncoder {
     }
 
     fn mux_spooled_video(&mut self, time_us: i64) -> Result<(), MediaError> {
-        if let Some(spool) = &mut self.read_spool {
+        if let (Some(spool), Some(video)) = (&mut self.read_spool, &self.video) {
             let mux = &mut self.mux;
-            if spool.drain_to(time_us, self.video.stream.mux_time_base, |packet| {
+            if spool.drain_to(time_us, video.stream.mux_time_base, |packet| {
                 write_packet(mux, packet)
             })? {
                 self.read_spool = None;
@@ -275,7 +311,10 @@ impl MediaEncoder {
             software_format,
             next_pts,
             stream,
-        } = &mut self.video;
+        } = self
+            .video
+            .as_mut()
+            .ok_or_else(|| MediaError::InvalidData("output has no video stream".to_owned()))?;
         let slot = &mut input.frame;
         if slot.width != context.width
             || slot.height != context.height
@@ -412,16 +451,18 @@ impl MediaEncoder {
 
 fn flush_codecs_and_trailer(
     mut mux: AVFormatContextOutput,
-    mut video: NativeVideo,
+    video: Option<NativeVideo>,
     mut audio: Option<NativeAudio>,
 ) -> Result<(), MediaError> {
-    video
-        .context
-        .send_frame(None)
-        .map_err(|error| encoding_error("flush video codec", error))?;
-    drain(&mut video.context, video.stream, true, |packet| {
-        write_packet(&mut mux, packet)
-    })?;
+    if let Some(mut video) = video {
+        video
+            .context
+            .send_frame(None)
+            .map_err(|error| encoding_error("flush video codec", error))?;
+        drain(&mut video.context, video.stream, true, |packet| {
+            write_packet(&mut mux, packet)
+        })?;
+    }
     if let Some(track) = &mut audio {
         track
             .context
@@ -679,10 +720,12 @@ fn open_output_mux_with_options(
 
 fn attach_streams(
     mux: &mut AVFormatContextOutput,
-    video: &mut NativeVideo,
+    video: Option<&mut NativeVideo>,
     audio: Option<&mut NativeAudio>,
 ) -> Result<(), MediaError> {
-    video.stream = add_stream(mux, &video.context, Some(video.context.framerate))?;
+    if let Some(video) = video {
+        video.stream = add_stream(mux, &video.context, Some(video.context.framerate))?;
+    }
     if let Some(track) = audio {
         track.stream = add_stream(mux, &track.context, None)?;
     }
@@ -690,11 +733,11 @@ fn attach_streams(
 }
 
 fn mux_options_for_muxer(
-    mov_family: bool,
+    reserve_front: bool,
     expected_total_frames: u64,
     force_faststart: bool,
 ) -> Result<(Option<AVDictionary>, bool), MediaError> {
-    if !mov_family {
+    if !reserve_front {
         return Ok((None, false));
     }
     if force_faststart {
@@ -736,12 +779,12 @@ fn mux_header_outcome(
 
 fn write_mux_header(
     mux: &mut AVFormatContextOutput,
-    mov_family: bool,
+    reserve_front: bool,
     expected_total_frames: u64,
     force_faststart: bool,
 ) -> Result<(Vec<String>, bool), MediaError> {
     let (options, used_reserve) =
-        mux_options_for_muxer(mov_family, expected_total_frames, force_faststart)?;
+        mux_options_for_muxer(reserve_front, expected_total_frames, force_faststart)?;
     let leftovers = write_mux_header_options(mux, options)?;
     Ok((leftovers, used_reserve))
 }
