@@ -42,10 +42,7 @@ pub(crate) fn probe_encoder(id: &str, vaapi_device: Option<&Path>) -> Result<(),
     sample_packet(id, vaapi_device).map(|_| ())
 }
 
-fn sample_packet(
-    id: &str,
-    vaapi_device: Option<&Path>,
-) -> Result<(AVCodecParameters, AVPacket), String> {
+fn sample_packet(id: &str, vaapi_device: Option<&Path>) -> Result<AVCodecParameters, String> {
     let name = CString::new(id).map_err(|error| error.to_string())?;
     let codec = AVCodec::find_encoder_by_name(&name)
         .ok_or_else(|| format!("Unknown encoder {id} in linked FFmpeg"))?;
@@ -164,7 +161,7 @@ fn encode_sample(
     id: &str,
     sw_format: ffi::AVPixelFormat,
     hardware: Option<HwProbe<'_>>,
-) -> Result<(AVCodecParameters, AVPacket), String> {
+) -> Result<AVCodecParameters, String> {
     let mut encoder = AVCodecContext::new(codec);
     encoder.set_width(SIZE);
     encoder.set_height(SIZE);
@@ -244,7 +241,10 @@ fn encode_sample(
     }
     let mut params = AVCodecParameters::new();
     params.from_context(&encoder);
-    Ok((params, packet))
+    // Vulkan encoder packets reference codec-owned Vulkan session state; releasing the packet
+    // after dropping the AVCodecContext triggers a use-after-free in av_packet_unref.
+    drop(packet);
+    Ok(params)
 }
 
 fn black_frame(format: ffi::AVPixelFormat) -> Result<AVFrame, RsmpegError> {
@@ -372,8 +372,8 @@ mod tests {
     }
 
     #[test]
-    fn software_encoder_probes_return_typed_results() {
-        for id in ["libopenh264", "libsvtav1"] {
+    fn encoder_probes_return_typed_results() {
+        for id in ["libopenh264", "libsvtav1", "h264_vulkan", "hevc_vulkan"] {
             match super::probe_encoder(id, None) {
                 Ok(()) => {}
                 Err(reason) => assert!(!reason.is_empty(), "{id}: empty failure reason"),
