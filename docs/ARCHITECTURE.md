@@ -70,10 +70,14 @@ kerframe/
 │   ├── fonts/               # Geist / Geist Mono (fallback Inter / JetBrains Mono)
 │   └── themes/              # Встроенные JSON-темы
 ├── scripts/
-│   ├── ffmpeg8_rpath.rs         # общий build.rs-хелпер rpath для Linux-таргета
+│   ├── ffmpeg8_rpath.rs         # общий build.rs-хелпер link-search/rpath для Linux-таргета
 │   ├── pkg-config-ffmpeg8.sh    # маршрутизация pkg-config на локальный FFmpeg 8.x (Linux/macOS)
 │   ├── setup-ffmpeg-linux.sh    # pinned LGPL shared FFmpeg 8.x для Linux x64
 │   └── setup-ffmpeg-win.ps1     # pinned LGPL shared FFmpeg 8.x для Windows x64
+├── vendor/
+│   ├── iced_graphics/           # локальный патч шрифтовой БД cosmic_text
+│   ├── iced_wgpu/               # локальный патч DeviceFactory и выбора адаптера
+│   └── bindgen/                 # shim bindgen 0.73.2 для rusty_ffmpeg 0.16.7 (слот 0.71.x)
 ├── docs/
 └── crates/
     ├── kerframe-core/       # Project, таймлайн, кейфреймы, Transaction, Undo/Redo, DTO
@@ -129,7 +133,8 @@ kerframe/
 ### 5.2 `rsmpeg`, FFmpeg и лицензирование
 
 - **Единственный медиа-бэкенд — `rsmpeg 0.18` / FFmpeg 8.x** (`rusty_ffmpeg 0.16.7+ffmpeg.8`, FFmpeg 9.x не линкуется). Probe, автодетект энкодеров, декод, энкодер/муксер, прокси и Fast Lossless remux выполняются через API FFmpeg; `ffmpeg`/`ffprobe` CLI не являются обязательной зависимостью релиза.
-- **Линковка:** динамическая к локальному FFmpeg 8.x через `pkg-config` на Linux/macOS; `.cargo/config.toml` направляет `pkg-config` через `scripts/pkg-config-ffmpeg8.sh` на `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8` или Homebrew `ffmpeg@8`. `scripts/setup-ffmpeg-linux.sh` ставит pinned LGPL shared FFmpeg 8.x в `~/.local/share/kerframe/ffmpeg8`, проверяет SHA-256/артефакты и переписывает `prefix=` в `.pc`; `scripts/setup-ffmpeg-win.ps1` делает то же для Windows x64 и настраивает `FFMPEG_LIBS_DIR`, `FFMPEG_INCLUDE_DIR`, `FFMPEG_LINK_MODE=dynamic`. `Makefile` экспортирует `PKG_CONFIG_PATH`/`PATH` и на Linux `LD_LIBRARY_PATH`, а сборочные скрипты `kerframe-media`/`kerframe-render`/`kerframe-ui`/`kerframe-cli` на Linux добавляют dev-`rpath` на `libdir` FFmpeg 8 (при `KERFRAME_RELEASE_BUILD=1` — `$ORIGIN/lib` для релизного архива). Нужны `libclang` для `bindgen` и заголовки FFmpeg 8.x.
+- **Биндинги FFmpeg:** `rusty_ffmpeg 0.16.7+ffmpeg.8` требует `bindgen ^0.71`, но `bindgen 0.71` с `libclang 23` генерирует непрозрачные FFmpeg-структуры (`AVFormatContext`, `AVBitStreamFilter`); в `[patch.crates-io]` подключён `vendor/bindgen` (версия `0.71.1`, реэкспорт `bindgen 0.73.2`), поэтому биндинги генерируются из заголовков установленного FFmpeg на каждой ОС с корректными платформенными константами. Нужны `libclang`/`clang` для bindgen и заголовки/библиотеки FFmpeg 8.x.
+- **Линковка:** динамическая к локальному FFmpeg 8.x через `pkg-config` на Linux/macOS; `.cargo/config.toml` направляет `pkg-config` через `scripts/pkg-config-ffmpeg8.sh` на `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8` или Homebrew `ffmpeg@8`. `scripts/setup-ffmpeg-linux.sh` ставит pinned LGPL shared FFmpeg 8.x в `~/.local/share/kerframe/ffmpeg8`, проверяет SHA-256/артефакты и переписывает `prefix=` в `.pc`; `scripts/setup-ffmpeg-win.ps1` делает то же для Windows x64 и настраивает `FFMPEG_LIBS_DIR`, `FFMPEG_INCLUDE_DIR`, `FFMPEG_LINK_MODE=dynamic`. `Makefile` экспортирует `PKG_CONFIG_PATH`/`PATH` и на Linux `LD_LIBRARY_PATH`. На Linux сборочные скрипты `kerframe-media`/`kerframe-render`/`kerframe-ui`/`kerframe-cli` для всех крейтов добавляют `rustc-link-search=native=<libdir>` и dev-`rpath` на `libdir` FFmpeg 8 (при `KERFRAME_RELEASE_BUILD=1` — `$ORIGIN/lib` для релизного архива), чтобы `-L /usr/lib` от других pkg-config зависимостей не выбирал системный FFmpeg 9. Нужны `pkg-config` и заголовки/библиотеки FFmpeg 8.x.
 - **Опции энкодера:** CLI принимает пары `--ffmpeg-arg -имя --ffmpeg-arg значение` и `--encoder-option имя=значение`. При совпадении ключей после удаления ведущего дефиса и суффикса `:v` приоритет имеет `--encoder-option`. Дополнительные параметры передаются через `ExportConfig.encoder_options: BTreeMap<String, String>` в `AVDictionary` (`av_opt_set` при открытии кодека/контейнера); остаток нераспознанных ключей после `avcodec_open2`/`avformat_write_header` логируется как `WARN`, а для внутренних опций `MediaEncoder` отклоняется тестом.
 - **Лицензия:** исходный код и документация — MIT (`LICENSE`). Официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (HW-энкодеры NVENC/AMF/QSV/VideoToolbox/VAAPI и software `libopenh264`/`libsvtav1`); `libx264`/`libx265` в них отсутствуют. GPLv3-сборка FFmpeg допустима только локально при соблюдении GPLv3 для этой сборки.
 - **Безопасность FFI:** размеры кадра ограничиваются (`max_pixels = 16384 * 16384`), проверяются `linesize`/указатели, повреждённый кадр (`AV_FRAME_FLAG_CORRUPT`) логируется; `AV_EF_EXPLODE` в продакшн-декодерах не используется, один `AVCodecContext` не разделяется между потоками; опасные пробы HW-кодеков/энкодеров и импорт битых файлов выполняются в self-spawn процессе `kerframe --internal-*` (детали — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 1.2 и 4).

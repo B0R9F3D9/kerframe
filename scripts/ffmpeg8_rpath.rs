@@ -11,14 +11,25 @@ fn emit_ffmpeg_rpath(has_bin_targets: bool) {
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     println!("cargo:rerun-if-changed=../../scripts/pkg-config-ffmpeg8.sh");
 
+    let libdir = ffmpeg_libdir();
+    if let Some(libdir) = libdir.as_deref() {
+        // Other pkg-config build scripts (alsa-sys, wayland-sys) add
+        // `-L /usr/lib` first on Arch; put the FFmpeg 8 libdir ahead of it so
+        // the linker does not pick the system FFmpeg 9 soname. Emit for every
+        // crate so test/example harnesses inherit the search path too, and
+        // before the release-packaging branch that only changes the rpath.
+        println!("cargo:rustc-link-search=native={libdir}");
+    }
     if has_bin_targets && release_packaging() {
-        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN/lib");
+        println!("cargo:rustc-link-arg-bins=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib");
         return;
     }
     // `rustc-link-arg-tests` only reaches integration tests; lib/bin unit-test
     // harnesses need `rustc-link-arg` to resolve FFmpeg 8 under bare `cargo test`.
-    if let Some(libdir) = ffmpeg_libdir().as_deref() {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{libdir}");
+    // Old-style DT_RPATH (not DT_RUNPATH) is required so transitive FFmpeg
+    // dependencies such as libswresample resolve from the same libdir.
+    if let Some(libdir) = libdir.as_deref() {
+        println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags,-rpath,{libdir}");
     }
 }
 

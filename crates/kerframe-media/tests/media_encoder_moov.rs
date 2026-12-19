@@ -23,7 +23,7 @@ unsafe extern "C" fn capture_ffmpeg_log(
     avcl: *mut c_void,
     level: c_int,
     fmt: *const c_char,
-    vl: ffi::va_list,
+    vl: *mut c_void,
 ) {
     let mut line = [c_char::default(); 2048];
     let mut print_prefix: c_int = 1;
@@ -34,7 +34,7 @@ unsafe extern "C" fn capture_ffmpeg_log(
             avcl,
             level,
             fmt,
-            vl,
+            vl.cast(),
             line.as_mut_ptr(),
             c_int::try_from(line.len()).unwrap_or(c_int::MAX),
             &mut print_prefix,
@@ -70,7 +70,17 @@ impl LogCapture {
             ffi::av_log_set_level(
                 c_int::try_from(ffi::AV_LOG_VERBOSE).unwrap_or(ffi::AV_LOG_INFO as c_int),
             );
-            ffi::av_log_set_callback(Some(capture_ffmpeg_log));
+            // SAFETY: C passes va_list by pointer decay on supported targets; the shim
+            // callback forwards the same opaque pointer to av_log_format_line2.
+            #[expect(
+                clippy::missing_transmute_annotations,
+                reason = "bindgen names the va_list callback argument differently per target"
+            )]
+            let callback = std::mem::transmute::<
+                unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *mut c_void),
+                _,
+            >(capture_ffmpeg_log);
+            ffi::av_log_set_callback(Some(callback));
         }
         Self { previous_level }
     }

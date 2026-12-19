@@ -1,0 +1,13 @@
+[package]
+name = "bindgen"
+version = "0.71.1"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Local re-export of bindgen 0.73.2 for rusty_ffmpeg under the 0.71.x patch slot"
+
+[lib]
+name = "bindgen"
+path = "src/lib.rs"
+
+[dependencies]
+bindgen_upstream = { package = "bindgen", version = "=0.73.2" }
