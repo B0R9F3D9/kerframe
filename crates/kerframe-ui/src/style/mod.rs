@@ -168,6 +168,17 @@ pub fn tooltip_box(tokens: &ThemeTokens) -> container::Style {
 }
 
 #[must_use]
+pub fn error_banner(tokens: &ThemeTokens) -> container::Style {
+    container_style(
+        tokens,
+        tokens.ui.bg_panel.to_iced(),
+        tokens.ui.danger.to_iced(),
+        tokens.metrics.radius_sm,
+        tokens.ui.danger.to_iced(),
+    )
+}
+
+#[must_use]
 pub fn segmented_item(tokens: &ThemeTokens, active: bool) -> container::Style {
     let ui = &tokens.ui;
     let (background, border_color, text) = if active {

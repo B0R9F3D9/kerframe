@@ -1,16 +1,17 @@
 //! Native `iced` application shell wiring themes, fonts, timeline, player and meters.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use iced::widget::{button, canvas, column, container, row, shader, text};
+use iced::widget::{button, canvas, column, container, row, shader, space, text};
 use iced::{Alignment, Element, Fill, Length, Subscription, Task, Theme};
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
-    ApplyOutcome, ArcSwapOption, CanvasSettings, CoreError, Project, ProjectEngine,
-    ProjectSnapshot, TimeUs, Transaction,
+    ApplyOutcome, ArcSwapOption, CanvasSettings, ClipId, CoreError, EditCommand, EditSource,
+    Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId, Transaction,
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewRenderer, PreviewRendererConfig,
@@ -21,12 +22,13 @@ use crate::fonts;
 use crate::macos;
 use crate::player::{MetersProgram, PlayerFrameState, PlayerProgram};
 use crate::settings::Settings;
-use crate::style::{button_ghost, button_primary, button_secondary, panel_container};
+use crate::style::{button_ghost, button_primary, button_secondary, error_banner, panel_container};
 use crate::theme::{
     DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc, iced_theme,
 };
 use crate::timeline::{
-    TimecodeProgram, TimelineProgram, TimelineSeekMessage, TimelineViewport, timeline_end_us,
+    TimecodeProgram, TimelineProgram, TimelineSeekMessage, TimelineTool, TimelineView,
+    TimelineViewport, ZOOM_BUTTON_FACTOR, timeline_bound_us, timeline_end_us,
 };
 use crate::transport::{Transport, TransportPlaybackEvent, transport_monotonic_ns};
 
@@ -38,7 +40,7 @@ const PREVIEW_SCALES: [PreviewScale; 4] = [
     PreviewScale::Eighth,
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     WindowOpened(iced::window::Id),
     Frame,
@@ -53,11 +55,35 @@ pub enum Message {
     TransportEvent(TransportPlaybackEvent),
     PreviewInitialized,
     PlaybackInitialized,
+    Undo,
+    Redo,
+    SetTimelineTool(TimelineTool),
+    DismissActionError,
+    TimelineZoomIn,
+    TimelineZoomOut,
+    TimelineFit,
+    TimelineWheel {
+        delta: iced::mouse::ScrollDelta,
+        x: f32,
+        width: f32,
+    },
+    SplitClip {
+        clip_id: ClipId,
+        at_us: TimeUs,
+    },
 }
 
 impl TimelineSeekMessage for Message {
     fn seek(time_us: TimeUs) -> Self {
         Self::Seek(time_us)
+    }
+
+    fn timeline_wheel(delta: iced::mouse::ScrollDelta, x: f32, width: f32) -> Option<Self> {
+        Some(Self::TimelineWheel { delta, x, width })
+    }
+
+    fn split_clip(clip_id: ClipId, at_us: TimeUs) -> Option<Self> {
+        Some(Self::SplitClip { clip_id, at_us })
     }
 }
 
@@ -77,7 +103,7 @@ type PlaybackInitSlot = Arc<Mutex<Option<Result<DevicePlayback, String>>>>;
 
 struct TimelineKey {
     revision: u64,
-    viewport: TimelineViewport,
+    view: TimelineView,
     tokens: ThemeTokens,
 }
 
@@ -88,6 +114,10 @@ pub struct App {
     settings: Settings,
     timeline_cache: canvas::Cache,
     timeline_key: RefCell<Option<TimelineKey>>,
+    timeline_view: TimelineView,
+    timeline_tool: TimelineTool,
+    locked_tracks: BTreeSet<TrackId>,
+    action_error: Option<String>,
     window: Option<iced::window::Id>,
     srgb_configured: bool,
     color_space_attempts: u8,
@@ -189,6 +219,7 @@ impl App {
         let tokens = resolve_theme(&registry, &settings);
         let engine = blank_engine();
         let snapshot = engine.snapshot();
+        let timeline_view = TimelineView::fit(timeline_bound_us(snapshot.project()));
         let transport = Arc::new(Transport::new(None, None, 0));
         Self {
             engine,
@@ -197,6 +228,10 @@ impl App {
             settings,
             timeline_cache: canvas::Cache::new(),
             timeline_key: RefCell::new(None),
+            timeline_view,
+            timeline_tool: TimelineTool::Scrub,
+            locked_tracks: BTreeSet::new(),
+            action_error: None,
             window: None,
             srgb_configured: !cfg!(target_os = "macos"),
             color_space_attempts: 0,
@@ -242,6 +277,7 @@ impl App {
             None => ProjectEngine::new(project)?,
         };
         let snapshot = engine.snapshot();
+        let timeline_view = TimelineView::fit(timeline_bound_us(snapshot.project()));
         let end_us = timeline_end_us(snapshot.project());
         let has_deferred_playback = playback_factory.is_some();
         let transport = Arc::new(Transport::new(playback, playback_error, end_us));
@@ -256,6 +292,10 @@ impl App {
             settings,
             timeline_cache: canvas::Cache::new(),
             timeline_key: RefCell::new(None),
+            timeline_view,
+            timeline_tool: TimelineTool::Scrub,
+            locked_tracks: BTreeSet::new(),
+            action_error: None,
             window: None,
             srgb_configured: !cfg!(target_os = "macos"),
             color_space_attempts: 0,
@@ -356,14 +396,113 @@ impl App {
         Arc::clone(&self.transport)
     }
 
+    #[must_use]
+    pub fn timeline_view(&self) -> TimelineView {
+        self.timeline_view
+    }
+
+    #[must_use]
+    pub fn timeline_viewport(&self, width: f32) -> TimelineViewport {
+        self.timeline_view.viewport(width)
+    }
+
+    #[must_use]
+    pub fn timeline_tool(&self) -> TimelineTool {
+        self.timeline_tool
+    }
+
+    #[must_use]
+    pub fn action_error(&self) -> Option<&str> {
+        self.action_error.as_deref()
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.engine.can_undo()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.engine.can_redo()
+    }
+
+    pub fn set_timeline_tool(&mut self, tool: TimelineTool) {
+        self.timeline_tool = tool;
+    }
+
+    /// Session-only lock for timeline editing.
+    pub fn set_track_locked(&mut self, track_id: TrackId, locked: bool) {
+        if locked {
+            self.locked_tracks.insert(track_id);
+        } else {
+            self.locked_tracks.remove(&track_id);
+        }
+    }
+
+    #[must_use]
+    pub fn is_track_locked(&self, track_id: &TrackId) -> bool {
+        self.locked_tracks.contains(track_id)
+    }
+
+    /// Normalizes and stores a session viewport without touching playhead, preview or undo.
+    pub fn set_timeline_view(&mut self, view: TimelineView) -> bool {
+        let next = view.normalize(timeline_bound_us(self.snapshot.project()));
+        if next == self.timeline_view {
+            return false;
+        }
+        self.timeline_view = next;
+        self.timeline_cache.clear();
+        true
+    }
+
+    /// Fits the whole visible timeline into the viewport.
+    pub fn fit_timeline(&mut self) {
+        let view = TimelineView::fit(timeline_bound_us(self.snapshot.project()));
+        let _ = self.set_timeline_view(view);
+    }
+
+    /// Zooms around the viewport center; returns true when the view changed.
+    pub fn zoom_timeline(&mut self, factor: f64) -> bool {
+        let bound = timeline_bound_us(self.snapshot.project());
+        let next = self.timeline_view.zoom_center(factor, bound);
+        self.set_timeline_view(next)
+    }
+
+    fn record_action_error(&mut self, message: String) {
+        tracing::warn!(%message, "editor action rejected");
+        self.action_error = Some(message);
+    }
+
+    fn normalize_timeline_view(&mut self) {
+        let next = self
+            .timeline_view
+            .normalize(timeline_bound_us(self.snapshot.project()));
+        if next != self.timeline_view {
+            self.timeline_view = next;
+            self.timeline_cache.clear();
+        }
+    }
+
     /// Replaces the whole project, clearing preview textures and CPU frames and seeking to 0.
     pub fn load_project(&mut self, project: Project) -> Result<Arc<ProjectSnapshot>, CoreError> {
-        let snapshot = self.engine.load_project(project)?;
+        let snapshot = match self.engine.load_project(project) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.record_action_error(format!("Open rejected: {error}"));
+                return Err(error);
+            }
+        };
         self.project_generation = self.project_generation.wrapping_add(1).max(1);
         if let Some(preview) = &self.preview {
             preview.clear();
         }
         self.transport.seek(0);
+        self.action_error = None;
+        self.locked_tracks.clear();
+        self.timeline_tool = TimelineTool::Scrub;
+        self.timeline_view = TimelineView::fit(timeline_bound_us(snapshot.project()));
+        self.timeline_cache.clear();
+        *self.timeline_key.borrow_mut() = None;
         self.sync_after_engine_change(&snapshot);
         Ok(snapshot)
     }
@@ -373,19 +512,40 @@ impl App {
         &mut self,
         transaction: Transaction,
     ) -> Result<ApplyOutcome, CoreError> {
-        let outcome = self.engine.apply(transaction)?;
+        let outcome = match self.engine.apply(transaction) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.record_action_error(format!("Edit rejected: {error}"));
+                return Err(error);
+            }
+        };
+        self.action_error = None;
         self.sync_after_engine_change(&outcome.snapshot);
         Ok(outcome)
     }
 
     pub fn undo(&mut self) -> Result<ApplyOutcome, CoreError> {
-        let outcome = self.engine.undo()?;
+        let outcome = match self.engine.undo() {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.record_action_error(format!("Undo failed: {error}"));
+                return Err(error);
+            }
+        };
+        self.action_error = None;
         self.sync_after_engine_change(&outcome.snapshot);
         Ok(outcome)
     }
 
     pub fn redo(&mut self) -> Result<ApplyOutcome, CoreError> {
-        let outcome = self.engine.redo()?;
+        let outcome = match self.engine.redo() {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.record_action_error(format!("Redo failed: {error}"));
+                return Err(error);
+            }
+        };
+        self.action_error = None;
         self.sync_after_engine_change(&outcome.snapshot);
         Ok(outcome)
     }
@@ -395,6 +555,7 @@ impl App {
         self.transport
             .update_end_us(timeline_end_us(snapshot.project()));
         self.transport.update_project(Arc::clone(&self.snapshot));
+        self.normalize_timeline_view();
         self.submit_preview_request();
     }
 
@@ -555,28 +716,71 @@ impl App {
                 self.install_playback_result();
                 Task::none()
             }
+            Message::Undo => {
+                let _ = self.undo();
+                Task::none()
+            }
+            Message::Redo => {
+                let _ = self.redo();
+                Task::none()
+            }
+            Message::SetTimelineTool(tool) => {
+                self.set_timeline_tool(tool);
+                Task::none()
+            }
+            Message::DismissActionError => {
+                self.action_error = None;
+                Task::none()
+            }
+            Message::TimelineZoomIn => {
+                let _ = self.zoom_timeline(ZOOM_BUTTON_FACTOR);
+                Task::none()
+            }
+            Message::TimelineZoomOut => {
+                let _ = self.zoom_timeline(1.0 / ZOOM_BUTTON_FACTOR);
+                Task::none()
+            }
+            Message::TimelineFit => {
+                self.fit_timeline();
+                Task::none()
+            }
+            Message::TimelineWheel { delta, x, width } => {
+                let (dx, factor) = crate::timeline::wheel_parameters(delta);
+                let bound = timeline_bound_us(self.snapshot.project());
+                self.set_timeline_view(self.timeline_view.wheel(dx, factor, x, width, bound));
+                Task::none()
+            }
+            Message::SplitClip { clip_id, at_us } => {
+                if !self.locked_tracks.is_empty()
+                    && let Some((track, _, _)) = self.snapshot.project().find_clip(&clip_id)
+                    && self.is_track_locked(&track.id)
+                {
+                    return Task::none();
+                }
+                let transaction = Transaction::new(
+                    "Razor split",
+                    EditSource::Human,
+                    vec![EditCommand::SplitClip { clip_id, at_us }],
+                );
+                let _ = self.apply_transaction(transaction);
+                Task::none()
+            }
         }
     }
 
     fn view<'a>(&'a self) -> Element<'a, Message> {
-        let span_us = timeline_end_us(self.snapshot.project()).max(10_000_000);
-        let viewport = TimelineViewport::new(0, span_us, 1.0).unwrap_or(TimelineViewport {
-            start_us: 0,
-            end_us: 10_000_000,
-            width: 1.0,
-            track_height: 56.0,
-        });
+        let viewport = self.timeline_view.viewport(1.0);
         let cache_changed = {
             let mut key = self.timeline_key.borrow_mut();
             let changed = key.as_ref().is_none_or(|previous| {
                 previous.revision != self.snapshot.revision()
-                    || previous.viewport != viewport
+                    || previous.view != self.timeline_view
                     || previous.tokens != self.tokens
             });
             if changed {
                 *key = Some(TimelineKey {
                     revision: self.snapshot.revision(),
-                    viewport,
+                    view: self.timeline_view,
                     tokens: self.tokens.clone(),
                 });
             }
@@ -600,7 +804,9 @@ impl App {
             Arc::clone(&playhead),
             Arc::clone(&is_playing),
             &self.timeline_cache,
-        );
+        )
+        .with_tool(self.timeline_tool)
+        .with_locked_tracks(&self.locked_tracks);
         let player_background = self
             .tokens
             .viewport_background(self.settings.lock_viewport_neutral)
@@ -714,21 +920,114 @@ impl App {
                 let tokens = self.tokens.clone();
                 move |_theme| panel_container(&tokens)
             });
-        column![
+        let tool_button = |tool: TimelineTool| {
+            let label = match tool {
+                TimelineTool::Scrub => "Scrub",
+                TimelineTool::Razor => "Razor",
+            };
+            let active = self.timeline_tool == tool;
+            let tokens = &self.tokens;
+            button(text(label).size(11.0 * scale).font(fonts::GEIST_MONO))
+                .padding([3.0 * scale, 8.0 * scale])
+                .on_press(Message::SetTimelineTool(tool))
+                .style(move |_theme, status| {
+                    if active {
+                        button_primary(tokens, status)
+                    } else {
+                        button_secondary(tokens, status)
+                    }
+                })
+        };
+        let timeline_controls = container(
+            row![
+                row![
+                    tool_button(TimelineTool::Scrub),
+                    tool_button(TimelineTool::Razor),
+                ]
+                .spacing(5.0 * scale)
+                .align_y(Alignment::Center),
+                space::horizontal(),
+                row![
+                    button(text("−").size(12.0 * scale).font(fonts::GEIST_MONO))
+                        .padding([3.0 * scale, 8.0 * scale])
+                        .on_press(Message::TimelineZoomOut)
+                        .style({
+                            let tokens = self.tokens.clone();
+                            move |_theme, status| button_ghost(&tokens, status)
+                        }),
+                    button(text("+").size(12.0 * scale).font(fonts::GEIST_MONO))
+                        .padding([3.0 * scale, 8.0 * scale])
+                        .on_press(Message::TimelineZoomIn)
+                        .style({
+                            let tokens = self.tokens.clone();
+                            move |_theme, status| button_ghost(&tokens, status)
+                        }),
+                    button(text("Fit").size(11.0 * scale).font(fonts::GEIST_MONO))
+                        .padding([3.0 * scale, 8.0 * scale])
+                        .on_press(Message::TimelineFit)
+                        .style({
+                            let tokens = self.tokens.clone();
+                            move |_theme, status| button_secondary(&tokens, status)
+                        }),
+                ]
+                .spacing(4.0 * scale)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6.0 * scale)
+            .align_y(Alignment::Center)
+            .width(Fill),
+        )
+        .width(Fill)
+        .padding([3.0 * scale, 6.0 * scale])
+        .style({
+            let tokens = self.tokens.clone();
+            move |_theme| panel_container(&tokens)
+        });
+        let mut content = column![
             toolbar,
             player_widget,
             transport_panel,
             meters_panel,
-            timeline_widget,
-        ]
-        .spacing(self.tokens.metrics.panel_gap)
-        .padding(self.tokens.metrics.panel_gap)
-        .into()
+            timeline_controls,
+        ];
+        if let Some(error) = self.action_error.as_ref() {
+            content = content.push(
+                container(
+                    row![
+                        text(error.as_str())
+                            .size(11.0 * scale)
+                            .font(fonts::GEIST_MONO)
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .color(self.tokens.ui.danger.to_iced()),
+                        button(text("×").size(14.0 * scale).font(fonts::GEIST_MONO))
+                            .padding([2.0 * scale, 7.0 * scale])
+                            .on_press(Message::DismissActionError)
+                            .style(|_theme, status| button_ghost(&self.tokens, status)),
+                    ]
+                    .spacing(6.0 * scale)
+                    .align_y(Alignment::Center),
+                )
+                .width(Fill)
+                .padding([4.0 * scale, 6.0 * scale])
+                .style({
+                    let tokens = self.tokens.clone();
+                    move |_theme| error_banner(&tokens)
+                }),
+            );
+        }
+        content
+            .push(timeline_widget)
+            .spacing(self.tokens.metrics.panel_gap)
+            .padding(self.tokens.metrics.panel_gap)
+            .into()
     }
 
     fn toolbar(&self) -> Element<'_, Message> {
-        let tokens = &self.tokens;
+        let tokens = self.tokens.clone();
         let scale = tokens.metrics.ui_scale;
+        let can_undo = self.engine.can_undo();
+        let can_redo = self.engine.can_redo();
         let mut controls = row![
             text(self.snapshot.project().metadata.name.clone())
                 .size(13.0 * scale)
@@ -739,6 +1038,20 @@ impl App {
         .spacing(6.0 * scale)
         .align_y(Alignment::Center)
         .width(Fill);
+        let undo_tokens = tokens.clone();
+        controls = controls.push(
+            button(text("Undo").size(11.0 * scale).font(fonts::GEIST_MONO))
+                .padding([4.0 * scale, 8.0 * scale])
+                .on_press_maybe(can_undo.then_some(Message::Undo))
+                .style(move |_theme, status| button_secondary(&undo_tokens, status)),
+        );
+        let redo_tokens = tokens.clone();
+        controls = controls.push(
+            button(text("Redo").size(11.0 * scale).font(fonts::GEIST_MONO))
+                .padding([4.0 * scale, 8.0 * scale])
+                .on_press_maybe(can_redo.then_some(Message::Redo))
+                .style(move |_theme, status| button_secondary(&redo_tokens, status)),
+        );
         for scale_option in PREVIEW_SCALES {
             let active = scale_option == self.preview_scale;
             let button_tokens = tokens.clone();
@@ -759,7 +1072,7 @@ impl App {
                 }),
             );
         }
-        let toolbar_tokens = tokens.clone();
+        let toolbar_tokens = tokens;
         container(controls)
             .width(Fill)
             .padding(6.0 * scale)
@@ -924,10 +1237,12 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use iced::mouse;
     use iced::widget::canvas;
+    use iced::{Point, Rectangle};
     use kerframe_core::{
         CanvasSettings, Clip, ClipId, EditCommand, EditSource, Project, Rational, TextClipData,
-        Track, TrackId, TrackKind, Transaction,
+        TimeUs, Track, TrackId, TrackKind, Transaction,
     };
 
     use super::{
@@ -935,7 +1250,10 @@ mod tests {
     };
     use crate::settings::Settings;
     use crate::theme::{HexColor, ThemeOverrides, ThemeRegistry};
-    use crate::timeline::{TimelineProgram, TimelineViewport};
+    use crate::timeline::{
+        MIN_VIEW_SPAN_US, TimelineProgram, TimelineState, TimelineTool, TimelineView,
+        TimelineViewport, timeline_bound_us,
+    };
     use crate::transport::Transport;
     use kerframe_render::PreviewScale;
 
@@ -1303,6 +1621,655 @@ mod tests {
                 .map_err(|_| "stream did not complete after transport drop")?
                 .is_none()
         );
+        Ok(())
+    }
+
+    fn text_clip(id: &str, start_us: TimeUs, duration_us: TimeUs) -> Arc<Clip> {
+        Arc::new(Clip::new_text(
+            ClipId::from(id),
+            TextClipData::plain(id),
+            start_us,
+            duration_us,
+        ))
+    }
+
+    fn push_text_track(project: &mut Project, track_id: &str, clips: &[(&str, TimeUs, TimeUs)]) {
+        let mut track = Track::new(TrackId::from(track_id), TrackKind::OverlayText, track_id);
+        for (clip_id, start_us, duration_us) in clips {
+            track
+                .clips
+                .push(text_clip(clip_id, *start_us, *duration_us));
+        }
+        project.push_track(track);
+    }
+
+    fn project_with_clips(fps: Rational, clips: &[(&str, TimeUs, TimeUs)]) -> Project {
+        let mut project = Project::new(CanvasSettings {
+            fps,
+            ..CanvasSettings::default()
+        });
+        push_text_track(&mut project, "t1", clips);
+        project
+    }
+
+    fn timeline_program<'a>(app: &App, cache: &'a canvas::Cache) -> TimelineProgram<'a> {
+        let viewport = app.timeline_view().viewport(1.0);
+        let transport_playhead = Arc::clone(&app.transport);
+        let transport_playing = Arc::clone(&app.transport);
+        TimelineProgram::new(
+            Arc::clone(&app.snapshot),
+            app.tokens.clone(),
+            viewport,
+            Arc::new(move || transport_playhead.playhead_us()),
+            Arc::new(move || transport_playing.is_playing()),
+            cache,
+        )
+        .with_tool(app.timeline_tool())
+        .with_locked_tracks(&app.locked_tracks)
+    }
+
+    fn timeline_mouse_update(
+        program: &TimelineProgram<'_>,
+        state: &mut TimelineState,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        point: Point,
+    ) -> Option<(Option<Message>, iced::event::Status)> {
+        let action = <TimelineProgram<'_> as canvas::Program<Message>>::update(
+            program,
+            state,
+            event,
+            bounds,
+            mouse::Cursor::Available(point),
+        )?;
+        let (message, _, status) = action.into_inner();
+        Some((message, status))
+    }
+
+    fn timeline_press(
+        program: &TimelineProgram<'_>,
+        state: &mut TimelineState,
+        bounds: Rectangle,
+        point: Point,
+    ) -> Option<(Option<Message>, iced::event::Status)> {
+        timeline_mouse_update(
+            program,
+            state,
+            &canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            point,
+        )
+    }
+
+    fn timeline_wheel(
+        program: &TimelineProgram<'_>,
+        state: &mut TimelineState,
+        bounds: Rectangle,
+        delta: mouse::ScrollDelta,
+        point: Point,
+    ) -> Option<(Option<Message>, iced::event::Status)> {
+        timeline_mouse_update(
+            program,
+            state,
+            &canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }),
+            bounds,
+            point,
+        )
+    }
+
+    #[test]
+    fn timeline_view_session_survives_navigation_edits_and_resets_on_project_load()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_with_clips(Rational::new(30, 1), &[("clip", 0, 12_000_000)]);
+        let mut app = test_app_with_project(project)?;
+        assert_eq!(app.timeline_view(), TimelineView::fit(12_000_000));
+        assert_eq!(
+            app.timeline_view(),
+            TimelineView {
+                start_us: 0,
+                span_us: 12_000_000
+            }
+        );
+        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        assert!(!app.can_undo());
+        assert!(!app.can_redo());
+
+        assert!(app.set_timeline_view(TimelineView {
+            start_us: 1_000_000,
+            span_us: 3_000_000
+        }));
+        let manual = app.timeline_view();
+        let wide = app.timeline_viewport(1_920.0);
+        let narrow = app.timeline_viewport(480.0);
+        assert_eq!(
+            (wide.start_us, wide.end_us),
+            (manual.start_us, manual.end_us())
+        );
+        assert_eq!(
+            (narrow.start_us, narrow.end_us),
+            (manual.start_us, manual.end_us())
+        );
+        assert_eq!(narrow.width, 480.0);
+
+        let _ = app.update(Message::Seek(2_000_000));
+        assert_eq!(app.transport().playhead_us(), 2_000_000);
+        assert_eq!(app.timeline_view(), manual);
+        let _ = app.update(Message::StepFrame(3));
+        assert_eq!(app.timeline_view(), manual);
+        let _ = app.update(Message::PreviewInitialized);
+        assert_eq!(app.timeline_view(), manual);
+        let _ = app.update(Message::TogglePlayback);
+        assert_eq!(app.timeline_view(), manual);
+        let _ = app.update(Message::TogglePlayback);
+        assert_eq!(app.timeline_view(), manual);
+        let playhead = app.transport().playhead_us();
+
+        app.apply_transaction(Transaction::new(
+            "add overlay",
+            EditSource::Human,
+            vec![EditCommand::AddTrack {
+                track: Track::new(TrackId::from("t2"), TrackKind::OverlayText, "T2"),
+            }],
+        ))?;
+        assert_eq!(app.timeline_view(), manual);
+        assert_eq!(app.transport().playhead_us(), playhead);
+        app.undo()?;
+        assert_eq!(app.timeline_view(), manual);
+        assert_eq!(app.transport().playhead_us(), playhead);
+        app.redo()?;
+        assert_eq!(app.timeline_view(), manual);
+
+        let _ = app.update(Message::TimelineZoomIn);
+        assert!(app.timeline_view().span_us < manual.span_us);
+        let _ = app.update(Message::TimelineFit);
+        assert_eq!(app.timeline_view(), TimelineView::fit(12_000_000));
+
+        assert!(app.set_timeline_view(TimelineView {
+            start_us: 1_000_000,
+            span_us: 2_000_000
+        }));
+        let replacement = project_with_clips(Rational::new(30, 1), &[("new", 0, 20_000_000)]);
+        app.set_timeline_tool(TimelineTool::Razor);
+        let loaded = app.load_project(replacement)?;
+        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        assert_eq!(app.timeline_view(), TimelineView::fit(20_000_000));
+        assert_eq!(app.transport().playhead_us(), 0);
+        assert!(!app.can_undo());
+        assert!(!app.can_redo());
+        assert_eq!(
+            loaded.project().timeline.tracks[0].clips[0].id,
+            ClipId::from("new")
+        );
+
+        assert!(app.set_timeline_view(TimelineView {
+            start_us: 2_000_000,
+            span_us: 5_000_000
+        }));
+        let before_view = app.timeline_view();
+        let before_revision = app.snapshot().revision();
+        let mut invalid = Project::new(CanvasSettings {
+            width: 1,
+            ..CanvasSettings::default()
+        });
+        invalid.metadata.name = "broken".to_owned();
+        assert!(app.load_project(invalid).is_err());
+        assert_eq!(app.timeline_view(), before_view);
+        assert_eq!(app.snapshot().revision(), before_revision);
+        assert_eq!(
+            app.snapshot().project().timeline.tracks[0].clips[0].id,
+            ClipId::from("new")
+        );
+        assert!(
+            app.action_error()
+                .is_some_and(|error| error.contains("Open rejected"))
+        );
+        app.load_project(project_with_clips(
+            Rational::new(30, 1),
+            &[("final", 0, 5_000_000)],
+        ))?;
+        assert_eq!(app.timeline_view(), TimelineView::fit(10_000_000));
+        assert!(app.action_error().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dismissing_rejected_cut_only_clears_the_banner() -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_with_clips(Rational::new(30, 1), &[("clip", 0, 5_000_000)]);
+        let mut app = test_app_with_project(project)?;
+        let _ = app.update(Message::Seek(1_000_000));
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
+        let _ = app.update(Message::SplitClip {
+            clip_id: ClipId::from("clip"),
+            at_us: 0,
+        });
+        assert!(app.action_error().is_some());
+        let revision = app.snapshot().revision();
+        let _ = app.update(Message::DismissActionError);
+        assert!(app.action_error().is_none());
+        assert_eq!(app.snapshot().revision(), revision);
+        assert_eq!(app.transport().playhead_us(), 1_000_000);
+        assert_eq!(app.timeline_tool(), TimelineTool::Razor);
+        assert!(!app.can_undo());
+        assert!(!app.can_redo());
+        Ok(())
+    }
+
+    #[test]
+    fn razor_split_uses_project_frame_grid_once_and_undo_redo_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_with_clips(
+            Rational::new(30_000, 1_001),
+            &[("clip-a", 0, 2_000_000), ("clip-b", 2_000_000, 2_000_000)],
+        );
+        let mut app = test_app_with_project(project)?;
+        let bounds = Rectangle {
+            x: 40.0,
+            y: 20.0,
+            width: 1_000.0,
+            height: 300.0,
+        };
+        let cache = canvas::Cache::new();
+        let mut state = TimelineState::default();
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
+        assert_eq!(app.timeline_tool(), TimelineTool::Razor);
+
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let point_a = Point::new(bounds.x + viewport.time_to_x(1_000_000), bounds.y + 50.0);
+        let program = timeline_program(&app, &cache);
+        assert_eq!(
+            <TimelineProgram<'_> as canvas::Program<Message>>::mouse_interaction(
+                &program,
+                &state,
+                bounds,
+                mouse::Cursor::Available(point_a),
+            ),
+            mouse::Interaction::Crosshair
+        );
+        let (message, status) =
+            timeline_press(&program, &mut state, bounds, point_a).ok_or("razor press")?;
+        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(
+            message,
+            Some(Message::SplitClip {
+                clip_id: ClipId::from("clip-a"),
+                at_us: 1_001_000
+            })
+        );
+        if let Some(message) = message {
+            let _ = app.update(message);
+        }
+        assert_eq!(app.snapshot().revision(), 1);
+        assert_eq!(app.engine.undo_depth(), 1);
+        assert_eq!(app.engine.undo_label(), Some("Razor split"));
+        assert!(app.can_undo());
+        assert!(!app.can_redo());
+        let snapshot = app.snapshot();
+        let clips = &snapshot.project().timeline.tracks[0].clips;
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[0].duration, 1_001_000);
+        assert_eq!(clips[1].timeline_start, 1_001_000);
+        assert_eq!(clips[1].timeline_end(), 2_000_000);
+        assert_eq!(clips[2].id, ClipId::from("clip-b"));
+
+        let release = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        assert!(
+            timeline_mouse_update(&program, &mut state, &release, bounds, point_a).is_none(),
+            "release must not make a second cut"
+        );
+        assert_eq!(app.snapshot().revision(), 1);
+        assert_eq!(app.engine.undo_depth(), 1);
+
+        let program = timeline_program(&app, &cache);
+        let (message, status) =
+            timeline_press(&program, &mut state, bounds, point_a).ok_or("same-point press")?;
+        assert_eq!(message, None, "rounded boundary equals clip edge");
+        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(app.snapshot().revision(), 1);
+        assert_eq!(app.engine.undo_depth(), 1);
+
+        let point_b = Point::new(bounds.x + viewport.time_to_x(3_000_000), bounds.y + 50.0);
+        let program = timeline_program(&app, &cache);
+        let (message, _) =
+            timeline_press(&program, &mut state, bounds, point_b).ok_or("second split press")?;
+        assert_eq!(
+            message,
+            Some(Message::SplitClip {
+                clip_id: ClipId::from("clip-b"),
+                at_us: 3_003_000
+            })
+        );
+        if let Some(message) = message {
+            let _ = app.update(message);
+        }
+        assert_eq!(app.snapshot().revision(), 2);
+        assert_eq!(app.engine.undo_depth(), 2);
+        assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 4);
+
+        assert!(app.set_timeline_view(TimelineView {
+            start_us: 500_000,
+            span_us: 4_000_000
+        }));
+        let _ = app.update(Message::Seek(750_000));
+        let manual = app.timeline_view();
+        let playhead = app.transport().playhead_us();
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.snapshot().revision(), 3);
+        assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 3);
+        assert!(app.can_undo());
+        assert!(app.can_redo());
+        assert_eq!(app.timeline_view(), manual);
+        assert_eq!(app.transport().playhead_us(), playhead);
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.snapshot().revision(), 4);
+        assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 2);
+        assert!(!app.can_undo());
+        assert!(app.can_redo());
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.snapshot().revision(), 4);
+        assert!(
+            app.action_error()
+                .is_some_and(|error| error.contains("Undo failed"))
+        );
+        let _ = app.update(Message::Redo);
+        assert_eq!(app.snapshot().revision(), 5);
+        assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 3);
+        assert!(app.can_undo());
+        assert!(app.can_redo());
+        assert!(app.action_error().is_none());
+        assert_eq!(app.timeline_view(), manual);
+        assert_eq!(app.transport().playhead_us(), playhead);
+        let _ = app.update(Message::Redo);
+        assert_eq!(app.snapshot().revision(), 6);
+        assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 4);
+        assert!(!app.can_redo());
+        let _ = app.update(Message::Redo);
+        assert_eq!(app.snapshot().revision(), 6);
+        assert!(
+            app.action_error()
+                .is_some_and(|error| error.contains("Redo failed"))
+        );
+        let _ = app.update(Message::SplitClip {
+            clip_id: ClipId::from("clip-a"),
+            at_us: 0,
+        });
+        assert_eq!(app.snapshot().revision(), 6);
+        assert!(
+            app.action_error()
+                .is_some_and(|error| error.contains("Edit rejected"))
+        );
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.snapshot().revision(), 7);
+        assert!(app.action_error().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn razor_hit_testing_rejects_seams_empty_outside_locked_and_keeps_ruler_scrub()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = project_with_clips(
+            Rational::new(30, 1),
+            &[("left", 0, 2_000_000), ("right", 2_000_000, 2_000_000)],
+        );
+        push_text_track(&mut project, "t2", &[("other", 0, 4_000_000)]);
+        let mut app = test_app_with_project(project)?;
+        let bounds = Rectangle {
+            x: 40.0,
+            y: 30.0,
+            width: 800.0,
+            height: 300.0,
+        };
+        let cache = canvas::Cache::new();
+        let mut state = TimelineState::default();
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let track0_y = bounds.y + 50.0;
+        let track1_y = bounds.y + 106.0;
+
+        let seam_x = bounds.x + viewport.time_to_x(2_000_000);
+        let program = timeline_program(&app, &cache);
+        let (message, status) =
+            timeline_press(&program, &mut state, bounds, Point::new(seam_x, track0_y))
+                .ok_or("seam press")?;
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
+        let (message, _) = timeline_press(
+            &program,
+            &mut state,
+            bounds,
+            Point::new(bounds.x + viewport.time_to_x(6_000_000), track0_y),
+        )
+        .ok_or("empty press")?;
+        assert_eq!(message, None);
+        assert_eq!(
+            timeline_press(
+                &program,
+                &mut state,
+                bounds,
+                Point::new(bounds.x - 5.0, track0_y),
+            ),
+            None,
+            "press outside bounds is ignored"
+        );
+        assert_eq!(app.snapshot().revision(), 0);
+        assert_eq!(app.engine.undo_depth(), 0);
+
+        app.set_track_locked(TrackId::from("t1"), true);
+        let _ = app.update(Message::SplitClip {
+            clip_id: ClipId::from("left"),
+            at_us: 1_000_000,
+        });
+        assert!(!app.can_undo());
+        let program = timeline_program(&app, &cache);
+        let left_point = Point::new(bounds.x + viewport.time_to_x(1_000_000), track0_y);
+        let (message, status) =
+            timeline_press(&program, &mut state, bounds, left_point).ok_or("locked press")?;
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(
+            <TimelineProgram<'_> as canvas::Program<Message>>::mouse_interaction(
+                &program,
+                &state,
+                bounds,
+                mouse::Cursor::Available(left_point),
+            ),
+            mouse::Interaction::NotAllowed
+        );
+        assert_eq!(app.snapshot().revision(), 0);
+
+        app.set_track_locked(TrackId::from("t1"), false);
+        app.set_track_locked(TrackId::from("t2"), true);
+        let program = timeline_program(&app, &cache);
+        let (message, _) =
+            timeline_press(&program, &mut state, bounds, Point::new(seam_x, track1_y))
+                .ok_or("locked second track press")?;
+        assert_eq!(message, None);
+        app.set_track_locked(TrackId::from("t2"), false);
+        let program = timeline_program(&app, &cache);
+        let (message, _) =
+            timeline_press(&program, &mut state, bounds, left_point).ok_or("split press")?;
+        assert_eq!(
+            message,
+            Some(Message::SplitClip {
+                clip_id: ClipId::from("left"),
+                at_us: 1_000_000
+            })
+        );
+        if let Some(message) = message {
+            let _ = app.update(message);
+        }
+        assert_eq!(app.snapshot().revision(), 1);
+
+        let ruler_y = bounds.y + 10.0;
+        let program = timeline_program(&app, &cache);
+        let ruler_point = Point::new(bounds.x + viewport.time_to_x(1_500_000), ruler_y);
+        let (message, status) =
+            timeline_press(&program, &mut state, bounds, ruler_point).ok_or("ruler press")?;
+        assert_eq!(message, Some(Message::Seek(1_500_000)));
+        assert_eq!(status, iced::event::Status::Captured);
+        if let Some(message) = message {
+            let _ = app.update(message);
+        }
+        assert_eq!(app.transport().playhead_us(), 1_500_000);
+        assert_eq!(app.snapshot().revision(), 1);
+        let release = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &release,
+            bounds,
+            Point::new(bounds.x + viewport.time_to_x(3_000_000), ruler_y),
+        )
+        .ok_or("ruler release")?;
+        assert_eq!(message, Some(Message::Seek(3_000_000)));
+
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Scrub));
+        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        let mut state = TimelineState::default();
+        let program = timeline_program(&app, &cache);
+        let point = Point::new(bounds.x + viewport.time_to_x(500_000), track0_y);
+        assert_eq!(
+            <TimelineProgram<'_> as canvas::Program<Message>>::mouse_interaction(
+                &program,
+                &state,
+                bounds,
+                mouse::Cursor::Available(point),
+            ),
+            mouse::Interaction::Grab
+        );
+        let (message, _) =
+            timeline_press(&program, &mut state, bounds, point).ok_or("scrub press")?;
+        assert_eq!(message, Some(Message::Seek(500_000)));
+        if let Some(message) = message {
+            let _ = app.update(message);
+        }
+        assert_eq!(app.transport().playhead_us(), 500_000);
+        assert_eq!(app.snapshot().revision(), 1);
+        assert_eq!(
+            <TimelineProgram<'_> as canvas::Program<Message>>::mouse_interaction(
+                &program,
+                &state,
+                bounds,
+                mouse::Cursor::Available(point),
+            ),
+            mouse::Interaction::Grabbing
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_scroll_wheel_and_fit_do_not_rerender_preview_or_change_playhead()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_with_clips(Rational::new(30, 1), &[("clip", 0, 5_000_000)]);
+        let mut app = test_app_with_project(project)?;
+        let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(
+            |request: &kerframe_render::PreviewRequest| {
+                let (width, height) = request.render_dimensions();
+                Ok(kerframe_render::RgbaFrame {
+                    width,
+                    height,
+                    data: vec![0; (width * height * 4) as usize],
+                })
+            },
+        )?);
+        *app.preview_slot
+            .lock()
+            .map_err(|_| "preview slot poisoned")? = Some(Ok(Arc::clone(&renderer)));
+        let _ = app.update(Message::PreviewInitialized);
+        assert!(app.preview.is_some());
+        let _ = app.update(Message::Seek(1_000_000));
+        let expected = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot),
+            playhead_us: 1_000_000,
+            preview_scale: app.preview_scale(),
+            viewport_width: app.snapshot().project().canvas.width,
+            viewport_height: app.snapshot().project().canvas.height,
+        };
+        let frame = renderer
+            .wait_for_request(&expected, Duration::from_secs(2))
+            .ok_or("initial preview render")?;
+        assert_eq!(frame.pts_us, 1_000_000);
+        let rendered = renderer.rendered_count();
+        let view_key = renderer.current_view_key();
+        let revision = app.snapshot().revision();
+        let playhead = app.transport().playhead_us();
+
+        assert!(app.zoom_timeline(2.0));
+        assert_ne!(app.timeline_view(), TimelineView::fit(10_000_000));
+        assert_eq!(app.snapshot().revision(), revision);
+        assert_eq!(app.transport().playhead_us(), playhead);
+        assert!(app.action_error().is_none());
+
+        let bounds = Rectangle {
+            x: 40.0,
+            y: 20.0,
+            width: 1_000.0,
+            height: 300.0,
+        };
+        let cache = canvas::Cache::new();
+        let mut state = TimelineState::default();
+        assert!(app.set_timeline_view(TimelineView {
+            start_us: 1_000_000,
+            span_us: 4_000_000
+        }));
+        let manual = app.timeline_view();
+        let program = timeline_program(&app, &cache);
+        let center = Point::new(bounds.x + 500.0, bounds.y + 50.0);
+        let (message, status) = timeline_wheel(
+            &program,
+            &mut state,
+            bounds,
+            mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+            center,
+        )
+        .ok_or("vertical wheel")?;
+        assert_eq!(status, iced::event::Status::Captured);
+        let zoom = message.ok_or("missing wheel zoom")?;
+        let _ = app.update(zoom.clone());
+        assert_eq!(app.timeline_view().span_us, 3_200_000);
+        assert_eq!(app.timeline_view().start_us, 1_400_000);
+        assert_eq!(app.snapshot().revision(), revision);
+        assert_eq!(app.transport().playhead_us(), playhead);
+
+        assert!(app.set_timeline_view(manual));
+        let program = timeline_program(&app, &cache);
+        let (message, _) = timeline_wheel(
+            &program,
+            &mut state,
+            bounds,
+            mouse::ScrollDelta::Pixels { x: -100.0, y: 3.0 },
+            center,
+        )
+        .ok_or("horizontal wheel")?;
+        let _ = app.update(message.ok_or("missing horizontal wheel pan")?);
+        assert_eq!(
+            app.timeline_view(),
+            TimelineView {
+                start_us: 1_400_000,
+                span_us: 4_000_000
+            }
+        );
+
+        let _ = app.update(Message::TimelineZoomIn);
+        assert!(app.timeline_view().span_us < 4_000_000);
+        let _ = app.update(Message::TimelineZoomOut);
+        let _ = app.update(Message::TimelineFit);
+        assert_eq!(app.timeline_view(), TimelineView::fit(10_000_000));
+        let _ = app.update(zoom.clone());
+        let _ = app.update(zoom);
+        assert_eq!(app.timeline_view().span_us, 6_400_000);
+        app.set_timeline_view(TimelineView {
+            start_us: i64::MAX,
+            span_us: 10,
+        });
+        let normalized = app.timeline_view();
+        assert_eq!(normalized.span_us, MIN_VIEW_SPAN_US);
+        assert!(normalized.end_us() <= timeline_bound_us(app.snapshot().project()));
+        assert_eq!(app.snapshot().revision(), revision);
+        assert_eq!(app.transport().playhead_us(), playhead);
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(renderer.rendered_count(), rendered);
+        assert_eq!(renderer.current_view_key(), view_key);
         Ok(())
     }
 }
