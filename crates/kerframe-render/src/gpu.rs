@@ -50,8 +50,8 @@ use kerframe_core::BlendMode;
 use crate::color::{AVCHROMA_LOC_LEFT_OFFSET, TransferKind, YuvConversion};
 use crate::shaders::{
     INPUT_P010_U32_WGSL, INPUT_P010_WGSL, INPUT_RGBA_WGSL, INPUT_YUV8_WGSL, LAYER_WGSL,
-    MIPGEN_WGSL, OUTPUT_ATOMIC_WGSL, OUTPUT_SURFACE_NV12_WGSL, OUTPUT_SURFACE_P010_WGSL,
-    OUTPUT_WGSL, P010Params, YuvParams,
+    MIPGEN_WGSL, OUTPUT_ATOMIC_WGSL, OUTPUT_PREVIEW_WGSL, OUTPUT_SURFACE_NV12_WGSL,
+    OUTPUT_SURFACE_P010_WGSL, OUTPUT_WGSL, P010Params, YuvParams,
 };
 
 /// Optional Tier-1 direct HW storage-texture output layout + pipeline pair (`plane_y`, `plane_uv`).
@@ -181,6 +181,8 @@ pub(crate) struct GpuResources {
     pub output_p010le_pipeline: wgpu::ComputePipeline,
     pub output_yuv420p_pipeline: wgpu::ComputePipeline,
     pub output_planar10_pipeline: wgpu::ComputePipeline,
+    pub preview_output_layout: wgpu::BindGroupLayout,
+    pub preview_output_pipeline: wgpu::RenderPipeline,
     /// Fallbacks for even YUV widths outside non-atomic word alignment.
     pub output_nv12_atomic_pipeline: wgpu::ComputePipeline,
     pub output_p010le_atomic_pipeline: wgpu::ComputePipeline,
@@ -291,6 +293,8 @@ impl GpuResources {
         let output_shader = shader_module(device, "kerframe-output", OUTPUT_WGSL);
         let output_atomic_shader =
             shader_module(device, "kerframe-output-atomic", OUTPUT_ATOMIC_WGSL);
+        let output_preview_shader =
+            shader_module(device, "kerframe-output-preview", OUTPUT_PREVIEW_WGSL);
 
         // --- Input convert layouts ---
         let input_yuv8_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -352,6 +356,11 @@ impl GpuResources {
                 storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
             ],
         });
+        let preview_output_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("kerframe-preview-output-layout"),
+                entries: &[texture_entry(0, wgpu::ShaderStages::FRAGMENT, true)],
+            });
 
         let input_yuv8_pipelines = std::array::from_fn(|kind| {
             let label = format!("kerframe-input-yuv8-pipeline-{kind}");
@@ -549,6 +558,17 @@ impl GpuResources {
             &output_atomic_shader,
             "cs_yuv420p10",
         );
+        let preview_output_pipeline = build_render_pipeline(
+            device,
+            "kerframe-preview-output",
+            &preview_output_layout,
+            &output_preview_shader,
+            ("vs_main", "fs_main"),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            None,
+            wgpu::PrimitiveTopology::TriangleList,
+            &[],
+        );
         let output_surface_nv12 = try_build_surface_pipeline(
             device,
             "kerframe-output-surface-nv12",
@@ -628,6 +648,8 @@ impl GpuResources {
             output_p010le_pipeline,
             output_yuv420p_pipeline,
             output_planar10_pipeline,
+            preview_output_layout,
+            preview_output_pipeline,
             output_nv12_atomic_pipeline,
             output_p010le_atomic_pipeline,
             output_yuv420p_atomic_pipeline,
@@ -1196,6 +1218,7 @@ mod tests {
             ("layer", LAYER_WGSL),
             ("mipgen", MIPGEN_WGSL),
             ("output", OUTPUT_WGSL),
+            ("output_preview", OUTPUT_PREVIEW_WGSL),
             ("output_atomic", OUTPUT_ATOMIC_WGSL),
             ("output_surface_nv12", OUTPUT_SURFACE_NV12_WGSL),
             ("output_surface_p010", OUTPUT_SURFACE_P010_WGSL),

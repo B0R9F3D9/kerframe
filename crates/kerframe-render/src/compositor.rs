@@ -87,6 +87,7 @@
 //! }
 //! ```
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -103,8 +104,9 @@ use crate::layer_pass::{
     encode_multiply_backdrop, layer_placeholder, layer_uniforms_buffer, required_mip_levels,
 };
 use crate::output_pass::{
-    OutputFormat, OutputPassCache, OutputRange, PendingReadback, SurfaceOutputFormat, align_up_4,
-    check_poll_result, encode_output, encode_output_to_surface, unpack_p010le, unpack_planar10_le,
+    OutputFormat, OutputPassCache, OutputRange, PendingReadback, PreviewOutputCache,
+    SurfaceOutputFormat, align_up_4, check_poll_result, encode_output, encode_output_to_surface,
+    encode_preview_output, unpack_p010le, unpack_planar10_le,
 };
 use crate::scene::{
     LayerContent, LayerFrameKey, PreparedLayer, PreparedScene, PreviewOverride, prepare_scene,
@@ -179,6 +181,7 @@ pub(crate) struct PendingFrame {
 struct ReusableTexture {
     width: u32,
     height: u32,
+    generation: u64,
     /// Stable view (owning the texture) reused across frames so output-pass bind groups can be
     /// cached.
     view: wgpu::TextureView,
@@ -198,6 +201,8 @@ pub struct Compositor {
     gpu: GpuResources,
     layer_cache: Mutex<LayerFrameCache>,
     work_texture: Mutex<Option<ReusableTexture>>,
+    next_work_generation: AtomicU64,
+    preview_output_cache: PreviewOutputCache,
     multiply_scratch: Mutex<Option<ReusableScratch>>,
     output_cache: OutputPassCache,
 }
@@ -217,6 +222,8 @@ impl Compositor {
                 gpu,
                 layer_cache: Mutex::new(LayerFrameCache::default()),
                 work_texture: Mutex::new(None),
+                next_work_generation: AtomicU64::new(0),
+                preview_output_cache: PreviewOutputCache::new(),
                 multiply_scratch: Mutex::new(None),
                 output_cache: OutputPassCache::new(),
             }),
@@ -230,6 +237,7 @@ impl Compositor {
     /// return VRAM to the device on small GPUs.
     pub fn clear_output_buffer_pool(&self) {
         self.output_cache.clear_idle();
+        self.preview_output_cache.clear();
         self.gpu.staging_pool.clear_idle();
         self.work_texture
             .lock()
@@ -633,7 +641,7 @@ impl Compositor {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kerframe-bench-scene"),
                 });
-            let work_view = self.encode_scene(
+            let (work_view, _work_generation) = self.encode_scene(
                 device,
                 queue,
                 &layers,
@@ -779,7 +787,7 @@ impl Compositor {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-output-encoder"),
             });
-            let work_view = self.encode_scene(
+            let (work_view, _work_generation) = self.encode_scene(
                 device,
                 queue,
                 &layers,
@@ -945,6 +953,124 @@ impl Compositor {
                 ))
             }
         }
+    }
+
+    /// Validates the preview render request, project canvas and sRGB target before any decode
+    /// side effects or GPU resources are touched.
+    pub(crate) fn validate_preview_target(
+        device: &wgpu::Device,
+        project: &Project,
+        width: u32,
+        height: u32,
+        target_view: &wgpu::TextureView,
+    ) -> Result<(), RenderError> {
+        validate_dimensions(width, height)?;
+        let limits = device.limits();
+        validate_project_canvas(project, &limits)?;
+        if width > limits.max_texture_dimension_2d || height > limits.max_texture_dimension_2d {
+            return Err(RenderError::InvalidConfig(format!(
+                "preview dimensions {width}x{height} exceed device max_texture_dimension_2d {}",
+                limits.max_texture_dimension_2d
+            )));
+        }
+        let target = target_view.texture();
+        if target.format() != wgpu::TextureFormat::Rgba8UnormSrgb {
+            return Err(RenderError::InvalidConfig(format!(
+                "preview target must be Rgba8UnormSrgb, got {:?}",
+                target.format()
+            )));
+        }
+        if target.width() != width || target.height() != height {
+            return Err(RenderError::InvalidConfig(format!(
+                "preview target is {}x{}, expected {width}x{height}",
+                target.width(),
+                target.height()
+            )));
+        }
+        if !target
+            .usage()
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return Err(RenderError::InvalidConfig(
+                "preview target texture is missing RENDER_ATTACHMENT usage".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// GPU part of a preview frame: takes an already prepared scene so decoding never holds the
+    /// compositor lock or an open wgpu validation error scope.
+    pub(crate) fn render_prepared_preview_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        layers: &[PreparedLayer],
+        decode_time: Duration,
+        target_view: &wgpu::TextureView,
+    ) -> Result<FrameTimings, RenderError> {
+        let target = target_view.texture();
+        if target.width() != width || target.height() != height {
+            return Err(RenderError::InvalidConfig(format!(
+                "preview target is {}x{}, expected {width}x{height}",
+                target.width(),
+                target.height()
+            )));
+        }
+        with_validation_scope(device, || {
+            let composite_started = Instant::now();
+            let mut keep = KeepAlive::default();
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kerframe-preview-encoder"),
+            });
+            let (work_view, work_generation) = self.encode_scene(
+                device,
+                queue,
+                layers,
+                width,
+                height,
+                &mut encoder,
+                &mut keep,
+            )?;
+            let work_texture = work_view.texture();
+            if work_texture.width() != width
+                || work_texture.height() != height
+                || work_texture.width() != target.width()
+                || work_texture.height() != target.height()
+            {
+                return Err(RenderError::InvalidConfig(format!(
+                    "preview work texture is {}x{}, target is {}x{}, expected logical {width}x{height} (1:1)",
+                    work_texture.width(),
+                    work_texture.height(),
+                    target.width(),
+                    target.height()
+                )));
+            }
+            encode_preview_output(
+                device,
+                &mut encoder,
+                &self.gpu,
+                &work_view,
+                work_generation,
+                &self.preview_output_cache,
+                target_view,
+                &mut keep,
+            )?;
+            let _submission = queue.submit(Some(encoder.finish()));
+            Ok(FrameTimings {
+                decode: decode_time,
+                composite: composite_started.elapsed(),
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_output_cache_stats(&self) -> (u64, usize) {
+        (
+            self.preview_output_cache.creations(),
+            self.preview_output_cache.cached_entries(),
+        )
     }
 
     /// Internal RGBA8 render with stage timings for export accounting.
@@ -1162,7 +1288,7 @@ impl Compositor {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-surface-encoder"),
             });
-            let work_view = self.encode_scene(
+            let (work_view, _work_generation) = self.encode_scene(
                 device,
                 queue,
                 &layers,
@@ -1256,16 +1382,16 @@ impl Compositor {
         width: u32,
         height: u32,
         keep: &mut KeepAlive,
-    ) -> wgpu::TextureView {
+    ) -> (wgpu::TextureView, u64) {
         let mut slot = self
             .work_texture
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let view = if let Some(cached) = slot
+        let (view, generation) = if let Some(cached) = slot
             .as_ref()
             .filter(|cached| cached.width == width && cached.height == height)
         {
-            cached.view.clone()
+            (cached.view.clone(), cached.generation)
         } else {
             let texture = create_texture(
                 device,
@@ -1278,15 +1404,22 @@ impl Compositor {
                     | wgpu::TextureUsages::COPY_SRC,
             );
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let generation = self
+                .next_work_generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1)
+                .max(1);
+            self.preview_output_cache.clear();
             *slot = Some(ReusableTexture {
                 width,
                 height,
+                generation,
                 view: view.clone(),
             });
-            view
+            (view, generation)
         };
         keep.retain_texture(view.texture().clone());
-        view
+        (view, generation)
     }
 
     /// Returns the reusable Multiply backdrop scratch texture with capacity at least
@@ -1338,8 +1471,8 @@ impl Compositor {
         height: u32,
         encoder: &mut wgpu::CommandEncoder,
         keep: &mut KeepAlive,
-    ) -> Result<wgpu::TextureView, RenderError> {
-        let work_view = self.acquire_work_texture(device, width, height, keep);
+    ) -> Result<(wgpu::TextureView, u64), RenderError> {
+        let (work_view, work_generation) = self.acquire_work_texture(device, width, height, keep);
         let work_texture = work_view.texture().clone();
 
         // Prepare layer textures, uniforms metadata and the Multiply/opaque-backdrop state
@@ -1488,7 +1621,7 @@ impl Compositor {
             // transparent black.
             encode_clear_work(encoder, &work_view);
         }
-        Ok(work_view)
+        Ok((work_view, work_generation))
     }
 }
 

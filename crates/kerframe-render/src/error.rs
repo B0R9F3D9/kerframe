@@ -22,6 +22,10 @@ pub enum RenderError {
     #[error("GPU device request failed: {0}")]
     DeviceRequest(String),
 
+    /// The shared `wgpu::Device` was lost.
+    #[error("GPU device lost: {0}")]
+    DeviceLost(String),
+
     /// Shader compilation or pipeline creation reported a validation error.
     #[error("GPU validation error: {0}")]
     Validation(String),

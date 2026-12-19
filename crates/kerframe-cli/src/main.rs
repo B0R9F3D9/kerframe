@@ -6,7 +6,8 @@ mod diagnostics;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -73,6 +74,9 @@ enum Command {
 struct EditorArgs {
     /// Path to an existing `.kerframe.json`; omit to open an empty project
     project: Option<PathBuf>,
+    /// Internal: original project directory for relative asset paths of a recovered project
+    #[arg(long = "recovery-project-dir", hide = true, value_name = "DIR")]
+    recovery_project_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -250,7 +254,7 @@ fn main() -> Result<()> {
         Command::Encoders(args) => run_encoders(&args),
         Command::Doctor(args) => run_doctor(&args, &diag_paths),
         Command::Bench(args) => bench::run_bench(&args),
-        Command::Editor(args) => run_editor(args, &recovery_snapshot),
+        Command::Editor(args) => run_editor(args, &recovery_snapshot, &diag_paths),
     }
 }
 
@@ -307,18 +311,27 @@ fn run_internal_worker(cli: &Cli) -> Result<()> {
 fn run_editor(
     args: EditorArgs,
     recovery_snapshot: &Arc<ArcSwapOption<ProjectSnapshot>>,
+    diag_paths: &diagnostics::DiagnosticPaths,
 ) -> Result<()> {
     let (project, project_dir) = match &args.project {
         Some(path) => {
             let project = kerframe_core::load_project_file(path)
                 .with_context(|| format!("failed to load project {}", path.display()))?;
-            (project, Some(project_dir_for(path)))
+            (
+                project,
+                Some(
+                    args.recovery_project_dir
+                        .clone()
+                        .unwrap_or_else(|| project_dir_for(path)),
+                ),
+            )
         }
         None => (
             kerframe_core::Project::new(kerframe_core::CanvasSettings::default()),
             None,
         ),
     };
+    let recovery_project_dir = project_dir.clone();
     let audio_project = project.clone();
     let audio_dir = project_dir.clone();
     let playback_factory: kerframe_ui::app::PlaybackFactory = Box::new(move || {
@@ -343,12 +356,167 @@ fn run_editor(
         playback: None,
         playback_error: None,
     };
-    kerframe_ui::app::run_editor_with_init(
+    let device_lost_outcome: Arc<Mutex<Option<EditorDeviceLostOutcome>>> =
+        Arc::new(Mutex::new(None));
+    let can_restart = std::env::var_os("KERFRAME_UI_RESTARTED").is_none();
+    let handler_paths = diag_paths.clone();
+    let handler_snapshot = Arc::clone(recovery_snapshot);
+    let handler_outcome = Arc::clone(&device_lost_outcome);
+    let handler_once = Arc::new(AtomicBool::new(false));
+    let device_lost_handler: kerframe_ui::gpu_runtime::DeviceLostHandler = Arc::new(move |info| {
+        if handler_once.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let recorded = record_ui_device_lost(&handler_paths, &handler_snapshot, info, can_restart);
+        let outcome = editor_device_lost_outcome(recorded, info, recovery_project_dir.clone());
+        *handler_outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+    });
+    let result = kerframe_ui::app::run_editor_with_init_and_handler(
         options,
         Some(playback_factory),
         Some(Arc::clone(recovery_snapshot)),
-    )
-    .map_err(|error| anyhow::anyhow!("editor failed: {error}"))
+        Some(device_lost_handler),
+    );
+    let outcome = device_lost_outcome
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    resolve_editor_outcome(result, outcome, |project_path, project_root| {
+        // Do not keep the parent alive with the project snapshot while the child runs.
+        recovery_snapshot.store(None);
+        tracing::warn!(
+            recovery_project = %project_path.display(),
+            "spawning restarted editor process after UI GPU device loss"
+        );
+        restart_editor_process(project_path, project_root)
+    })
+}
+
+#[derive(Debug)]
+enum EditorDeviceLostOutcome {
+    Restart {
+        project_path: PathBuf,
+        project_root: Option<PathBuf>,
+    },
+    Failed(String),
+}
+
+fn editor_device_lost_outcome(
+    recorded: Result<Option<PathBuf>>,
+    info: &kerframe_ui::gpu_runtime::DeviceLostInfo,
+    project_root: Option<PathBuf>,
+) -> EditorDeviceLostOutcome {
+    match recorded {
+        Ok(Some(project_path)) => EditorDeviceLostOutcome::Restart {
+            project_path,
+            project_root,
+        },
+        Ok(None) => EditorDeviceLostOutcome::Failed(format!(
+            "UI GPU device lost ({}) without a scheduled restart: {}",
+            info.reason, info.message
+        )),
+        Err(error) => {
+            tracing::error!(%error, "failed to record UI device-lost recovery dump");
+            EditorDeviceLostOutcome::Failed(format!(
+                "failed to record UI device-lost recovery dump: {error:#}"
+            ))
+        }
+    }
+}
+
+fn resolve_editor_outcome<E: std::fmt::Display>(
+    run_result: Result<(), E>,
+    device_lost: Option<EditorDeviceLostOutcome>,
+    restart: impl FnOnce(&Path, Option<&Path>) -> Result<()>,
+) -> Result<()> {
+    match device_lost {
+        Some(EditorDeviceLostOutcome::Restart {
+            project_path,
+            project_root,
+        }) => {
+            let spawn_result = restart(&project_path, project_root.as_deref());
+            match (spawn_result, run_result) {
+                (Ok(()), _) => Ok(()),
+                (Err(error), Ok(())) => {
+                    Err(error).context("failed to restart editor after UI GPU device loss")
+                }
+                (Err(error), Err(run_error)) => Err(error).context(format!(
+                    "failed to restart editor after UI GPU device loss; editor failed: {run_error}"
+                )),
+            }
+        }
+        Some(EditorDeviceLostOutcome::Failed(message)) => match run_result {
+            Ok(()) => Err(anyhow::anyhow!("{message}")),
+            Err(error) => Err(anyhow::anyhow!("editor failed: {error}; {message}")),
+        },
+        None => run_result.map_err(|error| anyhow::anyhow!("editor failed: {error}")),
+    }
+}
+
+fn record_ui_device_lost(
+    paths: &diagnostics::DiagnosticPaths,
+    recovery_snapshot: &ArcSwapOption<ProjectSnapshot>,
+    info: &kerframe_ui::gpu_runtime::DeviceLostInfo,
+    can_restart: bool,
+) -> Result<Option<PathBuf>> {
+    let message = format!("UI GPU device lost ({}): {}", info.reason, info.message);
+    let (crash_path, recovery_path) = diagnostics::write_crash_report(
+        paths,
+        recovery_snapshot,
+        &message,
+        Some("UI GpuContext DeviceLost"),
+        "GPU device loss has no Rust backtrace",
+    )?;
+    tracing::error!(
+        crash = %crash_path.display(),
+        recovery = ?recovery_path.as_ref().map(|path| path.display().to_string()),
+        "UI GPU device lost; crash and recovery dump written"
+    );
+    if !can_restart {
+        tracing::warn!(
+            "editor already restarted once after UI device loss; exiting without another restart to avoid a restart loop"
+        );
+        return Ok(None);
+    }
+    match recovery_path {
+        Some(path) => Ok(Some(path)),
+        None => {
+            tracing::warn!("no project recovery snapshot available; not restarting editor");
+            Ok(None)
+        }
+    }
+}
+
+fn restart_editor_command(
+    executable: &Path,
+    project_path: &Path,
+    project_root: Option<&Path>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg("editor")
+        .arg(project_path)
+        .env("KERFRAME_UI_RESTARTED", "1");
+    if let Some(project_root) = project_root {
+        command.arg("--recovery-project-dir").arg(project_root);
+    }
+    command
+}
+
+fn restart_editor_process(project_path: &Path, project_root: Option<&Path>) -> Result<()> {
+    let executable = std::env::current_exe().context("failed to resolve editor executable")?;
+    let mut command = restart_editor_command(&executable, project_path, project_root);
+    let child = command
+        .spawn()
+        .context("failed to spawn restarted editor process")?;
+    tracing::info!(
+        child_pid = child.id(),
+        recovery_project = %project_path.display(),
+        "spawned restarted editor process; parent exits to release project state and logs"
+    );
+    Ok(())
 }
 
 fn run_doctor(args: &DoctorArgs, diag_paths: &diagnostics::DiagnosticPaths) -> Result<()> {
@@ -678,6 +846,227 @@ fn begin_codec_probe(gpu: &RenderDevice) -> std::io::Result<(CodecProbeTask, boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_device_lost_writes_recovery_dump_and_restarts_at_most_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let paths = diagnostics::DiagnosticPaths::from_base_dir(dir.path());
+        let snapshot = ArcSwapOption::<ProjectSnapshot>::empty();
+        let project = ProjectSnapshot::new(
+            7,
+            kerframe_core::Project::new(kerframe_core::CanvasSettings::default()),
+        );
+        snapshot.store(Some(Arc::new(project)));
+        let info = kerframe_ui::gpu_runtime::DeviceLostInfo {
+            reason: "Lost".to_owned(),
+            message: "simulated UI device loss".to_owned(),
+        };
+        let restart = record_ui_device_lost(&paths, &snapshot, &info, true)?;
+        let recovery = restart.ok_or("recovery project path for restart")?;
+        assert!(
+            recovery.exists(),
+            "recovery project must be written before restart"
+        );
+        let loaded = kerframe_core::load_project_file(&recovery)?;
+        assert_eq!(
+            loaded.metadata.name,
+            kerframe_core::Project::new(kerframe_core::CanvasSettings::default())
+                .metadata
+                .name
+        );
+        assert!(
+            std::fs::read_dir(&paths.crash_dir)?
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("crash-")),
+            "crash dump must be written next to the recovery project"
+        );
+        // A restarted process that loses the device again must dump but not restart again.
+        let crash_count = std::fs::read_dir(&paths.crash_dir)?.count();
+        let second = record_ui_device_lost(&paths, &snapshot, &info, false)?;
+        assert!(
+            second.is_none(),
+            "second device loss must not schedule a restart loop"
+        );
+        // The second loss writes another crash dump and recovery project copy, but no restart.
+        assert_eq!(
+            std::fs::read_dir(&paths.crash_dir)?.count(),
+            crash_count + 2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn editor_outcome_requires_nonzero_exit_without_successful_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let info = kerframe_ui::gpu_runtime::DeviceLostInfo {
+            reason: "Lost".to_owned(),
+            message: "device removed".to_owned(),
+        };
+        let restart_calls = std::cell::Cell::new(0_u32);
+
+        // A second loss in the restarted process (KERFRAME_UI_RESTARTED=1) records no
+        // restart; iced::exit() returning Ok must still surface an error.
+        let outcome = editor_device_lost_outcome(Ok(None), &info, None);
+        let error = resolve_editor_outcome(Ok::<(), String>(()), Some(outcome), |_, _| {
+            restart_calls.set(restart_calls.get() + 1);
+            Ok(())
+        })
+        .err()
+        .ok_or("handled device loss without restart must fail")?;
+        assert!(
+            error.to_string().contains("device removed"),
+            "error={error:#}"
+        );
+        assert!(error.to_string().contains("Lost"), "error={error:#}");
+        assert_eq!(restart_calls.get(), 0);
+
+        // A recovery dump failure is preserved and still yields a non-zero exit.
+        let outcome = editor_device_lost_outcome(
+            Err(anyhow::anyhow!("disk full while dumping crash report")),
+            &info,
+            None,
+        );
+        let error = resolve_editor_outcome(Ok::<(), String>(()), Some(outcome), |_, _| {
+            restart_calls.set(restart_calls.get() + 1);
+            Ok(())
+        })
+        .err()
+        .ok_or("dump failure must fail the editor run")?;
+        assert!(
+            error
+                .to_string()
+                .contains("disk full while dumping crash report"),
+            "original dump error lost: {error:#}"
+        );
+        assert_eq!(restart_calls.get(), 0);
+
+        // A scheduled restart whose child spawn fails returns the spawn error.
+        let outcome = editor_device_lost_outcome(
+            Ok(Some(PathBuf::from("/tmp/recovery.kerframe.json"))),
+            &info,
+            Some(PathBuf::from("/tmp/originals")),
+        );
+        let error = resolve_editor_outcome(Ok::<(), String>(()), Some(outcome), |project, root| {
+            restart_calls.set(restart_calls.get() + 1);
+            assert_eq!(project, Path::new("/tmp/recovery.kerframe.json"));
+            assert_eq!(root, Some(Path::new("/tmp/originals")));
+            Err(anyhow::anyhow!("spawn denied"))
+        })
+        .err()
+        .ok_or("failed restart spawn must fail the editor run")?;
+        assert!(
+            format!("{error:#}").contains("spawn denied"),
+            "original spawn error lost: {error:#}"
+        );
+        assert_eq!(restart_calls.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn editor_outcome_preserves_normal_exit_errors_and_successful_spawn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(
+            resolve_editor_outcome(Ok::<(), String>(()), None, |_, _| Err(anyhow::anyhow!(
+                "must not spawn"
+            )))
+            .is_ok()
+        );
+        let error =
+            resolve_editor_outcome(Err::<(), String>("window lost".to_owned()), None, |_, _| {
+                Err(anyhow::anyhow!("must not spawn"))
+            })
+            .err()
+            .ok_or("normal run error must be preserved")?;
+        assert!(
+            error.to_string().contains("window lost"),
+            "normal run error lost: {error:#}"
+        );
+
+        let info = kerframe_ui::gpu_runtime::DeviceLostInfo {
+            reason: "Lost".to_owned(),
+            message: "device removed".to_owned(),
+        };
+        let outcome = editor_device_lost_outcome(
+            Ok(Some(PathBuf::from("/tmp/recovery.kerframe.json"))),
+            &info,
+            None,
+        );
+        let spawned_path = std::cell::RefCell::new(None);
+        let result =
+            resolve_editor_outcome(Ok::<(), String>(()), Some(outcome), |project, root| {
+                *spawned_path.borrow_mut() =
+                    Some((project.to_path_buf(), root.map(Path::to_path_buf)));
+                Ok(())
+            });
+        assert!(result.is_ok(), "successful spawn exits cleanly: {result:?}");
+        let spawned = spawned_path.borrow().clone();
+        assert_eq!(
+            spawned,
+            Some((PathBuf::from("/tmp/recovery.kerframe.json"), None))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restart_editor_command_uses_recovery_path_roots_and_restart_guard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("recovery-1.kerframe.json");
+        let original_dir = dir.path().join("originals");
+        let executable = Path::new("/opt/kerframe/bin/kerframe");
+        let command = restart_editor_command(executable, &project, Some(&original_dir));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("editor"),
+                project.as_os_str(),
+                std::ffi::OsStr::new("--recovery-project-dir"),
+                original_dir.as_os_str(),
+            ]
+        );
+        assert!(
+            command.get_envs().any(|pair| pair
+                == (
+                    std::ffi::OsStr::new("KERFRAME_UI_RESTARTED"),
+                    Some(std::ffi::OsStr::new("1")),
+                )),
+            "restarted child must carry the single-restart guard"
+        );
+        let no_root = restart_editor_command(executable, &project, None);
+        let no_root_args: Vec<_> = no_root.get_args().collect();
+        assert_eq!(
+            no_root_args,
+            vec![std::ffi::OsStr::new("editor"), project.as_os_str()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_project_recovery_snapshot_roundtrips_for_device_loss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let paths = diagnostics::DiagnosticPaths::from_base_dir(dir.path());
+        let slot = Arc::new(ArcSwapOption::<ProjectSnapshot>::empty());
+        let _engine = kerframe_core::ProjectEngine::new_with_recovery_snapshot(
+            kerframe_core::Project::new(kerframe_core::CanvasSettings::default()),
+            Arc::clone(&slot),
+        )?;
+        let initial = slot.load_full().ok_or("empty project snapshot stored")?;
+        assert_eq!(initial.revision(), 0);
+        assert!(initial.project().timeline.tracks.is_empty());
+        let info = kerframe_ui::gpu_runtime::DeviceLostInfo {
+            reason: "Lost".to_owned(),
+            message: "empty project device loss".to_owned(),
+        };
+        let recovery = record_ui_device_lost(&paths, &slot, &info, true)?
+            .ok_or("empty project recovery file")?;
+        let loaded = kerframe_core::load_project_file(&recovery)?;
+        assert_eq!(loaded.canvas, kerframe_core::CanvasSettings::default());
+        assert!(loaded.timeline.tracks.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn native_options_override_legacy_pairs_after_normalization() {

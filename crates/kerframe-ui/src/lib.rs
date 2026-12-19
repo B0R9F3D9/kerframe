@@ -4,6 +4,7 @@
 pub mod app;
 pub mod fonts;
 pub mod gpu_primitives;
+pub mod gpu_runtime;
 pub mod macos;
 pub mod player;
 pub mod settings;

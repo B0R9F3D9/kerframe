@@ -1,5 +1,6 @@
 //! Background preview renderer with a latest-wins request mailbox, master-clock playback
-//! scheduling, stale-frame invalidation and a 3-slot frame queue.
+//! scheduling, stale-frame invalidation, a 4-slot GPU ring (queue depth 2) and CPU queue
+//! depth 3.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -11,12 +12,103 @@ use std::time::{Duration, Instant};
 use kerframe_core::{ProjectSnapshot, TimeUs};
 use kerframe_media::MediaEngine;
 
+use crate::present::{PreviewSlotLease, SlotShared};
 use crate::{GpuContext, PreviewOverride, RenderError, RgbaFrame};
 
-/// Number of reusable output texture slots owned by a preview worker.
-pub const PREVIEW_RING_SLOTS: usize = 3;
-/// Maximum number of completed preview frames retained for the UI queue.
+/// Preview payload rendered by a preview worker.
+pub trait PreviewImage: Send + Sync + 'static {
+    /// Logical dimensions of the rendered frame.
+    fn dimensions(&self) -> (u32, u32);
+    /// Ring slot selected by the payload; `None` lets the scheduler cycle slots itself.
+    fn preferred_slot(&self) -> Option<usize> {
+        None
+    }
+    /// Whether the payload owns a ring slot that the scheduler must reserve before rendering.
+    const USES_RING_SLOT: bool = false;
+    /// Maximum completed frames retained in the scheduler queue for this payload.
+    const MAX_QUEUED_FRAMES: usize = PREVIEW_QUEUE_DEPTH;
+}
+
+impl PreviewImage for RgbaFrame {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+/// GPU preview output: a view into one of the worker's [`PREVIEW_RING_SLOTS`]
+/// `Rgba8UnormSrgb` output textures (linear premultiplied color encoded by the hardware sRGB
+/// store) plus its slot lease.
+#[derive(Debug)]
+pub struct GpuPreviewImage {
+    pub texture_view: wgpu::TextureView,
+    pub width: u32,
+    pub height: u32,
+    pub slot: usize,
+    pub frame_id: u64,
+    lease: Option<PreviewSlotLease>,
+}
+
+impl GpuPreviewImage {
+    /// Clone increments the lease so the slot cannot be recycled while both frames/bind groups
+    /// still reference the texture.
+    #[must_use]
+    pub fn lease(&self) -> Option<PreviewSlotLease> {
+        self.lease.clone()
+    }
+
+    /// Detached view-for-test/headless integration constructor without a ring lease.
+    #[must_use]
+    pub fn new_detached(
+        texture_view: wgpu::TextureView,
+        width: u32,
+        height: u32,
+        slot: usize,
+        frame_id: u64,
+    ) -> Self {
+        Self {
+            texture_view,
+            width,
+            height,
+            slot,
+            frame_id,
+            lease: None,
+        }
+    }
+}
+
+impl Clone for GpuPreviewImage {
+    fn clone(&self) -> Self {
+        Self {
+            texture_view: self.texture_view.clone(),
+            width: self.width,
+            height: self.height,
+            slot: self.slot,
+            frame_id: self.frame_id,
+            lease: self.lease.clone(),
+        }
+    }
+}
+
+impl PreviewImage for GpuPreviewImage {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn preferred_slot(&self) -> Option<usize> {
+        Some(self.slot)
+    }
+
+    const USES_RING_SLOT: bool = true;
+    const MAX_QUEUED_FRAMES: usize = PREVIEW_GPU_QUEUE_DEPTH;
+}
+
+/// Number of reusable GPU output texture slots owned by a preview worker: two ready frames,
+/// one frame held by the UI bind-group lease and one in-flight render target.
+pub const PREVIEW_RING_SLOTS: usize = 4;
+/// Maximum number of completed CPU/headless preview frames retained for the UI queue.
 pub const PREVIEW_QUEUE_DEPTH: usize = 3;
+/// Maximum number of completed GPU preview frames retained ready in the ring queue.
+pub const PREVIEW_GPU_QUEUE_DEPTH: usize = 2;
 /// Default display refresh interval used for look-ahead scheduling.
 pub const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 /// Larger clock jumps invalidate queued playback frames as a seek/discontinuity.
@@ -45,8 +137,16 @@ impl PreviewScale {
 
     #[must_use]
     pub fn scaled(self, width: u32, height: u32) -> (u32, u32) {
-        let factor = self.factor();
-        let scale = |value: u32| ((value as f32 * factor).round() as u32).max(1);
+        let divisor = match self {
+            Self::Full => return (width.max(1), height.max(1)),
+            Self::Half => 2_u64,
+            Self::Quarter => 4_u64,
+            Self::Eighth => 8_u64,
+        };
+        let scale = |value: u32| {
+            let value = u64::from(value);
+            ((value + divisor / 2) / divisor).max(1) as u32
+        };
         (scale(width), scale(height))
     }
 }
@@ -80,6 +180,7 @@ pub struct PreviewRequest {
     pub viewport_width: u32,
     pub viewport_height: u32,
     pub preview_override: Option<PreviewOverride>,
+    pub interactive_scrub: bool,
 }
 
 fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&PreviewOverride>) {
@@ -100,9 +201,25 @@ fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&
 }
 
 impl PreviewRequest {
+    /// Effective scale for this request: active scrubbing lowers the render resolution by 1–2
+    /// steps (Full -> Quarter, otherwise one step, never below 1/8) until the 60 ms debounce
+    /// sends the final full-quality request.
+    #[must_use]
+    pub fn effective_scale(&self) -> PreviewScale {
+        if !self.interactive_scrub {
+            return self.preview_scale;
+        }
+        match self.preview_scale {
+            PreviewScale::Full => PreviewScale::Quarter,
+            PreviewScale::Half => PreviewScale::Quarter,
+            PreviewScale::Quarter => PreviewScale::Eighth,
+            PreviewScale::Eighth => PreviewScale::Eighth,
+        }
+    }
+
     #[must_use]
     pub fn render_dimensions(&self) -> (u32, u32) {
-        self.preview_scale
+        self.effective_scale()
             .scaled(self.viewport_width, self.viewport_height)
     }
 
@@ -124,12 +241,13 @@ impl PreviewRequest {
     pub fn view_key(&self) -> [u8; 32] {
         let (width, height) = self.render_dimensions();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"kerframe-preview-view-v3");
+        hasher.update(b"kerframe-preview-view-v4");
         hasher.update(&self.snapshot.identity().to_le_bytes());
         hasher.update(&self.snapshot.revision().to_le_bytes());
         hasher.update(&width.to_le_bytes());
         hasher.update(&height.to_le_bytes());
-        hasher.update(&self.preview_scale.factor().to_bits().to_le_bytes());
+        hasher.update(&self.effective_scale().factor().to_bits().to_le_bytes());
+        hasher.update(&[u8::from(self.interactive_scrub)]);
         hash_preview_override(&mut hasher, self.preview_override.as_ref());
         *hasher.finalize().as_bytes()
     }
@@ -139,13 +257,14 @@ impl PreviewRequest {
         let (width, height) = self.render_dimensions();
         let playhead = self.render_playhead_us();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"kerframe-preview-v3");
+        hasher.update(b"kerframe-preview-v4");
         hasher.update(&self.snapshot.identity().to_le_bytes());
         hasher.update(&self.snapshot.revision().to_le_bytes());
         hasher.update(&playhead.to_le_bytes());
         hasher.update(&width.to_le_bytes());
         hasher.update(&height.to_le_bytes());
-        hasher.update(&self.preview_scale.factor().to_bits().to_le_bytes());
+        hasher.update(&self.effective_scale().factor().to_bits().to_le_bytes());
+        hasher.update(&[u8::from(self.interactive_scrub)]);
         hash_preview_override(&mut hasher, self.preview_override.as_ref());
         *hasher.finalize().as_bytes()
     }
@@ -161,32 +280,32 @@ impl PreviewRequest {
 
 /// Completed preview frame ready for `Primitive::prepare()`.
 #[derive(Clone, Debug)]
-pub struct PreviewFrame {
+pub struct PreviewFrame<I: PreviewImage = GpuPreviewImage> {
     pub pts_us: TimeUs,
     pub root_node_hash: [u8; 32],
     pub slot: usize,
-    pub image: Arc<RgbaFrame>,
+    pub image: I,
 }
 
-impl PreviewFrame {
+impl<I: PreviewImage> PreviewFrame<I> {
     #[must_use]
     pub fn dimensions(&self) -> (u32, u32) {
-        (self.image.width, self.image.height)
+        self.image.dimensions()
     }
 }
 
-struct QueuedFrame {
-    frame: Arc<PreviewFrame>,
+struct QueuedFrame<I: PreviewImage> {
+    frame: Arc<PreviewFrame<I>>,
     view_key: [u8; 32],
     epoch: u64,
 }
 
-struct SharedState {
+struct SharedState<I: PreviewImage> {
     latest_request: Option<PreviewRequest>,
     has_new_request: bool,
     wake_sequence: u64,
     closed: bool,
-    frames: VecDeque<QueuedFrame>,
+    frames: VecDeque<QueuedFrame<I>>,
     rendered: u64,
     last_error: Option<String>,
     current_view_key: Option<[u8; 32]>,
@@ -198,7 +317,7 @@ struct SharedState {
     error_hash: Option<[u8; 32]>,
 }
 
-impl SharedState {
+impl<I: PreviewImage> SharedState<I> {
     fn new() -> Self {
         Self {
             latest_request: None,
@@ -265,7 +384,7 @@ impl SharedState {
         }
     }
 
-    fn find_current(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame>> {
+    fn find_current(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame<I>>> {
         let view_key = self.current_view_key?;
         let epoch = self.current_epoch;
         self.frames
@@ -281,25 +400,116 @@ impl SharedState {
     }
 }
 
+/// UI-facing preview source abstraction implemented by the GPU preview renderer and by the
+/// headless/raster test scheduler.
+pub trait PreviewBackend: Send + Sync {
+    fn request(&self, request: PreviewRequest);
+    fn clear(&self);
+    fn frame_for_current(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame<GpuPreviewImage>>>;
+    fn current_view_key(&self) -> Option<[u8; 32]>;
+    fn is_current_complete(&self) -> bool;
+    fn current_error(&self) -> Option<String>;
+}
+
+impl PreviewBackend for PreviewRenderer<GpuPreviewImage> {
+    fn request(&self, request: PreviewRequest) {
+        PreviewRenderer::request(self, request);
+    }
+
+    fn clear(&self) {
+        PreviewRenderer::clear(self);
+    }
+
+    fn frame_for_current(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame<GpuPreviewImage>>> {
+        PreviewRenderer::frame_for_current(self, playhead_us)
+    }
+
+    fn current_view_key(&self) -> Option<[u8; 32]> {
+        PreviewRenderer::current_view_key(self)
+    }
+
+    fn is_current_complete(&self) -> bool {
+        PreviewRenderer::is_current_complete(self)
+    }
+
+    fn current_error(&self) -> Option<String> {
+        PreviewRenderer::current_error(self)
+    }
+}
+
 /// Runs a caller-supplied preview rendering closure on a worker thread, keeps only the
 /// newest queued request, cycles through [`PREVIEW_RING_SLOTS`] slots and publishes up to
-/// [`PREVIEW_QUEUE_DEPTH`] frames.
-pub struct PreviewRenderer {
-    shared: Arc<(Mutex<SharedState>, Condvar)>,
+/// [`PREVIEW_QUEUE_DEPTH`] CPU frames or [`PREVIEW_GPU_QUEUE_DEPTH`] GPU frames.
+type ActivityHook = Arc<dyn Fn(bool) + Send + Sync>;
+type ShutdownWake = Arc<dyn Fn() + Send + Sync>;
+
+/// Short wait while a slot without leases is only waiting for its GPU completion callback:
+/// DX12/Vulkan completion callbacks need the worker's non-blocking poll/submit cadence.
+const GPU_COMPLETION_WAIT_TIMEOUT: Duration = Duration::from_millis(2);
+/// Long wait is used only when every ring slot is still leased by the UI/queue.
+const LEASED_SLOT_WAIT_TIMEOUT: Duration = Duration::from_millis(20);
+
+fn slot_wait_timeout(mut active_refs: impl Iterator<Item = usize>) -> Duration {
+    let Some(first) = active_refs.next() else {
+        return GPU_COMPLETION_WAIT_TIMEOUT;
+    };
+    if first > 0 && active_refs.all(|active| active > 0) {
+        LEASED_SLOT_WAIT_TIMEOUT
+    } else {
+        GPU_COMPLETION_WAIT_TIMEOUT
+    }
+}
+
+/// Foreground-activity owner for the preview worker thread. Transitions call the hook at most
+/// once per state change and dropping the guard always releases foreground activity, including
+/// on early returns, worker panic unwinding, and shutdown.
+struct WorkerActivity<'a> {
+    hook: Option<&'a (dyn Fn(bool) + Send + Sync)>,
+    active: bool,
+}
+
+impl<'a> WorkerActivity<'a> {
+    fn new(hook: Option<&'a (dyn Fn(bool) + Send + Sync)>) -> Self {
+        Self {
+            hook,
+            active: false,
+        }
+    }
+
+    fn set(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            if let Some(hook) = self.hook {
+                hook(active);
+            }
+        }
+    }
+}
+
+impl Drop for WorkerActivity<'_> {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+pub struct PreviewRenderer<I: PreviewImage = GpuPreviewImage> {
+    shared: Arc<(Mutex<SharedState<I>>, Condvar)>,
     clock: Option<Arc<dyn MasterClock>>,
     vsync_interval: Duration,
     shutdown: Arc<AtomicBool>,
+    shutdown_wake: Option<ShutdownWake>,
+    activity: Option<ActivityHook>,
     worker: Option<JoinHandle<()>>,
 }
 
-struct WorkerGuard {
-    shared: Arc<(Mutex<SharedState>, Condvar)>,
+struct WorkerGuard<I: PreviewImage> {
+    shared: Arc<(Mutex<SharedState<I>>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     panic_message: Option<String>,
 }
 
-impl WorkerGuard {
-    fn new(shared: Arc<(Mutex<SharedState>, Condvar)>, shutdown: Arc<AtomicBool>) -> Self {
+impl<I: PreviewImage> WorkerGuard<I> {
+    fn new(shared: Arc<(Mutex<SharedState<I>>, Condvar)>, shutdown: Arc<AtomicBool>) -> Self {
         Self {
             shared,
             shutdown,
@@ -312,7 +522,7 @@ impl WorkerGuard {
     }
 }
 
-impl Drop for WorkerGuard {
+impl<I: PreviewImage> Drop for WorkerGuard<I> {
     fn drop(&mut self) {
         let (lock, ready) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -347,22 +557,41 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-impl PreviewRenderer {
+impl<I: PreviewImage> PreviewRenderer<I> {
     /// Spawns a preview worker using the paused latest-wins mode without a master clock.
     pub fn spawn<F>(render: F) -> Result<Self, RenderError>
     where
-        F: FnMut(&PreviewRequest) -> Result<RgbaFrame, RenderError> + Send + 'static,
+        F: FnMut(&PreviewRequest) -> Result<I, RenderError> + Send + 'static,
     {
         Self::spawn_with_config(render, PreviewRendererConfig::default())
     }
 
     /// Spawns a preview worker with an optional master clock and vsync interval.
     pub fn spawn_with_config<F>(
-        mut render: F,
+        render: F,
         config: PreviewRendererConfig,
     ) -> Result<Self, RenderError>
     where
-        F: FnMut(&PreviewRequest) -> Result<RgbaFrame, RenderError> + Send + 'static,
+        F: FnMut(&PreviewRequest) -> Result<I, RenderError> + Send + 'static,
+    {
+        Self::spawn_with_config_and_shutdown(
+            render,
+            config,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            None,
+        )
+    }
+
+    fn spawn_with_config_and_shutdown<F>(
+        mut render: F,
+        config: PreviewRendererConfig,
+        shutdown: Arc<AtomicBool>,
+        activity: Option<ActivityHook>,
+        shutdown_wake: Option<ShutdownWake>,
+    ) -> Result<Self, RenderError>
+    where
+        F: FnMut(&PreviewRequest) -> Result<I, RenderError> + Send + 'static,
     {
         let vsync_interval = if config.vsync_interval.is_zero() {
             DEFAULT_VSYNC_INTERVAL
@@ -370,11 +599,11 @@ impl PreviewRenderer {
             config.vsync_interval
         };
         let shared = Arc::new((Mutex::new(SharedState::new()), Condvar::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shared = Arc::clone(&shared);
         let worker_shutdown = Arc::clone(&shutdown);
         let clock = config.clock;
         let worker_clock = clock.clone();
+        let worker_activity = activity.clone();
         let worker = thread::Builder::new()
             .name("kerframe-preview".to_owned())
             .spawn(move || {
@@ -387,8 +616,12 @@ impl PreviewRenderer {
                         worker_clock.as_deref(),
                         vsync_interval,
                         &worker_shutdown,
+                        worker_activity.as_deref(),
                     );
                 }));
+                if let Some(activity) = worker_activity.as_deref() {
+                    activity(false);
+                }
                 if let Err(payload) = outcome {
                     guard.set_panic(panic_message(payload.as_ref()));
                     drop(guard);
@@ -400,39 +633,10 @@ impl PreviewRenderer {
             clock,
             vsync_interval,
             shutdown,
+            shutdown_wake,
+            activity,
             worker: Some(worker),
         })
-    }
-
-    /// Spawns the real GPU preview worker backed by the shared [`GpuContext`] compositor and
-    /// a persistent [`MediaEngine`] owned by the worker thread.
-    pub fn spawn_gpu(
-        gpu: Arc<GpuContext>,
-        project_dir: Option<PathBuf>,
-        config: PreviewRendererConfig,
-    ) -> Result<Self, RenderError> {
-        let mut engine: Option<MediaEngine> = None;
-        Self::spawn_with_config(
-            move |request: &PreviewRequest| {
-                let engine = engine.get_or_insert_with(|| {
-                    let engine = MediaEngine::new();
-                    match project_dir.as_ref() {
-                        Some(dir) => engine.with_project_dir(dir.clone()),
-                        None => engine,
-                    }
-                });
-                let (width, height) = request.render_dimensions();
-                gpu.render_rgba8_with_override(
-                    request.snapshot.project(),
-                    request.playhead_us,
-                    engine,
-                    width,
-                    height,
-                    request.preview_override.as_ref(),
-                )
-            },
-            config,
-        )
     }
 
     #[must_use]
@@ -506,7 +710,7 @@ impl PreviewRenderer {
     /// Returns the latest ready frame of the current epoch with `pts_us <= playhead_us`.
     /// Frames from an older epoch or with a future PTS are never returned.
     #[must_use]
-    pub fn frame_for(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame>> {
+    pub fn frame_for(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame<I>>> {
         let (lock, _) = &*self.shared;
         let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
         state.find_current(playhead_us)
@@ -515,7 +719,7 @@ impl PreviewRenderer {
     /// Returns the nearest ready frame with `pts_us <= playhead_us` that belongs to the
     /// current view/epoch. Stale frames from before a seek or scale change are never returned.
     #[must_use]
-    pub fn frame_for_current(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame>> {
+    pub fn frame_for_current(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame<I>>> {
         self.frame_for(playhead_us)
     }
 
@@ -568,7 +772,7 @@ impl PreviewRenderer {
 
     /// Blocks until at least `count` frames have been rendered, the worker closes, or
     /// `timeout` expires.
-    pub fn wait_rendered(&self, count: u64, timeout: Duration) -> Option<Arc<PreviewFrame>> {
+    pub fn wait_rendered(&self, count: u64, timeout: Duration) -> Option<Arc<PreviewFrame<I>>> {
         let deadline = Instant::now().checked_add(timeout)?;
         let (lock, ready) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -591,7 +795,7 @@ impl PreviewRenderer {
         &self,
         request: &PreviewRequest,
         timeout: Duration,
-    ) -> Option<Arc<PreviewFrame>> {
+    ) -> Option<Arc<PreviewFrame<I>>> {
         let deadline = Instant::now().checked_add(timeout)?;
         let view_key = request.view_key();
         let hash = request.root_node_hash();
@@ -637,9 +841,183 @@ impl PreviewRenderer {
     }
 }
 
-impl Drop for PreviewRenderer {
+/// GPU preview worker state owned exclusively by the preview worker thread.
+struct GpuSlot {
+    shared: Arc<SlotShared>,
+    view: Option<wgpu::TextureView>,
+    width: u32,
+    height: u32,
+    render_ticket: u64,
+}
+
+struct GpuPreviewWorker {
+    gpu: Arc<GpuContext>,
+    project_dir: Option<PathBuf>,
+    engine: Option<MediaEngine>,
+    slots: Vec<GpuSlot>,
+    next_frame_id: u64,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl GpuPreviewWorker {
+    fn new(gpu: Arc<GpuContext>, project_dir: Option<PathBuf>, shutdown: Arc<AtomicBool>) -> Self {
+        let tracker = gpu.present_tracker();
+        let slots = (0..PREVIEW_RING_SLOTS)
+            .map(|_| GpuSlot {
+                shared: SlotShared::new(tracker.clone()),
+                view: None,
+                width: 0,
+                height: 0,
+                render_ticket: 0,
+            })
+            .collect();
+        Self {
+            gpu,
+            project_dir,
+            engine: None,
+            slots,
+            next_frame_id: 1,
+            shutdown,
+        }
+    }
+
+    fn acquire_slot(&mut self, width: u32, height: u32) -> Result<usize, RenderError> {
+        let tracker = self.gpu.present_tracker();
+        loop {
+            // Sample the wake generation before the liveness checks and scan so a lease drop,
+            // completion callback, or shutdown wake between the predicate and wait cannot be
+            // missed.
+            let observed = tracker.change_sequence();
+            if self.shutdown.load(Ordering::Acquire) {
+                return Err(RenderError::Validation(
+                    "preview worker shutting down".to_owned(),
+                ));
+            }
+            if self.gpu.is_lost() {
+                return Err(RenderError::DeviceLost(
+                    "UI GPU device lost while waiting for a preview slot".to_owned(),
+                ));
+            }
+            // One non-blocking poll per iteration lets queue completion callbacks run before
+            // checking every slot without polling once per slot.
+            tracker.poll();
+            let free = self
+                .slots
+                .iter()
+                .position(|slot| slot.shared.is_free(slot.render_ticket));
+            if let Some(index) = free {
+                let slot = &mut self.slots[index];
+                if slot.view.is_none() || slot.width != width || slot.height != height {
+                    // The worker is the only lease creator and a free slot has no active
+                    // leases, so it stays free while its texture is recreated.
+                    let texture = self.gpu.device().create_texture(&wgpu::TextureDescriptor {
+                        label: Some("kerframe-preview-slot"),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                        usage: {
+                            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                                | wgpu::TextureUsages::TEXTURE_BINDING;
+                            #[cfg(test)]
+                            let usage = usage | wgpu::TextureUsages::COPY_SRC;
+                            usage
+                        },
+                        view_formats: &[],
+                    });
+                    slot.view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+                    slot.width = width;
+                    slot.height = height;
+                }
+                return Ok(index);
+            }
+            let timeout =
+                slot_wait_timeout(self.slots.iter().map(|slot| slot.shared.active_refs()));
+            tracker.wait_for_change(observed, timeout);
+        }
+    }
+
+    fn render(&mut self, request: &PreviewRequest) -> Result<GpuPreviewImage, RenderError> {
+        let (width, height) = request.render_dimensions();
+        let slot_index = self.acquire_slot(width, height)?;
+        let engine = self.engine.get_or_insert_with(|| {
+            let engine = MediaEngine::new();
+            match self.project_dir.as_ref() {
+                Some(dir) => engine.with_project_dir(dir.clone()),
+                None => engine,
+            }
+        });
+        let view = self.slots[slot_index]
+            .view
+            .as_ref()
+            .ok_or_else(|| RenderError::Validation("preview slot has no view".to_owned()))?
+            .clone();
+        let (ticket, _timings) = self.gpu.render_preview_to_view(
+            request.snapshot.project(),
+            request.playhead_us,
+            engine,
+            width,
+            height,
+            request.preview_override.as_ref(),
+            &view,
+        )?;
+        self.slots[slot_index].render_ticket = ticket;
+        let lease = PreviewSlotLease::new(Arc::clone(&self.slots[slot_index].shared));
+        let frame_id = self.next_frame_id;
+        self.next_frame_id = self.next_frame_id.wrapping_add(1);
+        Ok(GpuPreviewImage {
+            texture_view: view,
+            width,
+            height,
+            slot: slot_index,
+            frame_id,
+            lease: Some(lease),
+        })
+    }
+}
+
+impl PreviewRenderer<GpuPreviewImage> {
+    /// Spawns the real GPU preview worker backed by the shared [`GpuContext`] compositor and
+    /// a persistent [`MediaEngine`] owned by the worker thread. Frames are written directly into
+    /// the [`PREVIEW_RING_SLOTS`]-slot ring's `Rgba8UnormSrgb` (premultiplied linear encoded on
+    /// store) textures and exposed as ordinary `wgpu::TextureView`s.
+    pub fn spawn_gpu(
+        gpu: Arc<GpuContext>,
+        project_dir: Option<PathBuf>,
+        config: PreviewRendererConfig,
+    ) -> Result<Self, RenderError> {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut worker =
+            GpuPreviewWorker::new(Arc::clone(&gpu), project_dir, Arc::clone(&shutdown));
+        let activity_gpu = Arc::clone(&gpu);
+        let activity: ActivityHook = Arc::new(move |active| {
+            activity_gpu.set_preview_activity(active);
+        });
+        let wake_gpu = Arc::clone(&gpu);
+        let shutdown_wake: ShutdownWake = Arc::new(move || {
+            wake_gpu.present_tracker().notify();
+        });
+        PreviewRenderer::<GpuPreviewImage>::spawn_with_config_and_shutdown(
+            move |request: &PreviewRequest| worker.render(request),
+            config,
+            shutdown,
+            Some(activity),
+            Some(shutdown_wake),
+        )
+    }
+}
+
+impl<I: PreviewImage> Drop for PreviewRenderer<I> {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        if let Some(wake) = &self.shutdown_wake {
+            wake();
+        }
         {
             let (lock, ready) = &*self.shared;
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -649,13 +1027,16 @@ impl Drop for PreviewRenderer {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        if let Some(activity) = &self.activity {
+            activity(false);
+        }
         // Keep the clock handle alive until the worker has joined.
         drop(self.clock.take());
     }
 }
 
-fn wait_worker(
-    shared: &(Mutex<SharedState>, Condvar),
+fn wait_worker<I: PreviewImage>(
+    shared: &(Mutex<SharedState<I>>, Condvar),
     shutdown: &AtomicBool,
     timeout: Option<Duration>,
     observed_wake: &mut u64,
@@ -708,7 +1089,9 @@ struct ActiveRequest {
     epoch: u64,
 }
 
-fn active_request(shared: &(Mutex<SharedState>, Condvar)) -> Option<ActiveRequest> {
+fn active_request<I: PreviewImage>(
+    shared: &(Mutex<SharedState<I>>, Condvar),
+) -> Option<ActiveRequest> {
     let (lock, _) = shared;
     let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
     if state.closed {
@@ -732,9 +1115,9 @@ enum RenderOutcome {
     Stale,
 }
 
-fn render_and_publish<F>(
+fn render_and_publish<I, F>(
     render: &mut F,
-    shared: &(Mutex<SharedState>, Condvar),
+    shared: &(Mutex<SharedState<I>>, Condvar),
     shutdown: &AtomicBool,
     request: PreviewRequest,
     view_key: [u8; 32],
@@ -743,7 +1126,8 @@ fn render_and_publish<F>(
     next_slot: &mut usize,
 ) -> RenderOutcome
 where
-    F: FnMut(&PreviewRequest) -> Result<RgbaFrame, RenderError>,
+    I: PreviewImage,
+    F: FnMut(&PreviewRequest) -> Result<I, RenderError>,
 {
     {
         let state = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -762,11 +1146,13 @@ where
     let outcome = render(&request);
     match outcome {
         Ok(image) => {
+            let preferred = image.preferred_slot();
+            let slot = preferred.unwrap_or(*next_slot);
             let frame = Arc::new(PreviewFrame {
                 pts_us: request.playhead_us,
                 root_node_hash: hash,
-                slot: *next_slot,
-                image: Arc::new(image),
+                slot,
+                image,
             });
             let (lock, ready) = shared;
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -777,7 +1163,9 @@ where
             {
                 return RenderOutcome::Stale;
             }
-            if state.frames.len() >= PREVIEW_QUEUE_DEPTH {
+            // Evict an older completed frame only after this render really publishes;
+            // errors and stale results keep the previously ready frames intact.
+            while state.frames.len() >= I::MAX_QUEUED_FRAMES {
                 state.frames.pop_front();
             }
             state.frames.push_back(QueuedFrame {
@@ -791,7 +1179,9 @@ where
             state.completed_hash = Some(hash);
             state.error_epoch = 0;
             state.error_hash = None;
-            *next_slot = (*next_slot + 1) % PREVIEW_RING_SLOTS;
+            if preferred.is_none() {
+                *next_slot = (*next_slot + 1) % PREVIEW_RING_SLOTS;
+            }
             ready.notify_all();
             RenderOutcome::Published
         }
@@ -818,14 +1208,16 @@ where
     }
 }
 
-fn run_worker<F>(
+fn run_worker<I, F>(
     render: &mut F,
-    shared: &Arc<(Mutex<SharedState>, Condvar)>,
+    shared: &Arc<(Mutex<SharedState<I>>, Condvar)>,
     clock: Option<&dyn MasterClock>,
     vsync_interval: Duration,
     shutdown: &AtomicBool,
+    activity: Option<&(dyn Fn(bool) + Send + Sync)>,
 ) where
-    F: FnMut(&PreviewRequest) -> Result<RgbaFrame, RenderError>,
+    I: PreviewImage,
+    F: FnMut(&PreviewRequest) -> Result<I, RenderError>,
 {
     let vsync_us =
         TimeUs::try_from(vsync_interval.as_nanos().div_ceil(1_000)).unwrap_or(TimeUs::MAX / 2);
@@ -833,6 +1225,7 @@ fn run_worker<F>(
     let mut next_slot = 0usize;
     let mut last_clock_playhead: Option<TimeUs> = None;
     let mut observed_wake = 0u64;
+    let mut activity_state = WorkerActivity::new(activity);
 
     while !shutdown.load(Ordering::Acquire) {
         let cycle = Instant::now();
@@ -840,9 +1233,11 @@ fn run_worker<F>(
         let sample = clock.and_then(MasterClock::snapshot).filter(|s| s.playing);
         let Some(mut active) = active else {
             last_clock_playhead = None;
+            activity_state.set(false);
             wait_worker(shared, shutdown, None, &mut observed_wake);
             continue;
         };
+        activity_state.set(true);
         let playing_at = sample.map(|s| s.playhead_us.max(0));
         let playhead = playing_at.unwrap_or(active.request.playhead_us);
         let current = active.request.with_playhead(playhead);
@@ -876,6 +1271,9 @@ fn run_worker<F>(
         if result == RenderOutcome::Stale {
             continue;
         }
+        if result == RenderOutcome::Failed {
+            activity_state.set(false);
+        }
         if playing_at.is_some() && result != RenderOutcome::Failed {
             // Use the same clock sample for both frames even if rendering N took a full vsync.
             let ahead = active
@@ -883,9 +1281,16 @@ fn run_worker<F>(
                 .with_playhead(playhead.saturating_add(vsync_us));
             let ahead = ahead.with_playhead(ahead.render_playhead_us());
             let ahead_hash = ahead.root_node_hash();
-            if ahead_hash != hash && submit(ahead, ahead_hash) == RenderOutcome::Stale {
-                continue;
+            if ahead_hash != hash {
+                match submit(ahead, ahead_hash) {
+                    RenderOutcome::Stale => continue,
+                    RenderOutcome::Failed => activity_state.set(false),
+                    RenderOutcome::Cached | RenderOutcome::Published => {}
+                }
             }
+        }
+        if playing_at.is_none() {
+            activity_state.set(false);
         }
         drop(active);
         let timeout = playing_at.map(|_| vsync_interval.saturating_sub(cycle.elapsed()));
@@ -901,14 +1306,16 @@ mod tests {
     use std::time::Duration;
 
     use kerframe_core::{
-        CanvasSettings, Clip, ClipId, Project, ProjectSnapshot, Rational, TextClipData, Track,
-        TrackId, TrackKind,
+        Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, Clip, ClipId, ColorMetadata,
+        PixelFormat, Project, ProjectSnapshot, Rational, TextClipData, Track, TrackId, TrackKind,
     };
+    use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError, VideoFrame};
 
     use super::{
-        ClockSample, MasterClock, PREVIEW_QUEUE_DEPTH, PREVIEW_RING_SLOTS, PreviewRenderer,
-        PreviewRendererConfig, PreviewRequest, PreviewScale,
+        ClockSample, MasterClock, PREVIEW_GPU_QUEUE_DEPTH, PREVIEW_QUEUE_DEPTH, PREVIEW_RING_SLOTS,
+        PreviewImage, PreviewRenderer, PreviewRendererConfig, PreviewRequest, PreviewScale,
     };
+    use crate::color::{linear_to_srgb, srgb_to_linear};
     use crate::{GpuContext, PreviewOverride, RenderError, RgbaFrame};
 
     fn project_with_canvas(width: u32, height: u32) -> Project {
@@ -935,6 +1342,7 @@ mod tests {
             viewport_width: 16,
             viewport_height: 16,
             preview_override: None,
+            interactive_scrub: false,
         }
     }
 
@@ -945,6 +1353,129 @@ mod tests {
             height,
             data: vec![0; (width * height * 4) as usize],
         })
+    }
+
+    struct StaticFrameProvider {
+        frame: VideoFrame,
+    }
+
+    impl FrameProvider for StaticFrameProvider {
+        fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+            Ok(FrameSet::single(self.frame.clone()))
+        }
+    }
+
+    fn rgba_media_project(
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> (Project, StaticFrameProvider) {
+        let asset = kerframe_core::online_asset(Asset::new(
+            AssetId::from("rgba"),
+            AssetKind::Image,
+            "rgba.raw",
+            "",
+            AssetMetadata {
+                width,
+                height,
+                duration_us: 0,
+                pixel_format: PixelFormat::Rgba,
+                ..AssetMetadata::default()
+            },
+        ));
+        let mut project = Project::new(CanvasSettings {
+            width,
+            height,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        project.assets.insert(asset.id.clone(), Arc::new(asset));
+        let mut track = Track::new(TrackId::from("v1"), TrackKind::Video, "Video");
+        track.clips.push(Arc::new(Clip::new_media(
+            ClipId::from("clip"),
+            AssetId::from("rgba"),
+            0,
+            0,
+            1_000_000,
+        )));
+        project.push_track(track);
+        let frame = VideoFrame::rgba8(width, height, pixels, ColorMetadata::default(), 0);
+        (project, StaticFrameProvider { frame })
+    }
+
+    fn expected_premultiplied_srgb_from_straight(pixel: &[u8]) -> [u8; 4] {
+        let alpha = f32::from(pixel[3]) / 255.0;
+        let encode = |channel: u8| {
+            let linear = srgb_to_linear(f32::from(channel) / 255.0) * alpha;
+            ((linear_to_srgb(linear).clamp(0.0, 1.0) * 255.0) + 0.5).floor() as u8
+        };
+        [
+            encode(pixel[0]),
+            encode(pixel[1]),
+            encode(pixel[2]),
+            pixel[3],
+        ]
+    }
+
+    fn readback_view(
+        gpu: &GpuContext,
+        view: &wgpu::TextureView,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let texture = view.texture();
+        let width = texture.width();
+        let height = texture.height();
+        let row_bytes = width as usize * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let padded = row_bytes.div_ceil(align) * align;
+        let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview-test-readback"),
+            size: (padded * height as usize) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("preview-test-readback-encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded as u32),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = gpu.queue().submit(Some(encoder.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        gpu.device().poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(10)),
+        })?;
+        rx.recv_timeout(Duration::from_secs(10))??;
+        let mapped = buffer.slice(..).get_mapped_range();
+        let mut out = Vec::with_capacity(row_bytes * height as usize);
+        for row in 0..height as usize {
+            let start = row * padded;
+            out.extend_from_slice(&mapped[start..start + row_bytes]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        Ok(out)
     }
 
     #[test]
@@ -984,6 +1515,8 @@ mod tests {
         let Ok(gpu) = GpuContext::new() else {
             return Ok(());
         };
+        let gpu = Arc::new(gpu);
+        let readback_gpu = Arc::clone(&gpu);
         let mut project = project_with_canvas(64, 36);
         let mut track = Track::new(TrackId::from("text"), TrackKind::OverlayText, "Text");
         track.clips.push(Arc::new(Clip::new_text(
@@ -995,7 +1528,7 @@ mod tests {
         project.timeline.tracks.push(Arc::new(track));
         let snapshot = Arc::new(ProjectSnapshot::new(1, project));
         let renderer = PreviewRenderer::spawn_gpu(
-            Arc::new(gpu),
+            gpu,
             None,
             PreviewRendererConfig {
                 clock: None,
@@ -1009,15 +1542,16 @@ mod tests {
             viewport_width: 64,
             viewport_height: 36,
             preview_override: None,
+            interactive_scrub: false,
         };
         renderer.request(base.clone());
         let base_frame = renderer
             .wait_for_request(&base, Duration::from_secs(5))
             .ok_or("base GPU preview frame")?;
+        let base_pixels = readback_view(&readback_gpu, &base_frame.image.texture_view)?;
+        assert_eq!(base_pixels.len(), 64 * 36 * 4);
         assert!(
-            base_frame
-                .image
-                .data
+            base_pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -1039,10 +1573,9 @@ mod tests {
             .wait_for_request(&moved, Duration::from_secs(5))
             .ok_or("overridden GPU preview frame")?;
         assert_ne!(moved_frame.root_node_hash, base_frame.root_node_hash);
+        let moved_pixels = readback_view(&readback_gpu, &moved_frame.image.texture_view)?;
         assert!(
-            moved_frame
-                .image
-                .data
+            moved_pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -1181,8 +1714,45 @@ mod tests {
         assert_eq!(PreviewScale::Half.scaled(1920, 1080), (960, 540));
         assert_eq!(PreviewScale::Quarter.scaled(1, 1), (1, 1));
         assert_eq!(PreviewScale::Eighth.scaled(1920, 1080), (240, 135));
-        assert_eq!(PREVIEW_RING_SLOTS, 3);
+        assert_eq!(PreviewScale::Full.scaled(16, 9), (16, 9));
+        assert_eq!(PreviewScale::Quarter.scaled(16, 9), (4, 2));
+        assert_eq!(PreviewScale::Eighth.scaled(16, 9), (2, 1));
+        assert_eq!(PREVIEW_RING_SLOTS, 4);
         assert_eq!(PREVIEW_QUEUE_DEPTH, 3);
+        assert_eq!(PREVIEW_GPU_QUEUE_DEPTH, 2);
+    }
+
+    #[test]
+    fn interactive_scrub_downscales_effective_scale_dims_and_hashes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = snapshot(project_with_canvas(16, 16));
+        let base = request(&project, 0, PreviewScale::Full);
+        let mut scrub = base.clone();
+        scrub.interactive_scrub = true;
+        assert_eq!(base.effective_scale(), PreviewScale::Full);
+        assert_eq!(scrub.effective_scale(), PreviewScale::Quarter);
+        assert_eq!(base.render_dimensions(), (16, 16));
+        assert_eq!(scrub.render_dimensions(), (4, 4));
+        assert_ne!(base.view_key(), scrub.view_key());
+        assert_ne!(base.root_node_hash(), scrub.root_node_hash());
+        assert_eq!(
+            scrub.root_node_hash(),
+            scrub.with_playhead(0).root_node_hash()
+        );
+        for (scale, effective, dims) in [
+            (PreviewScale::Half, PreviewScale::Quarter, (4, 4)),
+            (PreviewScale::Quarter, PreviewScale::Eighth, (2, 2)),
+            (PreviewScale::Eighth, PreviewScale::Eighth, (2, 2)),
+        ] {
+            let mut req = request(&project, 0, scale);
+            req.interactive_scrub = true;
+            assert_eq!(req.effective_scale(), effective);
+            assert_eq!(req.render_dimensions(), dims);
+            let non_scrub = request(&project, 0, scale);
+            assert_eq!(non_scrub.render_dimensions(), scale.scaled(16, 16));
+            assert_ne!(req.view_key(), non_scrub.view_key());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1203,7 +1773,7 @@ mod tests {
             seen.insert(frame.slot);
         }
         assert_eq!(seen, std::collections::BTreeSet::from([0, 1, 2]));
-        assert_eq!(PREVIEW_RING_SLOTS, 3);
+        assert_eq!(PREVIEW_RING_SLOTS, 4);
         assert!(renderer.frame_for(100_000).is_some());
         Ok(())
     }
@@ -1869,12 +2439,317 @@ mod tests {
     }
 
     #[test]
+    fn gpu_preview_ring_reuses_slots_only_after_lease_release_and_resizes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(gpu) = GpuContext::new() else {
+            return Ok(());
+        };
+        let gpu = Arc::new(gpu);
+        let mut project = project_with_canvas(32, 18);
+        project.canvas.fps = Rational::new(30, 1);
+        let project = snapshot(project);
+        let renderer = PreviewRenderer::spawn_gpu(
+            Arc::clone(&gpu),
+            None,
+            PreviewRendererConfig {
+                clock: None,
+                vsync_interval: Duration::from_millis(16),
+            },
+        )?;
+        let mut frames = Vec::new();
+        let mut seen_slots = std::collections::BTreeSet::new();
+        for playhead_us in [0_i64, 40_000, 80_000, 120_000] {
+            let req = request(&project, playhead_us, PreviewScale::Full);
+            renderer.request(req.clone());
+            let frame = renderer
+                .wait_for_request(&req, Duration::from_secs(5))
+                .ok_or("ring slot frame")?;
+            seen_slots.insert(frame.slot);
+            frames.push(frame);
+        }
+        assert_eq!(seen_slots.len(), PREVIEW_RING_SLOTS);
+        let first_slot = frames[0].slot;
+        let first_before = readback_view(&gpu, &frames[0].image.texture_view)?;
+
+        let fifth_request = request(&project, 160_000, PreviewScale::Full);
+        renderer.request(fifth_request.clone());
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            renderer.rendered_count(),
+            4,
+            "worker must wait for a lease release instead of overwriting a leased slot"
+        );
+        assert_eq!(
+            readback_view(&gpu, &frames[0].image.texture_view)?,
+            first_before,
+            "held slot contents must not be overwritten"
+        );
+
+        let released = frames.remove(0);
+        assert_eq!(released.slot, first_slot);
+        drop(released);
+        let fifth = renderer
+            .wait_for_request(&fifth_request, Duration::from_secs(5))
+            .ok_or("worker did not reclaim released slot")?;
+        assert_eq!(fifth.slot, first_slot);
+        assert_eq!(fifth.dimensions(), (16, 16));
+        assert_eq!(fifth.root_node_hash, fifth_request.root_node_hash());
+
+        drop(fifth);
+        drop(frames);
+        let half_request = request(&project, 0, PreviewScale::Half);
+        renderer.request(half_request.clone());
+        let half = renderer
+            .wait_for_request(&half_request, Duration::from_secs(5))
+            .ok_or("resized preview frame")?;
+        assert_eq!(half.dimensions(), (8, 8));
+        let half_pixels = readback_view(&gpu, &half.image.texture_view)?;
+        assert_eq!(half_pixels.len(), 8 * 8 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_preview_slot_stays_reserved_while_ui_bind_group_lease_is_held()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(gpu) = GpuContext::new() else {
+            return Ok(());
+        };
+        let gpu = Arc::new(gpu);
+        let mut project = project_with_canvas(16, 16);
+        project.canvas.fps = Rational::new(30, 1);
+        let project = snapshot(project);
+        let renderer = PreviewRenderer::spawn_gpu(
+            Arc::clone(&gpu),
+            None,
+            PreviewRendererConfig {
+                clock: None,
+                vsync_interval: Duration::from_millis(16),
+            },
+        )?;
+        let req0 = request(&project, 0, PreviewScale::Full);
+        renderer.request(req0.clone());
+        let frame0 = renderer
+            .wait_for_request(&req0, Duration::from_secs(5))
+            .ok_or("frame 0")?;
+        let slot0 = frame0.slot;
+        let bind_group_lease = frame0
+            .image
+            .lease()
+            .ok_or("frame 0 must own a slot lease")?;
+        let req1 = request(&project, 40_000, PreviewScale::Full);
+        renderer.request(req1.clone());
+        let frame1 = renderer
+            .wait_for_request(&req1, Duration::from_secs(5))
+            .ok_or("frame 1")?;
+        let req2 = request(&project, 80_000, PreviewScale::Full);
+        renderer.request(req2.clone());
+        let frame2 = renderer
+            .wait_for_request(&req2, Duration::from_secs(5))
+            .ok_or("frame 2")?;
+        let req3 = request(&project, 120_000, PreviewScale::Full);
+        renderer.request(req3.clone());
+        let frame3 = renderer
+            .wait_for_request(&req3, Duration::from_secs(5))
+            .ok_or("frame 3")?;
+        // Drop the frame objects but keep the UI bind-group lease for slot 0 alive.
+        drop(frame0);
+        let req4 = request(&project, 160_000, PreviewScale::Full);
+        renderer.request(req4.clone());
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            renderer.rendered_count(),
+            4,
+            "a bind group holding a slot lease must keep that slot reserved"
+        );
+        drop(bind_group_lease);
+        let frame4 = renderer
+            .wait_for_request(&req4, Duration::from_secs(5))
+            .ok_or("frame 4 after bind-group lease release")?;
+        assert_eq!(frame4.slot, slot0);
+        drop(frame1);
+        drop(frame2);
+        drop(frame3);
+        drop(frame4);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_preview_progresses_during_playback_while_ui_holds_one_slot_and_present_epoch_is_pending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(gpu) = GpuContext::new() else {
+            return Ok(());
+        };
+        let gpu = Arc::new(gpu);
+        let mut project = project_with_canvas(16, 16);
+        project.canvas.fps = Rational::new(30, 1);
+        let project = snapshot(project);
+        let clock = Arc::new(TestClock::new(0, true));
+        let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
+        let renderer = PreviewRenderer::spawn_gpu(
+            Arc::clone(&gpu),
+            None,
+            PreviewRendererConfig {
+                clock: Some(clock_trait),
+                vsync_interval: Duration::from_millis(5),
+            },
+        )?;
+        let initial = request(&project, 0, PreviewScale::Full);
+        renderer.request(initial.clone());
+        let initial_frame = renderer
+            .wait_for_request(&initial, Duration::from_secs(5))
+            .ok_or("initial GPU playback frame")?;
+        let held_lease = initial_frame
+            .image
+            .lease()
+            .ok_or("GPU preview frame must carry a slot lease")?;
+        // Simulate the UI bind group holding the slot while a present is emitted through the
+        // post-present hook.
+        held_lease.mark_used_upcoming();
+        let _ = gpu.queue().submit(std::iter::empty());
+        gpu.record_presented();
+        drop(initial_frame);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut time_us = 0_i64;
+        let mut reached = 0_i64;
+        while reached < 500_000 {
+            time_us += 33_333;
+            clock.set(time_us, true);
+            renderer.wake();
+            if let Some(frame) = renderer.frame_for_current(time_us) {
+                reached = reached.max(frame.pts_us);
+            }
+            if reached >= 500_000 {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "GPU playback stalled with held slot lease (rendered={}, reached={reached})",
+                    renderer.rendered_count()
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            renderer.rendered_count() >= 4,
+            "worker must keep cycling through free slots"
+        );
+        // Release the held UI lease; the slot's present epoch completed, so it is reusable.
+        drop(held_lease);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_preview_texture_matches_reference_render_colors_on_metal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(gpu) = GpuContext::new() else {
+            return Ok(());
+        };
+        let gpu = Arc::new(gpu);
+        let mut project = project_with_canvas(64, 36);
+        let mut track = Track::new(TrackId::from("text"), TrackKind::OverlayText, "Text");
+        track.clips.push(Arc::new(Clip::new_text(
+            ClipId::from("title"),
+            TextClipData::plain("preview"),
+            0,
+            1_000_000,
+        )));
+        project.timeline.tracks.push(Arc::new(track));
+        let snapshot = snapshot(project);
+        let renderer = PreviewRenderer::spawn_gpu(
+            Arc::clone(&gpu),
+            None,
+            PreviewRendererConfig {
+                clock: None,
+                vsync_interval: Duration::from_millis(16),
+            },
+        )?;
+        let base = PreviewRequest {
+            snapshot: Arc::clone(&snapshot),
+            playhead_us: 0,
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+            interactive_scrub: false,
+        };
+        renderer.request(base.clone());
+        let frame = renderer
+            .wait_for_request(&base, Duration::from_secs(5))
+            .ok_or("GPU preview frame for color comparison")?;
+        let preview = readback_view(&gpu, &frame.image.texture_view)?;
+        let mut engine = kerframe_media::MediaEngine::new();
+        let reference = gpu.render_rgba8_with_override(
+            snapshot.project(),
+            base.render_playhead_us(),
+            &mut engine,
+            64,
+            36,
+            None,
+        )?;
+        assert_eq!(preview.len(), reference.data.len());
+        let mut max_diff = 0_i32;
+        let mut opaque_pixels = 0_usize;
+        for (preview_pixel, reference_pixel) in preview
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(reference.data.as_chunks::<4>().0)
+        {
+            if preview_pixel[3] == 255 {
+                opaque_pixels += 1;
+            }
+            for channel in 0..4 {
+                let diff = i32::from(preview_pixel[channel]) - i32::from(reference_pixel[channel]);
+                max_diff = max_diff.max(diff.abs());
+            }
+        }
+        assert!(
+            opaque_pixels > 0,
+            "text placeholder must produce opaque pixels"
+        );
+        assert!(
+            max_diff <= 1,
+            "GPU preview texture must match reference RGBA8 render within 1 LSB, max diff {max_diff}"
+        );
+
+        // Also compare a transparent override view against the reference override render.
+        let moved = PreviewRequest {
+            snapshot: Arc::clone(&snapshot),
+            preview_override: Some(PreviewOverride {
+                clip_id: ClipId::from("title"),
+                source_start: 0,
+                target_track_id: TrackId::from("text"),
+                timeline_start: 2_000_000,
+            }),
+            ..base
+        };
+        renderer.request(moved.clone());
+        let moved_frame = renderer
+            .wait_for_request(&moved, Duration::from_secs(5))
+            .ok_or("overridden GPU preview frame for color comparison")?;
+        let moved_preview = readback_view(&gpu, &moved_frame.image.texture_view)?;
+        let moved_reference = gpu.render_rgba8_with_override(
+            snapshot.project(),
+            moved.render_playhead_us(),
+            &mut engine,
+            64,
+            36,
+            moved.preview_override.as_ref(),
+        )?;
+        assert_eq!(moved_preview, moved_reference.data);
+        Ok(())
+    }
+
+    #[test]
     fn real_gpu_compositor_preview_connects_when_device_is_available()
     -> Result<(), Box<dyn std::error::Error>> {
         let Ok(gpu) = GpuContext::new() else {
             return Ok(());
         };
         let gpu = Arc::new(gpu);
+        let readback_gpu = Arc::clone(&gpu);
         let mut project = project_with_canvas(64, 36);
         let mut track = Track::new(TrackId::from("text"), TrackKind::OverlayText, "Text");
         track.clips.push(Arc::new(Clip::new_text(
@@ -1900,6 +2775,7 @@ mod tests {
             viewport_width: 64,
             viewport_height: 36,
             preview_override: None,
+            interactive_scrub: false,
         };
         renderer.request(full.clone());
         let frame = renderer
@@ -1907,11 +2783,10 @@ mod tests {
             .ok_or("GPU compositor did not publish a preview frame")?;
         assert_eq!(frame.dimensions(), (64, 36));
         assert_eq!(frame.root_node_hash, full.root_node_hash());
-        assert_eq!(frame.image.data.len(), 64 * 36 * 4);
+        let pixels = readback_view(&readback_gpu, &frame.image.texture_view)?;
+        assert_eq!(pixels.len(), 64 * 36 * 4);
         assert!(
-            frame
-                .image
-                .data
+            pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -1931,6 +2806,7 @@ mod tests {
             viewport_width: 64,
             viewport_height: 36,
             preview_override: None,
+            interactive_scrub: false,
         };
         renderer.request(half.clone());
         assert!(
@@ -2048,13 +2924,13 @@ mod tests {
         }
         // Snapshot both queued frames; 0ms will be dropped on epoch change, 16.667ms kept as hit.
         let first = renderer.frame_for_current(0).ok_or("first queued frame")?;
-        let weak_first = Arc::downgrade(&first.image);
+        let weak_first = Arc::downgrade(&first);
         drop(first);
         let second = renderer
             .frame_for_current(20_000)
             .ok_or("lookahead queued frame")?;
         assert_eq!(second.pts_us, 16_667);
-        let weak_second = Arc::downgrade(&second.image);
+        let weak_second = Arc::downgrade(&second);
         drop(second);
         clock.set(20_000, false);
         let paused = request(&project, 20_000, PreviewScale::Full);
@@ -2333,6 +3209,562 @@ mod tests {
                 .wait_rendered(1, Duration::from_millis(100))
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_preview_stores_premultiplied_srgb_and_matches_reference_golden()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(gpu) = GpuContext::new() else {
+            return Ok(());
+        };
+        // white opaque, transparent black, white at 50% alpha.
+        let pixels = vec![255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 128];
+        let (project, mut provider) = rgba_media_project(3, 1, pixels);
+        let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("preview-golden-target"),
+            size: wgpu::Extent3d {
+                width: 3,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        gpu.render_preview_to_view(&project, 0, &mut provider, 3, 1, None, &view)?;
+        gpu.device().poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(10)),
+        })?;
+        let preview = readback_view(&gpu, &view)?;
+        let reference = gpu.render_rgba8_with_override(&project, 0, &mut provider, 3, 1, None)?;
+        assert_eq!(preview.len(), 12);
+        assert_eq!(reference.data.len(), 12);
+        for (index, (preview_px, reference_px)) in preview
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(reference.data.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let expected = expected_premultiplied_srgb_from_straight(reference_px);
+            for channel in 0..4 {
+                let diff = i32::from(preview_px[channel]) - i32::from(expected[channel]);
+                assert!(
+                    diff.abs() <= 1,
+                    "pixel {index} channel {channel}: preview {preview_px:?} expected premultiplied sRGB {expected:?} (reference straight {reference_px:?})"
+                );
+            }
+        }
+        let pixels = preview.as_chunks::<4>().0;
+        assert_eq!(pixels[1], [0, 0, 0, 0]);
+        assert_eq!(pixels[0], [255, 255, 255, 255]);
+        assert_eq!(pixels[2][3], 128);
+        assert!(
+            (186..=189).contains(&pixels[2][0]),
+            "50% white premultiplied sRGB byte was {}",
+            pixels[2][0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn real_gpu_preview_renders_all_scales_and_scrub_sizes_including_odd_rgba()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(gpu) = GpuContext::new() else {
+            return Ok(());
+        };
+        let gpu = Arc::new(gpu);
+        for (canvas_w, canvas_h) in [(1920_u32, 1080_u32), (16, 9)] {
+            let mut project = project_with_canvas(canvas_w, canvas_h);
+            let mut track = Track::new(TrackId::from("text"), TrackKind::OverlayText, "Text");
+            track.clips.push(Arc::new(Clip::new_text(
+                ClipId::from("title"),
+                TextClipData::plain("size"),
+                0,
+                1_000_000,
+            )));
+            project.push_track(track);
+            let snapshot = Arc::new(ProjectSnapshot::new(1, project));
+            let renderer = PreviewRenderer::spawn_gpu(
+                Arc::clone(&gpu),
+                None,
+                PreviewRendererConfig {
+                    clock: None,
+                    vsync_interval: Duration::from_millis(16),
+                },
+            )?;
+            for scale in [
+                PreviewScale::Full,
+                PreviewScale::Half,
+                PreviewScale::Quarter,
+                PreviewScale::Eighth,
+            ] {
+                for interactive_scrub in [false, true] {
+                    let request = PreviewRequest {
+                        snapshot: Arc::clone(&snapshot),
+                        playhead_us: 0,
+                        preview_scale: scale,
+                        viewport_width: canvas_w,
+                        viewport_height: canvas_h,
+                        preview_override: None,
+                        interactive_scrub,
+                    };
+                    let expected = if interactive_scrub {
+                        match scale {
+                            PreviewScale::Full | PreviewScale::Half => {
+                                PreviewScale::Quarter.scaled(canvas_w, canvas_h)
+                            }
+                            PreviewScale::Quarter | PreviewScale::Eighth => {
+                                PreviewScale::Eighth.scaled(canvas_w, canvas_h)
+                            }
+                        }
+                    } else {
+                        scale.scaled(canvas_w, canvas_h)
+                    };
+                    renderer.request(request.clone());
+                    let frame = renderer
+                        .wait_for_request(&request, Duration::from_secs(15))
+                        .ok_or_else(|| {
+                            format!(
+                                "GPU preview failed for {canvas_w}x{canvas_h} {scale:?} scrub={interactive_scrub}"
+                            )
+                        })?;
+                    assert_eq!(
+                        frame.dimensions(),
+                        expected,
+                        "GPU preview dimensions for {canvas_w}x{canvas_h} {scale:?} scrub={interactive_scrub}"
+                    );
+                    if expected == (240, 135) || expected == (2, 1) || expected == (4, 2) {
+                        let bytes = readback_view(&gpu, &frame.image.texture_view)?;
+                        assert_eq!(bytes.len(), (expected.0 * expected.1 * 4) as usize);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    struct RingTestImage {
+        width: u32,
+        height: u32,
+        slot: usize,
+    }
+
+    impl PreviewImage for RingTestImage {
+        fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn preferred_slot(&self) -> Option<usize> {
+            Some(self.slot)
+        }
+
+        const USES_RING_SLOT: bool = true;
+        const MAX_QUEUED_FRAMES: usize = 2;
+    }
+
+    fn recording_activity() -> (Arc<Mutex<Vec<bool>>>, Arc<dyn Fn(bool) + Send + Sync>) {
+        let transitions = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&transitions);
+        let hook: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |active| {
+            let mut transitions = recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if transitions.last().copied() != Some(active) {
+                transitions.push(active);
+            }
+        });
+        (transitions, hook)
+    }
+
+    #[test]
+    fn preview_slot_wait_timeout_is_short_for_gpu_completion_and_long_only_when_all_leased() {
+        use super::{GPU_COMPLETION_WAIT_TIMEOUT, LEASED_SLOT_WAIT_TIMEOUT, slot_wait_timeout};
+        assert_eq!(
+            slot_wait_timeout([1_usize, 1, 1, 1].into_iter()),
+            LEASED_SLOT_WAIT_TIMEOUT
+        );
+        assert_eq!(
+            slot_wait_timeout([0_usize, 1, 1, 1].into_iter()),
+            GPU_COMPLETION_WAIT_TIMEOUT
+        );
+        assert_eq!(
+            slot_wait_timeout([0_usize, 0, 0, 0].into_iter()),
+            GPU_COMPLETION_WAIT_TIMEOUT
+        );
+        assert_eq!(
+            slot_wait_timeout(std::iter::empty()),
+            GPU_COMPLETION_WAIT_TIMEOUT
+        );
+        assert!(GPU_COMPLETION_WAIT_TIMEOUT >= Duration::from_millis(1));
+        assert!(GPU_COMPLETION_WAIT_TIMEOUT <= Duration::from_millis(2));
+        assert_eq!(LEASED_SLOT_WAIT_TIMEOUT, Duration::from_millis(20));
+    }
+
+    #[test]
+    fn worker_lookahead_failure_clears_activity_and_playback_recovers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = project_with_canvas(16, 16);
+        project.canvas.fps = Rational::new(30, 1);
+        let project = snapshot(project);
+        let clock = Arc::new(TestClock::new(0, true));
+        let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
+        let (transitions, hook) = recording_activity();
+        let failed_lookahead = Arc::new(AtomicBool::new(false));
+        let failed_renderer = Arc::clone(&failed_lookahead);
+        let clock_renderer = Arc::clone(&clock);
+        let renderer = PreviewRenderer::<RgbaFrame>::spawn_with_config_and_shutdown(
+            move |request: &PreviewRequest| {
+                if request.playhead_us == 33_333 && !failed_renderer.swap(true, Ordering::AcqRel) {
+                    clock_renderer.set(0, false);
+                    return Err(RenderError::Validation(
+                        "injected lookahead failure".to_owned(),
+                    ));
+                }
+                raster(request)
+            },
+            PreviewRendererConfig {
+                clock: Some(clock_trait),
+                vsync_interval: Duration::from_millis(40),
+            },
+            Arc::new(AtomicBool::new(false)),
+            Some(hook),
+            None,
+        )?;
+        let initial = request(&project, 0, PreviewScale::Full);
+        renderer.request(initial);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !renderer
+            .last_error()
+            .as_deref()
+            .is_some_and(|error| error.contains("injected lookahead failure"))
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err("lookahead failure was not reported".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let current = renderer
+            .frame_for_current(0)
+            .ok_or("current frame must remain published after lookahead failure")?;
+        assert_eq!(current.pts_us, 0);
+        assert!(
+            renderer.current_error().is_none(),
+            "lookahead failure must not fail the already published current request"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let last = transitions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last()
+                .copied();
+            if last == Some(false) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("lookahead failure did not release foreground activity".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        {
+            let recorded = transitions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                recorded.windows(2).any(|pair| pair == [true, false]),
+                "activity must transition true -> false on lookahead failure: {recorded:?}"
+            );
+        }
+
+        // Active playback recovers on the next valid frame without a new request.
+        clock.set(66_667, true);
+        renderer.wake();
+        if renderer.wait_rendered(2, Duration::from_secs(2)).is_none() {
+            return Err("playback did not recover after lookahead failure".into());
+        }
+        let recovered = renderer
+            .frame_for_current(66_667)
+            .ok_or("recovered playback frame at 66_667us")?;
+        assert_eq!(recovered.pts_us, 66_667);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let recorded = transitions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if recorded.last().copied() == Some(true) {
+                assert!(
+                    recorded.windows(2).any(|pair| pair == [false, true]),
+                    "recovered playback must restore foreground activity: {recorded:?}"
+                );
+                break;
+            }
+            drop(recorded);
+            if std::time::Instant::now() >= deadline {
+                return Err("recovered playback did not restore foreground activity".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(renderer);
+        let recorded = transitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            recorded.last().copied(),
+            Some(false),
+            "dropping the worker must release foreground activity"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_lookahead_error_with_epoch_change_is_stale_and_keeps_activity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = project_with_canvas(16, 16);
+        project.canvas.fps = Rational::new(30, 1);
+        let project = snapshot(project);
+        let clock = Arc::new(TestClock::new(0, true));
+        let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
+        let (transitions, hook) = recording_activity();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_renderer = Arc::clone(&calls);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let renderer = PreviewRenderer::<RgbaFrame>::spawn_with_config_and_shutdown(
+            move |request: &PreviewRequest| {
+                let call = calls_renderer.fetch_add(1, Ordering::AcqRel);
+                if call == 1 {
+                    let _ = started_tx.send(request.playhead_us);
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    return Err(RenderError::Validation(
+                        "injected stale lookahead error".to_owned(),
+                    ));
+                }
+                raster(request)
+            },
+            PreviewRendererConfig {
+                clock: Some(clock_trait),
+                vsync_interval: Duration::from_millis(40),
+            },
+            Arc::new(AtomicBool::new(false)),
+            Some(hook),
+            None,
+        )?;
+        let initial = request(&project, 0, PreviewScale::Full);
+        renderer.request(initial);
+        let blocked_playhead = started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "lookahead render did not start")?;
+        assert_eq!(
+            blocked_playhead, 33_333,
+            "second render must be the lookahead frame"
+        );
+
+        // Change the epoch while the lookahead render is blocked, then let it return an
+        // error: render_and_publish must classify the result as Stale, not Failed.
+        let recovered = request(&project, 500_000, PreviewScale::Full);
+        renderer.request(recovered.clone());
+        clock.set(500_000, true);
+        let _ = release_tx.send(());
+        let frame = renderer
+            .wait_for_request(&recovered, Duration::from_secs(2))
+            .ok_or("new epoch frame after stale lookahead error")?;
+        assert_eq!(frame.pts_us, 500_000);
+        assert!(renderer.current_error().is_none());
+        {
+            let recorded = transitions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(
+                *recorded,
+                vec![true],
+                "stale error must not release active foreground pacing or record a failure"
+            );
+        }
+        drop(renderer);
+        let recorded = transitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.last().copied(), Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn ring_image_keeps_two_ready_frames_during_blocked_render_and_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = project_with_canvas(16, 16);
+        project.canvas.fps = Rational::new(30, 1);
+        let project = snapshot(project);
+        let clock = Arc::new(TestClock::new(0, true));
+        let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate_worker = Arc::clone(&gate);
+        let started_worker = Arc::clone(&started);
+        let fail_worker = Arc::clone(&fail);
+        let calls_worker = Arc::clone(&calls);
+        let renderer = PreviewRenderer::spawn_with_config(
+            move |request: &PreviewRequest| {
+                let call = calls_worker.fetch_add(1, Ordering::AcqRel);
+                if call >= 2 {
+                    let (lock, ready) = &*started_worker;
+                    *lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                    ready.notify_all();
+                    let (lock, ready) = &*gate_worker;
+                    let mut blocked = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !*blocked {
+                        blocked = ready
+                            .wait(blocked)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if fail_worker.load(Ordering::Acquire) {
+                        return Err(RenderError::Validation("injected".to_owned()));
+                    }
+                }
+                Ok(RingTestImage {
+                    width: request.render_dimensions().0,
+                    height: request.render_dimensions().1,
+                    slot: call % 4,
+                })
+            },
+            PreviewRendererConfig {
+                clock: Some(clock_trait),
+                vsync_interval: Duration::from_millis(40),
+            },
+        )?;
+        let initial = request(&project, 0, PreviewScale::Full);
+        renderer.request(initial);
+        if renderer.wait_rendered(2, Duration::from_secs(2)).is_none() {
+            return Err("current + lookahead ring frames did not publish".into());
+        }
+        {
+            let state = renderer
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(state.frames.len(), 2);
+        }
+        // Advance playback so the worker starts a third render and blocks inside the closure.
+        fail.store(true, Ordering::Release);
+        clock.set(100_000, true);
+        renderer.wake();
+        {
+            let (lock, ready) = &*started;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*state {
+                state = ready
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        {
+            let state = renderer
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(
+                state.frames.len(),
+                2,
+                "blocked render must not evict ready frames before publishing"
+            );
+        }
+        {
+            let (lock, ready) = &*gate;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            ready.notify_all();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if renderer
+                .last_error()
+                .as_deref()
+                .is_some_and(|error| error.contains("injected"))
+            {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("injected render error was not reported".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let state = renderer
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            state.frames.len(),
+            2,
+            "failed render must preserve previously ready frames"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_gpu_preview_renderer_wakes_slot_waiter_and_exits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(gpu) = GpuContext::new() else {
+            return Ok(());
+        };
+        let gpu = Arc::new(gpu);
+        let mut project = project_with_canvas(8, 8);
+        let mut track = Track::new(TrackId::from("text"), TrackKind::OverlayText, "Text");
+        track.clips.push(Arc::new(Clip::new_text(
+            ClipId::from("title"),
+            TextClipData::plain("wait"),
+            0,
+            1_000_000,
+        )));
+        project.push_track(track);
+        let snapshot = Arc::new(ProjectSnapshot::new(1, project));
+        let renderer = PreviewRenderer::spawn_gpu(
+            Arc::clone(&gpu),
+            None,
+            PreviewRendererConfig {
+                clock: None,
+                vsync_interval: Duration::from_millis(16),
+            },
+        )?;
+        let mut held = Vec::new();
+        for playhead in [0_i64, 40_000, 80_000, 120_000] {
+            let req = request(&snapshot, playhead, PreviewScale::Full);
+            renderer.request(req.clone());
+            let frame = renderer
+                .wait_for_request(&req, Duration::from_secs(5))
+                .ok_or("held GPU preview frame")?;
+            held.push(frame);
+        }
+        // All four slots are leased; the next request blocks in acquire_slot.
+        let blocked = request(&snapshot, 160_000, PreviewScale::Full);
+        renderer.request(blocked);
+        std::thread::sleep(Duration::from_millis(20));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let joiner = std::thread::spawn(move || {
+            drop(renderer);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "dropping preview renderer hung while waiting for slots")?;
+        joiner.join().map_err(|_| "preview drop thread panicked")?;
+        drop(held);
         Ok(())
     }
 }

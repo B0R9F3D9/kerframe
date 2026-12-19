@@ -2029,6 +2029,7 @@ dependencies = [
  "kerframe-media",
  "kerframe-render",
  "objc",
+ "pollster",
  "serde",
  "serde_json",
  "tempfile",

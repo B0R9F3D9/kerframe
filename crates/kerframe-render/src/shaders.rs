@@ -55,6 +55,10 @@ pub const OUTPUT_SURFACE_NV12_WGSL: &str =
 /// Tier-1 direct HW storage-texture output pass for 10-bit `P010` (`R16Unorm` + `Rg16Unorm`).
 pub const OUTPUT_SURFACE_P010_WGSL: &str =
     include_str!("../../../shaders/output_surface_p010.wgsl");
+/// Preview render-pass output into the shared `Rgba8UnormSrgb` slot textures: samples the
+/// linear premultiplied `Rgba16Float` work texture and writes linear premultiplied RGBA
+/// clamped to `[0, 1]`, which the hardware sRGB target encodes on store.
+pub const OUTPUT_PREVIEW_WGSL: &str = include_str!("../../../shaders/output_preview.wgsl");
 
 /// Packs a 4-component `f32` row. Used by all uniform structs to mirror WGSL `vec4<f32>`.
 pub type RowF32 = [f32; 4];

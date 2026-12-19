@@ -8,7 +8,7 @@ use iced::widget::canvas::{self, Frame};
 use iced::widget::shader::{self, Pipeline, Primitive, Viewport};
 use iced::{Color, Point, Rectangle, Size, Theme};
 use kerframe_audio::PlaybackMeters;
-use kerframe_render::PreviewFrame;
+use kerframe_render::{PreviewFrame, PreviewSlotLease};
 
 use crate::fonts;
 use crate::theme::ThemeTokens;
@@ -18,6 +18,7 @@ use crate::theme::ThemeTokens;
 struct PlayerVertex {
     position: [f32; 2],
     uv: [f32; 2],
+    linear_background: [f32; 4],
 }
 
 #[repr(C)]
@@ -27,55 +28,8 @@ struct BackgroundVertex {
     color: [f32; 4],
 }
 
-const PLAYER_WGSL: &str = r#"
-struct VsOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(
-    @location(0) position: vec2<f32>,
-    @location(1) uv: vec2<f32>,
-) -> VsOutput {
-    var out: VsOutput;
-    out.position = vec4<f32>(position, 0.0, 1.0);
-    out.uv = uv;
-    return out;
-}
-
-@group(0) @binding(0) var frame_texture: texture_2d<f32>;
-@group(0) @binding(1) var frame_sampler: sampler;
-
-@fragment
-fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
-    let sample = textureSample(frame_texture, frame_sampler, in.uv);
-    return vec4<f32>(sample.rgb * sample.a, sample.a);
-}
-"#;
-
-const BACKGROUND_WGSL: &str = r#"
-struct BgOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) color: vec4<f32>,
-};
-
-@vertex
-fn vs_main(
-    @location(0) position: vec2<f32>,
-    @location(1) color: vec4<f32>,
-) -> BgOutput {
-    var out: BgOutput;
-    out.position = vec4<f32>(position, 0.0, 1.0);
-    out.color = color;
-    return out;
-}
-
-@fragment
-fn fs_main(in: BgOutput) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color.rgb * in.color.a, in.color.a);
-}
-"#;
+const PLAYER_WGSL: &str = include_str!("../../../shaders/player.wgsl");
+const BACKGROUND_WGSL: &str = include_str!("../../../shaders/player_background.wgsl");
 
 pub struct PlayerPipeline {
     pipeline: wgpu::RenderPipeline,
@@ -84,21 +38,22 @@ pub struct PlayerPipeline {
     background_buffer: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    bind_group: wgpu::BindGroup,
-    texture: wgpu::Texture,
+    bind_group: Option<wgpu::BindGroup>,
+    current_lease: Option<PreviewSlotLease>,
     frame_key: Option<PlayerFrameKey>,
     active_session: Option<u64>,
-    upload_count: u64,
+    bind_group_count: u64,
     sampled_size: (u32, u32),
     last_bounds: Option<(u32, u32)>,
     last_background: Option<Color>,
+    linear_background: [f32; 4],
+    srgb_target: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PlayerFrameKey {
     session: u64,
     root_node_hash: [u8; 32],
-    pts_us: kerframe_core::TimeUs,
     width: u32,
     height: u32,
 }
@@ -113,7 +68,12 @@ impl std::fmt::Debug for PlayerPipeline {
 }
 
 impl Pipeline for PlayerPipeline {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let fragment_entry = if format.is_srgb() {
+            "fs_main"
+        } else {
+            "fs_main_encode"
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kerframe-player-shader"),
             source: wgpu::ShaderSource::Wgsl(PLAYER_WGSL.into()),
@@ -154,27 +114,17 @@ impl Pipeline for PlayerPipeline {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: size_of::<PlayerVertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                    ],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(fragment_entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    // The UNORM entry point already composites over the viewport in linear light.
+                    blend: format.is_srgb().then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -251,8 +201,6 @@ impl Pipeline for PlayerPipeline {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let texture = create_player_texture(device, 1, 1);
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("kerframe-player-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -262,25 +210,6 @@ impl Pipeline for PlayerPipeline {
             min_filter: wgpu::FilterMode::Linear,
             ..wgpu::SamplerDescriptor::default()
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kerframe-player-bind-group"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-        queue.write_buffer(
-            &vertex_buffer,
-            0,
-            bytemuck::cast_slice(&unit_square_vertices()),
-        );
         Self {
             pipeline,
             vertex_buffer,
@@ -288,54 +217,24 @@ impl Pipeline for PlayerPipeline {
             background_buffer,
             layout,
             sampler,
-            bind_group,
-            texture,
+            bind_group: None,
+            current_lease: None,
             frame_key: None,
             active_session: None,
-            upload_count: 0,
+            bind_group_count: 0,
             sampled_size: (1, 1),
             last_bounds: None,
             last_background: None,
+            linear_background: [0.0; 4],
+            srgb_target: format.is_srgb(),
         }
     }
 }
 
-fn create_player_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("kerframe-player-texture"),
-        size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
-}
-
-fn unit_square_vertices() -> [PlayerVertex; 6] {
-    let v = |x: f32, y: f32, u: f32, w: f32| PlayerVertex {
-        position: [x, y],
-        uv: [u, w],
-    };
-    [
-        v(-1.0, 1.0, 0.0, 0.0),
-        v(1.0, 1.0, 1.0, 0.0),
-        v(1.0, -1.0, 1.0, 1.0),
-        v(-1.0, 1.0, 0.0, 0.0),
-        v(1.0, -1.0, 1.0, 1.0),
-        v(-1.0, -1.0, 0.0, 1.0),
-    ]
-}
-
-fn background_square_vertices(color: Color) -> [BackgroundVertex; 6] {
+fn background_square_vertices(color: [f32; 4]) -> [BackgroundVertex; 6] {
     let vertex = |x: f32, y: f32| BackgroundVertex {
         position: [x, y],
-        color: [color.r, color.g, color.b, color.a],
+        color,
     };
     [
         vertex(-1.0, 1.0),
@@ -347,7 +246,12 @@ fn background_square_vertices(color: Color) -> [BackgroundVertex; 6] {
     ]
 }
 
-fn fit_vertices(frame_width: u32, frame_height: u32, bounds: &Rectangle) -> [PlayerVertex; 6] {
+fn fit_vertices(
+    frame_width: u32,
+    frame_height: u32,
+    bounds: &Rectangle,
+    linear_background: [f32; 4],
+) -> [PlayerVertex; 6] {
     let frame_aspect = frame_width.max(1) as f32 / frame_height.max(1) as f32;
     let bounds_aspect = (bounds.width / bounds.height.max(1.0)).max(0.001);
     let (half_w, half_h) = if frame_aspect > bounds_aspect {
@@ -358,6 +262,7 @@ fn fit_vertices(frame_width: u32, frame_height: u32, bounds: &Rectangle) -> [Pla
     let v = |x: f32, y: f32, u: f32, w: f32| PlayerVertex {
         position: [x, y],
         uv: [u, w],
+        linear_background,
     };
     [
         v(-half_w, half_h, 0.0, 0.0),
@@ -437,7 +342,14 @@ impl Primitive for PlayerPrimitive {
         _viewport: &Viewport,
     ) {
         if pipeline.last_background != Some(self.background) {
-            let background = background_square_vertices(self.background);
+            let color = self.background;
+            pipeline.linear_background = color.into_linear();
+            pipeline.last_bounds = None;
+            let background = background_square_vertices(if pipeline.srgb_target {
+                pipeline.linear_background
+            } else {
+                [color.r, color.g, color.b, color.a]
+            });
             queue.write_buffer(
                 &pipeline.background_buffer,
                 0,
@@ -448,93 +360,79 @@ impl Primitive for PlayerPrimitive {
         if pipeline.active_session != Some(self.session) {
             pipeline.active_session = Some(self.session);
             pipeline.frame_key = None;
+            pipeline.bind_group = None;
+            pipeline.current_lease = None;
             pipeline.last_bounds = None;
         }
         let bounds_key = (bounds.width.to_bits(), bounds.height.to_bits());
         match &self.state {
             PlayerFrameState::Clear => {
                 pipeline.frame_key = None;
+                pipeline.bind_group = None;
+                pipeline.current_lease = None;
             }
             PlayerFrameState::Waiting => {
                 if pipeline.frame_key.is_some() && pipeline.last_bounds != Some(bounds_key) {
                     let (width, height) = pipeline.sampled_size;
-                    let vertices = fit_vertices(width, height, bounds);
+                    let vertices = fit_vertices(width, height, bounds, pipeline.linear_background);
                     queue.write_buffer(&pipeline.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
                     pipeline.last_bounds = Some(bounds_key);
                 }
             }
             PlayerFrameState::Frame(frame) => {
-                let data = &frame.image;
-                let expected = usize::try_from(data.width).ok().and_then(|width| {
-                    usize::try_from(data.height)
-                        .ok()
-                        .map(|height| width * height * 4)
-                });
-                if data.width == 0 || data.height == 0 || expected != Some(data.data.len()) {
+                let image = &frame.image;
+                if image.width == 0 || image.height == 0 {
                     pipeline.frame_key = None;
+                    pipeline.bind_group = None;
+                    pipeline.current_lease = None;
                     return;
                 }
                 let key = PlayerFrameKey {
                     session: self.session,
                     root_node_hash: frame.root_node_hash,
-                    pts_us: frame.pts_us,
-                    width: data.width,
-                    height: data.height,
+                    width: image.width,
+                    height: image.height,
                 };
                 let new_frame = pipeline.frame_key != Some(key);
-                if new_frame {
-                    pipeline.frame_key = None;
-                }
-                if new_frame || pipeline.last_bounds != Some(bounds_key) {
-                    let vertices = fit_vertices(data.width, data.height, bounds);
+                if pipeline.sampled_size != (image.width, image.height)
+                    || pipeline.last_bounds != Some(bounds_key)
+                {
+                    let vertices = fit_vertices(
+                        image.width,
+                        image.height,
+                        bounds,
+                        pipeline.linear_background,
+                    );
                     queue.write_buffer(&pipeline.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
                     pipeline.last_bounds = Some(bounds_key);
                 }
                 if !new_frame {
                     return;
                 }
-                if pipeline.sampled_size != (data.width, data.height) {
-                    let texture = create_player_texture(device, data.width, data.height);
-                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("kerframe-player-bind-group"),
-                        layout: &pipeline.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
-                            },
-                        ],
-                    });
-                    pipeline.texture = texture;
-                    pipeline.bind_group = bind_group;
-                    pipeline.sampled_size = (data.width, data.height);
-                }
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &pipeline.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &data.data,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(data.width * 4),
-                        rows_per_image: Some(data.height),
-                    },
-                    wgpu::Extent3d {
-                        width: data.width,
-                        height: data.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                pipeline.upload_count = pipeline.upload_count.saturating_add(1);
+                // Bind the worker's texture view directly: no CPU upload and no extra texture.
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("kerframe-player-bind-group"),
+                    layout: &pipeline.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&image.texture_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
+                        },
+                    ],
+                });
+                let lease = image.lease();
+                let old_bind_group = pipeline.bind_group.replace(bind_group);
+                let old_lease = pipeline.current_lease.take();
+                pipeline.current_lease = lease;
+                pipeline.sampled_size = (image.width, image.height);
                 pipeline.frame_key = Some(key);
+                pipeline.bind_group_count = pipeline.bind_group_count.saturating_add(1);
+                drop(old_bind_group);
+                drop(old_lease);
             }
         }
     }
@@ -546,8 +444,14 @@ impl Primitive for PlayerPrimitive {
         if matches!(self.state, PlayerFrameState::Clear) || pipeline.frame_key.is_none() {
             return true;
         }
+        let Some(bind_group) = pipeline.bind_group.as_ref() else {
+            return true;
+        };
+        if let Some(lease) = pipeline.current_lease.as_ref() {
+            lease.mark_used_upcoming();
+        }
         render_pass.set_pipeline(&pipeline.pipeline);
-        render_pass.set_bind_group(0, &pipeline.bind_group, &[]);
+        render_pass.set_bind_group(0, bind_group, &[]);
         render_pass.set_vertex_buffer(0, pipeline.vertex_buffer.slice(..));
         render_pass.draw(0..6, 0..1);
         true
@@ -855,10 +759,41 @@ mod tests {
 
     use iced::Color;
     use kerframe_audio::{LoudnessReading, PlaybackMeters};
-    use kerframe_render::PreviewFrame;
+    use kerframe_render::{GpuContext, GpuPreviewImage, PreviewFrame};
 
     use super::{MetersProgram, PlayerPrimitive, PlayerProgram, fit_vertices, meters_changed};
     use crate::theme::{ThemeOverrides, ThemeRegistry};
+
+    fn detached_frame(
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        root_node_hash: [u8; 32],
+        slot: usize,
+        frame_id: u64,
+    ) -> Arc<PreviewFrame> {
+        let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kerframe-player-test-frame"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Arc::new(PreviewFrame {
+            pts_us: 0,
+            root_node_hash,
+            slot,
+            image: GpuPreviewImage::new_detached(view, width, height, slot, frame_id),
+        })
+    }
 
     #[test]
     fn player_layout_preserves_aspect_ratio_and_updates_frame()
@@ -869,19 +804,13 @@ mod tests {
             width: 400.0,
             height: 200.0,
         };
-        let vertices = fit_vertices(100, 100, &bounds);
+        let vertices = fit_vertices(100, 100, &bounds, Color::BLACK.into_linear());
         assert!((vertices[0].position[0].abs() - 0.5).abs() < f32::EPSILON);
         assert!((vertices[0].position[1] - 1.0).abs() < f32::EPSILON);
-        let frame = Arc::new(PreviewFrame {
-            pts_us: 0,
-            root_node_hash: [0; 32],
-            slot: 0,
-            image: Arc::new(kerframe_render::RgbaFrame {
-                width: 2,
-                height: 2,
-                data: vec![255; 16],
-            }),
-        });
+        let Ok(gpu) = GpuContext::new() else {
+            return Ok(());
+        };
+        let frame = detached_frame(&gpu, 2, 2, [0; 32], 0, 1);
         let mut program = PlayerProgram::new(None, Color::BLACK);
         program.set_frame(Some(Arc::clone(&frame)));
         let primitive = PlayerPrimitive::new(Some(frame), Color::BLACK);
@@ -927,7 +856,7 @@ mod tests {
     #[test]
     fn player_and_peaks_pipelines_compile_on_headless_device()
     -> Result<(), Box<dyn std::error::Error>> {
-        let Ok(gpu) = kerframe_render::GpuContext::new() else {
+        let Ok(gpu) = GpuContext::new() else {
             return Ok(());
         };
         use iced::widget::shader::Pipeline;
@@ -936,6 +865,8 @@ mod tests {
             gpu.queue(),
             wgpu::TextureFormat::Rgba8UnormSrgb,
         );
+        let _player_non_srgb =
+            super::PlayerPipeline::new(gpu.device(), gpu.queue(), wgpu::TextureFormat::Rgba8Unorm);
         let _peaks = crate::gpu_primitives::PeaksPipeline::new(
             gpu.device(),
             gpu.queue(),
@@ -952,7 +883,7 @@ mod tests {
     #[test]
     fn player_holds_last_texture_while_waiting_and_clears_for_empty_or_new_session()
     -> Result<(), Box<dyn std::error::Error>> {
-        let Ok(gpu) = kerframe_render::GpuContext::new() else {
+        let Ok(gpu) = GpuContext::new() else {
             return Ok(());
         };
         use super::{PlayerFrameState, PlayerPipeline, PlayerPrimitive};
@@ -967,49 +898,51 @@ mod tests {
             height: 90.0,
         };
         let viewport = Viewport::with_physical_size(iced::Size::new(160, 90), 1.0);
-        let frame = Arc::new(PreviewFrame {
-            pts_us: 0,
-            root_node_hash: [7; 32],
-            slot: 0,
-            image: Arc::new(kerframe_render::RgbaFrame {
-                width: 2,
-                height: 2,
-                data: vec![255; 16],
-            }),
-        });
+        let frame = detached_frame(&gpu, 2, 2, [7; 32], 0, 11);
         let show =
             PlayerPrimitive::from_state(PlayerFrameState::Frame(Arc::clone(&frame)), Color::BLACK)
                 .with_session(7);
         show.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
         assert!(pipeline.frame_key.is_some());
-        assert_eq!(pipeline.upload_count, 1);
+        assert_eq!(pipeline.bind_group_count, 1);
         let key_after_first = pipeline.frame_key;
         drop(show);
 
-        // Waiting keeps the uploaded GPU texture without re-uploading.
+        // Waiting keeps the bound GPU texture without rebuilding the bind group.
         let waiting =
             PlayerPrimitive::from_state(PlayerFrameState::Waiting, Color::BLACK).with_session(7);
         for _ in 0..4 {
             waiting.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
             assert_eq!(pipeline.frame_key, key_after_first);
         }
-        assert_eq!(pipeline.upload_count, 1);
+        assert_eq!(pipeline.bind_group_count, 1);
 
         let rerendered = Arc::new(PreviewFrame {
-            image: Arc::new((*frame.image).clone()),
+            image: frame.image.clone(),
             ..(*frame).clone()
         });
         let show_again =
             PlayerPrimitive::from_state(PlayerFrameState::Frame(rerendered), Color::BLACK)
                 .with_session(7);
         show_again.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
-        assert_eq!(pipeline.upload_count, 1);
+        assert_eq!(pipeline.bind_group_count, 1);
+        // A new frame object with the same root_node_hash keeps the cached bind group.
+        let same_hash_next_frame = detached_frame(&gpu, 2, 2, [7; 32], 1, 12);
+        let same_hash_show = PlayerPrimitive::from_state(
+            PlayerFrameState::Frame(same_hash_next_frame),
+            Color::BLACK,
+        )
+        .with_session(7);
+        same_hash_show.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
+        assert_eq!(pipeline.bind_group_count, 1);
 
-        // Explicit clear (empty project) drops the texture; waiting afterwards stays cleared.
+        // Explicit clear (empty project) drops the bind group/lease; waiting stays cleared.
         let clear =
             PlayerPrimitive::from_state(PlayerFrameState::Clear, Color::BLACK).with_session(7);
         clear.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
         assert!(pipeline.frame_key.is_none());
+        assert!(pipeline.bind_group.is_none());
+        assert!(pipeline.current_lease.is_none());
         waiting.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
         assert!(pipeline.frame_key.is_none());
 
@@ -1026,7 +959,74 @@ mod tests {
                 .with_session(8);
         new_session_show.prepare(&mut pipeline, gpu.device(), gpu.queue(), &bounds, &viewport);
         assert!(pipeline.frame_key.is_some());
-        assert_eq!(pipeline.upload_count, 3);
+        assert_eq!(pipeline.bind_group_count, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn player_program_requests_redraw_only_while_playing_or_waiting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::widget::shader;
+        let state = Arc::new(|_playhead: kerframe_core::TimeUs| super::PlayerFrameState::Clear);
+        let playhead: Arc<dyn Fn() -> kerframe_core::TimeUs + Send + Sync> = Arc::new(|| 0);
+        let playing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let playing_flag = Arc::clone(&playing);
+        let waiting_flag = Arc::clone(&waiting);
+        let program = PlayerProgram::live_state(
+            state,
+            playhead,
+            Arc::new(move || playing_flag.load(std::sync::atomic::Ordering::Acquire)),
+            Arc::new(move || waiting_flag.load(std::sync::atomic::Ordering::Acquire)),
+            1,
+            Color::BLACK,
+        );
+        let mut widget_state = ();
+        let bounds = iced::Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let event = iced::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        let paused_update = <PlayerProgram as shader::Program<()>>::update(
+            &program,
+            &mut widget_state,
+            &event,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(
+            paused_update.is_none(),
+            "paused, up-to-date player must not request redraws (0 FPS idle)"
+        );
+        waiting.store(true, std::sync::atomic::Ordering::Release);
+        let waiting_update = <PlayerProgram as shader::Program<()>>::update(
+            &program,
+            &mut widget_state,
+            &event,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(
+            waiting_update.is_some(),
+            "a pending paused frame keeps redraws scheduled until ready"
+        );
+        waiting.store(false, std::sync::atomic::Ordering::Release);
+        playing.store(true, std::sync::atomic::Ordering::Release);
+        let playing_update = <PlayerProgram as shader::Program<()>>::update(
+            &program,
+            &mut widget_state,
+            &event,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(
+            playing_update.is_some(),
+            "playback schedules the next redraw on RedrawRequested"
+        );
         Ok(())
     }
 
@@ -1084,5 +1084,406 @@ mod tests {
             .is_some()
         );
         Ok(())
+    }
+
+    fn render_player_midpoint(
+        source_pixels: [u8; 8],
+        background: Color,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<[u8; 4], Box<dyn std::error::Error>> {
+        let gpu = GpuContext::new()?;
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let source = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("player-color-source"),
+            size: wgpu::Extent3d {
+                width: 2,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            source.as_image_copy(),
+            &source_pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 2,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let frame = Arc::new(PreviewFrame {
+            pts_us: 0,
+            root_node_hash: [3; 32],
+            slot: 0,
+            image: GpuPreviewImage::new_detached(source_view, 2, 1, 0, 1),
+        });
+        let primitive =
+            PlayerPrimitive::from_state(super::PlayerFrameState::Frame(frame), background)
+                .with_session(3);
+        render_primitive_pixel(&gpu, &primitive, target_format)
+    }
+
+    fn render_primitive_pixel<P: iced::widget::shader::Primitive>(
+        gpu: &GpuContext,
+        primitive: &P,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<[u8; 4], Box<dyn std::error::Error>> {
+        use iced::widget::shader::{Pipeline, Viewport};
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let mut pipeline = P::Pipeline::new(device, queue, target_format);
+        let bounds = iced::Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        let viewport = Viewport::with_physical_size(iced::Size::new(1, 1), 1.0);
+        primitive.prepare(&mut pipeline, device, queue, &bounds, &viewport);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui-color-target"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ui-color-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui-color-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            assert!(primitive.draw(&pipeline, &mut pass));
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui-color-readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = queue.submit(Some(encoder.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(10)),
+        })?;
+        rx.recv_timeout(std::time::Duration::from_secs(10))??;
+        let mapped = buffer.slice(..).get_mapped_range();
+        let mut pixels = [mapped[0], mapped[1], mapped[2], mapped[3]];
+        if matches!(
+            target_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            pixels.swap(0, 2);
+        }
+        drop(mapped);
+        buffer.unmap();
+        Ok(pixels)
+    }
+
+    #[test]
+    fn player_filters_bilinear_midpoint_in_linear_premultiplied_space()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Black opaque + white opaque at 0.5: linear filtering yields 0.5 linear white, whose
+        // sRGB target code is ~188 (not the ~128 from filtering encoded values).
+        let black_white = render_player_midpoint(
+            [0, 0, 0, 255, 255, 255, 255, 255],
+            Color::TRANSPARENT,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        )?;
+        let expected = (kerframe_render::color::linear_to_srgb(0.5) * 255.0).round() as i32;
+        assert!(
+            (i32::from(black_white[0]) - expected).abs() <= 1,
+            "black/white 0.5 midpoint expected ~{expected}, got {black_white:?}"
+        );
+        assert!(
+            black_white[0] >= 185,
+            "double gamma/halo regression: {black_white:?}"
+        );
+        assert_eq!(black_white[3], 255);
+
+        // White opaque + transparent black edge: stored premultiplied sRGB is decoded and
+        // filtered linearly to premultiplied white*0.5 with alpha 0.5 (no dark halo).
+        let edge = render_player_midpoint(
+            [255, 255, 255, 255, 0, 0, 0, 0],
+            Color::TRANSPARENT,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        )?;
+        assert!(
+            (i32::from(edge[0]) - expected).abs() <= 1,
+            "white/transparent midpoint expected ~{expected}, got {edge:?}"
+        );
+        assert!(
+            edge[0] >= 185,
+            "dark halo from straight/sRGB filtering: {edge:?}"
+        );
+        assert!(
+            (i32::from(edge[3]) - 128).abs() <= 1,
+            "premultiplied alpha midpoint expected ~128, got {edge:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn player_non_srgb_target_branch_encodes_once_without_double_gamma()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let black_white = render_player_midpoint(
+            [0, 0, 0, 255, 255, 255, 255, 255],
+            Color::TRANSPARENT,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )?;
+        let expected = (kerframe_render::color::linear_to_srgb(0.5) * 255.0).round() as i32;
+        assert!(
+            (i32::from(black_white[0]) - expected).abs() <= 1,
+            "non-sRGB target black/white midpoint expected ~{expected}, got {black_white:?}"
+        );
+        let edge = render_player_midpoint(
+            [255, 255, 255, 255, 0, 0, 0, 0],
+            Color::TRANSPARENT,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )?;
+        assert!(
+            (i32::from(edge[0]) - expected).abs() <= 1,
+            "non-sRGB target white/transparent midpoint expected ~{expected}, got {edge:?}"
+        );
+        assert!((i32::from(edge[3]) - 128).abs() <= 1);
+        Ok(())
+    }
+
+    fn assert_pixel(actual: [u8; 4], expected: [u8; 4], format: wgpu::TextureFormat) {
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(&x, y)| x.abs_diff(y) <= 1),
+            "{format:?}: expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn player_blends_over_light_theme_before_encoding() -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_render::color::{linear_to_srgb, srgb_to_linear};
+        let background = Color::from_rgb8(242, 188, 128);
+        let mut expected = background.into_rgba8();
+        for (code, front) in expected[..3].iter_mut().zip([188_u8, 128, 64]) {
+            let foreground = srgb_to_linear(f32::from(front) / 255.0);
+            let behind = srgb_to_linear(f32::from(*code) / 255.0);
+            *code = (linear_to_srgb((foreground + behind) * 0.5) * 255.0).round() as u8;
+        }
+        for format in [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            let edge = render_player_midpoint([188, 128, 64, 255, 0, 0, 0, 0], background, format)?;
+            assert_pixel(edge, expected, format);
+            let transparent = render_player_midpoint([0; 8], background, format)?;
+            assert_pixel(transparent, background.into_rgba8(), format);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn player_partial_alpha_background_premultiplies_once_on_srgb_and_unorm_targets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_render::color::{linear_to_srgb, srgb_to_linear};
+        let alpha = 0.5_f32;
+        let background = Color::from_rgba8(200, 100, 40, alpha);
+        let background_linear = background.into_linear();
+        let encode_byte =
+            |linear: f32| (linear_to_srgb(linear.clamp(0.0, 1.0)) * 255.0).round() as u8;
+        let encode_rgb = |rgb: [f32; 3], alpha: f32| {
+            [
+                encode_byte(rgb[0]),
+                encode_byte(rgb[1]),
+                encode_byte(rgb[2]),
+                (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]
+        };
+        for format in [
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ] {
+            // Transparent frame: only the partially transparent background remains. The
+            // background must be premultiplied exactly once (background.rgb * alpha), not
+            // twice through Color::into_linear plus the shader's alpha multiply.
+            let transparent = render_player_midpoint([0; 8], background, format)?;
+            let expected_bg = encode_rgb(
+                [
+                    background_linear[0] * alpha,
+                    background_linear[1] * alpha,
+                    background_linear[2] * alpha,
+                ],
+                alpha,
+            );
+            assert_pixel(transparent, expected_bg, format);
+            let double_premultiplied = encode_rgb(
+                [
+                    background_linear[0] * alpha * alpha,
+                    background_linear[1] * alpha * alpha,
+                    background_linear[2] * alpha * alpha,
+                ],
+                alpha,
+            );
+            assert!(
+                transparent
+                    .iter()
+                    .zip(double_premultiplied)
+                    .any(|(actual, double)| actual.abs_diff(double) > 2),
+                "{format:?}: background appears double-premultiplied: {transparent:?} vs {double_premultiplied:?}"
+            );
+
+            // Semi-transparent frame stored as sRGB-encoded premultiplied linear sample over
+            // the same partial-alpha background.
+            let source = [128_u8, 128, 128, 128];
+            let mixed = render_player_midpoint(
+                [
+                    source[0], source[1], source[2], source[3], source[0], source[1], source[2],
+                    source[3],
+                ],
+                background,
+                format,
+            )?;
+            let sample_linear = srgb_to_linear(f32::from(source[0]) / 255.0);
+            let sample_alpha = f32::from(source[3]) / 255.0;
+            let background_premultiplied = [
+                background_linear[0] * alpha,
+                background_linear[1] * alpha,
+                background_linear[2] * alpha,
+            ];
+            let expected_mixed = encode_rgb(
+                [
+                    (sample_linear + background_premultiplied[0] * (1.0 - sample_alpha))
+                        .clamp(0.0, 1.0),
+                    (sample_linear + background_premultiplied[1] * (1.0 - sample_alpha))
+                        .clamp(0.0, 1.0),
+                    (sample_linear + background_premultiplied[2] * (1.0 - sample_alpha))
+                        .clamp(0.0, 1.0),
+                ],
+                sample_alpha + alpha * (1.0 - sample_alpha),
+            );
+            assert_pixel(mixed, expected_mixed, format);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_midtones_match_on_srgb_and_unorm_targets() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::gpu_primitives::{
+            ATLAS_TILE_BYTES, FilmstripAtlas, FilmstripInstance, FilmstripPrimitive,
+            FilmstripTileUpdate, PeakInstance, PeaksPrimitive,
+        };
+        let gpu = GpuContext::new()?;
+        let color = Color::from_rgb8(64, 128, 192);
+        let rgba = color.into_rgba8();
+        let tile = FilmstripTileUpdate::new(0, 0, 1, rgba.repeat(ATLAS_TILE_BYTES / 4).into());
+        let filmstrip = FilmstripPrimitive::new(
+            vec![FilmstripInstance::new(
+                -1.0,
+                1.0,
+                1.0,
+                -1.0,
+                [0.0, 0.0, 0.05, 0.04],
+            )],
+            Some(FilmstripAtlas::new(1, vec![tile])),
+        );
+        let peaks = PeaksPrimitive::new(vec![PeakInstance::new(-1.0, 1.0, 1.0, -1.0, color)]);
+        for format in [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            assert_pixel(
+                render_primitive_pixel(&gpu, &filmstrip, format)?,
+                rgba,
+                format,
+            );
+            assert_pixel(render_primitive_pixel(&gpu, &peaks, format)?, rgba, format);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ui_wgsl_shaders_parse_and_validate_with_naga() {
+        for (name, source) in [
+            ("player", super::PLAYER_WGSL),
+            ("player_background", super::BACKGROUND_WGSL),
+            ("peaks", crate::gpu_primitives::PEAKS_WGSL),
+            ("filmstrip", crate::gpu_primitives::FILMSTRIP_WGSL),
+        ] {
+            let module = wgpu::naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|error| panic!("{name} WGSL did not parse: {error:?}"));
+            let mut validator = wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|error| panic!("{name} WGSL failed validation: {error:?}"));
+        }
+        // Both player fragment entry points are present in the standalone file.
+        let module = wgpu::naga::front::wgsl::parse_str(super::PLAYER_WGSL)
+            .unwrap_or_else(|error| panic!("player WGSL did not parse: {error:?}"));
+        let entries: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert!(entries.contains(&"fs_main"));
+        assert!(entries.contains(&"fs_main_encode"));
+        assert!(entries.contains(&"vs_main"));
     }
 }

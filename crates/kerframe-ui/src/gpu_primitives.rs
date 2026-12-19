@@ -123,40 +123,7 @@ impl PeakInstance {
     }
 }
 
-const PEAKS_WGSL: &str = r#"
-struct VsOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) color: vec4<f32>,
-};
-
-@vertex
-fn vs_main(
-    @builtin(vertex_index) vertex_index: u32,
-    @location(0) rect: vec4<f32>,
-    @location(1) color: vec4<f32>,
-) -> VsOutput {
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-    );
-    let corner = corners[vertex_index % 6u];
-    let x = rect.x + (rect.z - rect.x) * corner.x;
-    let y = rect.y + (rect.w - rect.y) * corner.y;
-    var out: VsOutput;
-    out.position = vec4<f32>(x, y, 0.0, 1.0);
-    out.color = color;
-    return out;
-}
-
-@fragment
-fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color.rgb * in.color.a, in.color.a);
-}
-"#;
+pub(crate) const PEAKS_WGSL: &str = include_str!("../../../shaders/peaks.wgsl");
 
 pub struct PeaksPipeline {
     pipeline: wgpu::RenderPipeline,
@@ -189,7 +156,10 @@ impl Pipeline for PeaksPipeline {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("SRGB_TARGET", f64::from(format.is_srgb()))],
+                    ..Default::default()
+                },
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: size_of::<PeakInstance>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Instance,
@@ -806,47 +776,7 @@ impl FilmstripInstance {
     }
 }
 
-const FILMSTRIP_WGSL: &str = r#"
-struct VsOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(
-    @builtin(vertex_index) vertex_index: u32,
-    @location(0) rect: vec4<f32>,
-    @location(1) uv_rect: vec4<f32>,
-) -> VsOutput {
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-    );
-    let corner = corners[vertex_index % 6u];
-    let x = rect.x + (rect.z - rect.x) * corner.x;
-    let y = rect.y + (rect.w - rect.y) * corner.y;
-    var out: VsOutput;
-    out.position = vec4<f32>(x, y, 0.0, 1.0);
-    out.uv = vec2<f32>(
-        mix(uv_rect.x, uv_rect.z, corner.x),
-        mix(uv_rect.y, uv_rect.w, corner.y),
-    );
-    return out;
-}
-
-@group(0) @binding(0) var atlas_texture: texture_2d<f32>;
-@group(0) @binding(1) var atlas_sampler: sampler;
-
-@fragment
-fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
-    let sample = textureSample(atlas_texture, atlas_sampler, in.uv);
-    return vec4<f32>(sample.rgb * sample.a, sample.a);
-}
-"#;
+pub(crate) const FILMSTRIP_WGSL: &str = include_str!("../../../shaders/filmstrip.wgsl");
 
 pub struct FilmstripPipeline {
     pipeline: wgpu::RenderPipeline,
@@ -924,7 +854,11 @@ impl Pipeline for FilmstripPipeline {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(if format.is_srgb() {
+                    "fs_main"
+                } else {
+                    "fs_main_encode"
+                }),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,

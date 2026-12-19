@@ -11,14 +11,17 @@ use iced::{Alignment, Element, Fill, Length, Subscription, Task, Theme};
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
     ApplyOutcome, ArcSwapOption, CanvasSettings, ClipId, CoreError, EditCommand, EditSource,
-    Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId, Transaction,
+    GpuAdapterPolicy, Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId, Transaction,
 };
 use kerframe_render::{
-    DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewOverride, PreviewRenderer,
-    PreviewRendererConfig, PreviewRequest, PreviewScale,
+    DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
+    PreviewRenderer, PreviewRendererConfig, PreviewRequest, PreviewScale,
 };
 
 use crate::fonts;
+use crate::gpu_runtime::{
+    DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot, install_gpu_hooks,
+};
 use crate::macos;
 use crate::player::{MetersProgram, PlayerFrameState, PlayerProgram};
 use crate::settings::Settings;
@@ -44,6 +47,7 @@ const PREVIEW_SCALES: [PreviewScale; 4] = [
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     WindowOpened(iced::window::Id),
+    DeviceLost(DeviceLostInfo),
     Frame,
     ColorSpaceChecked {
         window: iced::window::Id,
@@ -51,6 +55,7 @@ pub enum Message {
     },
     TogglePlayback,
     Seek(TimeUs),
+    ScrubDebounce(u64),
     StepFrame(i64),
     SetPreviewScale(PreviewScale),
     TransportEvent(TransportPlaybackEvent),
@@ -133,8 +138,60 @@ pub struct EditorOptions {
 /// Deferred playback creation executed after the first window is shown.
 pub type PlaybackFactory = Box<dyn FnOnce() -> Result<DevicePlayback, String> + Send + 'static>;
 
-type PreviewInitSlot = Arc<Mutex<Option<Result<Arc<PreviewRenderer>, String>>>>;
+type PreviewInitSlot = Arc<Mutex<Option<Result<Arc<dyn PreviewBackend>, String>>>>;
 type PlaybackInitSlot = Arc<Mutex<Option<Result<DevicePlayback, String>>>>;
+
+const SCRUB_DEBOUNCE: Duration = Duration::from_millis(60);
+
+struct ScrubDebounceInner {
+    generation: u64,
+    deadline: Option<(u64, tokio::time::Instant)>,
+}
+
+/// Single latest-wins debounce timer state for interactive scrubbing. One subscription stream
+/// waits on the deadline and reschedules via `notify_waiters`; no per-seek sleep tasks or
+/// periodic `Tick` messages are created, and the stream is dropped when scrubbing ends.
+struct ScrubDebounceState {
+    inner: Mutex<ScrubDebounceInner>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl ScrubDebounceState {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(ScrubDebounceInner {
+                generation: 0,
+                deadline: None,
+            }),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn schedule(&self, generation: u64) {
+        let deadline = tokio::time::Instant::now() + SCRUB_DEBOUNCE;
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.generation = generation;
+        inner.deadline = Some((generation, deadline));
+        drop(inner);
+        self.notify.notify_waiters();
+    }
+
+    fn cancel(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.deadline = None;
+        drop(inner);
+        self.notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    fn has_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .deadline
+            .is_some()
+    }
+}
 
 struct TimelineKey {
     revision: u64,
@@ -160,7 +217,7 @@ pub struct App {
     srgb_configured: bool,
     color_space_attempts: u8,
     transport: Arc<Transport>,
-    preview: Option<Arc<PreviewRenderer>>,
+    preview: Option<Arc<dyn PreviewBackend>>,
     preview_scale: PreviewScale,
     preview_override: Option<PreviewOverride>,
     preview_error: Option<String>,
@@ -171,6 +228,14 @@ pub struct App {
     playback_slot: PlaybackInitSlot,
     preview_init_started: bool,
     startup_started: Option<Instant>,
+    interactive_scrub: bool,
+    scrub_generation: u64,
+    scrub_last_seek_at: Option<Instant>,
+    scrub_debounce: Arc<ScrubDebounceState>,
+    gpu_slot: Arc<GpuContextSlot>,
+    device_lost_monitor: Arc<DeviceLostMonitor>,
+    device_lost_handler: Option<DeviceLostHandler>,
+    device_lost_handled: bool,
 }
 
 fn resolve_theme(registry: &ThemeRegistry, settings: &Settings) -> ThemeTokens {
@@ -226,18 +291,18 @@ fn project_is_empty(project: &Project) -> bool {
 }
 
 fn build_preview_renderer(
+    gpu: Arc<GpuContext>,
     project_dir: Option<PathBuf>,
     transport: Arc<Transport>,
-) -> Result<Arc<PreviewRenderer>, String> {
-    let gpu = GpuContext::new().map_err(|error| format!("Preview GPU unavailable: {error}"))?;
+) -> Result<Arc<dyn PreviewBackend>, String> {
     let clock: Arc<dyn MasterClock> = transport;
     let config = PreviewRendererConfig {
         clock: Some(clock),
         vsync_interval: DEFAULT_VSYNC_INTERVAL,
     };
-    PreviewRenderer::spawn_gpu(Arc::new(gpu), project_dir, config)
-        .map(Arc::new)
-        .map_err(|error| format!("Preview renderer failed: {error}"))
+    let renderer = PreviewRenderer::spawn_gpu(gpu, project_dir, config)
+        .map_err(|error| format!("Preview renderer failed: {error}"))?;
+    Ok(Arc::new(renderer))
 }
 
 impl App {
@@ -255,8 +320,56 @@ impl App {
     /// Deterministic constructor from explicit settings and a prepared theme registry.
     #[must_use]
     pub fn from_settings(settings: Settings, registry: ThemeRegistry) -> Self {
+        Self::from_settings_with_runtime(
+            settings,
+            registry,
+            Arc::new(GpuContextSlot::new()),
+            Arc::new(DeviceLostMonitor::new()),
+            None,
+        )
+    }
+
+    fn from_settings_with_runtime(
+        settings: Settings,
+        registry: ThemeRegistry,
+        gpu_slot: Arc<GpuContextSlot>,
+        device_lost_monitor: Arc<DeviceLostMonitor>,
+        device_lost_handler: Option<DeviceLostHandler>,
+    ) -> Self {
+        Self::from_settings_with_runtime_and_recovery(
+            settings,
+            registry,
+            gpu_slot,
+            device_lost_monitor,
+            device_lost_handler,
+            None,
+        )
+    }
+
+    fn from_settings_with_runtime_and_recovery(
+        settings: Settings,
+        registry: ThemeRegistry,
+        gpu_slot: Arc<GpuContextSlot>,
+        device_lost_monitor: Arc<DeviceLostMonitor>,
+        device_lost_handler: Option<DeviceLostHandler>,
+        recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    ) -> Self {
         let tokens = resolve_theme(&registry, &settings);
-        let engine = blank_engine();
+        let engine = match recovery_snapshot {
+            Some(slot) => {
+                match ProjectEngine::new_with_recovery_snapshot(
+                    Project::new(CanvasSettings::default()),
+                    slot,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) => {
+                        tracing::error!(%error, "default recovery project was rejected");
+                        blank_engine()
+                    }
+                }
+            }
+            None => blank_engine(),
+        };
         let snapshot = engine.snapshot();
         let timeline_view = TimelineView::fit(timeline_bound_us(snapshot.project()));
         let transport = Arc::new(Transport::new(None, None, 0));
@@ -289,6 +402,14 @@ impl App {
             playback_slot: Arc::new(Mutex::new(None)),
             preview_init_started: false,
             startup_started: None,
+            interactive_scrub: false,
+            scrub_generation: 0,
+            scrub_last_seek_at: None,
+            scrub_debounce: Arc::new(ScrubDebounceState::new()),
+            gpu_slot,
+            device_lost_monitor,
+            device_lost_handler,
+            device_lost_handled: false,
         }
     }
 
@@ -307,6 +428,28 @@ impl App {
         registry: ThemeRegistry,
         playback_factory: Option<PlaybackFactory>,
         recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    ) -> Result<Self, CoreError> {
+        Self::try_from_editor_options_with_runtime(
+            options,
+            settings,
+            registry,
+            playback_factory,
+            recovery_snapshot,
+            Arc::new(GpuContextSlot::new()),
+            Arc::new(DeviceLostMonitor::new()),
+            None,
+        )
+    }
+
+    fn try_from_editor_options_with_runtime(
+        options: EditorOptions,
+        settings: Settings,
+        registry: ThemeRegistry,
+        playback_factory: Option<PlaybackFactory>,
+        recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+        gpu_slot: Arc<GpuContextSlot>,
+        device_lost_monitor: Arc<DeviceLostMonitor>,
+        device_lost_handler: Option<DeviceLostHandler>,
     ) -> Result<Self, CoreError> {
         let EditorOptions {
             project,
@@ -357,6 +500,14 @@ impl App {
             playback_slot: Arc::new(Mutex::new(None)),
             preview_init_started: false,
             startup_started: Some(Instant::now()),
+            interactive_scrub: false,
+            scrub_generation: 0,
+            scrub_last_seek_at: None,
+            scrub_debounce: Arc::new(ScrubDebounceState::new()),
+            gpu_slot,
+            device_lost_monitor,
+            device_lost_handler,
+            device_lost_handled: false,
         };
         Ok(app)
     }
@@ -372,13 +523,17 @@ impl App {
             let transport = Arc::clone(&self.transport);
             let project_dir = self.project_dir.clone();
             let started = self.startup_started;
+            let gpu_slot = Arc::clone(&self.gpu_slot);
             tasks.push(Task::perform(
                 async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        build_preview_renderer(project_dir, transport)
-                    })
-                    .await
-                    .unwrap_or_else(|error| Err(format!("Preview init task failed: {error}")));
+                    let result = match gpu_slot.wait().await {
+                        Ok(gpu) => tokio::task::spawn_blocking(move || {
+                            build_preview_renderer(gpu, project_dir, transport)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(format!("Preview init task failed: {error}"))),
+                        Err(error) => Err(format!("Preview GPU unavailable: {error}")),
+                    };
                     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
                     if let Some(started) = started {
                         tracing::info!(
@@ -480,6 +635,7 @@ impl App {
 
     pub fn set_timeline_tool(&mut self, tool: TimelineTool) {
         self.timeline_tool = tool;
+        self.reset_scrub();
         self.set_preview_override(None);
     }
 
@@ -539,6 +695,13 @@ impl App {
         }
     }
 
+    fn reset_scrub(&mut self) {
+        self.interactive_scrub = false;
+        self.scrub_last_seek_at = None;
+        self.scrub_generation = self.scrub_generation.wrapping_add(1);
+        self.scrub_debounce.cancel();
+    }
+
     /// Replaces the whole project, clearing preview textures and CPU frames and seeking to 0.
     pub fn load_project(&mut self, project: Project) -> Result<Arc<ProjectSnapshot>, CoreError> {
         let snapshot = match self.engine.load_project(project) {
@@ -553,6 +716,7 @@ impl App {
         if let Some(preview) = &self.preview {
             preview.clear();
         }
+        self.reset_scrub();
         self.preview_override = None;
         self.transport.seek(0);
         self.action_error = None;
@@ -618,6 +782,7 @@ impl App {
     }
 
     pub fn undo(&mut self) -> Result<ApplyOutcome, CoreError> {
+        self.reset_scrub();
         let outcome = match self.engine.undo() {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -631,6 +796,7 @@ impl App {
     }
 
     pub fn redo(&mut self) -> Result<ApplyOutcome, CoreError> {
+        self.reset_scrub();
         let outcome = match self.engine.redo() {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -660,6 +826,7 @@ impl App {
 
     fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
         self.snapshot = Arc::clone(snapshot);
+        self.reset_scrub();
         self.preview_override = None;
         self.transport
             .update_end_us(timeline_end_us(snapshot.project()));
@@ -708,6 +875,7 @@ impl App {
             viewport_width: project.canvas.width,
             viewport_height: project.canvas.height,
             preview_override: None,
+            interactive_scrub: self.interactive_scrub,
         };
         if let Some(placement) = &self.preview_override {
             let paused_frame = (!self.transport.is_playing()).then(|| request.render_playhead_us());
@@ -815,16 +983,64 @@ impl App {
                 Task::none()
             }
             Message::TogglePlayback => {
+                self.reset_scrub();
                 self.transport.toggle_play();
                 self.submit_preview_request();
                 Task::none()
             }
+            Message::DeviceLost(info) => {
+                if self.device_lost_handled {
+                    return Task::none();
+                }
+                self.device_lost_handled = true;
+                self.device_lost_monitor.acknowledge(&info);
+                tracing::error!(
+                    reason = %info.reason,
+                    message = %info.message,
+                    "UI GPU device lost; requesting recovery dump and controlled restart"
+                );
+                self.preview = None;
+                self.preview_error = Some(format!("GPU device lost: {}", info.message));
+                if let Some(handler) = self.device_lost_handler.take() {
+                    handler(&info);
+                }
+                iced::exit()
+            }
             Message::Seek(time_us) => {
                 self.transport.seek(time_us);
-                self.submit_preview_request();
+                let now = Instant::now();
+                let in_series = self.interactive_scrub
+                    || self
+                        .scrub_last_seek_at
+                        .is_some_and(|last| now.duration_since(last) < SCRUB_DEBOUNCE);
+                self.scrub_last_seek_at = Some(now);
+                if in_series {
+                    self.interactive_scrub = true;
+                    self.scrub_generation = self.scrub_generation.wrapping_add(1);
+                    let generation = self.scrub_generation;
+                    self.scrub_debounce.schedule(generation);
+                    self.submit_preview_request();
+                } else {
+                    // A single click/seek renders the exact selected scale immediately; only a
+                    // drag/series within the debounce window enters interactive downscale mode.
+                    self.interactive_scrub = false;
+                    self.scrub_generation = self.scrub_generation.wrapping_add(1);
+                    self.scrub_debounce.cancel();
+                    self.submit_preview_request();
+                }
+                Task::none()
+            }
+            Message::ScrubDebounce(generation) => {
+                if generation == self.scrub_generation && self.interactive_scrub {
+                    self.interactive_scrub = false;
+                    self.scrub_last_seek_at = None;
+                    self.scrub_debounce.cancel();
+                    self.submit_preview_request();
+                }
                 Task::none()
             }
             Message::StepFrame(delta) => {
+                self.reset_scrub();
                 self.transport.pause();
                 let current_us = self.transport.playhead_us();
                 let fps = self.snapshot.project().canvas.fps;
@@ -836,7 +1052,8 @@ impl App {
                 Task::none()
             }
             Message::SetPreviewScale(scale) => {
-                if self.preview_scale != scale {
+                if self.preview_scale != scale || self.interactive_scrub {
+                    self.reset_scrub();
                     self.preview_scale = scale;
                     self.submit_preview_request();
                 }
@@ -845,6 +1062,7 @@ impl App {
             Message::TransportEvent(event) => {
                 let refresh = self.transport.apply_transport_event(event);
                 if refresh {
+                    self.reset_scrub();
                     self.submit_preview_request();
                 }
                 Task::none()
@@ -923,6 +1141,7 @@ impl App {
                 if snapshot_id == self.snapshot.identity()
                     && self.timeline_tool == TimelineTool::Move
                 {
+                    self.reset_scrub();
                     self.commit_clip_move(clip_id, target_track_id, timeline_start);
                 }
                 Task::none()
@@ -1276,7 +1495,24 @@ impl App {
         };
         let transport_events = transport_event_subscription(Arc::clone(&self.transport));
         let media_events = timeline_media_event_subscription(Arc::clone(&self.timeline_media));
-        Subscription::batch([window_open, color_space, transport_events, media_events])
+        let device_lost = device_lost_subscription(Arc::clone(&self.device_lost_monitor));
+        // Keep the debounce subscription tied to the scrubbing state, not the transient
+        // deadline: after the timer fires and clears its deadline, the already-produced
+        // Message::ScrubDebounce can still be in flight while an unrelated view update
+        // recomputes subscriptions.
+        let scrub_debounce = if self.interactive_scrub {
+            scrub_debounce_subscription(Arc::clone(&self.scrub_debounce))
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([
+            window_open,
+            color_space,
+            transport_events,
+            media_events,
+            device_lost,
+            scrub_debounce,
+        ])
     }
 }
 
@@ -1380,10 +1616,136 @@ fn timeline_media_event_subscription(service: Arc<TimelineMediaService>) -> Subs
     .map(|()| Message::TimelineMediaReady)
 }
 
-fn run_application(boot: impl Fn() -> App + 'static) -> iced::Result {
+#[derive(Clone)]
+struct DeviceLostSubscriptionKey(Arc<DeviceLostMonitor>);
+
+impl std::hash::Hash for DeviceLostSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+type DeviceLostEventStream =
+    std::pin::Pin<Box<dyn iced::futures::Stream<Item = DeviceLostInfo> + Send + 'static>>;
+
+fn device_lost_event_stream(key: &DeviceLostSubscriptionKey) -> DeviceLostEventStream {
+    let weak = Arc::downgrade(&key.0);
+    Box::pin(iced::futures::stream::unfold(
+        (weak, None::<u64>),
+        |(weak, last_seen)| async move {
+            let monitor = weak.upgrade()?;
+            let (id, info) = monitor.wait_event_after(last_seen).await;
+            drop(monitor);
+            Some((info, (weak, Some(id))))
+        },
+    ))
+}
+
+fn device_lost_subscription(monitor: Arc<DeviceLostMonitor>) -> Subscription<Message> {
+    Subscription::run_with(DeviceLostSubscriptionKey(monitor), device_lost_event_stream)
+        .map(Message::DeviceLost)
+}
+
+#[derive(Clone)]
+struct ScrubDebounceSubscriptionKey(Arc<ScrubDebounceState>);
+
+impl std::hash::Hash for ScrubDebounceSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+type ScrubDebounceEventStream =
+    std::pin::Pin<Box<dyn iced::futures::Stream<Item = u64> + Send + 'static>>;
+
+fn scrub_debounce_event_stream(key: &ScrubDebounceSubscriptionKey) -> ScrubDebounceEventStream {
+    let weak = Arc::downgrade(&key.0);
+    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
+        loop {
+            let state = weak.upgrade()?;
+            let notify = Arc::clone(&state.notify);
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let deadline = {
+                let inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.deadline
+            };
+            drop(state);
+            let Some((generation, deadline)) = deadline else {
+                notified.await;
+                continue;
+            };
+            tokio::select! {
+                () = &mut notified => continue,
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+            let state = weak.upgrade()?;
+            let fired = {
+                let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if inner.deadline == Some((generation, deadline)) {
+                    inner.deadline = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            drop(state);
+            if fired {
+                return Some((generation, weak));
+            }
+        }
+    }))
+}
+
+fn scrub_debounce_subscription(state: Arc<ScrubDebounceState>) -> Subscription<Message> {
+    Subscription::run_with(
+        ScrubDebounceSubscriptionKey(state),
+        scrub_debounce_event_stream,
+    )
+    .map(Message::ScrubDebounce)
+}
+
+fn finish_application_run(
+    gpu_slot: &GpuContextSlot,
+    monitor: &DeviceLostMonitor,
+    handler: Option<&DeviceLostHandler>,
+) {
+    if let Some(info) = monitor.take_pending()
+        && let Some(handler) = handler
+    {
+        // The event loop exited before the subscription message was handled (for example a
+        // window/render error); the stored report is still processed once on the main thread.
+        handler(&info);
+    }
+    if let Some(context) = gpu_slot.current() {
+        context.begin_shutdown();
+    }
+}
+
+fn run_application(
+    boot: impl Fn(Arc<GpuContextSlot>, Arc<DeviceLostMonitor>, Option<DeviceLostHandler>) -> App
+    + 'static,
+    adapter_policy: GpuAdapterPolicy,
+    device_lost_handler: Option<DeviceLostHandler>,
+) -> iced::Result {
+    let gpu_slot = Arc::new(GpuContextSlot::new());
+    let device_lost_monitor = Arc::new(DeviceLostMonitor::new());
+    let hooks_guard = install_gpu_hooks(
+        &adapter_policy,
+        Arc::clone(&gpu_slot),
+        Arc::clone(&device_lost_monitor),
+    );
+    let handler_for_boot = device_lost_handler.clone();
+    let boot_gpu_slot = Arc::clone(&gpu_slot);
+    let boot_monitor = Arc::clone(&device_lost_monitor);
     let mut application = iced::application(
         move || {
-            let mut app = boot();
+            let mut app = boot(
+                Arc::clone(&boot_gpu_slot),
+                Arc::clone(&boot_monitor),
+                handler_for_boot.clone(),
+            );
             let task = app.background_init_task();
             (app, task)
         },
@@ -1396,7 +1758,14 @@ fn run_application(boot: impl Fn() -> App + 'static) -> iced::Result {
     for bytes in fonts::EMBEDDED_FONTS {
         application = application.font(bytes);
     }
-    application.run()
+    let result = application.run();
+    finish_application_run(
+        &gpu_slot,
+        &device_lost_monitor,
+        device_lost_handler.as_ref(),
+    );
+    drop(hooks_guard);
+    result
 }
 
 fn load_boot_assets() -> (Settings, ThemeRegistry) {
@@ -1410,7 +1779,26 @@ fn load_boot_assets() -> (Settings, ThemeRegistry) {
 
 /// Runs the native Kerframe editor window on the `iced_wgpu` backend.
 pub fn run() -> iced::Result {
-    run_application(App::boot)
+    let (settings, registry) = load_boot_assets();
+    let policy = settings.hardware.gpu_adapter.clone();
+    let init = Arc::new(Mutex::new(Some((settings, registry))));
+    run_application(
+        move |gpu_slot, monitor, handler| {
+            let parts = init.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let Some((settings, registry)) = parts else {
+                return App::from_settings_with_runtime(
+                    Settings::default(),
+                    ThemeRegistry::builtin(),
+                    gpu_slot,
+                    monitor,
+                    handler,
+                );
+            };
+            App::from_settings_with_runtime(settings, registry, gpu_slot, monitor, handler)
+        },
+        policy,
+        None,
+    )
 }
 
 /// Runs the editor with a loaded project and CLI-wired audio transport.
@@ -1425,36 +1813,96 @@ pub fn run_editor_with_init(
     playback_factory: Option<PlaybackFactory>,
     recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
 ) -> iced::Result {
+    run_editor_with_init_and_handler(options, playback_factory, recovery_snapshot, None)
+}
+
+fn boot_editor_or_fallback(
+    options: EditorOptions,
+    playback_factory: Option<PlaybackFactory>,
+    recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    settings: Settings,
+    registry: ThemeRegistry,
+    gpu_slot: Arc<GpuContextSlot>,
+    monitor: Arc<DeviceLostMonitor>,
+    handler: Option<DeviceLostHandler>,
+) -> App {
+    let try_gpu_slot = Arc::clone(&gpu_slot);
+    let try_monitor = Arc::clone(&monitor);
+    let try_handler = handler.clone();
+    let try_recovery = recovery_snapshot.clone();
+    match App::try_from_editor_options_with_runtime(
+        options,
+        settings,
+        registry,
+        playback_factory,
+        try_recovery,
+        try_gpu_slot,
+        try_monitor,
+        try_handler,
+    ) {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(%error, "failed to initialize editor project; starting blank");
+            App::from_settings_with_runtime_and_recovery(
+                Settings::default(),
+                ThemeRegistry::builtin(),
+                gpu_slot,
+                monitor,
+                handler,
+                recovery_snapshot,
+            )
+        }
+    }
+}
+
+/// Runs the editor with an optional composition-root handler invoked on UI `DeviceLost`.
+pub fn run_editor_with_init_and_handler(
+    options: EditorOptions,
+    playback_factory: Option<PlaybackFactory>,
+    recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    device_lost_handler: Option<DeviceLostHandler>,
+) -> iced::Result {
+    let (settings, registry) = load_boot_assets();
+    let policy = settings.hardware.gpu_adapter.clone();
     let slot = Arc::new(Mutex::new(Some((
         options,
         playback_factory,
         recovery_snapshot,
+        settings,
+        registry,
     ))));
-    run_application(move || {
-        let init = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let Some((options, playback_factory, recovery_snapshot)) = init else {
-            return App::boot();
-        };
-        let (settings, registry) = load_boot_assets();
-        match App::try_from_editor_options_with_init(
-            options,
-            settings,
-            registry,
-            playback_factory,
-            recovery_snapshot,
-        ) {
-            Ok(app) => app,
-            Err(error) => {
-                tracing::error!(%error, "failed to initialize editor project; starting blank");
-                App::boot()
-            }
-        }
-    })
+    run_application(
+        move |gpu_slot, monitor, handler| {
+            let init = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let Some((options, playback_factory, recovery_snapshot, settings, registry)) = init
+            else {
+                return App::from_settings_with_runtime(
+                    Settings::default(),
+                    ThemeRegistry::builtin(),
+                    gpu_slot,
+                    monitor,
+                    handler,
+                );
+            };
+            boot_editor_or_fallback(
+                options,
+                playback_factory,
+                recovery_snapshot,
+                settings,
+                registry,
+                gpu_slot,
+                monitor,
+                handler,
+            )
+        },
+        policy,
+        device_lost_handler,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use iced::mouse;
@@ -1476,6 +1924,47 @@ mod tests {
     };
     use crate::transport::Transport;
     use kerframe_render::{PreviewOverride, PreviewScale};
+
+    struct TestPreviewBackend {
+        renderer: Arc<kerframe_render::PreviewRenderer<kerframe_render::RgbaFrame>>,
+    }
+
+    impl kerframe_render::PreviewBackend for TestPreviewBackend {
+        fn request(&self, request: kerframe_render::PreviewRequest) {
+            self.renderer.request(request);
+        }
+
+        fn clear(&self) {
+            self.renderer.clear();
+        }
+
+        fn frame_for_current(
+            &self,
+            _playhead_us: TimeUs,
+        ) -> Option<Arc<kerframe_render::PreviewFrame<kerframe_render::GpuPreviewImage>>> {
+            None
+        }
+
+        fn current_view_key(&self) -> Option<[u8; 32]> {
+            self.renderer.current_view_key()
+        }
+
+        fn is_current_complete(&self) -> bool {
+            self.renderer.is_current_complete()
+        }
+
+        fn current_error(&self) -> Option<String> {
+            self.renderer.current_error()
+        }
+    }
+
+    fn test_preview_backend(
+        renderer: &Arc<kerframe_render::PreviewRenderer<kerframe_render::RgbaFrame>>,
+    ) -> Arc<dyn kerframe_render::PreviewBackend> {
+        Arc::new(TestPreviewBackend {
+            renderer: Arc::clone(renderer),
+        })
+    }
 
     fn test_app_with_project(project: Project) -> Result<App, Box<dyn std::error::Error>> {
         App::try_from_editor_options(
@@ -1763,11 +2252,12 @@ mod tests {
                 })
             },
         )?);
+        let preview_for_wait = Arc::clone(&renderer);
         *app.preview_slot
             .lock()
-            .map_err(|_| "preview slot poisoned")? = Some(Ok(renderer));
+            .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
         let _ = app.update(Message::PreviewInitialized);
-        let preview = app.preview.as_ref().ok_or("preview installed")?;
+        assert!(app.preview.is_some());
         let expected = kerframe_render::PreviewRequest {
             snapshot: Arc::clone(&current_snapshot),
             playhead_us: 500_000,
@@ -1775,12 +2265,583 @@ mod tests {
             viewport_width: app.snapshot().project().canvas.width,
             viewport_height: app.snapshot().project().canvas.height,
             preview_override: None,
+            interactive_scrub: false,
         };
-        let frame = preview
+        let frame = preview_for_wait
             .wait_for_request(&expected, Duration::from_secs(2))
             .ok_or("deferred preview request with current snapshot/playhead")?;
         assert_eq!(frame.pts_us, 500_000);
         assert_eq!(current_snapshot.revision(), current_revision);
+        Ok(())
+    }
+
+    #[test]
+    fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        let mut track = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "Titles");
+        track.clips.push(text_clip("title", 0, 5_000_000));
+        project.push_track(track);
+        let mut app = test_app_with_project(project)?;
+        let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(
+            |request: &kerframe_render::PreviewRequest| {
+                let (width, height) = request.render_dimensions();
+                Ok(kerframe_render::RgbaFrame {
+                    width,
+                    height,
+                    data: vec![0; (width * height * 4) as usize],
+                })
+            },
+        )?);
+        let backend = test_preview_backend(&renderer);
+        *app.preview_slot
+            .lock()
+            .map_err(|_| "preview slot poisoned")? = Some(Ok(backend));
+        let _ = app.update(Message::PreviewInitialized);
+
+        // A single isolated click renders the exact selected scale immediately.
+        let _ = app.update(Message::Seek(1_000_000));
+        assert!(!app.preview_request().interactive_scrub);
+        let exact_request = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: app.transport().playhead_us(),
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+            interactive_scrub: false,
+        };
+        let exact_frame = renderer
+            .wait_for_request(&exact_request, Duration::from_secs(2))
+            .ok_or("single click exact preview frame")?;
+        assert_eq!(exact_frame.dimensions(), (64, 36));
+
+        // A rapid series enters interactive scrub with downscaled preview requests.
+        let first_generation = app.scrub_generation;
+        let _ = app.update(Message::Seek(2_000_000));
+        let second_generation = app.scrub_generation;
+        assert_ne!(first_generation, second_generation);
+        assert!(app.preview_request().interactive_scrub);
+        let scrub_request = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: app.transport().playhead_us(),
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+            interactive_scrub: true,
+        };
+        let scrub_frame = renderer
+            .wait_for_request(&scrub_request, Duration::from_secs(2))
+            .ok_or("interactive scrub preview frame")?;
+        assert_eq!(
+            scrub_frame.dimensions(),
+            (16, 9),
+            "Full scrubbing must downscale to Quarter resolution"
+        );
+
+        // A further rapid seek reschedules the single debounce and invalidates the old one.
+        let stale_generation = second_generation;
+        let _ = app.update(Message::Seek(2_500_000));
+        let latest_generation = app.scrub_generation;
+        assert_ne!(stale_generation, latest_generation);
+        let _ = app.update(Message::ScrubDebounce(stale_generation));
+        assert!(
+            app.preview_request().interactive_scrub,
+            "stale debounce must not end active scrubbing"
+        );
+        assert!(app.scrub_debounce.has_pending());
+        let _ = app.update(Message::ScrubDebounce(latest_generation));
+        assert!(!app.preview_request().interactive_scrub);
+        assert!(!app.scrub_debounce.has_pending());
+        let final_request = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: app.transport().playhead_us(),
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+            interactive_scrub: false,
+        };
+        let final_frame = renderer
+            .wait_for_request(&final_request, Duration::from_secs(2))
+            .ok_or("final full-quality preview frame")?;
+        assert_eq!(final_frame.dimensions(), (64, 36));
+        assert_ne!(scrub_frame.root_node_hash, final_frame.root_node_hash);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scrub_debounce_stream_coalesces_rapid_updates_into_one_message()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::futures::StreamExt;
+        let state = Arc::new(super::ScrubDebounceState::new());
+        let key = super::ScrubDebounceSubscriptionKey(Arc::clone(&state));
+        let mut stream = super::scrub_debounce_event_stream(&key);
+        state.schedule(1);
+        state.schedule(2);
+        let started = std::time::Instant::now();
+        let generation = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .map_err(|_| "scrub debounce stream timed out")?
+            .ok_or("scrub debounce stream ended")?;
+        assert_eq!(generation, 2, "only the latest generation may fire");
+        assert!(
+            started.elapsed() >= Duration::from_millis(40),
+            "debounce must wait for the 60ms quiet period"
+        );
+        // No stale timer/message burst remains after the single debounce fires.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), stream.next())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    fn subscription_contains_scrub_debounce(app: &App) -> bool {
+        use iced::advanced::subscription::{Hasher, into_recipes};
+        use std::hash::Hasher as _;
+
+        let scrub_recipe = super::scrub_debounce_subscription(Arc::clone(&app.scrub_debounce));
+        let scrub_recipe = into_recipes(scrub_recipe)
+            .pop()
+            .expect("scrub debounce subscription has a recipe");
+        let mut scrub_hasher = Hasher::default();
+        scrub_recipe.hash(&mut scrub_hasher);
+        let scrub_id = scrub_hasher.finish();
+        into_recipes(app.subscription()).into_iter().any(|recipe| {
+            let mut hasher = Hasher::default();
+            recipe.hash(&mut hasher);
+            hasher.finish() == scrub_id
+        })
+    }
+
+    #[tokio::test]
+    async fn scrub_debounce_subscription_survives_until_fired_message_is_delivered()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::futures::StreamExt;
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        let mut track = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "Titles");
+        track.clips.push(text_clip("title", 0, 5_000_000));
+        project.push_track(track);
+        let mut app = test_app_with_project(project)?;
+        let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(
+            |request: &kerframe_render::PreviewRequest| {
+                let (width, height) = request.render_dimensions();
+                Ok(kerframe_render::RgbaFrame {
+                    width,
+                    height,
+                    data: vec![0; (width * height * 4) as usize],
+                })
+            },
+        )?);
+        *app.preview_slot
+            .lock()
+            .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
+        let _ = app.update(Message::PreviewInitialized);
+
+        // Enter interactive scrub so a debounce deadline and subscription exist.
+        let _ = app.update(Message::Seek(1_000_000));
+        let _ = app.update(Message::Seek(1_100_000));
+        assert!(app.interactive_scrub);
+        assert!(app.scrub_debounce.has_pending());
+        assert!(subscription_contains_scrub_debounce(&app));
+
+        // Simulate the subscription timer firing while its Message::ScrubDebounce is not yet
+        // delivered to App::update: the stream clears the deadline before yielding.
+        let key = super::ScrubDebounceSubscriptionKey(Arc::clone(&app.scrub_debounce));
+        let mut stream = super::scrub_debounce_event_stream(&key);
+        let fired_generation = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .map_err(|_| "scrub debounce timer did not fire")?
+            .ok_or("scrub debounce stream ended before firing")?;
+        assert_eq!(fired_generation, app.scrub_generation);
+        assert!(
+            !app.scrub_debounce.has_pending(),
+            "fired timer clears the deadline before delivery"
+        );
+        assert!(app.interactive_scrub);
+
+        // An unrelated update before Message::ScrubDebounce arrives must not drop the
+        // subscription or schedule another message.
+        let _ = app.update(Message::DismissActionError);
+        assert!(app.interactive_scrub);
+        assert!(!app.scrub_debounce.has_pending());
+        assert!(
+            subscription_contains_scrub_debounce(&app),
+            "subscription must stay bound to interactive_scrub until delivery"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), stream.next())
+                .await
+                .is_err(),
+            "fired debounce must not emit a duplicate message"
+        );
+
+        // Delivering the fired message ends scrub, drops the subscription and renders once.
+        let _ = app.update(Message::ScrubDebounce(fired_generation));
+        assert!(!app.interactive_scrub);
+        assert!(!app.scrub_debounce.has_pending());
+        assert!(!subscription_contains_scrub_debounce(&app));
+        let final_request = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: app.transport().playhead_us(),
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+            interactive_scrub: false,
+        };
+        assert!(
+            renderer
+                .wait_for_request(&final_request, Duration::from_secs(2))
+                .is_some(),
+            "final full-scale preview request was not submitted"
+        );
+
+        // Stale or repeated debounce messages and reset_scrub are no-ops after idle.
+        let generation = app.scrub_generation;
+        let _ = app.update(Message::ScrubDebounce(generation));
+        assert!(!app.interactive_scrub);
+        assert!(!app.scrub_debounce.has_pending());
+
+        // A cancelled scrub drops the subscription and ignores its stale generation.
+        let _ = app.update(Message::Seek(2_000_000));
+        let _ = app.update(Message::Seek(2_100_000));
+        assert!(app.interactive_scrub);
+        assert!(subscription_contains_scrub_debounce(&app));
+        let stale_generation = app.scrub_generation;
+        app.reset_scrub();
+        assert!(!app.interactive_scrub);
+        assert!(!app.scrub_debounce.has_pending());
+        assert!(!subscription_contains_scrub_debounce(&app));
+        let _ = app.update(Message::ScrubDebounce(stale_generation));
+        assert!(!app.interactive_scrub);
+        assert!(!app.scrub_debounce.has_pending());
+        Ok(())
+    }
+
+    #[test]
+    fn transitions_cancel_scrub_and_pending_debounce_including_immediate_play()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        let mut track = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "Titles");
+        track.clips.push(text_clip("title", 0, 5_000_000));
+        project.push_track(track);
+        let mut app = test_app_with_project(project)?;
+        let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(
+            |request: &kerframe_render::PreviewRequest| {
+                let (width, height) = request.render_dimensions();
+                Ok(kerframe_render::RgbaFrame {
+                    width,
+                    height,
+                    data: vec![0; (width * height * 4) as usize],
+                })
+            },
+        )?);
+        *app.preview_slot
+            .lock()
+            .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
+        let _ = app.update(Message::PreviewInitialized);
+
+        let enter_scrub = |app: &mut App| {
+            app.scrub_last_seek_at = None;
+            let _ = app.update(Message::Seek(1_000_000));
+            let _ = app.update(Message::Seek(1_100_000));
+            assert!(app.preview_request().interactive_scrub);
+            assert!(app.scrub_debounce.has_pending());
+        };
+
+        // Immediate Play cancels scrub and the pending debounce, rendering exact playback.
+        enter_scrub(&mut app);
+        let _ = app.update(Message::TogglePlayback);
+        assert!(app.transport().is_playing());
+        assert!(!app.preview_request().interactive_scrub);
+        assert!(!app.scrub_debounce.has_pending());
+        let _ = app.update(Message::TogglePlayback);
+
+        // StepFrame cancels scrub.
+        enter_scrub(&mut app);
+        let _ = app.update(Message::StepFrame(1));
+        assert!(!app.preview_request().interactive_scrub);
+        assert!(!app.scrub_debounce.has_pending());
+        let stale_generation = app.scrub_generation;
+
+        // Scale change cancels scrub and uses the new exact scale.
+        enter_scrub(&mut app);
+        let _ = app.update(Message::SetPreviewScale(PreviewScale::Half));
+        assert!(!app.preview_request().interactive_scrub);
+        assert_eq!(app.preview_scale(), PreviewScale::Half);
+        assert!(!app.scrub_debounce.has_pending());
+
+        // Undo/Redo and MoveClip/engine changes cancel scrub.
+        let _ = app.apply_transaction(Transaction::new(
+            "add track",
+            EditSource::Human,
+            vec![EditCommand::AddTrack {
+                track: Track::new(TrackId::from("t2"), TrackKind::Video, "Video"),
+            }],
+        ))?;
+        enter_scrub(&mut app);
+        let _ = app.update(Message::Undo);
+        assert!(!app.preview_request().interactive_scrub);
+        assert!(!app.scrub_debounce.has_pending());
+        enter_scrub(&mut app);
+        let _ = app.update(Message::Redo);
+        assert!(!app.preview_request().interactive_scrub);
+        assert!(!app.scrub_debounce.has_pending());
+
+        // Stale debounce from a cancelled scrub is ignored.
+        enter_scrub(&mut app);
+        let generation = app.scrub_generation;
+        let _ = app.update(Message::TogglePlayback);
+        let _ = app.update(Message::TogglePlayback);
+        let _ = app.update(Message::ScrubDebounce(generation));
+        assert!(!app.preview_request().interactive_scrub);
+        let _ = stale_generation;
+        Ok(())
+    }
+
+    #[test]
+    fn drag_preview_override_survives_scrub_and_final_debounce()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        push_text_track(&mut project, "t1", &[("a", 1_000_000, 2_000_000)]);
+        push_text_track(&mut project, "t2", &[]);
+        let mut app = test_app_with_project(project)?;
+        let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(
+            |request: &kerframe_render::PreviewRequest| {
+                let (width, height) = request.render_dimensions();
+                Ok(kerframe_render::RgbaFrame {
+                    width,
+                    height,
+                    data: vec![0; (width * height * 4) as usize],
+                })
+            },
+        )?);
+        *app.preview_slot
+            .lock()
+            .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
+        let _ = app.update(Message::PreviewInitialized);
+        app.timeline_tool = TimelineTool::Move;
+        app.scrub_last_seek_at = None;
+        let _ = app.update(Message::Seek(1_500_000));
+        let _ = app.update(Message::Seek(1_600_000));
+        assert!(app.preview_request().interactive_scrub);
+        let placement = PreviewOverride {
+            clip_id: ClipId::from("a"),
+            source_start: 1_000_000,
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 2_200_000,
+        };
+        let _ = app.update(Message::ClipMovePreview(
+            app.snapshot.identity(),
+            Some(placement.clone()),
+        ));
+        let scrub_request = app.preview_request();
+        assert_eq!(scrub_request.preview_override, Some(placement.clone()));
+        assert!(scrub_request.interactive_scrub);
+        let generation = app.scrub_generation;
+        let _ = app.update(Message::ScrubDebounce(generation));
+        let final_request = app.preview_request();
+        assert!(!final_request.interactive_scrub);
+        assert_eq!(final_request.preview_override, Some(placement));
+        Ok(())
+    }
+
+    #[test]
+    fn device_lost_message_invokes_composition_handler_once_and_acknowledges_monitor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_handler = Arc::clone(&calls);
+        let handler: crate::gpu_runtime::DeviceLostHandler = Arc::new(move |info| {
+            if let Ok(mut calls) = calls_handler.lock() {
+                calls.push(info.clone());
+            }
+        });
+        let monitor = Arc::new(crate::gpu_runtime::DeviceLostMonitor::new());
+        let mut app = App::try_from_editor_options_with_runtime(
+            EditorOptions {
+                project: Project::new(CanvasSettings::default()),
+                project_dir: None,
+                playback: None,
+                playback_error: Some("test audio disabled".to_owned()),
+            },
+            Settings::default(),
+            ThemeRegistry::builtin(),
+            None,
+            None,
+            Arc::new(crate::gpu_runtime::GpuContextSlot::new()),
+            Arc::clone(&monitor),
+            Some(handler),
+        )?;
+        let info = crate::gpu_runtime::DeviceLostInfo {
+            reason: "Lost".to_owned(),
+            message: "simulated UI GPU loss".to_owned(),
+        };
+        monitor.report(info.reason.clone(), info.message.clone());
+        let pending = monitor.pending().ok_or("monitor stored device lost")?;
+        assert_eq!(pending, info);
+        let _task = app.update(Message::DeviceLost(pending.clone()));
+        assert!(
+            monitor.pending().is_none(),
+            "UI must acknowledge the report"
+        );
+        // Duplicate messages/callbacks for the same loss never invoke the handler twice.
+        let _task = app.update(Message::DeviceLost(pending));
+        let calls = calls.lock().map_err(|_| "calls lock poisoned")?;
+        assert_eq!(calls.as_slice(), &[info]);
+        assert!(
+            app.preview_error()
+                .is_some_and(|error| error.contains("simulated UI GPU loss"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn device_lost_subscription_yields_once_until_acknowledged_and_keeps_late_subscriber()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::futures::StreamExt;
+        let monitor = Arc::new(crate::gpu_runtime::DeviceLostMonitor::new());
+        let key = super::DeviceLostSubscriptionKey(Arc::clone(&monitor));
+        let mut stream = super::device_lost_event_stream(&key);
+        assert!(iced::futures::poll!(stream.next()).is_pending());
+        monitor.report("Lost".to_owned(), "wake".to_owned());
+        let info = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .map_err(|_| "device lost stream timed out")?
+            .ok_or("device lost stream ended")?;
+        assert_eq!(info.message, "wake");
+        // The subscription does not spam the same report while the UI handles it.
+        assert!(iced::futures::poll!(stream.next()).is_pending());
+        assert_eq!(monitor.pending(), Some(info.clone()));
+        // A late subscriber still sees the unhandled report and yields it once.
+        let late_key = super::DeviceLostSubscriptionKey(Arc::clone(&monitor));
+        let mut late = super::device_lost_event_stream(&late_key);
+        let late_info = tokio::time::timeout(Duration::from_secs(2), late.next())
+            .await
+            .map_err(|_| "late device lost stream timed out")?
+            .ok_or("late device lost stream ended")?;
+        assert_eq!(late_info, info);
+        assert!(iced::futures::poll!(late.next()).is_pending());
+        monitor.acknowledge(&info);
+        assert!(monitor.pending().is_none());
+        assert!(iced::futures::poll!(stream.next()).is_pending());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn early_run_exit_still_processes_unhandled_device_lost_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::futures::StreamExt;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_handler = Arc::clone(&calls);
+        let handler: crate::gpu_runtime::DeviceLostHandler = Arc::new(move |info| {
+            if let Ok(mut calls) = calls_handler.lock() {
+                calls.push(info.clone());
+            }
+        });
+        let monitor = Arc::new(crate::gpu_runtime::DeviceLostMonitor::new());
+        let slot = Arc::new(crate::gpu_runtime::GpuContextSlot::new());
+        let key = super::DeviceLostSubscriptionKey(Arc::clone(&monitor));
+        let mut stream = super::device_lost_event_stream(&key);
+        monitor.report("Lost".to_owned(), "lost before UI message".to_owned());
+        // Simulate the subscription reading the event while application.run() exits with an
+        // error before Message::DeviceLost is delivered/handled.
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .map_err(|_| "device lost stream timed out")?
+            .ok_or("device lost stream ended")?;
+        assert_eq!(read.message, "lost before UI message");
+        super::finish_application_run(&slot, &monitor, Some(&handler));
+        super::finish_application_run(&slot, &monitor, Some(&handler));
+        let calls = calls.lock().map_err(|_| "calls lock poisoned")?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].message, "lost before UI message");
+        assert!(monitor.pending().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn boot_fallback_keeps_runtime_objects_handler_and_empty_recovery_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let slot = Arc::new(crate::gpu_runtime::GpuContextSlot::new());
+        let monitor = Arc::new(crate::gpu_runtime::DeviceLostMonitor::new());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_handler = Arc::clone(&calls);
+        let handler: crate::gpu_runtime::DeviceLostHandler = Arc::new(move |info| {
+            if let Ok(mut calls) = calls_handler.lock() {
+                calls.push(info.clone());
+            }
+        });
+        let recovery_slot =
+            Arc::new(kerframe_core::ArcSwapOption::<kerframe_core::ProjectSnapshot>::empty());
+        let invalid_project = Project::new(CanvasSettings {
+            width: 0,
+            height: 0,
+            ..CanvasSettings::default()
+        });
+        let mut app = super::boot_editor_or_fallback(
+            EditorOptions {
+                project: invalid_project,
+                project_dir: None,
+                playback: None,
+                playback_error: Some("test audio disabled".to_owned()),
+            },
+            None,
+            Some(Arc::clone(&recovery_slot)),
+            Settings::default(),
+            ThemeRegistry::builtin(),
+            Arc::clone(&slot),
+            Arc::clone(&monitor),
+            Some(handler),
+        );
+        assert!(
+            Arc::ptr_eq(&app.gpu_slot, &slot),
+            "fallback must keep the original GPU context slot"
+        );
+        assert!(
+            Arc::ptr_eq(&app.device_lost_monitor, &monitor),
+            "fallback must keep the original device-lost monitor"
+        );
+        let initial = recovery_slot
+            .load_full()
+            .ok_or("fallback stores an empty recovery project snapshot")?;
+        assert_eq!(initial.revision(), 0);
+        assert!(initial.project().timeline.tracks.is_empty());
+        assert_eq!(initial.project().canvas, CanvasSettings::default());
+
+        monitor.report("Lost".to_owned(), "fallback loss".to_owned());
+        let info = monitor.pending().ok_or("monitor retains report")?;
+        let _ = app.update(Message::DeviceLost(info));
+        let calls = calls.lock().map_err(|_| "calls lock poisoned")?;
+        assert_eq!(calls.len(), 1, "fallback retains the composition handler");
+        assert_eq!(calls[0].message, "fallback loss");
         Ok(())
     }
 
@@ -2395,7 +3456,7 @@ mod tests {
         )?);
         *app.preview_slot
             .lock()
-            .map_err(|_| "preview slot poisoned")? = Some(Ok(Arc::clone(&renderer)));
+            .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
         let _ = app.update(Message::PreviewInitialized);
         assert!(app.preview.is_some());
         let _ = app.update(Message::Seek(1_000_000));
@@ -2406,6 +3467,7 @@ mod tests {
             viewport_width: app.snapshot().project().canvas.width,
             viewport_height: app.snapshot().project().canvas.height,
             preview_override: None,
+            interactive_scrub: false,
         };
         let frame = renderer
             .wait_for_request(&expected, Duration::from_secs(2))
@@ -2583,7 +3645,7 @@ mod tests {
                 data: vec![0; 4],
             })
         })?);
-        app.preview = Some(Arc::clone(&renderer));
+        app.preview = Some(test_preview_backend(&renderer));
         app.set_timeline_tool(TimelineTool::Move);
         let _ = app.update(Message::Seek(50_000));
         let base = renderer
@@ -2621,10 +3683,13 @@ mod tests {
             .wait_rendered(3, Duration::from_secs(2))
             .ok_or("restore")?;
         assert_eq!(restored.root_node_hash, base.root_node_hash);
+        app.scrub_last_seek_at = None;
         let _ = app.update(Message::Seek(1_000_000));
         assert_ne!(renderer.current_view_key(), base_key);
+        app.scrub_last_seek_at = None;
         let _ = app.update(Message::Seek(3_000_000));
         assert_eq!(renderer.current_view_key(), base_key);
+        app.scrub_last_seek_at = None;
         let _ = app.update(Message::Seek(4_000_000));
         assert_ne!(renderer.current_view_key(), base_key);
         let _ = app.update(Message::ClipMovePreview(id, None));
@@ -2648,7 +3713,7 @@ mod tests {
         )?);
         *app.preview_slot
             .lock()
-            .map_err(|_| "preview slot poisoned")? = Some(Ok(Arc::clone(&renderer)));
+            .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
         let _ = app.update(Message::Seek(1_500_000));
         let _ = app.update(Message::PreviewInitialized);
         let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
@@ -2710,6 +3775,7 @@ mod tests {
             viewport_width: app.snapshot().project().canvas.width,
             viewport_height: app.snapshot().project().canvas.height,
             preview_override: Some(preview_override),
+            interactive_scrub: false,
         };
         assert!(
             renderer

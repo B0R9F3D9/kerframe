@@ -138,6 +138,7 @@ mod gpu;
 mod gpu_context;
 mod layer_pass;
 mod output_pass;
+mod present;
 mod preview;
 pub mod scene;
 pub mod shaders;
@@ -152,9 +153,11 @@ pub use export::{
 };
 pub use frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
 pub use gpu_context::GpuContext;
+pub use present::{PreviewPresentTracker, PreviewSlotLease};
 pub use preview::{
-    ClockSample, DEFAULT_VSYNC_INTERVAL, MasterClock, PREVIEW_QUEUE_DEPTH, PREVIEW_RING_SLOTS,
-    PreviewFrame, PreviewRenderer, PreviewRendererConfig, PreviewRequest, PreviewScale,
+    ClockSample, DEFAULT_VSYNC_INTERVAL, GpuPreviewImage, MasterClock, PREVIEW_QUEUE_DEPTH,
+    PREVIEW_RING_SLOTS, PreviewBackend, PreviewFrame, PreviewImage, PreviewRenderer,
+    PreviewRendererConfig, PreviewRequest, PreviewScale,
 };
 pub use scene::PreviewOverride;
 pub use wgpu;

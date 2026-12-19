@@ -655,6 +655,128 @@ pub(crate) fn encode_output_to_surface(
     Ok(())
 }
 
+struct PreviewOutputCacheEntry {
+    work_generation: u64,
+    bind_group: wgpu::BindGroup,
+}
+
+#[derive(Default)]
+struct PreviewOutputCacheInner {
+    entry: Option<PreviewOutputCacheEntry>,
+    creations: u64,
+}
+
+/// Bounded cache of the preview output bind group keyed by the stable work-texture
+/// generation. Recreated/cleared work textures invalidate the entry and drop its bind group.
+#[derive(Default)]
+pub(crate) struct PreviewOutputCache {
+    inner: Mutex<PreviewOutputCacheInner>,
+}
+
+impl PreviewOutputCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn bind_group(
+        &self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        work_view: &wgpu::TextureView,
+        work_generation: u64,
+    ) -> wgpu::BindGroup {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.entry.as_ref()
+            && entry.work_generation == work_generation
+        {
+            return entry.bind_group.clone();
+        }
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerframe-preview-output-bind-group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(work_view),
+            }],
+        });
+        inner.entry = Some(PreviewOutputCacheEntry {
+            work_generation,
+            bind_group: bind_group.clone(),
+        });
+        inner.creations = inner.creations.saturating_add(1);
+        bind_group
+    }
+
+    pub(crate) fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_entries(&self) -> usize {
+        usize::from(
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry
+                .is_some(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn creations(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .creations
+    }
+}
+
+/// Encodes the preview render pass into an sRGB render target (`Rgba8UnormSrgb`). The fragment
+/// shader returns linear premultiplied color for hardware sRGB OETF on store; sampling the
+/// resulting sRGB view decodes and filters in linear premultiplied space.
+pub(crate) fn encode_preview_output(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    gpu: &GpuResources,
+    work_view: &wgpu::TextureView,
+    work_generation: u64,
+    preview_cache: &PreviewOutputCache,
+    target_view: &wgpu::TextureView,
+    keep: &mut KeepAlive,
+) -> Result<(), RenderError> {
+    let bind_group = preview_cache.bind_group(
+        device,
+        &gpu.preview_output_layout,
+        work_view,
+        work_generation,
+    );
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("kerframe-preview-output-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&gpu.preview_output_pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    keep.store_bind_group(bind_group);
+    Ok(())
+}
+
 /// Encodes the unified Tier-3 dense output compute pass for `format` into `encoder`.
 pub(crate) fn encode_output(
     device: &wgpu::Device,
