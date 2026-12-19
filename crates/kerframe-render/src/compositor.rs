@@ -123,6 +123,10 @@ pub struct FrameTimings {
     pub decode: Duration,
     /// Time spent converting, compositing, converting output and reading back to RAM.
     pub composite: Duration,
+    /// Host-to-device layer uploads performed for this frame.
+    pub upload_copies: u32,
+    /// Device-to-host output readbacks performed for this frame.
+    pub readback_copies: u32,
 }
 
 /// Output format selected for [`Compositor::benchmark_frame_stages`].
@@ -148,6 +152,10 @@ pub struct BenchFrameTimings {
     pub output: Duration,
     /// Output byte payload size read back on host.
     pub byte_len: usize,
+    /// Host-to-device layer uploads performed for this frame.
+    pub upload_copies: u32,
+    /// Device-to-host output readbacks performed for this frame.
+    pub readback_copies: u32,
     /// Dense bytes read back for the frame (in the requested bench format).
     pub data: Vec<u8>,
 }
@@ -648,7 +656,7 @@ impl Compositor {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kerframe-bench-scene"),
                 });
-            let (work_view, _work_generation) = self.encode_scene(
+            let (work_view, _work_generation, upload_copies) = self.encode_scene(
                 device,
                 queue,
                 &layers,
@@ -702,6 +710,8 @@ impl Compositor {
                 composite,
                 output,
                 byte_len,
+                upload_copies,
+                readback_copies: 1,
                 data,
             })
         })
@@ -798,7 +808,7 @@ impl Compositor {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-output-encoder"),
             });
-            let (work_view, _work_generation) = self.encode_scene(
+            let (work_view, _work_generation, upload_copies) = self.encode_scene(
                 device,
                 queue,
                 &layers,
@@ -831,6 +841,8 @@ impl Compositor {
                 timings: FrameTimings {
                     decode: decode_time,
                     composite: composite_time,
+                    upload_copies,
+                    readback_copies: 0,
                 },
             })
         })
@@ -874,6 +886,7 @@ impl Compositor {
             },
         )?;
         timings.composite = timings.composite.saturating_add(readback_started.elapsed());
+        timings.readback_copies = timings.readback_copies.saturating_add(1);
         Ok((value, timings))
     }
 
@@ -1037,7 +1050,7 @@ impl Compositor {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-preview-encoder"),
             });
-            let (work_view, work_generation) = self.encode_scene(
+            let (work_view, work_generation, upload_copies) = self.encode_scene(
                 device,
                 queue,
                 layers,
@@ -1074,6 +1087,8 @@ impl Compositor {
             Ok(FrameTimings {
                 decode: decode_time,
                 composite: composite_started.elapsed(),
+                upload_copies,
+                readback_copies: 0,
             })
         })
     }
@@ -1302,7 +1317,7 @@ impl Compositor {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-surface-encoder"),
             });
-            let (work_view, _work_generation) = self.encode_scene(
+            let (work_view, _work_generation, _) = self.encode_scene(
                 device,
                 queue,
                 &layers,
@@ -1371,12 +1386,12 @@ impl Compositor {
         cache_key: Option<&LayerFrameKey>,
         mip_levels: u32,
         keep: &mut KeepAlive,
-    ) -> Result<wgpu::TextureView, RenderError> {
+    ) -> Result<(wgpu::TextureView, bool), RenderError> {
         if let Some(key) = cache_key {
             let cached = lock_layer_cache(&self.layer_cache).get(key, mip_levels);
             if let Some(view) = cached {
                 keep.retain_texture(view.texture().clone());
-                return Ok(view);
+                return Ok((view, false));
             }
         }
         let view =
@@ -1384,7 +1399,7 @@ impl Compositor {
         if let Some(key) = cache_key {
             lock_layer_cache(&self.layer_cache).insert(key.clone(), mip_levels, view.clone());
         }
-        Ok(view)
+        Ok((view, true))
     }
 
     /// Returns the reusable full-frame work texture view for `(width, height)`, recreating the
@@ -1485,9 +1500,10 @@ impl Compositor {
         height: u32,
         encoder: &mut wgpu::CommandEncoder,
         keep: &mut KeepAlive,
-    ) -> Result<(wgpu::TextureView, u64), RenderError> {
+    ) -> Result<(wgpu::TextureView, u64, u32), RenderError> {
         let (work_view, work_generation) = self.acquire_work_texture(device, width, height, keep);
         let work_texture = work_view.texture().clone();
+        let mut uploaded_copies = 0_u32;
 
         // Prepare layer textures, uniforms metadata and the Multiply/opaque-backdrop state
         // machine before recording draws so the single per-frame storage buffer can be uploaded
@@ -1541,10 +1557,10 @@ impl Compositor {
             } else {
                 None
             };
-            let layer_view = match &layer.content {
+            let (layer_view, uploaded) = match &layer.content {
                 LayerContent::Frame(frame) => {
                     let mip_levels = required_mip_levels(layer, frame);
-                    Some(self.acquire_layer_texture(
+                    let (view, uploaded) = self.acquire_layer_texture(
                         device,
                         queue,
                         encoder,
@@ -1552,10 +1568,12 @@ impl Compositor {
                         layer.cache_key.as_ref(),
                         mip_levels,
                         keep,
-                    )?)
+                    )?;
+                    (Some(view), uploaded)
                 }
-                LayerContent::Placeholder => None,
+                LayerContent::Placeholder => (None, false),
             };
+            uploaded_copies = uploaded_copies.saturating_add(u32::from(uploaded));
             let placeholder = layer_placeholder(layer, layer_view.as_ref());
             let backdrop_origin = scratch_aabb.map(|aabb| [aabb.x, aabb.y]).unwrap_or([0, 0]);
             infos.push(DrawInfo {
@@ -1635,7 +1653,7 @@ impl Compositor {
             // transparent black.
             encode_clear_work(encoder, &work_view);
         }
-        Ok((work_view, work_generation))
+        Ok((work_view, work_generation, uploaded_copies))
     }
 }
 

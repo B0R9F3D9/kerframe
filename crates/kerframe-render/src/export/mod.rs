@@ -56,10 +56,16 @@ pub struct ExportTimings {
     pub decode_total: Duration,
     /// Total time spent compositing, converting output and reading back on the GPU path.
     pub composite_total: Duration,
-    /// Total time in the native video/audio codec and muxer.
+    /// Total time in the native video/audio codec submission/drain.
     pub encode_total: Duration,
+    /// Total time flushing codecs, writing the trailer and finalizing the output file.
+    pub finalize_total: Duration,
     /// Total time waiting for or reading PCM from the audio adapter.
     pub audio_total: Duration,
+    /// Total host-to-device layer uploads across rendered frames.
+    pub upload_copies: u64,
+    /// Total device-to-host output readbacks across rendered frames.
+    pub readback_copies: u64,
 }
 
 impl ExportTimings {
@@ -73,9 +79,17 @@ impl ExportTimings {
         average(self.composite_total, self.frames)
     }
 
-    /// Average native encode/mux time per frame.
+    /// Average native encode/mux submission time per frame.
     pub fn encode_average(&self) -> Duration {
         average(self.encode_total, self.frames)
+    }
+
+    /// Average native encode time per frame including finalize amortized over frames.
+    pub fn encode_with_finalize_average(&self) -> Duration {
+        average(
+            self.encode_total.saturating_add(self.finalize_total),
+            self.frames,
+        )
     }
 
     /// Stage with the largest cumulative time (`Composite` maps to [`ExportBottleneck::Gpu`]).
@@ -90,25 +104,29 @@ impl ExportTimings {
     ///     decode_total: Duration::from_millis(4),
     ///     composite_total: Duration::from_millis(10),
     ///     encode_total: Duration::from_millis(6),
+    ///     finalize_total: Duration::ZERO,
     ///     audio_total: Duration::ZERO,
+    ///     upload_copies: 2,
+    ///     readback_copies: 2,
     /// };
     /// assert_eq!(timings.bottleneck(), ExportBottleneck::Gpu);
     /// assert_eq!(timings.composite_average(), Duration::from_millis(5));
     /// ```
     pub fn bottleneck(&self) -> ExportBottleneck {
+        let encode_total = self.encode_total.saturating_add(self.finalize_total);
         if self.audio_total
             > self
                 .decode_total
                 .max(self.composite_total)
-                .max(self.encode_total)
+                .max(encode_total)
         {
             ExportBottleneck::AudioMix
         } else if !self.decode_total.is_zero()
             && self.decode_total >= self.composite_total
-            && self.decode_total >= self.encode_total
+            && self.decode_total >= encode_total
         {
             ExportBottleneck::Decode
-        } else if self.composite_total >= self.encode_total {
+        } else if self.composite_total >= encode_total {
             ExportBottleneck::Gpu
         } else {
             ExportBottleneck::Encode
@@ -233,6 +251,8 @@ pub struct ExportReport {
     pub elapsed: Duration,
     /// Aggregated stage timings.
     pub timings: ExportTimings,
+    /// Wall-clock deltas between completed frames (first delta starts at export start).
+    pub frame_intervals: Vec<Duration>,
     /// Optional decode/cache counters supplied by the owning provider.
     pub source_stats: Option<(CacheStats, DecodeStats)>,
 }
@@ -462,7 +482,7 @@ fn run_export(
         options.clone(),
     )?;
     let mut timings = ExportTimings::default();
-    let source_stats = if let Some((spec, decode)) = video {
+    let (source_stats, frame_intervals) = if let Some((spec, decode)) = video {
         render_frames(
             gpu,
             compositor,
@@ -477,7 +497,7 @@ fn run_export(
             on_status,
         )?
     } else {
-        None
+        (None, Vec::new())
     };
     let rendered = timings.frames;
     timings.encode_total = encoder.encode_elapsed();
@@ -536,6 +556,7 @@ fn run_export(
     }
     let encoded = encoder.join()?;
     timings.encode_total = encoded.encode_total;
+    timings.finalize_total = encoded.finalize_total;
     timings.audio_total = encoded.audio_total;
     let elapsed = started.elapsed();
 
@@ -563,6 +584,7 @@ fn run_export(
         ffmpeg_args: plan.ffmpeg_args,
         elapsed,
         timings,
+        frame_intervals,
         source_stats,
     })
 }
@@ -579,8 +601,9 @@ fn render_frames(
     timings: &mut ExportTimings,
     options: &ExportOptions,
     on_status: &mut dyn FnMut(ExportStatus),
-) -> Result<Option<SourceStats>, RenderError> {
+) -> Result<(Option<SourceStats>, Vec<Duration>), RenderError> {
     let total_frames = plan.total_frames;
+    let mut frame_intervals = Vec::with_capacity(usize::try_from(total_frames).unwrap_or(0));
     let mut slots = (0..EXPORT_PIPELINE_DEPTH)
         .map(|_| EncodeInputFrame::new(video))
         .collect::<Result<Vec<_>, _>>()?;
@@ -649,13 +672,21 @@ fn render_frames(
         encoder.submit(slot)?;
         timings.decode_total = timings.decode_total.saturating_add(stage.decode);
         timings.composite_total = timings.composite_total.saturating_add(stage.composite);
+        timings.upload_copies = timings
+            .upload_copies
+            .saturating_add(u64::from(stage.upload_copies));
+        timings.readback_copies = timings
+            .readback_copies
+            .saturating_add(u64::from(stage.readback_copies));
         timings.encode_total = encoder.encode_elapsed();
         timings.audio_total = encoder.audio_elapsed();
         timings.frames += 1;
         let audio_pass = encoder.audio_pass();
 
         let now = Instant::now();
-        rate_window.record(now.saturating_duration_since(last_frame_mark));
+        let delta = now.saturating_duration_since(last_frame_mark);
+        frame_intervals.push(delta);
+        rate_window.record(delta);
         last_frame_mark = now;
         let sample = rate_window.sample(total_frames.saturating_sub(timings.frames), project_fps);
         on_status(ExportStatus {
@@ -673,7 +704,7 @@ fn render_frames(
         });
     }
 
-    decode.finish()
+    Ok((decode.finish()?, frame_intervals))
 }
 
 type ProviderFactory = Box<dyn FnOnce() -> Box<dyn FrameProvider> + Send>;
@@ -1054,7 +1085,11 @@ fn encode_loop(
     if cancel_encode(options, &state.stop) {
         return Err(RenderError::ExportCancelled);
     }
+    let finalize_started = Instant::now();
     encoder.finish()?;
+    timings.finalize_total = timings
+        .finalize_total
+        .saturating_add(finalize_started.elapsed());
     Ok(timings)
 }
 
@@ -1146,7 +1181,10 @@ mod tests {
             decode_total: Duration::from_millis(2),
             composite_total: Duration::from_millis(4),
             encode_total: Duration::from_millis(20),
+            finalize_total: Duration::ZERO,
             audio_total: Duration::ZERO,
+            upload_copies: 0,
+            readback_copies: 0,
         };
         assert_eq!(encode_bound.bottleneck(), ExportBottleneck::Encode);
         assert_eq!(encode_bound.encode_average(), Duration::from_millis(5));
@@ -1156,7 +1194,10 @@ mod tests {
             decode_total: Duration::from_millis(9),
             composite_total: Duration::from_millis(4),
             encode_total: Duration::from_millis(2),
+            finalize_total: Duration::ZERO,
             audio_total: Duration::ZERO,
+            upload_copies: 0,
+            readback_copies: 0,
         };
         assert_eq!(decode_bound.bottleneck(), ExportBottleneck::Decode);
     }
@@ -1174,7 +1215,10 @@ mod tests {
             decode_total: Duration::from_millis(8),
             composite_total: Duration::from_millis(12),
             encode_total: progress.encode_elapsed(),
+            finalize_total: Duration::ZERO,
             audio_total: progress.audio_elapsed(),
+            upload_copies: 0,
+            readback_copies: 0,
         };
         assert_eq!(timings.bottleneck(), ExportBottleneck::Encode);
     }

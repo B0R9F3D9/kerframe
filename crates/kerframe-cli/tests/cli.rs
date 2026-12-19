@@ -717,3 +717,67 @@ fn bench_command_outputs_valid_json_percentiles() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn bench_command_pipelined_input_reports_pipeline_metrics() -> TestResult {
+    require_tool("ffmpeg")?;
+    let dir = TempDir::new("bench-input")?;
+    let diag_dir = dir.path().join("diag");
+    let input_path = dir.path().join("input.mkv");
+    let input_string = input_path.to_string_lossy().into_owned();
+    run_checked(
+        ffmpeg_command().args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=30:duration=0.5",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "2",
+            "-pix_fmt",
+            "yuvj420p",
+            &input_string,
+        ]),
+        "ffmpeg bench input fixture",
+    )?;
+    let stdout = run_checked(
+        Command::new(env!("CARGO_BIN_EXE_kerframe"))
+            .args([
+                "bench",
+                "--input",
+                &input_string,
+                "--encoder",
+                "libopenh264",
+                "--pipelined",
+                "--frames",
+                "5",
+                "--format",
+                "yuv420p",
+                "--json",
+            ])
+            .env("KERFRAME_DIAGNOSTICS_DIR", &diag_dir),
+        "kerframe bench --input",
+    )?;
+    let parsed: serde_json::Value = serde_json::from_str(&stdout)?;
+    if parsed["mode"].as_str() != Some("input-pipelined") {
+        return Err(format!("unexpected bench input mode: {parsed}").into());
+    }
+    let pipelined = &parsed["pipelined"];
+    if pipelined["frames"].as_u64() != Some(5)
+        || pipelined["requested_frames"].as_u64() != Some(5)
+        || pipelined["fps"].as_f64().unwrap_or(0.0) <= 0.0
+        || pipelined["encoder"].as_str() != Some("libopenh264")
+        || pipelined["pcie_copies_per_frame"].as_f64().unwrap_or(0.0) <= 0.0
+        || pipelined["frame_interval"]["p50_ms"]
+            .as_f64()
+            .unwrap_or(0.0)
+            <= 0.0
+    {
+        return Err(format!("unexpected bench input payload: {parsed}").into());
+    }
+    Ok(())
+}
