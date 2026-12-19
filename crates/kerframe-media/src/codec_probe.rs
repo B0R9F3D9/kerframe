@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::encoders::{ffmpeg_runtime_info, install_encoder_snapshot, probe_encoders_cancellable};
 use crate::util::{isolated_reply_cancellable, summarize_stderr};
 
-const CACHE_SCHEMA: u32 = 3;
+const CACHE_SCHEMA: u32 = 4;
 const CACHE_LIMIT_BYTES: u64 = 512 * 1024;
 const DECODER_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DECODER_PROBE_WORKERS: usize = 4;
