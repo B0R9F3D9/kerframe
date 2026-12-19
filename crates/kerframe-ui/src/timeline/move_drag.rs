@@ -9,6 +9,7 @@ use kerframe_core::{
 };
 use kerframe_render::PreviewOverride;
 
+use crate::preview_control::ActiveInteractiveEdit;
 use crate::theme::ThemeTokens;
 use crate::timeline::{TimelineGeometry, TimelineMarker, TimelineViewport};
 
@@ -62,6 +63,7 @@ impl ClipMoveCandidate {
 pub(super) struct ClipDrag {
     pub(super) base_revision: u64,
     pub(super) base_identity: u64,
+    pub(super) edit: Option<ActiveInteractiveEdit>,
     pub(super) clip_id: ClipId,
     pub(super) source_track_id: TrackId,
     pub(super) source_track_index: usize,

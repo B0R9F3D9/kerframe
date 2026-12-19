@@ -15,7 +15,7 @@ use kerframe_core::{
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
-    PreviewRenderer, PreviewRendererConfig, PreviewRequest, PreviewScale,
+    PreviewRenderer, PreviewRendererConfig, PreviewScale,
 };
 
 use crate::fonts;
@@ -24,13 +24,14 @@ use crate::gpu_runtime::{
 };
 use crate::macos;
 use crate::player::{MetersProgram, PlayerFrameState, PlayerProgram};
+use crate::preview_control::{ActiveInteractiveEdit, PreviewController};
 use crate::settings::Settings;
 use crate::style::{button_ghost, button_primary, button_secondary, error_banner, panel_container};
 use crate::theme::{
     DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc, iced_theme,
 };
 use crate::timeline::{
-    TimecodeProgram, TimelineProgram, TimelineSeekMessage, TimelineTool, TimelineView,
+    TimecodeProgram, TimelineMessage, TimelineProgram, TimelineTool, TimelineView,
     TimelineViewport, TimelineWidget, ZOOM_BUTTON_FACTOR, timeline_bound_us, timeline_end_us,
 };
 use crate::timeline_media::TimelineMediaService;
@@ -55,7 +56,6 @@ pub enum Message {
     },
     TogglePlayback,
     Seek(TimeUs),
-    ScrubDebounce(u64),
     StepFrame(i64),
     SetPreviewScale(PreviewScale),
     TransportEvent(TransportPlaybackEvent),
@@ -77,7 +77,6 @@ pub enum Message {
         clip_id: ClipId,
         at_us: TimeUs,
     },
-    ClipMovePreview(u64, Option<PreviewOverride>),
     MoveClip {
         snapshot_id: u64,
         clip_id: ClipId,
@@ -94,21 +93,13 @@ pub enum Message {
     SystemFontsLoaded,
 }
 
-impl TimelineSeekMessage for Message {
-    fn seek(time_us: TimeUs) -> Self {
-        Self::Seek(time_us)
-    }
-
+impl TimelineMessage for Message {
     fn timeline_wheel(delta: iced::mouse::ScrollDelta, x: f32, width: f32) -> Option<Self> {
         Some(Self::TimelineWheel { delta, x, width })
     }
 
     fn split_clip(clip_id: ClipId, at_us: TimeUs) -> Option<Self> {
         Some(Self::SplitClip { clip_id, at_us })
-    }
-
-    fn preview_clip_move(snapshot_id: u64, preview: Option<PreviewOverride>) -> Option<Self> {
-        Some(Self::ClipMovePreview(snapshot_id, preview))
     }
 
     fn move_clip(
@@ -144,58 +135,6 @@ pub type PlaybackFactory = Box<dyn FnOnce() -> Result<DevicePlayback, String> + 
 type PreviewInitSlot = Arc<Mutex<Option<Result<Arc<dyn PreviewBackend>, String>>>>;
 type PlaybackInitSlot = Arc<Mutex<Option<Result<DevicePlayback, String>>>>;
 
-const SCRUB_DEBOUNCE: Duration = Duration::from_millis(60);
-
-struct ScrubDebounceInner {
-    generation: u64,
-    deadline: Option<(u64, tokio::time::Instant)>,
-}
-
-/// Single latest-wins debounce timer state for interactive scrubbing. One subscription stream
-/// waits on the deadline and reschedules via `notify_waiters`; no per-seek sleep tasks or
-/// periodic `Tick` messages are created, and the stream is dropped when scrubbing ends.
-struct ScrubDebounceState {
-    inner: Mutex<ScrubDebounceInner>,
-    notify: Arc<tokio::sync::Notify>,
-}
-
-impl ScrubDebounceState {
-    fn new() -> Self {
-        Self {
-            inner: Mutex::new(ScrubDebounceInner {
-                generation: 0,
-                deadline: None,
-            }),
-            notify: Arc::new(tokio::sync::Notify::new()),
-        }
-    }
-
-    fn schedule(&self, generation: u64) {
-        let deadline = tokio::time::Instant::now() + SCRUB_DEBOUNCE;
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.generation = generation;
-        inner.deadline = Some((generation, deadline));
-        drop(inner);
-        self.notify.notify_waiters();
-    }
-
-    fn cancel(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.deadline = None;
-        drop(inner);
-        self.notify.notify_waiters();
-    }
-
-    #[cfg(test)]
-    fn has_pending(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .deadline
-            .is_some()
-    }
-}
-
 #[derive(Clone, Copy)]
 struct TimelineKey {
     identity: u64,
@@ -228,8 +167,8 @@ pub struct App {
     color_space_attempts: u8,
     transport: Arc<Transport>,
     preview: Option<Arc<dyn PreviewBackend>>,
+    preview_controller: Arc<PreviewController>,
     preview_scale: PreviewScale,
-    preview_override: Option<PreviewOverride>,
     preview_error: Option<String>,
     project_generation: u64,
     project_dir: Option<PathBuf>,
@@ -238,10 +177,6 @@ pub struct App {
     playback_slot: PlaybackInitSlot,
     preview_init_started: bool,
     startup_started: Option<Instant>,
-    interactive_scrub: bool,
-    scrub_generation: u64,
-    scrub_last_seek_at: Option<Instant>,
-    scrub_debounce: Arc<ScrubDebounceState>,
     gpu_slot: Arc<GpuContextSlot>,
     device_lost_monitor: Arc<DeviceLostMonitor>,
     device_lost_handler: Option<DeviceLostHandler>,
@@ -382,6 +317,11 @@ impl App {
         let snapshot = engine.snapshot();
         let timeline_view = TimelineView::fit(timeline_bound_us(snapshot.project()));
         let transport = Arc::new(Transport::new(None, None, 0));
+        let preview_controller = PreviewController::new(
+            Arc::clone(&snapshot),
+            PreviewScale::Full,
+            Arc::clone(&transport),
+        );
         Self {
             engine,
             snapshot,
@@ -406,8 +346,8 @@ impl App {
             color_space_attempts: 0,
             transport,
             preview: None,
+            preview_controller,
             preview_scale: PreviewScale::Full,
-            preview_override: None,
             preview_error: None,
             project_generation: 1,
             project_dir: None,
@@ -416,10 +356,6 @@ impl App {
             playback_slot: Arc::new(Mutex::new(None)),
             preview_init_started: false,
             startup_started: None,
-            interactive_scrub: false,
-            scrub_generation: 0,
-            scrub_last_seek_at: None,
-            scrub_debounce: Arc::new(ScrubDebounceState::new()),
             gpu_slot,
             device_lost_monitor,
             device_lost_handler,
@@ -486,6 +422,11 @@ impl App {
             transport.set_status("Audio: starting");
         }
         transport.update_project(Arc::clone(&snapshot));
+        let preview_controller = PreviewController::new(
+            Arc::clone(&snapshot),
+            PreviewScale::Full,
+            Arc::clone(&transport),
+        );
         let app = Self {
             engine,
             snapshot,
@@ -510,8 +451,8 @@ impl App {
             color_space_attempts: 0,
             transport,
             preview: None,
+            preview_controller,
             preview_scale: PreviewScale::Full,
-            preview_override: None,
             preview_error: None,
             project_generation: 1,
             project_dir,
@@ -520,10 +461,6 @@ impl App {
             playback_slot: Arc::new(Mutex::new(None)),
             preview_init_started: false,
             startup_started: Some(Instant::now()),
-            interactive_scrub: false,
-            scrub_generation: 0,
-            scrub_last_seek_at: None,
-            scrub_debounce: Arc::new(ScrubDebounceState::new()),
             gpu_slot,
             device_lost_monitor,
             device_lost_handler,
@@ -633,8 +570,14 @@ impl App {
     }
 
     #[must_use]
-    pub fn preview_override(&self) -> Option<&PreviewOverride> {
-        self.preview_override.as_ref()
+    pub fn preview_override(&self) -> Option<PreviewOverride> {
+        self.preview_controller.preview_override()
+    }
+
+    /// Active pointer edit for a future MCP `BusyInteractiveEdit` guard.
+    #[must_use]
+    pub fn active_interactive_edit(&self) -> Option<ActiveInteractiveEdit> {
+        self.preview_controller.active_edit()
     }
 
     #[must_use]
@@ -679,8 +622,7 @@ impl App {
 
     pub fn set_timeline_tool(&mut self, tool: TimelineTool) {
         self.timeline_tool = tool;
-        self.reset_scrub();
-        self.set_preview_override(None);
+        self.preview_controller.cancel_interactions(true);
     }
 
     /// Session-only lock for timeline editing.
@@ -740,10 +682,7 @@ impl App {
     }
 
     fn reset_scrub(&mut self) {
-        self.interactive_scrub = false;
-        self.scrub_last_seek_at = None;
-        self.scrub_generation = self.scrub_generation.wrapping_add(1);
-        self.scrub_debounce.cancel();
+        self.preview_controller.reset_scrub();
     }
 
     /// Replaces the whole project, clearing preview textures and CPU frames and seeking to 0.
@@ -757,11 +696,10 @@ impl App {
         };
         self.project_generation = self.project_generation.wrapping_add(1).max(1);
         self.timeline_media.reset_project(self.project_generation);
+        self.preview_controller.cancel_interactions(false);
         if let Some(preview) = &self.preview {
             preview.clear();
         }
-        self.reset_scrub();
-        self.preview_override = None;
         self.transport.seek(0);
         self.action_error = None;
         self.locked_tracks.clear();
@@ -799,7 +737,7 @@ impl App {
     ) {
         let project = self.snapshot.project();
         let Some((source_track, _, source_clip)) = project.find_clip(&clip_id) else {
-            self.set_preview_override(None);
+            self.preview_controller.cancel_interactions(true);
             return;
         };
         let source_locked = self.locked_tracks.contains(&source_track.id);
@@ -808,7 +746,7 @@ impl App {
         let unchanged =
             source_track.id == target_track_id && source_clip.timeline_start == timeline_start;
         if source_locked || target_locked || !target_exists || unchanged {
-            self.set_preview_override(None);
+            self.preview_controller.cancel_interactions(true);
             return;
         }
         let transaction = Transaction::new(
@@ -821,7 +759,7 @@ impl App {
             }],
         );
         if self.apply_transaction(transaction).is_err() {
-            self.set_preview_override(None);
+            self.preview_controller.cancel_interactions(true);
         }
     }
 
@@ -853,25 +791,10 @@ impl App {
         Ok(outcome)
     }
 
-    fn set_preview_override(&mut self, placement: Option<PreviewOverride>) {
-        if self.preview_override == placement {
-            return;
-        }
-        self.preview_override = placement;
-        if let Some(renderer) = &self.preview {
-            let request = self.preview_request();
-            // The pointer can move many times without changing the displayed frame.
-            // Returning from a visible move to the base view must still wake the worker.
-            if renderer.current_view_key() != Some(request.view_key()) {
-                renderer.request(request);
-            }
-        }
-    }
-
     fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
         self.snapshot = Arc::clone(snapshot);
-        self.reset_scrub();
-        self.preview_override = None;
+        self.preview_controller
+            .on_project_changed(Arc::clone(&self.snapshot));
         self.transport
             .update_end_us(timeline_end_us(snapshot.project()));
         self.transport.update_project(Arc::clone(&self.snapshot));
@@ -899,35 +822,23 @@ impl App {
     }
 
     fn submit_preview_request(&self) {
-        let Some(preview) = &self.preview else {
-            return;
-        };
-        let project = self.snapshot.project();
-        if project_is_empty(project) {
-            preview.clear();
-            return;
-        }
-        preview.request(self.preview_request());
+        self.preview_controller.submit_current();
     }
 
-    fn preview_request(&self) -> PreviewRequest {
-        let project = self.snapshot.project();
-        let mut request = PreviewRequest {
-            snapshot: Arc::clone(&self.snapshot),
-            playhead_us: self.transport.playhead_us(),
-            preview_scale: self.preview_scale,
-            viewport_width: project.canvas.width,
-            viewport_height: project.canvas.height,
-            preview_override: None,
-            interactive_scrub: self.interactive_scrub,
-        };
-        if let Some(placement) = &self.preview_override {
-            let paused_frame = (!self.transport.is_playing()).then(|| request.render_playhead_us());
-            if placement.affects_preview(project, paused_frame) {
-                request.preview_override = Some(placement.clone());
-            }
-        }
-        request
+    fn preview_needs_redraw(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let preview = self.preview.clone();
+        let transport = Arc::clone(&self.transport);
+        Arc::new(move || {
+            !transport.is_playing()
+                && preview
+                    .as_ref()
+                    .is_some_and(|preview| !preview.is_current_complete())
+        })
+    }
+
+    #[cfg(test)]
+    fn preview_request(&self) -> kerframe_render::PreviewRequest {
+        self.preview_controller.current_request()
     }
 
     fn status_text(&self) -> String {
@@ -955,6 +866,7 @@ impl App {
         match result {
             Some(Ok(preview)) => {
                 self.preview = Some(preview);
+                self.preview_controller.set_backend(self.preview.clone());
                 self.preview_error = None;
                 self.submit_preview_request();
             }
@@ -1044,6 +956,7 @@ impl App {
                     "UI GPU device lost; requesting recovery dump and controlled restart"
                 );
                 self.preview = None;
+                self.preview_controller.set_backend(None);
                 self.preview_error = Some(format!("GPU device lost: {}", info.message));
                 if let Some(handler) = self.device_lost_handler.take() {
                     handler(&info);
@@ -1051,36 +964,7 @@ impl App {
                 iced::exit()
             }
             Message::Seek(time_us) => {
-                self.transport.seek(time_us);
-                let now = Instant::now();
-                let in_series = self.interactive_scrub
-                    || self
-                        .scrub_last_seek_at
-                        .is_some_and(|last| now.duration_since(last) < SCRUB_DEBOUNCE);
-                self.scrub_last_seek_at = Some(now);
-                if in_series {
-                    self.interactive_scrub = true;
-                    self.scrub_generation = self.scrub_generation.wrapping_add(1);
-                    let generation = self.scrub_generation;
-                    self.scrub_debounce.schedule(generation);
-                    self.submit_preview_request();
-                } else {
-                    // A single click/seek renders the exact selected scale immediately; only a
-                    // drag/series within the debounce window enters interactive downscale mode.
-                    self.interactive_scrub = false;
-                    self.scrub_generation = self.scrub_generation.wrapping_add(1);
-                    self.scrub_debounce.cancel();
-                    self.submit_preview_request();
-                }
-                Task::none()
-            }
-            Message::ScrubDebounce(generation) => {
-                if generation == self.scrub_generation && self.interactive_scrub {
-                    self.interactive_scrub = false;
-                    self.scrub_last_seek_at = None;
-                    self.scrub_debounce.cancel();
-                    self.submit_preview_request();
-                }
+                self.preview_controller.programmatic_seek(time_us);
                 Task::none()
             }
             Message::StepFrame(delta) => {
@@ -1096,9 +980,10 @@ impl App {
                 Task::none()
             }
             Message::SetPreviewScale(scale) => {
-                if self.preview_scale != scale || self.interactive_scrub {
+                if self.preview_scale != scale || self.preview_controller.is_interactive_scrub() {
                     self.reset_scrub();
                     self.preview_scale = scale;
+                    self.preview_controller.set_preview_scale(scale);
                     self.submit_preview_request();
                 }
                 Task::none()
@@ -1166,14 +1051,6 @@ impl App {
                     vec![EditCommand::SplitClip { clip_id, at_us }],
                 );
                 let _ = self.apply_transaction(transaction);
-                Task::none()
-            }
-            Message::ClipMovePreview(snapshot_id, preview) => {
-                if snapshot_id == self.snapshot.identity()
-                    && (preview.is_none() || self.timeline_tool == TimelineTool::Move)
-                {
-                    self.set_preview_override(preview);
-                }
                 Task::none()
             }
             Message::MoveClip {
@@ -1255,6 +1132,7 @@ impl App {
         let is_playing: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || transport_playing.is_playing());
 
+        let needs_redraw = self.preview_needs_redraw();
         let timeline = TimelineProgram::new(
             Arc::clone(&self.snapshot),
             self.tokens.clone(),
@@ -1266,7 +1144,9 @@ impl App {
         .with_tool(self.timeline_tool)
         .with_locked_tracks(&self.locked_tracks)
         .with_label_cache(&self.timeline_label_cache)
-        .with_media(Arc::clone(&self.timeline_media));
+        .with_media(Arc::clone(&self.timeline_media))
+        .with_preview_controller(Arc::clone(&self.preview_controller))
+        .with_redraw_needed(Arc::clone(&needs_redraw));
         let player_background = self
             .tokens
             .viewport_background(self.settings.lock_viewport_neutral)
@@ -1285,19 +1165,11 @@ impl App {
                 None => PlayerFrameState::Waiting,
             }
         });
-        let preview_for_wait = self.preview.clone();
-        let transport_for_wait = Arc::clone(&self.transport);
-        let needs_redraw = Arc::new(move || {
-            !transport_for_wait.is_playing()
-                && preview_for_wait
-                    .as_ref()
-                    .is_some_and(|preview| !preview.is_current_complete())
-        });
         let player = PlayerProgram::live_state(
             frame_state,
             Arc::clone(&playhead),
             Arc::clone(&is_playing),
-            needs_redraw,
+            Arc::clone(&needs_redraw),
             self.project_generation,
             player_background,
         );
@@ -1573,15 +1445,6 @@ impl App {
             Subscription::none()
         };
         let device_lost = device_lost_subscription(Arc::clone(&self.device_lost_monitor));
-        // Keep the debounce subscription tied to the scrubbing state, not the transient
-        // deadline: after the timer fires and clears its deadline, the already-produced
-        // Message::ScrubDebounce can still be in flight while an unrelated view update
-        // recomputes subscriptions.
-        let scrub_debounce = if self.interactive_scrub {
-            scrub_debounce_subscription(Arc::clone(&self.scrub_debounce))
-        } else {
-            Subscription::none()
-        };
         Subscription::batch([
             window_open,
             color_space,
@@ -1590,7 +1453,6 @@ impl App {
             system_fonts_scan,
             system_fonts_events,
             device_lost,
-            scrub_debounce,
         ])
     }
 }
@@ -1762,66 +1624,6 @@ fn device_lost_event_stream(key: &DeviceLostSubscriptionKey) -> DeviceLostEventS
 fn device_lost_subscription(monitor: Arc<DeviceLostMonitor>) -> Subscription<Message> {
     Subscription::run_with(DeviceLostSubscriptionKey(monitor), device_lost_event_stream)
         .map(Message::DeviceLost)
-}
-
-#[derive(Clone)]
-struct ScrubDebounceSubscriptionKey(Arc<ScrubDebounceState>);
-
-impl std::hash::Hash for ScrubDebounceSubscriptionKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (Arc::as_ptr(&self.0) as usize).hash(state);
-    }
-}
-
-type ScrubDebounceEventStream =
-    std::pin::Pin<Box<dyn iced::futures::Stream<Item = u64> + Send + 'static>>;
-
-fn scrub_debounce_event_stream(key: &ScrubDebounceSubscriptionKey) -> ScrubDebounceEventStream {
-    let weak = Arc::downgrade(&key.0);
-    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
-        loop {
-            let state = weak.upgrade()?;
-            let notify = Arc::clone(&state.notify);
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let deadline = {
-                let inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                inner.deadline
-            };
-            drop(state);
-            let Some((generation, deadline)) = deadline else {
-                notified.await;
-                continue;
-            };
-            tokio::select! {
-                () = &mut notified => continue,
-                () = tokio::time::sleep_until(deadline) => {}
-            }
-            let state = weak.upgrade()?;
-            let fired = {
-                let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                if inner.deadline == Some((generation, deadline)) {
-                    inner.deadline = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            drop(state);
-            if fired {
-                return Some((generation, weak));
-            }
-        }
-    }))
-}
-
-fn scrub_debounce_subscription(state: Arc<ScrubDebounceState>) -> Subscription<Message> {
-    Subscription::run_with(
-        ScrubDebounceSubscriptionKey(state),
-        scrub_debounce_event_stream,
-    )
-    .map(Message::ScrubDebounce)
 }
 
 fn finish_application_run(
@@ -2025,6 +1827,7 @@ pub fn run_editor_with_init_and_handler(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -2039,11 +1842,12 @@ mod tests {
     use super::{
         App, EditorOptions, Message, TransportSubscriptionKey, scale_label, transport_event_stream,
     };
+    use crate::preview_control::{ActiveInteractiveEdit, InteractiveEditKind, SCRUB_DEBOUNCE};
     use crate::settings::Settings;
     use crate::theme::{HexColor, ThemeOverrides, ThemeRegistry};
     use crate::timeline::{
         MIN_VIEW_SPAN_US, TimelineProgram, TimelineState, TimelineTool, TimelineView,
-        TimelineViewport, timeline_bound_us,
+        TimelineViewport, TimelineWidget, scrub_time_us, timeline_bound_us,
     };
     use crate::transport::Transport;
     use kerframe_render::{PreviewOverride, PreviewScale};
@@ -2466,7 +2270,7 @@ mod tests {
 
         // A single isolated click renders the exact selected scale immediately.
         let _ = app.update(Message::Seek(1_000_000));
-        assert!(!app.preview_request().interactive_scrub);
+        assert!(!app.preview_controller.is_interactive_scrub());
         let exact_request = kerframe_render::PreviewRequest {
             snapshot: Arc::clone(&app.snapshot()),
             playhead_us: app.transport().playhead_us(),
@@ -2482,11 +2286,11 @@ mod tests {
         assert_eq!(exact_frame.dimensions(), (64, 36));
 
         // A rapid series enters interactive scrub with downscaled preview requests.
-        let first_generation = app.scrub_generation;
+        let first_generation = app.preview_controller.scrub_generation();
         let _ = app.update(Message::Seek(2_000_000));
-        let second_generation = app.scrub_generation;
+        let second_generation = app.preview_controller.scrub_generation();
         assert_ne!(first_generation, second_generation);
-        assert!(app.preview_request().interactive_scrub);
+        assert!(app.preview_controller.is_interactive_scrub());
         let scrub_request = kerframe_render::PreviewRequest {
             snapshot: Arc::clone(&app.snapshot()),
             playhead_us: app.transport().playhead_us(),
@@ -2505,20 +2309,11 @@ mod tests {
             "Full scrubbing must downscale to Quarter resolution"
         );
 
-        // A further rapid seek reschedules the single debounce and invalidates the old one.
-        let stale_generation = second_generation;
+        // A further rapid seek reschedules the single debounce timer and invalidates the old one.
         let _ = app.update(Message::Seek(2_500_000));
-        let latest_generation = app.scrub_generation;
-        assert_ne!(stale_generation, latest_generation);
-        let _ = app.update(Message::ScrubDebounce(stale_generation));
-        assert!(
-            app.preview_request().interactive_scrub,
-            "stale debounce must not end active scrubbing"
-        );
-        assert!(app.scrub_debounce.has_pending());
-        let _ = app.update(Message::ScrubDebounce(latest_generation));
-        assert!(!app.preview_request().interactive_scrub);
-        assert!(!app.scrub_debounce.has_pending());
+        let latest_generation = app.preview_controller.scrub_generation();
+        assert_ne!(second_generation, latest_generation);
+        assert!(app.preview_controller.has_pending_scrub_debounce());
         let final_request = kerframe_render::PreviewRequest {
             snapshot: Arc::clone(&app.snapshot()),
             playhead_us: app.transport().playhead_us(),
@@ -2533,59 +2328,14 @@ mod tests {
             .ok_or("final full-quality preview frame")?;
         assert_eq!(final_frame.dimensions(), (64, 36));
         assert_ne!(scrub_frame.root_node_hash, final_frame.root_node_hash);
+        assert!(!app.preview_controller.is_interactive_scrub());
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
         Ok(())
     }
 
-    #[tokio::test]
-    async fn scrub_debounce_stream_coalesces_rapid_updates_into_one_message()
+    #[test]
+    fn preview_controller_debounce_runs_without_app_messages_and_cancels_on_reset()
     -> Result<(), Box<dyn std::error::Error>> {
-        use iced::futures::StreamExt;
-        let state = Arc::new(super::ScrubDebounceState::new());
-        let key = super::ScrubDebounceSubscriptionKey(Arc::clone(&state));
-        let mut stream = super::scrub_debounce_event_stream(&key);
-        state.schedule(1);
-        state.schedule(2);
-        let started = std::time::Instant::now();
-        let generation = tokio::time::timeout(Duration::from_secs(1), stream.next())
-            .await
-            .map_err(|_| "scrub debounce stream timed out")?
-            .ok_or("scrub debounce stream ended")?;
-        assert_eq!(generation, 2, "only the latest generation may fire");
-        assert!(
-            started.elapsed() >= Duration::from_millis(40),
-            "debounce must wait for the 60ms quiet period"
-        );
-        // No stale timer/message burst remains after the single debounce fires.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), stream.next())
-                .await
-                .is_err()
-        );
-        Ok(())
-    }
-
-    fn subscription_contains_scrub_debounce(app: &App) -> bool {
-        use iced::advanced::subscription::{Hasher, into_recipes};
-        use std::hash::Hasher as _;
-
-        let scrub_recipe = super::scrub_debounce_subscription(Arc::clone(&app.scrub_debounce));
-        let scrub_recipe = into_recipes(scrub_recipe)
-            .pop()
-            .expect("scrub debounce subscription has a recipe");
-        let mut scrub_hasher = Hasher::default();
-        scrub_recipe.hash(&mut scrub_hasher);
-        let scrub_id = scrub_hasher.finish();
-        into_recipes(app.subscription()).into_iter().any(|recipe| {
-            let mut hasher = Hasher::default();
-            recipe.hash(&mut hasher);
-            hasher.finish() == scrub_id
-        })
-    }
-
-    #[tokio::test]
-    async fn scrub_debounce_subscription_survives_until_fired_message_is_delivered()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use iced::futures::StreamExt;
         let mut project = Project::new(CanvasSettings {
             width: 64,
             height: 36,
@@ -2612,52 +2362,19 @@ mod tests {
             .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
         let _ = app.update(Message::PreviewInitialized);
 
-        // Enter interactive scrub so a debounce deadline and subscription exist.
         let _ = app.update(Message::Seek(1_000_000));
         let _ = app.update(Message::Seek(1_100_000));
-        assert!(app.interactive_scrub);
-        assert!(app.scrub_debounce.has_pending());
-        assert!(subscription_contains_scrub_debounce(&app));
-
-        // Simulate the subscription timer firing while its Message::ScrubDebounce is not yet
-        // delivered to App::update: the stream clears the deadline before yielding.
-        let key = super::ScrubDebounceSubscriptionKey(Arc::clone(&app.scrub_debounce));
-        let mut stream = super::scrub_debounce_event_stream(&key);
-        let fired_generation = tokio::time::timeout(Duration::from_secs(1), stream.next())
-            .await
-            .map_err(|_| "scrub debounce timer did not fire")?
-            .ok_or("scrub debounce stream ended before firing")?;
-        assert_eq!(fired_generation, app.scrub_generation);
-        assert!(
-            !app.scrub_debounce.has_pending(),
-            "fired timer clears the deadline before delivery"
+        let stale_generation = app.preview_controller.scrub_generation();
+        let _ = app.update(Message::Seek(1_250_000));
+        assert_ne!(
+            stale_generation,
+            app.preview_controller.scrub_generation(),
+            "new movement invalidates the previous timer generation"
         );
-        assert!(app.interactive_scrub);
-
-        // An unrelated update before Message::ScrubDebounce arrives must not drop the
-        // subscription or schedule another message.
-        let _ = app.update(Message::DismissActionError);
-        assert!(app.interactive_scrub);
-        assert!(!app.scrub_debounce.has_pending());
-        assert!(
-            subscription_contains_scrub_debounce(&app),
-            "subscription must stay bound to interactive_scrub until delivery"
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), stream.next())
-                .await
-                .is_err(),
-            "fired debounce must not emit a duplicate message"
-        );
-
-        // Delivering the fired message ends scrub, drops the subscription and renders once.
-        let _ = app.update(Message::ScrubDebounce(fired_generation));
-        assert!(!app.interactive_scrub);
-        assert!(!app.scrub_debounce.has_pending());
-        assert!(!subscription_contains_scrub_debounce(&app));
+        assert!(app.preview_controller.has_pending_scrub_debounce());
         let final_request = kerframe_render::PreviewRequest {
             snapshot: Arc::clone(&app.snapshot()),
-            playhead_us: app.transport().playhead_us(),
+            playhead_us: 1_250_000,
             preview_scale: PreviewScale::Full,
             viewport_width: 64,
             viewport_height: 36,
@@ -2668,28 +2385,40 @@ mod tests {
             renderer
                 .wait_for_request(&final_request, Duration::from_secs(2))
                 .is_some(),
-            "final full-scale preview request was not submitted"
+            "the controller timer must submit the final exact frame without an App message"
         );
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
 
-        // Stale or repeated debounce messages and reset_scrub are no-ops after idle.
-        let generation = app.scrub_generation;
-        let _ = app.update(Message::ScrubDebounce(generation));
-        assert!(!app.interactive_scrub);
-        assert!(!app.scrub_debounce.has_pending());
-
-        // A cancelled scrub drops the subscription and ignores its stale generation.
+        // Cancelling a pending debounce leaves no timer and no late exact request.
         let _ = app.update(Message::Seek(2_000_000));
         let _ = app.update(Message::Seek(2_100_000));
-        assert!(app.interactive_scrub);
-        assert!(subscription_contains_scrub_debounce(&app));
-        let stale_generation = app.scrub_generation;
-        app.reset_scrub();
-        assert!(!app.interactive_scrub);
-        assert!(!app.scrub_debounce.has_pending());
-        assert!(!subscription_contains_scrub_debounce(&app));
-        let _ = app.update(Message::ScrubDebounce(stale_generation));
-        assert!(!app.interactive_scrub);
-        assert!(!app.scrub_debounce.has_pending());
+        assert!(app.preview_controller.has_pending_scrub_debounce());
+        let interactive_request = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: 2_100_000,
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+            interactive_scrub: true,
+        };
+        assert!(
+            renderer
+                .wait_for_request(&interactive_request, Duration::from_secs(2))
+                .is_some(),
+            "interactive downscaled frame is ready before cancellation"
+        );
+        app.preview_controller.reset_scrub();
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
+        assert!(!app.preview_controller.is_interactive_scrub());
+        let rendered_before = renderer.rendered_count();
+        std::thread::sleep(SCRUB_DEBOUNCE + Duration::from_millis(20));
+        assert_eq!(
+            renderer.rendered_count(),
+            rendered_before,
+            "cancelled timer must not render a stale final frame"
+        );
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
         Ok(())
     }
 
@@ -2723,34 +2452,33 @@ mod tests {
         let _ = app.update(Message::PreviewInitialized);
 
         let enter_scrub = |app: &mut App| {
-            app.scrub_last_seek_at = None;
+            app.preview_controller.reset_scrub();
             let _ = app.update(Message::Seek(1_000_000));
             let _ = app.update(Message::Seek(1_100_000));
-            assert!(app.preview_request().interactive_scrub);
-            assert!(app.scrub_debounce.has_pending());
+            assert!(app.preview_controller.is_interactive_scrub());
+            assert!(app.preview_controller.has_pending_scrub_debounce());
         };
 
         // Immediate Play cancels scrub and the pending debounce, rendering exact playback.
         enter_scrub(&mut app);
         let _ = app.update(Message::TogglePlayback);
         assert!(app.transport().is_playing());
-        assert!(!app.preview_request().interactive_scrub);
-        assert!(!app.scrub_debounce.has_pending());
+        assert!(!app.preview_controller.is_interactive_scrub());
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
         let _ = app.update(Message::TogglePlayback);
 
         // StepFrame cancels scrub.
         enter_scrub(&mut app);
         let _ = app.update(Message::StepFrame(1));
-        assert!(!app.preview_request().interactive_scrub);
-        assert!(!app.scrub_debounce.has_pending());
-        let stale_generation = app.scrub_generation;
+        assert!(!app.preview_controller.is_interactive_scrub());
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
 
         // Scale change cancels scrub and uses the new exact scale.
         enter_scrub(&mut app);
         let _ = app.update(Message::SetPreviewScale(PreviewScale::Half));
-        assert!(!app.preview_request().interactive_scrub);
+        assert!(!app.preview_controller.is_interactive_scrub());
         assert_eq!(app.preview_scale(), PreviewScale::Half);
-        assert!(!app.scrub_debounce.has_pending());
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
 
         // Undo/Redo and MoveClip/engine changes cancel scrub.
         let _ = app.apply_transaction(Transaction::new(
@@ -2762,21 +2490,19 @@ mod tests {
         ))?;
         enter_scrub(&mut app);
         let _ = app.update(Message::Undo);
-        assert!(!app.preview_request().interactive_scrub);
-        assert!(!app.scrub_debounce.has_pending());
+        assert!(!app.preview_controller.is_interactive_scrub());
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
         enter_scrub(&mut app);
         let _ = app.update(Message::Redo);
-        assert!(!app.preview_request().interactive_scrub);
-        assert!(!app.scrub_debounce.has_pending());
+        assert!(!app.preview_controller.is_interactive_scrub());
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
 
-        // Stale debounce from a cancelled scrub is ignored.
+        // A cancelled scrub leaves no timer behind.
         enter_scrub(&mut app);
-        let generation = app.scrub_generation;
         let _ = app.update(Message::TogglePlayback);
         let _ = app.update(Message::TogglePlayback);
-        let _ = app.update(Message::ScrubDebounce(generation));
-        assert!(!app.preview_request().interactive_scrub);
-        let _ = stale_generation;
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
+        assert!(!app.preview_controller.is_interactive_scrub());
         Ok(())
     }
 
@@ -2808,28 +2534,44 @@ mod tests {
             .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
         let _ = app.update(Message::PreviewInitialized);
         app.timeline_tool = TimelineTool::Move;
-        app.scrub_last_seek_at = None;
-        let _ = app.update(Message::Seek(1_500_000));
-        let _ = app.update(Message::Seek(1_600_000));
-        assert!(app.preview_request().interactive_scrub);
         let placement = PreviewOverride {
             clip_id: ClipId::from("a"),
             source_start: 1_000_000,
             target_track_id: TrackId::from("t2"),
             timeline_start: 2_200_000,
         };
-        let _ = app.update(Message::ClipMovePreview(
-            app.snapshot.identity(),
-            Some(placement.clone()),
-        ));
+        let snapshot = app.snapshot();
+        let token = app.preview_controller.begin_interactive_edit(
+            InteractiveEditKind::MoveClip,
+            snapshot.identity(),
+            snapshot.revision(),
+        );
+        app.preview_controller
+            .move_preview(token, Some(placement.clone()));
+        app.preview_controller.reset_scrub();
+        let _ = app.update(Message::Seek(1_500_000));
+        let _ = app.update(Message::Seek(1_600_000));
+        assert!(app.preview_controller.is_interactive_scrub());
         let scrub_request = app.preview_request();
         assert_eq!(scrub_request.preview_override, Some(placement.clone()));
         assert!(scrub_request.interactive_scrub);
-        let generation = app.scrub_generation;
-        let _ = app.update(Message::ScrubDebounce(generation));
-        let final_request = app.preview_request();
-        assert!(!final_request.interactive_scrub);
-        assert_eq!(final_request.preview_override, Some(placement));
+        let final_request = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: 1_600_000,
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: Some(placement),
+            interactive_scrub: false,
+        };
+        assert!(
+            renderer
+                .wait_for_request(&final_request, Duration::from_secs(2))
+                .is_some(),
+            "final debounce request must preserve the transient override"
+        );
+        assert!(!app.preview_request().interactive_scrub);
+        app.preview_controller.finish_move_edit(token, true);
         Ok(())
     }
 
@@ -3107,6 +2849,8 @@ mod tests {
         )
         .with_tool(app.timeline_tool())
         .with_locked_tracks(&app.locked_tracks)
+        .with_preview_controller(Arc::clone(&app.preview_controller))
+        .with_redraw_needed(app.preview_needs_redraw())
     }
 
     fn timeline_mouse_update(
@@ -3546,15 +3290,12 @@ mod tests {
         let ruler_point = Point::new(bounds.x + viewport.time_to_x(1_500_000), ruler_y);
         let (message, status) =
             timeline_press(&program, &mut state, bounds, ruler_point).ok_or("ruler press")?;
-        assert_eq!(message, Some(Message::Seek(1_500_000)));
+        assert_eq!(message, None);
         assert_eq!(status, iced::event::Status::Captured);
-        if let Some(message) = message {
-            let _ = app.update(message);
-        }
         assert_eq!(app.transport().playhead_us(), 1_500_000);
         assert_eq!(app.snapshot().revision(), 1);
         let release = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
-        let (message, _) = timeline_mouse_update(
+        let (message, status) = timeline_mouse_update(
             &program,
             &mut state,
             &release,
@@ -3562,7 +3303,9 @@ mod tests {
             Point::new(bounds.x + viewport.time_to_x(3_000_000), ruler_y),
         )
         .ok_or("ruler release")?;
-        assert_eq!(message, Some(Message::Seek(3_000_000)));
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(app.transport().playhead_us(), 3_000_000);
 
         let _ = app.update(Message::SetTimelineTool(TimelineTool::Scrub));
         assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
@@ -3578,12 +3321,10 @@ mod tests {
             ),
             mouse::Interaction::Grab
         );
-        let (message, _) =
+        let (message, status) =
             timeline_press(&program, &mut state, bounds, point).ok_or("scrub press")?;
-        assert_eq!(message, Some(Message::Seek(500_000)));
-        if let Some(message) = message {
-            let _ = app.update(message);
-        }
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
         assert_eq!(app.transport().playhead_us(), 500_000);
         assert_eq!(app.snapshot().revision(), 1);
         assert_eq!(
@@ -3739,7 +3480,10 @@ mod tests {
         let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
             iced::time::Instant::now(),
         ));
-        timeline_mouse_update(program, state, &redraw, bounds, point)
+        Some(
+            timeline_mouse_update(program, state, &redraw, bounds, point)
+                .unwrap_or((None, iced::event::Status::Ignored)),
+        )
     }
 
     fn timeline_move_drag(
@@ -3755,11 +3499,166 @@ mod tests {
             "CursorMoved must not publish per-move messages"
         );
         assert_eq!(pointer.1, iced::event::Status::Captured);
-        timeline_redraw(program, state, bounds, point).or(Some(pointer))
+        timeline_redraw(program, state, bounds, point)
+            .or(Some((None, iced::event::Status::Ignored)))
+    }
+
+    fn seed_timeline_geometry(
+        program: &TimelineProgram<'_>,
+        state: &mut TimelineState,
+        bounds: Rectangle,
+        point: Point,
+    ) {
+        let _ = timeline_redraw(program, state, bounds, point);
+    }
+
+    fn begin_move_preview(app: &App, placement: PreviewOverride) -> ActiveInteractiveEdit {
+        let snapshot = app.snapshot();
+        let token = app.preview_controller.begin_interactive_edit(
+            InteractiveEditKind::MoveClip,
+            snapshot.identity(),
+            snapshot.revision(),
+        );
+        app.preview_controller.move_preview(token, Some(placement));
+        token
+    }
+
+    #[derive(Debug)]
+    struct WidgetEventResult {
+        redraw: iced::window::RedrawRequest,
+        captured: bool,
+        widgets_invalid: bool,
+        layout_invalid: bool,
+    }
+
+    fn widget_event(
+        widget: &TimelineWidget<'_, Message>,
+        state: &mut TimelineState,
+        event: &iced::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        messages: &mut Vec<Message>,
+    ) -> WidgetEventResult {
+        let mut shell = iced::advanced::Shell::new(messages);
+        widget.update_input(state, event, bounds, cursor, &mut shell);
+        WidgetEventResult {
+            redraw: shell.redraw_request(),
+            captured: shell.is_event_captured(),
+            widgets_invalid: shell.are_widgets_invalid(),
+            layout_invalid: shell.is_layout_invalid(),
+        }
+    }
+
+    fn redraw_event() -> iced::Event {
+        iced::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ))
+    }
+
+    fn mouse_event(event: mouse::Event) -> iced::Event {
+        iced::Event::Mouse(event)
+    }
+
+    type PreviewRequestLog = Arc<Mutex<Vec<kerframe_render::PreviewRequest>>>;
+
+    fn spawn_test_preview(
+        app: &mut App,
+    ) -> Result<
+        (
+            Arc<kerframe_render::PreviewRenderer<kerframe_render::RgbaFrame>>,
+            PreviewRequestLog,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let log: PreviewRequestLog = Arc::new(Mutex::new(Vec::new()));
+        let render_log = Arc::clone(&log);
+        let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(
+            move |request: &kerframe_render::PreviewRequest| {
+                render_log
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(request.clone());
+                let (width, height) = request.render_dimensions();
+                Ok(kerframe_render::RgbaFrame {
+                    width,
+                    height,
+                    data: vec![0; (width * height * 4) as usize],
+                })
+            },
+        )?);
+        *app.preview_slot
+            .lock()
+            .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
+        let _ = app.update(Message::PreviewInitialized);
+        Ok((renderer, log))
+    }
+
+    fn wait_logged_request(
+        log: &PreviewRequestLog,
+        timeout: Duration,
+        predicate: impl Fn(&kerframe_render::PreviewRequest) -> bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(&predicate)
+            {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("preview worker did not receive the expected request".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_rendered_at_least(
+        renderer: &kerframe_render::PreviewRenderer<kerframe_render::RgbaFrame>,
+        count: u64,
+        timeout: Duration,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let deadline = std::time::Instant::now() + timeout;
+        while renderer.rendered_count() < count {
+            if std::time::Instant::now() >= deadline {
+                return Err("preview worker did not render the expected frame".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    fn seed_widget_geometry(
+        widget: &TimelineWidget<'_, Message>,
+        state: &mut TimelineState,
+        app: &mut App,
+        bounds: Rectangle,
+        messages: &mut Vec<Message>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let result = widget_event(
+            widget,
+            state,
+            &redraw_event(),
+            bounds,
+            mouse::Cursor::Unavailable,
+            messages,
+        );
+        assert!(!result.captured);
+        assert!(!result.widgets_invalid && !result.layout_invalid);
+        for message in messages.drain(..) {
+            assert!(
+                matches!(message, Message::TimelineBounds { .. }),
+                "geometry seeding publishes only the layout bounds: {message:?}"
+            );
+            let _ = app.update(message);
+        }
+        Ok(())
     }
 
     #[test]
-    fn move_messages_queued_before_switching_tools_are_ignored()
+    fn stale_move_preview_and_commit_before_switching_tools_are_ignored()
     -> Result<(), Box<dyn std::error::Error>> {
         for tool in [TimelineTool::Scrub, TimelineTool::Razor] {
             let mut app = test_app_with_project(move_test_project())?;
@@ -3771,19 +3670,25 @@ mod tests {
                 target_track_id: TrackId::from("t2"),
                 timeline_start: 3_000_000,
             };
+            let token = begin_move_preview(&app, placement.clone());
+            assert_eq!(app.preview_override(), Some(placement.clone()));
+            assert_eq!(app.active_interactive_edit(), Some(token));
             let _ = app.update(Message::SetTimelineTool(tool));
-            let _ = app.update(Message::ClipMovePreview(
-                snapshot_id,
-                Some(placement.clone()),
-            ));
             assert!(app.preview_override().is_none());
+            assert!(app.active_interactive_edit().is_none());
+            app.preview_controller
+                .move_preview(token, Some(placement.clone()));
+            assert!(
+                app.preview_override().is_none(),
+                "stale preview results must not restore an override after tool switch"
+            );
             let _ = app.update(Message::MoveClip {
                 snapshot_id,
                 clip_id: placement.clip_id,
                 target_track_id: placement.target_track_id,
                 timeline_start: placement.timeline_start,
             });
-            assert_eq!(app.snapshot.identity(), snapshot_id);
+            assert_eq!(app.snapshot().identity(), snapshot_id);
             assert!(!app.can_undo());
         }
         Ok(())
@@ -3832,7 +3737,9 @@ mod tests {
                 data: vec![0; 4],
             })
         })?);
-        app.preview = Some(test_preview_backend(&renderer));
+        let backend = test_preview_backend(&renderer);
+        app.preview = Some(Arc::clone(&backend));
+        app.preview_controller.set_backend(Some(backend));
         app.set_timeline_tool(TimelineTool::Move);
         let _ = app.update(Message::Seek(50_000));
         let base = renderer
@@ -3841,46 +3748,55 @@ mod tests {
         assert_eq!(base.pts_us, 33_333);
         let base_key = renderer.current_view_key();
         let id = app.snapshot.identity();
+        let base_rendered = renderer.rendered_count();
+        let token = app.preview_controller.begin_interactive_edit(
+            InteractiveEditKind::MoveClip,
+            id,
+            app.snapshot().revision(),
+        );
         let movement = |start| PreviewOverride {
             clip_id: ClipId::from("a"),
             source_start: 1_000_000,
             target_track_id: TrackId::from("t2"),
             timeline_start: start,
         };
-        let audio = PreviewOverride {
+        let audio_override = PreviewOverride {
             clip_id: ClipId::from("sound-clip"),
             source_start: 0,
             target_track_id: TrackId::from("audio"),
             timeline_start: 10_000,
         };
-        assert!(!audio.affects_preview(app.snapshot.project(), None));
+        assert!(!audio_override.affects_preview(app.snapshot.project(), Some(33_333)));
         assert!(movement(4_000_000).affects_preview(app.snapshot.project(), None));
-        for placement in [audio, movement(4_000_000), movement(33_334)] {
-            let _ = app.update(Message::ClipMovePreview(id, Some(placement)));
+        for placement in [audio_override, movement(4_000_000), movement(33_334)] {
+            app.preview_controller.move_preview(token, Some(placement));
             assert_eq!(renderer.current_view_key(), base_key);
         }
-        assert_eq!(renderer.rendered_count(), 1);
-        let _ = app.update(Message::ClipMovePreview(id, Some(movement(33_333))));
+        assert_eq!(renderer.rendered_count(), base_rendered);
+        app.preview_controller
+            .move_preview(token, Some(movement(33_333)));
         renderer
-            .wait_rendered(2, Duration::from_secs(2))
+            .wait_rendered(base_rendered + 1, Duration::from_secs(2))
             .ok_or("visible drop")?;
         assert_ne!(renderer.current_view_key(), base_key);
-        let _ = app.update(Message::ClipMovePreview(id, Some(movement(4_000_000))));
+        app.preview_controller
+            .move_preview(token, Some(movement(4_000_000)));
         let restored = renderer
-            .wait_rendered(3, Duration::from_secs(2))
+            .wait_rendered(base_rendered + 2, Duration::from_secs(2))
             .ok_or("restore")?;
         assert_eq!(restored.root_node_hash, base.root_node_hash);
-        app.scrub_last_seek_at = None;
+        app.preview_controller.reset_scrub();
         let _ = app.update(Message::Seek(1_000_000));
         assert_ne!(renderer.current_view_key(), base_key);
-        app.scrub_last_seek_at = None;
+        app.preview_controller.reset_scrub();
         let _ = app.update(Message::Seek(3_000_000));
         assert_eq!(renderer.current_view_key(), base_key);
-        app.scrub_last_seek_at = None;
+        app.preview_controller.reset_scrub();
         let _ = app.update(Message::Seek(4_000_000));
         assert_ne!(renderer.current_view_key(), base_key);
-        let _ = app.update(Message::ClipMovePreview(id, None));
+        app.preview_controller.move_preview(token, None);
         assert_eq!(renderer.current_view_key(), base_key);
+        app.preview_controller.finish_move_edit(token, false);
         Ok(())
     }
 
@@ -3917,6 +3833,7 @@ mod tests {
         let press_point = Point::new(bounds.x + 120.0, bounds.y + 50.0);
         let moved_point = Point::new(bounds.x + 310.0, bounds.y + 50.0);
         let program = timeline_program(&app, &cache);
+        seed_timeline_geometry(&program, &mut state, bounds, moved_point);
         let (message, status) =
             timeline_press(&program, &mut state, bounds, press_point).ok_or("move press")?;
         assert_eq!(message, None);
@@ -3936,6 +3853,7 @@ mod tests {
         );
         let (message, status) =
             timeline_redraw(&program, &mut state, bounds, moved_point).ok_or("move redraw")?;
+        assert_eq!(message, None);
         assert_eq!(status, iced::event::Status::Ignored);
         let preview_override = PreviewOverride {
             clip_id: ClipId::from("a"),
@@ -3943,25 +3861,17 @@ mod tests {
             target_track_id: TrackId::from("t1"),
             timeline_start: 2_900_000,
         };
-        assert_eq!(
-            message,
-            Some(Message::ClipMovePreview(
-                app.snapshot.identity(),
-                Some(preview_override.clone())
-            ))
-        );
 
         let snapshot_before = app.snapshot();
         let identity_before = snapshot_before.identity();
         let revision_before = snapshot_before.revision();
         let undo_before = app.engine.undo_depth();
         let playhead_before = app.transport().playhead_us();
-        let _ = app.update(message.ok_or("preview message")?);
         assert_eq!(app.snapshot().identity(), identity_before);
         assert_eq!(app.snapshot().revision(), revision_before);
         assert_eq!(app.engine.undo_depth(), undo_before);
         assert_eq!(app.transport().playhead_us(), playhead_before);
-        assert_eq!(app.preview_override(), Some(&preview_override));
+        assert_eq!(app.preview_override(), Some(preview_override.clone()));
         let expected_preview = kerframe_render::PreviewRequest {
             snapshot: Arc::clone(&app.snapshot()),
             playhead_us: app.transport().playhead_us(),
@@ -3991,11 +3901,15 @@ mod tests {
         assert_eq!(
             message,
             Some(Message::MoveClip {
-                snapshot_id: app.snapshot.identity(),
+                snapshot_id: app.snapshot().identity(),
                 clip_id: ClipId::from("a"),
                 target_track_id: TrackId::from("t1"),
                 timeline_start: 2_900_000,
             })
+        );
+        assert!(
+            app.preview_override().is_none(),
+            "release finishes the transient edit before the commit message applies"
         );
         let _ = app.update(message.ok_or("move commit message")?);
         assert_eq!(app.snapshot().revision(), 1);
@@ -4063,10 +3977,7 @@ mod tests {
         };
 
         app.set_track_locked(TrackId::from("t2"), true);
-        let _ = app.update(Message::ClipMovePreview(
-            app.snapshot.identity(),
-            Some(preview.clone()),
-        ));
+        let _ = begin_move_preview(&app, preview.clone());
         let _ = app.update(Message::MoveClip {
             snapshot_id: app.snapshot.identity(),
             clip_id: ClipId::from("a"),
@@ -4076,6 +3987,7 @@ mod tests {
         assert_eq!(app.snapshot().revision(), 0);
         assert_eq!(app.engine.undo_depth(), 0);
         assert!(app.preview_override().is_none());
+        assert!(app.active_interactive_edit().is_none());
         app.set_track_locked(TrackId::from("t2"), false);
 
         let _ = app.update(Message::MoveClip {
@@ -4102,10 +4014,8 @@ mod tests {
         assert_eq!(app.engine.undo_depth(), 0);
         app.set_track_locked(TrackId::from("t1"), false);
 
-        let _ = app.update(Message::ClipMovePreview(
-            app.snapshot.identity(),
-            Some(preview.clone()),
-        ));
+        let _ = begin_move_preview(&app, preview.clone());
+        assert!(app.preview_override().is_some());
         let _ = app.update(Message::SetTimelineTool(TimelineTool::Scrub));
         assert!(app.preview_override().is_none());
         assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
@@ -4125,10 +4035,7 @@ mod tests {
         );
         let _ = app.update(Message::DismissActionError);
 
-        let _ = app.update(Message::ClipMovePreview(
-            app.snapshot.identity(),
-            Some(preview),
-        ));
+        let _ = begin_move_preview(&app, preview);
         let _ = app.update(Message::MoveClip {
             snapshot_id: app.snapshot.identity(),
             clip_id: ClipId::from("a"),
@@ -4161,18 +4068,15 @@ mod tests {
         let press_point = Point::new(bounds.x + 120.0, bounds.y + 50.0);
         let moved_point = Point::new(bounds.x + 310.0, bounds.y + 50.0);
         let mut program = timeline_program(&app, &cache);
+        seed_timeline_geometry(&program, &mut state, bounds, moved_point);
         let (message, _) =
             timeline_press(&program, &mut state, bounds, press_point).ok_or("stale press")?;
         assert_eq!(message, None);
-        let (message, _) = timeline_move_drag(&program, &mut state, bounds, moved_point)
+        let (message, status) = timeline_move_drag(&program, &mut state, bounds, moved_point)
             .ok_or("stale drag move")?;
-        let preview_message = message.ok_or("stale preview message")?;
-        assert!(matches!(
-            preview_message,
-            Message::ClipMovePreview(_, Some(_))
-        ));
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Ignored);
         let original_id = app.snapshot.identity();
-        let _ = app.update(preview_message.clone());
         assert!(app.preview_override().is_some());
 
         app.apply_transaction(Transaction::new(
@@ -4188,22 +4092,21 @@ mod tests {
             app.preview_override().is_none(),
             "project edits clear transient preview override"
         );
+        assert!(app.active_interactive_edit().is_none());
 
         program = timeline_program(&app, &cache);
         let (message, status) = timeline_move_drag(&program, &mut state, bounds, moved_point)
             .ok_or("stale cancel after edit")?;
         assert_eq!(status, iced::event::Status::Ignored);
-        assert_eq!(message, Some(Message::ClipMovePreview(original_id, None)));
-        let _ = app.update(preview_message);
+        assert_eq!(message, None);
         assert!(app.preview_override().is_none());
+        assert!(!state.has_clip_drag());
         let _ = app.update(Message::MoveClip {
             snapshot_id: original_id,
             clip_id: ClipId::from("a"),
             target_track_id: TrackId::from("t2"),
             timeline_start: 2_900_000,
         });
-        assert!(!state.has_clip_drag());
-        let _ = app.update(message.ok_or("stale preview cancel")?);
         assert_eq!(app.snapshot().revision(), 1);
         assert_eq!(app.engine.undo_depth(), 1);
         assert_eq!(
@@ -4230,9 +4133,10 @@ mod tests {
         let (message, _) =
             timeline_press(&program, &mut state, bounds, press_point).ok_or("load press")?;
         assert_eq!(message, None);
-        let (message, _) = timeline_move_drag(&program, &mut state, bounds, moved_point)
+        let (message, status) = timeline_move_drag(&program, &mut state, bounds, moved_point)
             .ok_or("load drag move")?;
-        let _ = app.update(message.ok_or("load preview message")?);
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Ignored);
         assert!(app.preview_override().is_some());
         app.load_project(move_test_project())?;
         assert!(app.preview_override().is_none());
@@ -4247,6 +4151,901 @@ mod tests {
         assert!(!state.has_clip_drag());
         assert_eq!(app.snapshot().revision(), loaded_revision);
         assert_eq!(app.engine.undo_depth(), 0);
+        Ok(())
+    }
+
+    fn widget_project() -> Project {
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        push_text_track(&mut project, "t1", &[("a", 1_000_000, 2_000_000)]);
+        push_text_track(&mut project, "t2", &[]);
+        project
+    }
+
+    fn widget_bounds() -> Rectangle {
+        Rectangle {
+            x: 40.0,
+            y: 30.0,
+            width: 1_000.0,
+            height: 300.0,
+        }
+    }
+
+    #[test]
+    fn widget_move_gesture_publishes_zero_messages_intermediate_preview_and_single_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(widget_project())?;
+        let (renderer, log) = spawn_test_preview(&mut app)?;
+        let _ = app.update(Message::Seek(1_500_000));
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
+        let base_request = app.preview_request();
+        let base = renderer
+            .wait_for_request(&base_request, Duration::from_secs(2))
+            .ok_or("base preview frame")?;
+        let cache = canvas::Cache::new();
+        let widget = TimelineWidget::new(timeline_program(&app, &cache));
+        let mut state = TimelineState::default();
+        let bounds = widget_bounds();
+        let mut messages = Vec::new();
+        seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
+
+        let snapshot_before = app.snapshot();
+        let identity = snapshot_before.identity();
+        let revision = snapshot_before.revision();
+        let undo_before = app.engine.undo_depth();
+        let playhead_before = app.transport().playhead_us();
+        let view_before = app.timeline_view();
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 50.0);
+        let press = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(press.captured);
+        assert!(!press.widgets_invalid && !press.layout_invalid);
+        assert!(messages.is_empty());
+        assert_eq!(
+            app.active_interactive_edit().map(|edit| edit.kind),
+            Some(InteractiveEditKind::MoveClip)
+        );
+
+        let mut last_point = press_point;
+        let mut expected_hashes = BTreeSet::new();
+        let mut final_preview = None;
+        let mut pointer_time = 1_200_000;
+        let mut rendered_frames = renderer.rendered_count();
+        for group in 0..5 {
+            for _ in 0..20 {
+                let point =
+                    Point::new(bounds.x + viewport.time_to_x(pointer_time), bounds.y + 50.0);
+                pointer_time += 20_000;
+                last_point = point;
+                let moved = widget_event(
+                    &widget,
+                    &mut state,
+                    &mouse_event(mouse::Event::CursorMoved { position: point }),
+                    bounds,
+                    mouse::Cursor::Available(point),
+                    &mut messages,
+                );
+                assert!(moved.captured, "CursorMoved must be captured");
+                assert!(!moved.widgets_invalid && !moved.layout_invalid);
+                assert!(matches!(
+                    moved.redraw,
+                    iced::window::RedrawRequest::NextFrame
+                ));
+                assert!(messages.is_empty(), "no App messages on pointer moves");
+            }
+            let redraw = widget_event(
+                &widget,
+                &mut state,
+                &redraw_event(),
+                bounds,
+                mouse::Cursor::Available(last_point),
+                &mut messages,
+            );
+            assert!(
+                !redraw.captured,
+                "RedrawRequested must not capture the pointer event"
+            );
+            assert!(!redraw.widgets_invalid && !redraw.layout_invalid);
+            assert!(
+                matches!(redraw.redraw, iced::window::RedrawRequest::At(_))
+                    || (matches!(redraw.redraw, iced::window::RedrawRequest::Wait)
+                        && renderer.is_current_complete()),
+                "pending paused preview must schedule a redraw without App messages"
+            );
+            assert!(
+                messages.is_empty(),
+                "drag preview and redraw must not publish App messages (group {group})"
+            );
+            assert_eq!(app.snapshot().identity(), identity);
+            assert_eq!(app.snapshot().revision(), revision);
+            assert_eq!(app.engine.undo_depth(), undo_before);
+            assert_eq!(app.transport().playhead_us(), playhead_before);
+            assert_eq!(app.timeline_view(), view_before);
+            let preview = app
+                .preview_override()
+                .ok_or("active drag must publish a transient override")?;
+            let request = app.preview_request();
+            assert_eq!(request.preview_override, Some(preview.clone()));
+            assert!(!request.interactive_scrub);
+            wait_logged_request(&log, Duration::from_secs(2), |logged| {
+                logged.root_node_hash() == request.root_node_hash()
+                    && logged.preview_override == Some(preview.clone())
+            })?;
+            rendered_frames += 1;
+            wait_rendered_at_least(&renderer, rendered_frames, Duration::from_secs(2))?;
+            let current = renderer
+                .frame_for_current(request.playhead_us)
+                .ok_or("intermediate preview frame must be ready")?;
+            expected_hashes.insert(current.root_node_hash);
+            assert_ne!(
+                current.root_node_hash, base.root_node_hash,
+                "paused preview must visibly update during the drag"
+            );
+            final_preview = Some(preview);
+        }
+        assert!(
+            expected_hashes.len() >= 2,
+            "multiple intermediate drag frames must render distinct previews: {expected_hashes:?}"
+        );
+        let expected_preview = final_preview.ok_or("final intermediate preview")?;
+        assert!(messages.is_empty());
+
+        let release = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(last_point),
+            &mut messages,
+        );
+        assert!(release.captured);
+        assert!(!release.widgets_invalid && !release.layout_invalid);
+        assert!(app.preview_override().is_none());
+        assert!(app.active_interactive_edit().is_none());
+        assert!(
+            messages.len() == 1,
+            "release must publish exactly one commit"
+        );
+        let commit = messages.remove(0);
+        match &commit {
+            Message::MoveClip {
+                snapshot_id,
+                clip_id,
+                target_track_id,
+                timeline_start,
+            } => {
+                assert_eq!(*snapshot_id, identity);
+                assert_eq!(clip_id, &ClipId::from("a"));
+                assert_eq!(target_track_id, &TrackId::from("t1"));
+                assert_eq!(*timeline_start, expected_preview.timeline_start);
+            }
+            other => return Err(format!("unexpected release message: {other:?}").into()),
+        }
+        assert_eq!(app.snapshot().revision(), revision);
+        assert_eq!(app.engine.undo_depth(), undo_before);
+        let _ = app.update(commit);
+        assert_eq!(app.snapshot().revision(), 1);
+        assert_eq!(app.engine.undo_depth(), 1);
+        assert_eq!(app.engine.undo_label(), Some("Move clip"));
+        let moved = app
+            .snapshot()
+            .project()
+            .find_clip(&ClipId::from("a"))
+            .ok_or("moved clip")?
+            .2
+            .timeline_start;
+        assert_eq!(moved, expected_preview.timeline_start);
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.snapshot().revision(), 2);
+        assert_eq!(
+            app.snapshot()
+                .project()
+                .find_clip(&ClipId::from("a"))
+                .ok_or("undone clip")?
+                .2
+                .timeline_start,
+            1_000_000
+        );
+        assert!(!app.can_undo());
+        Ok(())
+    }
+
+    #[test]
+    fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_exact_frames()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        push_text_track(&mut project, "t1", &[("title", 0, 8_000_000)]);
+        let mut app = test_app_with_project(project)?;
+        let (renderer, log) = spawn_test_preview(&mut app)?;
+        let cache = canvas::Cache::new();
+        let widget = TimelineWidget::new(timeline_program(&app, &cache));
+        let mut state = TimelineState::default();
+        let bounds = widget_bounds();
+        let mut messages = Vec::new();
+        seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let press_point = Point::new(bounds.x + viewport.time_to_x(500_000), bounds.y + 50.0);
+        let press = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(press.captured);
+        assert!(!press.widgets_invalid && !press.layout_invalid);
+        assert!(messages.is_empty());
+        assert_eq!(app.transport().playhead_us(), 500_000);
+        assert_eq!(
+            app.active_interactive_edit().map(|edit| edit.kind),
+            Some(InteractiveEditKind::Scrub)
+        );
+        let click_request = app.preview_request();
+        assert!(!click_request.interactive_scrub);
+        let click_frame = renderer
+            .wait_for_request(&click_request, Duration::from_secs(2))
+            .ok_or("single scrub click exact frame")?;
+        assert_eq!(click_frame.dimensions(), (64, 36));
+
+        let mut last_point = press_point;
+        let mut pointer_time = 600_000;
+        let mut rendered_frames = renderer.rendered_count();
+        let mut intermediate_frames = BTreeSet::new();
+        for group in 0..5 {
+            for _ in 0..20 {
+                let point =
+                    Point::new(bounds.x + viewport.time_to_x(pointer_time), bounds.y + 50.0);
+                pointer_time += 30_000;
+                last_point = point;
+                let moved = widget_event(
+                    &widget,
+                    &mut state,
+                    &mouse_event(mouse::Event::CursorMoved { position: point }),
+                    bounds,
+                    mouse::Cursor::Available(point),
+                    &mut messages,
+                );
+                assert!(moved.captured);
+                assert!(!moved.widgets_invalid && !moved.layout_invalid);
+                assert!(matches!(
+                    moved.redraw,
+                    iced::window::RedrawRequest::NextFrame
+                ));
+                assert!(messages.is_empty());
+            }
+            let redraw = widget_event(
+                &widget,
+                &mut state,
+                &redraw_event(),
+                bounds,
+                mouse::Cursor::Available(last_point),
+                &mut messages,
+            );
+            assert!(!redraw.captured);
+            assert!(!redraw.widgets_invalid && !redraw.layout_invalid);
+            assert!(
+                matches!(redraw.redraw, iced::window::RedrawRequest::At(_)),
+                "scrub preview/timer must schedule redraw without App messages"
+            );
+            assert!(
+                messages.is_empty(),
+                "scrubbing must not publish App messages (group {group})"
+            );
+            let expected_time = scrub_time_us(viewport, bounds.width, last_point.x - bounds.x);
+            assert_eq!(app.transport().playhead_us(), expected_time);
+            assert_eq!(
+                app.active_interactive_edit().map(|edit| edit.kind),
+                Some(InteractiveEditKind::Scrub)
+            );
+            let request = app.preview_request();
+            assert!(request.interactive_scrub);
+            assert_eq!(request.playhead_us, expected_time);
+            assert_eq!(request.render_dimensions(), (16, 9));
+            let expected_hash = request.root_node_hash();
+            wait_logged_request(&log, Duration::from_secs(2), |logged| {
+                logged.interactive_scrub
+                    && logged.root_node_hash() == expected_hash
+                    && logged.playhead_us == request.render_playhead_us()
+                    && logged.render_dimensions() == (16, 9)
+            })?;
+            rendered_frames += 1;
+            wait_rendered_at_least(&renderer, rendered_frames, Duration::from_secs(2))?;
+            let frame = renderer
+                .frame_for_current(TimeUs::MAX)
+                .ok_or("intermediate scrub frame")?;
+            intermediate_frames.insert(frame.pts_us);
+            assert!(
+                messages.is_empty(),
+                "preview readiness during scrub must not publish App messages"
+            );
+        }
+        assert!(
+            intermediate_frames.len() >= 2,
+            "scrubbing must update rendered playhead frames: {intermediate_frames:?}"
+        );
+        let quiet_playhead = app.transport().playhead_us();
+        let exact_request = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: quiet_playhead,
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+            interactive_scrub: false,
+        };
+        let quiet_redraw = widget_event(
+            &widget,
+            &mut state,
+            &redraw_event(),
+            bounds,
+            mouse::Cursor::Available(last_point),
+            &mut messages,
+        );
+        assert!(!quiet_redraw.captured);
+        assert!(
+            matches!(quiet_redraw.redraw, iced::window::RedrawRequest::At(_)),
+            "the pending 60 ms debounce schedules its deadline redraw"
+        );
+        assert!(messages.is_empty());
+        let exact_frame = renderer
+            .wait_for_request(&exact_request, Duration::from_secs(2))
+            .ok_or("60 ms quiet period must request full-resolution frame")?;
+        assert_eq!(exact_frame.dimensions(), (64, 36));
+        assert!(!app.preview_controller.is_interactive_scrub());
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
+        assert!(state.is_scrubbing());
+        assert!(messages.is_empty());
+        let idle_redraw = widget_event(
+            &widget,
+            &mut state,
+            &redraw_event(),
+            bounds,
+            mouse::Cursor::Available(last_point),
+            &mut messages,
+        );
+        assert!(!idle_redraw.captured);
+        assert_eq!(
+            idle_redraw.redraw,
+            iced::window::RedrawRequest::Wait,
+            "after the exact frame completes the paused timeline has no self-sustaining redraw"
+        );
+        assert!(messages.is_empty());
+
+        // Fast release before the next redraw uses the last pending pointer position and
+        // immediately requests the exact final frame.
+        let mut release_point = last_point;
+        for step in 0..3 {
+            let point = Point::new(
+                bounds.x + viewport.time_to_x(4_000_000 + step * 100_000),
+                bounds.y + 50.0,
+            );
+            release_point = point;
+            let moved = widget_event(
+                &widget,
+                &mut state,
+                &mouse_event(mouse::Event::CursorMoved { position: point }),
+                bounds,
+                mouse::Cursor::Available(point),
+                &mut messages,
+            );
+            assert!(moved.captured);
+            assert!(messages.is_empty());
+        }
+        let release_expect = scrub_time_us(viewport, bounds.width, release_point.x - bounds.x);
+        let release = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Unavailable,
+            &mut messages,
+        );
+        assert!(release.captured);
+        assert!(!release.widgets_invalid && !release.layout_invalid);
+        assert!(messages.is_empty());
+        assert!(!state.is_scrubbing());
+        assert!(app.active_interactive_edit().is_none());
+        assert_eq!(app.transport().playhead_us(), release_expect);
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
+        let release_request = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: release_expect,
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+            interactive_scrub: false,
+        };
+        let release_frame = renderer
+            .wait_for_request(&release_request, Duration::from_secs(2))
+            .ok_or("release must immediately request exact full-size frame")?;
+        assert_eq!(release_frame.dimensions(), (64, 36));
+        let rendered_after_release = renderer.rendered_count();
+        std::thread::sleep(SCRUB_DEBOUNCE + Duration::from_millis(20));
+        assert_eq!(renderer.rendered_count(), rendered_after_release);
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
+
+        // Unfocus cancels the gesture and its timer without capturing the window event.
+        let cancel_press_point =
+            Point::new(bounds.x + viewport.time_to_x(1_000_000), bounds.y + 50.0);
+        let press = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(cancel_press_point),
+            &mut messages,
+        );
+        assert!(press.captured);
+        let moved_point = Point::new(bounds.x + viewport.time_to_x(2_000_000), bounds.y + 50.0);
+        let moved = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::CursorMoved {
+                position: moved_point,
+            }),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(moved.captured);
+        let redraw = widget_event(
+            &widget,
+            &mut state,
+            &redraw_event(),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(!redraw.captured);
+        assert!(app.preview_controller.is_interactive_scrub());
+        assert!(app.preview_controller.has_pending_scrub_debounce());
+        let unfocused = widget_event(
+            &widget,
+            &mut state,
+            &iced::Event::Window(iced::window::Event::Unfocused),
+            bounds,
+            mouse::Cursor::Unavailable,
+            &mut messages,
+        );
+        assert!(!unfocused.captured);
+        assert!(!unfocused.widgets_invalid && !unfocused.layout_invalid);
+        assert!(messages.is_empty());
+        assert!(!state.is_scrubbing());
+        assert!(app.active_interactive_edit().is_none());
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
+        assert!(!app.preview_controller.is_interactive_scrub());
+        assert_eq!(app.transport().playhead_us(), 2_000_000);
+        let cancel_request = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: 2_000_000,
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+            interactive_scrub: false,
+        };
+        let cancel_frame = renderer
+            .wait_for_request(&cancel_request, Duration::from_secs(2))
+            .ok_or("cancelled scrub must request exact frame")?;
+        assert_eq!(cancel_frame.dimensions(), (64, 36));
+        let rendered_after_cancel = renderer.rendered_count();
+        std::thread::sleep(SCRUB_DEBOUNCE + Duration::from_millis(20));
+        assert_eq!(renderer.rendered_count(), rendered_after_cancel);
+        assert!(!app.preview_controller.has_pending_scrub_debounce());
+
+        // Razor ruler scrubbing uses the same direct transport path without App messages.
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
+        let razor_widget = TimelineWidget::new(timeline_program(&app, &cache));
+        let mut razor_state = TimelineState::default();
+        let mut razor_messages = Vec::new();
+        seed_widget_geometry(
+            &razor_widget,
+            &mut razor_state,
+            &mut app,
+            bounds,
+            &mut razor_messages,
+        )?;
+        let ruler_y = bounds.y + 10.0;
+        let razor_press_point = Point::new(bounds.x + viewport.time_to_x(1_000_000), ruler_y);
+        let press = widget_event(
+            &razor_widget,
+            &mut razor_state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(razor_press_point),
+            &mut razor_messages,
+        );
+        assert!(press.captured);
+        assert!(razor_messages.is_empty());
+        assert_eq!(app.transport().playhead_us(), 1_000_000);
+        let razor_release_point = Point::new(bounds.x + viewport.time_to_x(2_500_000), ruler_y);
+        let release = widget_event(
+            &razor_widget,
+            &mut razor_state,
+            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(razor_release_point),
+            &mut razor_messages,
+        );
+        assert!(release.captured);
+        assert!(razor_messages.is_empty());
+        assert_eq!(app.transport().playhead_us(), 2_500_000);
+        assert!(!razor_state.is_scrubbing());
+        let razor_request = kerframe_render::PreviewRequest {
+            snapshot: Arc::clone(&app.snapshot()),
+            playhead_us: 2_500_000,
+            preview_scale: PreviewScale::Full,
+            viewport_width: 64,
+            viewport_height: 36,
+            preview_override: None,
+            interactive_scrub: false,
+        };
+        let razor_frame = renderer
+            .wait_for_request(&razor_request, Duration::from_secs(2))
+            .ok_or("razor ruler release must request exact frame")?;
+        assert_eq!(razor_frame.dimensions(), (64, 36));
+        Ok(())
+    }
+
+    #[test]
+    fn widget_move_cancel_noop_fast_release_snapshot_change_and_late_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(widget_project())?;
+        let (_renderer, _log) = spawn_test_preview(&mut app)?;
+        let _ = app.update(Message::Seek(1_500_000));
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 50.0);
+        let moved_point = Point::new(bounds.x + viewport.time_to_x(2_200_000), bounds.y + 50.0);
+        let mut messages = Vec::new();
+
+        // Escape captures and cancels even before the drag threshold.
+        let widget = TimelineWidget::new(timeline_program(&app, &cache));
+        let mut state = TimelineState::default();
+        seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
+        for redraw_first in [true, false] {
+            for (event, point) in [
+                (
+                    mouse::Event::ButtonPressed(mouse::Button::Left),
+                    press_point,
+                ),
+                (
+                    mouse::Event::CursorMoved {
+                        position: moved_point,
+                    },
+                    moved_point,
+                ),
+            ] {
+                widget_event(
+                    &widget,
+                    &mut state,
+                    &mouse_event(event),
+                    bounds,
+                    mouse::Cursor::Available(point),
+                    &mut messages,
+                );
+            }
+            assert!(app.active_interactive_edit().is_some());
+            app.preview_controller.cancel_interactions(true);
+            if redraw_first {
+                widget_event(
+                    &widget,
+                    &mut state,
+                    &redraw_event(),
+                    bounds,
+                    mouse::Cursor::Available(moved_point),
+                    &mut messages,
+                );
+                assert!(!state.has_clip_drag());
+            }
+            widget_event(
+                &widget,
+                &mut state,
+                &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                bounds,
+                mouse::Cursor::Available(moved_point),
+                &mut messages,
+            );
+            assert!(messages.is_empty());
+            assert!(!state.has_clip_drag());
+        }
+        let press = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(press.captured);
+        assert!(messages.is_empty());
+        let escape = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::NONE,
+            text: None,
+            repeat: false,
+        });
+        let cancelled = widget_event(
+            &widget,
+            &mut state,
+            &escape,
+            bounds,
+            mouse::Cursor::Unavailable,
+            &mut messages,
+        );
+        assert!(cancelled.captured);
+        assert!(messages.is_empty());
+        assert!(!state.has_clip_drag());
+        assert!(app.preview_override().is_none());
+        assert!(app.active_interactive_edit().is_none());
+        assert_eq!(app.snapshot().revision(), 0);
+
+        // Returning to the original slot clears the override and commits nothing.
+        let press = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(press.captured);
+        let moved = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::CursorMoved {
+                position: moved_point,
+            }),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(moved.captured);
+        let redraw = widget_event(
+            &widget,
+            &mut state,
+            &redraw_event(),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(!redraw.captured);
+        assert!(messages.is_empty());
+        assert!(app.preview_override().is_some());
+        let back = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::CursorMoved {
+                position: press_point,
+            }),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(back.captured);
+        let redraw = widget_event(
+            &widget,
+            &mut state,
+            &redraw_event(),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(!redraw.captured);
+        assert!(messages.is_empty());
+        assert!(app.preview_override().is_none());
+        let release = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(release.captured);
+        assert!(messages.is_empty());
+        assert!(!state.has_clip_drag());
+        assert_eq!(app.snapshot().revision(), 0);
+        assert_eq!(app.engine.undo_depth(), 0);
+
+        // Quick release before the first redraw uses the pending position.
+        let press = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(press.captured);
+        let moved = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::CursorMoved {
+                position: moved_point,
+            }),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(moved.captured);
+        assert!(messages.is_empty());
+        let release = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Unavailable,
+            &mut messages,
+        );
+        assert!(release.captured);
+        assert_eq!(messages.len(), 1);
+        let fast_commit = messages.remove(0);
+        assert!(app.preview_override().is_none());
+        assert!(app.active_interactive_edit().is_none());
+        let _ = app.update(fast_commit);
+        assert_eq!(app.snapshot().revision(), 1);
+        assert_eq!(app.engine.undo_depth(), 1);
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.snapshot().revision(), 2);
+        assert!(!app.can_undo());
+
+        // Snapshot/revision changes cancel the active gesture and clear its override.
+        let widget = TimelineWidget::new(timeline_program(&app, &cache));
+        let mut state = TimelineState::default();
+        seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
+        let press = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(press.captured);
+        let moved = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::CursorMoved {
+                position: moved_point,
+            }),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(moved.captured);
+        let redraw = widget_event(
+            &widget,
+            &mut state,
+            &redraw_event(),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(!redraw.captured);
+        assert!(messages.is_empty());
+        let old_token = app
+            .active_interactive_edit()
+            .ok_or("active edit before snapshot change")?;
+        let old_preview = app
+            .preview_override()
+            .ok_or("active preview before change")?;
+        let revision_before_edit = app.snapshot().revision();
+        app.apply_transaction(Transaction::new(
+            "add overlay track",
+            EditSource::Human,
+            vec![EditCommand::AddTrack {
+                track: Track::new(TrackId::from("t3"), TrackKind::OverlayText, "T3"),
+            }],
+        ))?;
+        let changed_revision = app.snapshot().revision();
+        assert_eq!(changed_revision, revision_before_edit + 1);
+        let undo_after_edit = app.engine.undo_depth();
+        assert!(app.preview_override().is_none());
+        assert!(app.active_interactive_edit().is_none());
+        let refreshed_widget = TimelineWidget::new(timeline_program(&app, &cache));
+        let stale_redraw = widget_event(
+            &refreshed_widget,
+            &mut state,
+            &redraw_event(),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(!stale_redraw.captured);
+        assert!(messages.is_empty());
+        assert!(!state.has_clip_drag());
+        let stale_release = widget_event(
+            &refreshed_widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(messages.is_empty());
+        let _ = stale_release;
+        assert_eq!(app.snapshot().revision(), changed_revision);
+        assert_eq!(app.engine.undo_depth(), undo_after_edit);
+
+        // Late results from the old gesture never clobber a newer active gesture.
+        let widget = TimelineWidget::new(timeline_program(&app, &cache));
+        let mut state = TimelineState::default();
+        seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
+        let press = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(press.captured);
+        let moved = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::CursorMoved {
+                position: moved_point,
+            }),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(moved.captured);
+        let redraw = widget_event(
+            &widget,
+            &mut state,
+            &redraw_event(),
+            bounds,
+            mouse::Cursor::Available(moved_point),
+            &mut messages,
+        );
+        assert!(!redraw.captured);
+        assert!(messages.is_empty());
+        let new_preview = app.preview_override().ok_or("newer override")?;
+        app.preview_controller
+            .move_preview(old_token, Some(old_preview));
+        app.preview_controller.finish_move_edit(old_token, true);
+        assert_eq!(app.preview_override(), Some(new_preview));
+        assert!(app.active_interactive_edit().is_some());
+        let escape = widget_event(
+            &widget,
+            &mut state,
+            &escape,
+            bounds,
+            mouse::Cursor::Unavailable,
+            &mut messages,
+        );
+        assert!(escape.captured);
+        assert!(messages.is_empty());
+        assert!(app.preview_override().is_none());
+        assert!(app.active_interactive_edit().is_none());
+        assert!(!state.has_clip_drag());
         Ok(())
     }
 
