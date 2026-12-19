@@ -1904,6 +1904,146 @@ mod tests {
         Ok(pixel)
     }
 
+    fn render_peaks_pixel(
+        gpu: &kerframe_render::GpuContext,
+        color: [f32; 4],
+        target_format: wgpu::TextureFormat,
+    ) -> Result<[u8; 4], Box<dyn std::error::Error>> {
+        use super::{PeakInstance, PeaksPipeline};
+        use iced::Size;
+        use iced::widget::shader::{Pipeline, Primitive, Viewport};
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let primitive = PeaksPrimitive::new(vec![PeakInstance {
+            rect: [-1.0, -1.0, 1.0, 1.0],
+            color,
+        }]);
+        let mut pipeline = PeaksPipeline::new(device, queue, target_format);
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        let viewport = Viewport::with_physical_size(Size::new(1, 1), 1.0);
+        primitive.prepare(&mut pipeline, device, queue, &bounds, &viewport);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kerframe-peaks-decode-target"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kerframe-peaks-decode-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kerframe-peaks-decode-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            assert!(primitive.draw(&pipeline, &mut pass));
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kerframe-peaks-decode-readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = queue.submit(Some(encoder.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(10)),
+        })?;
+        rx.recv_timeout(std::time::Duration::from_secs(10))??;
+        let mapped = buffer.slice(..).get_mapped_range();
+        let pixel = [mapped[0], mapped[1], mapped[2], mapped[3]];
+        drop(mapped);
+        buffer.unmap();
+        Ok(pixel)
+    }
+
+    #[test]
+    fn peaks_decode_clamps_zero_and_out_of_range_colors_without_nan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(gpu) = kerframe_render::GpuContext::new() else {
+            return Ok(());
+        };
+        for format in [
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ] {
+            let black = render_peaks_pixel(&gpu, [0.0, 0.0, 0.0, 1.0], format)?;
+            assert_eq!(
+                black,
+                [0, 0, 0, 255],
+                "{format:?}: zero peak color must stay black"
+            );
+            let negative = render_peaks_pixel(&gpu, [-1.0, -0.055, -0.25, 1.0], format)?;
+            assert_eq!(
+                negative,
+                [0, 0, 0, 255],
+                "{format:?}: negative peak color must clamp to black without NaN"
+            );
+            let high = render_peaks_pixel(&gpu, [1.5, 1.0, 2.0, 1.0], format)?;
+            assert_eq!(
+                high,
+                [255, 255, 255, 255],
+                "{format:?}: out-of-range peak color must clamp to white"
+            );
+            let mid = render_peaks_pixel(&gpu, [0.5, 0.25, 0.75, 1.0], format)?;
+            for (actual, expected) in mid[..3].iter().zip([128_u8, 64, 191]) {
+                assert!(
+                    actual.abs_diff(expected) <= 1,
+                    "{format:?}: midtone peak color expected ~{expected}, got {mid:?}"
+                );
+            }
+            assert_eq!(mid[3], 255);
+        }
+        Ok(())
+    }
+
     #[test]
     fn filmstrip_encode_guards_zero_and_encodes_low_and_midtones_once()
     -> Result<(), Box<dyn std::error::Error>> {

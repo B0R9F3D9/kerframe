@@ -27,9 +27,10 @@ fn vs_main(
     out.position = vec4<f32>(x, y, 0.0, 1.0);
     out.color = color;
     if (SRGB_TARGET) {
-        let low = color.rgb / 12.92;
-        let high = pow((color.rgb + 0.055) / 1.055, vec3<f32>(2.4));
-        out.color = vec4<f32>(select(high, low, color.rgb <= vec3<f32>(0.04045)), color.a);
+        let c = clamp(color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let low = c / 12.92;
+        let high = exp2(log2((max(c, vec3<f32>(0.04045)) + 0.055) / 1.055) * 2.4);
+        out.color = vec4<f32>(select(high, low, c <= vec3<f32>(0.04045)), color.a);
     }
     return out;
 }
