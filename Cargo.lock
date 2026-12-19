@@ -2024,6 +2024,7 @@ dependencies = [
  "arc-swap",
  "bytemuck",
  "iced",
+ "iced_wgpu",
  "kerframe-audio",
  "kerframe-core",
  "kerframe-media",

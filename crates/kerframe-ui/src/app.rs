@@ -28,8 +28,9 @@ use crate::theme::{
 };
 use crate::timeline::{
     TimecodeProgram, TimelineProgram, TimelineSeekMessage, TimelineTool, TimelineView,
-    TimelineViewport, ZOOM_BUTTON_FACTOR, timeline_bound_us, timeline_end_us,
+    TimelineViewport, TimelineWidget, ZOOM_BUTTON_FACTOR, timeline_bound_us, timeline_end_us,
 };
+use crate::timeline_media::TimelineMediaService;
 use crate::transport::{Transport, TransportPlaybackEvent, transport_monotonic_ns};
 
 const MAX_COLOR_SPACE_ATTEMPTS: u8 = 16;
@@ -78,6 +79,11 @@ pub enum Message {
         target_track_id: TrackId,
         timeline_start: TimeUs,
     },
+    TimelineBounds {
+        width: f32,
+        height: f32,
+    },
+    TimelineMediaReady,
 }
 
 impl TimelineSeekMessage for Message {
@@ -110,6 +116,10 @@ impl TimelineSeekMessage for Message {
             timeline_start,
         })
     }
+
+    fn timeline_bounds_changed(width: f32, height: f32) -> Option<Self> {
+        Some(Self::TimelineBounds { width, height })
+    }
 }
 
 /// Inputs wired by the composition root (`kerframe-cli`) into the GUI.
@@ -138,10 +148,13 @@ pub struct App {
     tokens: ThemeTokens,
     settings: Settings,
     timeline_cache: canvas::Cache,
+    timeline_label_cache: canvas::Cache,
     timeline_key: RefCell<Option<TimelineKey>>,
     timeline_view: TimelineView,
     timeline_tool: TimelineTool,
     locked_tracks: BTreeSet<TrackId>,
+    timeline_media: Arc<TimelineMediaService>,
+    timeline_bounds: (f32, f32),
     action_error: Option<String>,
     window: Option<iced::window::Id>,
     srgb_configured: bool,
@@ -253,10 +266,13 @@ impl App {
             tokens,
             settings,
             timeline_cache: canvas::Cache::new(),
+            timeline_label_cache: canvas::Cache::new(),
             timeline_key: RefCell::new(None),
             timeline_view,
             timeline_tool: TimelineTool::Scrub,
             locked_tracks: BTreeSet::new(),
+            timeline_media: Arc::new(TimelineMediaService::with_session(1)),
+            timeline_bounds: (0.0, 0.0),
             action_error: None,
             window: None,
             srgb_configured: !cfg!(target_os = "macos"),
@@ -318,10 +334,13 @@ impl App {
             tokens,
             settings,
             timeline_cache: canvas::Cache::new(),
+            timeline_label_cache: canvas::Cache::new(),
             timeline_key: RefCell::new(None),
             timeline_view,
             timeline_tool: TimelineTool::Scrub,
             locked_tracks: BTreeSet::new(),
+            timeline_media: Arc::new(TimelineMediaService::with_session(1)),
+            timeline_bounds: (0.0, 0.0),
             action_error: None,
             window: None,
             srgb_configured: !cfg!(target_os = "macos"),
@@ -486,6 +505,8 @@ impl App {
         }
         self.timeline_view = next;
         self.timeline_cache.clear();
+        self.timeline_label_cache.clear();
+        self.sync_timeline_media();
         true
     }
 
@@ -514,6 +535,7 @@ impl App {
         if next != self.timeline_view {
             self.timeline_view = next;
             self.timeline_cache.clear();
+            self.timeline_label_cache.clear();
         }
     }
 
@@ -527,6 +549,7 @@ impl App {
             }
         };
         self.project_generation = self.project_generation.wrapping_add(1).max(1);
+        self.timeline_media.reset_project(self.project_generation);
         if let Some(preview) = &self.preview {
             preview.clear();
         }
@@ -537,6 +560,7 @@ impl App {
         self.timeline_tool = TimelineTool::Scrub;
         self.timeline_view = TimelineView::fit(timeline_bound_us(snapshot.project()));
         self.timeline_cache.clear();
+        self.timeline_label_cache.clear();
         *self.timeline_key.borrow_mut() = None;
         self.sync_after_engine_change(&snapshot);
         Ok(snapshot)
@@ -642,6 +666,25 @@ impl App {
         self.transport.update_project(Arc::clone(&self.snapshot));
         self.normalize_timeline_view();
         self.submit_preview_request();
+        self.sync_timeline_media();
+    }
+
+    fn sync_timeline_media(&self) {
+        let (width, height) = self.timeline_bounds;
+        if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+            return;
+        }
+        let viewport = self.timeline_view.viewport(width);
+        self.timeline_media.sync_visible(
+            self.project_generation,
+            self.snapshot.project(),
+            self.project_dir.as_deref(),
+            viewport,
+            width,
+            height,
+            self.tokens.metrics.ui_scale,
+            self.tokens.metrics.border_width,
+        );
     }
 
     fn submit_preview_request(&self) {
@@ -884,6 +927,16 @@ impl App {
                 }
                 Task::none()
             }
+            Message::TimelineBounds { width, height } => {
+                self.timeline_bounds = (width, height);
+                self.sync_timeline_media();
+                Task::none()
+            }
+            Message::TimelineMediaReady => {
+                let _ = self.timeline_media.process_ready_events();
+                self.sync_timeline_media();
+                Task::none()
+            }
         }
     }
 
@@ -907,6 +960,7 @@ impl App {
         };
         if cache_changed {
             self.timeline_cache.clear();
+            self.timeline_label_cache.clear();
         }
 
         let transport_playhead = Arc::clone(&self.transport);
@@ -925,7 +979,9 @@ impl App {
             &self.timeline_cache,
         )
         .with_tool(self.timeline_tool)
-        .with_locked_tracks(&self.locked_tracks);
+        .with_locked_tracks(&self.locked_tracks)
+        .with_label_cache(&self.timeline_label_cache)
+        .with_media(Arc::clone(&self.timeline_media));
         let player_background = self
             .tokens
             .viewport_background(self.settings.lock_viewport_neutral)
@@ -973,7 +1029,10 @@ impl App {
         );
 
         let toolbar = self.toolbar();
-        let timeline_widget = canvas(timeline).width(Fill).height(Length::FillPortion(3));
+        let timeline_widget: Element<'_, Message> = TimelineWidget::new(timeline)
+            .width(Fill)
+            .height(Length::FillPortion(3))
+            .into();
         let player_widget = shader(player).width(Fill).height(Length::FillPortion(5));
         let scale = self.tokens.metrics.ui_scale;
         let meters_widget = canvas(meters)
@@ -1216,7 +1275,8 @@ impl App {
             Subscription::none()
         };
         let transport_events = transport_event_subscription(Arc::clone(&self.transport));
-        Subscription::batch([window_open, color_space, transport_events])
+        let media_events = timeline_media_event_subscription(Arc::clone(&self.timeline_media));
+        Subscription::batch([window_open, color_space, transport_events, media_events])
     }
 }
 
@@ -1279,6 +1339,45 @@ fn transport_event_stream(key: &TransportSubscriptionKey) -> TransportEventStrea
 fn transport_event_subscription(transport: Arc<Transport>) -> Subscription<Message> {
     Subscription::run_with(TransportSubscriptionKey(transport), transport_event_stream)
         .map(Message::TransportEvent)
+}
+
+#[derive(Clone)]
+struct TimelineMediaSubscriptionKey(Arc<TimelineMediaService>);
+
+impl std::hash::Hash for TimelineMediaSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+type TimelineMediaEventStream =
+    std::pin::Pin<Box<dyn iced::futures::Stream<Item = ()> + Send + 'static>>;
+
+fn timeline_media_event_stream(key: &TimelineMediaSubscriptionKey) -> TimelineMediaEventStream {
+    let weak = Arc::downgrade(&key.0);
+    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
+        loop {
+            let service = weak.upgrade()?;
+            let notify = service.subscribe_notify();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if service.take_wake() {
+                drop(service);
+                return Some(((), weak));
+            }
+            drop(service);
+            notified.await;
+        }
+    }))
+}
+
+fn timeline_media_event_subscription(service: Arc<TimelineMediaService>) -> Subscription<Message> {
+    Subscription::run_with(
+        TimelineMediaSubscriptionKey(service),
+        timeline_media_event_stream,
+    )
+    .map(|()| Message::TimelineMediaReady)
 }
 
 fn run_application(boot: impl Fn() -> App + 'static) -> iced::Result {
@@ -2913,6 +3012,144 @@ mod tests {
         assert!(!state.has_clip_drag());
         assert_eq!(app.snapshot().revision(), loaded_revision);
         assert_eq!(app.engine.undo_depth(), 0);
+        Ok(())
+    }
+
+    fn write_test_wav(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        let sample_rate = 48_000u32;
+        let frames = 24_000u32;
+        let data_bytes = frames * 4;
+        let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for index in 0..frames {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * index as f32 / sample_rate as f32;
+            let sample = (phase.sin() * 0.5 * 32767.0) as i16;
+            bytes.extend_from_slice(&sample.to_le_bytes());
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(&bytes)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paused_timeline_media_results_wake_app_and_render_gpu_frame_without_tick()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{TimelineMediaSubscriptionKey, timeline_media_event_stream};
+        use iced::futures::StreamExt as _;
+        use kerframe_core::{AssetId, AssetStatus};
+        use kerframe_media::{asset_from_probe, probe_file};
+
+        let dir = tempfile::tempdir()?;
+        let wav = dir.path().join("tone.wav");
+        write_test_wav(&wav)?;
+        let probe = probe_file(&wav)?;
+        let mut asset = asset_from_probe(AssetId::from("tone"), &wav, dir.path(), &probe);
+        asset.status = AssetStatus::Online;
+        let mut project = Project::new(CanvasSettings::default());
+        project
+            .assets
+            .insert(asset.id.clone(), Arc::new(asset.clone()));
+        let mut track = Track::new(TrackId::from("audio"), TrackKind::Audio, "Audio");
+        track.push_clip(Clip::new_media(
+            ClipId::from("tone-clip"),
+            asset.id.clone(),
+            0,
+            0,
+            500_000,
+        ));
+        project.push_track(track);
+        let mut app = App::try_from_editor_options(
+            EditorOptions {
+                project,
+                project_dir: Some(dir.path().to_path_buf()),
+                playback: None,
+                playback_error: Some("test audio disabled".to_owned()),
+            },
+            Settings::default(),
+            ThemeRegistry::builtin(),
+        )?;
+        app.timeline_media = Arc::new(
+            crate::timeline_media::TimelineMediaService::with_cache_root(
+                dir.path().join("cache"),
+                app.project_generation,
+            ),
+        );
+        assert!(!app.transport().is_playing());
+        let key = TimelineMediaSubscriptionKey(Arc::clone(&app.timeline_media));
+        let mut stream = timeline_media_event_stream(&key);
+        let _ = app.update(Message::TimelineBounds {
+            width: 800.0,
+            height: 300.0,
+        });
+        assert!(app.timeline_media.pending_counts().0 > 0);
+        let ready = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let Some(()) = stream.next().await else {
+                    break false;
+                };
+                let _ = app.update(Message::TimelineMediaReady);
+                let frame = app.timeline_media.build_gpu_frame(
+                    &app.snapshot,
+                    &app.tokens,
+                    app.timeline_view.viewport(800.0),
+                    800.0,
+                    300.0,
+                );
+                if frame.peaks.as_ref().is_some_and(|peaks| peaks.count() > 0) {
+                    break true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            ready,
+            "paused app must process media readiness and draw waveforms"
+        );
+        assert!(!app.transport().is_playing());
+
+        // Loading a project with the same AssetId/clip IDs must reset media session and stale
+        // results; the new project is scheduled afresh.
+        let replacement = {
+            let mut project = Project::new(CanvasSettings::default());
+            let mut missing = asset.clone();
+            missing.status = AssetStatus::MissingMedia;
+            project.assets.insert(missing.id.clone(), Arc::new(missing));
+            let mut track = Track::new(TrackId::from("audio"), TrackKind::Audio, "Audio");
+            track.push_clip(Clip::new_media(
+                ClipId::from("tone-clip"),
+                AssetId::from("tone"),
+                0,
+                0,
+                500_000,
+            ));
+            project.push_track(track);
+            project
+        };
+        app.load_project(replacement)?;
+        assert_eq!(app.timeline_media.session(), app.project_generation);
+        assert_eq!(app.timeline_media.pending_counts(), (0, 0));
+        let frame = app.timeline_media.build_gpu_frame(
+            &app.snapshot,
+            &app.tokens,
+            app.timeline_view.viewport(800.0),
+            800.0,
+            300.0,
+        );
+        assert!(frame.peaks.is_none());
         Ok(())
     }
 }

@@ -3,12 +3,18 @@
 mod move_drag;
 
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iced::advanced::graphics::geometry::Renderer as GeometryRenderer;
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Tree, Widget, tree};
+use iced::advanced::{Clipboard, Renderer as _, Shell, renderer};
 use iced::mouse::ScrollDelta;
 use iced::widget::canvas;
-use iced::{Point, Rectangle, Size, Theme};
+use iced::{Element, Length, Point, Rectangle, Size, Theme, Vector};
+use iced_wgpu::primitive::Renderer as PrimitiveRenderer;
 use kerframe_core::{
     Clip, ClipId, Project, ProjectSnapshot, Rational, TimeUs, Track, TrackId, TrackKind, round_i128,
 };
@@ -17,6 +23,7 @@ use thiserror::Error;
 
 use crate::fonts;
 use crate::theme::ThemeTokens;
+use crate::timeline_media::{TimelineGpuFrame, TimelineMediaService};
 use move_drag::{ClipDrag, ClipMoveCandidate};
 
 pub const RULER_HEIGHT: f32 = 22.0;
@@ -74,6 +81,10 @@ pub trait TimelineSeekMessage: Sized {
         _target_track_id: TrackId,
         _timeline_start: TimeUs,
     ) -> Option<Self> {
+        None
+    }
+
+    fn timeline_bounds_changed(_width: f32, _height: f32) -> Option<Self> {
         None
     }
 }
@@ -676,6 +687,8 @@ pub struct TimelineProgram<'a> {
     playhead: Arc<dyn Fn() -> TimeUs + Send + Sync>,
     is_playing: Arc<dyn Fn() -> bool + Send + Sync>,
     cache: &'a canvas::Cache,
+    label_cache: Option<&'a canvas::Cache>,
+    media: Option<Arc<TimelineMediaService>>,
 }
 
 impl<'a> TimelineProgram<'a> {
@@ -699,7 +712,21 @@ impl<'a> TimelineProgram<'a> {
             playhead,
             is_playing,
             cache,
+            label_cache: None,
+            media: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_label_cache(mut self, cache: &'a canvas::Cache) -> Self {
+        self.label_cache = Some(cache);
+        self
+    }
+
+    #[must_use]
+    pub fn with_media(mut self, media: Arc<TimelineMediaService>) -> Self {
+        self.media = Some(media);
+        self
     }
 
     #[must_use]
@@ -753,6 +780,113 @@ impl<'a> TimelineProgram<'a> {
     /// Clears cached static geometry after a theme/project/viewport change.
     pub fn invalidate_cache(&self) {
         self.cache.clear();
+    }
+
+    pub(crate) fn draw_static_geometry(
+        &self,
+        renderer: &iced::Renderer,
+        bounds: Rectangle,
+    ) -> canvas::Geometry {
+        let viewport = self.viewport_for_bounds(bounds);
+        self.cache.draw(renderer, bounds.size(), |frame| {
+            self.draw_static(frame, viewport)
+        })
+    }
+
+    pub(crate) fn draw_overlay_geometry(
+        &self,
+        state: &TimelineState,
+        renderer: &iced::Renderer,
+        bounds: Rectangle,
+    ) -> canvas::Geometry {
+        let viewport = self.viewport_for_bounds(bounds);
+        let mut overlay = canvas::Frame::new(renderer, bounds.size());
+        if let Some(drag) = &state.clip_drag
+            && self.tool == TimelineTool::Move
+            && !drag.is_stale(self.snapshot.revision(), self.snapshot.identity())
+            && let Some(candidate) = &drag.candidate
+        {
+            draw_move_overlay(
+                &mut overlay,
+                bounds.size(),
+                viewport,
+                &self.tokens,
+                self.snapshot.project(),
+                drag,
+                candidate,
+            );
+        }
+        let playhead_x = viewport.time_to_x((self.playhead)());
+        if (0.0..=bounds.width).contains(&playhead_x) {
+            overlay.fill_rectangle(
+                Point::new(playhead_x - 0.5, 0.0),
+                Size::new(1.0, bounds.height),
+                self.tokens.nle.playhead.to_iced(),
+            );
+        }
+        overlay.into_geometry()
+    }
+
+    pub(crate) fn label_geometry(
+        &self,
+        renderer: &iced::Renderer,
+        bounds: Rectangle,
+    ) -> canvas::Geometry {
+        let viewport = self.viewport_for_bounds(bounds);
+        if let Some(cache) = self.label_cache {
+            cache.draw(renderer, bounds.size(), |frame| {
+                self.draw_clip_labels(frame, viewport)
+            })
+        } else {
+            let mut frame = canvas::Frame::new(renderer, bounds.size());
+            self.draw_clip_labels(&mut frame, viewport);
+            frame.into_geometry()
+        }
+    }
+
+    pub(crate) fn gpu_frame(&self, bounds: Rectangle) -> Option<Arc<TimelineGpuFrame>> {
+        let media = self.media.as_ref()?;
+        let viewport = self.viewport_for_bounds(bounds);
+        Some(media.build_gpu_frame(
+            &self.snapshot,
+            &self.tokens,
+            viewport,
+            bounds.width,
+            bounds.height,
+        ))
+    }
+
+    fn draw_clip_labels(&self, frame: &mut canvas::Frame, viewport: TimelineViewport) {
+        let size = frame.size();
+        let tokens = &self.tokens;
+        let project = self.snapshot.project();
+        let geometry = TimelineGeometry::new(viewport, tokens.metrics.ui_scale);
+        let scale = geometry.scale;
+        for (track_index, track) in project.timeline.tracks.iter().enumerate() {
+            let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
+            if clip_bottom <= 0.0 || clip_top >= size.height {
+                continue;
+            }
+            for clip in visible_clips(track, viewport.start_us, viewport.end_us) {
+                let x0 = viewport.time_to_x(clip.timeline_start);
+                let x1 = viewport.time_to_x(clip.timeline_end());
+                let visible_x0 = x0.max(0.0);
+                let visible_x1 = x1.min(size.width);
+                let rect_width = (visible_x1 - visible_x0).max(0.0);
+                if rect_width <= 0.0 {
+                    continue;
+                }
+                let Some(name) = timeline_label(clip.id.as_str(), rect_width, scale) else {
+                    continue;
+                };
+                let mut label = canvas::Text::from(name);
+                label.position = Point::new(visible_x0 + 4.0 * scale, clip_top + 4.0 * scale);
+                label.color = tokens.ui.text_primary.to_iced();
+                label.size = (11.0 * scale).into();
+                label.font = fonts::GEIST_MONO;
+                frame.fill_text(label);
+            }
+        }
     }
 
     fn draw_static(&self, frame: &mut canvas::Frame, viewport: TimelineViewport) {
@@ -878,15 +1012,6 @@ impl<'a> TimelineProgram<'a> {
                             tokens.metrics.border_width
                         }),
                 );
-                let Some(name) = timeline_label(clip.id.as_str(), rect.width, scale) else {
-                    continue;
-                };
-                let mut label = canvas::Text::from(name);
-                label.position = Point::new(rect.x + 4.0 * scale, rect.y + 4.0 * scale);
-                label.color = tokens.ui.text_primary.to_iced();
-                label.size = (11.0 * scale).into();
-                label.font = fonts::GEIST_MONO;
-                frame.fill_text(label);
             }
             y += height;
         }
@@ -908,6 +1033,7 @@ impl<'a> TimelineProgram<'a> {
 #[derive(Default)]
 pub struct TimelineState {
     last_playhead_us: Option<TimeUs>,
+    last_bounds: Option<(u32, u32)>,
     scrubbing: bool,
     clip_drag: Option<ClipDrag>,
 }
@@ -1333,6 +1459,17 @@ impl<Message: TimelineSeekMessage> canvas::Program<Message> for TimelineProgram<
             event,
             canvas::Event::Window(iced::window::Event::RedrawRequested(_))
         ) {
+            if bounds.width > 0.0 && bounds.height > 0.0 {
+                let key = (bounds.width.to_bits(), bounds.height.to_bits());
+                if state.last_bounds != Some(key) {
+                    state.last_bounds = Some(key);
+                    if let Some(message) =
+                        Message::timeline_bounds_changed(bounds.width, bounds.height)
+                    {
+                        return Some(canvas::Action::publish(message));
+                    }
+                }
+            }
             let playhead = (self.playhead)();
             if state.last_playhead_us != Some(playhead) {
                 state.last_playhead_us = Some(playhead);
@@ -1424,31 +1561,171 @@ impl<Message: TimelineSeekMessage> canvas::Program<Message> for TimelineProgram<
         let static_geometry = self.cache.draw(renderer, bounds.size(), |frame| {
             self.draw_static(frame, viewport)
         });
-        let mut overlay = canvas::Frame::new(renderer, bounds.size());
-        if let Some(drag) = &state.clip_drag
-            && self.tool == TimelineTool::Move
-            && !drag.is_stale(self.snapshot.revision(), self.snapshot.identity())
-            && let Some(candidate) = &drag.candidate
-        {
-            draw_move_overlay(
-                &mut overlay,
-                bounds.size(),
-                viewport,
-                &self.tokens,
-                self.snapshot.project(),
-                drag,
-                candidate,
-            );
+        let label_geometry = self.label_geometry(renderer, bounds);
+        let overlay = self.draw_overlay_geometry(state, renderer, bounds);
+        vec![static_geometry, label_geometry, overlay]
+    }
+}
+
+/// Custom timeline widget combining cached Canvas geometry, UI-device GPU waveform/filmstrip
+/// primitives in the same base layer (text labels render above GPU primitives) and a clipped
+/// overlay layer for playhead/drag/snap guides above them.
+pub struct TimelineWidget<'a, Message: TimelineSeekMessage> {
+    program: TimelineProgram<'a>,
+    width: Length,
+    height: Length,
+    _message: PhantomData<Message>,
+}
+
+impl<'a, Message: TimelineSeekMessage> TimelineWidget<'a, Message> {
+    #[must_use]
+    pub fn new(program: TimelineProgram<'a>) -> Self {
+        Self {
+            program,
+            width: Length::Fill,
+            height: Length::Fill,
+            _message: PhantomData,
         }
-        let playhead_x = viewport.time_to_x((self.playhead)());
-        if (0.0..=bounds.width).contains(&playhead_x) {
-            overlay.fill_rectangle(
-                Point::new(playhead_x - 0.5, 0.0),
-                Size::new(1.0, bounds.height),
-                self.tokens.nle.playhead.to_iced(),
-            );
+    }
+
+    #[must_use]
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+
+    #[must_use]
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
+        self
+    }
+}
+
+impl<'a, Message: TimelineSeekMessage + 'a> Widget<Message, Theme, iced::Renderer>
+    for TimelineWidget<'a, Message>
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<TimelineState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(TimelineState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: self.width,
+            height: self.height,
         }
-        vec![static_geometry, overlay.into_geometry()]
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, self.width, self.height)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_mut::<TimelineState>();
+        if let Some(action) = <TimelineProgram<'_> as canvas::Program<Message>>::update(
+            &self.program,
+            state,
+            event,
+            bounds,
+            cursor,
+        ) {
+            let (message, redraw_request, event_status) = action.into_inner();
+            shell.request_redraw_at(redraw_request);
+            if let Some(message) = message {
+                shell.publish(message);
+            }
+            if event_status == iced::event::Status::Captured {
+                shell.capture_event();
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> iced::mouse::Interaction {
+        let state = tree.state.downcast_ref::<TimelineState>();
+        <TimelineProgram<'_> as canvas::Program<Message>>::mouse_interaction(
+            &self.program,
+            state,
+            layout.bounds(),
+            cursor,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return;
+        }
+        let state = tree.state.downcast_ref::<TimelineState>();
+        let static_geometry = self.program.draw_static_geometry(renderer, bounds);
+        let gpu_frame = self.program.gpu_frame(bounds);
+        renderer.with_layer(bounds, |renderer| {
+            renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
+                GeometryRenderer::draw_geometry(renderer, static_geometry);
+            });
+            if let Some(frame) = &gpu_frame {
+                if let Some(peaks) = &frame.peaks {
+                    PrimitiveRenderer::draw_primitive(renderer, bounds, peaks.clone());
+                }
+                if let Some(filmstrip) = &frame.filmstrip {
+                    PrimitiveRenderer::draw_primitive(renderer, bounds, filmstrip.clone());
+                }
+            }
+        });
+        let labels = self.program.label_geometry(renderer, bounds);
+        renderer.with_layer(bounds, |renderer| {
+            renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
+                GeometryRenderer::draw_geometry(renderer, labels);
+            });
+            let overlay = self
+                .program
+                .draw_overlay_geometry(state, &*renderer, bounds);
+            renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
+                GeometryRenderer::draw_geometry(renderer, overlay);
+            });
+        });
+    }
+}
+
+impl<'a, Message: TimelineSeekMessage + 'a> From<TimelineWidget<'a, Message>>
+    for Element<'a, Message, Theme, iced::Renderer>
+{
+    fn from(widget: TimelineWidget<'a, Message>) -> Self {
+        Element::new(widget)
     }
 }
 
@@ -3984,6 +4261,75 @@ mod tests {
         assert_eq!(border, tokens.nle.selection_ring.to_iced());
         assert_eq!(fill, tokens.nle.clip_video_bg.to_iced().scale_alpha(0.55));
         assert_ne!(tokens.nle.snap_guide, tokens.nle.playhead);
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_program_publishes_layout_bounds_once_from_redraw_events()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{TimelineProgram, TimelineSeekMessage, TimelineState, TimelineViewport};
+        use crate::theme::{ThemeOverrides, ThemeRegistry};
+        #[derive(Debug, PartialEq)]
+        struct BoundsMessage(u32, u32);
+        impl TimelineSeekMessage for BoundsMessage {
+            fn seek(_time_us: TimeUs) -> Self {
+                Self(0, 0)
+            }
+            fn timeline_bounds_changed(width: f32, height: f32) -> Option<Self> {
+                Some(Self(width.to_bits(), height.to_bits()))
+            }
+        }
+        let registry = ThemeRegistry::builtin();
+        let tokens =
+            registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+        let snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(
+            1,
+            Project::new(CanvasSettings::default()),
+        ));
+        let viewport = TimelineViewport::new(0, 10_000_000, 800.0)?;
+        let cache = canvas::Cache::new();
+        let program = TimelineProgram::new(
+            snapshot,
+            tokens,
+            viewport,
+            Arc::new(|| 0),
+            Arc::new(|| false),
+            &cache,
+        );
+        let mut state = TimelineState::default();
+        let bounds = Rectangle {
+            x: 40.0,
+            y: 20.0,
+            width: 800.0,
+            height: 300.0,
+        };
+        let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        let action = <TimelineProgram<'_> as canvas::Program<BoundsMessage>>::update(
+            &program,
+            &mut state,
+            &redraw,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        )
+        .ok_or("first redraw publishes bounds")?;
+        let (message, _, _) = action.into_inner();
+        assert_eq!(
+            message,
+            Some(BoundsMessage(800.0_f32.to_bits(), 300.0_f32.to_bits()))
+        );
+        assert!(
+            <TimelineProgram<'_> as canvas::Program<BoundsMessage>>::update(
+                &program,
+                &mut state,
+                &redraw,
+                bounds,
+                iced::mouse::Cursor::Unavailable,
+            )
+            .is_none(),
+            "paused redraw with unchanged bounds does not self-schedule"
+        );
         Ok(())
     }
 }

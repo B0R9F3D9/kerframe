@@ -1058,7 +1058,7 @@ fn export_presets_defaults_and_encoder_capability_validation() {
     };
     assert_eq!(mp4.resolved_audio_codec(), AudioCodec::Aac);
     assert_eq!(mp4.target_lufs, Some(-14.0));
-    assert!(mp4.use_render_cache);
+    assert!(!mp4.use_render_cache);
     assert_eq!(mp4.encoder_speed, EncoderSpeed::Fast);
 
     let webm = ExportConfig {

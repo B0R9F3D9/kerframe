@@ -43,6 +43,7 @@ pub mod encoders;
 pub mod peaks;
 pub mod probe;
 mod stream_audio;
+pub mod thumbnails;
 
 mod buffer_pool;
 mod codec_probe;
@@ -85,17 +86,20 @@ pub use encoders::{
 pub use media_encoder::{AudioEncodeSpec, EncodeInputFrame, MediaEncoder, VideoEncodeSpec};
 pub use native_codec::configure_internal_worker_process;
 pub use paths::{
-    IMAGE_EXTENSIONS, is_image_path, resolve_asset_file, resolve_asset_file_in,
-    sequence_frame_paths,
+    AssetFingerprint, IMAGE_EXTENSIONS, asset_fingerprint, asset_fingerprint_path, is_image_path,
+    resolve_asset_file, resolve_asset_file_in, sequence_frame_paths,
 };
 pub use peaks::{
-    PEAKS_HEADER_SIZE, PEAKS_MAGIC, PEAKS_VERSION, PeaksHeader, block_samples, compute_peaks,
-    compute_peaks_in, dequantize_peak_sample, load_or_compute_peaks, load_or_compute_peaks_in,
-    load_or_compute_peaks_in_cache_dir, load_peaks_cache, load_peaks_header, load_peaks_level,
-    peaks_cache_dir, peaks_cache_path, peaks_cache_path_for, peaks_cache_path_in,
-    peaks_cache_path_in_cache_dir, peaks_path_hash, quantize_peak_sample, save_peaks_cache,
+    PEAKS_HEADER_SIZE, PEAKS_MAGIC, PEAKS_VERSION, PeakBlock, PeaksHeader, PeaksLevel,
+    PeaksLevelRequest, block_samples, compute_peaks, compute_peaks_in, dequantize_peak_sample,
+    load_or_compute_peaks, load_or_compute_peaks_in, load_or_compute_peaks_in_cache_dir,
+    load_or_compute_peaks_level, load_or_compute_peaks_level_in,
+    load_or_compute_peaks_level_in_cache_dir, load_peaks_cache, load_peaks_header,
+    load_peaks_level, load_peaks_level_i16, peaks_cache_dir, peaks_cache_path,
+    peaks_cache_path_for, peaks_cache_path_in, peaks_cache_path_in_cache_dir, peaks_path_hash,
+    quantize_peak_sample, save_peaks_cache, select_peaks_level_for_span,
     select_peaks_level_for_viewport, spawn_peaks_generation, spawn_peaks_generation_in,
-    spawn_peaks_generation_in_cache_dir,
+    spawn_peaks_generation_in_cache_dir, spawn_peaks_level_generation,
 };
 pub use probe::{
     DEFAULT_IMAGE_SEQUENCE_FPS, ProbeOptions, ProbeResult, asset_from_probe, probe_file,
@@ -103,4 +107,10 @@ pub use probe::{
 };
 pub use pts_index::{FramePtsIndex, PtsIndexSource};
 pub use stream_audio::{AudioStreamHub, AudioStreamSession, PreparedAudioWindow, ReadyAudioWindow};
+pub use thumbnails::{
+    DEFAULT_THUMBNAIL_QUOTA_BYTES, MAX_THUMBNAIL_BATCH_TARGETS, THUMBNAIL_BYTES, THUMBNAIL_HEIGHT,
+    THUMBNAIL_WIDTH, ThumbnailBatchRequest, ThumbnailBatchResult, ThumbnailCache, ThumbnailEntry,
+    ThumbnailFailure, ThumbnailJobHandle, ThumbnailTile, decode_thumbnail_tile,
+    spawn_thumbnail_batch,
+};
 pub use timeline::DecodeStats;

@@ -556,6 +556,155 @@ fn convert_to_rgba(
     ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RgbaScalerKey {
+    src_width: i32,
+    src_height: i32,
+    src_format: i32,
+    dst_width: u32,
+    dst_height: u32,
+    color: ColorMetadata,
+}
+
+/// Reusable `swscale` context and destination frame for repeated same-stream thumbnail tiles.
+#[derive(Default)]
+pub(crate) struct RgbaScaler {
+    key: Option<RgbaScalerKey>,
+    context: Option<SwsContext>,
+    destination: Option<AVFrame>,
+    row_bytes: usize,
+    height: usize,
+}
+
+impl RgbaScaler {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Converts and scales one decoded frame to straight RGBA8 at `(dst_width, dst_height)`.
+    pub(crate) fn scale(
+        &mut self,
+        frame: &AVFrame,
+        dst_width: u32,
+        dst_height: u32,
+        fallback_color: ColorMetadata,
+    ) -> Result<Vec<u8>, MediaError> {
+        if dst_width == 0 || dst_height == 0 {
+            return Err(MediaError::Decode(
+                "thumbnail destination dimensions must be positive".to_owned(),
+            ));
+        }
+        if !crate::frame_limits::within_frame_budget(i64::from(dst_width), i64::from(dst_height)) {
+            return Err(MediaError::Decode(
+                "thumbnail dimensions exceed the frame budget".to_owned(),
+            ));
+        }
+        let software;
+        let source: &AVFrame = if frame_is_hardware(frame) {
+            let mut transferred = AVFrame::new();
+            transferred.hwframe_transfer_data(frame).map_err(|err| {
+                MediaError::Decode(format!("hardware frame transfer failed: {err}"))
+            })?;
+            software = transferred;
+            &software
+        } else {
+            frame
+        };
+        if source.width <= 0 || source.height <= 0 {
+            return Err(MediaError::Decode(
+                "decoded frame has invalid dimensions".to_owned(),
+            ));
+        }
+        if !crate::frame_limits::within_frame_budget(
+            i64::from(source.width),
+            i64::from(source.height),
+        ) {
+            return Err(MediaError::Decode(
+                "decoded frame dimensions exceed the frame budget".to_owned(),
+            ));
+        }
+        let color = color_from_frames(
+            frame,
+            software_or_none(frame_is_hardware(frame), source),
+            fallback_color,
+        );
+        let key = RgbaScalerKey {
+            src_width: source.width,
+            src_height: source.height,
+            src_format: source.format,
+            dst_width,
+            dst_height,
+            color,
+        };
+        if self.key != Some(key) {
+            let dst_width_i32 = i32::try_from(dst_width)
+                .map_err(|_| MediaError::Decode("thumbnail width overflow".to_owned()))?;
+            let dst_height_i32 = i32::try_from(dst_height)
+                .map_err(|_| MediaError::Decode("thumbnail height overflow".to_owned()))?;
+            let mut scaler = SwsContext::get_context(
+                source.width,
+                source.height,
+                source.format,
+                dst_width_i32,
+                dst_height_i32,
+                ffi::AV_PIX_FMT_RGBA,
+                ffi::SWS_BILINEAR,
+                None,
+                None,
+                None,
+            )
+            .ok_or_else(|| {
+                MediaError::Decode(format!(
+                    "failed to create thumbnail swscale context for pixel format id {}",
+                    source.format
+                ))
+            })?;
+            let src_width = usize::try_from(source.width)
+                .map_err(|_| MediaError::Decode("negative frame width".to_owned()))?;
+            let src_height = usize::try_from(source.height)
+                .map_err(|_| MediaError::Decode("negative frame height".to_owned()))?;
+            configure_swscale_colorspace(&mut scaler, source.format, color, src_width, src_height)?;
+            let mut destination = AVFrame::new();
+            destination.set_width(dst_width_i32);
+            destination.set_height(dst_height_i32);
+            destination.set_format(ffi::AV_PIX_FMT_RGBA);
+            destination.alloc_buffer().map_err(|err| {
+                MediaError::Decode(format!("failed to allocate RGBA frame: {err}"))
+            })?;
+            let width = usize::try_from(dst_width)
+                .map_err(|_| MediaError::Decode("thumbnail width overflow".to_owned()))?;
+            let height = usize::try_from(dst_height)
+                .map_err(|_| MediaError::Decode("thumbnail height overflow".to_owned()))?;
+            self.row_bytes = checked_mul(width, 4, "RGBA row size")?;
+            self.height = height;
+            self.context = Some(scaler);
+            self.destination = Some(destination);
+            self.key = Some(key);
+        }
+        let context = self
+            .context
+            .as_mut()
+            .ok_or_else(|| MediaError::Decode("thumbnail scaler context missing".to_owned()))?;
+        let destination = self
+            .destination
+            .as_mut()
+            .ok_or_else(|| MediaError::Decode("thumbnail scaler frame missing".to_owned()))?;
+        context
+            .scale_frame(source, 0, source.height, destination)
+            .map_err(|err| {
+                MediaError::Decode(format!("swscale thumbnail conversion failed: {err}"))
+            })?;
+        let total = checked_mul(self.row_bytes, self.height, "RGBA plane size")?;
+        let (ptr, line) = plane_row_params(destination, 0, self.row_bytes, self.height)?;
+        let mut out = vec![0u8; total];
+        for (row_index, row) in out.chunks_exact_mut(self.row_bytes).enumerate() {
+            let source_row = read_plane_row(ptr, line, row_index, self.row_bytes)?;
+            row.copy_from_slice(source_row);
+        }
+        Ok(out)
+    }
+}
+
 fn sws_colorspace(matrix: ColorMatrix, width: usize, height: usize) -> i32 {
     let colorspace = match matrix {
         ColorMatrix::Bt709 => ffi::SWS_CS_ITU709,

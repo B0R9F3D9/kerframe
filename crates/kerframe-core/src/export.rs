@@ -147,10 +147,6 @@ fn default_target_lufs() -> Option<f32> {
     Some(DEFAULT_TARGET_LUFS)
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Named export preset with target-size bitrate calculation (`CORE_SCHEMA.md` 3.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -261,7 +257,7 @@ pub struct ExportConfig {
     pub include_audio: bool,
     #[serde(default = "default_target_lufs")]
     pub target_lufs: Option<f32>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub use_render_cache: bool,
     #[serde(default)]
     pub encoder_options: BTreeMap<String, String>,
@@ -286,7 +282,7 @@ impl Default for ExportConfig {
             audio_bitrate_kbps: None,
             include_audio: false,
             target_lufs: Some(DEFAULT_TARGET_LUFS),
-            use_render_cache: true,
+            use_render_cache: false,
             encoder_options: BTreeMap::new(),
             extra_ffmpeg_args: Vec::new(),
         }

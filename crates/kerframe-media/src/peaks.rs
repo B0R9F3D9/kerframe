@@ -37,7 +37,10 @@ use kerframe_core::{
 
 use crate::audio::decode_audio_frames;
 use crate::contract::MediaError;
-use crate::paths::{SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_file_in};
+use crate::paths::{
+    AssetFingerprint, SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_file_in,
+    source_fingerprint_id,
+};
 
 /// Four-byte file magic identifying binary `.peaks` v1 files.
 pub const PEAKS_MAGIC: [u8; 4] = *b"KFPK";
@@ -170,6 +173,75 @@ impl PeaksHeader {
         };
         self.path_hash == hash && cached.same_content_identity(fp)
     }
+}
+
+/// Quantized min/max pair stored in one level of a `.peaks` mipmap pyramid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeakBlock {
+    pub min: i16,
+    pub max: i16,
+}
+
+impl PeakBlock {
+    #[must_use]
+    pub const fn new(min: i16, max: i16) -> Self {
+        Self { min, max }
+    }
+}
+
+/// One validated `.peaks` mipmap level together with its source identity and header.
+#[derive(Clone, Debug)]
+pub struct PeaksLevel {
+    pub asset_fingerprint: AssetFingerprint,
+    pub header: PeaksHeader,
+    pub level: u16,
+    pub blocks: Vec<PeakBlock>,
+}
+
+/// Request for one background `.peaks` mipmap level generation/load.
+#[derive(Clone, Debug)]
+pub struct PeaksLevelRequest {
+    pub asset: Asset,
+    pub project_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub stream_index: u32,
+    pub step_ms: u32,
+    pub level: u16,
+}
+
+/// Computes a mipmap level such that the visible source span is drawn with at most
+/// `target_columns` bars. Level 0 is the base `.peaks` resolution.
+#[must_use]
+pub fn select_peaks_level_for_span(
+    step_ms: u32,
+    source_start_us: TimeUs,
+    source_end_us: TimeUs,
+    target_columns: u32,
+) -> u16 {
+    let step_us = u128::from(step_ms.max(1)).saturating_mul(1_000);
+    let columns = u128::from(target_columns.max(1));
+    let start = u128::try_from(source_start_us.max(0)).unwrap_or(0);
+    let end = u128::try_from(source_end_us.max(0)).unwrap_or(0).max(start);
+    let mut level = 0u16;
+    for candidate in 0..=30u16 {
+        let block = step_us.saturating_mul(1u128 << candidate.min(30));
+        if block == 0 {
+            level = candidate;
+            break;
+        }
+        let first = start / block;
+        let last = end.saturating_sub(1) / block.max(1);
+        let blocks = if end > start {
+            last.saturating_sub(first).saturating_add(1)
+        } else {
+            1
+        };
+        level = candidate;
+        if blocks <= columns {
+            break;
+        }
+    }
+    level
 }
 
 fn slice_8(slice: &[u8]) -> [u8; 8] {
@@ -468,12 +540,12 @@ fn open_validated_peaks_file(path: &Path) -> Result<(std::fs::File, PeaksHeader)
     Ok((file, header))
 }
 
-fn read_peaks_level_from_file(
+fn read_peaks_level_blocks_from_file(
     file: &mut std::fs::File,
     header: &PeaksHeader,
     path: &Path,
     level: u16,
-) -> Result<Vec<AudioPeak>, MediaError> {
+) -> Result<Vec<PeakBlock>, MediaError> {
     if header.count == 0 {
         if level == 0 {
             return Ok(Vec::new());
@@ -514,12 +586,26 @@ fn read_peaks_level_from_file(
     for chunk in raw.as_chunks::<4>().0 {
         let min_i16 = i16::from_le_bytes([chunk[0], chunk[1]]);
         let max_i16 = i16::from_le_bytes([chunk[2], chunk[3]]);
-        out.push(AudioPeak {
-            min: dequantize_peak_sample(min_i16),
-            max: dequantize_peak_sample(max_i16),
-        });
+        out.push(PeakBlock::new(min_i16, max_i16));
     }
     Ok(out)
+}
+
+fn read_peaks_level_from_file(
+    file: &mut std::fs::File,
+    header: &PeaksHeader,
+    path: &Path,
+    level: u16,
+) -> Result<Vec<AudioPeak>, MediaError> {
+    Ok(
+        read_peaks_level_blocks_from_file(file, header, path, level)?
+            .into_iter()
+            .map(|block| AudioPeak {
+                min: dequantize_peak_sample(block.min),
+                max: dequantize_peak_sample(block.max),
+            })
+            .collect(),
+    )
 }
 
 /// Reads ONLY the 72-byte `.peaks` v1 header in O(1) without reading peak payload bytes.
@@ -535,6 +621,16 @@ pub fn load_peaks_level(
 ) -> Result<(PeaksHeader, Vec<AudioPeak>), MediaError> {
     let (mut file, header) = open_validated_peaks_file(path)?;
     let out = read_peaks_level_from_file(&mut file, &header, path, level)?;
+    Ok((header, out))
+}
+
+/// Reads one mipmap level as raw `i16` peak words without `f32` conversion.
+pub fn load_peaks_level_i16(
+    path: &Path,
+    level: u16,
+) -> Result<(PeaksHeader, Vec<PeakBlock>), MediaError> {
+    let (mut file, header) = open_validated_peaks_file(path)?;
+    let out = read_peaks_level_blocks_from_file(&mut file, &header, path, level)?;
     Ok((header, out))
 }
 
@@ -592,25 +688,24 @@ fn quantize_and_build_pyramid(peaks: &[AudioPeak]) -> Vec<Vec<(i16, i16)>> {
     levels
 }
 
-pub(crate) fn write_binary_peaks_file(
+fn write_binary_peaks_levels(
     path: &Path,
-    peaks: &AudioPeaks,
+    step_ms: u32,
+    count: u32,
+    levels: &[Vec<(i16, i16)>],
     path_hash: [u8; 8],
     fingerprint: Option<&SourceFingerprint>,
     channels: u16,
     sample_rate: u32,
     total_samples: u64,
 ) -> Result<(), MediaError> {
-    validate_step_ms(peaks.step_ms)?;
-    let count = u32::try_from(peaks.peaks.len())
-        .map_err(|_| MediaError::InvalidData("peaks block count exceeds u32".to_owned()))?;
-    let levels = quantize_and_build_pyramid(&peaks.peaks);
+    validate_step_ms(step_ms)?;
     let level_count = u16::try_from(levels.len())
         .map_err(|_| MediaError::InvalidData("peaks mipmap depth exceeds u16".to_owned()))?;
     let header = PeaksHeader {
         version: PEAKS_VERSION,
         header_size: PEAKS_HEADER_SIZE,
-        step_ms: peaks.step_ms,
+        step_ms,
         count,
         level_count,
         channels,
@@ -635,7 +730,7 @@ pub(crate) fn write_binary_peaks_file(
 
     let total_pairs: usize = levels.iter().map(Vec::len).sum();
     let mut payload = Vec::with_capacity(total_pairs.saturating_mul(4));
-    for level in &levels {
+    for level in levels {
         for &(min_i16, max_i16) in level {
             payload.extend_from_slice(&min_i16.to_le_bytes());
             payload.extend_from_slice(&max_i16.to_le_bytes());
@@ -666,6 +761,32 @@ pub(crate) fn write_binary_peaks_file(
         return Err(MediaError::Io(err));
     }
     Ok(())
+}
+
+pub(crate) fn write_binary_peaks_file(
+    path: &Path,
+    peaks: &AudioPeaks,
+    path_hash: [u8; 8],
+    fingerprint: Option<&SourceFingerprint>,
+    channels: u16,
+    sample_rate: u32,
+    total_samples: u64,
+) -> Result<(), MediaError> {
+    validate_step_ms(peaks.step_ms)?;
+    let count = u32::try_from(peaks.peaks.len())
+        .map_err(|_| MediaError::InvalidData("peaks block count exceeds u32".to_owned()))?;
+    let levels = quantize_and_build_pyramid(&peaks.peaks);
+    write_binary_peaks_levels(
+        path,
+        peaks.step_ms,
+        count,
+        &levels,
+        path_hash,
+        fingerprint,
+        channels,
+        sample_rate,
+        total_samples,
+    )
 }
 
 /// Returns cached peaks when a valid cache matching `(path_hash, source fingerprint, step_ms)`
@@ -800,8 +921,213 @@ fn load_or_compute_peaks_with_cache_dir(
     Ok(computed.peaks)
 }
 
+/// Loads or computes a `.peaks` mipmap level and returns its quantized `i16` words.
+pub fn load_or_compute_peaks_level(
+    asset: &Asset,
+    stream_index: u32,
+    step_ms: u32,
+    desired_level: u16,
+) -> Result<PeaksLevel, MediaError> {
+    load_or_compute_peaks_level_with_cache_dir(
+        asset,
+        None,
+        peaks_cache_dir().as_deref(),
+        stream_index,
+        step_ms,
+        desired_level,
+    )
+}
+
+/// Project-dir-aware variant of [`load_or_compute_peaks_level`].
+pub fn load_or_compute_peaks_level_in(
+    asset: &Asset,
+    project_dir: Option<&Path>,
+    stream_index: u32,
+    step_ms: u32,
+    desired_level: u16,
+) -> Result<PeaksLevel, MediaError> {
+    load_or_compute_peaks_level_with_cache_dir(
+        asset,
+        project_dir,
+        peaks_cache_dir().as_deref(),
+        stream_index,
+        step_ms,
+        desired_level,
+    )
+}
+
+/// Cache-root-explicit variant of [`load_or_compute_peaks_level_in`].
+pub fn load_or_compute_peaks_level_in_cache_dir(
+    asset: &Asset,
+    project_dir: Option<&Path>,
+    cache_dir: &Path,
+    stream_index: u32,
+    step_ms: u32,
+    desired_level: u16,
+) -> Result<PeaksLevel, MediaError> {
+    load_or_compute_peaks_level_with_cache_dir(
+        asset,
+        project_dir,
+        Some(cache_dir),
+        stream_index,
+        step_ms,
+        desired_level,
+    )
+}
+
+fn load_or_compute_peaks_level_with_cache_dir(
+    asset: &Asset,
+    project_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+    stream_index: u32,
+    step_ms: u32,
+    desired_level: u16,
+) -> Result<PeaksLevel, MediaError> {
+    ensure_online(asset)?;
+    validate_step_ms(step_ms)?;
+    let source_path = resolve_asset_file_in(asset, project_dir)
+        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    let fingerprint =
+        fingerprint_file(&source_path).ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    let fingerprint_id = source_fingerprint_id(&fingerprint);
+    let path_hash = peaks_path_hash(&source_path);
+    let cache_path =
+        cache_dir.map(|dir| peaks_cache_path_in_cache_dir(dir, &source_path, stream_index));
+
+    if let Some(cache_path) = cache_path.as_ref()
+        && cache_path.is_file()
+    {
+        match open_validated_peaks_file(cache_path) {
+            Ok((mut file, header))
+                if header.step_ms == step_ms && header.matches_source(path_hash, &fingerprint) =>
+            {
+                let level = if header.count == 0 {
+                    0
+                } else {
+                    desired_level.min(header.level_count.saturating_sub(1))
+                };
+                match read_peaks_level_blocks_from_file(&mut file, &header, cache_path, level) {
+                    Ok(blocks) => {
+                        return Ok(PeaksLevel {
+                            asset_fingerprint: fingerprint_id,
+                            header,
+                            level,
+                            blocks,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks level; recomputing");
+                    }
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    path = %cache_path.display(),
+                    "peaks cache metadata mismatch; recomputing"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks cache; recomputing");
+            }
+        }
+    }
+
+    let computed = compute_peaks_from_file(asset, &source_path, stream_index, step_ms)?;
+    let levels = quantize_and_build_pyramid(&computed.peaks.peaks);
+    let count = u32::try_from(computed.peaks.peaks.len())
+        .map_err(|_| MediaError::InvalidData("peaks block count exceeds u32".to_owned()))?;
+    let level_count = u16::try_from(levels.len())
+        .map_err(|_| MediaError::InvalidData("peaks mipmap depth exceeds u16".to_owned()))?;
+    let header = PeaksHeader {
+        version: PEAKS_VERSION,
+        header_size: PEAKS_HEADER_SIZE,
+        step_ms,
+        count,
+        level_count,
+        channels: computed.channels,
+        sample_rate: computed.sample_rate,
+        path_hash,
+        file_size: fingerprint.size,
+        mtime_ns: fingerprint.mtime_ns,
+        dev: fingerprint.dev,
+        ino: fingerprint.ino,
+        total_samples: computed.total_samples,
+    };
+    if let Some(cache_path) = cache_path.as_ref()
+        && let Err(err) = write_binary_peaks_levels(
+            cache_path,
+            step_ms,
+            count,
+            &levels,
+            path_hash,
+            Some(&fingerprint),
+            computed.channels,
+            computed.sample_rate,
+            computed.total_samples,
+        )
+    {
+        tracing::warn!(path = %cache_path.display(), error = %err, "failed to write peaks cache; using in-memory level");
+    }
+    if levels.is_empty() {
+        return Ok(PeaksLevel {
+            asset_fingerprint: fingerprint_id,
+            header,
+            level: 0,
+            blocks: Vec::new(),
+        });
+    }
+    let level = usize::from(desired_level).min(levels.len().saturating_sub(1));
+    let blocks = levels[level]
+        .iter()
+        .map(|&(min, max)| PeakBlock::new(min, max))
+        .collect();
+    Ok(PeaksLevel {
+        asset_fingerprint: fingerprint_id,
+        header,
+        level: u16::try_from(level).unwrap_or(u16::MAX),
+        blocks,
+    })
+}
+
+/// Runs one [`PeaksLevelRequest`] on the bounded audio worker pool and invokes `on_complete`
+/// from that worker. Panics are converted into `MediaError::Other`.
+pub fn spawn_peaks_level_generation<F>(request: PeaksLevelRequest, on_complete: F) -> bool
+where
+    F: FnOnce(Result<PeaksLevel, MediaError>) + Send + 'static,
+{
+    let job: PeaksJob = Box::new(move || {
+        let result =
+            std::panic::catch_unwind(AssertUnwindSafe(|| match request.cache_dir.as_deref() {
+                Some(cache_dir) => load_or_compute_peaks_level_in_cache_dir(
+                    &request.asset,
+                    request.project_dir.as_deref(),
+                    cache_dir,
+                    request.stream_index,
+                    request.step_ms,
+                    request.level,
+                ),
+                None => load_or_compute_peaks_level_in(
+                    &request.asset,
+                    request.project_dir.as_deref(),
+                    request.stream_index,
+                    request.step_ms,
+                    request.level,
+                ),
+            }))
+            .unwrap_or_else(|payload| {
+                Err(MediaError::Other(format!(
+                    "peaks level worker panicked: {}",
+                    panic_message(payload.as_ref())
+                )))
+            });
+        on_complete(result);
+    });
+    submit_audio_job(job).is_ok()
+}
+
 /// Maximum concurrent background peaks worker threads.
 const MAX_PEAKS_WORKERS: usize = 4;
+const PEAKS_QUEUE_CAPACITY: usize = 64;
 
 type PeaksJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -812,7 +1138,7 @@ struct PeaksPool {
 
 impl PeaksPool {
     fn new(max_workers: usize) -> Self {
-        let (sender, receiver) = crossbeam_channel::unbounded::<PeaksJob>();
+        let (sender, receiver) = crossbeam_channel::bounded::<PeaksJob>(PEAKS_QUEUE_CAPACITY);
         let mut workers = 0usize;
         for index in 0..max_workers.max(1) {
             let jobs = receiver.clone();
@@ -838,7 +1164,11 @@ impl PeaksPool {
         if self.workers == 0 {
             return Err(job);
         }
-        self.sender.send(job).map_err(|err| err.0)
+        match self.sender.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Full(job))
+            | Err(crossbeam_channel::TrySendError::Disconnected(job)) => Err(job),
+        }
     }
 }
 

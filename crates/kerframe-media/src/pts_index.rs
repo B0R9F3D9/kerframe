@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use kerframe_core::TimeUs;
-use rsmpeg::avformat::AVStreamRef;
+use rsmpeg::avformat::{AVFormatContextInput, AVStreamRef};
 use rsmpeg::avutil::AVRational;
 use rsmpeg::ffi;
 use serde::{Deserialize, Serialize};
@@ -245,6 +245,14 @@ pub(crate) fn resolve_stream(
     requested_stream: Option<u32>,
 ) -> Result<(u32, IndexStream), MediaError> {
     let format = open_media_input(path)?;
+    resolve_stream_in_format(&format, requested_stream)
+}
+
+/// Resolves the primary stream index and metadata using an already opened demuxer.
+pub(crate) fn resolve_stream_in_format(
+    format: &AVFormatContextInput,
+    requested_stream: Option<u32>,
+) -> Result<(u32, IndexStream), MediaError> {
     let format_start_time = format.start_time;
     let streams = format.streams();
     let (primary_index, chosen) = {
@@ -294,7 +302,7 @@ impl FramePtsIndex {
             MediaError::InvalidData("cannot fingerprint indexed media".to_owned())
         })?;
         let (_, stream) = resolve_stream(path, stream_index)?;
-        Self::for_stream(path, &fingerprint, stream, cache_dir)
+        Self::for_stream(path, &fingerprint, stream, cache_dir, None)
     }
 
     /// Reads only the MP4/MOV sample tables for the track's container ID. Returns
@@ -339,11 +347,12 @@ impl FramePtsIndex {
         fingerprint: &SourceFingerprint,
         stream: IndexStream,
         cache_dir: Option<&Path>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Self, MediaError> {
         if let Some(index) = Self::load_indexed(path, fingerprint, stream, cache_dir)? {
             return Ok(index);
         }
-        let index = read_packets(path, stream, None)?;
+        let index = read_packets(path, stream, cancel)?;
         if let Some(cache) = cache_dir.map(|dir| cache_path(dir, fingerprint, stream.index))
             && fingerprint_file(path).is_some_and(|new| new.same_content_identity(fingerprint))
             && let Err(error) = write_cache(&cache, fingerprint, stream, &index)

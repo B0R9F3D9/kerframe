@@ -49,6 +49,7 @@ pollster = "1.0"
 
 # UI (iced_wgpu 0.14 pairs with wgpu 27.0)
 iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
+iced_wgpu = "0.14"
 objc = "0.2"
 
 # CLI / async / diagnostics

@@ -286,6 +286,23 @@ pub(crate) fn open_video_decoder(
     })
 }
 
+/// Opens a CPU-only decoder with a single thread for strict single-frame thumbnail decoding.
+pub(crate) fn open_cpu_video_decoder_single_thread(
+    codec: &AVCodec,
+    codecpar: &AVCodecParameters,
+    time_base: AVRational,
+) -> Result<AVCodecContext, MediaError> {
+    let mut context = base_context(codec, codecpar, time_base)?;
+    // SAFETY: context is owned, not yet opened and not shared; avcodec_open2 reads thread_count.
+    unsafe {
+        (*context.as_mut_ptr()).thread_count = 1;
+    }
+    context
+        .open(None)
+        .map_err(|err| MediaError::Decode(format!("failed to open video decoder: {err}")))?;
+    Ok(context)
+}
+
 fn base_context(
     codec: &AVCodec,
     codecpar: &AVCodecParameters,

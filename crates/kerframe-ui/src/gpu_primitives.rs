@@ -1,6 +1,6 @@
 //! GPU instanced waveform/filmstrip primitives and `ThumbnailAtlas` metadata.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use iced::widget::shader::{Pipeline, Primitive, Viewport};
 use iced::{Color, Rectangle};
 use kerframe_core::{AudioPeak, Clip, TimeUs};
+use kerframe_media::PeakBlock;
 
 static NEXT_PRIMITIVE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -21,8 +22,9 @@ fn next_primitive_id() -> u64 {
 struct SlotBuffers {
     buffers: Vec<wgpu::Buffer>,
     capacities: Vec<usize>,
-    allocations: BTreeMap<u64, (usize, u32)>,
-    next_slot: usize,
+    current: BTreeMap<u64, (usize, u32)>,
+    previous: BTreeMap<u64, (usize, u32)>,
+    used_slots: BTreeSet<usize>,
 }
 
 impl SlotBuffers {
@@ -30,37 +32,58 @@ impl SlotBuffers {
         Self {
             buffers: Vec::new(),
             capacities: Vec::new(),
-            allocations: BTreeMap::new(),
-            next_slot: 0,
+            current: BTreeMap::new(),
+            previous: BTreeMap::new(),
+            used_slots: BTreeSet::new(),
         }
     }
 
     fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u64, data: &[T]) {
-        let slot = self.next_slot;
-        self.next_slot = self.next_slot.saturating_add(1);
-        let count = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        if self.current.contains_key(&id) {
+            return;
+        }
+        let visible_len = data.len().min(u32::MAX as usize);
+        let count = u32::try_from(visible_len).unwrap_or(u32::MAX);
+        if let Some(&(slot, prior_count)) = self.previous.get(&id)
+            && prior_count == count
+            && !self.used_slots.contains(&slot)
+            && self
+                .capacities
+                .get(slot)
+                .is_some_and(|cap| *cap >= visible_len)
+        {
+            self.used_slots.insert(slot);
+            self.current.insert(id, (slot, count));
+            return;
+        }
+        let preferred = self.previous.get(&id).map(|(slot, _)| *slot);
+        let slot = preferred
+            .filter(|slot| !self.used_slots.contains(slot))
+            .or_else(|| (0..self.buffers.len()).find(|slot| !self.used_slots.contains(slot)))
+            .unwrap_or(self.buffers.len());
+        self.used_slots.insert(slot);
         if self.buffers.len() <= slot {
-            let capacity = data.len().max(1).next_power_of_two();
+            let capacity = visible_len.max(1).next_power_of_two();
             self.buffers
                 .push(create_vertex_buffer::<T>(device, capacity));
             self.capacities.push(capacity);
-        } else if self.capacities[slot] < data.len() {
-            let capacity = data.len().next_power_of_two();
+        } else if self.capacities[slot] < visible_len {
+            let capacity = visible_len.next_power_of_two();
             self.buffers[slot] = create_vertex_buffer::<T>(device, capacity);
             self.capacities[slot] = capacity;
         }
-        if !data.is_empty() {
+        if visible_len > 0 {
             queue.write_buffer(
                 &self.buffers[slot],
                 0,
-                bytemuck::cast_slice(&data[..count as usize]),
+                bytemuck::cast_slice(&data[..visible_len]),
             );
         }
-        self.allocations.insert(id, (slot, count));
+        self.current.insert(id, (slot, count));
     }
 
     fn allocation(&self, id: u64) -> Option<(&wgpu::Buffer, u32)> {
-        let (slot, count) = *self.allocations.get(&id)?;
+        let (slot, count) = *self.current.get(&id)?;
         self.buffers
             .get(slot)
             .map(|buffer| (buffer, count))
@@ -68,8 +91,8 @@ impl SlotBuffers {
     }
 
     fn trim(&mut self) {
-        self.allocations.clear();
-        self.next_slot = 0;
+        self.previous = std::mem::take(&mut self.current);
+        self.used_slots.clear();
     }
 }
 
@@ -217,7 +240,7 @@ impl Pipeline for PeaksPipeline {
 /// Instanced bar primitive for one audio clip waveform.
 #[derive(Debug)]
 pub struct PeaksPrimitive {
-    bars: Vec<PeakInstance>,
+    bars: Arc<[PeakInstance]>,
     count: u32,
     id: u64,
 }
@@ -225,9 +248,9 @@ pub struct PeaksPrimitive {
 impl Clone for PeaksPrimitive {
     fn clone(&self) -> Self {
         Self {
-            bars: self.bars.clone(),
+            bars: Arc::clone(&self.bars),
             count: self.count,
-            id: next_primitive_id(),
+            id: self.id,
         }
     }
 }
@@ -237,7 +260,7 @@ impl PeaksPrimitive {
     pub fn new(bars: Vec<PeakInstance>) -> Self {
         let count = u32::try_from(bars.len()).unwrap_or(u32::MAX);
         Self {
-            bars,
+            bars: bars.into(),
             count,
             id: next_primitive_id(),
         }
@@ -392,6 +415,133 @@ pub fn encode_peak_bars(
     bars
 }
 
+/// Maximum bars emitted per clip; the desired `.peaks` mip level keeps real clips below this.
+const MAX_PEAK_BARS_PER_CLIP: usize = 8192;
+
+/// Encodes raw `i16` `.peaks` mip blocks into GPU bars mapped from source time through
+/// `clip.source_in` and `clip.speed` into the clip's content rectangle and the canvas bounds.
+#[must_use]
+pub fn encode_peak_bars_i16(
+    blocks: &[PeakBlock],
+    block_span_us: TimeUs,
+    clip: &Clip,
+    viewport_start_us: TimeUs,
+    viewport_end_us: TimeUs,
+    canvas_width: f32,
+    canvas_height: f32,
+    content_rect: Rectangle,
+    color: Color,
+) -> Vec<PeakInstance> {
+    if blocks.is_empty()
+        || block_span_us <= 0
+        || clip.duration <= 0
+        || viewport_end_us <= viewport_start_us
+        || !canvas_width.is_finite()
+        || !canvas_height.is_finite()
+        || canvas_width <= 0.0
+        || canvas_height <= 0.0
+        || !content_rect.x.is_finite()
+        || !content_rect.y.is_finite()
+        || !content_rect.width.is_finite()
+        || !content_rect.height.is_finite()
+        || content_rect.width <= 0.0
+        || content_rect.height <= 0.0
+    {
+        return Vec::new();
+    }
+    let clip_start = clip.timeline_start;
+    let clip_end = clip.timeline_end();
+    let visible_start = viewport_start_us.max(clip_start);
+    let visible_end = viewport_end_us.min(clip_end);
+    if visible_end <= visible_start {
+        return Vec::new();
+    }
+    let speed = if clip.speed.is_finite() && clip.speed > 0.0 {
+        clip.speed
+    } else {
+        1.0
+    };
+    let source_start = clip
+        .source_in
+        .saturating_add(
+            kerframe_core::scale_time_us(visible_start - clip_start, speed).unwrap_or(0),
+        )
+        .max(0);
+    let source_end = clip
+        .source_in
+        .saturating_add(kerframe_core::scale_time_us(visible_end - clip_start, speed).unwrap_or(0))
+        .max(0);
+    if source_end <= source_start {
+        return Vec::new();
+    }
+    let first = usize::try_from(source_start / block_span_us).unwrap_or(usize::MAX);
+    let last = usize::try_from(
+        source_end
+            .saturating_add(block_span_us - 1)
+            .div_euclid(block_span_us),
+    )
+    .unwrap_or(usize::MAX);
+    let start = first.min(blocks.len());
+    let end = last.min(blocks.len());
+    if start >= end || end - start > MAX_PEAK_BARS_PER_CLIP {
+        return Vec::new();
+    }
+    let clip_visible_span = (visible_end - visible_start) as f64;
+    let width = f64::from(content_rect.width);
+    let x_origin = f64::from(content_rect.x);
+    let y_origin = f64::from(content_rect.y);
+    let height = f64::from(content_rect.height);
+    let center_y = y_origin + height * 0.5;
+    let half_height = height * 0.46;
+    let min_height = 1.0_f64.min(height);
+    let canvas_w = f64::from(canvas_width);
+    let canvas_h = f64::from(canvas_height);
+    let mut bars = Vec::with_capacity(end - start);
+    for (offset, block) in blocks[start..end].iter().enumerate() {
+        let block_index = start + offset;
+        let block_source_start = (block_index as i64).saturating_mul(block_span_us);
+        let block_source_end = block_source_start.saturating_add(block_span_us);
+        let local_to_timeline =
+            |source_offset: TimeUs| -> TimeUs { (source_offset as f64 / speed).round() as TimeUs };
+        let timeline_start = clip_start.saturating_add(local_to_timeline(
+            block_source_start.saturating_sub(clip.source_in),
+        ));
+        let timeline_end = clip_start.saturating_add(local_to_timeline(
+            block_source_end.saturating_sub(clip.source_in),
+        ));
+        let bar_start = timeline_start.max(visible_start);
+        let bar_end = timeline_end.min(visible_end);
+        if bar_end <= bar_start {
+            continue;
+        }
+        let x0 = x_origin + width * (bar_start - visible_start) as f64 / clip_visible_span;
+        let x1 = x_origin + width * (bar_end - visible_start) as f64 / clip_visible_span;
+        let min_value = f32::from(block.min) / 32767.0;
+        let max_value = f32::from(block.max) / 32767.0;
+        let mut y_top = center_y - f64::from(max_value.clamp(-1.0, 1.0)) * half_height;
+        let mut y_bottom = center_y - f64::from(min_value.clamp(-1.0, 1.0)) * half_height;
+        if y_bottom - y_top < min_height {
+            let middle = (y_top + y_bottom) * 0.5;
+            y_top = middle - min_height * 0.5;
+            y_bottom = middle + min_height * 0.5;
+        }
+        y_top = y_top.clamp(y_origin, y_origin + height);
+        y_bottom = y_bottom.clamp(y_origin, y_origin + height);
+        let clip_x0 = (x0 / canvas_w * 2.0 - 1.0) as f32;
+        let clip_x1 = (x1 / canvas_w * 2.0 - 1.0) as f32;
+        let clip_y_top = (1.0 - y_top / canvas_h * 2.0) as f32;
+        let clip_y_bottom = (1.0 - y_bottom / canvas_h * 2.0) as f32;
+        bars.push(PeakInstance::new(
+            clip_x0,
+            clip_y_top,
+            clip_x1,
+            clip_y_bottom,
+            color,
+        ));
+    }
+    bars
+}
+
 /// Fixed 2048×2048 tile atlas metadata for I-frame filmstrip thumbnails.
 pub const ATLAS_SIZE: u32 = 2048;
 pub const ATLAS_TILE_WIDTH: u32 = 160;
@@ -513,6 +663,34 @@ impl ThumbnailAtlas {
         Self::tile(slot, self.slots[slot].generation)
     }
 
+    /// Returns whether `key` is currently resident without changing LRU order.
+    #[must_use]
+    pub fn contains(&self, key: &TileKey) -> bool {
+        self.lookup.contains_key(key)
+    }
+
+    /// Looks up an existing tile and marks it recently used without allocating a new slot.
+    pub fn get(&mut self, key: &TileKey) -> Option<AtlasTile> {
+        let slot = *self.lookup.get(key)?;
+        self.clock = self.clock.saturating_add(1);
+        self.slots[slot].last_used = self.clock;
+        Some(Self::tile(slot, self.slots[slot].generation))
+    }
+
+    /// Evicts all tiles while keeping slot generations monotonic across project switches.
+    /// Returns the new generation floor that exceeds every previously handed out generation.
+    pub fn clear(&mut self) -> u64 {
+        for slot in &mut self.slots {
+            slot.key = None;
+            slot.last_used = 0;
+            slot.generation = 0;
+        }
+        self.lookup.clear();
+        self.clock = 0;
+        self.next_generation = self.next_generation.saturating_add(1);
+        self.next_generation
+    }
+
     fn tile(slot: usize, generation: u64) -> AtlasTile {
         let columns = Self::columns();
         let column = slot as u32 % columns;
@@ -573,6 +751,7 @@ impl FilmstripTileUpdate {
 pub struct FilmstripAtlas {
     pub generation: u64,
     pub tiles: Arc<[FilmstripTileUpdate]>,
+    upload_ack: Option<Arc<AtomicU64>>,
 }
 
 impl FilmstripAtlas {
@@ -581,7 +760,14 @@ impl FilmstripAtlas {
         Self {
             generation,
             tiles: tiles.into(),
+            upload_ack: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_ack(mut self, ack: Arc<AtomicU64>) -> Self {
+        self.upload_ack = Some(ack);
+        self
     }
 
     #[must_use]
@@ -806,7 +992,7 @@ impl Pipeline for FilmstripPipeline {
 /// Instanced filmstrip primitive sampling tiles from the UI-device `ThumbnailAtlas`.
 #[derive(Debug)]
 pub struct FilmstripPrimitive {
-    tiles: Vec<FilmstripInstance>,
+    tiles: Arc<[FilmstripInstance]>,
     atlas: Option<FilmstripAtlas>,
     count: u32,
     id: u64,
@@ -815,10 +1001,10 @@ pub struct FilmstripPrimitive {
 impl Clone for FilmstripPrimitive {
     fn clone(&self) -> Self {
         Self {
-            tiles: self.tiles.clone(),
+            tiles: Arc::clone(&self.tiles),
             atlas: self.atlas.clone(),
             count: self.count,
-            id: next_primitive_id(),
+            id: self.id,
         }
     }
 }
@@ -828,7 +1014,7 @@ impl FilmstripPrimitive {
     pub fn new(tiles: Vec<FilmstripInstance>, atlas: Option<FilmstripAtlas>) -> Self {
         let count = u32::try_from(tiles.len()).unwrap_or(u32::MAX);
         Self {
-            tiles,
+            tiles: tiles.into(),
             atlas,
             count,
             id: next_primitive_id(),
@@ -887,6 +1073,9 @@ impl Primitive for FilmstripPrimitive {
                 );
             }
             pipeline.atlas_generation = atlas.generation;
+            if let Some(ack) = &atlas.upload_ack {
+                ack.store(atlas.generation, Ordering::Release);
+            }
         }
         pipeline
             .slots
@@ -956,16 +1145,90 @@ pub fn encode_filmstrip_tiles(
     out
 }
 
+/// Encodes visible filmstrip tiles for one clip into canvas-local NDC instances clipped to
+/// the clip's visible timeline span and the clip's content rectangle.
+#[must_use]
+pub fn encode_filmstrip_slots(
+    slots: &[(TimeUs, TimeUs, AtlasTile)],
+    clip_visible_start_us: TimeUs,
+    clip_visible_end_us: TimeUs,
+    canvas_width: f32,
+    canvas_height: f32,
+    content_rect: Rectangle,
+) -> Vec<FilmstripInstance> {
+    if slots.is_empty()
+        || clip_visible_end_us <= clip_visible_start_us
+        || !canvas_width.is_finite()
+        || !canvas_height.is_finite()
+        || canvas_width <= 0.0
+        || canvas_height <= 0.0
+        || !content_rect.x.is_finite()
+        || !content_rect.y.is_finite()
+        || !content_rect.width.is_finite()
+        || !content_rect.height.is_finite()
+        || content_rect.width <= 0.0
+        || content_rect.height <= 0.0
+    {
+        return Vec::new();
+    }
+    let clip_span = (clip_visible_end_us - clip_visible_start_us) as f64;
+    let x_origin = f64::from(content_rect.x);
+    let y_origin = f64::from(content_rect.y);
+    let width = f64::from(content_rect.width);
+    let height = f64::from(content_rect.height);
+    let canvas_w = f64::from(canvas_width);
+    let canvas_h = f64::from(canvas_height);
+    let y0 = (1.0 - y_origin / canvas_h * 2.0) as f32;
+    let y1 = (1.0 - (y_origin + height) / canvas_h * 2.0) as f32;
+    let mut out = Vec::with_capacity(slots.len());
+    for &(slot_start_us, slot_end_us, tile) in slots {
+        if slot_end_us <= slot_start_us
+            || slot_end_us <= clip_visible_start_us
+            || slot_start_us >= clip_visible_end_us
+        {
+            continue;
+        }
+        let visible_start = slot_start_us.max(clip_visible_start_us);
+        let visible_end = slot_end_us.min(clip_visible_end_us);
+        if visible_end <= visible_start {
+            continue;
+        }
+        let x0 = x_origin + width * (visible_start - clip_visible_start_us) as f64 / clip_span;
+        let x1 = x_origin + width * (visible_end - clip_visible_start_us) as f64 / clip_span;
+        let clip_x0 = (x0 / canvas_w * 2.0 - 1.0) as f32;
+        let clip_x1 = (x1 / canvas_w * 2.0 - 1.0) as f32;
+        if clip_x1 <= clip_x0 {
+            continue;
+        }
+        let slot_span = (slot_end_us - slot_start_us) as f64;
+        let frac0 = ((visible_start - slot_start_us) as f64 / slot_span) as f32;
+        let frac1 = ((visible_end - slot_start_us) as f64 / slot_span) as f32;
+        let u0 = (tile.x as f32 + frac0 * ATLAS_TILE_WIDTH as f32) / ATLAS_SIZE as f32;
+        let u1 = (tile.x as f32 + frac1 * ATLAS_TILE_WIDTH as f32) / ATLAS_SIZE as f32;
+        let v0 = tile.y as f32 / ATLAS_SIZE as f32;
+        let v1 = (tile.y + ATLAS_TILE_HEIGHT) as f32 / ATLAS_SIZE as f32;
+        out.push(FilmstripInstance::new(
+            clip_x0,
+            y0,
+            clip_x1,
+            y1,
+            [u0, v0, u1, v1],
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ATLAS_TILE_BYTES, ATLAS_TILE_HEIGHT, ATLAS_TILE_WIDTH, AtlasTile, FilmstripAtlas,
         FilmstripPrimitive, FilmstripTileUpdate, PeaksPrimitive, ThumbnailAtlas, TileKey,
-        encode_filmstrip_tiles, encode_peak_bars,
+        encode_filmstrip_slots, encode_filmstrip_tiles, encode_peak_bars, encode_peak_bars_i16,
     };
     use iced::Color;
     use iced::Rectangle;
     use kerframe_core::{AssetId, AudioPeak, Clip, ClipId};
+    use kerframe_media::PeakBlock;
 
     #[test]
     fn peak_bars_cull_to_viewport_and_stay_inside_non_zero_bounds() {
@@ -1241,5 +1504,285 @@ mod tests {
         assert!(!frame_one.should_publish_to(2));
         assert_eq!(frame_one.tiles_after(2).count(), 0);
         assert_eq!(frame_two.tiles_after(1).count(), 1);
+    }
+
+    #[test]
+    fn i16_peak_encoder_maps_source_in_speed_scale_pan_and_clips_to_canvas() {
+        let blocks: Vec<PeakBlock> = (0..120)
+            .map(|index| PeakBlock::new(-(index % 7) * 1000, (index % 5 + 1) * 4000))
+            .collect();
+        let mut clip = Clip::new_media(
+            ClipId::from("audio"),
+            AssetId::from("asset"),
+            1_000_000,
+            100_000,
+            500_000,
+        );
+        clip.speed = 2.0;
+        let content_rect = Rectangle {
+            x: 40.0,
+            y: 20.0,
+            width: 400.0,
+            height: 100.0,
+        };
+        let bars = encode_peak_bars_i16(
+            &blocks,
+            10_000,
+            &clip,
+            1_000_000,
+            1_500_000,
+            800.0,
+            300.0,
+            content_rect,
+            Color::WHITE,
+        );
+        assert_eq!(bars.len(), 100, "500ms at 2x covers 1s of 10ms blocks");
+        let x_min = 40.0 / 800.0 * 2.0 - 1.0 - 1e-4;
+        let x_max = 440.0 / 800.0 * 2.0 - 1.0 + 1e-4;
+        let y_top = 1.0 - 20.0 / 300.0 * 2.0 + 1e-4;
+        let y_bottom = 1.0 - 120.0 / 300.0 * 2.0 - 1e-4;
+        assert!(bars.iter().all(|bar| bar.rect[0] >= x_min
+            && bar.rect[2] <= x_max
+            && bar.rect[3] >= y_bottom
+            && bar.rect[1] <= y_top));
+        assert!(
+            bars.iter()
+                .all(|bar| bar.rect[2] > bar.rect[0] && bar.rect[1] > bar.rect[3])
+        );
+        // Panning a narrower viewport keeps only bars in the visible time slice.
+        let panned = encode_peak_bars_i16(
+            &blocks,
+            10_000,
+            &clip,
+            1_200_000,
+            1_300_000,
+            800.0,
+            300.0,
+            content_rect,
+            Color::WHITE,
+        );
+        assert_eq!(panned.len(), 20);
+        assert!(
+            panned
+                .iter()
+                .all(|bar| bar.rect[0] >= x_min && bar.rect[2] <= x_max)
+        );
+        // Clip shorter than viewport clips bars at its own end and keeps silence visible.
+        let silent = vec![PeakBlock::new(0, 0); 50];
+        let short = Clip::new_media(
+            ClipId::from("short"),
+            AssetId::from("asset"),
+            1_100_000,
+            0,
+            100_000,
+        );
+        let short_bars = encode_peak_bars_i16(
+            &silent,
+            10_000,
+            &short,
+            1_000_000,
+            1_500_000,
+            800.0,
+            300.0,
+            Rectangle {
+                x: 120.0,
+                y: 20.0,
+                width: 80.0,
+                height: 100.0,
+            },
+            Color::WHITE,
+        );
+        assert_eq!(short_bars.len(), 10);
+        assert!(
+            short_bars
+                .iter()
+                .all(|bar| (bar.rect[1] - bar.rect[3]).abs() > 0.0)
+        );
+    }
+
+    #[test]
+    fn filmstrip_slots_clip_uv_and_map_content_rect_with_ui_scale() {
+        let slots = vec![
+            (
+                950_000,
+                1_050_000,
+                AtlasTile {
+                    slot: 0,
+                    x: 0,
+                    y: 0,
+                    generation: 1,
+                },
+            ),
+            (
+                1_050_000,
+                1_150_000,
+                AtlasTile {
+                    slot: 1,
+                    x: ATLAS_TILE_WIDTH,
+                    y: ATLAS_TILE_HEIGHT,
+                    generation: 1,
+                },
+            ),
+        ];
+        let rect = Rectangle {
+            x: 40.0,
+            y: 30.0,
+            width: 300.0,
+            height: 90.0,
+        };
+        let instances = encode_filmstrip_slots(&slots, 1_000_000, 1_100_000, 800.0, 400.0, rect);
+        assert_eq!(instances.len(), 2);
+        let x_min = 40.0 / 800.0 * 2.0 - 1.0 - 1e-4;
+        let x_max = 340.0 / 800.0 * 2.0 - 1.0 + 1e-4;
+        let y_top = 1.0 - 30.0 / 400.0 * 2.0;
+        let y_bottom = 1.0 - 120.0 / 400.0 * 2.0;
+        assert!(instances[0].uv[0] > 0.0, "clipped first tile crops U");
+        assert!(instances[1].uv[2] <= (ATLAS_TILE_WIDTH * 2) as f32 / super::ATLAS_SIZE as f32);
+        assert!(instances.iter().all(|tile| tile.rect[0] >= x_min
+            && tile.rect[2] <= x_max
+            && (tile.rect[1] - y_top).abs() < 1e-4
+            && (tile.rect[3] - y_bottom).abs() < 1e-4));
+    }
+
+    #[test]
+    fn atlas_clear_keeps_generation_floor_monotonic_across_project_switch() {
+        let mut atlas = ThumbnailAtlas::new();
+        let first = atlas.allocate(TileKey {
+            asset_fingerprint: 1,
+            stream_index: 0,
+            pts_us: 0,
+        });
+        let floor = atlas.clear();
+        assert!(floor > first.generation);
+        assert!(atlas.is_empty());
+        let next = atlas.allocate(TileKey {
+            asset_fingerprint: 2,
+            stream_index: 0,
+            pts_us: 0,
+        });
+        assert!(next.generation > floor);
+        assert_eq!(next.slot, 0);
+    }
+
+    #[test]
+    fn peaks_and_filmstrip_primitives_prepare_draw_and_cache_uploads_on_headless_device() {
+        let Ok(gpu) = kerframe_render::GpuContext::new() else {
+            return;
+        };
+        use super::{FilmstripInstance, FilmstripPipeline, PeakInstance, PeaksPipeline};
+        use iced::Size;
+        use iced::widget::shader::{Pipeline, Primitive, Viewport};
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let bounds = Rectangle {
+            x: 40.0,
+            y: 20.0,
+            width: 160.0,
+            height: 90.0,
+        };
+        let viewport = Viewport::with_physical_size(Size::new(160, 90), 1.0);
+        let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kerframe-test-target"),
+            size: wgpu::Extent3d {
+                width: 160,
+                height: 90,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut peaks_pipeline = PeaksPipeline::new(gpu.device(), gpu.queue(), format);
+        let peaks =
+            PeaksPrimitive::new(vec![PeakInstance::new(-0.5, 0.5, 0.5, -0.5, Color::WHITE)]);
+        peaks.prepare(
+            &mut peaks_pipeline,
+            gpu.device(),
+            gpu.queue(),
+            &bounds,
+            &viewport,
+        );
+        peaks.prepare(
+            &mut peaks_pipeline,
+            gpu.device(),
+            gpu.queue(),
+            &bounds,
+            &viewport,
+        );
+        assert!(peaks_pipeline.slots.allocation(peaks.id).is_some());
+        assert_eq!(
+            peaks_pipeline.slots.buffers.len(),
+            1,
+            "duplicate prepare before trim must reuse the existing buffer"
+        );
+        let tile_update = FilmstripTileUpdate::new(
+            0,
+            0,
+            1,
+            std::sync::Arc::from(vec![128u8; ATLAS_TILE_BYTES].into_boxed_slice()),
+        );
+        let mut filmstrip_pipeline = FilmstripPipeline::new(gpu.device(), gpu.queue(), format);
+        let filmstrip = FilmstripPrimitive::new(
+            vec![FilmstripInstance::new(
+                -0.5,
+                0.5,
+                0.5,
+                -0.5,
+                [0.0, 0.0, 0.3, 0.3],
+            )],
+            Some(FilmstripAtlas::new(1, vec![tile_update])),
+        );
+        filmstrip.prepare(
+            &mut filmstrip_pipeline,
+            gpu.device(),
+            gpu.queue(),
+            &bounds,
+            &viewport,
+        );
+        filmstrip.prepare(
+            &mut filmstrip_pipeline,
+            gpu.device(),
+            gpu.queue(),
+            &bounds,
+            &viewport,
+        );
+        assert_eq!(filmstrip_pipeline.atlas_generation, 1);
+        assert_eq!(
+            filmstrip_pipeline.slots.buffers.len(),
+            1,
+            "duplicate prepare before trim must reuse the existing buffer"
+        );
+        let mut encoder = gpu
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kerframe-test-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kerframe-test-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            assert!(peaks.draw(&peaks_pipeline, &mut pass));
+            assert!(filmstrip.draw(&filmstrip_pipeline, &mut pass));
+        }
+        let _ = gpu.queue().submit(Some(encoder.finish()));
+        let _ = gpu.device().poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
     }
 }

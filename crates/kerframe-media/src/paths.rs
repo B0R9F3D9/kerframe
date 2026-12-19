@@ -411,6 +411,54 @@ pub(crate) fn open_media_input(path: &Path) -> Result<AVFormatContextInput, Medi
     Ok(input)
 }
 
+/// Stable 64-bit content identity of a resolved source file used by derivative caches.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct AssetFingerprint(pub u64);
+
+impl AssetFingerprint {
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for AssetFingerprint {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl From<AssetFingerprint> for u64 {
+    fn from(value: AssetFingerprint) -> Self {
+        value.0
+    }
+}
+
+/// Computes the 64-bit fingerprint of an existing source file without opening it for decoding.
+pub fn asset_fingerprint_path(path: &Path) -> Option<AssetFingerprint> {
+    fingerprint_file(path).map(|fingerprint| source_fingerprint_id(&fingerprint))
+}
+
+/// Resolves `asset` against `project_dir` and computes its current source fingerprint.
+pub fn asset_fingerprint(asset: &Asset, project_dir: Option<&Path>) -> Option<AssetFingerprint> {
+    let path = resolve_asset_file_in(asset, project_dir)?;
+    asset_fingerprint_path(&path)
+}
+
+pub(crate) fn source_fingerprint_id(fingerprint: &SourceFingerprint) -> AssetFingerprint {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kerframe-asset-fingerprint-v1");
+    hasher.update(fingerprint.path.as_bytes());
+    hasher.update(&fingerprint.size.to_le_bytes());
+    hasher.update(&fingerprint.mtime_ns.to_le_bytes());
+    hasher.update(&fingerprint.dev.to_le_bytes());
+    hasher.update(&fingerprint.ino.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest.as_bytes()[..8]);
+    AssetFingerprint(u64::from_le_bytes(bytes))
+}
+
 /// Identity of one resolved source file: path plus filesystem metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SourceFingerprint {
