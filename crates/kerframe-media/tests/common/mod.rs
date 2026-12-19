@@ -47,14 +47,42 @@ pub fn path_str(path: &Path) -> Result<&str, Box<dyn Error>> {
         .ok_or_else(|| std::io::Error::other("test path is not valid UTF-8").into())
 }
 
-pub fn ffmpeg_bin() -> PathBuf {
-    if let Some(configured) = std::env::var_os("KERFRAME_FFMPEG") {
-        let path = PathBuf::from(configured);
-        if path.is_file() {
-            return path;
+fn configured_tool(env_var: &str) -> Option<PathBuf> {
+    let configured = std::env::var_os(env_var)?;
+    let path = PathBuf::from(configured);
+    path.is_file().then_some(path)
+}
+
+fn resolve_tool(tool: &str) -> PathBuf {
+    let name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+    let mut prefixes = Vec::new();
+    if let Some(prefix) = std::env::var_os("FFMPEG8_PREFIX")
+        && !prefix.is_empty()
+    {
+        prefixes.push(PathBuf::from(prefix));
+    }
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        prefixes.push(
+            PathBuf::from(local_app_data)
+                .join("kerframe")
+                .join("ffmpeg8"),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        prefixes.push(home.join(".local/share/kerframe/ffmpeg8"));
+        prefixes.push(home.join("ffmpeg8"));
+    }
+    prefixes.push(PathBuf::from("/opt/ffmpeg8"));
+    prefixes.push(PathBuf::from("/opt/homebrew/opt/ffmpeg@8"));
+    prefixes.push(PathBuf::from("/usr/local/opt/ffmpeg@8"));
+    for prefix in prefixes {
+        let candidate = prefix.join("bin").join(&name);
+        if candidate.is_file() {
+            return candidate;
         }
     }
-    let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
     if let Some(path_var) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&path_var) {
             let candidate = directory.join(&name);
@@ -63,19 +91,83 @@ pub fn ffmpeg_bin() -> PathBuf {
             }
         }
     }
-    let pinned = PathBuf::from(format!(
-        "/opt/homebrew/opt/ffmpeg@8/bin/ffmpeg{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    if pinned.is_file() {
-        pinned
-    } else {
-        PathBuf::from(name)
+    PathBuf::from(name)
+}
+
+pub fn ffmpeg_bin() -> PathBuf {
+    configured_tool("KERFRAME_FFMPEG").unwrap_or_else(|| resolve_tool("ffmpeg"))
+}
+
+pub fn ffprobe_bin() -> PathBuf {
+    if let Some(path) = configured_tool("KERFRAME_FFPROBE") {
+        return path;
+    }
+    let ffmpeg = ffmpeg_bin();
+    if let Some(parent) = ffmpeg.parent() {
+        let sibling = parent.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    resolve_tool("ffprobe")
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_library_path(command: &mut Command, program: &Path) {
+    let Some(bin_dir) = program.parent() else {
+        return;
+    };
+    if bin_dir.file_name() != Some(OsStr::new("bin")) {
+        return;
+    }
+    let Some(prefix) = bin_dir.parent() else {
+        return;
+    };
+    if prefix.as_os_str().is_empty() {
+        return;
+    }
+    let lib_dir = prefix.join("lib");
+    if !lib_dir.is_dir()
+        || lib_dir.as_path() == Path::new("/usr/lib")
+        || lib_dir.as_path() == Path::new("/usr/lib64")
+        || lib_dir.as_path() == Path::new("/usr/local/lib")
+    {
+        return;
+    }
+    let mut entries = vec![lib_dir];
+    if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH")
+        && !existing.is_empty()
+    {
+        entries.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(entries) {
+        command.env("LD_LIBRARY_PATH", joined);
     }
 }
 
+fn tool_command(program: &Path) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        let mut command = Command::new(program);
+        apply_linux_library_path(&mut command, program);
+        command
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Command::new(program)
+    }
+}
+
+pub fn ffmpeg_command() -> Command {
+    tool_command(&ffmpeg_bin())
+}
+
+pub fn ffprobe_command() -> Command {
+    tool_command(&ffprobe_bin())
+}
+
 pub fn run_ffmpeg<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Box<dyn Error>> {
-    let output = Command::new(ffmpeg_bin())
+    let output = ffmpeg_command()
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(args)
         .output()?;

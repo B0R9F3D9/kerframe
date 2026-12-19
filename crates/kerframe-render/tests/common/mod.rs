@@ -5,9 +5,9 @@
 //! `kerframe_media::{DecodedFrame, Plane}` contract and expected colors are computed analytically
 //! from the sRGB EOTF/PQ/HLG formulas documented in `shaders/` (SDR inputs share the sRGB
 //! transfer; no BT.709 camera OETF/EOTF inverse is used on the SDR path). Real export/decode
-//! integration tests require FFmpeg 8 (`ffmpeg` and `ffprobe`) on `PATH` (the workspace
-//! Makefile / test environment supplies the Homebrew `ffmpeg@8` PATH); helpers panic with a
-//! clear diagnostic instead of silently skipping when the tools are missing.
+//! integration tests require FFmpeg 8 (`ffmpeg` and `ffprobe`, resolved from `KERFRAME_FFMPEG`,
+//! `FFMPEG8_PREFIX`, the local setup-script install, Homebrew `ffmpeg@8`, or `PATH`); helpers
+//! panic with a clear diagnostic instead of silently skipping when the tools are missing.
 
 #![expect(
     dead_code,
@@ -573,10 +573,116 @@ pub fn assert_pixel_close(
 // RAII temporary directory and real FFmpeg CLI helpers (FFmpeg 8 on PATH).
 // ---------------------------------------------------------------------------
 
-/// FFmpeg CLI program resolved from `PATH` (workspace env supplies FFmpeg 8).
-pub const FFMPEG: &str = "ffmpeg";
-/// FFprobe CLI program resolved from `PATH` (workspace env supplies FFmpeg 8).
-pub const FFPROBE: &str = "ffprobe";
+fn configured_tool(env_var: &str) -> Option<PathBuf> {
+    let configured = std::env::var_os(env_var)?;
+    let path = PathBuf::from(configured);
+    path.is_file().then_some(path)
+}
+
+fn resolve_tool(tool: &str) -> PathBuf {
+    let name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+    let mut prefixes = Vec::new();
+    if let Some(prefix) = std::env::var_os("FFMPEG8_PREFIX")
+        && !prefix.is_empty()
+    {
+        prefixes.push(PathBuf::from(prefix));
+    }
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        prefixes.push(
+            PathBuf::from(local_app_data)
+                .join("kerframe")
+                .join("ffmpeg8"),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        prefixes.push(home.join(".local/share/kerframe/ffmpeg8"));
+        prefixes.push(home.join("ffmpeg8"));
+    }
+    prefixes.push(PathBuf::from("/opt/ffmpeg8"));
+    prefixes.push(PathBuf::from("/opt/homebrew/opt/ffmpeg@8"));
+    prefixes.push(PathBuf::from("/usr/local/opt/ffmpeg@8"));
+    for prefix in prefixes {
+        let candidate = prefix.join("bin").join(&name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path_var) {
+            let candidate = directory.join(&name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+pub fn ffmpeg_bin() -> PathBuf {
+    configured_tool("KERFRAME_FFMPEG").unwrap_or_else(|| resolve_tool("ffmpeg"))
+}
+
+pub fn ffprobe_bin() -> PathBuf {
+    if let Some(path) = configured_tool("KERFRAME_FFPROBE") {
+        return path;
+    }
+    let ffmpeg = ffmpeg_bin();
+    if let Some(parent) = ffmpeg.parent() {
+        let sibling = parent.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    resolve_tool("ffprobe")
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_library_path(command: &mut Command, program: &Path) {
+    let Some(bin_dir) = program.parent() else {
+        return;
+    };
+    if bin_dir.file_name() != Some(std::ffi::OsStr::new("bin")) {
+        return;
+    }
+    let Some(prefix) = bin_dir.parent() else {
+        return;
+    };
+    if prefix.as_os_str().is_empty() {
+        return;
+    }
+    let lib_dir = prefix.join("lib");
+    if !lib_dir.is_dir()
+        || lib_dir.as_path() == Path::new("/usr/lib")
+        || lib_dir.as_path() == Path::new("/usr/lib64")
+        || lib_dir.as_path() == Path::new("/usr/local/lib")
+    {
+        return;
+    }
+    let mut entries = vec![lib_dir];
+    if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH")
+        && !existing.is_empty()
+    {
+        entries.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(entries) {
+        command.env("LD_LIBRARY_PATH", joined);
+    }
+}
+
+fn tool_command(program: &Path) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        let mut command = Command::new(program);
+        apply_linux_library_path(&mut command, program);
+        command
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Command::new(program)
+    }
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -623,9 +729,10 @@ impl Drop for TempDir {
     }
 }
 
-/// Panics with a clear diagnostic if the `ffmpeg` CLI is not available on `PATH`.
+/// Panics with a clear diagnostic if the `ffmpeg` CLI is not available.
 pub fn require_ffmpeg() {
-    let output = Command::new(FFMPEG)
+    let program = ffmpeg_bin();
+    let output = tool_command(&program)
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -633,16 +740,21 @@ pub fn require_ffmpeg() {
     match output {
         Ok(output) if output.status.success() => {}
         Ok(output) => panic!(
-            "{FFMPEG} -version failed with {}; FFmpeg 8 must be on PATH (includes ffmpeg@8)",
+            "{} -version failed with {}; install FFmpeg 8 (ffmpeg@8 or scripts/setup-ffmpeg-linux.sh)",
+            program.display(),
             output.status
         ),
-        Err(error) => panic!("{FFMPEG} not found on PATH ({error}); install FFmpeg 8"),
+        Err(error) => panic!(
+            "{} not found ({error}); install FFmpeg 8",
+            program.display()
+        ),
     }
 }
 
-/// Panics with a clear diagnostic if the `ffprobe` CLI is not available on `PATH`.
+/// Panics with a clear diagnostic if the `ffprobe` CLI is not available.
 pub fn require_ffprobe() {
-    let output = Command::new(FFPROBE)
+    let program = ffprobe_bin();
+    let output = tool_command(&program)
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -650,16 +762,21 @@ pub fn require_ffprobe() {
     match output {
         Ok(output) if output.status.success() => {}
         Ok(output) => panic!(
-            "{FFPROBE} -version failed with {}; FFprobe 8 must be on PATH (includes ffmpeg@8)",
+            "{} -version failed with {}; install FFmpeg 8 (ffmpeg@8 or scripts/setup-ffmpeg-linux.sh)",
+            program.display(),
             output.status
         ),
-        Err(error) => panic!("{FFPROBE} not found on PATH ({error}); install FFmpeg 8"),
+        Err(error) => panic!(
+            "{} not found ({error}); install FFmpeg 8",
+            program.display()
+        ),
     }
 }
 
 /// Runs `ffmpeg` with `args` and optional stdin bytes; panics on non-zero exit with stderr.
 pub fn run_ffmpeg(args: &[&str], stdin_bytes: Option<&[u8]>) -> Vec<u8> {
-    let mut command = Command::new(FFMPEG);
+    let program = ffmpeg_bin();
+    let mut command = tool_command(&program);
     command
         .args(args)
         .stdout(Stdio::piped())
@@ -671,7 +788,7 @@ pub fn run_ffmpeg(args: &[&str], stdin_bytes: Option<&[u8]>) -> Vec<u8> {
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => panic!("failed to spawn {FFMPEG}: {error}"),
+        Err(error) => panic!("failed to spawn {}: {error}", program.display()),
     };
     if let Some(bytes) = stdin_bytes {
         let Some(mut stdin) = child.stdin.take() else {
@@ -698,7 +815,8 @@ pub fn run_ffmpeg(args: &[&str], stdin_bytes: Option<&[u8]>) -> Vec<u8> {
 
 /// Probes the first video stream with `ffprobe`; returns an error string on any failure.
 pub fn probe_video(path: &Path) -> Result<BTreeMap<String, String>, String> {
-    let output = Command::new(FFPROBE)
+    let program = ffprobe_bin();
+    let output = tool_command(&program)
         .args([
             "-v",
             "error",
@@ -712,10 +830,11 @@ pub fn probe_video(path: &Path) -> Result<BTreeMap<String, String>, String> {
         ])
         .arg(path)
         .output()
-        .map_err(|error| format!("failed to run {FFPROBE}: {error}"))?;
+        .map_err(|error| format!("failed to run {}: {error}", program.display()))?;
     if !output.status.success() {
         return Err(format!(
-            "{FFPROBE} exited with {}: {}",
+            "{} exited with {}: {}",
+            program.display(),
             output.status,
             String::from_utf8_lossy(&output.stderr)
         ));

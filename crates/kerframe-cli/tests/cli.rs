@@ -56,15 +56,139 @@ impl Drop for TempDir {
     }
 }
 
+fn configured_tool(env_var: &str) -> Option<PathBuf> {
+    let configured = std::env::var_os(env_var)?;
+    let path = PathBuf::from(configured);
+    path.is_file().then_some(path)
+}
+
+fn resolve_tool(tool: &str) -> PathBuf {
+    let name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+    let mut prefixes = Vec::new();
+    if let Some(prefix) = std::env::var_os("FFMPEG8_PREFIX")
+        && !prefix.is_empty()
+    {
+        prefixes.push(PathBuf::from(prefix));
+    }
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        prefixes.push(
+            PathBuf::from(local_app_data)
+                .join("kerframe")
+                .join("ffmpeg8"),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        prefixes.push(home.join(".local/share/kerframe/ffmpeg8"));
+        prefixes.push(home.join("ffmpeg8"));
+    }
+    prefixes.push(PathBuf::from("/opt/ffmpeg8"));
+    prefixes.push(PathBuf::from("/opt/homebrew/opt/ffmpeg@8"));
+    prefixes.push(PathBuf::from("/usr/local/opt/ffmpeg@8"));
+    for prefix in prefixes {
+        let candidate = prefix.join("bin").join(&name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path_var) {
+            let candidate = directory.join(&name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn ffmpeg_bin() -> PathBuf {
+    configured_tool("KERFRAME_FFMPEG").unwrap_or_else(|| resolve_tool("ffmpeg"))
+}
+
+fn ffprobe_bin() -> PathBuf {
+    if let Some(path) = configured_tool("KERFRAME_FFPROBE") {
+        return path;
+    }
+    let ffmpeg = ffmpeg_bin();
+    if let Some(parent) = ffmpeg.parent() {
+        let sibling = parent.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    resolve_tool("ffprobe")
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_library_path(command: &mut Command, program: &Path) {
+    let Some(bin_dir) = program.parent() else {
+        return;
+    };
+    if bin_dir.file_name() != Some(std::ffi::OsStr::new("bin")) {
+        return;
+    }
+    let Some(prefix) = bin_dir.parent() else {
+        return;
+    };
+    if prefix.as_os_str().is_empty() {
+        return;
+    }
+    let lib_dir = prefix.join("lib");
+    if !lib_dir.is_dir()
+        || lib_dir.as_path() == Path::new("/usr/lib")
+        || lib_dir.as_path() == Path::new("/usr/lib64")
+        || lib_dir.as_path() == Path::new("/usr/local/lib")
+    {
+        return;
+    }
+    let mut entries = vec![lib_dir];
+    if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH")
+        && !existing.is_empty()
+    {
+        entries.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(entries) {
+        command.env("LD_LIBRARY_PATH", joined);
+    }
+}
+
+fn tool_command(program: &Path) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        let mut command = Command::new(program);
+        apply_linux_library_path(&mut command, program);
+        command
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Command::new(program)
+    }
+}
+
+fn ffmpeg_command() -> Command {
+    tool_command(&ffmpeg_bin())
+}
+
+fn ffprobe_command() -> Command {
+    tool_command(&ffprobe_bin())
+}
+
 fn require_tool(tool: &str) -> TestResult {
-    let status = Command::new(tool)
+    let program = match tool {
+        "ffmpeg" => ffmpeg_bin(),
+        "ffprobe" => ffprobe_bin(),
+        other => PathBuf::from(other),
+    };
+    let status = tool_command(&program)
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
     match status {
         Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("{tool} -version exited with {status}").into()),
+        Ok(status) => Err(format!("{} -version exited with {status}", program.display()).into()),
         Err(error) => Err(format!("{tool} is required for CLI tests: {error}").into()),
     }
 }
@@ -90,7 +214,7 @@ fn write_solid_png(path: &Path, width: u32, height: u32, rgba: [u8; 4]) -> TestR
     }
     let size = format!("{width}x{height}");
     let path_string = path.to_string_lossy().into_owned();
-    let mut child = Command::new("ffmpeg")
+    let mut child = ffmpeg_command()
         .args([
             "-y",
             "-v",
@@ -255,7 +379,7 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
     let bg_path = dir.path().join("bg.mkv");
     let bg_path_string = bg_path.to_string_lossy().into_owned();
     run_checked(
-        Command::new("ffmpeg").args([
+        ffmpeg_command().args([
             "-y",
             "-v",
             "error",
@@ -392,7 +516,7 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
         return Err(format!("expected 30 fps export, got {:?}", exported.metadata.fps).into());
     }
     let count_stdout = run_checked(
-        Command::new("ffprobe").args([
+        ffprobe_command().args([
             "-v",
             "error",
             "-count_frames",
@@ -414,7 +538,7 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
         return Err(format!("expected 15 frames, ffprobe reported {frames:?}").into());
     }
 
-    let frame = Command::new("ffmpeg")
+    let frame = ffmpeg_command()
         .args([
             "-v",
             "error",

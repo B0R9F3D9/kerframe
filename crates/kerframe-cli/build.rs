@@ -1,5 +1,4 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
+include!("../../scripts/ffmpeg8_rpath.rs");
 
 fn main() {
     println!("cargo:rerun-if-env-changed=KERFRAME_GIT_COMMIT");
@@ -19,18 +18,19 @@ fn main() {
         .or_else(git_commit)
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=KERFRAME_GIT_COMMIT={commit}");
+    emit_ffmpeg_rpath(true);
 }
 
-fn repository_root() -> Option<PathBuf> {
-    let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
+fn repository_root() -> Option<std::path::PathBuf> {
+    let manifest_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
     Some(manifest_dir.join("../.."))
 }
 
 fn git_commit() -> Option<String> {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")?;
-    let output = Command::new("git")
+    let output = std::process::Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
-        .current_dir(Path::new(&manifest_dir))
+        .current_dir(std::path::Path::new(&manifest_dir))
         .output()
         .ok()?;
     if !output.status.success() {

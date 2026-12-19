@@ -1,12 +1,17 @@
 .DEFAULT_GOAL := help
 SHELL := /bin/sh
 
-# rsmpeg 0.18 targets FFmpeg 8.x. On Apple Silicon, Homebrew keeps ffmpeg@8 keg-only;
-# use it automatically when present so FFmpeg CLI and linked libraries come from one install.
-FFMPEG8_PREFIX ?= $(shell if [ -d /opt/homebrew/opt/ffmpeg@8 ]; then printf '%s' /opt/homebrew/opt/ffmpeg@8; fi)
+# rsmpeg 0.18 targets FFmpeg 8.x. Use a local FFmpeg 8 install automatically when
+# present (Linux setup script, /opt/ffmpeg8, or keg-only Homebrew ffmpeg@8) so the
+# CLI and linked libraries come from one install instead of a system FFmpeg 9+.
+FFMPEG8_PREFIX ?= $(shell for d in "$$HOME/.local/share/kerframe/ffmpeg8" "$$HOME/ffmpeg8" /opt/ffmpeg8 /opt/homebrew/opt/ffmpeg@8 /usr/local/opt/ffmpeg@8; do if [ -f "$$d/lib/pkgconfig/libavcodec.pc" ]; then printf '%s' "$$d"; break; fi; done)
+UNAME_S := $(shell uname -s)
 ifneq ($(strip $(FFMPEG8_PREFIX)),)
 export PKG_CONFIG_PATH := $(FFMPEG8_PREFIX)/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
 export PATH := $(FFMPEG8_PREFIX)/bin:$(PATH)
+ifeq ($(UNAME_S),Linux)
+export LD_LIBRARY_PATH := $(FFMPEG8_PREFIX)/lib$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
+endif
 endif
 
 .PHONY: help verify verify-full fmt fmt-check check-ffmpeg lint lint-default lint-release test test-fast test-release \

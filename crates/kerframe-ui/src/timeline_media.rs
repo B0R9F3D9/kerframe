@@ -1798,11 +1798,91 @@ mod tests {
                 return path;
             }
         }
-        let pinned = PathBuf::from("/opt/homebrew/opt/ffmpeg@8/bin/ffmpeg");
-        if pinned.is_file() {
-            return pinned;
+        let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+        let mut prefixes = Vec::new();
+        if let Some(prefix) = std::env::var_os("FFMPEG8_PREFIX")
+            && !prefix.is_empty()
+        {
+            prefixes.push(PathBuf::from(prefix));
         }
-        PathBuf::from("ffmpeg")
+        #[cfg(windows)]
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            prefixes.push(
+                PathBuf::from(local_app_data)
+                    .join("kerframe")
+                    .join("ffmpeg8"),
+            );
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            prefixes.push(home.join(".local/share/kerframe/ffmpeg8"));
+            prefixes.push(home.join("ffmpeg8"));
+        }
+        prefixes.push(PathBuf::from("/opt/ffmpeg8"));
+        prefixes.push(PathBuf::from("/opt/homebrew/opt/ffmpeg@8"));
+        prefixes.push(PathBuf::from("/usr/local/opt/ffmpeg@8"));
+        for prefix in prefixes {
+            let candidate = prefix.join("bin").join(&name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for directory in std::env::split_paths(&path_var) {
+                let candidate = directory.join(&name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        PathBuf::from(name)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_linux_library_path(command: &mut Command, program: &Path) {
+        let Some(bin_dir) = program.parent() else {
+            return;
+        };
+        if bin_dir.file_name() != Some(std::ffi::OsStr::new("bin")) {
+            return;
+        }
+        let Some(prefix) = bin_dir.parent() else {
+            return;
+        };
+        if prefix.as_os_str().is_empty() {
+            return;
+        }
+        let lib_dir = prefix.join("lib");
+        if !lib_dir.is_dir()
+            || lib_dir.as_path() == Path::new("/usr/lib")
+            || lib_dir.as_path() == Path::new("/usr/lib64")
+            || lib_dir.as_path() == Path::new("/usr/local/lib")
+        {
+            return;
+        }
+        let mut entries = vec![lib_dir];
+        if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH")
+            && !existing.is_empty()
+        {
+            entries.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(entries) {
+            command.env("LD_LIBRARY_PATH", joined);
+        }
+    }
+
+    fn ffmpeg_command() -> Command {
+        let program = ffmpeg_bin();
+        #[cfg(target_os = "linux")]
+        {
+            let mut command = Command::new(&program);
+            apply_linux_library_path(&mut command, &program);
+            command
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Command::new(&program)
+        }
     }
 
     fn make_video_fixture(dir: &Path) -> Option<PathBuf> {
@@ -1813,7 +1893,7 @@ mod tests {
             &["-c:v", "h264_videotoolbox", "-b:v", "2M"],
         ];
         for candidate in candidates {
-            let mut command = Command::new(ffmpeg_bin());
+            let mut command = ffmpeg_command();
             command
                 .args(["-hide_banner", "-loglevel", "error", "-y"])
                 .args([

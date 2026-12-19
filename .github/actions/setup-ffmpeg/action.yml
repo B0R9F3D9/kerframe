@@ -2,12 +2,6 @@ name: Setup FFmpeg 8 (cached)
 description: Installs and caches FFmpeg 8.0 shared libraries per OS
 
 inputs:
-  linux-archive:
-    default: "ffmpeg-n8.0.1-66-g27b8d1a017-linux64-lgpl-shared-8.0.tar.xz"
-  linux-url:
-    default: "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-02-28-12-59/ffmpeg-n8.0.1-66-g27b8d1a017-linux64-lgpl-shared-8.0.tar.xz"
-  linux-sha256:
-    default: "af6f0dda128d9e8e798f7f3375da3ff5949f3024d0b7cad55145091530482779"
   windows-version:
     default: "8.0"
 
@@ -21,22 +15,13 @@ runs:
       uses: actions/cache@v4
       with:
         path: ~/ffmpeg8
-        key: ffmpeg8-linux-${{ inputs.linux-archive }}-${{ inputs.linux-sha256 }}
+        key: ffmpeg8-linux-${{ hashFiles('scripts/setup-ffmpeg-linux.sh') }}
 
-    - name: Download & verify FFmpeg 8 (Linux)
+    - name: Install FFmpeg 8 (Linux)
       if: runner.os == 'Linux' && steps.cache-ffmpeg-linux.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        set -euo pipefail
-        FFMPEG_DIR="$HOME/ffmpeg8"
-        mkdir -p "$FFMPEG_DIR"
-        curl -fsSL --retry 3 "${{ inputs.linux-url }}" -o "/tmp/ffmpeg8.tar.xz"
-        echo "${{ inputs.linux-sha256 }}  /tmp/ffmpeg8.tar.xz" | sha256sum -c -
-        tar -xJf "/tmp/ffmpeg8.tar.xz" --strip-components=1 -C "$FFMPEG_DIR"
-        rm -f "/tmp/ffmpeg8.tar.xz"
-        if [ -d "$FFMPEG_DIR/lib/pkgconfig" ]; then
-          sed -i "s|^prefix=.*|prefix=$FFMPEG_DIR|" "$FFMPEG_DIR"/lib/pkgconfig/*.pc
-        fi
+        FFMPEG8_PREFIX="$HOME/ffmpeg8" ./scripts/setup-ffmpeg-linux.sh
 
     - name: Export FFmpeg 8 env (Linux)
       if: runner.os == 'Linux'
@@ -44,8 +29,9 @@ runs:
       run: |
         FFMPEG_DIR="$HOME/ffmpeg8"
         echo "$FFMPEG_DIR/bin" >> "$GITHUB_PATH"
+        echo "FFMPEG8_PREFIX=$FFMPEG_DIR" >> "$GITHUB_ENV"
         echo "PKG_CONFIG_PATH=$FFMPEG_DIR/lib/pkgconfig" >> "$GITHUB_ENV"
-        echo "LD_LIBRARY_PATH=$FFMPEG_DIR/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+        echo "LD_LIBRARY_PATH=$FFMPEG_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
     # --- Windows ---
     - name: Cache FFmpeg 8 (Windows)

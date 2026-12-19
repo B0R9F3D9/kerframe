@@ -43,10 +43,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-ffmpeg-win.ps1
 cargo test --workspace
 ```
 
-**Linux:** установите FFmpeg 8.x и dev-пакеты через пакетный менеджер/сборку из исходников (нужны `pkg-config` и заголовки FFmpeg 8.x), затем:
+**Linux x64:** скрипт ставит pinned LGPL shared FFmpeg 8.0 в `~/.local/share/kerframe/ffmpeg8` (переопределяется `FFMPEG8_PREFIX`), не трогая системный FFmpeg 9.x; нужны `pkg-config` и `libclang`/`clang` (`libclang-dev`):
 ```bash
-cargo test --workspace
+./scripts/setup-ffmpeg-linux.sh
+cargo clean -p rusty_ffmpeg -p rsmpeg   # перегенерировать bindgen под заголовки FFmpeg 8
+make check-ffmpeg
+cargo test --workspace                  # rpath и тестовые хелперы находят локальный FFmpeg 8; или make test
 ```
+Системный FFmpeg 8.x с dev-заголовками тоже подходит: `scripts/pkg-config-ffmpeg8.sh` и `Makefile` автоматически предпочитают `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8` и Homebrew `ffmpeg@8`. При установке в нестандартный путь экспортируйте `FFMPEG8_PREFIX`. В Linux-сборке dev-профиля прописывается `rpath` на `libdir` FFmpeg 8; для релизной упаковки с `KERFRAME_RELEASE_BUILD=1` используется `$ORIGIN/lib`.
 
 **CLI уже сегодня:**
 ```bash

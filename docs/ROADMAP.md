@@ -21,7 +21,7 @@
 
 ### Задачи
 
-- [x] **1.1.** Cargo Workspace и сборка `rsmpeg` (FFmpeg 8.x, dynamic linking) под Windows/Linux/macOS; `scripts/setup-ffmpeg-win.ps1`; контракт — `ARCHITECTURE.md` 5.2.
+- [x] **1.1.** Cargo Workspace и сборка `rsmpeg` (FFmpeg 8.x, dynamic linking) под Windows/Linux/macOS; `scripts/setup-ffmpeg-linux.sh`, `scripts/setup-ffmpeg-win.ps1`; контракт — `ARCHITECTURE.md` 5.2.
 - [x] **1.2.** `kerframe-core`: `Project`, `Timeline`, `Clip`, `Animated<T>`, `Transaction`, `Undo/Redo`, `.kerframe.json` и unit-тесты (`CORE_SCHEMA.md` 1–6).
 - [x] **1.3.** `kerframe-media`: probe, `rsmpeg`-декодер (CPU + HW fallback), аудио-декод в `f32` PCM, LRU-кэш, фоновый `.peaks`.
 - [x] **1.4.** `kerframe-render`: headless `wgpu`-композитор, WGSL-конвертация NV12→RGBA16F, Layer Uber-Shader (transform/crop/alpha), общие DTO в `kerframe-core`.
