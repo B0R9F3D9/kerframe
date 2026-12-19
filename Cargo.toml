@@ -179,3 +179,4 @@ strip = "symbols"
 
 [patch.crates-io]
 iced_wgpu = { path = "vendor/iced_wgpu" }
+iced_graphics = { path = "vendor/iced_graphics" }
