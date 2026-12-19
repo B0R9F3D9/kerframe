@@ -42,9 +42,13 @@ fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_main_encode(in: VsOutput) -> @location(0) vec4<f32> {
     let sample = textureSample(atlas_texture, atlas_sampler, in.uv);
-    let c = sample.rgb;
+    let c = clamp(sample.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     let low = 12.92 * c;
-    let high = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055;
+    let high = fma(
+        exp2(log2(max(c, vec3<f32>(0.0031308))) * vec3<f32>(1.0 / 2.4)),
+        vec3<f32>(1.055),
+        vec3<f32>(-0.055),
+    );
     let encoded = select(high, low, c <= vec3<f32>(0.0031308));
     return vec4<f32>(encoded * sample.a, sample.a);
 }

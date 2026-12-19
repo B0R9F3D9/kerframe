@@ -1783,4 +1783,179 @@ mod tests {
             timeout: None,
         });
     }
+    fn render_filmstrip_pixel(
+        gpu: &kerframe_render::GpuContext,
+        tile_pixel: [u8; 4],
+        target_format: wgpu::TextureFormat,
+    ) -> Result<[u8; 4], Box<dyn std::error::Error>> {
+        use super::{ATLAS_SIZE, FilmstripInstance, FilmstripPipeline};
+        use iced::Size;
+        use iced::widget::shader::{Pipeline, Primitive, Viewport};
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let tile = std::sync::Arc::from(
+            tile_pixel
+                .iter()
+                .copied()
+                .cycle()
+                .take(ATLAS_TILE_BYTES)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let atlas = FilmstripAtlas::new(1, vec![FilmstripTileUpdate::new(0, 0, 1, tile)]);
+        let primitive = FilmstripPrimitive::new(
+            vec![FilmstripInstance::new(
+                -1.0,
+                1.0,
+                1.0,
+                -1.0,
+                [
+                    0.0,
+                    0.0,
+                    ATLAS_TILE_WIDTH as f32 / ATLAS_SIZE as f32,
+                    ATLAS_TILE_HEIGHT as f32 / ATLAS_SIZE as f32,
+                ],
+            )],
+            Some(atlas),
+        );
+        let mut pipeline = FilmstripPipeline::new(device, queue, target_format);
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        let viewport = Viewport::with_physical_size(Size::new(1, 1), 1.0);
+        primitive.prepare(&mut pipeline, device, queue, &bounds, &viewport);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kerframe-filmstrip-encode-target"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kerframe-filmstrip-encode-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kerframe-filmstrip-encode-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            assert!(primitive.draw(&pipeline, &mut pass));
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kerframe-filmstrip-encode-readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = queue.submit(Some(encoder.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(10)),
+        })?;
+        rx.recv_timeout(std::time::Duration::from_secs(10))??;
+        let mapped = buffer.slice(..).get_mapped_range();
+        let pixel = [mapped[0], mapped[1], mapped[2], mapped[3]];
+        drop(mapped);
+        buffer.unmap();
+        Ok(pixel)
+    }
+
+    #[test]
+    fn filmstrip_encode_guards_zero_and_encodes_low_and_midtones_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_render::color::{linear_to_srgb, srgb_to_linear};
+        let Ok(gpu) = kerframe_render::GpuContext::new() else {
+            return Ok(());
+        };
+        for format in [
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ] {
+            // c == 0.0 must take the linear branch without NaN from pow/log2.
+            let black = render_filmstrip_pixel(&gpu, [0, 0, 0, 255], format)?;
+            assert_eq!(
+                black,
+                [0, 0, 0, 255],
+                "{format:?}: black filmstrip pixel must stay zero without NaN"
+            );
+            let transparent = render_filmstrip_pixel(&gpu, [0, 0, 0, 0], format)?;
+            assert_eq!(
+                transparent,
+                [0, 0, 0, 0],
+                "{format:?}: transparent black filmstrip pixel must stay zero"
+            );
+
+            // Values below the 0.0031308 linear threshold use the linear branch; midtones use
+            // the safe exp2/log2 form. Partial alpha exercises the premultiplied output.
+            for source in [[1_u8, 1, 1, 128], [128, 128, 128, 128]] {
+                let pixel = render_filmstrip_pixel(&gpu, source, format)?;
+                if source[0] >= 128 {
+                    assert!(
+                        pixel[0] > 0,
+                        "{format:?}: midpoint must encode to a non-zero channel: {pixel:?}"
+                    );
+                }
+                let sample_linear = srgb_to_linear(f32::from(source[0]) / 255.0);
+                let alpha = f32::from(source[3]) / 255.0;
+                let expected_channel = if format.is_srgb() {
+                    linear_to_srgb(sample_linear * alpha)
+                } else {
+                    linear_to_srgb(sample_linear) * alpha
+                };
+                let expected = (expected_channel * 255.0).round() as u8;
+                assert!(
+                    pixel[0].abs_diff(expected) <= 1,
+                    "{format:?}: source={source:?} expected ~{expected}, got {pixel:?}"
+                );
+                assert_eq!(pixel[3], source[3]);
+                assert_eq!(pixel[0], pixel[1]);
+                assert_eq!(pixel[1], pixel[2]);
+            }
+        }
+        Ok(())
+    }
 }
