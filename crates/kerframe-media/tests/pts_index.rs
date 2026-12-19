@@ -6,10 +6,9 @@ mod common;
 
 use std::fs::OpenOptions;
 use std::path::Path;
-use std::process::Command;
 use std::sync::OnceLock;
 
-use common::{TestDir, ffmpeg_bin, path_str, run_ffmpeg, strs};
+use common::{TestDir, ffprobe_command, path_str, run_ffmpeg, strs};
 use kerframe_core::{AssetId, TimeUs, TrackId, seconds_to_us};
 use kerframe_media::{
     FrameOffsets, FrameProvider, FramePtsIndex, FrameRequest, MediaEngine, PtsIndexSource,
@@ -18,39 +17,6 @@ use kerframe_media::{
 use serde::Deserialize;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-fn ffprobe_bin() -> std::path::PathBuf {
-    if let Some(configured) = std::env::var_os("KERFRAME_FFPROBE") {
-        let path = std::path::PathBuf::from(configured);
-        if path.is_file() {
-            return path;
-        }
-    }
-    let name = format!("ffprobe{}", std::env::consts::EXE_SUFFIX);
-    if let Some(parent) = ffmpeg_bin().parent() {
-        let sibling = parent.join(&name);
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for directory in std::env::split_paths(&path_var) {
-            let candidate = directory.join(&name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    let pinned = std::path::PathBuf::from(format!(
-        "/opt/homebrew/opt/ffmpeg@8/bin/ffprobe{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    if pinned.is_file() {
-        pinned
-    } else {
-        std::path::PathBuf::from(name)
-    }
-}
 
 #[derive(Deserialize)]
 struct ProbeFrames {
@@ -98,7 +64,7 @@ fn encoder_args() -> TestResult<Vec<String>> {
 }
 
 fn oracle(path: &Path) -> TestResult<(Vec<TimeUs>, Vec<usize>)> {
-    let output = Command::new(ffprobe_bin())
+    let output = ffprobe_command()
         .args([
             "-v",
             "error",
@@ -134,7 +100,7 @@ fn oracle(path: &Path) -> TestResult<(Vec<TimeUs>, Vec<usize>)> {
 }
 
 fn ffprobe_start_us(path: &Path) -> TestResult<TimeUs> {
-    let output = Command::new(ffprobe_bin())
+    let output = ffprobe_command()
         .args([
             "-v",
             "error",

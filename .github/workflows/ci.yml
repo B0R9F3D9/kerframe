@@ -90,7 +90,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libclang-dev clang lld libasound2-dev \
+            pkg-config libclang-dev clang lld libasound2-dev \
             libvulkan1 mesa-vulkan-drivers
 
       # Set up FFmpeg before rust-cache so env vars and header mtimes do not invalidate rsmpeg.

@@ -2,6 +2,10 @@
 //! FFmpeg 8 CLI, `ffprobe` metadata import, rsmpeg decoding (video, PNG alpha, PNG sequence),
 //! LRU frame cache behavior, audio chunk decoding, `.peaks` cache and background generation,
 //! encoder autodetect and corrupt/missing-media error paths.
+#[expect(
+    dead_code,
+    reason = "shared test fixture helpers are used by sibling integration tests"
+)]
 mod common;
 mod common_extra;
 

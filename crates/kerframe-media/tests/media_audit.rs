@@ -8,10 +8,9 @@ mod common;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
-use common::{TestDir, ffmpeg_bin, first_rgba, path_str, run_ffmpeg, strs};
+use common::{TestDir, ffmpeg_command, ffprobe_command, first_rgba, path_str, run_ffmpeg, strs};
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetStatus, ColorMatrix, ColorMetadata, ColorRange, PixelFormat,
 };
@@ -99,41 +98,8 @@ fn h264_choice() -> Result<H264Choice, Box<dyn Error>> {
         .map_err(|message| std::io::Error::other(message.as_str()).into())
 }
 
-fn ffprobe_bin() -> PathBuf {
-    if let Some(configured) = std::env::var_os("KERFRAME_FFPROBE") {
-        let path = PathBuf::from(configured);
-        if path.is_file() {
-            return path;
-        }
-    }
-    let ffmpeg = ffmpeg_bin();
-    if let Some(parent) = ffmpeg.parent() {
-        let sibling = parent.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for directory in std::env::split_paths(&path_var) {
-            let candidate = directory.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    let pinned = PathBuf::from(format!(
-        "/opt/homebrew/opt/ffmpeg@8/bin/ffprobe{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    if pinned.is_file() {
-        pinned
-    } else {
-        PathBuf::from(format!("ffprobe{}", std::env::consts::EXE_SUFFIX))
-    }
-}
-
 fn run_ffprobe_json(path: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
-    let output = Command::new(ffprobe_bin())
+    let output = ffprobe_command()
         .args([
             "-v",
             "error",
@@ -156,7 +122,7 @@ fn run_ffprobe_json(path: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
 }
 
 fn run_ffmpeg_stdout<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<Vec<u8>, Box<dyn Error>> {
-    let output = Command::new(ffmpeg_bin())
+    let output = ffmpeg_command()
         .args(["-hide_banner", "-loglevel", "error"])
         .args(args)
         .output()?;

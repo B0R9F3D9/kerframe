@@ -1,6 +1,6 @@
 //! Real-media regression tests for strict I-frame filmstrip thumbnails, `.tpack` L3 cache,
 //! Thumbnails quota/corruption handling and `.peaks` i16 mip-level selection.
-#![expect(
+#[expect(
     dead_code,
     reason = "shared test fixture helpers are used by sibling integration tests"
 )]
