@@ -200,7 +200,7 @@ impl Drop for ErrorScopeGuard<'_> {
 /// created on that device (including clones and direct headless calls).
 struct DeviceValidation {
     device: wgpu::Device,
-    identity: Option<usize>,
+    identity: usize,
     lock: ValidationScopeLock,
 }
 
@@ -241,15 +241,12 @@ struct DeviceValidationEntry {
 
 static DEVICE_VALIDATIONS: OnceLock<Mutex<Vec<DeviceValidationEntry>>> = OnceLock::new();
 
-fn device_validation_for(device: &wgpu::Device) -> Arc<DeviceValidation> {
-    let identity = hal_device_address(device);
-    let Some(identity) = identity else {
-        return Arc::new(DeviceValidation {
-            device: device.clone(),
-            identity: None,
-            lock: ValidationScopeLock::new(),
-        });
-    };
+fn device_validation_for(device: &wgpu::Device) -> Result<Arc<DeviceValidation>, RenderError> {
+    let identity = hal_device_address(device).ok_or_else(|| {
+        RenderError::InvalidConfig(
+            "wgpu device has no native HAL identity; unsupported backend".to_owned(),
+        )
+    })?;
     let registry = DEVICE_VALIDATIONS.get_or_init(|| Mutex::new(Vec::new()));
     let mut registry = registry
         .lock()
@@ -259,27 +256,24 @@ fn device_validation_for(device: &wgpu::Device) -> Arc<DeviceValidation> {
         if entry.identity == identity
             && let Some(existing) = entry.validation.upgrade()
         {
-            return existing;
+            return Ok(existing);
         }
     }
     let validation = Arc::new(DeviceValidation {
         device: device.clone(),
-        identity: Some(identity),
+        identity,
         lock: ValidationScopeLock::new(),
     });
     registry.push(DeviceValidationEntry {
         identity,
         validation: Arc::downgrade(&validation),
     });
-    validation
+    Ok(validation)
 }
 
 impl DeviceValidation {
     fn is_same_device(&self, device: &wgpu::Device) -> bool {
-        match self.identity {
-            Some(identity) => hal_device_address(device) == Some(identity),
-            None => self.device == *device,
-        }
+        hal_device_address(device) == Some(self.identity)
     }
 
     fn with_scope<T>(
@@ -316,7 +310,7 @@ pub(crate) fn with_device_validation_scope<T>(
     device: &wgpu::Device,
     f: impl FnOnce(&wgpu::Device) -> Result<T, RenderError>,
 ) -> Result<T, RenderError> {
-    device_validation_for(device).with_scope("kerframe-render", f)
+    device_validation_for(device)?.with_scope("kerframe-render", f)
 }
 
 /// Lazily built GPU object cached on first use; validation failures are cached and returned as
@@ -624,8 +618,9 @@ impl GpuResources {
     ///
     /// WGSL modules and pipelines compile on first use; validation errors from that deferred
     /// compilation surface as [`RenderError::Validation`] from the requesting render call.
-    pub fn new(device: &wgpu::Device) -> Self {
-        let validation = device_validation_for(device);
+    /// Devices without a native `wgpu` HAL identity fail closed with [`RenderError::InvalidConfig`].
+    pub fn new(device: &wgpu::Device) -> Result<Self, RenderError> {
+        let validation = device_validation_for(device)?;
         let device = &validation.device;
         // --- Input convert layouts ---
         let input_yuv8_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -728,7 +723,7 @@ impl GpuResources {
             wgpu::TextureUsages::TEXTURE_BINDING,
         );
 
-        Self {
+        Ok(Self {
             validation,
             input_yuv8_layout,
             input_yuv8_shader: Lazy::new(),
@@ -762,7 +757,7 @@ impl GpuResources {
             linear_sampler,
             dummy_r8_view,
             dummy_rgba16_view,
-        }
+        })
     }
 
     fn lazy_shader<'a>(
@@ -1635,6 +1630,11 @@ pub(crate) fn p010_params(
 mod tests {
     use super::*;
 
+    fn validation_for_test(device: &wgpu::Device) -> Arc<DeviceValidation> {
+        device_validation_for(device)
+            .unwrap_or_else(|error| panic!("native validation scope required: {error}"))
+    }
+
     #[test]
     fn all_shaders_parse_with_naga() {
         for (name, source) in [
@@ -1776,8 +1776,8 @@ mod tests {
             return;
         };
         let cloned_device = device.device.clone();
-        let first = device_validation_for(&device.device);
-        let second = device_validation_for(&cloned_device);
+        let first = validation_for_test(&device.device);
+        let second = validation_for_test(&cloned_device);
         assert!(
             Arc::ptr_eq(&first, &second),
             "device clones must share one validation lock"
@@ -1789,7 +1789,7 @@ mod tests {
             weak.upgrade().is_none(),
             "registry must not keep the validation object alive"
         );
-        assert!(device_validation_for(&device.device).lock.waiters() == 0);
+        assert!(validation_for_test(&device.device).lock.waiters() == 0);
     }
 
     #[test]
@@ -1800,12 +1800,146 @@ mod tests {
         ) else {
             return;
         };
-        let first = device_validation_for(&first_device.device);
-        let second = device_validation_for(&second_device.device);
+        let first = validation_for_test(&first_device.device);
+        let second = validation_for_test(&second_device.device);
         assert!(
             !Arc::ptr_eq(&first, &second),
             "separate native devices with colliding per-instance DeviceIds must not share a lock"
         );
+    }
+
+    #[test]
+    fn headless_backend_validates_every_lazy_pipeline_slot() {
+        use std::collections::BTreeSet;
+
+        let device = crate::RenderDevice::new_headless()
+            .unwrap_or_else(|error| panic!("headless wgpu backend is required: {error}"));
+        let gpu = with_device_validation_scope(&device.device, GpuResources::new)
+            .expect("GpuResources helper creation must validate on the real backend");
+
+        for kind in 0..4 {
+            gpu.input_yuv8_pipeline(kind)
+                .unwrap_or_else(|error| panic!("YUV8 input pipeline kind {kind} failed: {error}"));
+        }
+        gpu.input_p010_unorm_pipeline()
+            .expect("P010 UNORM input pipeline must compile");
+        gpu.input_p010_u32_pipeline()
+            .expect("P010 U32 input pipeline must compile");
+        for order in 0..4 {
+            gpu.input_rgba_pipeline(order).unwrap_or_else(|error| {
+                panic!("RGBA input pipeline order {order} failed: {error}")
+            });
+        }
+
+        let mut layer_slots = BTreeSet::new();
+        let variants = [
+            LayerVariant::Fast,
+            LayerVariant::Standard,
+            LayerVariant::Placeholder,
+        ];
+        for variant in variants {
+            let slot = layer_pipeline_slot(true, BlendMode::Normal, false, variant);
+            gpu.layer_pipeline(variant, true, BlendMode::Normal, false)
+                .unwrap_or_else(|error| panic!("layer first_layer {variant:?} failed: {error}"));
+            assert!(layer_slots.insert(slot));
+            for (mode, backdrop_opaque) in [
+                (BlendMode::Normal, false),
+                (BlendMode::Add, false),
+                (BlendMode::Screen, false),
+                (BlendMode::Multiply, true),
+                (BlendMode::Multiply, false),
+            ] {
+                let slot = layer_pipeline_slot(false, mode, backdrop_opaque, variant);
+                gpu.layer_pipeline(variant, false, mode, backdrop_opaque)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "layer {variant:?} {mode:?} opaque={backdrop_opaque} failed: {error}"
+                        )
+                    });
+                assert!(layer_slots.insert(slot));
+                if variant == LayerVariant::Placeholder
+                    && mode == BlendMode::Multiply
+                    && !backdrop_opaque
+                {
+                    assert_eq!(slot, LAYER_PIPELINE_SLOTS - 1);
+                }
+            }
+        }
+        assert_eq!(layer_slots.len(), LAYER_PIPELINE_SLOTS);
+
+        for format in [
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            let pipeline = gpu
+                .mipgen_pipeline(format)
+                .unwrap_or_else(|error| panic!("mipgen pipeline {format:?} failed: {error}"));
+            assert!(
+                pipeline.is_some(),
+                "mipgen pipeline {format:?} must compile"
+            );
+        }
+
+        for kind in [
+            OutputPipelineKind::Rgba8,
+            OutputPipelineKind::Nv12,
+            OutputPipelineKind::P010le,
+            OutputPipelineKind::Yuv420p,
+            OutputPipelineKind::Planar10,
+            OutputPipelineKind::Nv12Atomic,
+            OutputPipelineKind::P010leAtomic,
+            OutputPipelineKind::Yuv420pAtomic,
+            OutputPipelineKind::Planar10Atomic,
+        ] {
+            gpu.output_pipeline(kind)
+                .unwrap_or_else(|error| panic!("output pipeline {kind:?} failed: {error}"));
+        }
+
+        gpu.preview_output_pipeline()
+            .expect("preview output pipeline must compile");
+
+        let nv12 = gpu.output_surface_nv12();
+        if device.nv12_storage_supported {
+            assert!(
+                nv12.is_some(),
+                "NV12 storage output pipeline must compile when adapter reports support"
+            );
+        }
+        let p010 = gpu.output_surface_p010();
+        if device.p010_storage_supported {
+            assert!(
+                p010.is_some(),
+                "P010 storage output pipeline must compile when adapter reports support"
+            );
+        }
+    }
+
+    #[test]
+    fn destroyed_device_keeps_identity_and_does_not_alias_new_device() {
+        let first = crate::RenderDevice::new_headless().expect("first native device");
+        let identity = hal_device_address(&first.device).expect("native HAL identity");
+        let first_validation = validation_for_test(&first.device);
+        let cloned = first.device.clone();
+
+        first.begin_shutdown();
+        first.device.destroy();
+        assert_eq!(hal_device_address(&first.device), Some(identity));
+        assert_eq!(hal_device_address(&cloned), Some(identity));
+        assert!(Arc::ptr_eq(
+            &first_validation,
+            &validation_for_test(&cloned)
+        ));
+
+        let second = crate::RenderDevice::new_headless().expect("second native device");
+        let second_identity =
+            hal_device_address(&second.device).expect("second native HAL identity");
+        assert_ne!(
+            second_identity, identity,
+            "a new device must not reuse a destroyed device's HAL identity while a clone is alive"
+        );
+        let second_validation = validation_for_test(&second.device);
+        assert!(!Arc::ptr_eq(&first_validation, &second_validation));
     }
 
     #[test]
@@ -1817,7 +1951,7 @@ mod tests {
         let Ok(device) = crate::RenderDevice::new_headless() else {
             return;
         };
-        let validation = device_validation_for(&device.device);
+        let validation = validation_for_test(&device.device);
         let lazy = Arc::new(Lazy::<u32>::new());
         let builds = Arc::new(AtomicUsize::new(0));
 
@@ -1894,7 +2028,7 @@ mod tests {
         let Ok(device) = crate::RenderDevice::new_headless() else {
             return;
         };
-        let validation = device_validation_for(&device.device);
+        let validation = validation_for_test(&device.device);
 
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = validation.with_scope("panic-scope", |_| -> Result<(), RenderError> {
@@ -1933,7 +2067,7 @@ mod tests {
         let Ok(device) = crate::RenderDevice::new_headless() else {
             return;
         };
-        let validation = device_validation_for(&device.device);
+        let validation = validation_for_test(&device.device);
         let lazy = Lazy::<Option<u32>>::new();
         let builds = AtomicUsize::new(0);
 

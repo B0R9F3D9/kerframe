@@ -211,11 +211,12 @@ impl Compositor {
     /// Creates the compositor layouts and helper resources on `device`; WGSL modules and
     /// pipelines compile lazily on first use and cache validation failures.
     ///
-    /// Returns [`RenderError::Validation`] if helper resource creation raises a `wgpu`
+    /// Returns [`RenderError::InvalidConfig`] for unsupported devices without a native `wgpu`
+    /// HAL identity, and [`RenderError::Validation`] if helper resource creation raises a `wgpu`
     /// validation error (captured via an error scope instead of panicking); deferred pipeline
     /// compilation returns the same error from the render call that first requests the pipeline.
     pub fn new(device: &wgpu::Device) -> Result<Self, RenderError> {
-        let gpu = with_device_validation_scope(device, |device| Ok(GpuResources::new(device)))?;
+        let gpu = with_device_validation_scope(device, GpuResources::new)?;
         Ok(Self {
             gpu,
             layer_cache: Mutex::new(LayerFrameCache::default()),
@@ -1908,6 +1909,17 @@ mod tests {
         assert!(first.gpu.shares_validation_scope_with(&second.gpu));
     }
 
+    struct PanicProvider;
+
+    impl FrameProvider for PanicProvider {
+        fn frames(
+            &mut self,
+            _request: &kerframe_media::FrameRequest<'_>,
+        ) -> Result<kerframe_media::FrameSet, kerframe_media::MediaError> {
+            panic!("foreign device must be rejected before provider decoding");
+        }
+    }
+
     #[test]
     fn compositor_rejects_foreign_device() {
         let (Ok(device), Ok(other)) = (RenderDevice::new_headless(), RenderDevice::new_headless())
@@ -1923,5 +1935,41 @@ mod tests {
             ),
             "foreign devices must be rejected even when wgpu DeviceIds collide"
         );
+
+        let project = project_with_canvas(640, 360);
+        let mut provider = PanicProvider;
+        assert!(matches!(
+            compositor.render_rgba8(
+                &other.device,
+                &device.queue,
+                &project,
+                0,
+                &mut provider,
+                640,
+                360,
+            ),
+            Err(RenderError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            compositor.render_frame_rgba8(&other, &project, 0, &mut provider, None),
+            Err(RenderError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            compositor.benchmark_frame_stages(
+                &other.device,
+                &device.queue,
+                &project,
+                0,
+                &mut provider,
+                640,
+                360,
+                BenchOutputFormat::Rgba8,
+            ),
+            Err(RenderError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            compositor.render_nv12_surface_on(&other, &project, 0, &mut provider, 640, 360),
+            Err(RenderError::InvalidConfig(_))
+        ));
     }
 }

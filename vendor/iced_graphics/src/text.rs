@@ -319,16 +319,20 @@ pub fn system_fonts_loaded() -> bool {
     SYSTEM_FONTS.get().is_some()
 }
 
+fn install_system_fonts(once: &OnceLock<()>) {
+    let _ = once.get_or_init(|| {
+        let system_faces = system_font_faces();
+        let locale = system_locale().to_owned();
+        merge_system_fonts(&system_faces, &locale, || {});
+    });
+}
+
 /// Scans system fonts once per process on a temporary `fontdb::Database` and installs them into
 /// the global [`FontSystem`] while preserving IDs of every previously/concurrently loaded manual
 /// font. Concurrent callers wait for publication; a panic before publication leaves the one-time
 /// initialization unset so a later call can retry.
 pub fn load_system_fonts() {
-    let _ = SYSTEM_FONTS.get_or_init(|| {
-        let system_faces = system_font_faces();
-        let locale = system_locale().to_owned();
-        merge_system_fonts(&system_faces, &locale, || {});
-    });
+    install_system_fonts(&SYSTEM_FONTS);
 }
 
 /// A weak reference to a [`cosmic_text::Buffer`] that can be drawn.
@@ -586,7 +590,10 @@ mod tests {
         assert_eq!(normalize_locale("ja_JP.UTF-8"), "ja");
         assert_eq!(normalize_locale("ko_KR.UTF-8"), "ko");
         assert_eq!(normalize_locale("jam"), "jam");
+        assert_eq!(normalize_locale("jav"), "jav");
         assert_eq!(normalize_locale("kok"), "kok");
+        assert_eq!(normalize_locale("kok-IN"), "kok-IN");
+        assert_eq!(normalize_locale("C.UTF-8"), "en-US");
         assert_eq!(normalize_locale("zh"), "zh-CN");
         assert_eq!(normalize_locale("zh_Hans"), "zh-CN");
         assert_eq!(normalize_locale("zh-Hans-CN"), "zh-CN");
@@ -663,10 +670,11 @@ mod tests {
             crate::core::text::Difference::None
         );
 
+        let once = OnceLock::new();
+        assert!(once.get().is_none());
         let before = version();
-        assert!(!system_fonts_loaded());
-        load_system_fonts();
-        assert!(system_fonts_loaded());
+        install_system_fonts(&once);
+        assert!(once.get().is_some());
         let after = version();
         assert_ne!(
             after, before,
@@ -682,11 +690,11 @@ mod tests {
             "Plain::update reshapes unchanged widgets after system fonts load"
         );
 
-        load_system_fonts();
+        install_system_fonts(&once);
         assert_eq!(
             version(),
             after,
-            "system font scan is process-wide once and publishes once"
+            "repeated install through the same OnceLock must not publish again"
         );
         {
             let font_system = font_system()

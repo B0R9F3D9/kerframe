@@ -515,7 +515,7 @@ mod tests {
             Ok(gpu) => gpu,
             Err(error) => panic!("headless wgpu device unavailable: {error}"),
         };
-        let gpu_resources = GpuResources::new(&gpu.device);
+        let gpu_resources = GpuResources::new(&gpu.device).expect("gpu resources");
         let target = create_texture(
             &gpu.device,
             "kerframe-opacity-test-target",
