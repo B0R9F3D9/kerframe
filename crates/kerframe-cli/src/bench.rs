@@ -1,9 +1,9 @@
-//! Synthetic GPU compositor benchmark (`kerframe bench`): measures `decode`, `composite` and
-//! `output` stages at 1080p / 4K with p50 / p95 / p99 latencies and effective throughput FPS.
+//! Pipeline benchmark (`kerframe bench`): synthetic per-stage timings for `decode`, `upload`,
+//! `composite`, `output` and `encode` at 1080p / 4K, plus a real-file pipelined export mode.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,13 +11,16 @@ use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, BlendMode, CanvasSettings, Clip, ClipId,
-    ColorMetadata, ColorSpace, ExportPixelFormat, PixelFormat, Project, Rational, Track, TrackId,
-    TrackKind, Transform, Vec2, online_asset,
+    ColorMetadata, ColorSpace, EncoderInfo, EncoderKind, EncoderSelection, EncoderSpeed,
+    ExportConfig, ExportContainer, ExportPixelFormat, PixelFormat, Project, Rational, Track,
+    TrackId, TrackKind, Transform, Vec2, online_asset,
 };
 use kerframe_media::{
     EncodeInputFrame, FrameOffsets, FrameProvider, FrameRequest, FrameSet, MediaEncoder,
-    MediaError, Plane, VideoEncodeSpec, VideoFrame,
+    MediaEngine, MediaError, Plane, VideoEncodeSpec, VideoFrame, asset_from_probe,
+    probe_encoders_with_timeout, probe_file_isolated,
 };
+use kerframe_render::export::{ExportOptions, export_video_prefetched};
 use kerframe_render::{BenchOutputFormat, Compositor, RenderDevice};
 use serde::Serialize;
 
@@ -63,24 +66,55 @@ impl From<BenchFormatArg> for BenchOutputFormat {
     }
 }
 
+/// Hardware encoder speed profile used by the synthetic encode stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BenchEncoderSpeed {
+    Fast,
+    Quality,
+}
+
+impl From<BenchEncoderSpeed> for EncoderSpeed {
+    fn from(value: BenchEncoderSpeed) -> Self {
+        match value {
+            BenchEncoderSpeed::Fast => Self::Fast,
+            BenchEncoderSpeed::Quality => Self::Quality,
+        }
+    }
+}
+
 /// CLI arguments for `kerframe bench`.
 #[derive(Debug, Args)]
 pub struct BenchArgs {
     /// Preset resolution to benchmark (1080p, 4k, or both)
     #[arg(long, value_enum, default_value_t = BenchResolution::Both)]
     pub resolution: BenchResolution,
-    /// Number of timed frames rendered per resolution
+    /// Number of timed frames rendered per resolution / input mode
     #[arg(long, default_value_t = 30)]
     pub frames: u32,
-    /// Warmup frames rendered before measurement starts
+    /// Warmup frames rendered before measurement starts (synthetic mode)
     #[arg(long, default_value_t = 3)]
     pub warmup: u32,
-    /// Output format to read back in the output stage
+    /// Output format to read back in the output stage (and encoder input in input mode)
     #[arg(long, value_enum, default_value_t = BenchFormatArg::Nv12)]
     pub format: BenchFormatArg,
     /// Emit machine-readable JSON instead of the formatted summary table
     #[arg(long)]
     pub json: bool,
+    /// Run the synthetic sequential benchmark (default when --input is omitted)
+    #[arg(long, conflicts_with = "input")]
+    pub synthetic: bool,
+    /// Real media file for the pipelined decode → composite → encode benchmark
+    #[arg(long, value_name = "FILE")]
+    pub input: Option<PathBuf>,
+    /// Explicit encoder id (default: hardware-first auto selection, like export)
+    #[arg(long, value_name = "ID")]
+    pub encoder: Option<String>,
+    /// Encoder speed profile for hardware split defaults
+    #[arg(long, value_enum, default_value_t = BenchEncoderSpeed::Fast)]
+    pub encoder_speed: BenchEncoderSpeed,
+    /// Run the real input through the export pipeline (implied by --input)
+    #[arg(long, requires = "input")]
+    pub pipelined: bool,
 }
 
 /// Percentile latencies (milliseconds) for one pipeline stage.
@@ -102,32 +136,75 @@ pub struct ResolutionBenchReport {
     pub warmup: u32,
     pub frame_bytes: usize,
     pub fps: f64,
+    pub encoder: String,
     pub decode: StagePercentiles,
+    pub upload: StagePercentiles,
     pub composite: StagePercentiles,
     pub output: StagePercentiles,
+    pub encode_prepare: StagePercentiles,
     pub encode: StagePercentiles,
     pub encode_finalize_ms: f64,
     pub total: StagePercentiles,
 }
 
-/// Complete `kerframe bench` report across selected resolutions.
+/// Real-file pipelined benchmark result (overlapped decode, GPU composite and encode/mux).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PipelinedBenchReport {
+    pub input: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u64,
+    pub fps: f64,
+    pub encoder: String,
+    pub pixel_format: String,
+    pub total_ms: f64,
+    pub decode_ms: f64,
+    pub composite_ms: f64,
+    pub encode_ms: f64,
+    pub seeks: u64,
+    pub decoded_frames: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub bottleneck: String,
+}
+
+/// Complete `kerframe bench` report across selected resolutions or one input file.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BenchReport {
     pub adapter: String,
     pub backend: String,
     pub format: String,
+    pub mode: String,
     pub note: String,
     pub results: Vec<ResolutionBenchReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pipelined: Option<PipelinedBenchReport>,
 }
 
 /// Executes `kerframe bench` using `args` and prints either JSON or a formatted table.
 pub fn run_bench(args: &BenchArgs) -> Result<()> {
-    let report = execute_bench(
-        args.resolution.dimensions(),
-        args.frames,
-        args.warmup,
-        args.format.into(),
-    )?;
+    if cfg!(debug_assertions) {
+        eprintln!("WARNING: debug build — timings are not representative of release builds");
+    }
+    let format: BenchOutputFormat = args.format.into();
+    let report = if let Some(input) = &args.input {
+        execute_pipelined_bench(
+            input,
+            args.frames,
+            format,
+            args.encoder.as_deref(),
+            args.encoder_speed.into(),
+        )?
+    } else {
+        execute_bench_with_encoder(
+            args.resolution.dimensions(),
+            args.frames,
+            args.warmup,
+            format,
+            args.encoder.as_deref(),
+            args.encoder_speed.into(),
+        )?
+    };
     if args.json {
         let json =
             serde_json::to_string_pretty(&report).context("failed to serialize bench report")?;
@@ -138,28 +215,57 @@ pub fn run_bench(args: &BenchArgs) -> Result<()> {
     Ok(())
 }
 
-/// Runs the synthetic benchmark for arbitrary `(label, width, height)` targets.
-pub fn execute_bench(
+/// Runs the synthetic benchmark with an optional explicit encoder and speed profile.
+pub fn execute_bench_with_encoder(
     targets: &[(&str, u32, u32)],
     frames: u32,
     warmup: u32,
     format: BenchOutputFormat,
+    explicit_encoder: Option<&str>,
+    encoder_speed: EncoderSpeed,
 ) -> Result<BenchReport> {
     let frames = frames.max(1);
     let gpu = RenderDevice::new_headless().context("failed to initialize headless wgpu device")?;
     let compositor = Compositor::new(&gpu.device).context("failed to initialize compositor")?;
+    let detected = detect_encoder_candidates();
+    execute_bench_on_gpu(
+        &gpu,
+        &compositor,
+        targets,
+        frames,
+        warmup,
+        format,
+        &detected,
+        explicit_encoder,
+        encoder_speed,
+    )
+}
 
+fn execute_bench_on_gpu(
+    gpu: &RenderDevice,
+    compositor: &Compositor,
+    targets: &[(&str, u32, u32)],
+    frames: u32,
+    warmup: u32,
+    format: BenchOutputFormat,
+    detected: &[EncoderInfo],
+    explicit_encoder: Option<&str>,
+    encoder_speed: EncoderSpeed,
+) -> Result<BenchReport> {
     let mut results = Vec::with_capacity(targets.len());
     for &(label, width, height) in targets {
         results.push(benchmark_single_resolution(
-            &gpu,
-            &compositor,
+            gpu,
+            compositor,
             label,
             width,
             height,
             frames,
             warmup,
             format,
+            detected,
+            explicit_encoder,
+            encoder_speed,
         )?);
     }
 
@@ -167,9 +273,150 @@ pub fn execute_bench(
         adapter: gpu.info.name.clone(),
         backend: format!("{:?}", gpu.info.backend),
         format: format!("{format:?}").to_ascii_lowercase(),
-        note: "native MediaEncoder encode stage (per-resolution software encoder)".to_owned(),
+        mode: "synthetic-sequential".to_owned(),
+        note: "synthetic sequential stages with per-frame GPU synchronization; decode is an in-memory provider, upload is CPU staging/command recording, encode is per-frame encoder submission latency, FPS includes encoder finalize/flush".to_owned(),
         results,
+        pipelined: None,
     })
+}
+
+fn detect_encoder_candidates() -> Vec<EncoderInfo> {
+    let Ok(executable) = std::env::current_exe() else {
+        return kerframe_media::detect_software_encoders();
+    };
+    let fresh = probe_encoders_with_timeout(&executable, Duration::from_secs(5));
+    if fresh.iter().any(|info| info.available) {
+        fresh
+    } else {
+        kerframe_media::detect_software_encoders()
+    }
+}
+
+fn bench_encoder_priority() -> &'static [&'static str] {
+    &[
+        "h264_nvenc",
+        "hevc_nvenc",
+        "h264_amf",
+        "hevc_amf",
+        "h264_qsv",
+        "hevc_qsv",
+        "h264_videotoolbox",
+        "hevc_videotoolbox",
+        "h264_vaapi",
+        "hevc_vaapi",
+        "h264_vulkan",
+        "hevc_vulkan",
+        "av1_nvenc",
+        "av1_amf",
+        "av1_qsv",
+        "av1_videotoolbox",
+        "av1_vaapi",
+        "libx264",
+        "libopenh264",
+        "libx265",
+        "libsvtav1",
+    ]
+}
+
+fn source_pixel_candidates(
+    kind: EncoderKind,
+    format: BenchOutputFormat,
+) -> &'static [ExportPixelFormat] {
+    match (kind, format) {
+        (_, BenchOutputFormat::Rgba8) => &[ExportPixelFormat::Yuv420p],
+        (EncoderKind::Hardware, BenchOutputFormat::Nv12 | BenchOutputFormat::Yuv420p) => {
+            &[ExportPixelFormat::Nv12]
+        }
+        (EncoderKind::Hardware, BenchOutputFormat::P010le | BenchOutputFormat::Yuv420p10le) => {
+            &[ExportPixelFormat::P010le]
+        }
+        (EncoderKind::Software, BenchOutputFormat::Nv12 | BenchOutputFormat::Yuv420p) => {
+            &[ExportPixelFormat::Yuv420p, ExportPixelFormat::Nv12]
+        }
+        (EncoderKind::Software, BenchOutputFormat::P010le | BenchOutputFormat::Yuv420p10le) => {
+            &[ExportPixelFormat::Yuv420p10le, ExportPixelFormat::P010le]
+        }
+    }
+}
+
+fn fits_encoder(info: &EncoderInfo, width: u32, height: u32) -> bool {
+    info.available
+        && (info.capabilities.max_width == 0 || info.capabilities.max_width >= width)
+        && (info.capabilities.max_height == 0 || info.capabilities.max_height >= height)
+}
+
+fn select_bench_encoder(
+    detected: &[EncoderInfo],
+    explicit: Option<&str>,
+    width: u32,
+    height: u32,
+    format: BenchOutputFormat,
+    speed: EncoderSpeed,
+) -> Result<BenchEncoderSpec> {
+    let candidates: Vec<&str> = match explicit {
+        Some(id) => vec![id.trim()],
+        None => bench_encoder_priority().to_vec(),
+    };
+    for id in candidates {
+        if id.is_empty() {
+            anyhow::bail!("encoder id must not be empty");
+        }
+        let Some(info) = detected
+            .iter()
+            .find(|info| info.id.eq_ignore_ascii_case(id))
+        else {
+            if explicit.is_some() {
+                anyhow::bail!("unknown encoder '{id}'");
+            }
+            continue;
+        };
+        if !info.available {
+            if explicit.is_some() {
+                anyhow::bail!(
+                    "encoder '{}' is unavailable: {}",
+                    info.id,
+                    info.reason.as_deref().unwrap_or("unknown reason")
+                );
+            }
+            continue;
+        }
+        if !fits_encoder(info, width, height) {
+            if explicit.is_some() {
+                anyhow::bail!("encoder '{}' does not support {width}x{height}", info.id);
+            }
+            continue;
+        }
+        let Some(pixel_format) = source_pixel_candidates(info.kind, format)
+            .iter()
+            .copied()
+            .find(|candidate| {
+                info.capabilities.supported_pixel_formats.is_empty()
+                    || info
+                        .capabilities
+                        .supported_pixel_formats
+                        .contains(candidate)
+            })
+        else {
+            if explicit.is_some() {
+                anyhow::bail!(
+                    "encoder '{}' does not support a pixel format for bench output {:?}",
+                    info.id,
+                    format
+                );
+            }
+            continue;
+        };
+        return Ok(build_bench_encoder_spec(
+            &info.id,
+            pixel_format,
+            width,
+            height,
+            speed,
+        ));
+    }
+    anyhow::bail!(
+        "no available encoder fits {width}x{height} and bench output {format:?}; pass --encoder explicitly"
+    )
 }
 
 struct BenchEncoderSpec {
@@ -178,38 +425,15 @@ struct BenchEncoderSpec {
     options: BTreeMap<String, String>,
 }
 
-fn select_bench_encoder(
+fn build_bench_encoder_spec(
+    id: &str,
+    pixel_format: ExportPixelFormat,
     width: u32,
     height: u32,
-    format: BenchOutputFormat,
-) -> Option<BenchEncoderSpec> {
-    let target = match format {
-        BenchOutputFormat::Nv12 | BenchOutputFormat::Yuv420p | BenchOutputFormat::Rgba8 => {
-            ExportPixelFormat::Yuv420p
-        }
-        BenchOutputFormat::P010le | BenchOutputFormat::Yuv420p10le => {
-            ExportPixelFormat::Yuv420p10le
-        }
-    };
-    let detected = kerframe_media::detect_software_encoders();
-    let fits = |info: &kerframe_core::EncoderInfo| {
-        info.available
-            && (info.capabilities.max_width == 0 || info.capabilities.max_width >= width)
-            && (info.capabilities.max_height == 0 || info.capabilities.max_height >= height)
-            && (info.capabilities.supported_pixel_formats.is_empty()
-                || info.capabilities.supported_pixel_formats.contains(&target))
-    };
-    let preferred = ["libx264", "libopenh264", "libx265", "libsvtav1"]
-        .into_iter()
-        .find_map(|preferred| {
-            detected
-                .iter()
-                .find(|info| info.id == preferred && fits(info))
-        })
-        .cloned()
-        .or_else(|| detected.into_iter().find(fits))?;
+    speed: EncoderSpeed,
+) -> BenchEncoderSpec {
     let mut options = BTreeMap::new();
-    match preferred.id.as_str() {
+    match id {
         "libx264" | "libx265" => {
             options.insert("preset".to_owned(), "ultrafast".to_owned());
         }
@@ -217,16 +441,34 @@ fn select_bench_encoder(
             options.insert("preset".to_owned(), "8".to_owned());
         }
         "libopenh264" => {
-            let bitrate = ((u64::from(width) * u64::from(height) * 30) / 12_800).max(1_500);
+            let pins = u64::from(width) * u64::from(height) * 30;
+            let bitrate = (pins / 12_800).max(1_500);
             options.insert("b".to_owned(), format!("{bitrate}k"));
+        }
+        id if id.ends_with("_nvenc") => {
+            let (preset, multipass, lookahead, bf) = match speed {
+                EncoderSpeed::Fast => ("p4", "disabled", "8", "2"),
+                EncoderSpeed::Quality => ("p6", "qres", "24", "3"),
+            };
+            options.insert("preset".to_owned(), preset.to_owned());
+            options.insert("multipass".to_owned(), multipass.to_owned());
+            options.insert("rc-lookahead".to_owned(), lookahead.to_owned());
+            options.insert("bf".to_owned(), bf.to_owned());
+            options.insert("spatial-aq".to_owned(), "1".to_owned());
+            if speed == EncoderSpeed::Quality {
+                options.insert("temporal-aq".to_owned(), "1".to_owned());
+            }
+            options.insert("rc".to_owned(), "vbr".to_owned());
+            options.insert("cq".to_owned(), "18".to_owned());
+            options.insert("b".to_owned(), "0".to_owned());
         }
         _ => {}
     }
-    Some(BenchEncoderSpec {
-        id: preferred.id,
-        pixel_format: target,
+    BenchEncoderSpec {
+        id: id.to_owned(),
+        pixel_format,
         options,
-    })
+    }
 }
 
 fn bench_encode_bytes(format: ExportPixelFormat, width: u32, height: u32) -> usize {
@@ -237,19 +479,36 @@ fn bench_encode_bytes(format: ExportPixelFormat, width: u32, height: u32) -> usi
     }
 }
 
-fn bench_encode_input(
+fn bench_source_matches_target(format: BenchOutputFormat, target: ExportPixelFormat) -> bool {
+    matches!(
+        (format, target),
+        (BenchOutputFormat::Nv12, ExportPixelFormat::Nv12)
+            | (BenchOutputFormat::Yuv420p, ExportPixelFormat::Yuv420p)
+            | (BenchOutputFormat::P010le, ExportPixelFormat::P010le)
+            | (
+                BenchOutputFormat::Yuv420p10le,
+                ExportPixelFormat::Yuv420p10le
+            )
+    )
+}
+
+fn bench_encode_input_into(
     target: ExportPixelFormat,
     source: BenchOutputFormat,
     width: u32,
     height: u32,
     data: &[u8],
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     let pixels = width as usize * height as usize;
     let chroma = pixels / 4;
-    let mut out = vec![0_u8; bench_encode_bytes(target, width, height)];
+    out.clear();
+    out.resize(bench_encode_bytes(target, width, height), 0_u8);
     match (source, target) {
         (BenchOutputFormat::Yuv420p, ExportPixelFormat::Yuv420p)
-        | (BenchOutputFormat::Yuv420p10le, ExportPixelFormat::Yuv420p10le) => {
+        | (BenchOutputFormat::Yuv420p10le, ExportPixelFormat::Yuv420p10le)
+        | (BenchOutputFormat::Nv12, ExportPixelFormat::Nv12)
+        | (BenchOutputFormat::P010le, ExportPixelFormat::P010le) => {
             let len = data.len().min(out.len());
             out[..len].copy_from_slice(&data[..len]);
         }
@@ -288,7 +547,6 @@ fn bench_encode_input(
             }
         }
     }
-    out
 }
 
 struct BenchOutputGuard(PathBuf);
@@ -308,10 +566,24 @@ fn benchmark_single_resolution(
     frames: u32,
     warmup: u32,
     format: BenchOutputFormat,
+    detected: &[EncoderInfo],
+    explicit_encoder: Option<&str>,
+    encoder_speed: EncoderSpeed,
 ) -> Result<ResolutionBenchReport> {
     let (project, mut provider) =
         build_synthetic_scene(width, height, frames.saturating_add(warmup));
     let fps = project.canvas.fps;
+    let encode_choice = select_bench_encoder(
+        detected,
+        explicit_encoder,
+        width,
+        height,
+        format,
+        encoder_speed,
+    )
+    .with_context(|| format!("failed to select encoder for {label} {width}x{height}"))?;
+    let encoder_id = encode_choice.id.clone();
+    let encode_pixel_format = encode_choice.pixel_format;
 
     for idx in 0..warmup {
         let time_us = fps.frame_to_us_round(i64::from(idx));
@@ -330,55 +602,52 @@ fn benchmark_single_resolution(
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    let encode_choice = select_bench_encoder(width, height, format);
-    let encode_pixel_format = encode_choice.as_ref().map(|choice| choice.pixel_format);
-    let mut encode_stage = encode_choice
-        .map(
-            |choice| -> Result<(MediaEncoder, EncodeInputFrame, BenchOutputGuard)> {
-                let spec = VideoEncodeSpec {
-                    encoder: choice.id.clone(),
-                    width,
-                    height,
-                    fps,
-                    pixel_format: choice.pixel_format,
-                    expected_frames: u64::from(frames.saturating_add(warmup)),
-                    user_options: BTreeMap::new(),
-                    internal_options: choice.options,
-                };
-                let safe_label: String = label
-                    .chars()
-                    .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-                    .collect();
-                let path = std::env::temp_dir().join(format!(
-                    "kerframe-bench-{}-{safe_label}-{width}x{height}-{stamp}.mp4",
-                    std::process::id()
-                ));
-                let guard = BenchOutputGuard(path.clone());
-                let encoder = MediaEncoder::create(&path, &spec, None)?;
-                let input = EncodeInputFrame::new(&spec)?;
-                Ok((encoder, input, guard))
-            },
-        )
-        .transpose()?;
-    if let Some((encoder, input, _guard)) = &mut encode_stage {
-        let pixel_format =
-            encode_pixel_format.ok_or_else(|| anyhow::anyhow!("missing encode pixel format"))?;
-        let warmup_bytes =
-            bench_encode_input(pixel_format, BenchOutputFormat::Rgba8, width, height, &[]);
-        for _ in 0..warmup {
-            input
-                .copy_from(&warmup_bytes)
-                .context("benchmark encode warmup copy failed")?;
-            encoder
-                .write_prepared_video(input)
-                .context("benchmark encode warmup failed")?;
-        }
+    let spec = VideoEncodeSpec {
+        encoder: encode_choice.id.clone(),
+        width,
+        height,
+        fps,
+        pixel_format: encode_pixel_format,
+        expected_frames: u64::from(frames.saturating_add(warmup)),
+        user_options: BTreeMap::new(),
+        internal_options: encode_choice.options,
+    };
+    let safe_label: String = label
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    let path = std::env::temp_dir().join(format!(
+        "kerframe-bench-{}-{safe_label}-{width}x{height}-{stamp}.mp4",
+        std::process::id()
+    ));
+    let _guard = BenchOutputGuard(path.clone());
+    let mut encoder = MediaEncoder::create(&path, &spec, None)?;
+    let mut input = EncodeInputFrame::new(&spec)?;
+    let mut encode_scratch = Vec::new();
+    let mut warmup_packed = Vec::new();
+    bench_encode_input_into(
+        encode_pixel_format,
+        BenchOutputFormat::Rgba8,
+        width,
+        height,
+        &[],
+        &mut warmup_packed,
+    );
+    for _ in 0..warmup {
+        input
+            .copy_from(&warmup_packed)
+            .context("benchmark encode warmup copy failed")?;
+        encoder
+            .write_prepared_video(&mut input)
+            .context("benchmark encode warmup failed")?;
     }
 
     let count = frames as usize;
     let mut decode_ms = Vec::with_capacity(count);
+    let mut upload_ms = Vec::with_capacity(count);
     let mut composite_ms = Vec::with_capacity(count);
     let mut output_ms = Vec::with_capacity(count);
+    let mut encode_prepare_ms = Vec::with_capacity(count);
     let mut encode_ms = Vec::with_capacity(count);
     let mut total_ms = Vec::with_capacity(count);
     let mut frame_bytes = 0_usize;
@@ -401,44 +670,54 @@ fn benchmark_single_resolution(
             .with_context(|| format!("benchmark failed on {label} frame {idx}"))?;
         frame_bytes = measured.byte_len;
         let d = duration_ms(measured.decode);
+        let u = duration_ms(measured.upload);
         let c = duration_ms(measured.composite);
         let o = duration_ms(measured.output);
-        let e = if let Some((encoder, input, _guard)) = &mut encode_stage {
-            let pixel_format = encode_pixel_format
-                .ok_or_else(|| anyhow::anyhow!("missing encode pixel format"))?;
-            let started = Instant::now();
-            let encode_bytes =
-                bench_encode_input(pixel_format, format, width, height, &measured.data);
+
+        let prep_started = Instant::now();
+        if bench_source_matches_target(format, encode_pixel_format) {
             input
-                .copy_from(&encode_bytes)
+                .copy_from(&measured.data)
                 .context("benchmark encode input copy failed")?;
-            encoder
-                .write_prepared_video(input)
-                .context("benchmark encode failed")?;
-            duration_ms(started.elapsed())
         } else {
-            0.0
-        };
+            bench_encode_input_into(
+                encode_pixel_format,
+                format,
+                width,
+                height,
+                &measured.data,
+                &mut encode_scratch,
+            );
+            input
+                .copy_from(&encode_scratch)
+                .context("benchmark encode input copy failed")?;
+        }
+        let p = duration_ms(prep_started.elapsed());
+        let encode_started = Instant::now();
+        encoder
+            .write_prepared_video(&mut input)
+            .context("benchmark encode failed")?;
+        let e = duration_ms(encode_started.elapsed());
+
         decode_ms.push(d);
+        upload_ms.push(u);
         composite_ms.push(c);
         output_ms.push(o);
+        encode_prepare_ms.push(p);
         encode_ms.push(e);
-        total_ms.push(d + c + o + e);
+        total_ms.push(d + u + c + o + p + e);
     }
+    let finalize_started = Instant::now();
+    encoder
+        .finish()
+        .context("benchmark encode finalize failed")?;
+    let encode_finalize_ms = duration_ms(finalize_started.elapsed());
     let elapsed_secs = wall_start.elapsed().as_secs_f64();
     let fps_measured = if elapsed_secs > 0.0 {
         f64::from(frames) / elapsed_secs
     } else {
         0.0
     };
-    let mut encode_finalize_ms = 0.0;
-    if let Some((encoder, _input, _guard)) = encode_stage {
-        let started = Instant::now();
-        encoder
-            .finish()
-            .context("benchmark encode finalize failed")?;
-        encode_finalize_ms = duration_ms(started.elapsed());
-    }
 
     Ok(ResolutionBenchReport {
         label: label.to_owned(),
@@ -448,13 +727,191 @@ fn benchmark_single_resolution(
         warmup,
         frame_bytes,
         fps: fps_measured,
+        encoder: encoder_id,
         decode: compute_percentiles(&decode_ms),
+        upload: compute_percentiles(&upload_ms),
         composite: compute_percentiles(&composite_ms),
         output: compute_percentiles(&output_ms),
+        encode_prepare: compute_percentiles(&encode_prepare_ms),
         encode: compute_percentiles(&encode_ms),
         encode_finalize_ms,
         total: compute_percentiles(&total_ms),
     })
+}
+
+fn execute_pipelined_bench(
+    input: &Path,
+    frames: u32,
+    format: BenchOutputFormat,
+    explicit_encoder: Option<&str>,
+    encoder_speed: EncoderSpeed,
+) -> Result<BenchReport> {
+    let _ = export_pixel_format(format)?;
+    let executable = std::env::current_exe().context("failed to resolve benchmark executable")?;
+    let probe = probe_file_isolated(&executable, input, Duration::from_secs(8))
+        .with_context(|| format!("failed to probe input {}", input.display()))?;
+    anyhow::ensure!(
+        probe.kind == AssetKind::Video,
+        "--input requires a video asset, got {:?}",
+        probe.kind
+    );
+    let width = probe.metadata.width;
+    let height = probe.metadata.height;
+    anyhow::ensure!(
+        width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2),
+        "input video dimensions {width}x{height} must be positive and even"
+    );
+    let fps = probe.metadata.fps.unwrap_or(Rational::new(30, 1));
+    anyhow::ensure!(fps.is_valid(), "input video has invalid fps");
+    let requested_frames = i64::from(frames.max(1));
+    let mut clip_duration_us = fps.frame_to_us_round(requested_frames).max(1);
+    while fps.frames_ceil(clip_duration_us) > requested_frames && clip_duration_us > 1 {
+        clip_duration_us -= 1;
+    }
+    if probe.metadata.duration_us > 0 {
+        clip_duration_us = clip_duration_us.min(probe.metadata.duration_us);
+    }
+    anyhow::ensure!(clip_duration_us > 0, "input video has zero duration");
+
+    let gpu = RenderDevice::new_headless().context("failed to initialize headless wgpu device")?;
+    let compositor = Compositor::new(&gpu.device).context("failed to initialize compositor")?;
+    let detected = detect_encoder_candidates();
+    let encode_choice = select_bench_encoder(
+        &detected,
+        explicit_encoder,
+        width,
+        height,
+        format,
+        encoder_speed,
+    )
+    .with_context(|| format!("failed to select encoder for input {}x{height}", width))?;
+
+    let mut project = Project::new(CanvasSettings {
+        width,
+        height,
+        fps,
+        sample_rate: 48_000,
+        color_space: ColorSpace::Bt709,
+    });
+    let project_dir = input
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let asset = asset_from_probe(AssetId::from("bench-input"), input, &project_dir, &probe);
+    let asset_id = asset.id.clone();
+    project.assets.insert(asset_id.clone(), Arc::new(asset));
+    let clip = Arc::new(Clip::new_media(
+        ClipId::from("bench-clip"),
+        asset_id,
+        0,
+        0,
+        clip_duration_us,
+    ));
+    let mut track = Track::new(TrackId::from("bench-video"), TrackKind::Video, "Video");
+    track.clips.push(clip);
+    project.timeline.tracks = vec![Arc::new(track)];
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let output_path = std::env::temp_dir().join(format!(
+        "kerframe-bench-input-{}-{width}x{height}-{stamp}.mp4",
+        std::process::id()
+    ));
+    let _guard = BenchOutputGuard(output_path.clone());
+    let output_string = output_path
+        .to_str()
+        .context("benchmark output path must be valid UTF-8")?
+        .to_owned();
+
+    let config = ExportConfig {
+        output_path: output_string,
+        container: ExportContainer::Mp4,
+        codec: codec_for_encoder(&encode_choice.id).to_owned(),
+        encoder_id: EncoderSelection::Specific(encode_choice.id.clone()),
+        pixel_format: encode_choice.pixel_format,
+        encoder_speed,
+        include_audio: false,
+        target_lufs: None,
+        smart_cut: false,
+        progressive_download: false,
+        ..ExportConfig::default()
+    };
+    config
+        .validate()
+        .context("invalid benchmark export config")?;
+
+    let report = export_video_prefetched(
+        &gpu,
+        &compositor,
+        &project,
+        &config,
+        move || {
+            MediaEngine::new()
+                .with_project_dir(project_dir)
+                .with_hardware_decode(true)
+        },
+        None,
+        &ExportOptions::default(),
+        &mut |_status| {},
+    )
+    .context("pipelined benchmark export failed")?;
+    let (cache, decode) = report.source_stats.unwrap_or_default();
+    let timings = report.timings;
+    let pipelined = PipelinedBenchReport {
+        input: input.display().to_string(),
+        width: report.width,
+        height: report.height,
+        frames: report.frames_rendered,
+        fps: f64::from(report.average_fps()),
+        encoder: report.encoder.clone(),
+        pixel_format: encode_choice.pixel_format.as_str().to_owned(),
+        total_ms: report.elapsed.as_secs_f64() * 1000.0,
+        decode_ms: timings.decode_average().as_secs_f64() * 1000.0,
+        composite_ms: timings.composite_average().as_secs_f64() * 1000.0,
+        encode_ms: timings.encode_average().as_secs_f64() * 1000.0,
+        seeks: decode.seeks,
+        decoded_frames: decode.frames_decoded,
+        cache_hits: cache.hits,
+        cache_misses: cache.misses,
+        bottleneck: format!("{:?}", timings.bottleneck()),
+    };
+
+    Ok(BenchReport {
+        adapter: gpu.info.name.clone(),
+        backend: format!("{:?}", gpu.info.backend),
+        format: format!("{format:?}").to_ascii_lowercase(),
+        mode: "input-pipelined".to_owned(),
+        note: "real-file export pipeline: decode worker → GPU composite/readback → native encoder/mux overlapped; encode_ms is per-frame submission latency, finalize/flush is included in total wall-clock FPS".to_owned(),
+        results: Vec::new(),
+        pipelined: Some(pipelined),
+    })
+}
+
+fn export_pixel_format(format: BenchOutputFormat) -> Result<ExportPixelFormat> {
+    match format {
+        BenchOutputFormat::Nv12 => Ok(ExportPixelFormat::Nv12),
+        BenchOutputFormat::P010le => Ok(ExportPixelFormat::P010le),
+        BenchOutputFormat::Yuv420p => Ok(ExportPixelFormat::Yuv420p),
+        BenchOutputFormat::Yuv420p10le => Ok(ExportPixelFormat::Yuv420p10le),
+        BenchOutputFormat::Rgba8 => {
+            anyhow::bail!(
+                "--input supports only YUV bench formats (nv12, p010le, yuv420p, yuv420p10le)"
+            )
+        }
+    }
+}
+
+fn codec_for_encoder(id: &str) -> &'static str {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.starts_with("hevc") || lower.starts_with("h265") || lower == "libx265" {
+        "hevc"
+    } else if lower.starts_with("av1") || lower.contains("svt") {
+        "av1"
+    } else {
+        "h264"
+    }
 }
 
 fn duration_ms(duration: Duration) -> f64 {
@@ -511,19 +968,21 @@ fn percentile_at(sorted: &[f64], fraction: f64) -> f64 {
 
 fn format_bench_report(report: &BenchReport) -> String {
     let mut out = format!(
-        "Kerframe Bench | Adapter: {} ({}) | Format: {} | {}\n",
-        report.adapter, report.backend, report.format, report.note
+        "Kerframe Bench | Adapter: {} ({}) | Format: {} | Mode: {} | {}\n",
+        report.adapter, report.backend, report.format, report.mode, report.note
     );
     for r in &report.results {
         let _ = writeln!(
             out,
-            "\n[{} {}x{} | {} frames + {} warmup | {:.1} FPS | {} bytes/frame]",
-            r.label, r.width, r.height, r.frames, r.warmup, r.fps, r.frame_bytes
+            "\n[{} {}x{} | {} frames + {} warmup | {:.1} FPS | encoder {} | {} bytes/frame]",
+            r.label, r.width, r.height, r.frames, r.warmup, r.fps, r.encoder, r.frame_bytes
         );
         for (name, stats) in [
             ("decode", r.decode),
+            ("upload", r.upload),
             ("composite", r.composite),
             ("output", r.output),
+            ("encode-in", r.encode_prepare),
             ("encode", r.encode),
             ("total", r.total),
         ] {
@@ -537,6 +996,23 @@ fn format_bench_report(report: &BenchReport) -> String {
             out,
             "  encode-finalize       {:.3}ms (excluded from per-frame p50/p95/p99)",
             r.encode_finalize_ms
+        );
+    }
+    if let Some(p) = &report.pipelined {
+        let _ = writeln!(
+            out,
+            "\n[input {} | {}x{} | {} frames | {:.1} FPS | encoder {} | {} | total {:.1}ms]",
+            p.input, p.width, p.height, p.frames, p.fps, p.encoder, p.pixel_format, p.total_ms
+        );
+        let _ = writeln!(
+            out,
+            "  stages avg: decode={:.3}ms  composite={:.3}ms  encode={:.3}ms  bottleneck={}",
+            p.decode_ms, p.composite_ms, p.encode_ms, p.bottleneck
+        );
+        let _ = writeln!(
+            out,
+            "  source: decoded_frames={}  seeks={}  cache hits={}  misses={}",
+            p.decoded_frames, p.seeks, p.cache_hits, p.cache_misses
         );
     }
     out
@@ -685,8 +1161,23 @@ mod tests {
 
     #[test]
     fn execute_bench_produces_positive_timings_and_fps() {
-        let report = execute_bench(&[("320x180", 320, 180)], 4, 1, BenchOutputFormat::Nv12)
-            .expect("bench must succeed on headless GPU");
+        let Ok(gpu) = RenderDevice::new_headless() else {
+            return;
+        };
+        let compositor = Compositor::new(&gpu.device).expect("compositor");
+        let detected = kerframe_media::detect_software_encoders();
+        let report = execute_bench_on_gpu(
+            &gpu,
+            &compositor,
+            &[("320x180", 320, 180)],
+            4,
+            1,
+            BenchOutputFormat::Nv12,
+            &detected,
+            None,
+            EncoderSpeed::Fast,
+        )
+        .expect("bench must succeed on headless GPU");
         assert_eq!(report.results.len(), 1);
         let entry = &report.results[0];
         assert_eq!(entry.width, 320);
@@ -694,8 +1185,63 @@ mod tests {
         assert_eq!(entry.frames, 4);
         assert_eq!(entry.frame_bytes, 320 * 180 * 3 / 2);
         assert!(entry.fps.is_finite() && entry.fps > 0.0);
+        assert!(!entry.encoder.is_empty());
         assert!(entry.encode.p50_ms > 0.0);
         assert!(entry.total.p50_ms > 0.0);
         assert!(entry.total.p99_ms >= entry.total.p50_ms);
+    }
+
+    #[test]
+    fn encoder_selection_prefers_hardware_and_respects_explicit_id() {
+        let caps = |formats: Vec<ExportPixelFormat>| kerframe_core::EncoderCapabilities {
+            supported_pixel_formats: formats,
+            max_width: 4096,
+            max_height: 4096,
+            ..kerframe_core::EncoderCapabilities::default()
+        };
+        let detected = vec![
+            EncoderInfo {
+                id: "h264_nvenc".to_owned(),
+                codec: "h264".to_owned(),
+                kind: EncoderKind::Hardware,
+                available: true,
+                reason: None,
+                measured_ms: Some(1.0),
+                capabilities: caps(vec![ExportPixelFormat::Nv12, ExportPixelFormat::Yuv420p]),
+            },
+            EncoderInfo {
+                id: "libopenh264".to_owned(),
+                codec: "h264".to_owned(),
+                kind: EncoderKind::Software,
+                available: true,
+                reason: None,
+                measured_ms: Some(1.0),
+                capabilities: caps(vec![ExportPixelFormat::Yuv420p]),
+            },
+        ];
+        let auto = select_bench_encoder(
+            &detected,
+            None,
+            1920,
+            1080,
+            BenchOutputFormat::Nv12,
+            EncoderSpeed::Fast,
+        )
+        .expect("hardware encoder selected");
+        assert_eq!(auto.id, "h264_nvenc");
+        assert_eq!(auto.pixel_format, ExportPixelFormat::Nv12);
+        assert_eq!(auto.options.get("preset").map(String::as_str), Some("p4"));
+
+        let explicit = select_bench_encoder(
+            &detected,
+            Some("libopenh264"),
+            1920,
+            1080,
+            BenchOutputFormat::Nv12,
+            EncoderSpeed::Fast,
+        )
+        .expect("explicit software encoder selected");
+        assert_eq!(explicit.id, "libopenh264");
+        assert_eq!(explicit.pixel_format, ExportPixelFormat::Yuv420p);
     }
 }

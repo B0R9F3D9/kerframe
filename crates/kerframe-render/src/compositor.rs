@@ -140,7 +140,9 @@ pub enum BenchOutputFormat {
 pub struct BenchFrameTimings {
     /// CPU/decoder acquisition time inside [`FrameProvider::frames`].
     pub decode: Duration,
-    /// GPU input conversion and layer compositing execution time.
+    /// CPU scene preparation, layer upload staging and command recording time.
+    pub upload: Duration,
+    /// GPU execution time after submission (uploads, input conversion and layer compositing).
     pub composite: Duration,
     /// GPU output conversion/packing and staging readback time.
     pub output: Duration,
@@ -640,7 +642,7 @@ impl Compositor {
                 limits.max_texture_dimension_2d,
             );
 
-            let composite_started = Instant::now();
+            let upload_started = Instant::now();
             let mut keep_scene = KeepAlive::default();
             let mut scene_encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -655,6 +657,8 @@ impl Compositor {
                 &mut scene_encoder,
                 &mut keep_scene,
             )?;
+            let upload = upload_started.elapsed();
+            let composite_started = Instant::now();
             let scene_sub = queue.submit(Some(scene_encoder.finish()));
             check_poll_result(device.poll(wgpu::PollType::Wait {
                 submission_index: Some(scene_sub),
@@ -694,6 +698,7 @@ impl Compositor {
 
             Ok(BenchFrameTimings {
                 decode: decode_time,
+                upload,
                 composite,
                 output,
                 byte_len,
