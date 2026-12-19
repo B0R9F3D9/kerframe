@@ -200,6 +200,6 @@ if [ "$needs_ld_library_path" -eq 1 ]; then
 fi
 echo
 echo "Next steps:"
-echo "  cargo clean -p rusty_ffmpeg -p rsmpeg"
+echo "  cargo clean -p rusty_ffmpeg -p rsmpeg   # drop cached build after switching FFmpeg"
 echo "  make check-ffmpeg"
 echo "  cargo test --workspace   # or: make test"

@@ -46,11 +46,11 @@ cargo test --workspace
 **Linux x64:** скрипт ставит pinned LGPL shared FFmpeg 8.0 в `~/.local/share/kerframe/ffmpeg8` (переопределяется `FFMPEG8_PREFIX`), не трогая системный FFmpeg 9.x; нужны `pkg-config` и `libclang`/`clang` (`libclang-dev`):
 ```bash
 ./scripts/setup-ffmpeg-linux.sh
-cargo clean -p rusty_ffmpeg -p rsmpeg   # перегенерировать bindgen под заголовки FFmpeg 8
+cargo clean -p rusty_ffmpeg -p rsmpeg   # сбросить кэш сборки после установки FFmpeg 8
 make check-ffmpeg
-cargo test --workspace                  # rpath и тестовые хелперы находят локальный FFmpeg 8; или make test
+cargo test --workspace                  # link-search, rpath и тестовые хелперы находят локальный FFmpeg 8; или make test
 ```
-Системный FFmpeg 8.x с dev-заголовками тоже подходит: `scripts/pkg-config-ffmpeg8.sh` и `Makefile` автоматически предпочитают `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8` и Homebrew `ffmpeg@8`. При установке в нестандартный путь экспортируйте `FFMPEG8_PREFIX`. В Linux-сборке dev-профиля прописывается `rpath` на `libdir` FFmpeg 8; для релизной упаковки с `KERFRAME_RELEASE_BUILD=1` используется `$ORIGIN/lib`.
+Системный FFmpeg 8.x с dev-заголовками тоже подходит: `scripts/pkg-config-ffmpeg8.sh` и `Makefile` автоматически предпочитают `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8` и Homebrew `ffmpeg@8`. При установке в нестандартный путь экспортируйте `FFMPEG8_PREFIX`. В Linux-сборке для всех крейтов прописывается `rustc-link-search` на `libdir` FFmpeg 8, чтобы линкер не выбрал системный FFmpeg 9 из `/usr/lib`, а в dev-профиле — `rpath` на этот `libdir`; для релизной упаковки с `KERFRAME_RELEASE_BUILD=1` используется `$ORIGIN/lib`.
 
 **CLI уже сегодня:**
 ```bash

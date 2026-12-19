@@ -1103,7 +1103,7 @@ fn cancel_during_prefetched_export_keeps_existing_destination_intact() {
 }
 
 struct SlowAudio {
-    ready_at: std::time::Instant,
+    ready_at: Option<std::time::Instant>,
 }
 
 impl AudioSampleSource for SlowAudio {
@@ -1116,7 +1116,10 @@ impl AudioSampleSource for SlowAudio {
     }
 
     fn is_ready(&mut self) -> Result<bool, RenderError> {
-        Ok(std::time::Instant::now() >= self.ready_at)
+        let ready_at = *self
+            .ready_at
+            .get_or_insert_with(|| std::time::Instant::now() + Duration::from_millis(150));
+        Ok(std::time::Instant::now() >= ready_at)
     }
 
     fn next_samples(&mut self, frames: usize) -> Result<Vec<f32>, RenderError> {
@@ -1203,9 +1206,7 @@ fn slow_audio_pass_spools_video_reports_audio_mix_and_muxes_audio() {
             ..ExportConfig::default()
         };
         let mut provider = export_provider(160, 90);
-        let source = SlowAudio {
-            ready_at: std::time::Instant::now() + Duration::from_millis(150),
-        };
+        let source = SlowAudio { ready_at: None };
         let mut statuses: Vec<ExportStatus> = Vec::new();
         let report = export_video(
             &gpu,

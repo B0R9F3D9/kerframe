@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -799,11 +800,13 @@ fn list_matching_files(dir: &Path, prefix: &str, suffix: &str) -> Result<Vec<Pat
 }
 
 fn unix_millis_stamp() -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    format!("{millis:016x}")
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{millis:016x}{sequence:04x}")
 }
 
 fn query_total_ram_bytes() -> Option<u64> {
