@@ -22,6 +22,7 @@
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(missing_docs)]
+pub mod hooks;
 pub mod layer;
 pub mod primitive;
 pub mod settings;
@@ -56,6 +57,7 @@ pub use wgpu;
 pub use engine::Engine;
 pub use layer::Layer;
 pub use primitive::Primitive;
+pub use hooks::{AdapterPolicy, CompositorHooks, DeviceFactory, HooksGuard, PostPresentHook};
 pub use settings::Settings;
 
 #[cfg(feature = "geometry")]
@@ -274,6 +276,9 @@ impl Renderer {
 
         self.staging_belt.finish();
         let index = self.engine.queue.submit([encoder.finish()]);
+        // Offscreen draws share the same primitive lease tracking as window presents; notify
+        // after the submit so sampled preview slots get a completion hook for this submission.
+        crate::hooks::notify_post_present();
         self.staging_belt.recall();
 
         let slice = output_buffer.slice(..);

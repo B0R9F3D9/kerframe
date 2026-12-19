@@ -32,6 +32,53 @@ pub enum Error {
     /// No device request succeeded.
     #[error("no device request succeeded: {0:?}")]
     RequestDeviceFailed(Vec<(wgpu::Limits, wgpu::RequestDeviceError)>),
+    /// The host-provided device factory failed.
+    #[error("device factory failed: {0}")]
+    DeviceFactoryFailed(String),
+    /// The selected adapter supports none of the compositor UI limits sets.
+    #[error("the selected adapter does not support any required UI limits")]
+    UnsupportedUILimits,
+}
+
+const UI_MAX_BIND_GROUPS: u32 = 2;
+const UI_MAX_NON_SAMPLER_BINDINGS: u32 = 2048;
+
+fn with_ui_limits(limits: wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_bind_groups: UI_MAX_BIND_GROUPS,
+        max_non_sampler_bindings: UI_MAX_NON_SAMPLER_BINDINGS,
+        ..limits
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ui_limits_candidates(_adapter_limits: &wgpu::Limits) -> [wgpu::Limits; 2] {
+    [
+        with_ui_limits(wgpu::Limits::default()),
+        with_ui_limits(wgpu::Limits::downlevel_defaults()),
+    ]
+}
+
+#[cfg(target_arch = "wasm32")]
+fn ui_limits_candidates(adapter_limits: &wgpu::Limits) -> [wgpu::Limits; 1] {
+    [with_ui_limits(
+        wgpu::Limits::downlevel_webgl2_defaults().using_resolution(*adapter_limits),
+    )]
+}
+
+fn supported_ui_limits(adapter_limits: &wgpu::Limits) -> Vec<wgpu::Limits> {
+    ui_limits_candidates(adapter_limits)
+        .into_iter()
+        .filter(|limits| limits.check_limits(adapter_limits))
+        .collect()
+}
+
+fn select_ui_limits(adapter_limits: &wgpu::Limits) -> Option<wgpu::Limits> {
+    supported_ui_limits(adapter_limits).into_iter().next()
+}
+
+fn ui_required_features() -> wgpu::Features {
+    wgpu::Features::empty()
 }
 
 impl From<Error> for graphics::Error {
@@ -81,17 +128,14 @@ impl Compositor {
         let compatible_surface = compatible_window
             .and_then(|window| instance.create_surface(window).ok());
 
-        let adapter_options = wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::from_env()
-                .unwrap_or(wgpu::PowerPreference::HighPerformance),
-            compatible_surface: compatible_surface.as_ref(),
-            force_fallback_adapter: false,
-        };
-
-        let adapter =
-            instance.request_adapter(&adapter_options).await.map_err(
-                |_error| Error::NoAdapterFound(format!("{adapter_options:?}")),
-            )?;
+        let hooks = crate::hooks::current_hooks();
+        let adapter = request_adapter_with_policy(
+            &instance,
+            compatible_surface.as_ref(),
+            settings.backends,
+            &hooks.adapter_policy,
+        )
+        .await?;
 
         log::info!("Selected: {:#?}", adapter.get_info());
 
@@ -144,29 +188,50 @@ impl Compositor {
             "Selected format: {format:?} with alpha mode: {alpha_mode:?}"
         );
 
-        #[cfg(target_arch = "wasm32")]
-        let limits = [wgpu::Limits::downlevel_webgl2_defaults()
-            .using_resolution(adapter.limits())];
+        let adapter_limits = adapter.limits();
+        let ui_features = ui_required_features();
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let limits =
-            [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()];
+        if let Some(factory) = hooks.device_factory.as_ref() {
+            let ui_limits = select_ui_limits(&adapter_limits)
+                .ok_or(Error::UnsupportedUILimits)?;
+            let (device, queue) = factory(
+                &instance,
+                &adapter,
+                ui_features,
+                ui_limits,
+            )
+            .map_err(Error::DeviceFactoryFailed)?;
+            let engine = Engine::new(
+                &adapter,
+                device,
+                queue,
+                format,
+                settings.antialiasing,
+                shell,
+            );
+            return Ok(Compositor {
+                instance,
+                adapter,
+                format,
+                alpha_mode,
+                engine,
+                settings,
+            });
+        }
 
-        let limits = limits.into_iter().map(|limits| wgpu::Limits {
-            max_bind_groups: 2,
-            max_non_sampler_bindings: 2048,
-            ..limits
-        });
-
+        let supported_limits = supported_ui_limits(&adapter_limits);
+        if supported_limits.is_empty() {
+            return Err(Error::UnsupportedUILimits);
+        }
         let mut errors = Vec::new();
 
-        for required_limits in limits {
+        for required_limits in supported_limits {
             let result = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some(
                         "iced_wgpu::window::compositor device descriptor",
                     ),
-                    required_features: wgpu::Features::empty(),
+                    required_features: ui_features,
                     required_limits: required_limits.clone(),
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                     trace: wgpu::Trace::Off,
@@ -205,6 +270,70 @@ impl Compositor {
     }
 }
 
+async fn request_adapter_with_policy(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    backends: wgpu::Backends,
+    policy: &crate::hooks::AdapterPolicy,
+) -> Result<wgpu::Adapter, Error> {
+    if matches!(policy, crate::hooks::AdapterPolicy::SoftwareFallback) {
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            compatible_surface: surface,
+            force_fallback_adapter: true,
+        };
+        if let Ok(adapter) = instance.request_adapter(&options).await {
+            return Ok(adapter);
+        }
+        // A failed forced-software request is not a policy warning yet: the enumerated
+        // surface-compatible adapter list gets a chance to resolve a CPU adapter under the
+        // original SoftwareFallback policy first.
+    }
+
+    let surface_supported = |adapter: &wgpu::Adapter| {
+        surface.is_none_or(|surface| adapter.is_surface_supported(surface))
+    };
+    let mut compatible: Vec<wgpu::Adapter> = instance
+        .enumerate_adapters(backends)
+        .into_iter()
+        .filter(surface_supported)
+        .collect();
+
+    let infos: Vec<wgpu::AdapterInfo> = compatible
+        .iter()
+        .map(wgpu::Adapter::get_info)
+        .collect();
+    let (selected, warning) = crate::hooks::choose_adapter_index(&infos, policy);
+    if let Some(warning) = warning {
+        log::warn!("{warning}");
+    }
+    if let Some(index) = selected
+        && index < compatible.len()
+    {
+        return Ok(compatible.swap_remove(index));
+    }
+
+    let mut last_error = String::new();
+    for (power_preference, force_fallback_adapter) in [
+        (wgpu::PowerPreference::HighPerformance, false),
+        (wgpu::PowerPreference::None, false),
+        (wgpu::PowerPreference::None, true),
+    ] {
+        let options = wgpu::RequestAdapterOptions {
+            power_preference,
+            compatible_surface: surface,
+            force_fallback_adapter,
+        };
+        match instance.request_adapter(&options).await {
+            Ok(adapter) => return Ok(adapter),
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    Err(Error::NoAdapterFound(format!(
+        "policy={policy:?}: {last_error}"
+    )))
+}
+
 /// Creates a [`Compositor`] with the given [`Settings`] and window.
 pub async fn new<W: compositor::Window>(
     settings: Settings,
@@ -238,6 +367,7 @@ pub fn present(
             // Present the frame
             on_pre_present();
             frame.present();
+            crate::hooks::notify_post_present();
 
             Ok(())
         }
@@ -328,7 +458,7 @@ impl graphics::Compositor for Compositor {
             &wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: self.format,
-                present_mode: self.settings.present_mode,
+                present_mode: wgpu::PresentMode::Fifo,
                 width,
                 height,
                 alpha_mode: self.alpha_mode,
@@ -371,5 +501,73 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
     ) -> Vec<u8> {
         renderer.screenshot(viewport, background_color)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        UI_MAX_BIND_GROUPS, UI_MAX_NON_SAMPLER_BINDINGS, select_ui_limits,
+        supported_ui_limits, ui_required_features,
+    };
+
+    #[test]
+    fn ui_limits_select_first_supported_set_and_keep_ui_features_empty() {
+        assert_eq!(ui_required_features(), wgpu::Features::empty());
+
+        let full = wgpu::Limits::default();
+        let supported = supported_ui_limits(&full);
+        assert_eq!(supported.len(), 2, "modern adapter supports both UI sets");
+        let selected = select_ui_limits(&full).ok_or("full limits select a set").unwrap();
+        assert_eq!(selected.max_bind_groups, UI_MAX_BIND_GROUPS);
+        assert_eq!(
+            selected.max_non_sampler_bindings,
+            UI_MAX_NON_SAMPLER_BINDINGS
+        );
+        assert_eq!(
+            selected,
+            wgpu::Limits {
+                max_bind_groups: UI_MAX_BIND_GROUPS,
+                max_non_sampler_bindings: UI_MAX_NON_SAMPLER_BINDINGS,
+                ..wgpu::Limits::default()
+            },
+            "default limits must be chosen first when supported"
+        );
+
+        // Only downlevel limits are supported by this synthetic adapter.
+        let downlevel = wgpu::Limits::downlevel_defaults();
+        let selected = select_ui_limits(&downlevel).ok_or("downlevel limits select a set").unwrap();
+        assert_eq!(
+            selected,
+            wgpu::Limits {
+                max_bind_groups: UI_MAX_BIND_GROUPS,
+                max_non_sampler_bindings: UI_MAX_NON_SAMPLER_BINDINGS,
+                ..wgpu::Limits::downlevel_defaults()
+            },
+            "downlevel defaults must be used when default limits do not fit"
+        );
+        assert_eq!(
+            supported_ui_limits(&downlevel).len(),
+            1,
+            "default set must be filtered out on a downlevel-only adapter"
+        );
+
+        let too_few_bind_groups = wgpu::Limits {
+            max_bind_groups: UI_MAX_BIND_GROUPS - 1,
+            ..wgpu::Limits::downlevel_defaults()
+        };
+        assert!(select_ui_limits(&too_few_bind_groups).is_none());
+        let too_few_bindings = wgpu::Limits {
+            max_non_sampler_bindings: UI_MAX_NON_SAMPLER_BINDINGS - 1,
+            ..wgpu::Limits::downlevel_defaults()
+        };
+        assert!(select_ui_limits(&too_few_bindings).is_none());
+        let too_small_texture = wgpu::Limits {
+            max_texture_dimension_2d: 1024,
+            ..wgpu::Limits::downlevel_defaults()
+        };
+        assert!(select_ui_limits(&too_small_texture).is_none());
+        assert!(supported_ui_limits(&too_small_texture).is_empty());
     }
 }
