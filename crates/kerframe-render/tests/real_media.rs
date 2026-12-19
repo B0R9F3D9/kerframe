@@ -249,10 +249,8 @@ fn real_png_fixtures_probe_decode_composite_export_and_redecode() {
             .assets
             .insert(asset.id.clone(), Arc::new(asset.clone()));
     }
-    let mut red_clip = media_clip("red-clip", "red", 0, 500_000);
-    red_clip.asset_id = Some(AssetId::from("red"));
-    let mut green_clip = media_clip("green-clip", "green", 500_000, 500_000);
-    green_clip.asset_id = Some(AssetId::from("green"));
+    let red_clip = media_clip("red-clip", "red", 0, 500_000);
+    let green_clip = media_clip("green-clip", "green", 500_000, 500_000);
     tracks.push(track("v", TrackKind::Video, vec![red_clip, green_clip]));
     project.timeline.tracks = tracks;
 
@@ -550,8 +548,7 @@ fn run_real_mp4_fixture_pipeline(
     project
         .assets
         .insert(asset.id.clone(), Arc::new(asset.clone()));
-    let mut clip = media_clip("fixture-clip", "fixture", 0, 1_000_000);
-    clip.asset_id = Some(asset.id.clone());
+    let clip = media_clip("fixture-clip", "fixture", 0, 1_000_000);
     project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
 
     for (time_us, label) in [(0_i64, "start"), (500_000, "mid")] {

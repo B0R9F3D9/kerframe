@@ -608,11 +608,13 @@ fn clip_exclusivity_text_track_and_audio_stream_invariants() {
         },
     ]);
     let base = engine.project().clone();
-    let mut neither = media_clip("neither", "mv", 0, 0, 1_000_000);
-    neither.asset_id = None;
+    let mut neither = plain_text_clip("neither", "neither", 0, 1_000_000);
+    neither.content = ClipContent::Adjustment;
     let mut both = plain_text_clip("both", "hi", 0, 1_000_000);
-    both.asset_id = Some(AssetId::from("mv"));
-    let error = apply_err(&mut engine, vec![add_clip("v1", neither)]);
+    both.content = ClipContent::Compound {
+        compound_id: CompoundId::from("missing"),
+    };
+    let error = apply_err(&mut engine, vec![add_clip("a1", neither)]);
     assert!(matches!(error, CoreError::Validation(_)));
     let error = apply_err(&mut engine, vec![add_clip("txt", both)]);
     assert!(matches!(error, CoreError::Validation(_)));

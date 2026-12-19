@@ -20,8 +20,8 @@ use common::{
 };
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, BlendMode, Clip, ClipId, ColorMatrix,
-    ColorMetadata, ColorRange, Crop, LayerParams, PixelFormat, Project, Rgba, Track, TrackKind,
-    TransferFunction, Transform, Vec2,
+    ColorMetadata, ColorRange, Crop, LayerParams, PixelFormat, Project, Rgba, TimeRemap, Track,
+    TrackKind, TransferFunction, Transform, Vec2,
 };
 use kerframe_media::{Plane, VideoFrame};
 use kerframe_render::{Compositor, RenderDevice, RenderError};
@@ -1337,7 +1337,10 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
             top: 0.0,
             bottom: 0.0,
         };
-        top.speed = 2.0;
+        top.time_remap = TimeRemap::Constant {
+            speed: 2.0,
+            reverse: false,
+        };
         top.source_in = 100_000;
     }
     let mut provider = MockProvider::new()
@@ -1442,7 +1445,10 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
     {
         let clip = clip_mut(&mut video_project, 0, 0);
         clip.source_in = 100_000;
-        clip.speed = 2.0;
+        clip.time_remap = TimeRemap::Constant {
+            speed: 2.0,
+            reverse: false,
+        };
     }
     let mut video_provider =
         MockProvider::new().with("vid", solid_rgba(width, height, [9, 9, 9, 255]));

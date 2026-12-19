@@ -14,7 +14,7 @@ use crate::geometry::{BlendMode, Crop, LayerParam, Rgba, Vec2};
 use crate::ids::{AssetId, ClipId, EffectId, TrackId};
 use crate::model::{
     Asset, AssetMetadata, AudioChannelMode, AudioCrossfade, CanvasSettings, Clip, ProjectMetadata,
-    TextClipData,
+    TextClipData, TimeRemap,
 };
 use crate::time::TimeUs;
 
@@ -85,9 +85,9 @@ pub enum PropertyChange {
         clip_id: ClipId,
         enabled: bool,
     },
-    ClipSpeed {
+    TimeRemap {
         clip_id: ClipId,
-        speed: f64,
+        value: TimeRemap,
     },
     TransformPosition {
         clip_id: ClipId,
@@ -136,6 +136,12 @@ pub enum PropertyChange {
         effect_id: EffectId,
         param: EffectParam,
         value: f32,
+    },
+    EffectColorParam {
+        clip_id: ClipId,
+        effect_id: EffectId,
+        param: EffectParam,
+        value: [f32; 3],
     },
     EffectLutAssetId {
         clip_id: ClipId,
@@ -227,7 +233,7 @@ impl PropertyChange {
             | Self::TrackName { .. }
             | Self::ProjectMetadata { .. } => None,
             Self::ClipEnabled { clip_id, .. }
-            | Self::ClipSpeed { clip_id, .. }
+            | Self::TimeRemap { clip_id, .. }
             | Self::TransformPosition { clip_id, .. }
             | Self::TransformScale { clip_id, .. }
             | Self::TransformRotation { clip_id, .. }
@@ -239,6 +245,7 @@ impl PropertyChange {
             | Self::LayerBorderColor { clip_id, .. }
             | Self::EffectEnabled { clip_id, .. }
             | Self::EffectParam { clip_id, .. }
+            | Self::EffectColorParam { clip_id, .. }
             | Self::EffectLutAssetId { clip_id, .. }
             | Self::EffectKeyColor { clip_id, .. }
             | Self::AudioVolume { clip_id, .. }

@@ -29,8 +29,11 @@ fn sample_project(width: u32, height: u32, fps: Rational, duration_us: TimeUs) -
             ))],
             mute: false,
             solo: false,
+            locked: false,
+            hidden: false,
             audio_effects: Vec::new(),
             ducking: None,
+            transitions: Vec::new(),
         }));
     project
 }

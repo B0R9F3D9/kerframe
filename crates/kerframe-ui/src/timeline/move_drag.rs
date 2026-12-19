@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use iced::{Color, Point};
 use kerframe_core::{
-    Animated, AssetKind, Clip, ClipId, EffectKind, Project, TimeUs, Track, TrackId, TrackKind,
+    Animated, AssetKind, Clip, ClipContent, ClipId, EffectKind, Project, TimeUs, Track, TrackId,
+    TrackKind,
 };
 use kerframe_render::PreviewOverride;
 
@@ -213,20 +214,25 @@ pub(super) fn clip_compatible_with_track(
     clip: &Clip,
     track_kind: TrackKind,
 ) -> bool {
-    if clip.text.is_some() {
-        return clip.asset_id.is_none() && track_kind == TrackKind::OverlayText;
-    }
-    let Some(asset_id) = &clip.asset_id else {
-        return false;
-    };
-    let Some(asset) = project.assets.get(asset_id) else {
-        return false;
-    };
-    match track_kind {
-        TrackKind::Video | TrackKind::OverlayText => asset.kind.is_visual(),
-        TrackKind::Audio => {
-            matches!(asset.kind, AssetKind::Video | AssetKind::Audio)
-                && asset.metadata.has_audio_stream(clip.audio.stream_index)
+    match &clip.content {
+        ClipContent::Text(_) => track_kind == TrackKind::OverlayText,
+        ClipContent::Adjustment => {
+            matches!(track_kind, TrackKind::Video | TrackKind::OverlayText)
+        }
+        ClipContent::Compound { .. } => {
+            matches!(track_kind, TrackKind::Video | TrackKind::Audio)
+        }
+        ClipContent::Media { asset_id } => {
+            let Some(asset) = project.assets.get(asset_id) else {
+                return false;
+            };
+            match track_kind {
+                TrackKind::Video | TrackKind::OverlayText => asset.kind.is_visual(),
+                TrackKind::Audio => {
+                    matches!(asset.kind, AssetKind::Video | AssetKind::Audio)
+                        && asset.metadata.has_audio_stream(clip.audio.stream_index)
+                }
+            }
         }
     }
 }

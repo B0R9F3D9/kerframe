@@ -29,25 +29,27 @@ pub(super) fn apply_remove_asset(
     if !project.assets.contains_key(asset_id) {
         return Err(CoreError::UnknownAsset(asset_id.clone()));
     }
-    for track in &project.timeline.tracks {
-        for clip in &track.clips {
-            if clip.asset_id.as_ref() == Some(asset_id) {
-                return Err(CoreError::validation(format!(
-                    "cannot remove asset {asset_id}: referenced by clip {}",
-                    clip.id
-                )));
-            }
-            for effect in &clip.effects {
-                if let EffectKind::ColorGrade {
-                    lut_asset_id: Some(lut_id),
-                    ..
-                } = &effect.kind
-                    && lut_id == asset_id
-                {
+    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+        for track in &timeline.tracks {
+            for clip in &track.clips {
+                if clip.asset_id() == Some(asset_id) {
                     return Err(CoreError::validation(format!(
-                        "cannot remove asset {asset_id}: referenced by color_grade effect {} on clip {}",
-                        effect.id, clip.id
+                        "cannot remove asset {asset_id}: referenced by clip {}",
+                        clip.id
                     )));
+                }
+                for effect in &clip.effects {
+                    if let EffectKind::ColorGrade {
+                        lut_asset_id: Some(lut_id),
+                        ..
+                    } = &effect.kind
+                        && lut_id == asset_id
+                    {
+                        return Err(CoreError::validation(format!(
+                            "cannot remove asset {asset_id}: referenced by color_grade effect {} on clip {}",
+                            effect.id, clip.id
+                        )));
+                    }
                 }
             }
         }

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use iced::Rectangle;
 use kerframe_core::{
-    Asset, AssetId, AssetStatus, Clip, Project, ProjectSnapshot, TimeUs, TrackKind, scale_time_us,
+    Asset, AssetId, AssetStatus, Clip, Project, ProjectSnapshot, TimeUs, TrackKind,
 };
 use kerframe_media::{
     AssetFingerprint, MediaError, PeaksLevel, PeaksLevelRequest, ThumbnailBatchRequest,
@@ -521,13 +521,13 @@ impl TimelineMediaService {
                 (Asset, u64, Option<AssetFingerprint>, BTreeSet<TimeUs>),
             > = BTreeMap::new();
             for item in &visible {
-                let Some(asset_id) = item.clip.asset_id.as_ref() else {
+                let Some(asset_id) = item.clip.asset_id() else {
                     continue;
                 };
                 let Some(asset) = project.assets.get(asset_id) else {
                     continue;
                 };
-                if asset.status != AssetStatus::Online || item.clip.text.is_some() {
+                if asset.status != AssetStatus::Online || item.clip.is_text() {
                     continue;
                 }
                 let source_identity = AssetSourceIdentity::from_asset(asset);
@@ -948,10 +948,10 @@ impl TimelineMediaService {
                 ..
             } = &mut *state;
             for item in &visible {
-                let Some(asset_id) = item.clip.asset_id.as_ref() else {
+                let Some(asset_id) = item.clip.asset_id() else {
                     continue;
                 };
-                if item.clip.text.is_some() {
+                if item.clip.is_text() {
                     continue;
                 }
                 let Some(asset_state) = states.get(asset_id) else {
@@ -1644,7 +1644,7 @@ fn visible_timeline_clips<'a>(
         }
         let visible = visible_clips(track, viewport.start_us, viewport.end_us);
         for clip in visible {
-            let Some(asset_id) = clip.asset_id.as_ref() else {
+            let Some(asset_id) = clip.asset_id() else {
                 continue;
             };
             let Some(asset) = project.assets.get(asset_id) else {
@@ -1695,21 +1695,11 @@ fn clip_source_range(
     if visible_end_us <= visible_start_us || clip.duration <= 0 {
         return None;
     }
-    let speed = if clip.speed.is_finite() && clip.speed > 0.0 {
-        clip.speed
-    } else {
-        1.0
-    };
     let local_start = visible_start_us.saturating_sub(clip.timeline_start).max(0);
     let local_end = visible_end_us.saturating_sub(clip.timeline_start).max(0);
-    let start = clip
-        .source_in
-        .saturating_add(scale_time_us(local_start, speed).unwrap_or(0))
-        .max(0);
-    let end = clip
-        .source_in
-        .saturating_add(scale_time_us(local_end, speed).unwrap_or(0))
-        .max(0);
+    let first = clip.source_time_at(local_start)?.max(0);
+    let second = clip.source_time_at(local_end)?.max(0);
+    let (start, end) = (first.min(second), first.max(second));
     (end > start).then_some((start, end))
 }
 
@@ -1749,11 +1739,6 @@ fn filmstrip_slot_plans(
     if slot_duration_us <= 0 {
         return Vec::new();
     }
-    let speed = if clip.speed.is_finite() && clip.speed > 0.0 {
-        clip.speed
-    } else {
-        1.0
-    };
     let clip_start = clip.timeline_start;
     let offset = visible_start_us.saturating_sub(clip_start).max(0);
     let slot_index = offset / slot_duration_us;
@@ -1768,9 +1753,7 @@ fn filmstrip_slot_plans(
         let target_source_pts_us = if is_still_image {
             0
         } else {
-            clip.source_in
-                .saturating_add(scale_time_us(local, speed).unwrap_or(0))
-                .max(0)
+            clip.source_time_at(local).unwrap_or(clip.source_in).max(0)
         };
         plans.push(FilmstripSlotPlan {
             timeline_start_us: slot_start,
@@ -1795,8 +1778,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use kerframe_core::{
-        Asset, AssetId, AssetStatus, CanvasSettings, Clip, ClipId, Project, Track, TrackId,
-        TrackKind,
+        Asset, AssetId, AssetStatus, CanvasSettings, Clip, ClipId, Project, TimeRemap, Track,
+        TrackId, TrackKind,
     };
     use kerframe_media::{asset_from_probe, probe_file};
 
@@ -2138,7 +2121,10 @@ mod tests {
             500_000,
             1_000_000,
         );
-        clip.speed = 2.0;
+        clip.time_remap = TimeRemap::Constant {
+            speed: 2.0,
+            reverse: false,
+        };
         let viewport = TimelineViewport::new(0, 3_000_000, 600.0).expect("viewport");
         let plans = filmstrip_slot_plans(
             &clip,

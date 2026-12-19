@@ -71,3 +71,15 @@ define_id!(
     /// Stable opaque effect identifier, globally unique within a project.
     EffectId
 );
+define_id!(
+    /// Stable opaque compound timeline identifier.
+    CompoundId
+);
+define_id!(
+    /// Stable opaque transition identifier within a track.
+    TransitionId
+);
+define_id!(
+    /// Link-group identifier shared by synchronized audio/video clips.
+    LinkGroupId
+);

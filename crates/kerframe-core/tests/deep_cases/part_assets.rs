@@ -315,7 +315,10 @@ fn add_remove_track_restores_clips_and_original_index() {
             track: track_with_clip,
         }],
     );
-    assert_eq!(clip_ref(&engine, "c4").asset_id, Some(AssetId::from("v1")));
+    assert_eq!(
+        clip_ref(&engine, "c4").asset_id().cloned(),
+        Some(AssetId::from("v1"))
+    );
     engine.undo().unwrap();
     assert_eq!(engine.project(), &before);
 }
@@ -1163,7 +1166,7 @@ fn import_subtitles_validation_sorted_insert_and_undo() {
     );
     assert!(matches!(error, CoreError::Validation(_)));
     let mut both = plain_text_clip("both", "both", 5_000_000, 500_000);
-    both.asset_id = Some(AssetId::from("v1"));
+    both.content = ClipContent::Adjustment;
     let error = apply_err(
         &mut engine,
         vec![EditCommand::ImportSubtitles {

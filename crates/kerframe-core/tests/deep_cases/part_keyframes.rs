@@ -785,8 +785,8 @@ fn keyframes_follow_clip_on_move_and_split_with_continuity() {
     );
     let text_left = clip_ref(&engine, "sub").clone();
     let text_right = clip_ref(&engine, "sub_split_1000000").clone();
-    let left_text = text_left.text.as_ref().unwrap();
-    let right_text = text_right.text.as_ref().unwrap();
+    let left_text = text_left.text().unwrap();
+    let right_text = text_right.text().unwrap();
     assert_eq!(left_text.text, "aa bb");
     assert_eq!(
         left_text.words,

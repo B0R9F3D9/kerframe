@@ -1,13 +1,14 @@
 //! Typed post-processing effects (`Effect`, `EffectKind`, `EffectParam`) attached to clips.
 //!
-//! Effect parameters are `Animated<f32>` values so they support keyframes from day one; effect
+//! Effect parameters are scalar or RGB `Animated<T>` values so they support keyframes; effect
 //! kinds validate their own parameter ranges and expose typed getter/setter access for
 //! `SetProperty` and `AddKeyframe`/`RemoveKeyframe`.
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::geometry::{Animated, Rgba, finite_in_range};
+use crate::geometry::{Animated, Keyframe, Rgba, finite_in_range};
 use crate::ids::{AssetId, EffectId};
+use crate::model::Mask;
 use crate::time::TimeUs;
 
 /// Parameters that can be changed on an existing effect.
@@ -61,12 +62,21 @@ pub enum EffectKind {
         temperature: Animated<f32>,
         #[serde(default = "static_zero")]
         tint: Animated<f32>,
-        #[serde(default = "static_zero")]
-        lift: Animated<f32>,
-        #[serde(default = "static_one")]
-        gamma: Animated<f32>,
-        #[serde(default = "static_one")]
-        gain: Animated<f32>,
+        #[serde(
+            default = "static_color_zero",
+            deserialize_with = "deserialize_color_animated"
+        )]
+        lift: Animated<[f32; 3]>,
+        #[serde(
+            default = "static_color_one",
+            deserialize_with = "deserialize_color_animated"
+        )]
+        gamma: Animated<[f32; 3]>,
+        #[serde(
+            default = "static_color_one",
+            deserialize_with = "deserialize_color_animated"
+        )]
+        gain: Animated<[f32; 3]>,
         #[serde(default)]
         lut_asset_id: Option<AssetId>,
     },
@@ -87,6 +97,40 @@ fn static_zero() -> Animated<f32> {
 }
 fn static_one() -> Animated<f32> {
     Animated::Static(1.0)
+}
+fn static_color_zero() -> Animated<[f32; 3]> {
+    Animated::Static([0.0; 3])
+}
+
+fn deserialize_color_animated<'de, D>(deserializer: D) -> Result<Animated<[f32; 3]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Color(Animated<[f32; 3]>),
+        Scalar(Animated<f32>),
+    }
+    match Repr::deserialize(deserializer)? {
+        Repr::Color(value) => Ok(value),
+        Repr::Scalar(Animated::Static(value)) => Ok(Animated::Static([value; 3])),
+        Repr::Scalar(Animated::Keyframed(keyframes)) => Ok(Animated::Keyframed(
+            keyframes
+                .into_iter()
+                .map(|keyframe| {
+                    Keyframe::new(
+                        keyframe.time_us,
+                        [keyframe.value; 3],
+                        keyframe.interpolation,
+                    )
+                })
+                .collect(),
+        )),
+    }
+}
+fn static_color_one() -> Animated<[f32; 3]> {
+    Animated::Static([1.0; 3])
 }
 fn static_three() -> Animated<f32> {
     Animated::Static(3.0)
@@ -117,9 +161,9 @@ impl EffectKind {
             saturation: static_one(),
             temperature: static_zero(),
             tint: static_zero(),
-            lift: static_zero(),
-            gamma: static_one(),
-            gain: static_one(),
+            lift: static_color_zero(),
+            gamma: static_color_one(),
+            gain: static_color_one(),
             lut_asset_id: None,
         }
     }
@@ -175,9 +219,12 @@ impl EffectKind {
             (Self::ColorGrade { saturation, .. }, EffectParam::Saturation) => Ok(saturation),
             (Self::ColorGrade { temperature, .. }, EffectParam::Temperature) => Ok(temperature),
             (Self::ColorGrade { tint, .. }, EffectParam::Tint) => Ok(tint),
-            (Self::ColorGrade { lift, .. }, EffectParam::Lift) => Ok(lift),
-            (Self::ColorGrade { gamma, .. }, EffectParam::Gamma) => Ok(gamma),
-            (Self::ColorGrade { gain, .. }, EffectParam::Gain) => Ok(gain),
+            (
+                Self::ColorGrade { .. },
+                EffectParam::Lift | EffectParam::Gamma | EffectParam::Gain,
+            ) => Err(CoreError::validation(format!(
+                "effect {type_name} parameter {param:?} is a color triple, not a scalar"
+            ))),
             (Self::ChromaKey { similarity, .. }, EffectParam::Similarity) => Ok(similarity),
             (Self::ChromaKey { smoothness, .. }, EffectParam::Smoothness) => Ok(smoothness),
             (Self::ChromaKey { spill, .. }, EffectParam::Spill) => Ok(spill),
@@ -200,14 +247,46 @@ impl EffectKind {
             (Self::ColorGrade { saturation, .. }, EffectParam::Saturation) => Ok(saturation),
             (Self::ColorGrade { temperature, .. }, EffectParam::Temperature) => Ok(temperature),
             (Self::ColorGrade { tint, .. }, EffectParam::Tint) => Ok(tint),
-            (Self::ColorGrade { lift, .. }, EffectParam::Lift) => Ok(lift),
-            (Self::ColorGrade { gamma, .. }, EffectParam::Gamma) => Ok(gamma),
-            (Self::ColorGrade { gain, .. }, EffectParam::Gain) => Ok(gain),
+            (
+                Self::ColorGrade { .. },
+                EffectParam::Lift | EffectParam::Gamma | EffectParam::Gain,
+            ) => Err(CoreError::validation(format!(
+                "effect {type_name} parameter {param:?} is a color triple, not a scalar"
+            ))),
             (Self::ChromaKey { similarity, .. }, EffectParam::Similarity) => Ok(similarity),
             (Self::ChromaKey { smoothness, .. }, EffectParam::Smoothness) => Ok(smoothness),
             (Self::ChromaKey { spill, .. }, EffectParam::Spill) => Ok(spill),
             _ => Err(CoreError::validation(format!(
                 "effect {type_name} does not support parameter {param:?}"
+            ))),
+        }
+    }
+
+    /// Returns the RGB color triple parameter (`lift`, `gamma` or `gain`).
+    pub fn color_param(&self, param: EffectParam) -> Result<&Animated<[f32; 3]>, CoreError> {
+        let type_name = self.type_name();
+        match (self, param) {
+            (Self::ColorGrade { lift, .. }, EffectParam::Lift) => Ok(lift),
+            (Self::ColorGrade { gamma, .. }, EffectParam::Gamma) => Ok(gamma),
+            (Self::ColorGrade { gain, .. }, EffectParam::Gain) => Ok(gain),
+            _ => Err(CoreError::validation(format!(
+                "effect {type_name} parameter {param:?} is not a color triple parameter"
+            ))),
+        }
+    }
+
+    /// Returns the mutable RGB color triple parameter (`lift`, `gamma` or `gain`).
+    pub fn color_param_mut(
+        &mut self,
+        param: EffectParam,
+    ) -> Result<&mut Animated<[f32; 3]>, CoreError> {
+        let type_name = self.type_name();
+        match (self, param) {
+            (Self::ColorGrade { lift, .. }, EffectParam::Lift) => Ok(lift),
+            (Self::ColorGrade { gamma, .. }, EffectParam::Gamma) => Ok(gamma),
+            (Self::ColorGrade { gain, .. }, EffectParam::Gain) => Ok(gain),
+            _ => Err(CoreError::validation(format!(
+                "effect {type_name} parameter {param:?} is not a color triple parameter"
             ))),
         }
     }
@@ -233,9 +312,6 @@ impl EffectKind {
                 saturation,
                 temperature,
                 tint,
-                lift,
-                gamma,
-                gain,
                 ..
             } => {
                 transform(exposure);
@@ -243,9 +319,6 @@ impl EffectKind {
                 transform(saturation);
                 transform(temperature);
                 transform(tint);
-                transform(lift);
-                transform(gamma);
-                transform(gain);
             }
             Self::ChromaKey {
                 similarity,
@@ -260,6 +333,18 @@ impl EffectKind {
         }
     }
 
+    /// Applies a transformation to every animated RGB color parameter of the effect.
+    pub(crate) fn map_color_params(&mut self, transform: &mut impl FnMut(&mut Animated<[f32; 3]>)) {
+        if let Self::ColorGrade {
+            lift, gamma, gain, ..
+        } = self
+        {
+            transform(lift);
+            transform(gamma);
+            transform(gain);
+        }
+    }
+
     /// Clamps all animated parameter values into their validated ranges (used after trim/split
     /// inserts interpolated boundary keys that may overshoot on easing curves).
     pub(crate) fn clamp_animated_params(&mut self) {
@@ -269,6 +354,21 @@ impl EffectKind {
                 Animated::Keyframed(keyframes) => {
                     for keyframe in keyframes {
                         keyframe.value = keyframe.value.clamp(min, max);
+                    }
+                }
+            }
+        }
+        fn clamp_color(animated: &mut Animated<[f32; 3]>, min: f32, max: f32) {
+            let clamp_value = |value: &mut [f32; 3]| {
+                for channel in value {
+                    *channel = channel.clamp(min, max);
+                }
+            };
+            match animated {
+                Animated::Static(value) => clamp_value(value),
+                Animated::Keyframed(keyframes) => {
+                    for keyframe in keyframes {
+                        clamp_value(&mut keyframe.value);
                     }
                 }
             }
@@ -302,9 +402,9 @@ impl EffectKind {
                 clamp(saturation, 0.0, 4.0);
                 clamp(temperature, -1.0, 1.0);
                 clamp(tint, -1.0, 1.0);
-                clamp(lift, -1.0, 1.0);
-                clamp(gamma, 0.1, 4.0);
-                clamp(gain, 0.0, 4.0);
+                clamp_color(lift, -1.0, 1.0);
+                clamp_color(gamma, 0.1, 4.0);
+                clamp_color(gain, 0.0, 4.0);
             }
             Self::ChromaKey {
                 similarity,
@@ -378,15 +478,24 @@ impl EffectKind {
                 tint.validate_with(duration_us, |value| {
                     finite_in_range(*value, -1.0, 1.0, "tint")
                 })?;
-                lift.validate_with(duration_us, |value| {
-                    finite_in_range(*value, -1.0, 1.0, "lift")
-                })?;
-                gamma.validate_with(duration_us, |value| {
-                    finite_in_range(*value, 0.1, 4.0, "gamma")
-                })?;
-                gain.validate_with(duration_us, |value| {
-                    finite_in_range(*value, 0.0, 4.0, "gain")
-                })?;
+                let validate_color =
+                    |animated: &Animated<[f32; 3]>, min: f32, max: f32, name: &str| {
+                        animated.validate_with(duration_us, |value| {
+                            if value
+                                .iter()
+                                .all(|channel| channel.is_finite() && (min..=max).contains(channel))
+                            {
+                                Ok(())
+                            } else {
+                                Err(CoreError::validation(format!(
+                                    "{name} channels must be finite and within [{min}; {max}]"
+                                )))
+                            }
+                        })
+                    };
+                validate_color(lift, -1.0, 1.0, "lift")?;
+                validate_color(gamma, 0.1, 4.0, "gamma")?;
+                validate_color(gain, 0.0, 4.0, "gain")?;
             }
             Self::ChromaKey {
                 key_color,
@@ -421,6 +530,8 @@ pub struct Effect {
     pub kind: EffectKind,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Mask>,
 }
 
 fn default_true() -> bool {
@@ -433,6 +544,7 @@ impl Effect {
             id,
             kind,
             enabled: true,
+            mask: None,
         }
     }
 
@@ -440,6 +552,10 @@ impl Effect {
         if self.id.as_str().is_empty() {
             return Err(CoreError::validation("effect id must not be empty"));
         }
-        self.kind.validate(duration_us)
+        self.kind.validate(duration_us)?;
+        if let Some(mask) = &self.mask {
+            mask.validate(duration_us)?;
+        }
+        Ok(())
     }
 }

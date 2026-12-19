@@ -214,6 +214,20 @@ impl Animatable for Vec2 {
     }
 }
 
+impl Animatable for [f32; 3] {
+    fn lerp(from: Self, to: Self, t: f32) -> Self {
+        [
+            f32::lerp(from[0], to[0], t),
+            f32::lerp(from[1], to[1], t),
+            f32::lerp(from[2], to[2], t),
+        ]
+    }
+
+    fn zero() -> Self {
+        [0.0; 3]
+    }
+}
+
 /// A single keyframe bound to clip-local time (`0 <= time_us <= clip.duration`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Keyframe<T> {
@@ -348,20 +362,28 @@ pub fn sample_keyframes<T: Animatable>(keyframes: &[Keyframe<T>], local_time_us:
 pub enum AnimatedValue {
     Float(f32),
     Vec2(Vec2),
+    Color([f32; 3]),
 }
 
 impl AnimatedValue {
     pub fn as_f32(self) -> Option<f32> {
         match self {
             Self::Float(value) => Some(value),
-            Self::Vec2(_) => None,
+            Self::Vec2(_) | Self::Color(_) => None,
         }
     }
 
     pub fn as_vec2(self) -> Option<Vec2> {
         match self {
             Self::Vec2(value) => Some(value),
-            Self::Float(_) => None,
+            Self::Float(_) | Self::Color(_) => None,
+        }
+    }
+
+    pub fn as_color(self) -> Option<[f32; 3]> {
+        match self {
+            Self::Color(value) => Some(value),
+            Self::Float(_) | Self::Vec2(_) => None,
         }
     }
 }

@@ -31,7 +31,10 @@ fn rich_project_json_roundtrip_preserves_all_features() {
 
     // Rich video clip on a Video track with all transform/crop/layer/effect features.
     let mut c1 = media_clip("c1", "v1", 0, 1_000_000, 4_000_000);
-    c1.speed = 1.5;
+    c1.time_remap = TimeRemap::Constant {
+        speed: 1.5,
+        reverse: false,
+    };
     c1.enabled = false;
     c1.transform.position = Animated::Keyframed(vec![
         Keyframe::new(
@@ -114,9 +117,9 @@ fn rich_project_json_roundtrip_preserves_all_features() {
         *saturation = Animated::Static(1.2);
         *temperature = Animated::Static(-0.1);
         *tint = Animated::Static(0.05);
-        *lift = Animated::Static(-0.02);
-        *gamma = Animated::Static(1.05);
-        *gain = Animated::Static(1.1);
+        *lift = Animated::Static([-0.02; 3]);
+        *gamma = Animated::Static([1.05; 3]);
+        *gain = Animated::Static([1.1; 3]);
         *lut_asset_id = Some(AssetId::from("film_lut"));
     }
     let mut key = chroma_key_effect("fx_key");
@@ -302,7 +305,8 @@ fn from_json_str_rejects_broken_clip_invariants() {
 
     // Unknown asset reference.
     let mut unknown_asset = base.clone();
-    unknown_asset["timeline"]["tracks"][0]["clips"][0]["asset_id"] = serde_json::json!("ghost");
+    unknown_asset["timeline"]["tracks"][0]["clips"][0]["content"]["asset_id"] =
+        serde_json::json!("ghost");
     let error = from_json_str(&serde_json::to_string(&unknown_asset).unwrap()).unwrap_err();
     assert!(matches!(error, CoreError::UnknownAsset(_)), "{error}");
 
@@ -487,9 +491,12 @@ fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
         EditSource::Agent,
         vec![
             trim("c1", TrimEdge::End, 2_000_000),
-            set_prop(PropertyChange::ClipSpeed {
+            set_prop(PropertyChange::TimeRemap {
                 clip_id,
-                speed: 1.25,
+                value: TimeRemap::Constant {
+                    speed: 1.25,
+                    reverse: false,
+                },
             }),
         ],
     );

@@ -52,10 +52,11 @@ impl Drop for TempDir {
 pub use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, ApplyOutcome, Asset, AssetId, AssetKind,
     AssetMetadata, AssetStatus, AudioStreamInfo, BlendMode, CanvasSettings, ChangedEntities, Clip,
-    ClipId, ColorSpace, CoreError, Crop, EditCommand, EditSource, Effect, EffectId, EffectKind,
-    EffectParam, Interpolation, Keyframe, LayerParam, PixelFormat, Project, ProjectEngine,
-    ProjectEvent, ProjectMetadata, PropertyChange, Rational, Rgba, TextClipData, TextStyle, Track,
-    TrackId, TrackKind, Transaction, TrimEdge, Vec2, WordTiming, online_asset,
+    ClipContent, ClipId, ColorSpace, CompoundId, CoreError, Crop, EditCommand, EditSource, Effect,
+    EffectId, EffectKind, EffectParam, Interpolation, Keyframe, LayerParam, PixelFormat, Project,
+    ProjectEngine, ProjectEvent, ProjectMetadata, PropertyChange, Rational, Rgba, TextClipData,
+    TextStyle, TimeRemap, Track, TrackId, TrackKind, Transaction, TrimEdge, Vec2, WordTiming,
+    online_asset,
 };
 
 pub fn canvas() -> CanvasSettings {

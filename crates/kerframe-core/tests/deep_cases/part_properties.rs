@@ -339,41 +339,53 @@ fn set_property_clip_transform_layer_and_validation() {
     apply(
         &mut engine,
         "speed c2",
-        vec![set_prop(PropertyChange::ClipSpeed {
+        vec![set_prop(PropertyChange::TimeRemap {
             clip_id: ClipId::from("c2"),
-            speed: 2.0,
+            value: TimeRemap::Constant {
+                speed: 2.0,
+                reverse: false,
+            },
         })],
     );
-    assert!((clip_ref(&engine, "c2").speed - 2.0).abs() < f64::EPSILON);
+    assert!((clip_ref(&engine, "c2").speed() - 2.0).abs() < f64::EPSILON);
     engine.undo().unwrap();
     assert_eq!(engine.project(), &before);
     for bad in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, 1000.01] {
         let error = apply_err(
             &mut engine,
-            vec![set_prop(PropertyChange::ClipSpeed {
+            vec![set_prop(PropertyChange::TimeRemap {
                 clip_id: ClipId::from("c1"),
-                speed: bad,
+                value: TimeRemap::Constant {
+                    speed: bad,
+                    reverse: false,
+                },
             })],
         );
         assert!(matches!(error, CoreError::Validation(_)));
     }
     let error = apply_err(
         &mut engine,
-        vec![set_prop(PropertyChange::ClipSpeed {
+        vec![set_prop(PropertyChange::TimeRemap {
             clip_id: ClipId::from("c2"),
-            speed: 5.001,
+            value: TimeRemap::Constant {
+                speed: 5.001,
+                reverse: false,
+            },
         })],
     );
     assert!(matches!(error, CoreError::Validation(_)));
     apply(
         &mut engine,
         "speed c2 at limit",
-        vec![set_prop(PropertyChange::ClipSpeed {
+        vec![set_prop(PropertyChange::TimeRemap {
             clip_id: ClipId::from("c2"),
-            speed: 5.0,
+            value: TimeRemap::Constant {
+                speed: 5.0,
+                reverse: false,
+            },
         })],
     );
-    assert!((clip_ref(&engine, "c2").speed - 5.0).abs() < f64::EPSILON);
+    assert!((clip_ref(&engine, "c2").speed() - 5.0).abs() < f64::EPSILON);
     let error = apply_err(
         &mut engine,
         vec![set_prop(PropertyChange::Opacity {
@@ -1012,11 +1024,17 @@ fn set_property_track_metadata_and_text_variants() {
             value: new_text.clone(),
         })],
     );
-    assert_eq!(clip_ref(&engine, "sub").text, Some(new_text.clone()));
+    assert_eq!(
+        clip_ref(&engine, "sub").text().cloned(),
+        Some(new_text.clone())
+    );
     engine.undo().unwrap();
     assert_eq!(clip_ref(&engine, "sub"), &before_text);
     engine.redo().unwrap();
-    assert_eq!(clip_ref(&engine, "sub").text, Some(new_text.clone()));
+    assert_eq!(
+        clip_ref(&engine, "sub").text().cloned(),
+        Some(new_text.clone())
+    );
     let error = apply_err(
         &mut engine,
         vec![set_prop(PropertyChange::TextClip {
@@ -1168,9 +1186,12 @@ fn property_change_animated_property_and_command_json_roundtrip() {
             clip_id: ClipId::from("c1"),
             enabled: false,
         },
-        PropertyChange::ClipSpeed {
+        PropertyChange::TimeRemap {
             clip_id: ClipId::from("c1"),
-            speed: 1.5,
+            value: TimeRemap::Constant {
+                speed: 1.5,
+                reverse: false,
+            },
         },
         PropertyChange::TransformPosition {
             clip_id: ClipId::from("c1"),

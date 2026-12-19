@@ -1,9 +1,9 @@
 //! Project data model and validation: `Project`, `ProjectMetadata`, `CanvasSettings`, `Asset`,
 //! `AssetMetadata`, `Timeline`, `Track`, `Clip`, text/audio clip data and color metadata.
 //!
-//! Validation enforces even positive canvas dimensions, clip/source bounds, non-overlapping
-//! sorted clips on each track, global ID uniqueness, channel compatibility and exact
-//! `asset_id`/`text` exclusivity for clips.
+//! Validation enforces even positive canvas dimensions, clip/source bounds, tagged
+//! `ClipContent`/track compatibility, time-remap ranges, compound DAG limits, non-overlapping
+//! sorted clips, transition handles/overlaps, masks and global ID uniqueness.
 //!
 //! ```
 //! use kerframe_core::{CanvasSettings, Project, Rational};
@@ -26,12 +26,12 @@ use crate::audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking, audi
 use crate::effects::{Effect, EffectKind};
 use crate::error::CoreError;
 use crate::geometry::{Animated, Crop, LayerParams, Rgba, Transform, Vec2, finite_in_range};
-use crate::ids::{AssetId, ClipId, EffectId, TrackId};
+use crate::ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId, TrackId, TransitionId};
 use crate::time::{Rational, TimeUs, scale_time_us};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Upper bound accepted for `Clip::speed` to keep time arithmetic finite.
+/// Upper bound accepted for `Constant.speed` and `SpeedCurve` knots to keep time arithmetic finite.
 pub const MAX_CLIP_SPEED: f64 = 1000.0;
 
 /// Project-wide metadata that never affects rendering.
@@ -458,6 +458,146 @@ pub enum TrackKind {
     OverlayText,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RippleScope {
+    TrackOnly,
+    #[default]
+    AllUnlockedTracks,
+    LinkedTracks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    CrossDissolve,
+    DipToBlack,
+    Slide,
+    Wipe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionAlignment {
+    #[default]
+    Center,
+    StartAtCut,
+    EndAtCut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SlideDirection {
+    #[default]
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TransitionParams {
+    #[default]
+    CrossDissolve,
+    DipToBlack {
+        #[serde(default)]
+        dip_color: [f32; 3],
+    },
+    Slide {
+        #[serde(default)]
+        direction: SlideDirection,
+    },
+    Wipe {
+        #[serde(default)]
+        angle_deg: f32,
+        #[serde(default)]
+        feather: f32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Transition {
+    pub id: TransitionId,
+    pub left_clip_id: ClipId,
+    pub right_clip_id: ClipId,
+    pub kind: TransitionKind,
+    pub duration_us: TimeUs,
+    #[serde(default)]
+    pub alignment: TransitionAlignment,
+    #[serde(default)]
+    pub params: TransitionParams,
+}
+
+impl Transition {
+    /// Timeline overlap on the right side of the left clip.
+    #[must_use]
+    pub fn overlap_after_end(&self) -> TimeUs {
+        match self.alignment {
+            TransitionAlignment::Center => self.duration_us / 2,
+            TransitionAlignment::StartAtCut => self.duration_us,
+            TransitionAlignment::EndAtCut => 0,
+        }
+    }
+
+    /// Timeline overlap on the left side of the right clip.
+    #[must_use]
+    pub fn overlap_before_start(&self) -> TimeUs {
+        self.duration_us.saturating_sub(self.overlap_after_end())
+    }
+
+    fn validate_params(&self) -> Result<(), CoreError> {
+        if self.kind_matches_params() {
+            match &self.params {
+                TransitionParams::CrossDissolve | TransitionParams::Slide { .. } => Ok(()),
+                TransitionParams::DipToBlack { dip_color } => {
+                    if dip_color
+                        .iter()
+                        .all(|channel| channel.is_finite() && (0.0..=1.0).contains(channel))
+                    {
+                        Ok(())
+                    } else {
+                        Err(CoreError::validation(
+                            "dip_color channels must be finite and within [0.0; 1.0]",
+                        ))
+                    }
+                }
+                TransitionParams::Wipe { angle_deg, feather } => {
+                    if angle_deg.is_finite()
+                        && (0.0..360.0).contains(angle_deg)
+                        && feather.is_finite()
+                        && (0.0..=1.0).contains(feather)
+                    {
+                        Ok(())
+                    } else {
+                        Err(CoreError::validation(
+                            "wipe requires angle_deg in [0; 360) and feather in [0; 1]",
+                        ))
+                    }
+                }
+            }
+        } else {
+            Err(CoreError::validation(
+                "transition kind and params variant must match",
+            ))
+        }
+    }
+
+    fn kind_matches_params(&self) -> bool {
+        matches!(
+            (&self.kind, &self.params),
+            (
+                TransitionKind::CrossDissolve,
+                TransitionParams::CrossDissolve
+            ) | (
+                TransitionKind::DipToBlack,
+                TransitionParams::DipToBlack { .. }
+            ) | (TransitionKind::Slide, TransitionParams::Slide { .. })
+                | (TransitionKind::Wipe, TransitionParams::Wipe { .. })
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: TrackId,
@@ -470,10 +610,16 @@ pub struct Track {
     pub mute: bool,
     #[serde(default)]
     pub solo: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub hidden: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_effects: Vec<AudioEffect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ducking: Option<Ducking>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<Transition>,
 }
 
 impl Track {
@@ -485,8 +631,11 @@ impl Track {
             clips: Vec::new(),
             mute: false,
             solo: false,
+            locked: false,
+            hidden: false,
             audio_effects: Vec::new(),
             ducking: None,
+            transitions: Vec::new(),
         }
     }
 
@@ -753,20 +902,435 @@ impl AudioParams {
     }
 }
 
-/// A timeline clip: either a media clip (`asset_id`) or an inline text clip (`text`).
+/// What a clip contains. Serialized with an internal `kind` tag.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClipContent {
+    Media { asset_id: AssetId },
+    Text(TextClipData),
+    Adjustment,
+    Compound { compound_id: CompoundId },
+}
+
+/// One control point `(time_us, speed)` of a piecewise-linear speed curve.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpeedPoint {
+    #[serde(default)]
+    pub time_us: TimeUs,
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+}
+
+/// Piecewise-linear speed function over clip-local timeline time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedCurve {
+    #[serde(default = "default_speed_points")]
+    pub points: Vec<SpeedPoint>,
+}
+
+fn default_speed_points() -> Vec<SpeedPoint> {
+    vec![SpeedPoint {
+        time_us: 0,
+        speed: 1.0,
+    }]
+}
+
+impl Default for SpeedCurve {
+    fn default() -> Self {
+        Self {
+            points: default_speed_points(),
+        }
+    }
+}
+
+impl SpeedCurve {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.points.is_empty() {
+            return Err(CoreError::validation(
+                "speed curve must contain at least one point",
+            ));
+        }
+        let mut previous: Option<TimeUs> = None;
+        for point in &self.points {
+            if point.time_us < 0 {
+                return Err(CoreError::validation(
+                    "speed curve point time_us must be non-negative",
+                ));
+            }
+            if let Some(previous_time) = previous
+                && point.time_us <= previous_time
+            {
+                return Err(CoreError::validation(
+                    "speed curve points must be strictly ordered by time_us",
+                ));
+            }
+            if !point.speed.is_finite() || point.speed <= 0.0 || point.speed > MAX_CLIP_SPEED {
+                return Err(CoreError::validation(format!(
+                    "speed curve point speed must be finite and within (0.0; {MAX_CLIP_SPEED}]"
+                )));
+            }
+            previous = Some(point.time_us);
+        }
+        Ok(())
+    }
+
+    /// Piecewise-linear speed at clip-local `time_us`; outside the knots it continues with the
+    /// extreme point speed.
+    #[must_use]
+    pub fn speed_at(&self, time_us: TimeUs) -> f64 {
+        let Some(first) = self.points.first() else {
+            return 1.0;
+        };
+        if time_us <= first.time_us {
+            return first.speed;
+        }
+        let Some(last) = self.points.last() else {
+            return first.speed;
+        };
+        if time_us >= last.time_us {
+            return last.speed;
+        }
+        let right_index = self
+            .points
+            .partition_point(|point| point.time_us <= time_us);
+        let Some(right) = self.points.get(right_index) else {
+            return last.speed;
+        };
+        let Some(left) = right_index
+            .checked_sub(1)
+            .and_then(|index| self.points.get(index))
+        else {
+            return right.speed;
+        };
+        let span = (right.time_us - left.time_us) as f64;
+        if span <= 0.0 {
+            return right.speed;
+        }
+        let progress = (time_us - left.time_us) as f64 / span;
+        left.speed + (right.speed - left.speed) * progress
+    }
+
+    /// Integral of speed from `0` to `time_us`, rounded to integer microseconds.
+    #[must_use]
+    pub fn integral_us(&self, time_us: TimeUs) -> Option<TimeUs> {
+        self.integral_seconds(time_us).and_then(round_microseconds)
+    }
+
+    fn integral_seconds(&self, time_us: TimeUs) -> Option<f64> {
+        let first_speed = self.points.first().map_or(1.0, |point| point.speed);
+        if time_us <= 0 {
+            return Some(time_us as f64 * first_speed);
+        }
+        let target = time_us as f64;
+        let mut accumulated = 0.0_f64;
+        let mut previous_time = 0.0_f64;
+        let mut previous_speed = first_speed;
+        for point in &self.points {
+            let point_time = point.time_us as f64;
+            if point_time <= 0.0 {
+                previous_speed = point.speed;
+                continue;
+            }
+            if point_time >= target {
+                let span = point_time - previous_time;
+                let target_speed = if span > 0.0 {
+                    previous_speed
+                        + (point.speed - previous_speed) * (target - previous_time) / span
+                } else {
+                    point.speed
+                };
+                accumulated += 0.5 * (previous_speed + target_speed) * (target - previous_time);
+                return Some(accumulated);
+            }
+            accumulated += 0.5 * (previous_speed + point.speed) * (point_time - previous_time);
+            previous_time = point_time;
+            previous_speed = point.speed;
+        }
+        accumulated += previous_speed * (target - previous_time);
+        Some(accumulated).filter(|value| value.is_finite())
+    }
+
+    /// Largest clip-local timeline time whose integrated source duration does not exceed
+    /// `source_us`, rounded down to whole microseconds.
+    #[must_use]
+    pub fn inverse_integral_us(&self, source_us: TimeUs) -> Option<TimeUs> {
+        if source_us <= 0 {
+            return Some(0);
+        }
+        let target = source_us as f64;
+        let first_speed = self.points.first().map_or(1.0, |point| point.speed);
+        let mut accumulated = 0.0_f64;
+        let mut previous_time = 0.0_f64;
+        let mut previous_speed = first_speed;
+        for point in &self.points {
+            let point_time = point.time_us as f64;
+            if point_time <= 0.0 {
+                previous_speed = point.speed;
+                continue;
+            }
+            let span = point_time - previous_time;
+            let segment = 0.5 * (previous_speed + point.speed) * span;
+            if accumulated + segment >= target {
+                let delta_from = target - accumulated;
+                let slope = (point.speed - previous_speed) / span;
+                let delta = if slope.abs() < 1e-12 {
+                    delta_from / previous_speed
+                } else {
+                    let discriminant = previous_speed * previous_speed + 2.0 * slope * delta_from;
+                    if discriminant <= 0.0 {
+                        0.0
+                    } else {
+                        (-previous_speed + discriminant.sqrt()) / slope
+                    }
+                };
+                let local = previous_time + delta.clamp(0.0, span);
+                return floor_microseconds(local);
+            }
+            accumulated += segment;
+            previous_time = point_time;
+            previous_speed = point.speed;
+        }
+        let remaining = (target - accumulated).max(0.0) / previous_speed;
+        floor_microseconds(previous_time + remaining)
+    }
+}
+
+fn round_microseconds(value: f64) -> Option<TimeUs> {
+    if !value.is_finite() || value < i64::MIN as f64 || value >= i64::MAX as f64 {
+        return None;
+    }
+    Some(value.round() as TimeUs)
+}
+
+fn floor_microseconds(value: f64) -> Option<TimeUs> {
+    if !value.is_finite() || value < i64::MIN as f64 || value >= i64::MAX as f64 {
+        return None;
+    }
+    Some(value.floor() as TimeUs)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TimeRemap {
+    Constant {
+        #[serde(default = "default_speed")]
+        speed: f64,
+        #[serde(default)]
+        reverse: bool,
+    },
+    SpeedCurve {
+        #[serde(default)]
+        curve: SpeedCurve,
+        #[serde(default)]
+        reverse: bool,
+    },
+    FreezeFrame {
+        source_time_us: TimeUs,
+    },
+}
+
+impl Default for TimeRemap {
+    fn default() -> Self {
+        Self::Constant {
+            speed: 1.0,
+            reverse: false,
+        }
+    }
+}
+
+impl TimeRemap {
+    #[must_use]
+    pub fn constant_speed(&self) -> Option<f64> {
+        match self {
+            Self::Constant { speed, .. } => Some(*speed),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_reversed(&self) -> bool {
+        match self {
+            Self::Constant { reverse, .. } | Self::SpeedCurve { reverse, .. } => *reverse,
+            Self::FreezeFrame { .. } => false,
+        }
+    }
+
+    #[must_use]
+    pub fn speed_at(&self, local_time_us: TimeUs) -> f64 {
+        match self {
+            Self::Constant { speed, .. } => *speed,
+            Self::SpeedCurve { curve, .. } => curve.speed_at(local_time_us),
+            Self::FreezeFrame { .. } => 0.0,
+        }
+    }
+
+    /// Source-time duration consumed over `timeline_duration_us`.
+    #[must_use]
+    pub fn source_duration_us(&self, timeline_duration_us: TimeUs) -> Option<TimeUs> {
+        match self {
+            Self::Constant { speed, .. } => scale_time_us(timeline_duration_us, *speed),
+            Self::SpeedCurve { curve, .. } => curve.integral_us(timeline_duration_us),
+            Self::FreezeFrame { .. } => Some(0),
+        }
+    }
+
+    /// Source-time offset from the clip's source start after `local_time_us`.
+    #[must_use]
+    pub fn source_offset_us(&self, local_time_us: TimeUs) -> Option<TimeUs> {
+        match self {
+            Self::Constant { speed, .. } => scale_time_us(local_time_us.max(0), *speed),
+            Self::SpeedCurve { curve, .. } => curve.integral_us(local_time_us.max(0)),
+            Self::FreezeFrame { .. } => Some(0),
+        }
+    }
+
+    /// Source time consumed over `timeline_us` of timeline time immediately before the clip
+    /// start, where the curve continues with the constant speed of its first knot.
+    #[must_use]
+    pub fn source_before_start_us(&self, timeline_us: TimeUs) -> Option<TimeUs> {
+        if timeline_us <= 0 {
+            return Some(0);
+        }
+        match self {
+            Self::Constant { speed, .. } => scale_time_us(timeline_us, *speed),
+            Self::SpeedCurve { curve, .. } => {
+                let speed = curve.speed_at(0);
+                if !speed.is_finite() || speed <= 0.0 {
+                    return None;
+                }
+                scale_time_us(timeline_us, speed)
+            }
+            Self::FreezeFrame { .. } => Some(0),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        match self {
+            Self::Constant { speed, .. } => {
+                if !speed.is_finite() || *speed <= 0.0 || *speed > MAX_CLIP_SPEED {
+                    return Err(CoreError::validation(format!(
+                        "constant speed must be finite and within (0.0; {MAX_CLIP_SPEED}]"
+                    )));
+                }
+                Ok(())
+            }
+            Self::SpeedCurve { curve, .. } => curve.validate(),
+            Self::FreezeFrame { source_time_us } => {
+                if *source_time_us < 0 {
+                    return Err(CoreError::validation(
+                        "freeze frame source_time_us must be non-negative",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskKind {
+    #[default]
+    Rect,
+    Ellipse,
+}
+
+fn default_mask_size() -> Animated<Vec2> {
+    Animated::Static(Vec2::new(1.0, 1.0))
+}
+
+fn default_mask_center() -> Animated<Vec2> {
+    Animated::Static(Vec2::ZERO)
+}
+
+fn default_mask_rotation() -> Animated<f32> {
+    Animated::Static(0.0)
+}
+
+fn default_mask_feather() -> Animated<f32> {
+    Animated::Static(0.0)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mask {
+    #[serde(default)]
+    pub kind: MaskKind,
+    #[serde(default = "default_mask_center")]
+    pub center: Animated<Vec2>,
+    #[serde(default = "default_mask_size")]
+    pub size: Animated<Vec2>,
+    #[serde(default = "default_mask_rotation")]
+    pub rotation_deg: Animated<f32>,
+    #[serde(default = "default_mask_feather")]
+    pub feather: Animated<f32>,
+    #[serde(default)]
+    pub invert: bool,
+}
+
+impl Default for Mask {
+    fn default() -> Self {
+        Self {
+            kind: MaskKind::Rect,
+            center: Animated::Static(Vec2::ZERO),
+            size: default_mask_size(),
+            rotation_deg: Animated::Static(0.0),
+            feather: Animated::Static(0.0),
+            invert: false,
+        }
+    }
+}
+
+impl Mask {
+    pub fn validate(&self, duration_us: TimeUs) -> Result<(), CoreError> {
+        self.center.validate_with(duration_us, |value| {
+            if value.is_finite() {
+                Ok(())
+            } else {
+                Err(CoreError::validation("mask center must be finite"))
+            }
+        })?;
+        self.size.validate_with(duration_us, |value| {
+            if value.x.is_finite()
+                && value.y.is_finite()
+                && value.x > 0.0
+                && value.x <= 1.0
+                && value.y > 0.0
+                && value.y <= 1.0
+            {
+                Ok(())
+            } else {
+                Err(CoreError::validation(
+                    "mask size must be within (0.0; 1.0] on both axes",
+                ))
+            }
+        })?;
+        self.rotation_deg.validate_with(duration_us, |value| {
+            if value.is_finite() {
+                Ok(())
+            } else {
+                Err(CoreError::validation("mask rotation_deg must be finite"))
+            }
+        })?;
+        self.feather.validate_with(duration_us, |value| {
+            finite_in_range(*value, 0.0, 1.0, "mask feather")
+        })?;
+        Ok(())
+    }
+}
+
+/// A timeline clip with tagged content, time remapping and optional mask.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: ClipId,
-    #[serde(default)]
-    pub asset_id: Option<AssetId>,
-    #[serde(default)]
-    pub text: Option<TextClipData>,
+    pub content: ClipContent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_group: Option<LinkGroupId>,
     pub timeline_start: TimeUs,
     #[serde(default)]
     pub source_in: TimeUs,
     pub duration: TimeUs,
-    #[serde(default = "default_speed")]
-    pub speed: f64,
+    #[serde(default)]
+    pub time_remap: TimeRemap,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -777,6 +1341,8 @@ pub struct Clip {
     pub layer_params: LayerParams,
     #[serde(default)]
     pub effects: Vec<Effect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Mask>,
     #[serde(default)]
     pub audio: AudioParams,
 }
@@ -790,6 +1356,31 @@ fn default_enabled() -> bool {
 }
 
 impl Clip {
+    fn base(
+        id: ClipId,
+        content: ClipContent,
+        timeline_start: TimeUs,
+        source_in: TimeUs,
+        duration: TimeUs,
+    ) -> Self {
+        Self {
+            id,
+            content,
+            link_group: None,
+            timeline_start,
+            source_in,
+            duration,
+            time_remap: TimeRemap::default(),
+            enabled: true,
+            transform: Transform::default(),
+            crop: Crop::default(),
+            layer_params: LayerParams::default(),
+            effects: Vec::new(),
+            mask: None,
+            audio: AudioParams::default(),
+        }
+    }
+
     pub fn new_media(
         id: ClipId,
         asset_id: AssetId,
@@ -797,21 +1388,13 @@ impl Clip {
         source_in: TimeUs,
         duration: TimeUs,
     ) -> Self {
-        Self {
+        Self::base(
             id,
-            asset_id: Some(asset_id),
-            text: None,
+            ClipContent::Media { asset_id },
             timeline_start,
             source_in,
             duration,
-            speed: 1.0,
-            enabled: true,
-            transform: Transform::default(),
-            crop: Crop::default(),
-            layer_params: LayerParams::default(),
-            effects: Vec::new(),
-            audio: AudioParams::default(),
-        }
+        )
     }
 
     pub fn new_text(
@@ -820,19 +1403,113 @@ impl Clip {
         timeline_start: TimeUs,
         duration: TimeUs,
     ) -> Self {
-        let mut clip =
-            Self::new_media(id, AssetId::new(String::new()), timeline_start, 0, duration);
-        clip.asset_id = None;
-        clip.text = Some(text);
-        clip
+        Self::base(id, ClipContent::Text(text), timeline_start, 0, duration)
+    }
+
+    pub fn new_adjustment(id: ClipId, timeline_start: TimeUs, duration: TimeUs) -> Self {
+        Self::base(id, ClipContent::Adjustment, timeline_start, 0, duration)
+    }
+
+    pub fn new_compound(
+        id: ClipId,
+        compound_id: CompoundId,
+        timeline_start: TimeUs,
+        source_in: TimeUs,
+        duration: TimeUs,
+    ) -> Self {
+        Self::base(
+            id,
+            ClipContent::Compound { compound_id },
+            timeline_start,
+            source_in,
+            duration,
+        )
     }
 
     pub fn timeline_end(&self) -> TimeUs {
         self.timeline_start.saturating_add(self.duration)
     }
 
+    #[must_use]
+    pub fn asset_id(&self) -> Option<&AssetId> {
+        match &self.content {
+            ClipContent::Media { asset_id } => Some(asset_id),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn text(&self) -> Option<&TextClipData> {
+        match &self.content {
+            ClipContent::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn text_mut(&mut self) -> Option<&mut TextClipData> {
+        match &mut self.content {
+            ClipContent::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn is_text(&self) -> bool {
-        self.text.is_some()
+        matches!(self.content, ClipContent::Text(_))
+    }
+
+    #[must_use]
+    pub fn is_adjustment(&self) -> bool {
+        matches!(self.content, ClipContent::Adjustment)
+    }
+
+    #[must_use]
+    pub fn is_compound(&self) -> bool {
+        matches!(self.content, ClipContent::Compound { .. })
+    }
+
+    #[must_use]
+    pub fn compound_id(&self) -> Option<&CompoundId> {
+        match &self.content {
+            ClipContent::Compound { compound_id } => Some(compound_id),
+            _ => None,
+        }
+    }
+
+    /// End of the consumed source range, excluding FreezeFrame which keeps `source_end == source_in`.
+    #[must_use]
+    pub fn source_end(&self) -> Option<TimeUs> {
+        match &self.time_remap {
+            TimeRemap::FreezeFrame { .. } => Some(self.source_in),
+            _ => self
+                .source_in
+                .checked_add(self.time_remap.source_duration_us(self.duration)?),
+        }
+    }
+
+    /// Source timestamp sampled at clip-local timeline time.
+    #[must_use]
+    pub fn source_time_at(&self, local_time_us: TimeUs) -> Option<TimeUs> {
+        match &self.time_remap {
+            TimeRemap::FreezeFrame { source_time_us } => Some(*source_time_us),
+            _ => {
+                let total = self.time_remap.source_duration_us(self.duration)?;
+                let clamped = local_time_us.clamp(0, self.duration);
+                let offset = self.time_remap.source_offset_us(clamped)?;
+                let effective = if self.time_remap.is_reversed() {
+                    total.checked_sub(offset)?
+                } else {
+                    offset
+                };
+                self.source_in.checked_add(effective)
+            }
+        }
+    }
+
+    /// Effective playback speed used by legacy 1×/varispeed paths.
+    #[must_use]
+    pub fn speed(&self) -> f64 {
+        self.time_remap.speed_at(0)
     }
 
     pub fn has_effect(&self, effect_id: &EffectId) -> bool {
@@ -852,6 +1529,8 @@ pub struct Project {
     #[serde(default)]
     pub timeline: Timeline,
     #[serde(default)]
+    pub compounds: BTreeMap<CompoundId, Timeline>,
+    #[serde(default)]
     pub audio_master: AudioMaster,
 }
 
@@ -863,6 +1542,7 @@ impl Project {
             canvas,
             assets: BTreeMap::new(),
             timeline: Timeline::default(),
+            compounds: BTreeMap::new(),
             audio_master: AudioMaster::default(),
         }
     }
@@ -925,11 +1605,83 @@ impl Project {
             }
             asset.validate()?;
         }
+        self.validate_compounds()?;
         validate_unique_ids(self)?;
         for track in &self.timeline.tracks {
             self.validate_track(track)?;
         }
+        for (compound_id, timeline) in &self.compounds {
+            if compound_id.as_str().is_empty() {
+                return Err(CoreError::validation("compound id must not be empty"));
+            }
+            for track in &timeline.tracks {
+                self.validate_track(track)?;
+            }
+            crate::audio_dsp::audio_dsp_levels_in_tracks(&timeline.tracks)?;
+        }
         audio_dsp_levels(self)?;
+        Ok(())
+    }
+
+    fn validate_compounds(&self) -> Result<(), CoreError> {
+        let mut edges: BTreeMap<CompoundId, BTreeSet<CompoundId>> = self
+            .compounds
+            .keys()
+            .map(|id| (id.clone(), BTreeSet::new()))
+            .collect();
+        let mut top_level_refs = BTreeSet::new();
+        for timeline in std::iter::once(&self.timeline).chain(self.compounds.values()) {
+            for track in &timeline.tracks {
+                for clip in &track.clips {
+                    let Some(compound_id) = clip.compound_id() else {
+                        continue;
+                    };
+                    if !self.compounds.contains_key(compound_id) {
+                        return Err(CoreError::validation(format!(
+                            "clip {} references unknown compound {compound_id}",
+                            clip.id
+                        )));
+                    }
+                }
+            }
+        }
+        for track in &self.timeline.tracks {
+            for clip in &track.clips {
+                if let Some(compound_id) = clip.compound_id() {
+                    top_level_refs.insert(compound_id.clone());
+                }
+            }
+        }
+        for (source, timeline) in &self.compounds {
+            let Some(targets) = edges.get_mut(source) else {
+                continue;
+            };
+            for track in &timeline.tracks {
+                for clip in &track.clips {
+                    if let Some(target) = clip.compound_id() {
+                        targets.insert(target.clone());
+                    }
+                }
+            }
+        }
+        let mut state = BTreeMap::new();
+        let mut depths = BTreeMap::new();
+        for compound_id in self.compounds.keys() {
+            let depth = compound_depth(compound_id, &edges, &mut state, &mut depths)?;
+            if depth > MAX_COMPOUND_DEPTH {
+                return Err(CoreError::validation(format!(
+                    "compound nesting depth exceeds {MAX_COMPOUND_DEPTH}"
+                )));
+            }
+        }
+        for compound_id in &top_level_refs {
+            let depth = compound_depth(compound_id, &edges, &mut state, &mut depths)?;
+            if depth > MAX_COMPOUND_DEPTH {
+                return Err(CoreError::validation(format!(
+                    "compound nesting depth exceeds {MAX_COMPOUND_DEPTH}"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -954,7 +1706,223 @@ impl Project {
             self.validate_clip(track.kind, clip)?;
         }
         validate_track_sequence(track)?;
+        self.validate_transitions(track)?;
         self.validate_audio_crossfades(track)
+    }
+
+    fn validate_transitions(&self, track: &Track) -> Result<(), CoreError> {
+        if track.kind == TrackKind::Audio && !track.transitions.is_empty() {
+            return Err(CoreError::validation(format!(
+                "track {} is audio: use AudioParams.crossfade_out instead of Track.transitions",
+                track.id
+            )));
+        }
+        let mut pairs = BTreeSet::new();
+        let mut previous_left_end: Option<TimeUs> = None;
+        for transition in &track.transitions {
+            if transition.id.as_str().is_empty() {
+                return Err(CoreError::validation("transition id must not be empty"));
+            }
+            if transition.duration_us <= 0 {
+                return Err(CoreError::validation(
+                    "transition duration_us must be positive",
+                ));
+            }
+            transition.validate_params()?;
+            if !pairs.insert((
+                transition.left_clip_id.clone(),
+                transition.right_clip_id.clone(),
+            )) {
+                return Err(CoreError::validation(
+                    "duplicate transition for the same clip pair",
+                ));
+            }
+            let left_index = track
+                .clips
+                .iter()
+                .position(|clip| clip.id == transition.left_clip_id)
+                .ok_or_else(|| {
+                    CoreError::validation(format!(
+                        "transition {} references unknown left clip {}",
+                        transition.id, transition.left_clip_id
+                    ))
+                })?;
+            let right_index = track
+                .clips
+                .iter()
+                .position(|clip| clip.id == transition.right_clip_id)
+                .ok_or_else(|| {
+                    CoreError::validation(format!(
+                        "transition {} references unknown right clip {}",
+                        transition.id, transition.right_clip_id
+                    ))
+                })?;
+            if right_index != left_index + 1 {
+                return Err(CoreError::validation(
+                    "transitions require adjacent clips on the same track",
+                ));
+            }
+            let left = &track.clips[left_index];
+            let right = &track.clips[right_index];
+            if left.timeline_end() != right.timeline_start {
+                return Err(CoreError::validation(
+                    "transitions require touching adjacent clips",
+                ));
+            }
+            if let Some(previous) = previous_left_end
+                && left.timeline_end() < previous
+            {
+                return Err(CoreError::validation(
+                    "track transitions must be ordered by left clip end",
+                ));
+            }
+            previous_left_end = Some(left.timeline_end());
+            self.validate_transition_handles(
+                left,
+                right,
+                transition.overlap_after_end(),
+                transition.overlap_before_start(),
+            )?;
+        }
+        for clip in &track.clips {
+            let before_start: TimeUs = track
+                .transitions
+                .iter()
+                .filter(|transition| transition.right_clip_id == clip.id)
+                .map(Transition::overlap_before_start)
+                .sum();
+            let after_end: TimeUs = track
+                .transitions
+                .iter()
+                .filter(|transition| transition.left_clip_id == clip.id)
+                .map(Transition::overlap_after_end)
+                .sum();
+            if before_start.saturating_add(after_end) > clip.duration {
+                return Err(CoreError::validation(format!(
+                    "transitions on clip {} overlap beyond its duration",
+                    clip.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_transition_handles(
+        &self,
+        left: &Clip,
+        right: &Clip,
+        need_left_tail: TimeUs,
+        need_right_head: TimeUs,
+    ) -> Result<(), CoreError> {
+        if need_left_tail > 0
+            && let Some((_, tail)) = self.clip_handles(left)?
+            && tail < need_left_tail
+        {
+            return Err(CoreError::validation(
+                "transition exceeds left clip available tail handle",
+            ));
+        }
+        if need_right_head > 0
+            && let Some((head, _)) = self.clip_handles(right)?
+            && head < need_right_head
+        {
+            return Err(CoreError::validation(
+                "transition exceeds right clip available head handle",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `(head, tail)` timeline handles in microseconds, or `None` for static clips
+    /// that hold their frame indefinitely.
+    fn clip_handles(&self, clip: &Clip) -> Result<Option<(TimeUs, TimeUs)>, CoreError> {
+        if matches!(clip.time_remap, TimeRemap::FreezeFrame { .. }) {
+            return Ok(None);
+        }
+        let (source_limit, source_in, source_end) = match &clip.content {
+            ClipContent::Media { asset_id } => {
+                let asset = self.assets.get(asset_id).ok_or_else(|| {
+                    CoreError::validation(format!("clip {} references unknown asset", clip.id))
+                })?;
+                if asset.kind.is_static() {
+                    return Ok(None);
+                }
+                (
+                    asset.metadata.duration_us,
+                    clip.source_in,
+                    clip.source_end().ok_or_else(|| {
+                        CoreError::validation(format!("clip {} source range overflows", clip.id))
+                    })?,
+                )
+            }
+            ClipContent::Text(_) | ClipContent::Adjustment => return Ok(None),
+            ClipContent::Compound { compound_id } => {
+                let timeline = self.compounds.get(compound_id).ok_or_else(|| {
+                    CoreError::validation(format!(
+                        "clip {} references unknown compound {compound_id}",
+                        clip.id
+                    ))
+                })?;
+                (
+                    max_timeline_end(timeline),
+                    clip.source_in,
+                    clip.source_end().ok_or_else(|| {
+                        CoreError::validation(format!("clip {} source range overflows", clip.id))
+                    })?,
+                )
+            }
+        };
+        let reversed = clip.time_remap.is_reversed();
+        let available_head = if reversed {
+            source_limit.saturating_sub(source_end)
+        } else {
+            source_in.max(0)
+        };
+        let available_tail = if reversed {
+            source_in.max(0)
+        } else {
+            source_limit.saturating_sub(source_end)
+        };
+        match &clip.time_remap {
+            TimeRemap::Constant { speed, .. } => {
+                if !speed.is_finite() || *speed <= 0.0 {
+                    return Err(CoreError::validation(format!(
+                        "clip {} has invalid constant speed",
+                        clip.id
+                    )));
+                }
+                Ok(Some((
+                    ((available_head.max(0) as f64) / *speed).floor().max(0.0) as TimeUs,
+                    ((available_tail.max(0) as f64) / *speed).floor().max(0.0) as TimeUs,
+                )))
+            }
+            TimeRemap::SpeedCurve { curve, .. } => {
+                let start_speed = curve.speed_at(0);
+                if !start_speed.is_finite() || start_speed <= 0.0 {
+                    return Err(CoreError::validation(format!(
+                        "clip {} has invalid speed curve",
+                        clip.id
+                    )));
+                }
+                let head = ((available_head.max(0) as f64) / start_speed)
+                    .floor()
+                    .max(0.0) as TimeUs;
+                let base_source = curve.integral_us(clip.duration).ok_or_else(|| {
+                    CoreError::validation(format!("clip {} source range overflows", clip.id))
+                })?;
+                let limit = base_source
+                    .checked_add(available_tail.max(0))
+                    .ok_or_else(|| {
+                        CoreError::validation(format!("clip {} handle range overflows", clip.id))
+                    })?;
+                let absolute = curve.inverse_integral_us(limit).ok_or_else(|| {
+                    CoreError::validation(format!("clip {} handle range overflows", clip.id))
+                })?;
+                let tail = absolute.saturating_sub(clip.duration).max(0);
+                Ok(Some((head, tail)))
+            }
+            TimeRemap::FreezeFrame { .. } => Ok(None),
+        }
     }
 
     fn validate_audio_crossfades(&self, track: &Track) -> Result<(), CoreError> {
@@ -982,29 +1950,71 @@ impl Project {
                 ));
             }
             previous_handle = after;
-            let source_end = left
+            let left_limit = self.clip_source_limit(left).ok_or_else(|| {
+                CoreError::validation("audio crossfade requires a media or compound clip")
+            })?;
+            let right_limit = self.clip_source_limit(right).ok_or_else(|| {
+                CoreError::validation("audio crossfade requires a media or compound clip")
+            })?;
+            let left_total = left
+                .time_remap
+                .source_duration_us(left.duration)
+                .ok_or_else(|| CoreError::validation("audio crossfade source range overflows"))?;
+            let left_extended = left
                 .duration
                 .checked_add(after)
-                .and_then(|duration| scale_time_us(duration, left.speed))
-                .and_then(|consumed| left.source_in.checked_add(consumed));
-            let handle_start = scale_time_us(before, right.speed)
-                .and_then(|consumed| right.source_in.checked_sub(consumed));
-            let source_len = left
-                .asset_id
-                .as_ref()
-                .and_then(|id| self.find_asset(id))
-                .map(|asset| asset.metadata.duration_us);
-            if source_end
-                .zip(source_len)
-                .is_none_or(|(end, len)| end > len)
-                || handle_start.is_none_or(|start| start < 0)
-            {
+                .and_then(|duration| left.time_remap.source_duration_us(duration))
+                .ok_or_else(|| CoreError::validation("audio crossfade source range overflows"))?;
+            let left_ok = if left.time_remap.is_reversed() {
+                left.source_in
+                    .checked_add(left_total)
+                    .and_then(|end| end.checked_sub(left_extended))
+                    .is_some_and(|start| start >= 0)
+            } else {
+                left.source_in
+                    .checked_add(left_extended)
+                    .is_some_and(|end| end <= left_limit)
+            };
+            let right_total = right
+                .time_remap
+                .source_duration_us(right.duration)
+                .ok_or_else(|| CoreError::validation("audio crossfade source range overflows"))?;
+            let right_before = right
+                .time_remap
+                .source_before_start_us(before)
+                .ok_or_else(|| CoreError::validation("audio crossfade source range overflows"))?;
+            let right_ok = if right.time_remap.is_reversed() {
+                right
+                    .source_in
+                    .checked_add(right_total)
+                    .and_then(|end| end.checked_add(right_before))
+                    .is_some_and(|end| end <= right_limit)
+            } else {
+                right
+                    .source_in
+                    .checked_sub(right_before)
+                    .is_some_and(|start| start >= 0)
+            };
+            if !left_ok || !right_ok {
                 return Err(CoreError::validation(
                     "audio crossfade requires source samples on both sides of the edit",
                 ));
             }
         }
         Ok(())
+    }
+
+    fn clip_source_limit(&self, clip: &Clip) -> Option<TimeUs> {
+        match &clip.content {
+            ClipContent::Media { asset_id } => self
+                .assets
+                .get(asset_id)
+                .map(|asset| asset.metadata.duration_us),
+            ClipContent::Compound { compound_id } => {
+                self.compounds.get(compound_id).map(max_timeline_end)
+            }
+            ClipContent::Text(_) | ClipContent::Adjustment => None,
+        }
     }
 
     fn validate_clip(&self, track_kind: TrackKind, clip: &Clip) -> Result<(), CoreError> {
@@ -1029,29 +2039,96 @@ impl Project {
                 clip.id
             )));
         }
-        if !clip.speed.is_finite() || clip.speed <= 0.0 || clip.speed > MAX_CLIP_SPEED {
-            return Err(CoreError::validation(format!(
-                "clip {} speed must be finite and within (0.0; {MAX_CLIP_SPEED}]",
-                clip.id
-            )));
+        clip.time_remap.validate()?;
+        if let TimeRemap::FreezeFrame { source_time_us } = &clip.time_remap {
+            match &clip.content {
+                ClipContent::Media { asset_id } => {
+                    let asset = self
+                        .assets
+                        .get(asset_id)
+                        .ok_or_else(|| CoreError::UnknownAsset(asset_id.clone()))?;
+                    if *source_time_us > asset.metadata.duration_us {
+                        return Err(CoreError::validation(format!(
+                            "freeze frame source_time_us {source_time_us} exceeds asset {} duration {}",
+                            asset.id, asset.metadata.duration_us
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(CoreError::validation(
+                        "freeze frame time remap requires a media asset",
+                    ));
+                }
+            }
         }
-        if clip.asset_id.is_some() == clip.text.is_some() {
+        if clip
+            .link_group
+            .as_ref()
+            .is_some_and(|group| group.as_str().is_empty())
+        {
             return Err(CoreError::validation(format!(
-                "clip {} must have exactly one of asset_id or text",
+                "clip {} has an empty link_group",
                 clip.id
             )));
         }
         clip.transform.validate(clip.duration)?;
         clip.crop.validate()?;
         clip.layer_params.validate(clip.duration)?;
+        clip.mask
+            .as_ref()
+            .map_or(Ok(()), |mask| mask.validate(clip.duration))?;
         clip.audio.validate(clip.duration)?;
-        clip.audio.time_stretch.validate_speed(clip.speed)?;
+        validate_time_stretch(clip)?;
         self.validate_effects(clip)?;
-        if let Some(text) = &clip.text {
-            validate_text_clip(track_kind, clip, text)?;
-        }
-        if let Some(asset_id) = &clip.asset_id {
-            self.validate_media_clip(track_kind, clip, asset_id)?;
+        match &clip.content {
+            ClipContent::Media { asset_id } => {
+                self.validate_media_clip(track_kind, clip, asset_id)?;
+            }
+            ClipContent::Text(text) => validate_text_clip(track_kind, clip, text)?,
+            ClipContent::Adjustment => {
+                if !matches!(track_kind, TrackKind::Video | TrackKind::OverlayText) {
+                    return Err(CoreError::validation(format!(
+                        "adjustment clip {} is only allowed on Video and Overlay/Text tracks",
+                        clip.id
+                    )));
+                }
+                if clip.source_in != 0 {
+                    return Err(CoreError::validation(format!(
+                        "adjustment clip {} must keep source_in at 0",
+                        clip.id
+                    )));
+                }
+            }
+            ClipContent::Compound { compound_id } => {
+                if !matches!(track_kind, TrackKind::Video | TrackKind::Audio) {
+                    return Err(CoreError::validation(format!(
+                        "compound clip {} is only allowed on Video and Audio tracks",
+                        clip.id
+                    )));
+                }
+                if clip.source_in < 0 {
+                    return Err(CoreError::validation(format!(
+                        "clip {} has negative source_in",
+                        clip.id
+                    )));
+                }
+                let timeline = self.compounds.get(compound_id).ok_or_else(|| {
+                    CoreError::validation(format!(
+                        "clip {} references unknown compound {compound_id}",
+                        clip.id
+                    ))
+                })?;
+                let source_end = clip.source_end().ok_or_else(|| {
+                    CoreError::validation(format!("clip {} source range overflows", clip.id))
+                })?;
+                let nested_end = max_timeline_end(timeline);
+                if source_end > nested_end {
+                    return Err(CoreError::validation(format!(
+                        "compound clip {} source_end {source_end} exceeds nested timeline end {nested_end}",
+                        clip.id
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -1099,10 +2176,7 @@ impl Project {
                 clip.id
             )));
         }
-        let consumed = scale_time_us(clip.duration, clip.speed).ok_or_else(|| {
-            CoreError::validation(format!("clip {} source range overflows", clip.id))
-        })?;
-        let source_end = clip.source_in.checked_add(consumed).ok_or_else(|| {
+        let source_end = clip.source_end().ok_or_else(|| {
             CoreError::validation(format!("clip {} source range overflows", clip.id))
         })?;
         if source_end > asset.metadata.duration_us {
@@ -1112,6 +2186,66 @@ impl Project {
             )));
         }
         Ok(())
+    }
+}
+
+const MAX_COMPOUND_DEPTH: usize = 8;
+
+fn max_timeline_end(timeline: &Timeline) -> TimeUs {
+    timeline
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .map(|clip| clip.timeline_end())
+        .max()
+        .unwrap_or(0)
+}
+
+fn compound_depth(
+    compound_id: &CompoundId,
+    edges: &BTreeMap<CompoundId, BTreeSet<CompoundId>>,
+    state: &mut BTreeMap<CompoundId, u8>,
+    depths: &mut BTreeMap<CompoundId, usize>,
+) -> Result<usize, CoreError> {
+    if let Some(depth) = depths.get(compound_id) {
+        return Ok(*depth);
+    }
+    match state.get(compound_id).copied().unwrap_or(0) {
+        1 => {
+            return Err(CoreError::validation(format!(
+                "compound reference cycle at {compound_id}"
+            )));
+        }
+        2 => {
+            return Ok(*depths.get(compound_id).unwrap_or(&1));
+        }
+        _ => {}
+    }
+    state.insert(compound_id.clone(), 1);
+    let mut depth = 1;
+    if let Some(children) = edges.get(compound_id) {
+        for child in children {
+            let child_depth = compound_depth(child, edges, state, depths)?;
+            depth = depth.max(child_depth.saturating_add(1));
+        }
+    }
+    state.insert(compound_id.clone(), 2);
+    depths.insert(compound_id.clone(), depth);
+    Ok(depth)
+}
+
+fn validate_time_stretch(clip: &Clip) -> Result<(), CoreError> {
+    if clip.audio.time_stretch != AudioTimeStretch::PitchPreserved {
+        return Ok(());
+    }
+    match &clip.time_remap {
+        TimeRemap::Constant {
+            speed,
+            reverse: false,
+        } if (0.125..=8.0).contains(speed) => Ok(()),
+        _ => Err(CoreError::validation(
+            "pitch-preserving stretch requires TimeRemap::Constant in 0.125×..8× without reverse",
+        )),
     }
 }
 
@@ -1175,26 +2309,37 @@ fn validate_unique_ids(project: &Project) -> Result<(), CoreError> {
     let mut track_ids = BTreeSet::new();
     let mut clip_ids = BTreeSet::new();
     let mut effect_ids = BTreeSet::new();
-    for track in &project.timeline.tracks {
-        if !track_ids.insert(track.id.clone()) {
-            return Err(CoreError::DuplicateId {
-                kind: "track",
-                id: track.id.to_string(),
-            });
-        }
-        for clip in &track.clips {
-            if !clip_ids.insert(clip.id.clone()) {
+    let mut transition_ids = BTreeSet::new();
+    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+        for track in &timeline.tracks {
+            if !track_ids.insert(track.id.clone()) {
                 return Err(CoreError::DuplicateId {
-                    kind: "clip",
-                    id: clip.id.to_string(),
+                    kind: "track",
+                    id: track.id.to_string(),
                 });
             }
-            for effect in &clip.effects {
-                if !effect_ids.insert(effect.id.clone()) {
+            for transition in &track.transitions {
+                if !transition_ids.insert(transition.id.clone()) {
                     return Err(CoreError::DuplicateId {
-                        kind: "effect",
-                        id: effect.id.to_string(),
+                        kind: "transition",
+                        id: transition.id.to_string(),
                     });
+                }
+            }
+            for clip in &track.clips {
+                if !clip_ids.insert(clip.id.clone()) {
+                    return Err(CoreError::DuplicateId {
+                        kind: "clip",
+                        id: clip.id.to_string(),
+                    });
+                }
+                for effect in &clip.effects {
+                    if !effect_ids.insert(effect.id.clone()) {
+                        return Err(CoreError::DuplicateId {
+                            kind: "effect",
+                            id: effect.id.to_string(),
+                        });
+                    }
                 }
             }
         }

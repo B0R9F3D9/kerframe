@@ -4,7 +4,7 @@ use super::{PropertyChange, locate_clip, locate_track};
 use crate::effects::EffectKind;
 use crate::error::CoreError;
 use crate::geometry::Animated;
-use crate::model::{Clip, MAX_CLIP_SPEED, Project};
+use crate::model::{Clip, Project};
 
 pub(super) fn apply_set_property(
     project: &mut Project,
@@ -98,10 +98,8 @@ fn validate_audio_stream(
         .get(track_index)
         .and_then(|track| track.clips.get(clip_index))
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
-    let Some(asset_id) = &clip.asset_id else {
-        return Err(CoreError::validation(
-            "text clips do not have audio streams",
-        ));
+    let Some(asset_id) = clip.asset_id() else {
+        return Err(CoreError::validation("only media clips have audio streams"));
     };
     let Some(asset) = project.assets.get(asset_id) else {
         return Err(CoreError::UnknownAsset(asset_id.clone()));
@@ -118,13 +116,9 @@ fn validate_audio_stream(
 fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<(), CoreError> {
     match change {
         PropertyChange::ClipEnabled { enabled, .. } => clip.enabled = *enabled,
-        PropertyChange::ClipSpeed { speed, .. } => {
-            if !speed.is_finite() || *speed <= 0.0 || *speed > MAX_CLIP_SPEED {
-                return Err(CoreError::validation(format!(
-                    "clip speed must be finite and within (0.0; {MAX_CLIP_SPEED}]"
-                )));
-            }
-            clip.speed = *speed;
+        PropertyChange::TimeRemap { value, .. } => {
+            value.validate()?;
+            clip.time_remap = value.clone();
         }
         PropertyChange::TransformPosition { value, .. } => {
             clip.transform.position = Animated::Static(*value);
@@ -174,6 +168,19 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
                 .find(|effect| &effect.id == effect_id)
                 .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
             *effect.kind.param_mut(*param)? = Animated::Static(*value);
+        }
+        PropertyChange::EffectColorParam {
+            effect_id,
+            param,
+            value,
+            ..
+        } => {
+            let effect = clip
+                .effects
+                .iter_mut()
+                .find(|effect| &effect.id == effect_id)
+                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
+            *effect.kind.color_param_mut(*param)? = Animated::Static(*value);
         }
         PropertyChange::EffectLutAssetId {
             effect_id,
@@ -241,12 +248,12 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
         PropertyChange::ClipAudioEffects { value, .. } => clip.audio.effects.clone_from(value),
         PropertyChange::AudioTimeStretch { value, .. } => clip.audio.time_stretch = *value,
         PropertyChange::TextClip { value, .. } => {
-            if clip.text.is_none() {
+            let Some(text) = clip.text_mut() else {
                 return Err(CoreError::validation(
                     "text_clip property only applies to text clips",
                 ));
-            }
-            clip.text = Some(value.clone());
+            };
+            *text = value.clone();
         }
         PropertyChange::TrackMute { .. }
         | PropertyChange::TrackDucking { .. }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytemuck::{Pod, Zeroable};
 use iced::widget::shader::{Pipeline, Primitive, Viewport};
 use iced::{Color, Rectangle};
-use kerframe_core::{AudioPeak, Clip, TimeUs};
+use kerframe_core::{AudioPeak, Clip, TimeRemap, TimeUs};
 use kerframe_media::PeakBlock;
 
 static NEXT_PRIMITIVE_ID: AtomicU64 = AtomicU64::new(1);
@@ -317,6 +317,7 @@ pub fn encode_peak_bars(
     color: Color,
 ) -> Vec<PeakInstance> {
     if peaks.is_empty()
+        || matches!(clip.time_remap, TimeRemap::FreezeFrame { .. })
         || step_us <= 0
         || clip.duration <= 0
         || viewport_end_us <= viewport_start_us
@@ -332,8 +333,9 @@ pub fn encode_peak_bars(
     if visible_end <= visible_start {
         return Vec::new();
     }
-    let speed = if clip.speed.is_finite() && clip.speed > 0.0 {
-        clip.speed
+    let raw_speed = clip.speed();
+    let speed = if raw_speed.is_finite() && raw_speed > 0.0 {
+        raw_speed
     } else {
         1.0
     };
@@ -419,7 +421,7 @@ pub fn encode_peak_bars(
 const MAX_PEAK_BARS_PER_CLIP: usize = 8192;
 
 /// Encodes raw `i16` `.peaks` mip blocks into GPU bars mapped from source time through
-/// `clip.source_in` and `clip.speed` into the clip's content rectangle and the canvas bounds.
+/// `clip.source_in` and `clip.time_remap` into the clip's content rectangle and the canvas bounds.
 #[must_use]
 pub fn encode_peak_bars_i16(
     blocks: &[PeakBlock],
@@ -433,6 +435,7 @@ pub fn encode_peak_bars_i16(
     color: Color,
 ) -> Vec<PeakInstance> {
     if blocks.is_empty()
+        || matches!(clip.time_remap, TimeRemap::FreezeFrame { .. })
         || block_span_us <= 0
         || clip.duration <= 0
         || viewport_end_us <= viewport_start_us
@@ -456,8 +459,9 @@ pub fn encode_peak_bars_i16(
     if visible_end <= visible_start {
         return Vec::new();
     }
-    let speed = if clip.speed.is_finite() && clip.speed > 0.0 {
-        clip.speed
+    let raw_speed = clip.speed();
+    let speed = if raw_speed.is_finite() && raw_speed > 0.0 {
+        raw_speed
     } else {
         1.0
     };
@@ -1227,7 +1231,7 @@ mod tests {
     };
     use iced::Color;
     use iced::Rectangle;
-    use kerframe_core::{AssetId, AudioPeak, Clip, ClipId};
+    use kerframe_core::{AssetId, AudioPeak, Clip, ClipId, TimeRemap};
     use kerframe_media::PeakBlock;
 
     #[test]
@@ -1332,6 +1336,60 @@ mod tests {
     }
 
     #[test]
+    fn freeze_frame_clips_render_no_waveform_bars() {
+        let peaks = vec![
+            AudioPeak {
+                min: -0.5,
+                max: 0.5,
+            };
+            20
+        ];
+        let mut clip = Clip::new_media(
+            ClipId::from("frozen"),
+            AssetId::from("asset"),
+            0,
+            0,
+            1_000_000,
+        );
+        clip.time_remap = TimeRemap::FreezeFrame {
+            source_time_us: 100_000,
+        };
+        let bars = encode_peak_bars(
+            &peaks,
+            10_000,
+            &clip,
+            0,
+            1_000_000,
+            Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 500.0,
+                height: 100.0,
+            },
+            Color::WHITE,
+        );
+        assert!(bars.is_empty());
+        let blocks = vec![PeakBlock::new(-1000, 1000)];
+        let bars = encode_peak_bars_i16(
+            &blocks,
+            10_000,
+            &clip,
+            0,
+            1_000_000,
+            800.0,
+            300.0,
+            Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 100.0,
+            },
+            Color::WHITE,
+        );
+        assert!(bars.is_empty());
+    }
+
+    #[test]
     fn peak_bars_compress_source_timeline_for_sped_up_clips() {
         let peaks = vec![
             AudioPeak {
@@ -1341,7 +1399,10 @@ mod tests {
             100
         ];
         let mut clip = Clip::new_media(ClipId::from("clip"), AssetId::from("asset"), 0, 0, 500_000);
-        clip.speed = 2.0;
+        clip.time_remap = TimeRemap::Constant {
+            speed: 2.0,
+            reverse: false,
+        };
         let bars = encode_peak_bars(
             &peaks,
             10_000,
@@ -1518,7 +1579,10 @@ mod tests {
             100_000,
             500_000,
         );
-        clip.speed = 2.0;
+        clip.time_remap = TimeRemap::Constant {
+            speed: 2.0,
+            reverse: false,
+        };
         let content_rect = Rectangle {
             x: 40.0,
             y: 20.0,

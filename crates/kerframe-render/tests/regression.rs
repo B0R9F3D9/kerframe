@@ -19,7 +19,7 @@ use common::{
 };
 use kerframe_core::{
     Animated, AssetId, AssetKind, BlendMode, Clip, ClipId, ColorMatrix, ColorMetadata, ColorRange,
-    Interpolation, Keyframe, Project, TrackKind, Vec2,
+    Interpolation, Keyframe, Project, TimeRemap, TrackKind, Vec2,
 };
 use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError, VideoFrame};
 use kerframe_render::{Compositor, RenderDevice, RenderError};
@@ -1032,7 +1032,10 @@ fn gpu_animated_transform_opacity_disabled_clip_and_source_time_color() {
         );
         let mut clip = media_clip("clip", "vid", 1_000_000, 1_000_000);
         clip.source_in = 100_000;
-        clip.speed = 2.0;
+        clip.time_remap = TimeRemap::Constant {
+            speed: 2.0,
+            reverse: false,
+        };
         project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
         let mut provider = TimeColorProvider {
             width,

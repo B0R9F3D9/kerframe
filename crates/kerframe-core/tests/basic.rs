@@ -327,11 +327,11 @@ fn split_and_trim_text_and_video_clips() {
     let (_, _, right_sub) = project
         .find_clip(&ClipId::from("sub_split_1000000"))
         .unwrap();
-    assert_eq!(left_sub.text.as_ref().unwrap().words.len(), 2);
-    assert_eq!(left_sub.text.as_ref().unwrap().words[1].end_us, 1_000_000);
-    assert_eq!(right_sub.text.as_ref().unwrap().words[0].text, "brave");
-    assert_eq!(right_sub.text.as_ref().unwrap().words[0].start_us, 0);
-    assert_eq!(right_sub.text.as_ref().unwrap().words[0].end_us, 200_000);
+    assert_eq!(left_sub.text().unwrap().words.len(), 2);
+    assert_eq!(left_sub.text().unwrap().words[1].end_us, 1_000_000);
+    assert_eq!(right_sub.text().unwrap().words[0].text, "brave");
+    assert_eq!(right_sub.text().unwrap().words[0].start_us, 0);
+    assert_eq!(right_sub.text().unwrap().words[0].end_us, 200_000);
 
     engine
         .apply(tx(
@@ -348,8 +348,8 @@ fn split_and_trim_text_and_video_clips() {
     assert_eq!(trimmed.timeline_start, 200_000);
     assert_eq!(trimmed.source_in, 0);
     assert_eq!(trimmed.duration, 800_000);
-    assert_eq!(trimmed.text.as_ref().unwrap().words[0].start_us, 0);
-    assert_eq!(trimmed.text.as_ref().unwrap().words[0].end_us, 200_000);
+    assert_eq!(trimmed.text().unwrap().words[0].start_us, 0);
+    assert_eq!(trimmed.text().unwrap().words[0].end_us, 200_000);
 
     engine
         .apply(tx(
@@ -931,9 +931,9 @@ fn lut_asset_color_grade_defaults_relink_and_remove_cascade() {
         assert_eq!(*saturation, Animated::Static(1.0));
         assert_eq!(*temperature, Animated::Static(0.0));
         assert_eq!(*tint, Animated::Static(0.0));
-        assert_eq!(*lift, Animated::Static(0.0));
-        assert_eq!(*gamma, Animated::Static(1.0));
-        assert_eq!(*gain, Animated::Static(1.0));
+        assert_eq!(*lift, Animated::Static([0.0; 3]));
+        assert_eq!(*gamma, Animated::Static([1.0; 3]));
+        assert_eq!(*gain, Animated::Static([1.0; 3]));
         assert_eq!(*lut_asset_id, None);
     } else {
         panic!("expected color grade");

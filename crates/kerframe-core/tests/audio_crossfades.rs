@@ -3,8 +3,8 @@ use std::sync::Arc;
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AudioCrossfade, AudioStreamInfo, CanvasSettings,
     Clip, ClipId, CrossfadeCurve, EditCommand, EditSource, Project, ProjectEngine, ProjectEvent,
-    PropertyChange, TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge, from_json_str,
-    online_asset, to_json_string,
+    PropertyChange, TimeRemap, TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge,
+    from_json_str, online_asset, to_json_string,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -438,7 +438,10 @@ fn crossfade_validation_rejects_bad_topology_and_handles() -> TestResult {
     assert!(handles(30_000, 5_000, 2_000, 10_000).validate().is_ok());
 
     let mut slow_tail = clip("a", "a", 0, 5_000, 8_000);
-    slow_tail.speed = 2.0;
+    slow_tail.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     let mut speed_tail = project_with(
         TrackKind::Audio,
         vec![audio_asset("a", 30_000), audio_asset("b", 100_000)],
@@ -453,7 +456,10 @@ fn crossfade_validation_rejects_bad_topology_and_handles() -> TestResult {
 
     let speed_head = |right_source_in: TimeUs| {
         let mut right = clip("b", "b", 30_000, right_source_in, 30_000);
-        right.speed = 0.5;
+        right.time_remap = TimeRemap::Constant {
+            speed: 0.5,
+            reverse: false,
+        };
         let mut project = project_with(
             TrackKind::Audio,
             vec![audio_asset("a", 100_000), audio_asset("b", 100_000)],

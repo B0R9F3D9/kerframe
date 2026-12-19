@@ -1,10 +1,11 @@
 //! Serializable DSP controls and validation for the audio sidechain graph.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, Project, TrackId, TrackKind};
+use crate::{CoreError, Project, Track, TrackId, TrackKind};
 
 pub const MAX_AUDIO_EFFECTS: usize = 16;
 
@@ -14,17 +15,6 @@ pub enum AudioTimeStretch {
     #[default]
     Varispeed,
     PitchPreserved,
-}
-
-impl AudioTimeStretch {
-    pub(crate) fn validate_speed(self, speed: f64) -> Result<(), CoreError> {
-        if self == Self::PitchPreserved && !(0.125..=8.0).contains(&speed) {
-            return Err(CoreError::validation(
-                "pitch-preserving speed must be from 0.125× to 8×",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,7 +127,13 @@ impl AudioMaster {
 
 /// Topological levels of audio track indices, stable in project order.
 pub fn audio_dsp_levels(project: &Project) -> Result<Vec<Vec<usize>>, CoreError> {
-    let tracks = &project.timeline.tracks;
+    audio_dsp_levels_in_tracks(&project.timeline.tracks)
+}
+
+/// Validates `Ducking` references, ranges and acyclicity for one timeline's tracks.
+pub(crate) fn audio_dsp_levels_in_tracks(
+    tracks: &[Arc<Track>],
+) -> Result<Vec<Vec<usize>>, CoreError> {
     let indices: BTreeMap<_, _> = tracks
         .iter()
         .enumerate()
@@ -255,7 +251,10 @@ mod tests {
         ));
         project.insert_asset(asset);
         let mut clip = Clip::new_media(ClipId::from("c"), AssetId::from("a"), 0, 0, 10_000);
-        clip.speed = speed;
+        clip.time_remap = crate::model::TimeRemap::Constant {
+            speed,
+            reverse: false,
+        };
         clip.audio.time_stretch = stretch;
         let mut track = Track::new(TrackId::from("audio"), TrackKind::Audio, "Audio");
         track.push_clip(clip);

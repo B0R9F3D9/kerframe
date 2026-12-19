@@ -23,7 +23,10 @@ fn kf_command(
 fn trim_clip_respects_non_unit_speeds() {
     // speed = 2.0: clip [2s, 4s) reads source [2s, 6s) of a 10s asset.
     let mut clip = media_clip("c1", "v1", 2_000_000, 2_000_000, 2_000_000);
-    clip.speed = 2.0;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     let mut engine = engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
@@ -75,7 +78,10 @@ fn trim_clip_respects_non_unit_speeds() {
 
     // speed = 0.5: clip [0s, 4s) reads source [2s, 4s); max end is 16s.
     let mut clip = media_clip("c1", "v1", 0, 2_000_000, 4_000_000);
-    clip.speed = 0.5;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 0.5,
+        reverse: false,
+    };
     let mut engine = engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
@@ -111,7 +117,10 @@ fn trim_clip_respects_non_unit_speeds() {
 
     // speed = 1.5: rounding follows scale_time_us; exact max end is 1s + 5_333_333us.
     let mut clip = media_clip("c1", "v1", 1_000_000, 2_000_000, 2_000_000);
-    clip.speed = 1.5;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 1.5,
+        reverse: false,
+    };
     let mut engine = engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
@@ -145,7 +154,10 @@ fn trim_clip_respects_non_unit_speeds() {
 
     // speed = 0.333 fractional rounding on Trim Start.
     let mut clip = media_clip("c1", "v1", 0, 2_000_000, 4_000_000);
-    clip.speed = 0.333;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 0.333,
+        reverse: false,
+    };
     let mut engine = engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
@@ -166,7 +178,10 @@ fn trim_clip_respects_non_unit_speeds() {
 
     // Audio clips follow the same speed-aware source_in calculation.
     let mut audio = media_clip("ac", "a1", 2_000_000, 0, 4_000_000);
-    audio.speed = 2.0;
+    audio.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     audio.audio.stream_index = 1;
     let mut engine = engine_with(vec![
         EditCommand::AddAsset {
@@ -1024,7 +1039,10 @@ fn effect_param_boundaries_and_lut_path_validation() {
 #[test]
 fn clip_speed_on_static_text_and_source_in_bounds() {
     let mut video = media_clip("c1", "v1", 0, 9_000_000, 1_000_000);
-    video.speed = 1.0;
+    video.time_remap = TimeRemap::Constant {
+        speed: 1.0,
+        reverse: false,
+    };
     let mut engine = engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
@@ -1052,21 +1070,27 @@ fn clip_speed_on_static_text_and_source_in_bounds() {
         apply(
             &mut engine,
             "static clip speed",
-            vec![set_prop(PropertyChange::ClipSpeed {
+            vec![set_prop(PropertyChange::TimeRemap {
                 clip_id: ClipId::from(clip_id),
-                speed: 2.0,
+                value: TimeRemap::Constant {
+                    speed: 2.0,
+                    reverse: false,
+                },
             })],
         );
         let clip = clip_ref(&engine, clip_id).clone();
-        assert_close(clip.speed as f32, 2.0, 1e-6);
+        assert_close(clip.speed() as f32, 2.0, 1e-6);
         assert_eq!(clip.source_in, 0);
         engine.undo().unwrap();
         for bad in [0.0, -1.0, 1000.5, f64::NAN] {
             let error = apply_err(
                 &mut engine,
-                vec![set_prop(PropertyChange::ClipSpeed {
+                vec![set_prop(PropertyChange::TimeRemap {
                     clip_id: ClipId::from(clip_id),
-                    speed: bad,
+                    value: TimeRemap::Constant {
+                        speed: bad,
+                        reverse: false,
+                    },
                 })],
             );
             assert!(matches!(error, CoreError::Validation(_)));
@@ -1077,22 +1101,28 @@ fn clip_speed_on_static_text_and_source_in_bounds() {
     // Video clip with source_in = 9s: speed 2.0 overflows the 10s asset, speed 0.5 fits.
     let error = apply_err(
         &mut engine,
-        vec![set_prop(PropertyChange::ClipSpeed {
+        vec![set_prop(PropertyChange::TimeRemap {
             clip_id: ClipId::from("c1"),
-            speed: 2.0,
+            value: TimeRemap::Constant {
+                speed: 2.0,
+                reverse: false,
+            },
         })],
     );
     assert!(matches!(error, CoreError::Validation(_)));
     apply(
         &mut engine,
         "halve video speed at source end",
-        vec![set_prop(PropertyChange::ClipSpeed {
+        vec![set_prop(PropertyChange::TimeRemap {
             clip_id: ClipId::from("c1"),
-            speed: 0.5,
+            value: TimeRemap::Constant {
+                speed: 0.5,
+                reverse: false,
+            },
         })],
     );
     let clip = clip_ref(&engine, "c1").clone();
-    assert_close(clip.speed as f32, 0.5, 1e-6);
+    assert_close(clip.speed() as f32, 0.5, 1e-6);
     assert_eq!(clip.source_in, 9_000_000);
     assert_eq!(clip.duration, 1_000_000);
     engine.undo().unwrap();
@@ -1348,7 +1378,7 @@ fn text_style_and_word_timing_edge_validation() {
             value: valid.clone(),
         })],
     );
-    assert_eq!(clip_ref(&engine, "sub").text, Some(valid));
+    assert_eq!(clip_ref(&engine, "sub").text().cloned(), Some(valid));
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
 }
@@ -1447,8 +1477,8 @@ fn split_and_trim_exactly_on_word_boundary_do_not_create_zero_length_words() {
     );
     let left = clip_ref(&engine, "sub").clone();
     let right = clip_ref(&engine, "sub_split_400000").clone();
-    let left_text = left.text.as_ref().unwrap();
-    let right_text = right.text.as_ref().unwrap();
+    let left_text = left.text().unwrap();
+    let right_text = right.text().unwrap();
     assert_eq!(left_text.text, "a");
     assert_eq!(
         left_text.words,
@@ -1489,7 +1519,7 @@ fn split_and_trim_exactly_on_word_boundary_do_not_create_zero_length_words() {
         vec![trim("sub", TrimEdge::End, 400_000)],
     );
     let clip = clip_ref(&engine, "sub").clone();
-    let text = clip.text.as_ref().unwrap();
+    let text = clip.text().unwrap();
     assert_eq!(clip.duration, 400_000);
     assert_eq!(text.text, "a");
     assert_eq!(text.words.len(), 1);
@@ -1504,7 +1534,7 @@ fn split_and_trim_exactly_on_word_boundary_do_not_create_zero_length_words() {
         vec![trim("sub", TrimEdge::Start, 400_000)],
     );
     let clip = clip_ref(&engine, "sub").clone();
-    let text = clip.text.as_ref().unwrap();
+    let text = clip.text().unwrap();
     assert_eq!(clip.duration, 1_600_000);
     assert_eq!(text.text, "b");
     assert_eq!(text.words.len(), 1);

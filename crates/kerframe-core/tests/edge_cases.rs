@@ -7,7 +7,7 @@ use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, Asset, AssetId, AssetKind, AssetMetadata,
     CanvasSettings, Clip, ClipId, CoreError, EditCommand, EditSource, Effect, EffectId, EffectKind,
     Interpolation, Keyframe, PixelFormat, Project, ProjectEngine, ProjectEvent, ProjectMetadata,
-    PropertyChange, Rational, Rgba, TextClipData, TextStyle, Track, TrackId, TrackKind,
+    PropertyChange, Rational, Rgba, TextClipData, TextStyle, TimeRemap, Track, TrackId, TrackKind,
     Transaction, TrimEdge, Vec2, WordTiming, from_json_str, load_project_file, resolve_asset_path,
     save_project_atomic, scale_time_us, seconds_to_us,
 };
@@ -217,9 +217,12 @@ fn scale_time_us_rejects_overflow_and_validation_rejects_bad_speeds() {
             .apply(tx(
                 "bad speed",
                 vec![EditCommand::SetProperty {
-                    change: PropertyChange::ClipSpeed {
+                    change: PropertyChange::TimeRemap {
                         clip_id: ClipId::from("c1"),
-                        speed: bad_speed,
+                        value: TimeRemap::Constant {
+                            speed: bad_speed,
+                            reverse: false,
+                        },
                     },
                 }],
             ))
@@ -233,7 +236,10 @@ fn scale_time_us_rejects_overflow_and_validation_rejects_bad_speeds() {
         .track_mut(0)
         .and_then(|track| track.clip_mut(0))
         .unwrap();
-    clip.speed = 1e308;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 1e308,
+        reverse: false,
+    };
     assert!(project.validate().is_err());
 }
 
@@ -420,9 +426,12 @@ fn multi_step_transactions_tolerate_temporarily_invalid_states() {
             "speed then trim",
             vec![
                 EditCommand::SetProperty {
-                    change: PropertyChange::ClipSpeed {
+                    change: PropertyChange::TimeRemap {
                         clip_id: ClipId::from("c"),
-                        speed: 2.0,
+                        value: TimeRemap::Constant {
+                            speed: 2.0,
+                            reverse: false,
+                        },
                     },
                 },
                 EditCommand::TrimClip {
@@ -438,7 +447,7 @@ fn multi_step_transactions_tolerate_temporarily_invalid_states() {
         .find_clip(&ClipId::from("c"))
         .unwrap()
         .2;
-    assert!((clip.speed - 2.0).abs() < 1e-9);
+    assert!((clip.speed() - 2.0).abs() < 1e-9);
     assert_eq!(clip.duration, 2_000_000);
     speed_engine.undo().unwrap();
     let clip = speed_engine
@@ -446,7 +455,7 @@ fn multi_step_transactions_tolerate_temporarily_invalid_states() {
         .find_clip(&ClipId::from("c"))
         .unwrap()
         .2;
-    assert!((clip.speed - 1.0).abs() < 1e-9);
+    assert!((clip.speed() - 1.0).abs() < 1e-9);
     assert_eq!(clip.duration, 4_000_000);
 }
 
@@ -678,12 +687,12 @@ fn static_and_text_clips_stretch_left_without_touching_source_in() {
     assert_eq!(sub.timeline_start, 500_000);
     assert_eq!(sub.duration, 1_500_000);
     assert_eq!(sub.source_in, 0);
-    let words = &sub.text.as_ref().unwrap().words;
+    let words = &sub.text().unwrap().words;
     assert_eq!(words[0].start_us, 600_000);
     assert_eq!(words[0].end_us, 800_000);
     assert_eq!(words[1].start_us, 1_100_000);
     assert_eq!(words[1].end_us, 1_400_000);
-    assert_eq!(sub.text.as_ref().unwrap().text, "a b");
+    assert_eq!(sub.text().unwrap().text, "a b");
 }
 
 #[test]
@@ -871,8 +880,8 @@ fn split_text_clip_rebuilds_text_and_keeps_effect_ids_unique() {
         .find_clip(&ClipId::from("sub_split_1000000"))
         .unwrap()
         .2;
-    assert_eq!(left.text.as_ref().unwrap().text, "hello brave");
-    assert_eq!(right.text.as_ref().unwrap().text, "brave world");
+    assert_eq!(left.text().unwrap().text, "hello brave");
+    assert_eq!(right.text().unwrap().text, "brave world");
 
     engine
         .apply(tx(
@@ -1331,9 +1340,9 @@ fn split_clears_text_when_word_timed_clip_has_no_words_left() {
         .find_clip(&ClipId::from("sub_split_1200000"))
         .unwrap()
         .2;
-    assert_eq!(left.text.as_ref().unwrap().text, "hello world");
-    assert!(right.text.as_ref().unwrap().words.is_empty());
-    assert!(right.text.as_ref().unwrap().text.is_empty());
+    assert_eq!(left.text().unwrap().text, "hello world");
+    assert!(right.text().unwrap().words.is_empty());
+    assert!(right.text().unwrap().text.is_empty());
 
     let plain_left = engine
         .project()
@@ -1345,8 +1354,8 @@ fn split_clears_text_when_word_timed_clip_has_no_words_left() {
         .find_clip(&ClipId::from("plain_split_4000000"))
         .unwrap()
         .2;
-    assert_eq!(plain_left.text.as_ref().unwrap().text, "plain subtitle");
-    assert_eq!(plain_right.text.as_ref().unwrap().text, "plain subtitle");
+    assert_eq!(plain_left.text().unwrap().text, "plain subtitle");
+    assert_eq!(plain_right.text().unwrap().text, "plain subtitle");
 }
 
 #[test]
@@ -1582,9 +1591,9 @@ fn lut_add_clip_rejected_legacy_color_grade_defaults_and_load_project_updates_re
             ..
         } => {
             assert_eq!(tint, Animated::Static(0.0));
-            assert_eq!(lift, Animated::Static(0.0));
-            assert_eq!(gamma, Animated::Static(1.0));
-            assert_eq!(gain, Animated::Static(1.0));
+            assert_eq!(lift, Animated::Static([0.0; 3]));
+            assert_eq!(gamma, Animated::Static([1.0; 3]));
+            assert_eq!(gain, Animated::Static([1.0; 3]));
             assert_eq!(lut_asset_id, None);
         }
         other => panic!("unexpected effect variant: {other:?}"),

@@ -418,12 +418,14 @@ fn collect_active_ids(project: &Project) -> ActiveIds {
         assets: project.assets.keys().cloned().collect(),
         ..ActiveIds::default()
     };
-    for track in &project.timeline.tracks {
-        ids.tracks.insert(track.id.clone());
-        for clip in &track.clips {
-            ids.clips.insert(clip.id.clone());
-            for effect in &clip.effects {
-                ids.effects.insert(effect.id.clone());
+    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+        for track in &timeline.tracks {
+            ids.tracks.insert(track.id.clone());
+            for clip in &track.clips {
+                ids.clips.insert(clip.id.clone());
+                for effect in &clip.effects {
+                    ids.effects.insert(effect.id.clone());
+                }
             }
         }
     }
@@ -577,8 +579,11 @@ fn track_meta_equal(old: &Track, new: &Track) -> bool {
         && old.name == new.name
         && old.mute == new.mute
         && old.solo == new.solo
+        && old.locked == new.locked
+        && old.hidden == new.hidden
         && old.audio_effects == new.audio_effects
         && old.ducking == new.ducking
+        && old.transitions == new.transitions
         && old
             .clips
             .iter()
@@ -588,9 +593,11 @@ fn track_meta_equal(old: &Track, new: &Track) -> bool {
 
 fn clip_contexts(project: &Project) -> BTreeMap<ClipId, (TrackId, &Clip)> {
     let mut map = BTreeMap::new();
-    for track in &project.timeline.tracks {
-        for clip in &track.clips {
-            map.insert(clip.id.clone(), (track.id.clone(), clip.as_ref()));
+    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+        for track in &timeline.tracks {
+            for clip in &track.clips {
+                map.insert(clip.id.clone(), (track.id.clone(), clip.as_ref()));
+            }
         }
     }
     map
@@ -610,10 +617,12 @@ fn diff_effects(before: &Project, after: &Project) -> Vec<EffectId> {
 
 fn effect_map(project: &Project) -> BTreeMap<EffectId, (&ClipId, usize, &crate::effects::Effect)> {
     let mut map = BTreeMap::new();
-    for track in &project.timeline.tracks {
-        for clip in &track.clips {
-            for (index, effect) in clip.effects.iter().enumerate() {
-                map.insert(effect.id.clone(), (&clip.id, index, effect));
+    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+        for track in &timeline.tracks {
+            for clip in &track.clips {
+                for (index, effect) in clip.effects.iter().enumerate() {
+                    map.insert(effect.id.clone(), (&clip.id, index, effect));
+                }
             }
         }
     }

@@ -204,8 +204,13 @@ fn ramp(distance: i64, width: i64, inv_width: f64) -> f32 {
 }
 
 pub(crate) fn is_contiguous_source(left: &Clip, right: &Clip) -> bool {
-    left.asset_id == right.asset_id
-        && left.speed == right.speed
+    let (Some(left_asset), Some(right_asset)) = (left.asset_id(), right.asset_id()) else {
+        return false;
+    };
+    left_asset == right_asset
+        && left.time_remap.constant_speed().is_some()
+        && left.time_remap == right.time_remap
+        && !left.time_remap.is_reversed()
         && left.audio.stream_index == right.audio.stream_index
         && left.audio.channel_mode == right.audio.channel_mode
         && left.audio.pan == right.audio.pan
@@ -216,14 +221,14 @@ pub(crate) fn is_contiguous_source(left: &Clip, right: &Clip) -> bool {
         && right.audio.effects.is_empty()
         && left.audio.time_stretch == AudioTimeStretch::Varispeed
         && right.audio.time_stretch == AudioTimeStretch::Varispeed
-        && kerframe_core::scale_time_us(left.duration, left.speed)
-            .and_then(|consumed| left.source_in.checked_add(consumed))
-            == Some(right.source_in)
+        && left.source_end() == Some(right.source_in)
 }
 
 #[cfg(test)]
 mod tests {
-    use kerframe_core::{AssetId, AudioEffect, AudioTimeStretch, Clip, ClipId, TimeUs};
+    use kerframe_core::{
+        AssetId, AudioEffect, AudioTimeStretch, Clip, ClipId, CompoundId, TimeRemap, TimeUs,
+    };
 
     use super::is_contiguous_source;
 
@@ -257,5 +262,28 @@ mod tests {
         let mut preserved_right = right;
         preserved_right.audio.time_stretch = AudioTimeStretch::PitchPreserved;
         assert!(!is_contiguous_source(&preserved_left, &preserved_right));
+    }
+
+    #[test]
+    fn compound_and_freeze_frame_clips_are_not_contiguous() {
+        let left = Clip::new_compound(ClipId::from("left"), CompoundId::from("c1"), 0, 0, 20_000);
+        let right = Clip::new_compound(
+            ClipId::from("right"),
+            CompoundId::from("c1"),
+            20_000,
+            20_000,
+            20_000,
+        );
+        assert!(!is_contiguous_source(&left, &right));
+
+        let mut frozen_left = clip("frozen-left", 0, 20_000, 20_000);
+        let mut frozen_right = clip("frozen-right", 20_000, 20_000, 20_000);
+        frozen_left.time_remap = TimeRemap::FreezeFrame {
+            source_time_us: 5_000,
+        };
+        frozen_right.time_remap = TimeRemap::FreezeFrame {
+            source_time_us: 5_000,
+        };
+        assert!(!is_contiguous_source(&frozen_left, &frozen_right));
     }
 }

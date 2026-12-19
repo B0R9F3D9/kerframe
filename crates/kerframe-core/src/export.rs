@@ -259,9 +259,16 @@ pub struct ExportConfig {
     pub target_lufs: Option<f32>,
     #[serde(default)]
     pub use_render_cache: bool,
+    /// Enables lossless GOP copy for unchanged segments with automatic GPU-encode fallback.
+    #[serde(default = "default_smart_cut")]
+    pub smart_cut: bool,
     #[serde(default)]
     pub encoder_options: BTreeMap<String, String>,
     pub extra_ffmpeg_args: Vec<String>,
+}
+
+fn default_smart_cut() -> bool {
+    true
 }
 
 impl Default for ExportConfig {
@@ -283,6 +290,7 @@ impl Default for ExportConfig {
             include_audio: false,
             target_lufs: Some(DEFAULT_TARGET_LUFS),
             use_render_cache: false,
+            smart_cut: default_smart_cut(),
             encoder_options: BTreeMap::new(),
             extra_ffmpeg_args: Vec::new(),
         }
@@ -444,6 +452,8 @@ pub struct ExportStatus {
     pub audio_pass: Option<u8>,
     #[serde(default)]
     pub render_cache_hit_rate: Option<f32>,
+    #[serde(default)]
+    pub smart_cut: Option<SmartCutStats>,
     pub error: Option<String>,
     pub frames_rendered: u64,
     pub total_frames: u64,
@@ -462,12 +472,25 @@ impl Default for ExportStatus {
             bottleneck: None,
             audio_pass: None,
             render_cache_hit_rate: None,
+            smart_cut: None,
             error: None,
             frames_rendered: 0,
             total_frames: 0,
             output_path: None,
         }
     }
+}
+
+/// Smart Cut statistics attached to an export status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SmartCutStats {
+    pub copied_gops: u64,
+    pub reencoded_gops: u64,
+    pub copied_frames: u64,
+    pub total_frames: u64,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
 }
 
 /// Whether an encoder is hardware-accelerated or software.

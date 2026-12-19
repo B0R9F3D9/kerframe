@@ -9,8 +9,8 @@ use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode,
     AudioCrossfade, AudioEffect, AudioStreamInfo, AudioTimeStretch, CanvasSettings, Clip, ClipId,
     CrossfadeCurve, Ducking, EditCommand, EditSource, Interpolation, Keyframe, Project,
-    ProjectEngine, PropertyChange, TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge,
-    online_asset, round_i128, us_to_sample,
+    ProjectEngine, PropertyChange, TimeRemap, TimeUs, Track, TrackId, TrackKind, Transaction,
+    TrimEdge, online_asset, round_i128, us_to_sample,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -398,7 +398,10 @@ fn mute_solo_and_disabled_clips_do_not_contribute_audio() -> TestResult {
     )?;
     let mut disabled = new_clip("off", &asset, 20_000, 0, 10_000);
     disabled.enabled = false;
-    disabled.speed = 2.0;
+    disabled.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     let mut on = new_clip("on", &asset, 0, 0, 10_000);
     on.audio.micro_fade_us = 0;
     let mut audible = track("solo", [on, disabled]);
@@ -1122,7 +1125,10 @@ fn clip_varispeed_preserves_absolute_phase_at_split_and_is_block_invariant() -> 
         |_, frame| input_wave(frame),
     )?;
     let mut clip = new_clip("speed", &asset, 10_000, 20_000, 75_000);
-    clip.speed = 2.0;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     clip.audio.micro_fade_us = 0;
     project
         .timeline
@@ -1162,7 +1168,10 @@ fn non_integer_clip_speed_has_exact_output_length_at_coprime_rates() -> TestResu
         |_, _| 0.25,
     )?;
     let mut clip = new_clip("noninteger", &asset, 11_001, 15_002, 50_001);
-    clip.speed = 1.234_567;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 1.234_567,
+        reverse: false,
+    };
     clip.audio.micro_fade_us = 0;
     project
         .timeline
@@ -1193,7 +1202,10 @@ fn unsupported_clip_speeds_fail_upfront_explicitly() -> TestResult {
             |_, _| 0.1,
         )?;
         let mut clip = new_clip("speed-error", &asset, 0, 0, duration);
-        clip.speed = speed;
+        clip.time_remap = TimeRemap::Constant {
+            speed,
+            reverse: false,
+        };
         project
             .timeline
             .tracks
@@ -1227,7 +1239,10 @@ fn direct_lane_handles_matched_speed_and_rate_conversion() -> TestResult {
             |_, frame| input_wave(frame),
         )?;
         let mut clip = new_clip("direct", &asset, 0, 0, 50_000);
-        clip.speed = speed;
+        clip.time_remap = TimeRemap::Constant {
+            speed,
+            reverse: false,
+        };
         clip.audio.micro_fade_us = 0;
         project
             .timeline
@@ -1265,7 +1280,10 @@ fn slow_motion_sinc_resampling_preserves_sine_phase() -> TestResult {
         |_, frame| input_wave(frame),
     )?;
     let mut clip = new_clip("slow", &asset, 0, 0, 800_000);
-    clip.speed = 0.250_001;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 0.250_001,
+        reverse: false,
+    };
     project
         .timeline
         .tracks
@@ -1301,7 +1319,10 @@ fn long_timeline_varispeed_sinc_does_not_overflow() -> TestResult {
         |_, frame| (std::f64::consts::TAU * 1_000.0 * frame as f64 / 44_099.0).sin() as f32 * 0.375,
     )?;
     let mut clip = new_clip("late", &asset, start, 0, 50_000);
-    clip.speed = 1.234_567;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 1.234_567,
+        reverse: false,
+    };
     project
         .timeline
         .tracks
@@ -1538,13 +1559,19 @@ fn crossfade_handles_follow_keyframed_volume_and_clip_speed() -> TestResult {
         ramp,
     )?;
     let mut left = new_clip("left", &a, 0, 5_000, 20_000);
-    left.speed = 2.0;
+    left.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     left.audio.volume = Animated::Keyframed(vec![
         Keyframe::new(0, 0.4, Interpolation::Linear),
         Keyframe::new(20_000, 0.8, Interpolation::Linear),
     ]);
     let mut right = new_clip("right", &b, 20_000, 10_000, 20_000);
-    right.speed = 2.0;
+    right.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     right.audio.volume = Animated::Keyframed(vec![
         Keyframe::new(0, 0.2, Interpolation::Linear),
         Keyframe::new(20_000, 0.6, Interpolation::Linear),
@@ -1765,7 +1792,10 @@ fn pitch_preserved_retains_tone_and_continuous_preview_matches_offline() -> Test
     )?;
     let mut clip = new_clip("stretch", &tone, 0, 150_000, 700_000);
     clip.audio.time_stretch = AudioTimeStretch::PitchPreserved;
-    clip.speed = 2.0;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     project
         .timeline
         .tracks
@@ -1914,7 +1944,10 @@ fn pitch_preserved_resampled_source_retains_tone() -> TestResult {
     let mut clip = new_clip("stretch-441", &tone, 10_000, 150_000, 700_000);
     clip.audio.time_stretch = AudioTimeStretch::PitchPreserved;
     clip.audio.micro_fade_us = 0;
-    clip.speed = 2.0;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     project
         .timeline
         .tracks
@@ -1953,7 +1986,10 @@ fn pitch_preserved_zero_source_in_starts_without_gap() -> TestResult {
     let mut clip = new_clip("zero-in", &tone, 10_000, 0, 100_000);
     clip.audio.time_stretch = AudioTimeStretch::PitchPreserved;
     clip.audio.micro_fade_us = 0;
-    clip.speed = 2.0;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     project
         .timeline
         .tracks
@@ -1985,7 +2021,10 @@ fn pitch_preserved_slowdown_resampled_source_retains_tone() -> TestResult {
     let mut clip = new_clip("slow-pitch", &tone, 10_000, 0, 500_000);
     clip.audio.time_stretch = AudioTimeStretch::PitchPreserved;
     clip.audio.micro_fade_us = 0;
-    clip.speed = 0.5;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 0.5,
+        reverse: false,
+    };
     project
         .timeline
         .tracks
@@ -2020,11 +2059,17 @@ fn touching_pitch_preserved_clips_have_no_gap_at_seam() -> TestResult {
     let mut left = new_clip("left", &tone, 0, 0, 200_000);
     left.audio.time_stretch = AudioTimeStretch::PitchPreserved;
     left.audio.micro_fade_us = 0;
-    left.speed = 2.0;
+    left.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     let mut right = new_clip("right", &tone, 200_000, 400_000, 200_000);
     right.audio.time_stretch = AudioTimeStretch::PitchPreserved;
     right.audio.micro_fade_us = 0;
-    right.speed = 2.0;
+    right.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     project
         .timeline
         .tracks
@@ -2120,7 +2165,10 @@ fn seek_parity_project(pitch_preserved: bool) -> TestResult<(Project, MemorySour
     } else {
         AudioTimeStretch::Varispeed
     };
-    voice_clip.speed = 1.25;
+    voice_clip.time_remap = TimeRemap::Constant {
+        speed: 1.25,
+        reverse: false,
+    };
     let mut voice_track = track("seek-voice-track", [voice_clip]);
     voice_track.audio_effects = vec![
         AudioEffect::Eq3Band {

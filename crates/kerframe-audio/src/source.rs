@@ -256,7 +256,12 @@ impl LanePcm {
         target_rate: u32,
         timeline_frame: i64,
     ) -> Result<(), AudioError> {
-        let speed = ClipRate::from_speed(clip.speed).ok_or_else(|| AudioError::Unsupported {
+        let constant =
+            crate::mixer::constant_clip_speed(clip).ok_or_else(|| AudioError::Unsupported {
+                clip_id: clip.id.clone(),
+                feature: crate::mixer::CLIP_TIME_REMAP_FEATURE,
+            })?;
+        let speed = ClipRate::from_speed(constant).ok_or_else(|| AudioError::Unsupported {
             clip_id: clip.id.clone(),
             feature: CLIP_SPEED_GRID_FEATURE,
         })?;

@@ -62,7 +62,7 @@ use std::time::{Duration, Instant};
 use kerframe_core::{
     AssetId, AssetKind, AssetStatus, BlendMode, Clip, ClipId, ColorMatrix, ColorMetadata,
     ColorPrimaries, ColorRange, Crop, PixelFormat, Project, SampledTransform, TimeUs, TrackId,
-    TrackKind, TransferFunction, scale_time_us,
+    TrackKind, TransferFunction,
 };
 
 use kerframe_media::{FrameOffsets, FramePayload, FrameProvider, FrameRequest, VideoFrame};
@@ -624,7 +624,7 @@ fn resolve_content(
     canvas_h: f32,
     max_texture_dimension_2d: u32,
 ) -> (LayerContent, f32, f32, u32, Option<LayerFrameKey>) {
-    let Some(asset_id) = &clip.asset_id else {
+    let Some(asset_id) = clip.asset_id() else {
         // Text clips are rasterized in a later phase; Phase 1 draws the deterministic placeholder.
         return (LayerContent::Placeholder, canvas_w, canvas_h, 0, None);
     };
@@ -654,7 +654,7 @@ fn resolve_content(
     let source_time = if asset.kind == AssetKind::Image {
         Some(0)
     } else {
-        scale_time_us(local_time, clip.speed).and_then(|offset| clip.source_in.checked_add(offset))
+        clip.source_time_at(local_time)
     };
     let Some(source_time) = source_time else {
         return (
@@ -878,8 +878,11 @@ mod tests {
             ))],
             mute: false,
             solo: false,
+            locked: false,
+            hidden: false,
             audio_effects: Vec::new(),
             ducking: None,
+            transitions: Vec::new(),
         });
         project.timeline.tracks.push(track);
 
@@ -931,8 +934,11 @@ mod tests {
             ))],
             mute: false,
             solo: false,
+            locked: false,
+            hidden: false,
             audio_effects: Vec::new(),
             ducking: None,
+            transitions: Vec::new(),
         }));
         let mut provider = SlowProvider {
             delay: Duration::from_millis(8),

@@ -80,14 +80,16 @@ pub use geometry::{
     Animatable, Animated, AnimatedValue, BlendMode, Crop, Interpolation, Keyframe, LayerParam,
     LayerParams, Rgba, SampledLayerParams, SampledTransform, Transform, Vec2,
 };
-pub use ids::{AssetId, ClipId, EffectId, TrackId};
+pub use ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId, TrackId, TransitionId};
 pub use media::*;
 pub use model::{
     Asset, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode, AudioCrossfade, AudioParams,
-    AudioStreamInfo, CanvasSettings, Clip, ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange,
-    ColorSpace, CrossfadeCurve, MAX_CLIP_SPEED, PixelFormat, Project, ProjectMetadata,
-    SCHEMA_VERSION, TextAlign, TextClipData, TextStyle, Timeline, Track, TrackKind,
-    TransferFunction, WordTiming, online_asset, vec2,
+    AudioStreamInfo, CanvasSettings, Clip, ClipContent, ColorMatrix, ColorMetadata, ColorPrimaries,
+    ColorRange, ColorSpace, CrossfadeCurve, MAX_CLIP_SPEED, Mask, MaskKind, PixelFormat, Project,
+    ProjectMetadata, RippleScope, SCHEMA_VERSION, SlideDirection, SpeedCurve, SpeedPoint,
+    TextAlign, TextClipData, TextStyle, TimeRemap, Timeline, Track, TrackKind, TransferFunction,
+    Transition, TransitionAlignment, TransitionKind, TransitionParams, WordTiming, online_asset,
+    vec2,
 };
 pub use persistence::{
     from_json_str, load_project_file, refresh_asset_statuses, resolve_asset_path,

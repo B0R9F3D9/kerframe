@@ -975,7 +975,7 @@ impl<'a> TimelineProgram<'a> {
                 if rect_width <= 0.0 {
                     continue;
                 }
-                let is_text = clip.text.is_some();
+                let is_text = clip.is_text();
                 let (fill_hex, border_hex) = if is_text {
                     (&tokens.nle.clip_text_bg, &tokens.nle.clip_text_border)
                 } else if track.kind == TrackKind::Audio {
@@ -1144,7 +1144,7 @@ fn handle_move_press<Message: TimelineSeekMessage>(
                     .clamp(0, clip.duration.max(0)),
                 press_x: rel_x,
                 press_y: rel_y,
-                clip_is_text: clip.text.is_some(),
+                clip_is_text: clip.is_text(),
                 last_position: Point::new(bounds.x + rel_x, bounds.y + rel_y),
                 candidate: None,
             });

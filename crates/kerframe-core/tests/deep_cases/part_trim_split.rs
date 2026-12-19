@@ -421,8 +421,8 @@ fn trim_static_image_and_text_source_in_and_bounds() {
     assert_eq!(clip.timeline_start, 1_500_000);
     assert_eq!(clip.duration, 2_500_000);
     assert_eq!(clip.source_in, 0);
-    assert_eq!(clip.text.as_ref().unwrap().text, "plain subtitle");
-    assert!(clip.text.as_ref().unwrap().words.is_empty());
+    assert_eq!(clip.text().unwrap().text, "plain subtitle");
+    assert!(clip.text().unwrap().words.is_empty());
     engine.undo().unwrap();
     apply(
         &mut engine,
@@ -433,7 +433,7 @@ fn trim_static_image_and_text_source_in_and_bounds() {
     assert_eq!(clip.timeline_start, 3_000_000);
     assert_eq!(clip.duration, 1_000_000);
     assert_eq!(clip.source_in, 0);
-    assert_eq!(clip.text.as_ref().unwrap().text, "plain subtitle");
+    assert_eq!(clip.text().unwrap().text, "plain subtitle");
     engine.undo().unwrap();
     apply(
         &mut engine,
@@ -443,7 +443,7 @@ fn trim_static_image_and_text_source_in_and_bounds() {
     let clip = clip_ref(&engine, "plain").clone();
     assert_eq!(clip.duration, 3_000_000);
     assert_eq!(clip.source_in, 0);
-    assert_eq!(clip.text.as_ref().unwrap().text, "plain subtitle");
+    assert_eq!(clip.text().unwrap().text, "plain subtitle");
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
 }
@@ -487,7 +487,7 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
     assert_eq!(clip.timeline_start, 1_500_000);
     assert_eq!(clip.duration, 1_500_000);
     assert_eq!(clip.source_in, 0);
-    let text = clip.text.as_ref().unwrap();
+    let text = clip.text().unwrap();
     assert_eq!(text.text, "b c");
     assert_eq!(
         text.words,
@@ -514,7 +514,7 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
     let clip = clip_ref(&engine, "sub").clone();
     assert_eq!(clip.duration, 1_000_000);
     assert_eq!(clip.source_in, 0);
-    let text = clip.text.as_ref().unwrap();
+    let text = clip.text().unwrap();
     assert_eq!(text.text, "a b");
     assert_eq!(
         text.words,
@@ -542,7 +542,7 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
     );
     let clip = clip_ref(&engine, "sub").clone();
     assert_eq!(clip.duration, 100_000);
-    let text = clip.text.as_ref().unwrap();
+    let text = clip.text().unwrap();
     assert!(text.words.is_empty());
     assert_eq!(text.text, "");
     engine.undo().unwrap();
@@ -554,7 +554,7 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
         vec![trim("late", TrimEdge::End, 7_100_000)],
     );
     let clip = clip_ref(&engine, "late").clone();
-    let text = clip.text.as_ref().unwrap();
+    let text = clip.text().unwrap();
     assert!(text.words.is_empty());
     assert_eq!(text.text, "");
     engine.undo().unwrap();
@@ -569,7 +569,7 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
     let clip = clip_ref(&engine, "plain").clone();
     assert_eq!(clip.duration, 500_000);
     assert_eq!(clip.source_in, 0);
-    let text = clip.text.as_ref().unwrap();
+    let text = clip.text().unwrap();
     assert_eq!(text.text, "plain subtitle");
     assert!(text.words.is_empty());
     engine.undo().unwrap();
@@ -605,7 +605,7 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
     assert_eq!(clip.timeline_start, 7_000_000);
     assert_eq!(clip.duration, i64::MAX - 7_000_000);
     assert_eq!(clip.timeline_end(), i64::MAX);
-    let text = clip.text.as_ref().unwrap();
+    let text = clip.text().unwrap();
     assert_eq!(text.text, "late");
     assert_eq!(text.words.len(), 1);
     engine.undo().unwrap();
@@ -769,7 +769,10 @@ fn trim_keyframe_drop_clamp_and_boundary_cases() {
 #[test]
 fn split_clip_strict_interior_continuity_properties_and_effects() {
     let mut clip = media_clip("c1", "v1", 1_000_000, 1_000_000, 4_000_000);
-    clip.speed = 2.0;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
     clip.enabled = false;
     clip.transform.anchor = Vec2::new(0.25, 0.75);
     clip.transform.blend_mode = BlendMode::Screen;
@@ -833,20 +836,20 @@ fn split_clip_strict_interior_continuity_properties_and_effects() {
     assert_eq!(left.timeline_start, 1_000_000);
     assert_eq!(left.duration, 2_000_000);
     assert_eq!(left.source_in, 1_000_000);
-    assert!((left.speed - 2.0).abs() < f64::EPSILON);
+    assert!((left.speed() - 2.0).abs() < f64::EPSILON);
     assert_eq!(right.timeline_start, 3_000_000);
     assert_eq!(right.duration, 2_000_000);
     assert_eq!(right.source_in, 5_000_000);
-    assert!((right.speed - 2.0).abs() < f64::EPSILON);
+    assert!((right.speed() - 2.0).abs() < f64::EPSILON);
     assert_eq!(left.timeline_end(), right.timeline_start);
     // Source range is continuous: left consumes 4s from 1s -> 5s; right consumes 4s from 5s -> 9s.
     assert_eq!(
-        left.source_in + (left.duration as f64 * left.speed) as i64,
+        left.source_in + (left.duration as f64 * left.speed()) as i64,
         5_000_000
     );
     assert_eq!(right.source_in, 5_000_000);
     assert_eq!(
-        right.source_in + (right.duration as f64 * right.speed) as i64,
+        right.source_in + (right.duration as f64 * right.speed()) as i64,
         9_000_000
     );
     for half in [&left, &right] {
@@ -1186,18 +1189,18 @@ fn split_keyframe_edge_cases_text_words_and_plain_text() {
     );
     let left_sub = clip_ref(&engine, "sub").clone();
     let right_sub = clip_ref(&engine, "sub_split_1300000").clone();
-    assert_eq!(left_sub.text.as_ref().unwrap().text, "a");
+    assert_eq!(left_sub.text().unwrap().text, "a");
     assert_eq!(
-        left_sub.text.as_ref().unwrap().words,
+        left_sub.text().unwrap().words,
         vec![WordTiming {
             text: "a".to_owned(),
             start_us: 0,
             end_us: 300_000,
         }]
     );
-    assert_eq!(right_sub.text.as_ref().unwrap().text, "a b c");
+    assert_eq!(right_sub.text().unwrap().text, "a b c");
     assert_eq!(
-        right_sub.text.as_ref().unwrap().words,
+        right_sub.text().unwrap().words,
         vec![
             WordTiming {
                 text: "a".to_owned(),
@@ -1232,10 +1235,10 @@ fn split_keyframe_edge_cases_text_words_and_plain_text() {
     );
     let plain_left = clip_ref(&engine, "plain").clone();
     let plain_right = clip_ref(&engine, "plain_split_6000000").clone();
-    assert_eq!(plain_left.text.as_ref().unwrap().text, "plain text");
-    assert_eq!(plain_right.text.as_ref().unwrap().text, "plain text");
-    assert!(plain_left.text.as_ref().unwrap().words.is_empty());
-    assert!(plain_right.text.as_ref().unwrap().words.is_empty());
+    assert_eq!(plain_left.text().unwrap().text, "plain text");
+    assert_eq!(plain_right.text().unwrap().text, "plain text");
+    assert!(plain_left.text().unwrap().words.is_empty());
+    assert!(plain_right.text().unwrap().words.is_empty());
     assert_eq!(plain_left.source_in, 0);
     assert_eq!(plain_right.source_in, 0);
     engine.undo().unwrap();
@@ -1257,16 +1260,16 @@ fn split_keyframe_edge_cases_text_words_and_plain_text() {
     );
     let tail_left = clip_ref(&engine, "tail").clone();
     let tail_right = clip_ref(&engine, "tail_split_11000000").clone();
-    assert_eq!(tail_left.text.as_ref().unwrap().text, "w");
-    assert!(tail_right.text.as_ref().unwrap().words.is_empty());
-    assert_eq!(tail_right.text.as_ref().unwrap().text, "");
+    assert_eq!(tail_left.text().unwrap().text, "w");
+    assert!(tail_right.text().unwrap().words.is_empty());
+    assert_eq!(tail_right.text().unwrap().text, "");
     let head_left = clip_ref(&engine, "head").clone();
     let head_right = clip_ref(&engine, "head_split_14500000").clone();
-    assert!(head_left.text.as_ref().unwrap().words.is_empty());
-    assert_eq!(head_left.text.as_ref().unwrap().text, "");
-    assert_eq!(head_right.text.as_ref().unwrap().text, "w");
+    assert!(head_left.text().unwrap().words.is_empty());
+    assert_eq!(head_left.text().unwrap().text, "");
+    assert_eq!(head_right.text().unwrap().text, "w");
     assert_eq!(
-        head_right.text.as_ref().unwrap().words,
+        head_right.text().unwrap().words,
         vec![WordTiming {
             text: "w".to_owned(),
             start_us: 500_000,

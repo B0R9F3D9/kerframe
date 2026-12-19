@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use kerframe_core::{
-    Animated, Asset, AssetStatus, AudioTimeStretch, Clip, Keyframe, Project, TimeUs, TrackKind,
-    audio_dsp_levels, us_to_sample,
+    Animated, Asset, AssetStatus, AudioTimeStretch, Clip, Keyframe, Project, TimeRemap, TimeUs,
+    TrackKind, audio_dsp_levels, us_to_sample,
 };
 
 use crate::fade::{Envelope, Transition, is_contiguous_source};
@@ -16,8 +16,20 @@ const DSP_BLOCK: usize = 4096;
 const PARALLEL_SAMPLE_WORK: usize = 4096;
 const WARMUP_US: TimeUs = 200_000;
 
+pub(crate) const CLIP_TIME_REMAP_FEATURE: &str = "non-constant or reversed time_remap";
+
+pub(crate) fn constant_clip_speed(clip: &Clip) -> Option<f64> {
+    clip.time_remap
+        .constant_speed()
+        .filter(|_| !clip.time_remap.is_reversed())
+}
+
 fn validate_clip_speed(clip: &Clip, asset: &Asset, target_rate: u32) -> Result<(), AudioError> {
-    let speed = ClipRate::from_speed(clip.speed).ok_or_else(|| AudioError::Unsupported {
+    let constant = constant_clip_speed(clip).ok_or_else(|| AudioError::Unsupported {
+        clip_id: clip.id.clone(),
+        feature: CLIP_TIME_REMAP_FEATURE,
+    })?;
+    let speed = ClipRate::from_speed(constant).ok_or_else(|| AudioError::Unsupported {
         clip_id: clip.id.clone(),
         feature: CLIP_SPEED_GRID_FEATURE,
     })?;
@@ -343,9 +355,9 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
                 if !track.mute && (!has_solo || track.solo) && total_frames > 0 {
                     let online = |clip: &Clip| {
                         clip.enabled
+                            && !matches!(clip.time_remap, TimeRemap::FreezeFrame { .. })
                             && clip
-                                .asset_id
-                                .as_ref()
+                                .asset_id()
                                 .and_then(|asset_id| project.find_asset(asset_id))
                                 .is_some_and(|asset| asset.status != AssetStatus::MissingMedia)
                     };
@@ -372,8 +384,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
                             .and(clip.audio.crossfade_out.as_ref())
                             .map(|fade| Transition::new(clip.timeline_end(), fade, sample_rate));
                         let asset_id = clip
-                            .asset_id
-                            .as_ref()
+                            .asset_id()
                             .ok_or(AudioError::InvalidPcm("audio clip has no source asset"))?;
                         let asset = project.assets.get(asset_id).ok_or_else(|| {
                             kerframe_core::CoreError::UnknownAsset(asset_id.clone())
@@ -382,8 +393,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
                             online_previous.is_some_and(|prior| is_contiguous_source(prior, clip));
                         let contiguous_out =
                             online_next.is_some_and(|next| is_contiguous_source(clip, next));
-                        let source_end = kerframe_core::scale_time_us(clip.duration, clip.speed)
-                            .and_then(|consumed| clip.source_in.checked_add(consumed));
+                        let source_end = clip.source_end();
                         let auto_in = !contiguous_in && (previous.is_some() || clip.source_in > 0);
                         let auto_out = !contiguous_out
                             && (next.is_some()

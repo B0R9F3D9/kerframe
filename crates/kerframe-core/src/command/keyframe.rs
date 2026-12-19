@@ -4,6 +4,7 @@
 //! Keyframes are stored sorted by timestamp with unique times; removing the last keyframe
 //! collapses the property back to `Animated::Static` with the removed value.
 use super::{AnimatedProperty, locate_clip};
+use crate::effects::EffectParam;
 use crate::error::CoreError;
 use crate::geometry::{Animated, AnimatedValue, Keyframe, LayerParam, Vec2};
 use crate::ids::ClipId;
@@ -43,6 +44,13 @@ pub(super) fn apply_add_keyframe(
                 Keyframe::new(keyframe.time_us, value, keyframe.interpolation),
             )?;
         }
+        AnimatedValue::Color(value) => {
+            let animated = animated_color_mut(clip, property)?;
+            add_keyframe(
+                animated,
+                Keyframe::new(keyframe.time_us, value, keyframe.interpolation),
+            )?;
+        }
     }
     Ok(())
 }
@@ -61,6 +69,13 @@ pub(super) fn apply_remove_keyframe(
     match property {
         AnimatedProperty::TransformPosition => {
             let animated = animated_vec2_mut(clip, property)?;
+            let _ = remove_keyframe(animated, time_us)?;
+        }
+        AnimatedProperty::EffectParam {
+            param: EffectParam::Lift | EffectParam::Gamma | EffectParam::Gain,
+            ..
+        } => {
+            let animated = animated_color_mut(clip, property)?;
             let _ = remove_keyframe(animated, time_us)?;
         }
         _ => {
@@ -152,7 +167,26 @@ fn animated_vec2_mut<'a>(
     match property {
         AnimatedProperty::TransformPosition => Ok(&mut clip.transform.position),
         _ => Err(CoreError::validation(format!(
-            "property {property:?} requires a float keyframe"
+            "property {property:?} requires a vec2 keyframe"
+        ))),
+    }
+}
+
+fn animated_color_mut<'a>(
+    clip: &'a mut Clip,
+    property: &AnimatedProperty,
+) -> Result<&'a mut Animated<[f32; 3]>, CoreError> {
+    match property {
+        AnimatedProperty::EffectParam { effect_id, param } => {
+            let effect = clip
+                .effects
+                .iter_mut()
+                .find(|effect| &effect.id == effect_id)
+                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
+            effect.kind.color_param_mut(*param)
+        }
+        _ => Err(CoreError::validation(format!(
+            "property {property:?} requires a color keyframe"
         ))),
     }
 }

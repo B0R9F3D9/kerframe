@@ -2,7 +2,7 @@
 
 > Профильный документ к [`AGENTS.md`](../AGENTS.md). Живой чеклист: задача отмечается `[x]` только после фактической проверки и прохождения DoD; фаза закрывается, когда отмечены все её задачи и DoD. Профильные контракты — в [`ARCHITECTURE.md`](ARCHITECTURE.md), [`CORE_SCHEMA.md`](CORE_SCHEMA.md), [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md), [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md), [`MCP_SPEC.md`](MCP_SPEC.md); в задачах ниже — только объём работ и ссылки.
 
-**Текущий статус:** Фаза 1, мини-шаг 1.5 и Фаза 2 завершены, открыта синхронизация `2.8`; `3.1` закрыта, в работе `3.2`–`3.3` Фазы 3.
+**Текущий статус:** Фаза 1, мини-шаг 1.5 и Фаза 2 завершены; `3.1` закрыта, в работе `3.2`–`3.3` Фазы 3.
 
 ## Правила и гейты
 
@@ -59,7 +59,7 @@
 
 ---
 
-## Фаза 2: Аудио-движок, `rsmpeg`-экспорт и VFR
+## Фаза 2: Аудио-движок, `rsmpeg`-экспорт и VFR (завершена)
 
 ### Задачи
 
@@ -76,7 +76,7 @@
 
 - 2.6 проверен на MP4 с B-кадрами, fragmented MP4/MKV, изменении fingerprint и 602-секундном VFR с звуковой меткой. Числа производительности являются целевыми и не гарантируются для каждого файла/устройства.
 - [x] **2.7.** Хотфикс FFmpeg-опций и `faststart` (`MEDIA_AND_RENDER.md` 1.2, 2.1): использовать muxer-опцию `moov_size` в байтах (`max(64 KiB, 64 * expected_total_frames)`; внутреннее поле FFmpeg `reserved_moov_size`), `movflags=+faststart` — только fallback при неизвестной длине/переполнении/недоступном резерве; после `avcodec_open2` и `avformat_write_header` проверять остаток `AVDictionary` (нераспознанные ключи — `WARN`, для внутренних опций `MediaEncoder` — ошибка в тесте); тест на реальном MP4 проверяет `moov` перед `mdat` и отсутствие `Starting second pass` в логах FFmpeg.
-- [ ] **2.8.** Синхронизировать `kerframe-core` и потребителей с обновлённой схемой (`CORE_SCHEMA.md` 3.5, 3.7–3.8): `ClipContent { Media, Text, Adjustment, Compound }`, `TimeRemap { Constant, SpeedCurve, FreezeFrame }`, `Project.compounds` (DAG без циклов, глубина ≤ 8), `Track.transitions` + `TransitionParams`, `Mask`, `LinkGroupId`/`RippleScope`, поканальные `ColorGrade.lift/gamma/gain: [f32; 3]`, `ExportConfig.smart_cut = true` и `ExportStatus.smart_cut: Option<SmartCutStats>`; типы расширений присутствуют в модели, сериализуются и валидируются, их команды/рендер/UI-исполнение остаются в 3.5 и 4.7–4.10; миграция core-тестов и потребителей DTO (UI/CLI/export) без дублирующих полей.
+- [x] **2.8.** Синхронизировать `kerframe-core` и потребителей с обновлённой схемой (`CORE_SCHEMA.md` 3.5, 3.7–3.8): `ClipContent { Media, Text, Adjustment, Compound }`, `TimeRemap { Constant, SpeedCurve, FreezeFrame }`, `Project.compounds` (DAG без циклов, глубина ≤ 8), `Track.transitions` + `TransitionParams`, `Mask`, `LinkGroupId`/`RippleScope`, поканальные `ColorGrade.lift/gamma/gain: [f32; 3]`, `ExportConfig.smart_cut = true` и `ExportStatus.smart_cut: Option<SmartCutStats>`; типы расширений присутствуют в модели, сериализуются и валидируются, их команды/рендер/UI-исполнение остаются в 3.5 и 4.7–4.10; миграция core-тестов и потребителей DTO (UI/CLI/export) без дублирующих полей.
 
 ### DoD
 
@@ -85,7 +85,7 @@
 - [x] Probe, автодетект и экспорт работают без `ffmpeg`/`ffprobe` CLI; пробы асинхронны и кэшируются, режим `--internal-*` не создаёт логи/recovery и не инициализирует `cpal`/UI; краш драйвера при пробе возвращает причину и не роняет редактор; `kerframe-render::export` тестируется без `kerframe-cli`.
 - [x] Видео+аудио сводятся в один контейнер через `MediaEncoder`; `NV12`/`P010LE`/`yuv420p`/`yuv420p10le`, `faststart`, capabilities, `range`/аудиокодек и readback в пул `AVFrame` без `Vec<u8>` с кольцом `K = 3` и `WaitForSubmissionIndex` работают; NVENC получает split-defaults по `encoder_speed` (`Fast`: `p4`/`multipass=disabled`/`lookahead=8`/`bf=2`, `Quality`: `p6`/`multipass=qres`/`lookahead=24`/`bf=3`/`aq=1`), CPU-экспорт предпочитает `libsvtav1`; forward-coalescing не делает seek при `frames_to_skip <= frames_from_kf + SEEK_PENALTY_FRAMES`; `FramePtsIndex` строится из `moov`-таблиц (`stts`/`ctts`/`stss`/`elst`) / заголовков пакетов и кэшируется, VFR-тесты без дрейфа проходят.
 - [x] Хотфикс `2.7`: `MediaEncoder` использует muxer-опцию `moov_size`, `movflags=+faststart` остаётся только fallback; остаток `AVDictionary` после `avcodec_open2`/`avformat_write_header` проверяется (`WARN` в логе, ошибка в тесте для внутренних опций); тест на реальном MP4 подтверждает `moov` перед `mdat` и отсутствие `Starting second pass`.
-- [ ] Синхронизация `2.8`: `kerframe-core` и потребители используют `ClipContent`, `TimeRemap`, поканальные `ColorGrade.lift/gamma/gain: [f32; 3]`, `Project.compounds`, `Track.transitions`, `Mask`, `ExportConfig.smart_cut` и `ExportStatus.smart_cut: Option<SmartCutStats>`; serde/валидация/тесты зелёные.
+- [x] Синхронизация `2.8`: `kerframe-core` и потребители используют `ClipContent`, `TimeRemap`, поканальные `ColorGrade.lift/gamma/gain: [f32; 3]`, `Project.compounds`, `Track.transitions`, `Mask`, `ExportConfig.smart_cut` и `ExportStatus.smart_cut: Option<SmartCutStats>`; serde/валидация/тесты зелёные.
 
 ---
 
