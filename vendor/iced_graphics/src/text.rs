@@ -16,6 +16,7 @@ use crate::core::{Color, Pixels, Point, Rectangle, Size, Transformation};
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 /// A text primitive.
@@ -112,23 +113,120 @@ impl Text {
 pub const FIRA_SANS_REGULAR: &[u8] =
     include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice();
 
+/// Global font-system version, published with `Release` after a database change and read with
+/// `Acquire` so render-hot paths can invalidate shaped caches without locking the font system.
+static FONT_SYSTEM_VERSION: AtomicU32 = AtomicU32::new(0);
+
+/// A version number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Version(u32);
+
+/// Returns the current published [`Version`] without touching the font-system lock.
+pub fn version() -> Version {
+    Version(FONT_SYSTEM_VERSION.load(Ordering::Acquire))
+}
+
+fn publish_version() {
+    let _ = FONT_SYSTEM_VERSION.fetch_add(1, Ordering::Release);
+}
+
+/// Returns the system locale once, normalized for `cosmic_text`'s `PlatformFallback` script
+/// lookup, or `en-US` when the platform locale is unavailable.
+fn system_locale() -> &'static str {
+    static LOCALE: OnceLock<String> = OnceLock::new();
+
+    LOCALE.get_or_init(|| {
+        let raw = sys_locale::get_locale().unwrap_or_else(|| String::from("en-US"));
+        normalize_locale(&raw)
+    })
+}
+
+fn normalize_locale(raw: &str) -> String {
+    let base = raw
+        .split(|c| c == '.' || c == '@')
+        .next()
+        .unwrap_or(raw)
+        .replace('_', "-");
+    if base.is_empty() {
+        return String::from("en-US");
+    }
+    let parts: Vec<&str> = base.split('-').filter(|part| !part.is_empty()).collect();
+    let Some(first) = parts.first() else {
+        return String::from("en-US");
+    };
+    let first = first.to_ascii_lowercase();
+    if first == "c" || first == "posix" {
+        return String::from("en-US");
+    }
+    if first == "ja" {
+        return String::from("ja");
+    }
+    if first == "ko" {
+        return String::from("ko");
+    }
+    if first == "zh" {
+        let mut traditional = false;
+        let mut simplified = false;
+        let mut taiwan = false;
+        let mut hong_kong = false;
+        for part in parts.iter().skip(1).map(|part| part.to_ascii_lowercase()) {
+            match part.as_str() {
+                "hant" => traditional = true,
+                "hans" => simplified = true,
+                "tw" => taiwan = true,
+                "hk" | "mo" => hong_kong = true,
+                _ => {}
+            }
+        }
+        if simplified {
+            return String::from("zh-CN");
+        }
+        if traditional {
+            return String::from(if hong_kong && !taiwan {
+                "zh-HK"
+            } else {
+                "zh-TW"
+            });
+        }
+        if taiwan {
+            return String::from("zh-TW");
+        }
+        if hong_kong {
+            return String::from("zh-HK");
+        }
+        return String::from("zh-CN");
+    }
+    base
+}
+
+fn configure_default_families(db: &mut cosmic_text::fontdb::Database) {
+    db.set_sans_serif_family("Geist");
+    db.set_monospace_family("Geist Mono");
+    db.set_serif_family("Inter");
+}
+
 /// Returns the global [`FontSystem`].
 pub fn font_system() -> &'static RwLock<FontSystem> {
     static FONT_SYSTEM: OnceLock<RwLock<FontSystem>> = OnceLock::new();
 
     FONT_SYSTEM.get_or_init(|| {
+        // Kerframe patch: start with bundled sources only. `FontSystem::new`/`new_with_fonts`
+        // call `fontdb::load_system_fonts`, which scans every installed system font on the first
+        // layout and stalls startup; system fonts are merged later by `load_system_fonts` from
+        // a background thread after the first frame.
+        let mut db = cosmic_text::fontdb::Database::new();
+        let _ = db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(
+            include_bytes!("../fonts/Iced-Icons.ttf").as_slice(),
+        )));
+        #[cfg(feature = "fira-sans")]
+        let _ = db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(
+            include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice(),
+        )));
+        configure_default_families(&mut db);
+
         RwLock::new(FontSystem {
-            raw: cosmic_text::FontSystem::new_with_fonts([
-                cosmic_text::fontdb::Source::Binary(Arc::new(
-                    include_bytes!("../fonts/Iced-Icons.ttf").as_slice(),
-                )),
-                #[cfg(feature = "fira-sans")]
-                cosmic_text::fontdb::Source::Binary(Arc::new(
-                    include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice(),
-                )),
-            ]),
+            raw: cosmic_text::FontSystem::new_with_locale_and_db(system_locale().to_owned(), db),
             loaded_fonts: HashSet::new(),
-            version: Version::default(),
         })
     })
 }
@@ -137,7 +235,6 @@ pub fn font_system() -> &'static RwLock<FontSystem> {
 pub struct FontSystem {
     raw: cosmic_text::FontSystem,
     loaded_fonts: HashSet<usize>,
-    version: Version,
 }
 
 impl FontSystem {
@@ -156,24 +253,83 @@ impl FontSystem {
             }
         }
 
-        let _ = self.raw.db_mut().load_font_source(
-            cosmic_text::fontdb::Source::Binary(Arc::new(bytes.into_owned())),
-        );
-
-        self.version = Version(self.version.0 + 1);
+        let source = cosmic_text::fontdb::Source::Binary(Arc::new(bytes.into_owned()));
+        let _ = self.raw.db_mut().load_font_source(source);
+        publish_version();
     }
 
     /// Returns the current [`Version`] of the [`FontSystem`].
     ///
     /// Loading a font will increase the version of a [`FontSystem`].
     pub fn version(&self) -> Version {
-        self.version
+        version()
     }
 }
 
-/// A version number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct Version(u32);
+fn system_font_faces() -> Vec<cosmic_text::fontdb::FaceInfo> {
+    let mut db = cosmic_text::fontdb::Database::new();
+    db.load_system_fonts();
+    db.faces().cloned().collect()
+}
+
+/// Merges already-scanned system faces into the live manual font database while preserving the
+/// [`cosmic_text::fontdb::ID`] of every manual/bundled font, including fonts loaded concurrently
+/// after the snapshot. The OS scan is performed once by the caller; a version change only repeats
+/// the in-memory merge.
+fn merge_system_fonts(
+    system_faces: &[cosmic_text::fontdb::FaceInfo],
+    locale: &str,
+    mut after_snapshot: impl FnMut(),
+) {
+    loop {
+        let (snapshot_version, mut db) = {
+            let font_system = font_system()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (version(), font_system.raw.db().clone())
+        };
+        after_snapshot();
+        for face in system_faces {
+            let mut info = face.clone();
+            info.id = cosmic_text::fontdb::ID::dummy();
+            let _ = db.push_face_info(info);
+        }
+        configure_default_families(&mut db);
+        let mut raw = cosmic_text::FontSystem::new_with_locale_and_db(locale.to_owned(), db);
+        let mut font_system = font_system()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if version() != snapshot_version {
+            drop(font_system);
+            continue;
+        }
+        std::mem::swap(&mut font_system.raw, &mut raw);
+        publish_version();
+        drop(font_system);
+        drop(raw);
+        return;
+    }
+}
+
+/// Tracks whether the process-wide system font scan has completed publication.
+static SYSTEM_FONTS: OnceLock<()> = OnceLock::new();
+
+/// Returns whether the process-wide system font database has been installed.
+pub fn system_fonts_loaded() -> bool {
+    SYSTEM_FONTS.get().is_some()
+}
+
+/// Scans system fonts once per process on a temporary `fontdb::Database` and installs them into
+/// the global [`FontSystem`] while preserving IDs of every previously/concurrently loaded manual
+/// font. Concurrent callers wait for publication; a panic before publication leaves the one-time
+/// initialization unset so a later call can retry.
+pub fn load_system_fonts() {
+    let _ = SYSTEM_FONTS.get_or_init(|| {
+        let system_faces = system_font_faces();
+        let locale = system_locale().to_owned();
+        merge_system_fonts(&system_faces, &locale, || {});
+    });
+}
 
 /// A weak reference to a [`cosmic_text::Buffer`] that can be drawn.
 #[derive(Debug, Clone)]
@@ -357,4 +513,195 @@ pub fn to_color(color: Color) -> cosmic_text::Color {
 pub trait Renderer {
     /// Draws the given [`Raw`] text.
     fn fill_raw(&mut self, raw: Raw);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::text::paragraph::Plain;
+    use crate::core::text::{Alignment, LineHeight, Paragraph as _, Shaping, Text, Wrapping};
+    use crate::core::{Font, Pixels, Size};
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    const CUSTOM_FONT: &[u8] = include_bytes!("../fonts/FiraSans-Regular.ttf");
+
+    fn sample_text(content: &str) -> Text<&str, Font> {
+        Text {
+            content,
+            bounds: Size::new(320.0, 120.0),
+            size: Pixels(16.0),
+            line_height: LineHeight::Relative(1.3),
+            font: Font::default(),
+            align_x: Alignment::Left,
+            align_y: crate::core::alignment::Vertical::Top,
+            shaping: Shaping::Advanced,
+            wrapping: Wrapping::Word,
+        }
+    }
+
+    fn load_custom_font_and_get_id() -> cosmic_text::fontdb::ID {
+        let before: HashSet<_> = font_system()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .raw
+            .db()
+            .faces()
+            .map(|face| face.id)
+            .collect();
+        font_system()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load_font(Cow::Owned(CUSTOM_FONT.to_vec()));
+        font_system()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .raw
+            .db()
+            .faces()
+            .map(|face| face.id)
+            .find(|id| !before.contains(id))
+            .expect("custom font must receive a new fontdb ID")
+    }
+
+    fn assert_generic_families(db: &cosmic_text::fontdb::Database) {
+        assert_eq!(
+            db.family_name(&cosmic_text::fontdb::Family::SansSerif),
+            "Geist"
+        );
+        assert_eq!(
+            db.family_name(&cosmic_text::fontdb::Family::Monospace),
+            "Geist Mono"
+        );
+        assert_eq!(db.family_name(&cosmic_text::fontdb::Family::Serif), "Inter");
+    }
+
+    #[test]
+    fn locale_normalization_supports_han_fallbacks() {
+        assert_eq!(normalize_locale("C"), "en-US");
+        assert_eq!(normalize_locale("POSIX.UTF-8"), "en-US");
+        assert_eq!(normalize_locale(""), "en-US");
+        assert_eq!(normalize_locale("ja_JP.UTF-8"), "ja");
+        assert_eq!(normalize_locale("ko_KR.UTF-8"), "ko");
+        assert_eq!(normalize_locale("jam"), "jam");
+        assert_eq!(normalize_locale("kok"), "kok");
+        assert_eq!(normalize_locale("zh"), "zh-CN");
+        assert_eq!(normalize_locale("zh_Hans"), "zh-CN");
+        assert_eq!(normalize_locale("zh-Hans-CN"), "zh-CN");
+        assert_eq!(normalize_locale("zh_CN.UTF-8"), "zh-CN");
+        assert_eq!(normalize_locale("zh-Hant"), "zh-TW");
+        assert_eq!(normalize_locale("zh-Hant-TW"), "zh-TW");
+        assert_eq!(normalize_locale("zh_TW.UTF-8"), "zh-TW");
+        assert_eq!(normalize_locale("zh-Hant-HK"), "zh-HK");
+        assert_eq!(normalize_locale("zh_HK.UTF-8"), "zh-HK");
+        assert_eq!(normalize_locale("zh-MO"), "zh-HK");
+        assert_eq!(normalize_locale("zh-Hant-MO"), "zh-HK");
+        assert_eq!(normalize_locale("en_US.UTF-8"), "en-US");
+    }
+
+    #[test]
+    fn merge_system_fonts_preserves_id_of_concurrently_loaded_font() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut system_db = cosmic_text::fontdb::Database::new();
+        let _ =
+            system_db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(CUSTOM_FONT)));
+        let system_faces: Vec<_> = system_db.faces().cloned().collect();
+
+        let mut custom_id = None;
+        let mut attempts = 0;
+        merge_system_fonts(&system_faces, "en-US", || {
+            attempts += 1;
+            if custom_id.is_none() {
+                let (tx, rx) = mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let _ = tx.send(load_custom_font_and_get_id());
+                });
+                let loaded_id = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("concurrent custom font load completes");
+                handle.join().expect("custom font loader joins");
+                custom_id = Some(loaded_id);
+            }
+        });
+
+        assert_eq!(
+            attempts, 2,
+            "concurrent font load must trigger one merge retry"
+        );
+        let custom_id = custom_id.expect("custom font id captured");
+        let font_system = font_system()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let face = font_system
+            .raw
+            .db()
+            .face(custom_id)
+            .expect("custom font ID must survive the system merge");
+        assert!(!face.families.is_empty());
+        assert_generic_families(font_system.raw.db());
+    }
+
+    #[test]
+    fn system_font_install_is_once_and_reshapes_paragraphs() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let custom_id = load_custom_font_and_get_id();
+        let text = sample_text("Kerframe system font fallback");
+        let mut plain = Plain::<Paragraph>::new(text.with_content(text.content.to_owned()));
+        assert!(
+            !plain.update(text),
+            "unchanged paragraph stays cached before load"
+        );
+        let paragraph = Paragraph::with_text(text);
+        assert_eq!(
+            paragraph.compare(text.with_content(())),
+            crate::core::text::Difference::None
+        );
+
+        let before = version();
+        assert!(!system_fonts_loaded());
+        load_system_fonts();
+        assert!(system_fonts_loaded());
+        let after = version();
+        assert_ne!(
+            after, before,
+            "first system font installation must publish a new version"
+        );
+        assert_eq!(
+            paragraph.compare(text.with_content(())),
+            crate::core::text::Difference::Shape,
+            "Paragraph::compare observes the published version bump"
+        );
+        assert!(
+            plain.update(text),
+            "Plain::update reshapes unchanged widgets after system fonts load"
+        );
+
+        load_system_fonts();
+        assert_eq!(
+            version(),
+            after,
+            "system font scan is process-wide once and publishes once"
+        );
+        {
+            let font_system = font_system()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                font_system.raw.db().face(custom_id).is_some(),
+                "manual font ID must survive system installation"
+            );
+            assert_generic_families(font_system.raw.db());
+        }
+        let refreshed = Paragraph::with_text(text);
+        assert_eq!(
+            refreshed.compare(text.with_content(())),
+            crate::core::text::Difference::None
+        );
+    }
 }

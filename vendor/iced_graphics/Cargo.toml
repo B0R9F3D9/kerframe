@@ -96,6 +96,9 @@ version = "0.6"
 [dependencies.rustc-hash]
 version = "2.0"
 
+[dependencies.sys-locale]
+version = "0.3"
+
 [dependencies.thiserror]
 version = "2"
 

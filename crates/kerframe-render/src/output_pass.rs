@@ -32,7 +32,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::RenderError;
-use crate::gpu::{GpuResources, KeepAlive, StagingPool};
+use crate::gpu::{GpuResources, KeepAlive, OutputPipelineKind, StagingPool};
 use crate::shaders::OutputParams;
 
 /// Maximum idle dense output buffers retained for reuse and cached bind groups.
@@ -269,18 +269,23 @@ impl OutputFormat {
         }
     }
 
-    fn pipeline(self, gpu: &GpuResources, width: u32) -> &wgpu::ComputePipeline {
-        match (self, self.uses_atomic_fallback(width)) {
-            (Self::Rgba8, _) => &gpu.output_rgba8_pipeline,
-            (Self::Nv12, false) => &gpu.output_nv12_pipeline,
-            (Self::P010le, false) => &gpu.output_p010le_pipeline,
-            (Self::Yuv420p, false) => &gpu.output_yuv420p_pipeline,
-            (Self::Planar10, false) => &gpu.output_planar10_pipeline,
-            (Self::Nv12, true) => &gpu.output_nv12_atomic_pipeline,
-            (Self::P010le, true) => &gpu.output_p010le_atomic_pipeline,
-            (Self::Yuv420p, true) => &gpu.output_yuv420p_atomic_pipeline,
-            (Self::Planar10, true) => &gpu.output_planar10_atomic_pipeline,
-        }
+    fn pipeline(
+        self,
+        gpu: &GpuResources,
+        width: u32,
+    ) -> Result<&wgpu::ComputePipeline, RenderError> {
+        let kind = match (self, self.uses_atomic_fallback(width)) {
+            (Self::Rgba8, _) => OutputPipelineKind::Rgba8,
+            (Self::Nv12, false) => OutputPipelineKind::Nv12,
+            (Self::P010le, false) => OutputPipelineKind::P010le,
+            (Self::Yuv420p, false) => OutputPipelineKind::Yuv420p,
+            (Self::Planar10, false) => OutputPipelineKind::Planar10,
+            (Self::Nv12, true) => OutputPipelineKind::Nv12Atomic,
+            (Self::P010le, true) => OutputPipelineKind::P010leAtomic,
+            (Self::Yuv420p, true) => OutputPipelineKind::Yuv420pAtomic,
+            (Self::Planar10, true) => OutputPipelineKind::Planar10Atomic,
+        };
+        gpu.output_pipeline(kind)
     }
 
     fn validate_dimensions(self, width: u32, height: u32) -> Result<(), RenderError> {
@@ -603,8 +608,8 @@ pub(crate) fn encode_output_to_surface(
     keep: &mut KeepAlive,
 ) -> Result<(), RenderError> {
     let (output_format, pipeline_pair) = match surface_format {
-        SurfaceOutputFormat::Nv12 => (OutputFormat::Nv12, gpu.output_surface_nv12.as_ref()),
-        SurfaceOutputFormat::P010 => (OutputFormat::P010le, gpu.output_surface_p010.as_ref()),
+        SurfaceOutputFormat::Nv12 => (OutputFormat::Nv12, gpu.output_surface_nv12()),
+        SurfaceOutputFormat::P010 => (OutputFormat::P010le, gpu.output_surface_p010()),
     };
     let Some(surface_gpu) = pipeline_pair else {
         return Err(RenderError::InvalidConfig(format!(
@@ -753,6 +758,7 @@ pub(crate) fn encode_preview_output(
         work_view,
         work_generation,
     );
+    let pipeline = gpu.preview_output_pipeline()?;
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("kerframe-preview-output-pass"),
@@ -769,7 +775,7 @@ pub(crate) fn encode_preview_output(
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        pass.set_pipeline(&gpu.preview_output_pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -812,6 +818,7 @@ pub(crate) fn encode_output(
             limits.max_storage_buffer_binding_size
         )));
     }
+    let pipeline = format.pipeline(gpu, width)?;
 
     let atomic_fallback = format.uses_atomic_fallback(width);
     let pixels = u64::from(width) * u64::from(height);
@@ -861,7 +868,7 @@ pub(crate) fn encode_output(
             label: Some("kerframe-output-compute-pass"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(format.pipeline(gpu, width));
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups_x, groups_y, 1);
     }

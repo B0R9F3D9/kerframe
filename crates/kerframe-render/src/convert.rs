@@ -421,7 +421,7 @@ fn upload_opaque_rgba_srgb(
         },
     );
     if texture.mip_level_count() > 1 {
-        generate_mipmaps(device, encoder, gpu, &texture, keep);
+        generate_mipmaps(device, encoder, gpu, &texture, keep)?;
     }
     Ok(keep.store_texture(texture))
 }
@@ -514,7 +514,7 @@ pub(crate) fn encode_input_convert(
     }
     keep.store_bind_group(bind_group);
     if target.mip_level_count() > 1 {
-        generate_mipmaps(device, encoder, gpu, &target, keep);
+        generate_mipmaps(device, encoder, gpu, &target, keep)?;
     }
     let target_view = keep.store_texture(target);
     Ok(target_view)
@@ -675,7 +675,7 @@ fn convert_yuv8<'a>(
     });
     keep.store_buffer(uniform);
     Ok((
-        &gpu.input_yuv8_pipelines[format_kind],
+        gpu.input_yuv8_pipeline(format_kind)?,
         bind_group,
         "kerframe-convert-yuv8",
     ))
@@ -774,7 +774,7 @@ fn convert_p010<'a>(
         });
         keep.store_buffer(uniform);
         Ok((
-            &gpu.input_p010_unorm_pipeline,
+            gpu.input_p010_unorm_pipeline()?,
             bind_group,
             "kerframe-convert-p010-unorm",
         ))
@@ -799,7 +799,7 @@ fn convert_p010<'a>(
         });
         keep.store_buffer(uniform);
         Ok((
-            &gpu.input_p010_u32_pipeline,
+            gpu.input_p010_u32_pipeline()?,
             bind_group,
             "kerframe-convert-p010-u32",
         ))
@@ -849,7 +849,7 @@ fn convert_rgba8<'a>(
         }],
     });
     Ok((
-        &gpu.input_rgba_pipelines[order as usize],
+        gpu.input_rgba_pipeline(order as usize)?,
         bind_group,
         "kerframe-convert-rgba",
     ))

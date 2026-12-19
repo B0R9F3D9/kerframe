@@ -1,11 +1,13 @@
-//! Cached `wgpu` pipelines, bind group layouts, sampler and dummy textures for the compositor.
+//! `wgpu` layouts, lazily compiled pipelines, sampler and dummy textures for the compositor.
 //!
 //! [`GpuResources`] is built once per [`crate::Compositor`] from a caller-owned `wgpu::Device`.
-//! It owns no global state and stores the Layer Uber-Shader pipeline variants, the
-//! input-convert pipelines, mip-generation pipelines and the single output compute shader
-//! pipelines (RGBA8 / NV12 / YUV420P10) plus a small reusable staging-buffer pool for readback.
+//! It owns no global state: layouts, samplers and 1x1 dummy views are created up front, while
+//! shader modules and pipelines compile on first use in `Lazy` slots and cache validation
+//! failures. Slots cover the Layer Uber-Shader draw paths, input-convert pipelines,
+//! mip-generation pipelines, dense/atomic output compute pipelines, preview output and Tier-1
+//! surface pipelines plus a small reusable staging-buffer pool for readback.
 //!
-//! Layer pipelines (`LayerPipelines`, all premultiplied linear `Rgba16Float`):
+//! Layer pipelines (all premultiplied linear `Rgba16Float`):
 //! - `replace`: no blending, used for the first layer drawn over the cleared transparent work
 //!   texture (source-over/add/screen/multiply over `D = 0` all equal `S`);
 //! - Normal: color `src + (1 - src.a) * dst`, alpha source-over;
@@ -43,11 +45,13 @@
 //! syntax errors fail `cargo test` even without a GPU adapter.
 
 use std::borrow::Cow;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::thread::ThreadId;
 
 use kerframe_core::BlendMode;
 
 use crate::color::{AVCHROMA_LOC_LEFT_OFFSET, TransferKind, YuvConversion};
+use crate::error::RenderError;
 use crate::shaders::{
     INPUT_P010_U32_WGSL, INPUT_P010_WGSL, INPUT_RGBA_WGSL, INPUT_YUV8_WGSL, LAYER_WGSL,
     MIPGEN_WGSL, OUTPUT_ATOMIC_WGSL, OUTPUT_PREVIEW_WGSL, OUTPUT_SURFACE_NV12_WGSL,
@@ -72,125 +76,461 @@ pub(crate) enum LayerVariant {
     Placeholder,
 }
 
-/// Render pipelines of one blend/path specialization for every [`LayerVariant`].
-pub(crate) struct LayerVariants {
-    /// Radius-free, border-free sampled fast path.
-    pub fast: wgpu::RenderPipeline,
-    /// General SDF/border sampled layer pipeline.
-    pub standard: wgpu::RenderPipeline,
-    /// Deterministic placeholder pipeline (no texture fetch).
-    pub placeholder: wgpu::RenderPipeline,
+/// Number of layer draw paths (`replace` + five blend paths) times [`LayerVariant`] count.
+const LAYER_PIPELINE_SLOTS: usize = 18;
+
+/// Serializes validation error scopes on one device across threads.
+///
+/// `wgpu::Device` error scopes form a single LIFO stack shared by every thread; concurrent
+/// scopes from another thread could pop ours or route unrelated validation errors into a
+/// cached lazy-pipeline failure. The lock is reentrant for the owning thread so nested scopes
+/// (a lazy pipeline compiled inside a render validation scope) stay strictly LIFO.
+struct ValidationScopeLock {
+    state: Mutex<ValidationScopeState>,
+    released: Condvar,
 }
 
-impl LayerVariants {
-    /// Selects the pipeline for `variant`.
-    pub fn select(&self, variant: LayerVariant) -> &wgpu::RenderPipeline {
-        match variant {
-            LayerVariant::Fast => &self.fast,
-            LayerVariant::Standard => &self.standard,
-            LayerVariant::Placeholder => &self.placeholder,
+struct ValidationScopeState {
+    owner: Option<ThreadId>,
+    depth: usize,
+    waiters: usize,
+}
+
+impl ValidationScopeLock {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ValidationScopeState {
+                owner: None,
+                depth: 0,
+                waiters: 0,
+            }),
+            released: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> ValidationScopeGuard<'_> {
+        let thread = std::thread::current().id();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match state.owner {
+                None => {
+                    state.owner = Some(thread);
+                    state.depth = 1;
+                    break;
+                }
+                Some(owner) if owner == thread => {
+                    state.depth += 1;
+                    break;
+                }
+                Some(_) => {
+                    state.waiters += 1;
+                    state = self
+                        .released
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.waiters = state.waiters.saturating_sub(1);
+                }
+            }
+        }
+        ValidationScopeGuard { lock: self }
+    }
+
+    #[cfg(test)]
+    fn waiters(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .waiters
+    }
+}
+
+struct ValidationScopeGuard<'a> {
+    lock: &'a ValidationScopeLock,
+}
+
+impl Drop for ValidationScopeGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .lock
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth == 0 {
+            state.owner = None;
+            self.lock.released.notify_one();
         }
     }
 }
 
-/// Layer pipelines cached for every draw path and specialization variant.
-pub(crate) struct LayerPipelines {
-    /// No blend state: first layer over the cleared transparent work texture.
-    pub replace: LayerVariants,
-    /// Source-over premultiplied blend.
-    pub normal: LayerVariants,
-    /// Additive blending.
-    pub add: LayerVariants,
-    /// Screen blending.
-    pub screen: LayerVariants,
-    /// Multiply fixed-function blend over a guaranteed opaque (`Da == 1`) backdrop.
-    pub multiply_opaque: LayerVariants,
-    /// W3C Multiply layer shader (`BACKDROP_MULTIPLY = true`, blend disabled) over a
-    /// screen-space AABB scratch copy of the work texture.
-    pub multiply_backdrop: LayerVariants,
+/// One `wgpu` validation scope; always pops exactly once, including on unwind.
+struct ErrorScopeGuard<'a> {
+    device: &'a wgpu::Device,
+    active: bool,
 }
 
-impl LayerPipelines {
-    /// Selects the cached pipeline for `mode` given the backdrop opacity and layer variant.
-    ///
-    /// Multiply with a non-opaque backdrop uses the `BACKDROP_MULTIPLY` pipeline (blend
-    /// disabled); Multiply over a guaranteed opaque backdrop uses the fixed-function fast path.
-    pub fn select(
+impl<'a> ErrorScopeGuard<'a> {
+    fn push(device: &'a wgpu::Device) -> Self {
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        Self {
+            device,
+            active: true,
+        }
+    }
+
+    fn pop(&mut self) -> Option<wgpu::Error> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        pollster::block_on(self.device.pop_error_scope())
+    }
+}
+
+impl Drop for ErrorScopeGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.pop();
+    }
+}
+
+/// Per-device validation scope lock shared by every [`GpuResources`]/[`crate::Compositor`]
+/// created on that device (including clones and direct headless calls).
+struct DeviceValidation {
+    device: wgpu::Device,
+    identity: Option<usize>,
+    lock: ValidationScopeLock,
+}
+
+/// Native identity of a `wgpu::Device`: the address of its HAL device. `wgpu::Device`'s own
+/// equality compares the per-`Instance` `DeviceId`, which collides across independent native
+/// instances, so the weak registry keys by the HAL allocation instead.
+#[expect(
+    unsafe_code,
+    reason = "wgpu 27 exposes native device identity only through a borrowed wgpu::hal guard"
+)]
+fn hal_device_address(device: &wgpu::Device) -> Option<usize> {
+    macro_rules! try_api {
+        ($api:ty) => {{
+            // SAFETY: `as_hal` returns `None` for a different backend; the guard is dropped
+            // immediately and the HAL device is only borrowed to read its address.
+            if let Some(hal_device) = unsafe { device.as_hal::<$api>() } {
+                let address = std::ptr::from_ref(&*hal_device).cast::<()>() as usize;
+                return Some(address);
+            }
+        }};
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    try_api!(wgpu::hal::api::Metal);
+    #[cfg(target_os = "windows")]
+    try_api!(wgpu::hal::api::Dx12);
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        try_api!(wgpu::hal::api::Vulkan);
+        try_api!(wgpu::hal::api::Gles);
+    }
+    None
+}
+
+struct DeviceValidationEntry {
+    identity: usize,
+    validation: Weak<DeviceValidation>,
+}
+
+static DEVICE_VALIDATIONS: OnceLock<Mutex<Vec<DeviceValidationEntry>>> = OnceLock::new();
+
+fn device_validation_for(device: &wgpu::Device) -> Arc<DeviceValidation> {
+    let identity = hal_device_address(device);
+    let Some(identity) = identity else {
+        return Arc::new(DeviceValidation {
+            device: device.clone(),
+            identity: None,
+            lock: ValidationScopeLock::new(),
+        });
+    };
+    let registry = DEVICE_VALIDATIONS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut registry = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    registry.retain(|entry| entry.validation.strong_count() > 0);
+    for entry in registry.iter() {
+        if entry.identity == identity
+            && let Some(existing) = entry.validation.upgrade()
+        {
+            return existing;
+        }
+    }
+    let validation = Arc::new(DeviceValidation {
+        device: device.clone(),
+        identity: Some(identity),
+        lock: ValidationScopeLock::new(),
+    });
+    registry.push(DeviceValidationEntry {
+        identity,
+        validation: Arc::downgrade(&validation),
+    });
+    validation
+}
+
+impl DeviceValidation {
+    fn is_same_device(&self, device: &wgpu::Device) -> bool {
+        match self.identity {
+            Some(identity) => hal_device_address(device) == Some(identity),
+            None => self.device == *device,
+        }
+    }
+
+    fn with_scope<T>(
         &self,
-        mode: BlendMode,
-        variant: LayerVariant,
-        backdrop_opaque: bool,
-    ) -> &wgpu::RenderPipeline {
-        let variants = match mode {
-            BlendMode::Normal => &self.normal,
-            BlendMode::Add => &self.add,
-            BlendMode::Screen => &self.screen,
-            BlendMode::Multiply if backdrop_opaque => &self.multiply_opaque,
-            BlendMode::Multiply => &self.multiply_backdrop,
-        };
-        variants.select(variant)
-    }
-
-    /// Selects the blend-free first-layer pipeline for `variant`.
-    pub fn select_replace(&self, variant: LayerVariant) -> &wgpu::RenderPipeline {
-        self.replace.select(variant)
-    }
-}
-
-/// Mip-generation pipelines keyed by the target texture format.
-pub(crate) struct MipgenPipelines {
-    pub rgba16f: wgpu::RenderPipeline,
-    pub rgba8_srgb: wgpu::RenderPipeline,
-    pub bgra8_srgb: wgpu::RenderPipeline,
-}
-
-impl MipgenPipelines {
-    /// Returns the mipgen pipeline matching `format`, if any.
-    pub fn for_format(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-        match format {
-            wgpu::TextureFormat::Rgba16Float => Some(&self.rgba16f),
-            wgpu::TextureFormat::Rgba8UnormSrgb => Some(&self.rgba8_srgb),
-            wgpu::TextureFormat::Bgra8UnormSrgb => Some(&self.bgra8_srgb),
-            _ => None,
+        context: &str,
+        f: impl FnOnce(&wgpu::Device) -> Result<T, RenderError>,
+    ) -> Result<T, RenderError> {
+        // Acquire the device lock before any error scope or lazy initialization can block.
+        let lock = self.lock.acquire();
+        let mut scope = ErrorScopeGuard::push(&self.device);
+        let result = f(&self.device);
+        // Pop the scope before releasing the lock so the next thread pushes onto a balanced stack.
+        let scope_error = scope.pop();
+        drop(lock);
+        match (result, scope_error) {
+            (Err(error), Some(scope_error)) => {
+                tracing::warn!(
+                    %scope_error,
+                    context,
+                    "wgpu validation error also reported while returning the operation error"
+                );
+                Err(error)
+            }
+            (Err(error), None) => Err(error),
+            (Ok(_), Some(scope_error)) => Err(RenderError::Validation(scope_error.to_string())),
+            (Ok(value), None) => Ok(value),
         }
     }
 }
 
-/// All pipelines, layouts and helper objects owned by a [`crate::Compositor`].
+/// Runs `f` on `device` inside a validation scope serialized with every other scope on that
+/// device. Foreign `wgpu` calls from `iced` are outside this lock's guarantees.
+pub(crate) fn with_device_validation_scope<T>(
+    device: &wgpu::Device,
+    f: impl FnOnce(&wgpu::Device) -> Result<T, RenderError>,
+) -> Result<T, RenderError> {
+    device_validation_for(device).with_scope("kerframe-render", f)
+}
+
+/// Lazily built GPU object cached on first use; validation failures are cached and returned as
+/// [`RenderError::Validation`].
+struct Lazy<T> {
+    cell: OnceLock<Result<T, String>>,
+}
+
+impl<T> Lazy<T> {
+    fn new() -> Self {
+        Self {
+            cell: OnceLock::new(),
+        }
+    }
+
+    /// Returns an already initialized result without locking, building, formatting labels or
+    /// touching shader modules.
+    fn get_cached(&self) -> Option<Result<&T, RenderError>> {
+        self.cell.get().map(|result| {
+            result
+                .as_ref()
+                .map_err(|message| RenderError::Validation(message.clone()))
+        })
+    }
+
+    /// Fast path is lock-free. On a cold miss, acquire the device's validation lock before
+    /// `get_or_init` so an initialized `OnceLock` never waits for a lock held by another thread
+    /// that is itself waiting for this `OnceLock`.
+    fn get(
+        &self,
+        validation: &DeviceValidation,
+        label: &str,
+        build: impl FnOnce() -> T,
+    ) -> Result<&T, RenderError> {
+        if let Some(cached) = self.get_cached() {
+            return cached;
+        }
+        let lock = validation.lock.acquire();
+        let result = self.cell.get_or_init(|| {
+            let mut scope = ErrorScopeGuard::push(&validation.device);
+            let built = build();
+            let scope_error = scope.pop();
+            match scope_error {
+                Some(error) => Err(format!("{label}: {error}")),
+                None => Ok(built),
+            }
+        });
+        drop(lock);
+        result
+            .as_ref()
+            .map_err(|message| RenderError::Validation(message.clone()))
+    }
+}
+
+impl<T> Lazy<Option<T>> {
+    /// Optional resource variant: unsupported or validation-failing builds cache `Ok(None)`
+    /// instead of an error, so probes and surface fallbacks stay cold-path only.
+    fn get_optional(
+        &self,
+        validation: &DeviceValidation,
+        label: &str,
+        build: impl FnOnce() -> Option<T>,
+    ) -> Option<&T> {
+        if let Some(cached) = self.get_cached() {
+            return cached.ok()?.as_ref();
+        }
+        let lock = validation.lock.acquire();
+        let result = self.cell.get_or_init(|| {
+            let mut scope = ErrorScopeGuard::push(&validation.device);
+            let built = build();
+            let scope_error = scope.pop();
+            match (built, scope_error) {
+                (Some(value), None) => Ok(Some(value)),
+                (Some(_), Some(scope_error)) | (None, Some(scope_error)) => {
+                    tracing::debug!(
+                        %scope_error,
+                        label,
+                        "optional GPU pipeline unavailable; caching disabled fallback"
+                    );
+                    Ok(None)
+                }
+                (None, None) => Ok(None),
+            }
+        });
+        drop(lock);
+        result.as_ref().ok()?.as_ref()
+    }
+}
+
+/// Specializations of the unified dense output compute shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputPipelineKind {
+    Rgba8,
+    Nv12,
+    P010le,
+    Yuv420p,
+    Planar10,
+    Nv12Atomic,
+    P010leAtomic,
+    Yuv420pAtomic,
+    Planar10Atomic,
+}
+
+impl OutputPipelineKind {
+    const COUNT: usize = 9;
+
+    fn index(self) -> usize {
+        match self {
+            Self::Rgba8 => 0,
+            Self::Nv12 => 1,
+            Self::P010le => 2,
+            Self::Yuv420p => 3,
+            Self::Planar10 => 4,
+            Self::Nv12Atomic => 5,
+            Self::P010leAtomic => 6,
+            Self::Yuv420pAtomic => 7,
+            Self::Planar10Atomic => 8,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "kerframe-output-rgba8",
+            Self::Nv12 => "kerframe-output-nv12",
+            Self::P010le => "kerframe-output-p010le",
+            Self::Yuv420p => "kerframe-output-yuv420p",
+            Self::Planar10 => "kerframe-output-planar10",
+            Self::Nv12Atomic => "kerframe-output-nv12-atomic",
+            Self::P010leAtomic => "kerframe-output-p010le-atomic",
+            Self::Yuv420pAtomic => "kerframe-output-yuv420p-atomic",
+            Self::Planar10Atomic => "kerframe-output-planar10-atomic",
+        }
+    }
+
+    fn entry_point(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "cs_rgba8",
+            Self::Nv12 | Self::Nv12Atomic => "cs_nv12",
+            Self::P010le | Self::P010leAtomic => "cs_p010le",
+            Self::Yuv420p | Self::Yuv420pAtomic => "cs_yuv420p",
+            Self::Planar10 | Self::Planar10Atomic => "cs_yuv420p10",
+        }
+    }
+
+    fn is_atomic(self) -> bool {
+        matches!(
+            self,
+            Self::Nv12Atomic | Self::P010leAtomic | Self::Yuv420pAtomic | Self::Planar10Atomic
+        )
+    }
+}
+
+/// Slot of one layer pipeline in the 18-entry cache (`replace` or a blend path × variant).
+fn layer_pipeline_slot(
+    first_layer: bool,
+    mode: BlendMode,
+    backdrop_opaque: bool,
+    variant: LayerVariant,
+) -> usize {
+    let variant_slot = match variant {
+        LayerVariant::Fast => 0,
+        LayerVariant::Standard => 1,
+        LayerVariant::Placeholder => 2,
+    };
+    let mode_slot = if first_layer {
+        0
+    } else {
+        match mode {
+            BlendMode::Normal => 1,
+            BlendMode::Add => 2,
+            BlendMode::Screen => 3,
+            BlendMode::Multiply if backdrop_opaque => 4,
+            BlendMode::Multiply => 5,
+        }
+    };
+    mode_slot * 3 + variant_slot
+}
+
+/// Cached layouts, lazy pipeline slots and helper objects owned by a [`crate::Compositor`].
 pub(crate) struct GpuResources {
+    validation: Arc<DeviceValidation>,
     pub input_yuv8_layout: wgpu::BindGroupLayout,
+    input_yuv8_shader: Lazy<wgpu::ShaderModule>,
     /// Specialized YUV8 pipelines indexed by format kind (0 NV12, 1 YUV420P, 2 YUVA420P, 3 Gray).
-    pub input_yuv8_pipelines: [wgpu::RenderPipeline; 4],
+    input_yuv8_pipelines: [Lazy<wgpu::RenderPipeline>; 4],
+    input_p010_shader: Lazy<wgpu::ShaderModule>,
+    input_p010_u32_shader: Lazy<wgpu::ShaderModule>,
     /// P010 `R16Unorm`/`Rg16Unorm` path (requires `TEXTURE_FORMAT_16BIT_NORM`).
     pub input_p010_unorm_layout: wgpu::BindGroupLayout,
-    pub input_p010_unorm_pipeline: wgpu::RenderPipeline,
+    input_p010_unorm_pipeline: Lazy<wgpu::RenderPipeline>,
     /// P010 `R16Uint`/`Rg16Uint` fallback path.
     pub input_p010_u32_layout: wgpu::BindGroupLayout,
-    pub input_p010_u32_pipeline: wgpu::RenderPipeline,
+    input_p010_u32_pipeline: Lazy<wgpu::RenderPipeline>,
+    input_rgba_shader: Lazy<wgpu::ShaderModule>,
     pub input_rgba_layout: wgpu::BindGroupLayout,
     /// Specialized RGBA pipelines indexed by channel order (0 RGBA, 1 BGRA, 2 ARGB, 3 ABGR).
-    pub input_rgba_pipelines: [wgpu::RenderPipeline; 4],
+    input_rgba_pipelines: [Lazy<wgpu::RenderPipeline>; 4],
+    layer_shader: Lazy<wgpu::ShaderModule>,
     pub layer_layout: wgpu::BindGroupLayout,
-    pub layer_pipelines: LayerPipelines,
+    layer_pipelines: [Lazy<wgpu::RenderPipeline>; LAYER_PIPELINE_SLOTS],
+    mipgen_shader: Lazy<wgpu::ShaderModule>,
     pub mipgen_layout: wgpu::BindGroupLayout,
-    pub mipgen_pipelines: MipgenPipelines,
+    mipgen_pipelines: [Lazy<wgpu::RenderPipeline>; 3],
     pub mipgen_sampler: wgpu::Sampler,
     pub output_layout: wgpu::BindGroupLayout,
-    pub output_rgba8_pipeline: wgpu::ComputePipeline,
-    pub output_nv12_pipeline: wgpu::ComputePipeline,
-    pub output_p010le_pipeline: wgpu::ComputePipeline,
-    pub output_yuv420p_pipeline: wgpu::ComputePipeline,
-    pub output_planar10_pipeline: wgpu::ComputePipeline,
+    output_shader: Lazy<wgpu::ShaderModule>,
+    output_atomic_shader: Lazy<wgpu::ShaderModule>,
+    output_pipelines: [Lazy<wgpu::ComputePipeline>; OutputPipelineKind::COUNT],
     pub preview_output_layout: wgpu::BindGroupLayout,
-    pub preview_output_pipeline: wgpu::RenderPipeline,
-    /// Fallbacks for even YUV widths outside non-atomic word alignment.
-    pub output_nv12_atomic_pipeline: wgpu::ComputePipeline,
-    pub output_p010le_atomic_pipeline: wgpu::ComputePipeline,
-    pub output_yuv420p_atomic_pipeline: wgpu::ComputePipeline,
-    pub output_planar10_atomic_pipeline: wgpu::ComputePipeline,
+    output_preview_shader: Lazy<wgpu::ShaderModule>,
+    preview_output_pipeline: Lazy<wgpu::RenderPipeline>,
     /// Tier-1 direct `texture_storage_2d` pipelines when supported by adapter format features.
-    pub output_surface_nv12: Option<SurfaceOutputPipeline>,
-    pub output_surface_p010: Option<SurfaceOutputPipeline>,
+    output_surface_nv12: Lazy<Option<SurfaceOutputPipeline>>,
+    output_surface_p010: Lazy<Option<SurfaceOutputPipeline>>,
     pub staging_pool: StagingPool,
     pub linear_sampler: wgpu::Sampler,
     pub dummy_r8_view: wgpu::TextureView,
@@ -229,14 +569,14 @@ impl StagingPool {
         device: &wgpu::Device,
         size: u64,
         label: &str,
-    ) -> Result<(wgpu::Buffer, u64), crate::error::RenderError> {
+    ) -> Result<(wgpu::Buffer, u64), RenderError> {
         if size == 0 {
-            return Err(crate::error::RenderError::Readback(
+            return Err(RenderError::Readback(
                 "staging buffer size must be positive".to_owned(),
             ));
         }
         if size > device.limits().max_buffer_size {
-            return Err(crate::error::RenderError::InvalidConfig(format!(
+            return Err(RenderError::InvalidConfig(format!(
                 "{label} staging buffer requires {size} bytes, exceeding device max_buffer_size {}",
                 device.limits().max_buffer_size
             )));
@@ -280,22 +620,13 @@ impl StagingPool {
 }
 
 impl GpuResources {
-    /// Creates every shader module, layout and pipeline. Validation errors are reported through
-    /// the device error scope pushed by [`crate::Compositor::new`].
+    /// Creates dependency-free helper resources and empty lazy pipeline slots.
+    ///
+    /// WGSL modules and pipelines compile on first use; validation errors from that deferred
+    /// compilation surface as [`RenderError::Validation`] from the requesting render call.
     pub fn new(device: &wgpu::Device) -> Self {
-        let input_yuv8_shader = shader_module(device, "kerframe-input-yuv8", INPUT_YUV8_WGSL);
-        let input_p010_shader = shader_module(device, "kerframe-input-p010", INPUT_P010_WGSL);
-        let input_p010_u32_shader =
-            shader_module(device, "kerframe-input-p010-u32", INPUT_P010_U32_WGSL);
-        let input_rgba_shader = shader_module(device, "kerframe-input-rgba", INPUT_RGBA_WGSL);
-        let layer_shader = shader_module(device, "kerframe-layer", LAYER_WGSL);
-        let mipgen_shader = shader_module(device, "kerframe-mipgen", MIPGEN_WGSL);
-        let output_shader = shader_module(device, "kerframe-output", OUTPUT_WGSL);
-        let output_atomic_shader =
-            shader_module(device, "kerframe-output-atomic", OUTPUT_ATOMIC_WGSL);
-        let output_preview_shader =
-            shader_module(device, "kerframe-output-preview", OUTPUT_PREVIEW_WGSL);
-
+        let validation = device_validation_for(device);
+        let device = &validation.device;
         // --- Input convert layouts ---
         let input_yuv8_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kerframe-input-yuv8-layout"),
@@ -362,237 +693,6 @@ impl GpuResources {
                 entries: &[texture_entry(0, wgpu::ShaderStages::FRAGMENT, true)],
             });
 
-        let input_yuv8_pipelines = std::array::from_fn(|kind| {
-            let label = format!("kerframe-input-yuv8-pipeline-{kind}");
-            let constants = [("FORMAT_KIND", kind as f64)];
-            build_fullscreen_pipeline(
-                device,
-                &label,
-                &input_yuv8_layout,
-                &input_yuv8_shader,
-                ("vs_main", "fs_main"),
-                wgpu::TextureFormat::Rgba16Float,
-                None,
-                &constants,
-            )
-        });
-        let input_p010_unorm_pipeline = build_fullscreen_pipeline(
-            device,
-            "kerframe-input-p010-unorm-pipeline",
-            &input_p010_unorm_layout,
-            &input_p010_shader,
-            ("vs_main", "fs_main"),
-            wgpu::TextureFormat::Rgba16Float,
-            None,
-            &[],
-        );
-        let input_p010_u32_pipeline = build_fullscreen_pipeline(
-            device,
-            "kerframe-input-p010-u32-pipeline",
-            &input_p010_u32_layout,
-            &input_p010_u32_shader,
-            ("vs_main", "fs_main"),
-            wgpu::TextureFormat::Rgba16Float,
-            None,
-            &[],
-        );
-        let input_rgba_pipelines = std::array::from_fn(|order| {
-            let label = format!("kerframe-input-rgba-pipeline-{order}");
-            let constants = [("CHANNEL_ORDER", order as f64)];
-            build_fullscreen_pipeline(
-                device,
-                &label,
-                &input_rgba_layout,
-                &input_rgba_shader,
-                ("vs_main", "fs_main"),
-                wgpu::TextureFormat::Rgba16Float,
-                None,
-                &constants,
-            )
-        });
-
-        let layer_pipelines = LayerPipelines {
-            replace: build_layer_variants(
-                device,
-                "replace",
-                None,
-                None,
-                &layer_layout,
-                &layer_shader,
-            ),
-            normal: build_layer_variants(
-                device,
-                "normal",
-                Some(blend_state(BlendMode::Normal)),
-                None,
-                &layer_layout,
-                &layer_shader,
-            ),
-            add: build_layer_variants(
-                device,
-                "add",
-                Some(blend_state(BlendMode::Add)),
-                None,
-                &layer_layout,
-                &layer_shader,
-            ),
-            screen: build_layer_variants(
-                device,
-                "screen",
-                Some(blend_state(BlendMode::Screen)),
-                None,
-                &layer_layout,
-                &layer_shader,
-            ),
-            multiply_opaque: build_layer_variants(
-                device,
-                "multiply-opaque",
-                Some(blend_state(BlendMode::Multiply)),
-                None,
-                &layer_layout,
-                &layer_shader,
-            ),
-            multiply_backdrop: build_layer_variants(
-                device,
-                "multiply-backdrop",
-                None,
-                Some(("BACKDROP_MULTIPLY", 1.0)),
-                &layer_layout,
-                &layer_shader,
-            ),
-        };
-
-        let mipgen_pipelines = MipgenPipelines {
-            rgba16f: build_fullscreen_pipeline(
-                device,
-                "kerframe-mipgen-pipeline-rgba16f",
-                &mipgen_layout,
-                &mipgen_shader,
-                ("vs_main", "fs_main"),
-                wgpu::TextureFormat::Rgba16Float,
-                None,
-                &[],
-            ),
-            rgba8_srgb: build_fullscreen_pipeline(
-                device,
-                "kerframe-mipgen-pipeline-rgba8-srgb",
-                &mipgen_layout,
-                &mipgen_shader,
-                ("vs_main", "fs_main"),
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-                None,
-                &[],
-            ),
-            bgra8_srgb: build_fullscreen_pipeline(
-                device,
-                "kerframe-mipgen-pipeline-bgra8-srgb",
-                &mipgen_layout,
-                &mipgen_shader,
-                ("vs_main", "fs_main"),
-                wgpu::TextureFormat::Bgra8UnormSrgb,
-                None,
-                &[],
-            ),
-        };
-
-        let output_rgba8_pipeline = build_compute_pipeline(
-            device,
-            "kerframe-output-rgba8",
-            &output_layout,
-            &output_shader,
-            "cs_rgba8",
-        );
-        let output_nv12_pipeline = build_compute_pipeline(
-            device,
-            "kerframe-output-nv12",
-            &output_layout,
-            &output_shader,
-            "cs_nv12",
-        );
-        let output_p010le_pipeline = build_compute_pipeline(
-            device,
-            "kerframe-output-p010le",
-            &output_layout,
-            &output_shader,
-            "cs_p010le",
-        );
-        let output_yuv420p_pipeline = build_compute_pipeline(
-            device,
-            "kerframe-output-yuv420p",
-            &output_layout,
-            &output_shader,
-            "cs_yuv420p",
-        );
-        let output_planar10_pipeline = build_compute_pipeline(
-            device,
-            "kerframe-output-planar10",
-            &output_layout,
-            &output_shader,
-            "cs_yuv420p10",
-        );
-        let output_nv12_atomic_pipeline = build_compute_pipeline(
-            device,
-            "kerframe-output-nv12-atomic",
-            &output_layout,
-            &output_atomic_shader,
-            "cs_nv12",
-        );
-        let output_p010le_atomic_pipeline = build_compute_pipeline(
-            device,
-            "kerframe-output-p010le-atomic",
-            &output_layout,
-            &output_atomic_shader,
-            "cs_p010le",
-        );
-        let output_yuv420p_atomic_pipeline = build_compute_pipeline(
-            device,
-            "kerframe-output-yuv420p-atomic",
-            &output_layout,
-            &output_atomic_shader,
-            "cs_yuv420p",
-        );
-        let output_planar10_atomic_pipeline = build_compute_pipeline(
-            device,
-            "kerframe-output-planar10-atomic",
-            &output_layout,
-            &output_atomic_shader,
-            "cs_yuv420p10",
-        );
-        let preview_output_pipeline = build_render_pipeline(
-            device,
-            "kerframe-preview-output",
-            &preview_output_layout,
-            &output_preview_shader,
-            ("vs_main", "fs_main"),
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            None,
-            wgpu::PrimitiveTopology::TriangleList,
-            &[],
-        );
-        let output_surface_nv12 = try_build_surface_pipeline(
-            device,
-            "kerframe-output-surface-nv12",
-            wgpu::TextureFormat::R8Unorm,
-            wgpu::TextureFormat::Rg8Unorm,
-            OUTPUT_SURFACE_NV12_WGSL,
-            "cs_nv12_storage",
-        );
-        let output_surface_p010 = if device
-            .features()
-            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
-        {
-            try_build_surface_pipeline(
-                device,
-                "kerframe-output-surface-p010",
-                wgpu::TextureFormat::R16Unorm,
-                wgpu::TextureFormat::Rg16Unorm,
-                OUTPUT_SURFACE_P010_WGSL,
-                "cs_p010_storage",
-            )
-        } else {
-            None
-        };
-
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("kerframe-layer-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -629,38 +729,412 @@ impl GpuResources {
         );
 
         Self {
+            validation,
             input_yuv8_layout,
-            input_yuv8_pipelines,
+            input_yuv8_shader: Lazy::new(),
+            input_yuv8_pipelines: std::array::from_fn(|_| Lazy::new()),
+            input_p010_shader: Lazy::new(),
+            input_p010_u32_shader: Lazy::new(),
             input_p010_unorm_layout,
-            input_p010_unorm_pipeline,
+            input_p010_unorm_pipeline: Lazy::new(),
             input_p010_u32_layout,
-            input_p010_u32_pipeline,
+            input_p010_u32_pipeline: Lazy::new(),
+            input_rgba_shader: Lazy::new(),
             input_rgba_layout,
-            input_rgba_pipelines,
+            input_rgba_pipelines: std::array::from_fn(|_| Lazy::new()),
+            layer_shader: Lazy::new(),
             layer_layout,
-            layer_pipelines,
+            layer_pipelines: std::array::from_fn(|_| Lazy::new()),
+            mipgen_shader: Lazy::new(),
             mipgen_layout,
-            mipgen_pipelines,
+            mipgen_pipelines: std::array::from_fn(|_| Lazy::new()),
             mipgen_sampler,
             output_layout,
-            output_rgba8_pipeline,
-            output_nv12_pipeline,
-            output_p010le_pipeline,
-            output_yuv420p_pipeline,
-            output_planar10_pipeline,
+            output_shader: Lazy::new(),
+            output_atomic_shader: Lazy::new(),
+            output_pipelines: std::array::from_fn(|_| Lazy::new()),
             preview_output_layout,
-            preview_output_pipeline,
-            output_nv12_atomic_pipeline,
-            output_p010le_atomic_pipeline,
-            output_yuv420p_atomic_pipeline,
-            output_planar10_atomic_pipeline,
-            output_surface_nv12,
-            output_surface_p010,
+            output_preview_shader: Lazy::new(),
+            preview_output_pipeline: Lazy::new(),
+            output_surface_nv12: Lazy::new(),
+            output_surface_p010: Lazy::new(),
             staging_pool: StagingPool::new(),
             linear_sampler,
             dummy_r8_view,
             dummy_rgba16_view,
         }
+    }
+
+    fn lazy_shader<'a>(
+        &'a self,
+        cell: &'a Lazy<wgpu::ShaderModule>,
+        label: &str,
+        source: &'static str,
+    ) -> Result<&'a wgpu::ShaderModule, RenderError> {
+        cell.get(&self.validation, label, || {
+            shader_module(&self.validation.device, label, source)
+        })
+    }
+
+    /// Returns `InvalidConfig` when the caller passed a different `wgpu::Device` than the one
+    /// this compositor and its validation scope were created on.
+    pub(crate) fn ensure_device(&self, device: &wgpu::Device) -> Result<(), RenderError> {
+        if self.validation.is_same_device(device) {
+            Ok(())
+        } else {
+            Err(RenderError::InvalidConfig(
+                "wgpu device does not match this compositor's device".to_owned(),
+            ))
+        }
+    }
+
+    /// Runs `f` inside a `wgpu` validation error scope serialized against every lazy pipeline
+    /// compilation on this device, converting validation errors into [`RenderError::Validation`].
+    pub(crate) fn with_validation_scope<T>(
+        &self,
+        f: impl FnOnce(&wgpu::Device) -> Result<T, RenderError>,
+    ) -> Result<T, RenderError> {
+        self.validation
+            .with_scope("kerframe-render validation scope", f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_validation_scope_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.validation, &other.validation)
+    }
+
+    /// Returns the specialized YUV8 input-convert pipeline for `kind` (0 NV12, 1 YUV420P,
+    /// 2 YUVA420P, 3 Gray), compiling it on first use.
+    pub(crate) fn input_yuv8_pipeline(
+        &self,
+        kind: usize,
+    ) -> Result<&wgpu::RenderPipeline, RenderError> {
+        let slot = self.input_yuv8_pipelines.get(kind).ok_or_else(|| {
+            RenderError::InvalidConfig(format!("unknown YUV8 input format kind {kind}"))
+        })?;
+        if let Some(cached) = slot.get_cached() {
+            return cached;
+        }
+        let label = format!("kerframe-input-yuv8-pipeline-{kind}");
+        let shader = self.lazy_shader(
+            &self.input_yuv8_shader,
+            "kerframe-input-yuv8",
+            INPUT_YUV8_WGSL,
+        )?;
+        slot.get(&self.validation, &label, || {
+            let constants = [("FORMAT_KIND", kind as f64)];
+            build_fullscreen_pipeline(
+                &self.validation.device,
+                &label,
+                &self.input_yuv8_layout,
+                shader,
+                ("vs_main", "fs_main"),
+                wgpu::TextureFormat::Rgba16Float,
+                None,
+                &constants,
+            )
+        })
+    }
+
+    /// Returns the P010 `R16Unorm`/`Rg16Unorm` input-convert pipeline, compiling it on first use.
+    pub(crate) fn input_p010_unorm_pipeline(&self) -> Result<&wgpu::RenderPipeline, RenderError> {
+        if let Some(cached) = self.input_p010_unorm_pipeline.get_cached() {
+            return cached;
+        }
+        let label = "kerframe-input-p010-unorm-pipeline";
+        let shader = self.lazy_shader(
+            &self.input_p010_shader,
+            "kerframe-input-p010",
+            INPUT_P010_WGSL,
+        )?;
+        self.input_p010_unorm_pipeline
+            .get(&self.validation, label, || {
+                build_fullscreen_pipeline(
+                    &self.validation.device,
+                    label,
+                    &self.input_p010_unorm_layout,
+                    shader,
+                    ("vs_main", "fs_main"),
+                    wgpu::TextureFormat::Rgba16Float,
+                    None,
+                    &[],
+                )
+            })
+    }
+
+    /// Returns the P010 `R16Uint`/`Rg16Uint` fallback input-convert pipeline, compiling it on first use.
+    pub(crate) fn input_p010_u32_pipeline(&self) -> Result<&wgpu::RenderPipeline, RenderError> {
+        if let Some(cached) = self.input_p010_u32_pipeline.get_cached() {
+            return cached;
+        }
+        let label = "kerframe-input-p010-u32-pipeline";
+        let shader = self.lazy_shader(
+            &self.input_p010_u32_shader,
+            "kerframe-input-p010-u32",
+            INPUT_P010_U32_WGSL,
+        )?;
+        self.input_p010_u32_pipeline
+            .get(&self.validation, label, || {
+                build_fullscreen_pipeline(
+                    &self.validation.device,
+                    label,
+                    &self.input_p010_u32_layout,
+                    shader,
+                    ("vs_main", "fs_main"),
+                    wgpu::TextureFormat::Rgba16Float,
+                    None,
+                    &[],
+                )
+            })
+    }
+
+    /// Returns the specialized RGBA input-convert pipeline for channel `order` (0 RGBA, 1 BGRA,
+    /// 2 ARGB, 3 ABGR), compiling it on first use.
+    pub(crate) fn input_rgba_pipeline(
+        &self,
+        order: usize,
+    ) -> Result<&wgpu::RenderPipeline, RenderError> {
+        let slot = self.input_rgba_pipelines.get(order).ok_or_else(|| {
+            RenderError::InvalidConfig(format!("unknown RGBA channel order {order}"))
+        })?;
+        if let Some(cached) = slot.get_cached() {
+            return cached;
+        }
+        let label = format!("kerframe-input-rgba-pipeline-{order}");
+        let shader = self.lazy_shader(
+            &self.input_rgba_shader,
+            "kerframe-input-rgba",
+            INPUT_RGBA_WGSL,
+        )?;
+        slot.get(&self.validation, &label, || {
+            let constants = [("CHANNEL_ORDER", order as f64)];
+            build_fullscreen_pipeline(
+                &self.validation.device,
+                &label,
+                &self.input_rgba_layout,
+                shader,
+                ("vs_main", "fs_main"),
+                wgpu::TextureFormat::Rgba16Float,
+                None,
+                &constants,
+            )
+        })
+    }
+
+    /// Returns the layer pipeline for the requested draw path and specialization, compiling it on
+    /// first use. Multiply over a non-opaque backdrop compiles the `BACKDROP_MULTIPLY` variant
+    /// lazily; opaque Multiply uses the fixed-function blend pipeline.
+    pub(crate) fn layer_pipeline(
+        &self,
+        variant: LayerVariant,
+        first_layer: bool,
+        mode: BlendMode,
+        backdrop_opaque: bool,
+    ) -> Result<&wgpu::RenderPipeline, RenderError> {
+        let slot = layer_pipeline_slot(first_layer, mode, backdrop_opaque, variant);
+        if let Some(cached) = self.layer_pipelines[slot].get_cached() {
+            return cached;
+        }
+        let variant_name = match variant {
+            LayerVariant::Fast => "fast",
+            LayerVariant::Standard => "standard",
+            LayerVariant::Placeholder => "placeholder",
+        };
+        let mode_name = if first_layer {
+            "replace"
+        } else {
+            match mode {
+                BlendMode::Normal => "normal",
+                BlendMode::Add => "add",
+                BlendMode::Screen => "screen",
+                BlendMode::Multiply if backdrop_opaque => "multiply-opaque",
+                BlendMode::Multiply => "multiply-backdrop",
+            }
+        };
+        let label = format!("kerframe-layer-{mode_name}-{variant_name}");
+        let shader = self.lazy_shader(&self.layer_shader, "kerframe-layer", LAYER_WGSL)?;
+        let blend = if first_layer {
+            None
+        } else {
+            match mode {
+                BlendMode::Normal => Some(blend_state(BlendMode::Normal)),
+                BlendMode::Add => Some(blend_state(BlendMode::Add)),
+                BlendMode::Screen => Some(blend_state(BlendMode::Screen)),
+                BlendMode::Multiply if backdrop_opaque => Some(blend_state(BlendMode::Multiply)),
+                BlendMode::Multiply => None,
+            }
+        };
+        let backdrop_multiply = !first_layer && mode == BlendMode::Multiply && !backdrop_opaque;
+        self.layer_pipelines[slot].get(&self.validation, &label, || {
+            let mut constants: Vec<(&str, f64)> = match variant {
+                LayerVariant::Fast => vec![("FAST_PATH", 1.0), ("IS_PLACEHOLDER", 0.0)],
+                LayerVariant::Standard => vec![("FAST_PATH", 0.0), ("IS_PLACEHOLDER", 0.0)],
+                LayerVariant::Placeholder => vec![("FAST_PATH", 0.0), ("IS_PLACEHOLDER", 1.0)],
+            };
+            if backdrop_multiply {
+                constants.push(("BACKDROP_MULTIPLY", 1.0));
+            }
+            build_render_pipeline(
+                &self.validation.device,
+                &label,
+                &self.layer_layout,
+                shader,
+                ("vs_main", "fs_main"),
+                wgpu::TextureFormat::Rgba16Float,
+                blend,
+                wgpu::PrimitiveTopology::TriangleStrip,
+                &constants,
+            )
+        })
+    }
+
+    /// Returns the mip-generation pipeline for `format` when supported, compiling it on first use.
+    pub(crate) fn mipgen_pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> Result<Option<&wgpu::RenderPipeline>, RenderError> {
+        let (slot, label, target_format) = match format {
+            wgpu::TextureFormat::Rgba16Float => (
+                0,
+                "kerframe-mipgen-pipeline-rgba16f",
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+            wgpu::TextureFormat::Rgba8UnormSrgb => (
+                1,
+                "kerframe-mipgen-pipeline-rgba8-srgb",
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            ),
+            wgpu::TextureFormat::Bgra8UnormSrgb => (
+                2,
+                "kerframe-mipgen-pipeline-bgra8-srgb",
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+            ),
+            _ => return Ok(None),
+        };
+        if let Some(cached) = self.mipgen_pipelines[slot].get_cached() {
+            return cached.map(Some);
+        }
+        let shader = self.lazy_shader(&self.mipgen_shader, "kerframe-mipgen", MIPGEN_WGSL)?;
+        let pipeline = self.mipgen_pipelines[slot].get(&self.validation, label, || {
+            build_fullscreen_pipeline(
+                &self.validation.device,
+                label,
+                &self.mipgen_layout,
+                shader,
+                ("vs_main", "fs_main"),
+                target_format,
+                None,
+                &[],
+            )
+        })?;
+        Ok(Some(pipeline))
+    }
+
+    /// Returns the dense output compute pipeline for `kind`, compiling it on first use.
+    pub(crate) fn output_pipeline(
+        &self,
+        kind: OutputPipelineKind,
+    ) -> Result<&wgpu::ComputePipeline, RenderError> {
+        if let Some(cached) = self.output_pipelines[kind.index()].get_cached() {
+            return cached;
+        }
+        let shader = if kind.is_atomic() {
+            self.lazy_shader(
+                &self.output_atomic_shader,
+                "kerframe-output-atomic",
+                OUTPUT_ATOMIC_WGSL,
+            )?
+        } else {
+            self.lazy_shader(&self.output_shader, "kerframe-output", OUTPUT_WGSL)?
+        };
+        let label = kind.label();
+        self.output_pipelines[kind.index()].get(&self.validation, label, || {
+            build_compute_pipeline(
+                &self.validation.device,
+                label,
+                &self.output_layout,
+                shader,
+                kind.entry_point(),
+            )
+        })
+    }
+
+    /// Returns the preview output render pipeline, compiling it on first use.
+    pub(crate) fn preview_output_pipeline(&self) -> Result<&wgpu::RenderPipeline, RenderError> {
+        if let Some(cached) = self.preview_output_pipeline.get_cached() {
+            return cached;
+        }
+        let label = "kerframe-preview-output";
+        let shader = self.lazy_shader(&self.output_preview_shader, label, OUTPUT_PREVIEW_WGSL)?;
+        self.preview_output_pipeline
+            .get(&self.validation, label, || {
+                build_render_pipeline(
+                    &self.validation.device,
+                    label,
+                    &self.preview_output_layout,
+                    shader,
+                    ("vs_main", "fs_main"),
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleList,
+                    &[],
+                )
+            })
+    }
+
+    /// Returns the Tier-1 NV12 storage-texture output pipeline when supported, compiling it on
+    /// first use.
+    pub(crate) fn output_surface_nv12(&self) -> Option<&SurfaceOutputPipeline> {
+        self.output_surface_pipeline(
+            &self.output_surface_nv12,
+            "kerframe-output-surface-nv12",
+            wgpu::TextureFormat::R8Unorm,
+            wgpu::TextureFormat::Rg8Unorm,
+            OUTPUT_SURFACE_NV12_WGSL,
+            "cs_nv12_storage",
+        )
+    }
+
+    /// Returns the Tier-1 P010 storage-texture output pipeline when supported, compiling it on
+    /// first use.
+    pub(crate) fn output_surface_p010(&self) -> Option<&SurfaceOutputPipeline> {
+        if !self
+            .validation
+            .device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            return None;
+        }
+        self.output_surface_pipeline(
+            &self.output_surface_p010,
+            "kerframe-output-surface-p010",
+            wgpu::TextureFormat::R16Unorm,
+            wgpu::TextureFormat::Rg16Unorm,
+            OUTPUT_SURFACE_P010_WGSL,
+            "cs_p010_storage",
+        )
+    }
+
+    fn output_surface_pipeline<'a>(
+        &'a self,
+        slot: &'a Lazy<Option<SurfaceOutputPipeline>>,
+        label: &str,
+        y_format: wgpu::TextureFormat,
+        uv_format: wgpu::TextureFormat,
+        source: &'static str,
+        entry_point: &str,
+    ) -> Option<&'a SurfaceOutputPipeline> {
+        slot.get_optional(&self.validation, label, || {
+            try_build_surface_pipeline(
+                &self.validation.device,
+                label,
+                y_format,
+                uv_format,
+                source,
+                entry_point,
+            )
+        })
     }
 }
 
@@ -762,7 +1236,6 @@ fn try_build_surface_pipeline(
     {
         return None;
     }
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
     let shader = shader_module(device, label, source);
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(label),
@@ -774,9 +1247,6 @@ fn try_build_surface_pipeline(
         ],
     });
     let pipeline = build_compute_pipeline(device, label, &layout, &shader, entry_point);
-    if pollster::block_on(device.pop_error_scope()).is_some() {
-        return None;
-    }
     Some(SurfaceOutputPipeline { layout, pipeline })
 }
 
@@ -893,50 +1363,6 @@ fn build_render_pipeline(
         multiview: None,
         cache: None,
     })
-}
-
-fn build_layer_variants(
-    device: &wgpu::Device,
-    mode_name: &str,
-    blend: Option<wgpu::BlendState>,
-    extra_override: Option<(&str, f64)>,
-    layout: &wgpu::BindGroupLayout,
-    shader: &wgpu::ShaderModule,
-) -> LayerVariants {
-    let build = |variant: LayerVariant| {
-        let (name, constants): (&str, Vec<(&str, f64)>) = match variant {
-            LayerVariant::Fast => ("fast", vec![("FAST_PATH", 1.0), ("IS_PLACEHOLDER", 0.0)]),
-            LayerVariant::Standard => (
-                "standard",
-                vec![("FAST_PATH", 0.0), ("IS_PLACEHOLDER", 0.0)],
-            ),
-            LayerVariant::Placeholder => (
-                "placeholder",
-                vec![("FAST_PATH", 0.0), ("IS_PLACEHOLDER", 1.0)],
-            ),
-        };
-        let mut constants = constants;
-        if let Some((name, value)) = extra_override {
-            constants.push((name, value));
-        }
-        let label = format!("kerframe-layer-{mode_name}-{name}");
-        build_render_pipeline(
-            device,
-            &label,
-            layout,
-            shader,
-            ("vs_main", "fs_main"),
-            wgpu::TextureFormat::Rgba16Float,
-            blend,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &constants,
-        )
-    };
-    LayerVariants {
-        fast: build(LayerVariant::Fast),
-        standard: build(LayerVariant::Standard),
-        placeholder: build(LayerVariant::Placeholder),
-    }
 }
 
 fn build_compute_pipeline(
@@ -1066,9 +1492,9 @@ pub(crate) fn generate_mipmaps(
     gpu: &GpuResources,
     texture: &wgpu::Texture,
     keep: &mut KeepAlive,
-) {
-    let Some(pipeline) = gpu.mipgen_pipelines.for_format(texture.format()) else {
-        return;
+) -> Result<(), RenderError> {
+    let Some(pipeline) = gpu.mipgen_pipeline(texture.format())? else {
+        return Ok(());
     };
     let mip_level_count = texture.mip_level_count();
     for level in 1..mip_level_count {
@@ -1120,6 +1546,7 @@ pub(crate) fn generate_mipmaps(
         }
         keep.store_bind_group(bind_group);
     }
+    Ok(())
 }
 
 /// Creates a uniform buffer initialized with one `Pod` value.
@@ -1264,6 +1691,76 @@ mod tests {
     }
 
     #[test]
+    fn validation_scope_lock_is_reentrant_and_excludes_other_threads() {
+        let lock = Arc::new(ValidationScopeLock::new());
+        let outer = lock.acquire();
+        let inner = lock.acquire();
+        drop(inner);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = Arc::clone(&lock);
+        let handle = std::thread::spawn(move || {
+            let _guard = other.acquire();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        drop(outer);
+        rx.recv_timeout(std::time::Duration::from_secs(1))
+            .expect("contending thread acquires after release");
+        handle.join().expect("lock thread joins");
+    }
+
+    #[test]
+    fn lazy_get_cached_returns_initialized_value() {
+        let lazy = Lazy::<u32>::new();
+        assert!(lazy.get_cached().is_none());
+        lazy.cell.set(Ok(7)).expect("empty cell accepts value");
+        assert_eq!(*lazy.get_cached().expect("cached").expect("ok"), 7);
+    }
+
+    #[test]
+    fn layer_pipeline_slots_cover_all_paths() {
+        for (variant, offset) in [
+            (LayerVariant::Fast, 0),
+            (LayerVariant::Standard, 1),
+            (LayerVariant::Placeholder, 2),
+        ] {
+            let replace = layer_pipeline_slot(true, BlendMode::Normal, false, variant);
+            assert_eq!(replace, offset);
+            assert_eq!(
+                layer_pipeline_slot(true, BlendMode::Multiply, true, variant),
+                offset
+            );
+            assert_eq!(
+                layer_pipeline_slot(false, BlendMode::Normal, false, variant),
+                3 + offset
+            );
+            assert_eq!(
+                layer_pipeline_slot(false, BlendMode::Add, false, variant),
+                6 + offset
+            );
+            assert_eq!(
+                layer_pipeline_slot(false, BlendMode::Screen, false, variant),
+                9 + offset
+            );
+            assert_eq!(
+                layer_pipeline_slot(false, BlendMode::Multiply, true, variant),
+                12 + offset
+            );
+            assert_eq!(
+                layer_pipeline_slot(false, BlendMode::Multiply, false, variant),
+                15 + offset
+            );
+        }
+        let max_slot =
+            layer_pipeline_slot(false, BlendMode::Multiply, false, LayerVariant::Placeholder);
+        assert_eq!(max_slot, LAYER_PIPELINE_SLOTS - 1);
+    }
+
+    #[test]
     fn mip_level_count_covers_full_chain_to_one_by_one() {
         assert_eq!(max_mip_level_count(1, 1), 1);
         assert_eq!(max_mip_level_count(2, 2), 2);
@@ -1271,5 +1768,196 @@ mod tests {
         assert_eq!(max_mip_level_count(256, 256), 9);
         assert_eq!(max_mip_level_count(1920, 1080), 11);
         assert_eq!(max_mip_level_count(0, 0), 1);
+    }
+
+    #[test]
+    fn device_validation_registry_shares_lock_and_uses_weak_entries() {
+        let Ok(device) = crate::RenderDevice::new_headless() else {
+            return;
+        };
+        let cloned_device = device.device.clone();
+        let first = device_validation_for(&device.device);
+        let second = device_validation_for(&cloned_device);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "device clones must share one validation lock"
+        );
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        drop(second);
+        assert!(
+            weak.upgrade().is_none(),
+            "registry must not keep the validation object alive"
+        );
+        assert!(device_validation_for(&device.device).lock.waiters() == 0);
+    }
+
+    #[test]
+    fn independent_devices_do_not_share_validation_scope() {
+        let (Ok(first_device), Ok(second_device)) = (
+            crate::RenderDevice::new_headless(),
+            crate::RenderDevice::new_headless(),
+        ) else {
+            return;
+        };
+        let first = device_validation_for(&first_device.device);
+        let second = device_validation_for(&second_device.device);
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "separate native devices with colliding per-instance DeviceIds must not share a lock"
+        );
+    }
+
+    #[test]
+    fn cold_lazy_with_held_scope_does_not_deadlock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let Ok(device) = crate::RenderDevice::new_headless() else {
+            return;
+        };
+        let validation = device_validation_for(&device.device);
+        let lazy = Arc::new(Lazy::<u32>::new());
+        let builds = Arc::new(AtomicUsize::new(0));
+
+        let (outer_started_tx, outer_started_rx) = mpsc::channel();
+        let (allow_lazy_tx, allow_lazy_rx) = mpsc::channel();
+        let (outer_done_tx, outer_done_rx) = mpsc::channel();
+        let validation_for_outer = Arc::clone(&validation);
+        let lazy_for_outer = Arc::clone(&lazy);
+        let builds_for_outer = Arc::clone(&builds);
+        let outer = std::thread::spawn(move || {
+            let result = validation_for_outer.with_scope("outer-test", |_| {
+                let _ = outer_started_tx.send(());
+                if allow_lazy_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                    return Err(RenderError::InvalidConfig(
+                        "outer test gate timed out".to_owned(),
+                    ));
+                }
+                lazy_for_outer
+                    .get(&validation_for_outer, "cold-lazy", || {
+                        builds_for_outer.fetch_add(1, Ordering::AcqRel);
+                        11
+                    })
+                    .copied()
+            });
+            let _ = outer_done_tx.send(result.map_err(|error| error.to_string()));
+        });
+        outer_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("outer validation scope starts");
+
+        let (contender_tx, contender_rx) = mpsc::channel();
+        let validation_for_contender = Arc::clone(&validation);
+        let lazy_for_contender = Arc::clone(&lazy);
+        let builds_for_contender = Arc::clone(&builds);
+        let contender = std::thread::spawn(move || {
+            let result = lazy_for_contender
+                .get(&validation_for_contender, "cold-lazy", || {
+                    builds_for_contender.fetch_add(1, Ordering::AcqRel);
+                    22
+                })
+                .copied()
+                .map_err(|error| error.to_string());
+            let _ = contender_tx.send(result);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while validation.lock.waiters() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "cold Lazy contender did not block on the device validation lock"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        allow_lazy_tx
+            .send(())
+            .expect("release outer lazy initialization");
+        let outer_result = outer_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("outer Lazy.get deadlocked while holding the validation scope");
+        assert_eq!(outer_result.expect("outer lazy value"), 11);
+
+        let contender_result = contender_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("contending Lazy.get did not finish after lock release");
+        assert_eq!(contender_result.expect("contender lazy value"), 11);
+        outer.join().expect("outer thread joins");
+        contender.join().expect("contender thread joins");
+        assert_eq!(builds.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn panic_unwinds_scope_and_allows_lazy_retry() {
+        let Ok(device) = crate::RenderDevice::new_headless() else {
+            return;
+        };
+        let validation = device_validation_for(&device.device);
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = validation.with_scope("panic-scope", |_| -> Result<(), RenderError> {
+                panic!("simulated scope panic");
+            });
+        }));
+        assert!(caught.is_err());
+
+        let lazy = Lazy::<u32>::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = lazy.get(&validation, "panic-lazy", || -> u32 {
+                panic!("simulated lazy panic");
+            });
+        }));
+        assert!(caught.is_err());
+
+        assert_eq!(
+            *lazy
+                .get(&validation, "retry", || 7)
+                .expect("lazy retries after panic"),
+            7
+        );
+        assert_eq!(
+            validation
+                .with_scope("after-panic", |_| Ok(9))
+                .expect("validation scope works after unwind"),
+            9
+        );
+        assert_eq!(validation.lock.waiters(), 0);
+    }
+
+    #[test]
+    fn optional_lazy_caches_none_on_validation_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let Ok(device) = crate::RenderDevice::new_headless() else {
+            return;
+        };
+        let validation = device_validation_for(&device.device);
+        let lazy = Lazy::<Option<u32>>::new();
+        let builds = AtomicUsize::new(0);
+
+        let first = lazy.get_optional(&validation, "optional-probe", || {
+            builds.fetch_add(1, Ordering::AcqRel);
+            let _invalid = validation
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("kerframe-invalid-optional-probe"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed("not valid wgsl")),
+                });
+            Some(123)
+        });
+        assert!(first.is_none(), "unsupported optional pipeline falls back");
+        let second = lazy.get_optional(&validation, "optional-probe", || {
+            panic!("cached optional None must not rebuild");
+        });
+        assert!(second.is_none());
+        assert_eq!(builds.load(Ordering::Acquire), 1);
+        assert_eq!(
+            validation
+                .with_scope("after-optional", |_| Ok(5))
+                .expect("scope after optional fallback works"),
+            5
+        );
     }
 }

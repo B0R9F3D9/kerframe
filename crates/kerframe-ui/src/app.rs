@@ -89,6 +89,8 @@ pub enum Message {
         height: f32,
     },
     TimelineMediaReady,
+    SystemFontsScan,
+    SystemFontsLoaded,
 }
 
 impl TimelineSeekMessage for Message {
@@ -212,6 +214,9 @@ pub struct App {
     locked_tracks: BTreeSet<TrackId>,
     timeline_media: Arc<TimelineMediaService>,
     timeline_bounds: (f32, f32),
+    system_fonts: Arc<fonts::SystemFontLoader>,
+    system_fonts_scan_started: bool,
+    system_fonts_reloaded: bool,
     action_error: Option<String>,
     window: Option<iced::window::Id>,
     srgb_configured: bool,
@@ -386,6 +391,9 @@ impl App {
             locked_tracks: BTreeSet::new(),
             timeline_media: Arc::new(TimelineMediaService::with_session(1)),
             timeline_bounds: (0.0, 0.0),
+            system_fonts: Arc::new(fonts::SystemFontLoader::new()),
+            system_fonts_scan_started: false,
+            system_fonts_reloaded: false,
             action_error: None,
             window: None,
             srgb_configured: !cfg!(target_os = "macos"),
@@ -484,6 +492,9 @@ impl App {
             locked_tracks: BTreeSet::new(),
             timeline_media: Arc::new(TimelineMediaService::with_session(1)),
             timeline_bounds: (0.0, 0.0),
+            system_fonts: Arc::new(fonts::SystemFontLoader::new()),
+            system_fonts_scan_started: false,
+            system_fonts_reloaded: false,
             action_error: None,
             window: None,
             srgb_configured: !cfg!(target_os = "macos"),
@@ -1156,6 +1167,22 @@ impl App {
                 self.sync_timeline_media();
                 Task::none()
             }
+            Message::SystemFontsScan => {
+                if !self.system_fonts_scan_started {
+                    self.system_fonts_scan_started = true;
+                    self.system_fonts.start();
+                }
+                Task::none()
+            }
+            Message::SystemFontsLoaded => {
+                if !self.system_fonts_reloaded {
+                    self.system_fonts_reloaded = true;
+                    self.timeline_cache.clear();
+                    self.timeline_label_cache.clear();
+                    *self.timeline_key.borrow_mut() = None;
+                }
+                Task::none()
+            }
         }
     }
 
@@ -1495,6 +1522,17 @@ impl App {
         };
         let transport_events = transport_event_subscription(Arc::clone(&self.transport));
         let media_events = timeline_media_event_subscription(Arc::clone(&self.timeline_media));
+        let system_fonts_scan = if self.system_fonts_scan_started {
+            Subscription::none()
+        } else {
+            // Start the system-font scan only after the first presented frame.
+            iced::window::frames().map(|_| Message::SystemFontsScan)
+        };
+        let system_fonts_events = if self.system_fonts_scan_started && !self.system_fonts_reloaded {
+            system_fonts_event_subscription(Arc::clone(&self.system_fonts))
+        } else {
+            Subscription::none()
+        };
         let device_lost = device_lost_subscription(Arc::clone(&self.device_lost_monitor));
         // Keep the debounce subscription tied to the scrubbing state, not the transient
         // deadline: after the timer fires and clears its deadline, the already-produced
@@ -1510,6 +1548,8 @@ impl App {
             color_space,
             transport_events,
             media_events,
+            system_fonts_scan,
+            system_fonts_events,
             device_lost,
             scrub_debounce,
         ])
@@ -1614,6 +1654,45 @@ fn timeline_media_event_subscription(service: Arc<TimelineMediaService>) -> Subs
         timeline_media_event_stream,
     )
     .map(|()| Message::TimelineMediaReady)
+}
+
+#[derive(Clone)]
+struct SystemFontsSubscriptionKey(Arc<fonts::SystemFontLoader>);
+
+impl std::hash::Hash for SystemFontsSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+type SystemFontsEventStream =
+    std::pin::Pin<Box<dyn iced::futures::Stream<Item = ()> + Send + 'static>>;
+
+fn system_fonts_event_stream(key: &SystemFontsSubscriptionKey) -> SystemFontsEventStream {
+    let weak = Arc::downgrade(&key.0);
+    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
+        loop {
+            let loader = weak.upgrade()?;
+            let notify = loader.subscribe_notify();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if loader.take_done() {
+                drop(loader);
+                return Some(((), weak));
+            }
+            drop(loader);
+            notified.await;
+        }
+    }))
+}
+
+fn system_fonts_event_subscription(loader: Arc<fonts::SystemFontLoader>) -> Subscription<Message> {
+    Subscription::run_with(
+        SystemFontsSubscriptionKey(loader),
+        system_fonts_event_stream,
+    )
+    .map(|()| Message::SystemFontsLoaded)
 }
 
 #[derive(Clone)]
@@ -1754,6 +1833,11 @@ fn run_application(
     )
     .theme(|state: &App| state.theme())
     .subscription(|state: &App| state.subscription())
+    // MSAAx4 allocates and resolves a full 4x attachment over the Retina viewport on every
+    // presented frame, pushing UI passes past the frame budget; Kerframe's GPU primitives
+    // antialias in their shaders and the editor renders UI triangles single-sample.
+    .antialiasing(false)
+    .default_font(fonts::GEIST)
     .title("Kerframe");
     for bytes in fonts::EMBEDDED_FONTS {
         application = application.font(bytes);

@@ -4,7 +4,7 @@ use crate::core::{Rectangle, Size, Transformation};
 use crate::graphics::cache;
 use crate::graphics::color;
 use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
-use crate::graphics::text::{Editor, Paragraph, font_system, to_color};
+use crate::graphics::text::{Editor, Paragraph, font_system, to_color, version};
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
@@ -76,6 +76,7 @@ struct Upload {
     transformation: Transformation,
     version: usize,
     group_version: usize,
+    font_version: crate::graphics::text::Version,
     text: sync::Weak<[Text]>,
     _atlas: sync::Weak<()>,
 }
@@ -136,14 +137,21 @@ impl Storage {
             }
         });
 
+        let font_version = version();
         match self.uploads.entry(cache.id) {
             hash_map::Entry::Occupied(entry) => {
                 let upload = entry.into_mut();
 
                 if upload.version != cache.version
                     || upload.group_version != group.version
+                    || upload.font_version != font_version
                     || upload.transformation != new_transformation
                 {
+                    if upload.font_version != font_version {
+                        // Buffers shaped before a font load/version bump may miss fallback
+                        // glyphs; dropping the cache re-shapes cached text.
+                        upload.buffer_cache = BufferCache::new();
+                    }
                     if !cache.text.is_empty() {
                         let _ = prepare(
                             device,
@@ -166,6 +174,7 @@ impl Storage {
                     upload.text = Arc::downgrade(&cache.text);
                     upload.version = cache.version;
                     upload.group_version = group.version;
+                    upload.font_version = font_version;
                     upload.transformation = new_transformation;
 
                     upload.buffer_cache.trim();
@@ -202,6 +211,7 @@ impl Storage {
                     transformation: new_transformation,
                     version: 0,
                     group_version: group.version,
+                    font_version,
                     text: Arc::downgrade(&cache.text),
                     _atlas: Arc::downgrade(&group.handle),
                 });
@@ -308,6 +318,7 @@ pub struct State {
     prepare_layer: usize,
     cache: BufferCache,
     storage: Storage,
+    font_version: crate::graphics::text::Version,
 }
 
 impl State {
@@ -326,6 +337,13 @@ impl State {
         layer_bounds: Rectangle,
         layer_transformation: Transformation,
     ) {
+        let font_version = version();
+        if self.font_version != font_version {
+            // Geometry/cached text buffers were shaped with an older font database
+            // (for example before system fallback fonts were installed).
+            self.cache = BufferCache::new();
+            self.font_version = font_version;
+        }
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
 
         for item in batch {
@@ -452,7 +470,9 @@ fn prepare(
     layer_bounds: Rectangle,
     layer_transformation: Transformation,
 ) -> Result<(), cryoglyph::PrepareError> {
-    let mut font_system = font_system().write().expect("Write font system");
+    let mut font_system = font_system()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let font_system = font_system.raw();
 
     enum Allocation {

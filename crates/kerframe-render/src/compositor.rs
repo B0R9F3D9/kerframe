@@ -98,7 +98,7 @@ use crate::convert::{LayerFrameCache, encode_input_convert, frame_alpha_is_opaqu
 use crate::device::RenderDevice;
 use crate::error::RenderError;
 use crate::frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
-use crate::gpu::{GpuResources, KeepAlive, create_texture};
+use crate::gpu::{GpuResources, KeepAlive, create_texture, with_device_validation_scope};
 use crate::layer_pass::{
     build_layer_uniforms, compute_layer_aabb, encode_clear_work, encode_layer_direct,
     encode_multiply_backdrop, layer_placeholder, layer_uniforms_buffer, required_mip_levels,
@@ -208,26 +208,23 @@ pub struct Compositor {
 }
 
 impl Compositor {
-    /// Compiles WGSL shaders and builds all cached pipelines on `device`.
+    /// Creates the compositor layouts and helper resources on `device`; WGSL modules and
+    /// pipelines compile lazily on first use and cache validation failures.
     ///
-    /// Returns [`RenderError::Validation`] if shader compilation or pipeline creation raises a
-    /// `wgpu` validation error (captured via an error scope instead of panicking).
+    /// Returns [`RenderError::Validation`] if helper resource creation raises a `wgpu`
+    /// validation error (captured via an error scope instead of panicking); deferred pipeline
+    /// compilation returns the same error from the render call that first requests the pipeline.
     pub fn new(device: &wgpu::Device) -> Result<Self, RenderError> {
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let gpu = GpuResources::new(device);
-        let error = pollster::block_on(device.pop_error_scope());
-        match error {
-            Some(error) => Err(RenderError::Validation(error.to_string())),
-            None => Ok(Self {
-                gpu,
-                layer_cache: Mutex::new(LayerFrameCache::default()),
-                work_texture: Mutex::new(None),
-                next_work_generation: AtomicU64::new(0),
-                preview_output_cache: PreviewOutputCache::new(),
-                multiply_scratch: Mutex::new(None),
-                output_cache: OutputPassCache::new(),
-            }),
-        }
+        let gpu = with_device_validation_scope(device, |device| Ok(GpuResources::new(device)))?;
+        Ok(Self {
+            gpu,
+            layer_cache: Mutex::new(LayerFrameCache::default()),
+            work_texture: Mutex::new(None),
+            next_work_generation: AtomicU64::new(0),
+            preview_output_cache: PreviewOutputCache::new(),
+            multiply_scratch: Mutex::new(None),
+            output_cache: OutputPassCache::new(),
+        })
     }
 
     /// Releases all idle compositor GPU resources: the output-pass slot pool (dense output
@@ -250,13 +247,19 @@ impl Compositor {
     }
 
     /// Whether the active GPU adapter supports direct `texture_storage_2d` NV12 plane writes.
+    ///
+    /// The first call compiles the Tier-1 compute pipeline; use it before direct surface output
+    /// (or export tests), not in startup diagnostics.
     pub fn supports_nv12_surface(&self) -> bool {
-        self.gpu.output_surface_nv12.is_some()
+        self.gpu.output_surface_nv12().is_some()
     }
 
     /// Whether the active GPU adapter supports direct `texture_storage_2d` P010 plane writes.
+    ///
+    /// The first call compiles the Tier-1 compute pipeline; use it before direct surface output
+    /// (or export tests), not in startup diagnostics.
     pub fn supports_p010_surface(&self) -> bool {
-        self.gpu.output_surface_p010.is_some()
+        self.gpu.output_surface_p010().is_some()
     }
 
     /// Number of converted layer textures currently retained in the VRAM cache.
@@ -604,6 +607,7 @@ impl Compositor {
         height: u32,
         bench_format: BenchOutputFormat,
     ) -> Result<BenchFrameTimings, RenderError> {
+        self.gpu.ensure_device(device)?;
         let format = match bench_format {
             BenchOutputFormat::Rgba8 => OutputFormat::Rgba8,
             BenchOutputFormat::Nv12 => OutputFormat::Nv12,
@@ -622,7 +626,7 @@ impl Compositor {
         validate_project_canvas(project, &limits)?;
         validate_output_resources(device, width, height, format)?;
 
-        with_validation_scope(device, || {
+        self.gpu.with_validation_scope(|device| {
             let PreparedScene {
                 layers,
                 decode_time,
@@ -767,6 +771,7 @@ impl Compositor {
         format: OutputFormat,
         build: impl FnOnce(u32) -> PreparedScene,
     ) -> Result<PendingFrame, RenderError> {
+        self.gpu.ensure_device(device)?;
         match format {
             OutputFormat::Rgba8 => validate_dimensions(width, height)?,
             OutputFormat::Nv12
@@ -777,7 +782,7 @@ impl Compositor {
         let limits = device.limits();
         validate_project_canvas(project, &limits)?;
         validate_output_resources(device, width, height, format)?;
-        with_validation_scope(device, || {
+        self.gpu.with_validation_scope(|device| {
             let PreparedScene {
                 layers,
                 decode_time,
@@ -836,6 +841,7 @@ impl Compositor {
     where
         F: FnOnce(&[u8]) -> Result<R, RenderError>,
     {
+        self.gpu.ensure_device(device)?;
         let PendingFrame {
             pending,
             width,
@@ -1010,6 +1016,7 @@ impl Compositor {
         decode_time: Duration,
         target_view: &wgpu::TextureView,
     ) -> Result<FrameTimings, RenderError> {
+        self.gpu.ensure_device(device)?;
         let target = target_view.texture();
         if target.width() != width || target.height() != height {
             return Err(RenderError::InvalidConfig(format!(
@@ -1018,7 +1025,7 @@ impl Compositor {
                 target.height()
             )));
         }
-        with_validation_scope(device, || {
+        self.gpu.with_validation_scope(|device| {
             let composite_started = Instant::now();
             let mut keep = KeepAlive::default();
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1251,6 +1258,7 @@ impl Compositor {
         height: u32,
         surface_format: SurfaceOutputFormat,
     ) -> Result<[Vec<u8>; 2], RenderError> {
+        self.gpu.ensure_device(device)?;
         validate_even_dimensions(width, height)?;
         let limits = device.limits();
         validate_project_canvas(project, &limits)?;
@@ -1275,7 +1283,7 @@ impl Compositor {
         let chroma_w = width / 2;
         let chroma_h = height / 2;
 
-        with_validation_scope(device, || {
+        self.gpu.with_validation_scope(|device| {
             let PreparedScene { layers, .. } = prepare_scene(
                 project,
                 time_us,
@@ -1590,7 +1598,7 @@ impl Compositor {
                     &scratch,
                     aabb,
                     keep,
-                );
+                )?;
             } else {
                 // Fold the transparent clear into the first draw. Over D = 0 every blend mode
                 // (including W3C Multiply) equals the premultiplied source S, so the first layer
@@ -1613,7 +1621,7 @@ impl Compositor {
                     info.first_layer,
                     info.backdrop_opaque,
                     keep,
-                );
+                )?;
             }
         }
         if !work_initialized {
@@ -1697,22 +1705,6 @@ fn validate_project_canvas(project: &Project, limits: &wgpu::Limits) -> Result<(
         )));
     }
     Ok(())
-}
-
-/// Runs a render closure inside a `wgpu` validation error scope so validation errors are returned
-/// as [`RenderError::Validation`] instead of reaching the uncaptured error handler.
-fn with_validation_scope<T>(
-    device: &wgpu::Device,
-    f: impl FnOnce() -> Result<T, RenderError>,
-) -> Result<T, RenderError> {
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let result = f();
-    let scope_error = pollster::block_on(device.pop_error_scope());
-    match (result, scope_error) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Some(error)) => Err(RenderError::Validation(error.to_string())),
-        (Ok(value), None) => Ok(value),
-    }
 }
 
 fn validate_dimensions(width: u32, height: u32) -> Result<(), RenderError> {
@@ -1903,5 +1895,33 @@ mod tests {
             Err(RenderError::OddDimensions { .. })
         ));
         assert!(validate_even_dimensions(320, 180).is_ok());
+    }
+
+    #[test]
+    fn compositors_on_cloned_device_share_validation_scope() {
+        let Ok(device) = RenderDevice::new_headless() else {
+            return;
+        };
+        let cloned = device.device.clone();
+        let first = Compositor::new(&device.device).expect("first compositor");
+        let second = Compositor::new(&cloned).expect("second compositor on clone");
+        assert!(first.gpu.shares_validation_scope_with(&second.gpu));
+    }
+
+    #[test]
+    fn compositor_rejects_foreign_device() {
+        let (Ok(device), Ok(other)) = (RenderDevice::new_headless(), RenderDevice::new_headless())
+        else {
+            return;
+        };
+        let compositor = Compositor::new(&device.device).expect("compositor");
+        assert!(compositor.gpu.ensure_device(&device.device).is_ok());
+        assert!(
+            matches!(
+                compositor.gpu.ensure_device(&other.device),
+                Err(RenderError::InvalidConfig(_))
+            ),
+            "foreign devices must be rejected even when wgpu DeviceIds collide"
+        );
     }
 }

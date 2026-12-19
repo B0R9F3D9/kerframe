@@ -1702,6 +1702,7 @@ dependencies = [
  "lyon_path",
  "raw-window-handle",
  "rustc-hash 2.1.4",
+ "sys-locale",
  "thiserror 2.0.21",
  "unicode-segmentation",
 ]

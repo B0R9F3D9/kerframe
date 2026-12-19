@@ -202,11 +202,10 @@ impl core::text::Paragraph for Paragraph {
     }
 
     fn compare(&self, text: Text<()>) -> core::text::Difference {
-        let font_system = text::font_system().read().expect("Read font system");
         let paragraph = self.internal();
         let metrics = paragraph.buffer.metrics();
 
-        if paragraph.version != font_system.version
+        if paragraph.version != text::version()
             || metrics.font_size != text.size.0
             || metrics.line_height != text.line_height.to_absolute(text.size).0
             || paragraph.font != text.font
