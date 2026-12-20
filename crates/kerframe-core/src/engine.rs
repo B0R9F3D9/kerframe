@@ -980,8 +980,17 @@ fn execute_commands(
             .collect();
         apply_move_clips_group(&mut working, &moves)?;
     } else {
-        for command in commands {
-            apply_command(&mut working, command, retired)?;
+        let mut fresh_groups = crate::command::FreshInsertGroups::default();
+        fresh_groups.reserve_commands(commands);
+        let insert_links = prepare_insert_links(base, commands, &mut fresh_groups);
+        for (index, command) in commands.iter().enumerate() {
+            apply_command(
+                &mut working,
+                command,
+                retired,
+                insert_links.get(&index).cloned().flatten(),
+                &mut fresh_groups,
+            )?;
         }
     }
     if commands.iter().any(|command| {
@@ -997,6 +1006,55 @@ fn execute_commands(
     }
     working.validate()?;
     Ok(working)
+}
+
+fn prepare_insert_links(
+    base: &Project,
+    commands: &[EditCommand],
+    fresh_groups: &mut crate::command::FreshInsertGroups,
+) -> BTreeMap<usize, Option<LinkGroupId>> {
+    let mut counts = BTreeMap::<LinkGroupId, usize>::new();
+    for command in commands {
+        let group = match command {
+            EditCommand::InsertClip { clip, .. } | EditCommand::OverwriteClip { clip, .. } => {
+                clip.link_group.as_ref()
+            }
+            _ => None,
+        };
+        if let Some(group) = group {
+            *counts.entry(group.clone()).or_default() += 1;
+        }
+    }
+    let mut fresh = BTreeMap::new();
+    for group in counts.keys() {
+        if counts.get(group).copied().unwrap_or(0) >= 2 {
+            fresh.insert(group.clone(), fresh_groups.next(base));
+        }
+    }
+    let mut result = BTreeMap::new();
+    for (index, command) in commands.iter().enumerate() {
+        match command {
+            EditCommand::InsertClip { clip, .. } => {
+                result.insert(
+                    index,
+                    clip.link_group
+                        .as_ref()
+                        .and_then(|group| fresh.get(group).cloned()),
+                );
+            }
+            EditCommand::OverwriteClip { clip, .. } => {
+                if let Some(group) = clip
+                    .link_group
+                    .as_ref()
+                    .and_then(|group| fresh.get(group).cloned())
+                {
+                    result.insert(index, Some(group));
+                }
+            }
+            _ => {}
+        }
+    }
+    result
 }
 
 fn collect_active_ids(project: &Project) -> ActiveIds {

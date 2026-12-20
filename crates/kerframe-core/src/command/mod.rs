@@ -323,6 +323,11 @@ pub enum EditCommand {
         delta_us: TimeUs,
         target_track_offset: i32,
     },
+    InsertClip {
+        track_id: TrackId,
+        clip: Box<Clip>,
+        ripple_scope: crate::model::RippleScope,
+    },
     OverwriteClip {
         track_id: TrackId,
         clip: Box<Clip>,
@@ -433,10 +438,42 @@ pub(crate) fn apply_move_clips_group(
     clip::apply_move_clips_group(project, moves)
 }
 
+#[derive(Default)]
+pub(crate) struct FreshInsertGroups {
+    used: BTreeSet<crate::ids::LinkGroupId>,
+    next_suffix: u32,
+}
+
+impl FreshInsertGroups {
+    pub(crate) fn reserve_commands(&mut self, commands: &[EditCommand]) {
+        for command in commands {
+            if let EditCommand::InsertClip { clip, .. } | EditCommand::OverwriteClip { clip, .. } =
+                command
+                && let Some(group) = &clip.link_group
+            {
+                self.used.insert(group.clone());
+            }
+        }
+    }
+
+    pub(crate) fn next(&mut self, project: &crate::model::Project) -> crate::ids::LinkGroupId {
+        loop {
+            self.next_suffix = self.next_suffix.wrapping_add(1).max(1);
+            let candidate =
+                crate::ids::LinkGroupId::new(format!("group_insert_{}", self.next_suffix));
+            if !project.link_group_exists(&candidate) && self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+}
+
 pub(crate) fn apply_command(
     project: &mut crate::model::Project,
     command: &EditCommand,
     retired: &RetiredIds,
+    insert_link_group: Option<crate::ids::LinkGroupId>,
+    fresh_groups: &mut FreshInsertGroups,
 ) -> Result<(), CoreError> {
     match command {
         EditCommand::AddAsset { asset } => asset_track::apply_add_asset(project, asset),
@@ -468,8 +505,21 @@ pub(crate) fn apply_command(
             delta_us,
             target_track_offset,
         } => clip::duplicate(project, clip_ids, *delta_us, *target_track_offset, retired),
+        EditCommand::InsertClip {
+            track_id,
+            clip,
+            ripple_scope,
+        } => clip::insert(
+            project,
+            track_id,
+            clip,
+            *ripple_scope,
+            retired,
+            insert_link_group,
+            fresh_groups,
+        ),
         EditCommand::OverwriteClip { track_id, clip } => {
-            clip::overwrite(project, track_id, clip, retired)
+            clip::overwrite(project, track_id, clip, retired, insert_link_group)
         }
         EditCommand::RippleDeleteGap {
             track_id,

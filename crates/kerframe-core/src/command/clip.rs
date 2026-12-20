@@ -454,6 +454,15 @@ pub(super) fn apply_split_clip(
     at_us: TimeUs,
     retired: &RetiredIds,
 ) -> Result<(), CoreError> {
+    split_clip(project, clip_id, at_us, retired).map(|_| ())
+}
+
+fn split_clip(
+    project: &mut Project,
+    clip_id: &ClipId,
+    at_us: TimeUs,
+    retired: &RetiredIds,
+) -> Result<ClipId, CoreError> {
     let (track_index, clip_index) = locate_clip(project, clip_id)?;
     let track = project
         .timeline
@@ -578,7 +587,7 @@ pub(super) fn apply_split_clip(
     insert_clip_sorted(track, Arc::new(right));
     repair_track_crossfades(project, track_index);
     project.repair_track_transitions(track_index);
-    Ok(())
+    Ok(right_id)
 }
 
 pub(super) fn trim_clip_preview(
@@ -1487,6 +1496,7 @@ pub(super) fn overwrite(
     target: &TrackId,
     clip: &Clip,
     retired: &RetiredIds,
+    link_override: Option<crate::ids::LinkGroupId>,
 ) -> Result<(), CoreError> {
     let i = writable_track(project, target)?;
     ensure_clip_id_unique(project, &clip.id)?;
@@ -1518,8 +1528,150 @@ pub(super) fn overwrite(
     }
     let mut inserted = clip.clone();
     inserted.audio.crossfade_out = None;
+    if let Some(group) = link_override {
+        inserted.link_group = Some(group);
+    }
     apply_add_clip(project, target, &inserted)?;
     repair_track_crossfades(project, i);
     project.repair_track_transitions(i);
     Ok(())
+}
+
+pub(super) fn insert(
+    project: &mut Project,
+    target: &TrackId,
+    clip: &Clip,
+    scope: crate::RippleScope,
+    retired: &RetiredIds,
+    link_group: Option<crate::ids::LinkGroupId>,
+    fresh_groups: &mut super::FreshInsertGroups,
+) -> Result<(), CoreError> {
+    use crate::RippleScope;
+    let index = writable_track(project, target)?;
+    ensure_clip_id_unique(project, &clip.id)?;
+    for effect in &clip.effects {
+        ensure_effect_id_unique(project, &effect.id)?;
+    }
+    let at = clip.timeline_start;
+    if at < 0 || clip.duration <= 0 || at.checked_add(clip.duration).is_none() {
+        return Err(CoreError::validation("invalid insert interval"));
+    }
+    let target_groups: BTreeSet<_> = project.timeline.tracks[index]
+        .clips
+        .iter()
+        .filter(|c| c.timeline_end() > at)
+        .filter_map(|c| c.link_group.clone())
+        .collect();
+    let mut affected: Vec<(usize, bool, bool)> = Vec::new();
+    for (i, track) in project.timeline.tracks.iter().enumerate() {
+        if i == index {
+            affected.push((i, true, false));
+            continue;
+        }
+        if track.locked {
+            continue;
+        }
+        match scope {
+            RippleScope::TrackOnly => {}
+            RippleScope::AllUnlockedTracks => affected.push((i, false, false)),
+            RippleScope::LinkedTracks => {
+                let relevant = track.clips.iter().any(|c| {
+                    c.link_group
+                        .as_ref()
+                        .is_some_and(|g| target_groups.contains(g))
+                        && (c.timeline_end() > at || c.timeline_start >= at)
+                });
+                if relevant {
+                    affected.push((i, false, true));
+                }
+            }
+        }
+    }
+    let mut right_halves: Vec<(crate::ids::LinkGroupId, ClipId)> = Vec::new();
+    for &(i, is_target, linked_only) in &affected {
+        let cuts: Vec<(ClipId, Option<crate::ids::LinkGroupId>)> = project.timeline.tracks[i]
+            .clips
+            .iter()
+            .filter(|c| c.timeline_start < at && at < c.timeline_end())
+            .filter(|c| {
+                is_target
+                    || !linked_only
+                    || c.link_group
+                        .as_ref()
+                        .is_some_and(|g| target_groups.contains(g))
+            })
+            .map(|c| (c.id.clone(), c.link_group.clone()))
+            .collect();
+        for (id, group) in cuts {
+            let right_id = split_clip(project, &id, at, retired)?;
+            if let Some(group) = group {
+                set_clip_link_group(project, &right_id, Some(group.clone()));
+                right_halves.push((group, right_id));
+            }
+        }
+    }
+    for &(i, is_target, linked_only) in &affected {
+        let track = project
+            .timeline
+            .tracks
+            .get_mut(i)
+            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+        for slot in &mut Arc::make_mut(track).clips {
+            let should_shift = slot.timeline_start >= at
+                && (is_target
+                    || !linked_only
+                    || slot
+                        .link_group
+                        .as_ref()
+                        .is_some_and(|g| target_groups.contains(g)));
+            if should_shift {
+                slot.timeline_end()
+                    .checked_add(clip.duration)
+                    .ok_or_else(|| CoreError::validation("insert shift overflow"))?;
+                Arc::make_mut(slot).timeline_start += clip.duration;
+            }
+        }
+    }
+    let mut right_counts = BTreeMap::new();
+    for (group, _) in &right_halves {
+        *right_counts.entry(group.clone()).or_insert(0usize) += 1;
+    }
+    let mut reassigned: BTreeMap<crate::ids::LinkGroupId, crate::ids::LinkGroupId> =
+        BTreeMap::new();
+    for (group, right_id) in right_halves {
+        if right_counts.get(&group).copied().unwrap_or(0) < 2 {
+            set_clip_link_group(project, &right_id, None);
+            continue;
+        }
+        let fresh = reassigned
+            .entry(group)
+            .or_insert_with(|| fresh_groups.next(project));
+        set_clip_link_group(project, &right_id, Some(fresh.clone()));
+    }
+    let mut inserted = clip.clone();
+    inserted.audio.crossfade_out = None;
+    inserted.link_group = link_group;
+    apply_add_clip(project, target, &inserted)?;
+    for &(i, _, _) in &affected {
+        repair_track_crossfades(project, i);
+        project.repair_track_transitions(i);
+    }
+    Ok(())
+}
+
+fn set_clip_link_group(
+    project: &mut Project,
+    clip_id: &ClipId,
+    link_group: Option<crate::ids::LinkGroupId>,
+) {
+    for track in &mut project.timeline.tracks {
+        let Some(slot) = track.clips.iter().position(|clip| &clip.id == clip_id) else {
+            continue;
+        };
+        let track = Arc::make_mut(track);
+        if let Some(clip) = track.clips.get_mut(slot) {
+            Arc::make_mut(clip).link_group = link_group;
+        }
+        return;
+    }
 }

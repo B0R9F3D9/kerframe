@@ -60,6 +60,30 @@ fn add_asset(id: &str) -> EditCommand {
     }
 }
 
+fn add_audio_asset(id: &str) -> EditCommand {
+    EditCommand::AddAsset {
+        asset: Asset::new(
+            AssetId::from(id),
+            AssetKind::Video,
+            format!("{id}.mp4"),
+            format!("/media/{id}.mp4"),
+            AssetMetadata {
+                duration_us: 10_000_000,
+                width: 640,
+                height: 360,
+                audio_streams: vec![kerframe_core::AudioStreamInfo {
+                    stream_index: 0,
+                    codec: "aac".to_owned(),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    language: None,
+                }],
+                ..AssetMetadata::default()
+            },
+        ),
+    }
+}
+
 fn media_clip(id: &str, asset_id: &str, timeline_start: i64, duration: i64) -> Clip {
     Clip::new_media(
         ClipId::from(id),
@@ -972,4 +996,369 @@ fn forward_jump_preserves_retired_ids_and_rejects_reuse() {
         assert_eq!(engine.undo_depth(), undo_depth_before);
         assert!(events.try_recv().is_err());
     }
+}
+
+#[test]
+fn source_insert_splits_and_shifts_only_unlocked_tracks_in_one_step() -> Result<(), CoreError> {
+    use kerframe_core::RippleScope;
+    let mut engine = ProjectEngine::new(Project::new(canvas()))?;
+    let mut locked = Track::new("locked".into(), TrackKind::Video, "locked");
+    locked
+        .clips
+        .push(Arc::new(media_clip("fixed", "asset", 0, 1_000_000)));
+    locked.locked = true;
+    engine.apply(tx(
+        "Setup",
+        EditSource::Human,
+        vec![
+            add_asset("asset"),
+            add_track("a"),
+            add_track("b"),
+            EditCommand::AddTrack { track: locked },
+            add_clip("a", media_clip("original", "asset", 0, 1_000_000)),
+            add_clip("b", media_clip("neighbor", "asset", 500_000, 500_000)),
+        ],
+    ))?;
+    let insert = |track: &str| EditCommand::InsertClip {
+        track_id: track.into(),
+        clip: Box::new(media_clip("new", "asset", 500_000, 200_000)),
+        ripple_scope: RippleScope::AllUnlockedTracks,
+    };
+    assert!(
+        engine
+            .apply(tx("Locked", EditSource::Human, vec![insert("locked")]))
+            .is_err()
+    );
+    let outcome = engine.apply(tx("Insert", EditSource::Human, vec![insert("a")]))?;
+    let tracks = &outcome.snapshot.project().timeline.tracks;
+    assert_eq!(tracks[0].clips.len(), 3);
+    assert_eq!(tracks[0].clips[2].source_in, 500_000);
+    assert_eq!(tracks[0].clips[2].timeline_start, 700_000);
+    assert_eq!(tracks[1].clips[0].timeline_start, 700_000);
+    assert_eq!(tracks[2].clips.len(), 1);
+    assert_eq!(tracks[2].clips[0].duration, 1_000_000);
+    assert_eq!(engine.history_entries().len(), 2);
+    let restored = engine.undo()?;
+    assert_eq!(
+        restored.snapshot.project().timeline.tracks[0].clips.len(),
+        1
+    );
+    assert_eq!(
+        restored.snapshot.project().timeline.tracks[1].clips[0].timeline_start,
+        500_000
+    );
+    Ok(())
+}
+
+#[test]
+fn insert_clip_reassigns_linked_split_halves_and_ignores_unlinked_clips() -> Result<(), CoreError> {
+    use kerframe_core::{LinkGroupId, RippleScope};
+    let mut engine = ProjectEngine::new(Project::new(canvas()))?;
+    let mut linked = media_clip("linked", "asset", 0, 1_000_000);
+    linked.link_group = Some(LinkGroupId::from("g"));
+    let mut partner = media_clip("partner", "asset", 0, 1_000_000);
+    partner.link_group = Some(LinkGroupId::from("g"));
+    let unrelated = media_clip("unrelated", "asset", 3_000_000, 500_000);
+    let mut inserted = media_clip("new", "asset", 500_000, 300_000);
+    inserted.link_group = Some(LinkGroupId::from("g"));
+    inserted.audio.crossfade_out = Some(kerframe_core::AudioCrossfade {
+        next_clip_id: ClipId::from("x"),
+        duration_us: 100_000,
+        curve: Default::default(),
+    });
+    engine.apply(tx(
+        "Setup",
+        EditSource::Human,
+        vec![
+            add_asset("asset"),
+            add_track("v1"),
+            add_track("v2"),
+            add_clip("v1", linked),
+            add_clip("v2", partner),
+            EditCommand::InsertClip {
+                track_id: "v2".into(),
+                clip: Box::new(unrelated),
+                ripple_scope: RippleScope::TrackOnly,
+            },
+        ],
+    ))?;
+    let outcome = engine.apply(tx(
+        "Insert linked",
+        EditSource::Human,
+        vec![EditCommand::InsertClip {
+            track_id: "v1".into(),
+            clip: Box::new(inserted),
+            ripple_scope: RippleScope::LinkedTracks,
+        }],
+    ))?;
+    let tracks = &outcome.snapshot.project().timeline.tracks;
+    let v1 = tracks
+        .iter()
+        .find(|t| t.id.as_str() == "v1")
+        .ok_or_else(|| CoreError::validation("v1"))?;
+    let v2 = tracks
+        .iter()
+        .find(|t| t.id.as_str() == "v2")
+        .ok_or_else(|| CoreError::validation("v2"))?;
+    let inserted = v1
+        .clips
+        .iter()
+        .find(|c| c.id.as_str() == "new")
+        .ok_or_else(|| CoreError::validation("new"))?;
+    assert_eq!(inserted.timeline_start, 500_000);
+    assert!(inserted.audio.crossfade_out.is_none());
+    assert_eq!(
+        inserted.link_group, None,
+        "single incoming group must not join existing g"
+    );
+    let left_v1 = v1
+        .clips
+        .iter()
+        .find(|c| c.id.as_str() == "linked")
+        .ok_or_else(|| CoreError::validation("left"))?;
+    let right_v1 = v1
+        .clips
+        .iter()
+        .find(|c| c.timeline_start == 800_000)
+        .ok_or_else(|| CoreError::validation("right v1"))?;
+    assert_eq!(
+        left_v1.link_group.as_ref().map(LinkGroupId::as_str),
+        Some("g")
+    );
+    let left_v2 = v2
+        .clips
+        .iter()
+        .find(|c| c.id.as_str() == "partner")
+        .ok_or_else(|| CoreError::validation("partner"))?;
+    let right_v2 = v2
+        .clips
+        .iter()
+        .find(|c| c.timeline_start == 800_000)
+        .ok_or_else(|| CoreError::validation("right v2"))?;
+    assert_eq!(
+        left_v2.link_group.as_ref().map(LinkGroupId::as_str),
+        Some("g")
+    );
+    assert!(right_v1.link_group.is_some());
+    assert_eq!(right_v1.link_group, right_v2.link_group);
+    assert_ne!(
+        right_v1.link_group.as_ref().map(LinkGroupId::as_str),
+        Some("g")
+    );
+    let unrelated = v2
+        .clips
+        .iter()
+        .find(|c| c.id.as_str() == "unrelated")
+        .ok_or_else(|| CoreError::validation("unrelated"))?;
+    assert_eq!(unrelated.timeline_start, 3_000_000);
+    Ok(())
+}
+
+#[test]
+fn insert_clip_transaction_shares_fresh_link_group_between_inserted_clips() -> Result<(), CoreError>
+{
+    use kerframe_core::{LinkGroupId, RippleScope};
+    let mut engine = ProjectEngine::new(Project::new(canvas()))?;
+    engine.apply(tx(
+        "Setup",
+        EditSource::Human,
+        vec![add_asset("asset"), add_track("v1"), add_track("v2")],
+    ))?;
+    let mut first = media_clip("new_v", "asset", 0, 500_000);
+    first.link_group = Some(LinkGroupId::from("incoming"));
+    let mut second = media_clip("new_a", "asset", 0, 500_000);
+    second.link_group = Some(LinkGroupId::from("incoming"));
+    let outcome = engine.apply(tx(
+        "Insert pair",
+        EditSource::Human,
+        vec![
+            EditCommand::InsertClip {
+                track_id: "v1".into(),
+                clip: Box::new(first),
+                ripple_scope: RippleScope::TrackOnly,
+            },
+            EditCommand::InsertClip {
+                track_id: "v2".into(),
+                clip: Box::new(second),
+                ripple_scope: RippleScope::TrackOnly,
+            },
+        ],
+    ))?;
+    let tracks = &outcome.snapshot.project().timeline.tracks;
+    let a = tracks[0]
+        .clips
+        .first()
+        .ok_or_else(|| CoreError::validation("a"))?;
+    let b = tracks[1]
+        .clips
+        .first()
+        .ok_or_else(|| CoreError::validation("b"))?;
+    assert!(a.link_group.is_some());
+    assert_eq!(a.link_group, b.link_group);
+    assert_ne!(
+        a.link_group.as_ref().map(LinkGroupId::as_str),
+        Some("incoming")
+    );
+    Ok(())
+}
+
+#[test]
+fn insert_plus_overwrite_pair_keeps_shared_fresh_link_group() -> Result<(), CoreError> {
+    use kerframe_core::{LinkGroupId, RippleScope};
+    let mut engine = ProjectEngine::new(Project::new(canvas()))?;
+    engine.apply(tx(
+        "Setup",
+        EditSource::Human,
+        vec![
+            add_audio_asset("asset"),
+            add_track("v1"),
+            EditCommand::AddTrack {
+                track: Track::new("a1".into(), TrackKind::Audio, "a1"),
+            },
+        ],
+    ))?;
+    let mut video = media_clip("new_v", "asset", 0, 500_000);
+    video.link_group = Some(LinkGroupId::from("incoming"));
+    let mut audio = media_clip("new_a", "asset", 0, 500_000);
+    audio.link_group = Some(LinkGroupId::from("incoming"));
+    let outcome = engine.apply(tx(
+        "Place source",
+        EditSource::Human,
+        vec![
+            EditCommand::InsertClip {
+                track_id: "v1".into(),
+                clip: Box::new(video),
+                ripple_scope: RippleScope::AllUnlockedTracks,
+            },
+            EditCommand::OverwriteClip {
+                track_id: "a1".into(),
+                clip: Box::new(audio),
+            },
+        ],
+    ))?;
+    let tracks = &outcome.snapshot.project().timeline.tracks;
+    let new_v = tracks[0]
+        .clips
+        .iter()
+        .find(|clip| clip.id.as_str() == "new_v")
+        .ok_or_else(|| CoreError::validation("new_v"))?;
+    let new_a = tracks[1]
+        .clips
+        .iter()
+        .find(|clip| clip.id.as_str() == "new_a")
+        .ok_or_else(|| CoreError::validation("new_a"))?;
+    assert!(new_v.link_group.is_some());
+    assert_eq!(new_v.link_group, new_a.link_group);
+    assert_ne!(
+        new_v.link_group.as_ref().map(LinkGroupId::as_str),
+        Some("incoming")
+    );
+    Ok(())
+}
+
+#[test]
+fn linked_video_audio_insert_shifts_once_and_avoids_link_group_collision() -> Result<(), CoreError>
+{
+    use kerframe_core::{LinkGroupId, RippleScope};
+    let mut engine = ProjectEngine::new(Project::new(canvas()))?;
+    let mut old_v = media_clip("old_v", "asset", 0, 1_000_000);
+    old_v.link_group = Some(LinkGroupId::from("g"));
+    let mut old_a = media_clip("old_a", "asset", 0, 1_000_000);
+    old_a.link_group = Some(LinkGroupId::from("g"));
+    engine.apply(tx(
+        "Setup",
+        EditSource::Human,
+        vec![
+            add_audio_asset("asset"),
+            add_track("v1"),
+            add_track("v2"),
+            EditCommand::AddTrack {
+                track: Track::new("a1".into(), TrackKind::Audio, "a1"),
+            },
+            add_clip("v1", old_v),
+            add_clip("a1", old_a),
+        ],
+    ))?;
+    let mut extra_v = media_clip("new_extra", "asset", 0, 500_000);
+    extra_v.link_group = Some(LinkGroupId::from("incoming"));
+    let mut new_v = media_clip("new_v", "asset", 500_000, 500_000);
+    new_v.link_group = Some(LinkGroupId::from("incoming"));
+    let mut new_a = media_clip("new_a", "asset", 500_000, 500_000);
+    new_a.link_group = Some(LinkGroupId::from("incoming"));
+    let outcome = engine.apply(tx(
+        "Place source",
+        EditSource::Human,
+        vec![
+            EditCommand::InsertClip {
+                track_id: "v2".into(),
+                clip: Box::new(extra_v),
+                ripple_scope: RippleScope::TrackOnly,
+            },
+            EditCommand::InsertClip {
+                track_id: "v1".into(),
+                clip: Box::new(new_v),
+                ripple_scope: RippleScope::LinkedTracks,
+            },
+            EditCommand::OverwriteClip {
+                track_id: "a1".into(),
+                clip: Box::new(new_a),
+            },
+        ],
+    ))?;
+    let tracks = &outcome.snapshot.project().timeline.tracks;
+    let v1 = tracks
+        .iter()
+        .find(|track| track.id.as_str() == "v1")
+        .ok_or_else(|| CoreError::validation("v1"))?;
+    let v2 = tracks
+        .iter()
+        .find(|track| track.id.as_str() == "v2")
+        .ok_or_else(|| CoreError::validation("v2"))?;
+    let a1 = tracks
+        .iter()
+        .find(|track| track.id.as_str() == "a1")
+        .ok_or_else(|| CoreError::validation("a1"))?;
+    let right_v = v1
+        .clips
+        .iter()
+        .find(|clip| clip.id.as_str() != "old_v" && clip.id.as_str() != "new_v")
+        .ok_or_else(|| CoreError::validation("right_v"))?;
+    let right_a = a1
+        .clips
+        .iter()
+        .find(|clip| clip.id.as_str() != "old_a" && clip.id.as_str() != "new_a")
+        .ok_or_else(|| CoreError::validation("right_a"))?;
+    assert_eq!(right_v.timeline_start, 1_000_000);
+    assert_eq!(right_a.timeline_start, 1_000_000);
+    assert!(right_v.link_group.is_some());
+    assert_eq!(right_v.link_group, right_a.link_group);
+    assert_ne!(
+        right_v.link_group.as_ref().map(LinkGroupId::as_str),
+        Some("g")
+    );
+    let placed: Vec<_> = v2
+        .clips
+        .iter()
+        .chain(v1.clips.iter())
+        .chain(a1.clips.iter())
+        .filter(|clip| matches!(clip.id.as_str(), "new_extra" | "new_v" | "new_a"))
+        .collect();
+    assert_eq!(placed.len(), 3);
+    for clip in &placed {
+        assert_eq!(clip.link_group, placed[0].link_group);
+        assert_ne!(clip.link_group, right_v.link_group);
+        assert_ne!(
+            clip.link_group.as_ref().map(LinkGroupId::as_str),
+            Some("incoming")
+        );
+    }
+    assert_eq!(
+        placed[0].link_group.as_ref().map(LinkGroupId::as_str),
+        Some("group_insert_1")
+    );
+    assert_eq!(
+        right_v.link_group.as_ref().map(LinkGroupId::as_str),
+        Some("group_insert_2")
+    );
+    Ok(())
 }
