@@ -73,7 +73,7 @@ pub use command::{
 pub use effects::{Effect, EffectKind, EffectParam};
 pub use engine::{
     ApplyOutcome, ChangedEntities, EngineNotification, HistoryEntry, HistoryState, MAX_UNDO_STEPS,
-    ProjectEngine, ProjectEvent, ProjectSnapshot,
+    ProjectEngine, ProjectEvent, ProjectSnapshot, UNDO_COALESCE_IDLE_WINDOW,
 };
 pub use error::CoreError;
 pub use export::*;

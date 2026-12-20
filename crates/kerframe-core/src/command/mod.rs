@@ -109,6 +109,11 @@ pub enum PropertyChange {
         clip_id: ClipId,
         value: f32,
     },
+    VideoFade {
+        clip_id: ClipId,
+        edge: TrimEdge,
+        duration_us: TimeUs,
+    },
     Crop {
         clip_id: ClipId,
         value: Crop,
@@ -259,6 +264,7 @@ impl PropertyChange {
             | Self::TransformRotation { clip_id, .. }
             | Self::TransformAnchor { clip_id, .. }
             | Self::Opacity { clip_id, .. }
+            | Self::VideoFade { clip_id, .. }
             | Self::Crop { clip_id, .. }
             | Self::BlendMode { clip_id, .. }
             | Self::LayerParam { clip_id, .. }
@@ -319,6 +325,12 @@ pub enum EditCommand {
     OverwriteClip {
         track_id: TrackId,
         clip: Box<Clip>,
+    },
+    RippleDeleteGap {
+        track_id: TrackId,
+        start_us: TimeUs,
+        #[serde(default)]
+        ripple_scope: crate::model::RippleScope,
     },
     AddClip {
         track_id: TrackId,
@@ -432,6 +444,11 @@ pub(crate) fn apply_command(
         EditCommand::OverwriteClip { track_id, clip } => {
             clip::overwrite(project, track_id, clip, retired)
         }
+        EditCommand::RippleDeleteGap {
+            track_id,
+            start_us,
+            ripple_scope,
+        } => clip::apply_ripple_delete_gap(project, track_id, *start_us, *ripple_scope),
         EditCommand::AddClip { track_id, clip } => clip::apply_add_clip(project, track_id, clip),
         EditCommand::RemoveClip { clip_id } => clip::apply_remove_clip(project, clip_id),
         EditCommand::SplitClip { clip_id, at_us } => {

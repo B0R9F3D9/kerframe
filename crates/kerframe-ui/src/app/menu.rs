@@ -182,7 +182,7 @@ pub(super) fn right_click_area<'a>(
 
 impl App {
     pub(super) fn overlay<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
-        if self.menu.is_none() && self.export.is_none() {
+        if self.menu.is_none() && self.gap_menu.is_none() && self.export.is_none() {
             // Keep the same root widget so opening or closing a menu never resets
             // the scrollable tree below it.
             return stack![base].width(Fill).height(Fill).into();
@@ -235,6 +235,8 @@ impl App {
                         ("Copy", Message::Action(Action::Copy)),
                         ("Cut", Message::Action(Action::Cut)),
                         ("Paste", Message::Action(Action::Paste)),
+                        ("Copy Attributes", Message::Action(Action::CopyAttributes)),
+                        ("Paste Attributes", Message::Action(Action::PasteAttributes)),
                         ("Enable / Disable", Message::Action(Action::Toggle)),
                         ("Delete", Message::Action(Action::Delete)),
                     ]);
@@ -297,6 +299,37 @@ impl App {
                         ("+ Text Track", Message::AddTrack(TrackKind::OverlayText)),
                     ]);
                 }
+            } else if let Some((point, track, time)) = &self.gap_menu {
+                pos = *point;
+                let gap_track = track.as_ref().cloned().filter(|id| {
+                    self.snapshot
+                        .project()
+                        .find_track(id)
+                        .is_some_and(|(_, track)| !track.locked)
+                });
+                if let Some(track_id) = gap_track {
+                    items.push((
+                        "Ripple Delete Gap",
+                        Message::Edit(
+                            self.snapshot.identity(),
+                            self.snapshot.revision(),
+                            Box::new(EditCommand::RippleDeleteGap {
+                                track_id,
+                                start_us: *time,
+                                ripple_scope: kerframe_core::RippleScope::AllUnlockedTracks,
+                            }),
+                        ),
+                    ));
+                }
+                items.extend([
+                    ("Paste", Message::Action(Action::Paste)),
+                    ("Set In", Message::Action(Action::In)),
+                    ("Set Out", Message::Action(Action::Out)),
+                    ("Clear Work Area", Message::Action(Action::Clear)),
+                    ("+ Video", Message::AddTrack(TrackKind::Video)),
+                    ("+ Audio", Message::AddTrack(TrackKind::Audio)),
+                    ("+ Text Track", Message::AddTrack(TrackKind::OverlayText)),
+                ]);
             }
             let mut item_count = 0usize;
             for (label, msg) in items {

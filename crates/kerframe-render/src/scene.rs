@@ -136,6 +136,21 @@ impl PreviewOverride {
     }
 }
 
+fn video_fade_factor(clip: &Clip, local_time: TimeUs) -> f32 {
+    let mut factor = 1.0_f32;
+    if clip.video_fade_in_us > 0 {
+        let progress =
+            (local_time.max(0) as f64 / clip.video_fade_in_us as f64).clamp(0.0, 1.0) as f32;
+        factor *= progress;
+    }
+    if clip.video_fade_out_us > 0 {
+        let remaining = (clip.duration - local_time).max(0);
+        let progress = (remaining as f64 / clip.video_fade_out_us as f64).clamp(0.0, 1.0) as f32;
+        factor *= progress;
+    }
+    factor
+}
+
 /// CPU-computed clip-space affine and fragment parameters of one layer quad.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerGeometry {
@@ -571,7 +586,8 @@ pub fn prepare_scene_with_override(
             active_slot = active_slot.saturating_add(1);
             let local_time = time_us.saturating_sub(timeline_start);
             let sampled = clip.transform.sample(local_time);
-            let opacity = sampled.opacity.clamp(0.0, 1.0);
+            let fade = video_fade_factor(clip, local_time);
+            let opacity = (sampled.opacity.clamp(0.0, 1.0) * fade).clamp(0.0, 1.0);
             if opacity <= 0.0 || !opacity.is_finite() {
                 continue;
             }
@@ -786,6 +802,22 @@ mod tests {
         fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
             Err(MediaError::Decode("boom".to_owned()))
         }
+    }
+
+    #[test]
+    fn video_fade_factor_ramps_linearly_and_multiplies_overlapping_fades() {
+        let mut clip = Clip::new_media(ClipId::from("c1"), AssetId::from("a1"), 0, 0, 2_000_000);
+        assert_eq!(video_fade_factor(&clip, 0), 1.0);
+        clip.video_fade_in_us = 1_000_000;
+        clip.video_fade_out_us = 500_000;
+        assert_eq!(video_fade_factor(&clip, 0), 0.0);
+        assert!((video_fade_factor(&clip, 500_000) - 0.5).abs() < 1e-6);
+        assert!((video_fade_factor(&clip, 1_000_000) - 1.0).abs() < 1e-6);
+        assert!((video_fade_factor(&clip, 1_500_000) - 1.0).abs() < 1e-6);
+        assert!((video_fade_factor(&clip, 1_750_000) - 0.5).abs() < 1e-6);
+        // Fades longer than the clip simply do not reach full intensity.
+        clip.video_fade_in_us = 4_000_000;
+        assert!((video_fade_factor(&clip, 1_000_000) - 0.25).abs() < 1e-6);
     }
 
     #[test]

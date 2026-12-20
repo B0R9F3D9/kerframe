@@ -817,10 +817,16 @@ fn snapshot_undo_history_is_capped_at_200_shares_cow_arcs_and_updates_recovery()
     // Push past 200 undo steps; depth must stay bounded at 200 while revisions advance cleanly.
     for step in 0..205_u32 {
         let rev_before = engine.revision();
+        // Alternate sources so the coalescing contract keeps every edit as its own step.
+        let source = if step % 2 == 0 {
+            EditSource::Human
+        } else {
+            EditSource::Agent
+        };
         engine
             .apply(Transaction::new(
                 format!("step-{step}"),
-                EditSource::Human,
+                source,
                 vec![EditCommand::SetProperty {
                     change: PropertyChange::Opacity {
                         clip_id: ClipId::from("c1"),

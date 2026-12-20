@@ -1,6 +1,7 @@
 //! Native `iced` application shell wiring themes, fonts, timeline, player and meters.
 
 mod actions;
+mod attributes;
 mod elided;
 mod headers;
 mod menu;
@@ -66,7 +67,16 @@ pub enum Message {
     Action(Action),
     Menu(iced::Point, Option<ClipId>, Option<TrackId>, TimeUs),
     Edit(u64, u64, Box<EditCommand>),
+    MoveClips(u64, u64, Vec<EditCommand>),
     Select(Option<ClipId>),
+    SelectToggle(ClipId),
+    SelectRange(ClipId),
+    SelectMany(Vec<ClipId>, bool),
+    GapMenu(iced::Point, Option<TrackId>, TimeUs),
+    SetTrackHeight {
+        track_id: TrackId,
+        height: f32,
+    },
     Property(Box<PropertyChange>),
     Rename(TrackId, String),
     BeginRename(TrackId),
@@ -138,6 +148,26 @@ impl TimelineMessage for Message {
         Some(Self::Select(id))
     }
 
+    fn select_toggle(clip: ClipId) -> Option<Self> {
+        Some(Self::SelectToggle(clip))
+    }
+
+    fn select_range(clip: ClipId) -> Option<Self> {
+        Some(Self::SelectRange(clip))
+    }
+
+    fn box_select(clips: Vec<ClipId>, additive: bool) -> Option<Self> {
+        Some(Self::SelectMany(clips, additive))
+    }
+
+    fn empty_menu(p: iced::Point, track: Option<TrackId>, time: TimeUs) -> Option<Self> {
+        Some(Self::GapMenu(p, track, time))
+    }
+
+    fn move_clips(snapshot_id: u64, revision: u64, commands: Vec<EditCommand>) -> Option<Self> {
+        Some(Self::MoveClips(snapshot_id, revision, commands))
+    }
+
     fn timeline_wheel(delta: iced::mouse::ScrollDelta, x: f32, width: f32) -> Option<Self> {
         Some(Self::TimelineWheel { delta, x, width })
     }
@@ -201,9 +231,13 @@ pub struct App {
     timeline_view: TimelineView,
     timeline_tool: TimelineTool,
     selected_clips: BTreeSet<ClipId>,
+    selection_anchor: Option<ClipId>,
+    attributes_clipboard: Option<attributes::ClipAttributes>,
     proxy_assets: BTreeSet<AssetId>,
     clipboard: TimelineClipboard,
     menu: Option<MenuTarget>,
+    gap_menu: Option<(iced::Point, Option<TrackId>, TimeUs)>,
+    track_heights: std::collections::BTreeMap<TrackId, f32>,
     export: Option<kerframe_core::ExportConfig>,
     rename: Option<(TrackId, String)>,
     rename_focus: Option<TrackId>,
@@ -462,9 +496,13 @@ impl App {
             timeline_view,
             timeline_tool: TimelineTool::Scrub,
             selected_clips: BTreeSet::new(),
+            selection_anchor: None,
+            attributes_clipboard: None,
             proxy_assets: BTreeSet::new(),
             clipboard: TimelineClipboard::default(),
             menu: None,
+            gap_menu: None,
+            track_heights: std::collections::BTreeMap::new(),
             export: None,
             rename: None,
             rename_focus: None,
@@ -578,9 +616,13 @@ impl App {
             timeline_view,
             timeline_tool: TimelineTool::Scrub,
             selected_clips: BTreeSet::new(),
+            selection_anchor: None,
+            attributes_clipboard: None,
             proxy_assets: BTreeSet::new(),
             clipboard: TimelineClipboard::default(),
             menu: None,
+            gap_menu: None,
+            track_heights: std::collections::BTreeMap::new(),
             export: None,
             rename: None,
             rename_focus: None,
@@ -742,7 +784,53 @@ impl App {
 
     #[must_use]
     pub fn timeline_viewport(&self, width: f32) -> TimelineViewport {
-        self.timeline_view.viewport(width)
+        self.with_track_heights(self.timeline_view.viewport(width))
+    }
+
+    fn with_track_heights(&self, viewport: TimelineViewport) -> TimelineViewport {
+        let heights = self
+            .snapshot
+            .project()
+            .timeline
+            .tracks
+            .iter()
+            .map(|track| {
+                self.track_heights
+                    .get(&track.id)
+                    .copied()
+                    .unwrap_or(crate::timeline::DEFAULT_TRACK_HEIGHT)
+            })
+            .collect();
+        viewport.with_track_heights(heights)
+    }
+
+    /// Session-only track height in logical pixels; never touches `Project`, `Undo/Redo` or
+    /// `revision` (`CORE_SCHEMA.md` 3.4).
+    #[must_use]
+    pub fn track_height(&self, track_id: &TrackId) -> f32 {
+        self.track_heights
+            .get(track_id)
+            .copied()
+            .unwrap_or(crate::timeline::DEFAULT_TRACK_HEIGHT)
+    }
+
+    /// Updates one track's session display height (clamped to a usable range), invalidating
+    /// timeline caches without creating an engine transaction.
+    pub fn set_track_height(&mut self, track_id: TrackId, height: f32) -> bool {
+        if !height.is_finite() {
+            return false;
+        }
+        let height = height.clamp(36.0, 180.0);
+        let current = self.track_height(&track_id);
+        if (current - height).abs() <= f32::EPSILON {
+            return false;
+        }
+        self.track_heights.insert(track_id, height);
+        if self.timeline_bounds.0 > 0.0 && self.timeline_bounds.1 > 0.0 {
+            self.clear_timeline_caches();
+            self.sync_timeline_media();
+        }
+        true
     }
 
     #[must_use]
@@ -847,6 +935,132 @@ impl App {
         self.preview_controller.reset_scrub();
     }
 
+    fn ordered_clip_ids(project: &Project) -> Vec<ClipId> {
+        project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter().map(|clip| clip.id.clone()))
+            .collect()
+    }
+
+    fn select_single(&mut self, id: Option<ClipId>) {
+        self.selection_anchor = id.clone();
+        self.selected_clips = id.into_iter().collect();
+        self.clear_timeline_caches();
+    }
+
+    fn toggle_clip_selection(&mut self, id: ClipId) {
+        if self.selected_clips.contains(&id) {
+            self.selected_clips.remove(&id);
+            if self.selection_anchor.as_ref() == Some(&id) {
+                self.selection_anchor = self.selected_clips.iter().next().cloned();
+            }
+        } else {
+            self.selected_clips.insert(id.clone());
+            self.selection_anchor = Some(id);
+        }
+        self.clear_timeline_caches();
+    }
+
+    fn select_clip_range(&mut self, id: ClipId) {
+        let ordered = Self::ordered_clip_ids(self.snapshot.project());
+        let Some(target_index) = ordered.iter().position(|candidate| candidate == &id) else {
+            return;
+        };
+        let anchor = self
+            .selection_anchor
+            .clone()
+            .and_then(|anchor| ordered.iter().position(|candidate| candidate == &anchor))
+            .unwrap_or(target_index);
+        let (start, end) = if anchor <= target_index {
+            (anchor, target_index)
+        } else {
+            (target_index, anchor)
+        };
+        self.selected_clips = ordered[start..=end].iter().cloned().collect();
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(id);
+        }
+        self.clear_timeline_caches();
+    }
+
+    fn select_box(&mut self, ids: Vec<ClipId>, additive: bool) {
+        if additive {
+            self.selected_clips.extend(ids.iter().cloned());
+        } else {
+            self.selected_clips = ids.into_iter().collect();
+        }
+        if self
+            .selection_anchor
+            .as_ref()
+            .is_none_or(|id| !self.selected_clips.contains(id))
+        {
+            self.selection_anchor = self.selected_clips.iter().next().cloned();
+        }
+        self.clear_timeline_caches();
+    }
+
+    fn primary_selected_clip(&self) -> Option<ClipId> {
+        self.selection_anchor
+            .as_ref()
+            .filter(|id| self.selected_clips.contains(*id))
+            .cloned()
+            .or_else(|| self.selected_clips.iter().next().cloned())
+    }
+
+    /// Copies reusable visual/audio attributes of the primary selected clip into session state.
+    pub fn copy_clip_attributes(&mut self) -> bool {
+        let Some(id) = self.primary_selected_clip() else {
+            return false;
+        };
+        let Some((_, _, clip)) = self.snapshot.project().find_clip(&id) else {
+            return false;
+        };
+        self.attributes_clipboard = Some(attributes::ClipAttributes::from_clip(clip));
+        true
+    }
+
+    /// Pastes copied attributes onto every selected clip as one atomic transaction.
+    pub fn paste_clip_attributes(&mut self) -> bool {
+        let Some(clipboard) = self.attributes_clipboard.clone() else {
+            return false;
+        };
+        let commands = {
+            let project = self.snapshot.project();
+            let mut commands = Vec::new();
+            for id in Self::ordered_clip_ids(project) {
+                if !self.selected_clips.contains(&id) {
+                    continue;
+                }
+                let Some((_, _, clip)) = project.find_clip(&id) else {
+                    continue;
+                };
+                commands.extend(attributes::paste_attribute_commands(
+                    &clipboard,
+                    project,
+                    &self.engine,
+                    &id,
+                    clip,
+                ));
+            }
+            commands
+        };
+        if commands.is_empty() {
+            return false;
+        }
+        self.apply_transaction(Transaction::new(
+            "Paste attributes",
+            EditSource::Human,
+            commands,
+        ))
+        .map(|outcome| {
+            self.engine.end_undo_coalescing_series();
+            let _ = outcome;
+        })
+        .is_ok()
+    }
+
     /// Replaces the whole project, clearing preview textures and CPU frames and seeking to 0.
     pub fn load_project(&mut self, project: Project) -> Result<Arc<ProjectSnapshot>, CoreError> {
         let snapshot = match self.engine.load_project(project) {
@@ -867,8 +1081,13 @@ impl App {
         self.transport.seek(0);
         self.action_error = None;
         self.selected_clips.clear();
+        self.selection_anchor = None;
+        self.attributes_clipboard = None;
         self.proxy_assets.clear();
         self.clipboard = TimelineClipboard::default();
+        self.menu = None;
+        self.gap_menu = None;
+        self.track_heights.clear();
         self.export = None;
         self.rename = None;
         self.rename_focus = None;
@@ -926,6 +1145,9 @@ impl App {
                 timeline_start,
             }],
         );
+        // A pointer gesture is an independent editing unit; never merge it with adjacent
+        // keyboard/inspector series.
+        self.engine.end_undo_coalescing_series();
         if self.apply_transaction(transaction).is_err() {
             self.preview_controller.cancel_interactions(true);
         }
@@ -963,6 +1185,13 @@ impl App {
         self.menu = None;
         self.selected_clips
             .retain(|id| snapshot.project().find_clip(id).is_some());
+        if self
+            .selection_anchor
+            .as_ref()
+            .is_some_and(|id| !self.selected_clips.contains(id))
+        {
+            self.selection_anchor = self.selected_clips.iter().next().cloned();
+        }
         self.snapshot = Arc::clone(snapshot);
         self.preview_controller
             .on_project_changed(Arc::clone(&self.snapshot));
@@ -981,7 +1210,9 @@ impl App {
         if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
             return;
         }
-        let viewport = self.timeline_view.viewport(width).without_ruler();
+        let viewport = self
+            .with_track_heights(self.timeline_view.viewport(width))
+            .without_ruler();
         self.timeline_media.sync_visible(
             self.project_generation,
             self.snapshot.project(),
@@ -1069,11 +1300,13 @@ impl App {
             message,
             Message::Action(_)
                 | Message::Edit(..)
+                | Message::MoveClips(..)
                 | Message::AddTrack(_)
                 | Message::SplitClip { .. }
                 | Message::Property(_)
         ) {
             self.menu = None;
+            self.gap_menu = None;
         }
         let was_renaming = self.rename_active();
         let keep_rename = match &message {
@@ -1081,9 +1314,14 @@ impl App {
             Message::Property(change) => matches!(**change, PropertyChange::TrackName { .. }),
             Message::Undo | Message::Redo => true,
             Message::Menu(..)
+            | Message::GapMenu(..)
             | Message::BeginRename(_)
             | Message::Edit(..)
+            | Message::MoveClips(..)
             | Message::Select(_)
+            | Message::SelectToggle(_)
+            | Message::SelectRange(_)
+            | Message::SelectMany(..)
             | Message::AddTrack(_)
             | Message::SplitClip { .. }
             | Message::MoveClip { .. } => false,
@@ -1109,11 +1347,15 @@ impl App {
             }
             Message::Menu(point, c, t, time) => {
                 self.clear_rename_state();
+                self.gap_menu = None;
                 if let Some(id) = &c
                     && !self.selected_clips.contains(id)
                 {
                     self.selected_clips = BTreeSet::from([id.clone()]);
+                    self.selection_anchor = Some(id.clone());
                     self.clear_timeline_caches();
+                } else if let Some(id) = &c {
+                    self.selection_anchor = Some(id.clone());
                 }
                 self.menu = Some((point, c, t, time));
                 if was_renaming {
@@ -1123,20 +1365,61 @@ impl App {
                 }
                 Task::none()
             }
+            Message::GapMenu(point, track, time) => {
+                self.clear_rename_state();
+                self.menu = None;
+                self.gap_menu = Some((point, track, time));
+                if was_renaming {
+                    return iced::advanced::widget::operate(
+                        iced::advanced::widget::operation::focusable::unfocus::<Message>(),
+                    );
+                }
+                Task::none()
+            }
 
             Message::Select(id) => {
-                self.selected_clips = id.into_iter().collect();
-                self.clear_timeline_caches();
+                self.select_single(id);
+                Task::none()
+            }
+            Message::SelectToggle(id) => {
+                self.toggle_clip_selection(id);
+                Task::none()
+            }
+            Message::SelectRange(id) => {
+                self.select_clip_range(id);
+                Task::none()
+            }
+            Message::SelectMany(ids, additive) => {
+                self.select_box(ids, additive);
                 Task::none()
             }
             Message::Edit(i, r, c) => {
                 if self.snapshot.identity() == i && self.snapshot.revision() == r {
+                    self.engine.end_undo_coalescing_series();
                     let _ = self.apply_transaction(Transaction::new(
                         "Timeline edit",
                         EditSource::Human,
                         vec![*c],
                     ));
                 }
+                Task::none()
+            }
+            Message::MoveClips(snapshot_id, revision, commands) => {
+                if snapshot_id == self.snapshot.identity()
+                    && revision == self.snapshot.revision()
+                    && !commands.is_empty()
+                {
+                    self.engine.end_undo_coalescing_series();
+                    let _ = self.apply_transaction(Transaction::new(
+                        "Move clips",
+                        EditSource::Human,
+                        commands,
+                    ));
+                }
+                Task::none()
+            }
+            Message::SetTrackHeight { track_id, height } => {
+                let _ = self.set_track_height(track_id, height);
                 Task::none()
             }
             Message::ToggleLoop => {
@@ -1178,6 +1461,7 @@ impl App {
                 ])
             }
             Message::CommitTrackGain { track_id, gain_db } => {
+                self.engine.end_undo_coalescing_series();
                 let result = self.apply_transaction(Transaction::new(
                     "Track gain",
                     EditSource::Human,
@@ -1454,7 +1738,8 @@ impl App {
     }
 
     fn editor_view<'a>(&'a self, size: iced::Size) -> Element<'a, Message> {
-        let viewport = self.timeline_view.viewport(self.timeline_bounds.0.max(1.0));
+        let viewport =
+            self.with_track_heights(self.timeline_view.viewport(self.timeline_bounds.0.max(1.0)));
         let scale = self.tokens.ui_scale;
         let metrics = editor_layout_metrics(
             size,
@@ -1661,8 +1946,14 @@ impl App {
             );
         }
         let header_width = self.headers_width();
-        let tracks_height = ((self.snapshot.project().timeline.tracks.len() as f32
-            * crate::timeline::DEFAULT_TRACK_HEIGHT)
+        let tracks_height = (self
+            .snapshot
+            .project()
+            .timeline
+            .tracks
+            .iter()
+            .map(|track| self.track_height(&track.id))
+            .sum::<f32>()
             * scale)
             .max(150. * scale);
         let ruler_height = crate::timeline::RULER_HEIGHT * scale;
@@ -3445,7 +3736,7 @@ mod tests {
     }
 
     fn timeline_program<'a>(app: &App, cache: &'a canvas::Cache) -> TimelineProgram<'a> {
-        let viewport = app.timeline_view().viewport(1.0);
+        let viewport = app.timeline_viewport(1.0);
         let transport_playhead = Arc::clone(&app.transport);
         let transport_playing = Arc::clone(&app.transport);
         TimelineProgram::new(
@@ -7888,6 +8179,650 @@ mod tests {
         );
         assert!(program.shows_clip_badges());
         assert!(!program.with_clip_badges(false).shows_clip_badges());
+        Ok(())
+    }
+    #[test]
+    fn multi_selection_shift_ctrl_marquee_and_group_operations_use_one_transaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_with_clips(
+            Rational::new(30, 1),
+            &[
+                ("a", 1_000_000, 1_000_000),
+                ("b", 2_500_000, 1_000_000),
+                ("c", 4_000_000, 1_000_000),
+            ],
+        );
+        let mut app = test_app_with_project(project)?;
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let point =
+            |time_us: TimeUs| Point::new(bounds.x + viewport.time_to_x(time_us), bounds.y + 50.0);
+        let program = timeline_program(&app, &cache);
+        let mut state = TimelineState::default();
+        seed_timeline_geometry(&program, &mut state, bounds, point(1_200_000));
+        // Plain click selects one clip and establishes the range anchor.
+        let (message, _) =
+            timeline_press(&program, &mut state, bounds, point(1_200_000)).ok_or("plain press")?;
+        assert_eq!(message, Some(Message::Select(Some(ClipId::from("a")))));
+        let _ = app.update(message.ok_or("select")?);
+        assert_eq!(app.selected_clips, BTreeSet::from([ClipId::from("a")]));
+        // Shift-click selects the contiguous range from the anchor.
+        let _ = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                iced::keyboard::Modifiers::SHIFT,
+            )),
+            bounds,
+            point(4_200_000),
+        );
+        let (message, _) =
+            timeline_press(&program, &mut state, bounds, point(4_200_000)).ok_or("shift press")?;
+        assert_eq!(message, Some(Message::SelectRange(ClipId::from("c"))));
+        let _ = app.update(message.ok_or("range")?);
+        assert_eq!(
+            app.selected_clips,
+            BTreeSet::from([ClipId::from("a"), ClipId::from("b"), ClipId::from("c"),])
+        );
+        // Ctrl-click toggles a single clip without discarding the rest.
+        let _ = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                iced::keyboard::Modifiers::CTRL,
+            )),
+            bounds,
+            point(2_700_000),
+        );
+        let (message, _) =
+            timeline_press(&program, &mut state, bounds, point(2_700_000)).ok_or("ctrl press")?;
+        assert_eq!(message, Some(Message::SelectToggle(ClipId::from("b"))));
+        let _ = app.update(message.ok_or("toggle")?);
+        assert_eq!(
+            app.selected_clips,
+            BTreeSet::from([ClipId::from("a"), ClipId::from("c")])
+        );
+
+        // Group toggle and delete are single transactions over the selection.
+        app.action(Action::Toggle);
+        assert_eq!(app.engine.undo_depth(), 1);
+        let snapshot = app.snapshot();
+        let track = &snapshot.project().timeline.tracks[0];
+        assert!(!track.clips[0].enabled);
+        assert!(track.clips[1].enabled);
+        assert!(!track.clips[2].enabled);
+        app.undo()?;
+        app.action(Action::Delete);
+        assert_eq!(app.engine.undo_depth(), 1);
+        let snapshot = app.snapshot();
+        let remaining = &snapshot.project().timeline.tracks[0].clips;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, ClipId::from("b"));
+        app.undo()?;
+        assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 3);
+
+        // Marquee drag on empty track space publishes only on release and selects intersections.
+        app.set_timeline_tool(TimelineTool::Move);
+        let program = timeline_program(&app, &cache);
+        let mut state = TimelineState::default();
+        let start = Point::new(bounds.x + viewport.time_to_x(500_000), bounds.y + 50.0);
+        let end = Point::new(bounds.x + viewport.time_to_x(3_200_000), bounds.y + 60.0);
+        seed_timeline_geometry(&program, &mut state, bounds, start);
+        let (message, status) =
+            timeline_press(&program, &mut state, bounds, start).ok_or("marquee press")?;
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
+        let (message, status) =
+            timeline_mouse_update(&program, &mut state, &move_drag_event(end), bounds, end)
+                .ok_or("marquee move")?;
+        assert_eq!(message, None, "motion must not publish App messages");
+        assert_eq!(status, iced::event::Status::Captured);
+        let _ = timeline_redraw(&program, &mut state, bounds, end);
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            end,
+        )
+        .ok_or("marquee release")?;
+        let Some(Message::SelectMany(ids, false)) = message else {
+            panic!("expected box selection, got {message:?}");
+        };
+        assert_eq!(
+            ids.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([ClipId::from("a"), ClipId::from("b")])
+        );
+        assert_eq!(app.engine.undo_depth(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn group_move_commits_selected_clips_in_one_transaction_on_mouse_up()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_with_clips(
+            Rational::new(30, 1),
+            &[("a", 1_000_000, 1_000_000), ("b", 3_000_000, 1_000_000)],
+        );
+        let mut app = test_app_with_project(project)?;
+        app.selected_clips = BTreeSet::from([ClipId::from("a"), ClipId::from("b")]);
+        app.selection_anchor = Some(ClipId::from("a"));
+        app.set_timeline_tool(TimelineTool::Move);
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let program = timeline_program(&app, &cache);
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let start = Point::new(bounds.x + viewport.time_to_x(1_200_000), bounds.y + 50.0);
+        let end = Point::new(bounds.x + viewport.time_to_x(1_700_000), bounds.y + 50.0);
+        let mut state = TimelineState::default();
+        seed_timeline_geometry(&program, &mut state, bounds, start);
+        let (message, _) =
+            timeline_press(&program, &mut state, bounds, start).ok_or("group move press")?;
+        assert_eq!(message, None);
+        let (message, status) =
+            timeline_mouse_update(&program, &mut state, &move_drag_event(end), bounds, end)
+                .ok_or("group move motion")?;
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
+        let _ = timeline_redraw(&program, &mut state, bounds, end);
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            end,
+        )
+        .ok_or("group move release")?;
+        let Some(Message::MoveClips(identity, revision, commands)) = message else {
+            panic!("expected group move, got {message:?}");
+        };
+        assert_eq!(identity, app.snapshot().identity());
+        assert_eq!(revision, app.snapshot().revision());
+        assert_eq!(commands.len(), 2);
+        let _ = app.update(Message::MoveClips(identity, revision, commands));
+        assert_eq!(app.engine.undo_depth(), 1);
+        assert!(app.action_error().is_none());
+        let snapshot = app.snapshot();
+        let clips = &snapshot.project().timeline.tracks[0].clips;
+        assert_eq!(clips[0].timeline_start, 1_500_000);
+        assert_eq!(clips[1].timeline_start, 3_500_000);
+        app.undo()?;
+        let snapshot = app.snapshot();
+        let clips = &snapshot.project().timeline.tracks[0].clips;
+        assert_eq!(clips[0].timeline_start, 1_000_000);
+        assert_eq!(clips[1].timeline_start, 3_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_paste_attributes_preserves_keyframes_and_new_effect_ids_in_one_transaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_core::{
+            Animated, AudioChannelMode, Effect, EffectId, EffectKind, Keyframe, Vec2,
+        };
+        let mut project = project_with_clips(
+            Rational::new(30, 1),
+            &[
+                ("a", 1_000_000, 2_000_000),
+                ("b", 3_500_000, 2_000_000),
+                ("c", 6_000_000, 2_000_000),
+            ],
+        );
+        {
+            let track = Arc::make_mut(&mut project.timeline.tracks[0]);
+            let source = Arc::make_mut(&mut track.clips[0]);
+            source.transform.position = Animated::Keyframed(vec![
+                Keyframe::new(0, Vec2::new(0.2, 0.1), Default::default()),
+                Keyframe::new(1_000_000, Vec2::new(-0.2, 0.3), Default::default()),
+            ]);
+            source.transform.opacity = Animated::Keyframed(vec![
+                Keyframe::new(0, 0.4, Default::default()),
+                Keyframe::new(1_500_000, 1.0, Default::default()),
+            ]);
+            source.crop.left = 0.125;
+            source.layer_params.corner_radius = Animated::Static(0.2);
+            source.video_fade_in_us = 200_000;
+            source.video_fade_out_us = 350_000;
+            source.audio.volume = Animated::Static(0.5);
+            source.audio.pan = -0.25;
+            source.audio.fade_in_us = 100_000;
+            source.audio.fade_out_us = 150_000;
+            source.audio.channel_mode = AudioChannelMode::MonoMix;
+            source.effects.push(Effect::new(
+                EffectId::from("grade"),
+                EffectKind::color_grade(),
+            ));
+        }
+        let mut app = test_app_with_project(project)?;
+        app.selected_clips = BTreeSet::from([ClipId::from("a")]);
+        app.selection_anchor = Some(ClipId::from("a"));
+        assert!(app.copy_clip_attributes());
+        assert_eq!(app.engine.undo_depth(), 0);
+        app.selected_clips = BTreeSet::from([ClipId::from("b"), ClipId::from("c")]);
+        app.selection_anchor = Some(ClipId::from("b"));
+        assert!(app.paste_clip_attributes());
+        assert_eq!(app.engine.undo_depth(), 1);
+        assert_eq!(app.engine.undo_label(), Some("Paste attributes"));
+        let snapshot = app.snapshot();
+        let track = &snapshot.project().timeline.tracks[0];
+        let source = &track.clips[0];
+        for target in &track.clips[1..] {
+            assert_eq!(target.transform.position, source.transform.position);
+            assert_eq!(target.transform.opacity, source.transform.opacity);
+            assert_eq!(target.crop, source.crop);
+            assert_eq!(
+                target.layer_params.corner_radius,
+                source.layer_params.corner_radius
+            );
+            assert_eq!(
+                (target.video_fade_in_us, target.video_fade_out_us),
+                (200_000, 350_000)
+            );
+            assert_eq!(target.audio.volume, source.audio.volume);
+            assert_eq!(target.audio.pan, source.audio.pan);
+            assert_eq!(
+                (target.audio.fade_in_us, target.audio.fade_out_us),
+                (100_000, 150_000)
+            );
+            assert_eq!(target.audio.channel_mode, AudioChannelMode::Stereo);
+            assert_eq!(target.effects.len(), 1);
+            assert_eq!(target.effects[0].kind, source.effects[0].kind);
+            assert_ne!(target.effects[0].id, source.effects[0].id);
+        }
+        assert_ne!(track.clips[1].effects[0].id, track.clips[2].effects[0].id);
+        app.undo()?;
+        let snapshot = app.snapshot();
+        let track = &snapshot.project().timeline.tracks[0];
+        assert_eq!(track.clips[1].transform.opacity, Animated::Static(1.0));
+        assert!(track.clips[1].effects.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn fade_handles_edit_video_and_audio_fades_without_touching_opacity_keyframes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_core::{Animated, Keyframe};
+        // Video fade on a visual clip keeps the opacity keyframes intact.
+        let mut project = project_with_clips(Rational::new(30, 1), &[("a", 1_000_000, 2_000_000)]);
+        {
+            let track = Arc::make_mut(&mut project.timeline.tracks[0]);
+            let clip = Arc::make_mut(&mut track.clips[0]);
+            clip.transform.opacity = Animated::Keyframed(vec![
+                Keyframe::new(0, 1.0, Default::default()),
+                Keyframe::new(1_000_000, 0.5, Default::default()),
+            ]);
+        }
+        let mut app = test_app_with_project(project)?;
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let program = timeline_program(&app, &cache);
+        let mut state = TimelineState::default();
+        let start = Point::new(
+            bounds.x + viewport.time_to_x(1_000_000) + 1.0,
+            bounds.y + 28.0,
+        );
+        seed_timeline_geometry(&program, &mut state, bounds, start);
+        let (message, status) =
+            timeline_press(&program, &mut state, bounds, start).ok_or("fade press")?;
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(
+            app.active_interactive_edit().map(|edit| edit.kind),
+            Some(InteractiveEditKind::FadeDrag)
+        );
+        let end = Point::new(
+            bounds.x + viewport.time_to_x(1_500_000) + 0.0,
+            bounds.y + 28.0,
+        );
+        let (message, _) =
+            timeline_mouse_update(&program, &mut state, &move_drag_event(end), bounds, end)
+                .ok_or("fade move")?;
+        assert_eq!(message, None);
+        let _ = timeline_redraw(&program, &mut state, bounds, end);
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            end,
+        )
+        .ok_or("fade release")?;
+        let Some(Message::Edit(_, _, command)) = message else {
+            panic!("expected fade edit, got {message:?}");
+        };
+        assert!(matches!(
+            command.as_ref(),
+            EditCommand::SetProperty {
+                change: kerframe_core::PropertyChange::VideoFade {
+                    duration_us: 500_000,
+                    ..
+                }
+            }
+        ));
+        // Message::Edit applies the single transaction on MouseUp.
+        let _ = app.update(Message::Edit(
+            app.snapshot().identity(),
+            app.snapshot().revision(),
+            command,
+        ));
+        assert_eq!(app.engine.undo_depth(), 1);
+        let snapshot = app.snapshot();
+        let clip = &snapshot.project().timeline.tracks[0].clips[0];
+        assert_eq!(clip.video_fade_in_us, 500_000);
+        assert_eq!(
+            clip.transform.opacity,
+            Animated::Keyframed(vec![
+                Keyframe::new(0, 1.0, Default::default()),
+                Keyframe::new(1_000_000, 0.5, Default::default()),
+            ])
+        );
+
+        // Audio fade handle edits AudioParams.fade_* on an Audio track.
+        use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata, AudioStreamInfo};
+        let asset_id = AssetId::from("sound");
+        let mut audio_project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            ..CanvasSettings::default()
+        });
+        audio_project.assets.insert(
+            asset_id.clone(),
+            Arc::new(Asset::new(
+                asset_id.clone(),
+                AssetKind::Audio,
+                "sound.wav",
+                "",
+                AssetMetadata {
+                    duration_us: 4_000_000,
+                    audio_streams: vec![AudioStreamInfo {
+                        stream_index: 0,
+                        codec: "pcm".into(),
+                        sample_rate: 48_000,
+                        channels: 2,
+                        language: None,
+                    }],
+                    ..AssetMetadata::default()
+                },
+            )),
+        );
+        let mut audio_track = Track::new(TrackId::from("audio"), TrackKind::Audio, "Audio");
+        audio_track.push_clip(Clip::new_media(
+            ClipId::from("sound-clip"),
+            asset_id,
+            1_000_000,
+            0,
+            2_000_000,
+        ));
+        audio_project.push_track(audio_track);
+        let mut audio_app = test_app_with_project(audio_project)?;
+        let program = timeline_program(&audio_app, &cache);
+        let mut state = TimelineState::default();
+        let start = Point::new(
+            bounds.x + viewport.time_to_x(1_000_000) + 1.0,
+            bounds.y + 28.0,
+        );
+        seed_timeline_geometry(&program, &mut state, bounds, start);
+        let _ = timeline_press(&program, &mut state, bounds, start).ok_or("audio fade press")?;
+        assert_eq!(
+            audio_app.active_interactive_edit().map(|edit| edit.kind),
+            Some(InteractiveEditKind::FadeDrag)
+        );
+        let end = Point::new(bounds.x + viewport.time_to_x(1_500_000), bounds.y + 28.0);
+        let _ = timeline_mouse_update(&program, &mut state, &move_drag_event(end), bounds, end)
+            .ok_or("audio fade move")?;
+        let _ = timeline_redraw(&program, &mut state, bounds, end);
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            end,
+        )
+        .ok_or("audio fade release")?;
+        let Some(Message::Edit(_, _, command)) = message else {
+            panic!("expected audio fade edit, got {message:?}");
+        };
+        let _ = audio_app.update(Message::Edit(
+            audio_app.snapshot().identity(),
+            audio_app.snapshot().revision(),
+            command,
+        ));
+        assert_eq!(audio_app.engine.undo_depth(), 1);
+        let snapshot = audio_app.snapshot();
+        let clip = &snapshot.project().timeline.tracks[0].clips[0];
+        assert_eq!(clip.audio.fade_in_us, 500_000);
+        assert_eq!(clip.audio.fade_out_us, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ripple_delete_gap_menu_and_revision_stay_inside_engine_transaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_with_clips(
+            Rational::new(30, 1),
+            &[("a", 0, 1_000_000), ("b", 3_000_000, 1_000_000)],
+        );
+        let mut app = test_app_with_project(project)?;
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let program = timeline_program(&app, &cache);
+        let mut state = TimelineState::default();
+        let empty = Point::new(bounds.x + viewport.time_to_x(2_000_000), bounds.y + 50.0);
+        seed_timeline_geometry(&program, &mut state, bounds, empty);
+        let (message, status) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            bounds,
+            empty,
+        )
+        .ok_or("right press")?;
+        assert_eq!(status, iced::event::Status::Captured);
+        let Some(Message::GapMenu(_, Some(track), time)) = message else {
+            panic!("expected gap menu, got {message:?}");
+        };
+        assert_eq!(track, TrackId::from("t1"));
+        assert_eq!(time, 2_000_000);
+        let _ = app.update(Message::GapMenu(empty, Some(track.clone()), time));
+        assert!(app.gap_menu.is_some());
+        let _ = app.update(Message::Edit(
+            app.snapshot().identity(),
+            app.snapshot().revision(),
+            Box::new(EditCommand::RippleDeleteGap {
+                track_id: track,
+                start_us: time,
+                ripple_scope: kerframe_core::RippleScope::AllUnlockedTracks,
+            }),
+        ));
+        assert!(app.gap_menu.is_none());
+        assert_eq!(app.engine.undo_depth(), 1);
+        let snapshot = app.snapshot();
+        let track = &snapshot.project().timeline.tracks[0];
+        assert_eq!(track.clips[0].timeline_start, 0);
+        assert_eq!(track.clips[1].timeline_start, 1_000_000);
+        app.undo()?;
+        let snapshot = app.snapshot();
+        let track = &snapshot.project().timeline.tracks[0];
+        assert_eq!(track.clips[1].timeline_start, 3_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn track_height_resize_is_session_only_and_clamped() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = project_with_clips(Rational::new(30, 1), &[("a", 0, 1_000_000)]);
+        push_text_track(&mut project, "t2", &[("b", 1_500_000, 1_000_000)]);
+        let mut app = test_app_with_project(project)?;
+        let revision = app.snapshot().revision();
+        assert_eq!(
+            app.track_height(&TrackId::from("t1")),
+            crate::timeline::DEFAULT_TRACK_HEIGHT
+        );
+        assert!(app.set_track_height(TrackId::from("t1"), 84.0));
+        assert_eq!(app.track_height(&TrackId::from("t1")), 84.0);
+        assert_eq!(app.track_height(&TrackId::from("t2")), 56.0);
+        assert_eq!(app.snapshot().revision(), revision);
+        assert_eq!(app.engine.undo_depth(), 0);
+        assert!(!app.can_undo());
+        // Geometry places the second track below the resized first track.
+        let viewport = app.timeline_viewport(800.0);
+        let geometry = crate::timeline::TrackLayout::new(viewport, 1.0);
+        assert_eq!(geometry.track_height_at(0), 84.0);
+        assert_eq!(geometry.track_top(1), geometry.ruler_height + 84.0);
+        assert_eq!(geometry.track_index_at_y(geometry.ruler_height + 70.0), 0);
+        assert_eq!(geometry.track_index_at_y(geometry.ruler_height + 90.0), 1);
+        // Clamps to usable bounds and ignores non-finite values.
+        assert!(app.set_track_height(TrackId::from("t1"), 5000.0));
+        assert_eq!(app.track_height(&TrackId::from("t1")), 180.0);
+        assert!(!app.set_track_height(TrackId::from("t1"), f32::NAN));
+        // An edit keeps the session height without touching Undo metadata/selection.
+        app.selected_clips = BTreeSet::from([ClipId::from("a")]);
+        app.action(Action::Toggle);
+        assert_eq!(app.track_height(&TrackId::from("t1")), 180.0);
+        assert_eq!(app.engine.undo_depth(), 1);
+        // Reload resets session heights and clears undo.
+        app.load_project(project_with_clips(
+            Rational::new(30, 1),
+            &[("fresh", 0, 1_000_000)],
+        ))?;
+        assert_eq!(
+            app.track_height(&TrackId::from("fresh")),
+            crate::timeline::DEFAULT_TRACK_HEIGHT
+        );
+        assert_eq!(app.engine.undo_depth(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ui_property_series_coalesce_while_gestures_and_discrete_toggles_stay_separate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_with_clips(Rational::new(30, 1), &[("a", 1_000_000, 2_000_000)]);
+        let mut app = test_app_with_project(project)?;
+        for value in [0.9, 0.8, 0.7] {
+            let _ = app.update(Message::Property(Box::new(
+                kerframe_core::PropertyChange::Opacity {
+                    clip_id: ClipId::from("a"),
+                    value,
+                },
+            )));
+        }
+        assert_eq!(app.engine.undo_depth(), 1);
+        assert_eq!(app.snapshot().revision(), 3);
+        assert_eq!(
+            app.snapshot()
+                .project()
+                .find_clip(&ClipId::from("a"))
+                .ok_or("clip")?
+                .2
+                .transform
+                .opacity,
+            kerframe_core::Animated::Static(0.7)
+        );
+        // A pointer-style edit breaks the active keyboard series even for the same property.
+        let identity = app.snapshot().identity();
+        let revision = app.snapshot().revision();
+        let _ = app.update(Message::Edit(
+            identity,
+            revision,
+            Box::new(EditCommand::SetProperty {
+                change: kerframe_core::PropertyChange::Opacity {
+                    clip_id: ClipId::from("a"),
+                    value: 0.65,
+                },
+            }),
+        ));
+        assert_eq!(app.engine.undo_depth(), 2);
+        // A different property starts a new history step.
+        let _ = app.update(Message::Property(Box::new(
+            kerframe_core::PropertyChange::TransformScale {
+                clip_id: ClipId::from("a"),
+                value: 1.25,
+            },
+        )));
+        assert_eq!(app.engine.undo_depth(), 3);
+        // Independent pointer gestures never merge into each other.
+        let identity = app.snapshot().identity();
+        let revision = app.snapshot().revision();
+        let _ = app.update(Message::Edit(
+            identity,
+            revision,
+            Box::new(EditCommand::SetProperty {
+                change: kerframe_core::PropertyChange::Opacity {
+                    clip_id: ClipId::from("a"),
+                    value: 0.55,
+                },
+            }),
+        ));
+        assert_eq!(app.engine.undo_depth(), 4);
+        // Discrete keyboard toggle actions stay individual undo steps.
+        app.selected_clips = BTreeSet::from([ClipId::from("a")]);
+        for _ in 0..2 {
+            app.action(Action::Toggle);
+        }
+        assert_eq!(app.engine.undo_depth(), 6);
+        app.undo()?;
+        assert_eq!(app.engine.undo_depth(), 5);
+        Ok(())
+    }
+    #[test]
+    fn context_menus_offer_copy_paste_attributes_and_ripple_delete_gap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::advanced::layout;
+        use iced::advanced::widget::Tree;
+        ensure_test_fonts();
+        let renderer = test_renderer()?;
+        let size = iced::Size::new(1100.0, 760.0);
+        let project = project_with_clips(
+            Rational::new(30, 1),
+            &[("a", 0, 1_000_000), ("b", 3_000_000, 1_000_000)],
+        );
+        let mut app = test_app_with_project(project)?;
+        let _ = app.update(Message::Menu(
+            Point::new(60.0, 120.0),
+            Some(ClipId::from("a")),
+            None,
+            0,
+        ));
+        let labels = |app: &App| -> Vec<String> {
+            let mut element = app.view();
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, size),
+            );
+            let mut probe = TextProbe::default();
+            element.as_widget_mut().operate(
+                &mut tree,
+                layout::Layout::new(&node),
+                &renderer,
+                &mut probe,
+            );
+            probe.texts.into_iter().map(|(text, _)| text).collect()
+        };
+        let clip_labels = labels(&app);
+        for expected in ["Copy Attributes", "Paste Attributes"] {
+            assert!(
+                clip_labels.iter().any(|text| text == expected),
+                "clip menu must contain {expected}: {clip_labels:?}"
+            );
+        }
+        let _ = app.update(Message::Action(Action::Close));
+        let _ = app.update(Message::GapMenu(
+            Point::new(60.0, 120.0),
+            Some(TrackId::from("t1")),
+            2_000_000,
+        ));
+        let gap_labels = labels(&app);
+        assert!(
+            gap_labels.iter().any(|text| text == "Ripple Delete Gap"),
+            "empty timeline menu must contain Ripple Delete Gap: {gap_labels:?}"
+        );
+        let _ = app.update(Message::Action(Action::Close));
+        assert!(app.gap_menu.is_none());
         Ok(())
     }
 }

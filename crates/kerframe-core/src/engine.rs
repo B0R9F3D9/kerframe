@@ -29,17 +29,24 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use serde::{Deserialize, Serialize};
 
-use crate::command::{EditCommand, EditSource, RetiredIds, Transaction, apply_command};
+use crate::command::{
+    EditCommand, EditSource, PropertyChange, RetiredIds, Transaction, apply_command,
+};
 use crate::error::CoreError;
 use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, TrackId};
 use crate::model::{Clip, Project, Track};
 
 /// Maximum number of Undo snapshots retained in history (`CORE_SCHEMA.md` 4.3).
 pub const MAX_UNDO_STEPS: usize = 200;
+
+/// Idle window that joins consecutive value edits with the same derived merge key into one
+/// history step (`CORE_SCHEMA.md` 4.2-4.3).
+pub const UNDO_COALESCE_IDLE_WINDOW: Duration = Duration::from_millis(500);
 
 /// IDs of entities touched by a transaction, used for UI highlighting and diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -205,6 +212,37 @@ struct ActiveIds {
 }
 
 /// Single owner of `Project`, revision counter and `Undo/Redo` history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MergeKey {
+    source: EditSource,
+    entity: MergeEntity,
+    property: String,
+    operation: MergeOperation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MergeEntity {
+    Clip(ClipId),
+    Track(TrackId),
+    ProjectMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MergeOperation {
+    Set,
+    VideoFadeStart,
+    VideoFadeEnd,
+    AudioFadeIn,
+    AudioFadeOut,
+    AudioFadeBoth,
+}
+
+#[derive(Debug)]
+struct MergeSeries {
+    key: MergeKey,
+    last_at: Instant,
+}
+
 #[derive(Debug)]
 pub struct ProjectEngine {
     project: Project,
@@ -215,6 +253,7 @@ pub struct ProjectEngine {
     subscribers: Vec<Sender<EngineNotification>>,
     snapshot: Arc<ProjectSnapshot>,
     recovery_snapshot: Arc<ArcSwapOption<ProjectSnapshot>>,
+    merge_series: Option<MergeSeries>,
 }
 
 impl ProjectEngine {
@@ -241,6 +280,7 @@ impl ProjectEngine {
             subscribers: Vec::new(),
             snapshot,
             recovery_snapshot,
+            merge_series: None,
         })
     }
 
@@ -322,27 +362,54 @@ impl ProjectEngine {
         self.redo_stack.back().map(|entry| entry.label.as_str())
     }
 
-    /// Atomically validates and applies a transaction.
+    /// Atomically validates and applies a transaction using the engine monotonic clock.
     pub fn apply(&mut self, transaction: Transaction) -> Result<ApplyOutcome, CoreError> {
+        self.apply_at(transaction, Instant::now())
+    }
+
+    /// Deterministic clock seam for the coalescing window (`CORE_SCHEMA.md` 4.2-4.3).
+    /// Production callers use [`Self::apply`]; tests can supply monotonic timestamps without
+    /// sleeping.
+    pub fn apply_at(
+        &mut self,
+        transaction: Transaction,
+        now: Instant,
+    ) -> Result<ApplyOutcome, CoreError> {
         validate_transaction(&transaction)?;
         let working = execute_commands(&self.project, &transaction.commands, &self.retired)?;
         ensure_no_retired_ids_introduced(&self.retired, &self.project, &working)?;
         let changed_entities = diff_entities(&self.project, &working);
+        let merge_key = derive_merge_key(&transaction, &self.project, &working);
         update_retired(&mut self.retired, &self.project, &working);
         let previous = std::mem::replace(&mut self.project, working);
         self.revision = self.revision.saturating_add(1);
-        let entry = HistoryRecord {
-            snapshot: previous,
-            label: transaction.label.clone(),
-            source: transaction.source,
-            revision: self.revision,
-            changed_entities: changed_entities.clone(),
-        };
-        self.undo_stack.push_back(entry);
-        while self.undo_stack.len() > MAX_UNDO_STEPS {
-            self.undo_stack.pop_front();
+        let merge = merge_key.as_ref().is_some_and(|key| {
+            self.merge_series.as_ref().is_some_and(|series| {
+                &series.key == key
+                    && now.saturating_duration_since(series.last_at) < UNDO_COALESCE_IDLE_WINDOW
+            })
+        }) && !self.undo_stack.is_empty();
+        if merge {
+            if let Some(entry) = self.undo_stack.back_mut() {
+                entry.label.clone_from(&transaction.label);
+                entry.revision = self.revision;
+                entry.changed_entities =
+                    merge_changed_entities(&entry.changed_entities, &changed_entities);
+            }
+        } else {
+            self.undo_stack.push_back(HistoryRecord {
+                snapshot: previous,
+                label: transaction.label.clone(),
+                source: transaction.source,
+                revision: self.revision,
+                changed_entities: changed_entities.clone(),
+            });
+            while self.undo_stack.len() > MAX_UNDO_STEPS {
+                self.undo_stack.pop_front();
+            }
         }
         self.redo_stack.clear();
+        self.merge_series = merge_key.map(|key| MergeSeries { key, last_at: now });
         let event = ProjectEvent::TransactionApplied {
             revision: self.revision,
             label: transaction.label,
@@ -357,12 +424,19 @@ impl ProjectEngine {
         })
     }
 
+    /// Ends the active keyboard/inspector coalescing series without changing the project.
+    /// Used after independent pointer gestures so a later value edit starts a fresh undo step.
+    pub fn end_undo_coalescing_series(&mut self) {
+        self.merge_series = None;
+    }
+
     /// Undoes the top history entry as one atomic step.
     pub fn undo(&mut self) -> Result<ApplyOutcome, CoreError> {
         let Some(entry) = self.undo_stack.pop_back() else {
             return Err(CoreError::NothingToUndo);
         };
         let changed_entities = diff_entities(&self.project, &entry.snapshot);
+        self.merge_series = None;
         unretire_active(&mut self.retired, &entry.snapshot);
         let after_snapshot = std::mem::replace(&mut self.project, entry.snapshot);
         self.revision = self.revision.saturating_add(1);
@@ -400,6 +474,7 @@ impl ProjectEngine {
         }
         let changed_entities = diff_entities(&self.project, &entry.snapshot);
         update_retired(&mut self.retired, &self.project, &entry.snapshot);
+        self.merge_series = None;
         let before_snapshot = std::mem::replace(&mut self.project, entry.snapshot);
         self.revision = self.revision.saturating_add(1);
         let event = ProjectEvent::Redone {
@@ -528,6 +603,7 @@ impl ProjectEngine {
             "history jump must preserve the total undo/redo limit"
         );
 
+        self.merge_series = None;
         self.revision = self.revision.saturating_add(1);
         let event = ProjectEvent::HistoryJumped {
             revision: self.revision,
@@ -548,6 +624,7 @@ impl ProjectEngine {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.retired = RetiredIds::default();
+        self.merge_series = None;
         let event = ProjectEvent::ProjectLoaded {
             revision: self.revision,
         };
@@ -582,6 +659,200 @@ fn fresh_id<T: From<String>>(base: &str, taken: impl Fn(&T) -> bool) -> T {
         }
     }
     T::from(format!("{base}_overflow"))
+}
+
+fn derive_merge_key(
+    transaction: &Transaction,
+    before: &Project,
+    after: &Project,
+) -> Option<MergeKey> {
+    let [EditCommand::SetProperty { change }] = transaction.commands.as_slice() else {
+        return None;
+    };
+    let (entity, property, operation) = match change {
+        PropertyChange::TransformPosition { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "transform_position".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::TransformScale { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "transform_scale".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::TransformRotation { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "transform_rotation".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::TransformAnchor { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "transform_anchor".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::Opacity { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "opacity".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::VideoFade { clip_id, edge, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "video_fade".to_owned(),
+            match edge {
+                crate::command::TrimEdge::Start => MergeOperation::VideoFadeStart,
+                crate::command::TrimEdge::End => MergeOperation::VideoFadeEnd,
+            },
+        ),
+        PropertyChange::Crop { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "crop".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::LayerParam { clip_id, param, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            format!("layer_param:{param:?}"),
+            MergeOperation::Set,
+        ),
+        PropertyChange::LayerBorderColor { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "layer_border_color".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::EffectParam {
+            clip_id,
+            effect_id,
+            param,
+            ..
+        } => (
+            MergeEntity::Clip(clip_id.clone()),
+            format!("effect_param:{}:{param:?}", effect_id.as_str()),
+            MergeOperation::Set,
+        ),
+        PropertyChange::EffectColorParam {
+            clip_id,
+            effect_id,
+            param,
+            ..
+        } => (
+            MergeEntity::Clip(clip_id.clone()),
+            format!("effect_color_param:{}:{param:?}", effect_id.as_str()),
+            MergeOperation::Set,
+        ),
+        PropertyChange::EffectKeyColor {
+            clip_id, effect_id, ..
+        } => (
+            MergeEntity::Clip(clip_id.clone()),
+            format!("effect_key_color:{}", effect_id.as_str()),
+            MergeOperation::Set,
+        ),
+        PropertyChange::AudioVolume { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "audio_volume".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::AudioPan { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "audio_pan".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::AudioFade { clip_id, .. } => {
+            let before_fades = before
+                .find_clip(clip_id)
+                .map(|(_, _, clip)| (clip.audio.fade_in_us, clip.audio.fade_out_us));
+            let after_fades = after
+                .find_clip(clip_id)
+                .map(|(_, _, clip)| (clip.audio.fade_in_us, clip.audio.fade_out_us));
+            let operation = match (before_fades, after_fades) {
+                (Some((old_in, old_out)), Some((new_in, new_out))) => {
+                    match (old_in != new_in, old_out != new_out) {
+                        (true, false) => MergeOperation::AudioFadeIn,
+                        (false, true) => MergeOperation::AudioFadeOut,
+                        _ => MergeOperation::AudioFadeBoth,
+                    }
+                }
+                _ => MergeOperation::AudioFadeBoth,
+            };
+            (
+                MergeEntity::Clip(clip_id.clone()),
+                "audio_fade".to_owned(),
+                operation,
+            )
+        }
+        PropertyChange::AudioMicroFade { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "audio_micro_fade".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::TextClip { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            "text_clip".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::TrackGain { track_id, .. } => (
+            MergeEntity::Track(track_id.clone()),
+            "track_gain".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::TrackName { track_id, .. } => (
+            MergeEntity::Track(track_id.clone()),
+            "track_name".to_owned(),
+            MergeOperation::Set,
+        ),
+        PropertyChange::ProjectMetadata { .. } => (
+            MergeEntity::ProjectMetadata,
+            "project_metadata".to_owned(),
+            MergeOperation::Set,
+        ),
+        _ => return None,
+    };
+    Some(MergeKey {
+        source: transaction.source,
+        entity,
+        property,
+        operation,
+    })
+}
+
+fn merge_changed_entities(existing: &ChangedEntities, next: &ChangedEntities) -> ChangedEntities {
+    let union = |left: &[AssetId], right: &[AssetId]| {
+        left.iter()
+            .chain(right.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let union_track = |left: &[TrackId], right: &[TrackId]| {
+        left.iter()
+            .chain(right.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let union_clip = |left: &[ClipId], right: &[ClipId]| {
+        left.iter()
+            .chain(right.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let union_effect = |left: &[EffectId], right: &[EffectId]| {
+        left.iter()
+            .chain(right.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    ChangedEntities {
+        work_area_changed: existing.work_area_changed || next.work_area_changed,
+        assets: union(&existing.assets, &next.assets),
+        tracks: union_track(&existing.tracks, &next.tracks),
+        clips: union_clip(&existing.clips, &next.clips),
+        effects: union_effect(&existing.effects, &next.effects),
+    }
 }
 
 fn validate_transaction(transaction: &Transaction) -> Result<(), CoreError> {

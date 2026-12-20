@@ -1052,6 +1052,170 @@ pub(super) fn apply_reorder_effect(
     Ok(())
 }
 
+pub(super) fn apply_ripple_delete_gap(
+    project: &mut Project,
+    track_id: &TrackId,
+    start_us: TimeUs,
+    ripple_scope: crate::model::RippleScope,
+) -> Result<(), CoreError> {
+    use crate::model::RippleScope;
+    if start_us < 0 {
+        return Err(CoreError::validation(
+            "ripple delete gap start must be non-negative",
+        ));
+    }
+    let track_index = writable_track(project, track_id)?;
+    let track = project
+        .timeline
+        .tracks
+        .get(track_index)
+        .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
+    // Locate the first clip starting at or after the requested point. A clip that strictly
+    // contains `start_us` means the point is not inside a gap.
+    let next_index = track
+        .clips
+        .partition_point(|clip| clip.timeline_start < start_us);
+    if let Some(previous) = next_index.checked_sub(1).and_then(|i| track.clips.get(i))
+        && previous.timeline_end() > start_us
+    {
+        return Err(CoreError::validation(format!(
+            "ripple delete gap point {start_us} lies inside clip {}",
+            previous.id
+        )));
+    }
+    let next = track.clips.get(next_index).ok_or_else(|| {
+        CoreError::validation("ripple delete gap requires a following clip to close the gap")
+    })?;
+    let gap_start = if next_index > 0 {
+        track.clips[next_index - 1].timeline_end().max(0)
+    } else {
+        0
+    };
+    let gap_end = next.timeline_start;
+    if start_us < gap_start || start_us > gap_end || gap_end <= gap_start {
+        return Err(CoreError::validation(
+            "ripple delete gap requires a non-empty gap before a following clip",
+        ));
+    }
+    let gap_len = gap_end - gap_start;
+    let linked_groups: BTreeSet<crate::ids::LinkGroupId> =
+        if ripple_scope == RippleScope::LinkedTracks {
+            track
+                .clips
+                .iter()
+                .filter(|clip| clip.timeline_start >= gap_end)
+                .filter_map(|clip| clip.link_group.clone())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+    let mut affected: Vec<usize> = Vec::new();
+    for (index, candidate) in project.timeline.tracks.iter().enumerate() {
+        let is_target = index == track_index;
+        if candidate.locked {
+            continue;
+        }
+        let include = match ripple_scope {
+            RippleScope::TrackOnly => is_target,
+            RippleScope::AllUnlockedTracks => true,
+            RippleScope::LinkedTracks => {
+                is_target
+                    || candidate.clips.iter().any(|clip| {
+                        clip.timeline_start >= gap_end
+                            && clip
+                                .link_group
+                                .as_ref()
+                                .is_some_and(|group| linked_groups.contains(group))
+                    })
+            }
+        };
+        if include {
+            affected.push(index);
+        }
+    }
+    if !affected.contains(&track_index) {
+        return Err(CoreError::validation(format!("track {track_id} is locked")));
+    }
+    for index in &affected {
+        if *index == track_index {
+            continue;
+        }
+        let track = project
+            .timeline
+            .tracks
+            .get(*index)
+            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+        if ripple_scope == RippleScope::LinkedTracks {
+            // Linked mode shifts only linked participants and rejects a partial shift that
+            // would collide with an unshifted clip on the same track.
+            let mut shifted = Vec::new();
+            for (position, clip) in track.clips.iter().enumerate() {
+                if clip.timeline_start >= gap_end
+                    && clip
+                        .link_group
+                        .as_ref()
+                        .is_some_and(|group| linked_groups.contains(group))
+                {
+                    shifted.push(position);
+                }
+            }
+            if !shifted.is_empty() && shifted.windows(2).any(|pair| pair[1] != pair[0] + 1) {
+                return Err(CoreError::validation(
+                    "linked ripple delete gap would split a track segment",
+                ));
+            }
+            let first = shifted.first().copied().unwrap_or(track.clips.len());
+            let previous_end = first
+                .checked_sub(1)
+                .and_then(|i| track.clips.get(i))
+                .map_or(0, |clip| clip.timeline_end());
+            if let Some(clip) = track.clips.get(first)
+                && clip.timeline_start - gap_len < previous_end
+            {
+                return Err(CoreError::validation(
+                    "linked ripple delete gap would overlap an unlinked clip",
+                ));
+            }
+        }
+    }
+    for index in affected {
+        let track = project
+            .timeline
+            .tracks
+            .get(index)
+            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+        let shift = track
+            .clips
+            .iter()
+            .any(|clip| clip.timeline_start >= gap_end);
+        if !shift {
+            continue;
+        }
+        let track = project
+            .track_mut(index)
+            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+        for slot in &mut track.clips {
+            let should_shift = slot.timeline_start >= gap_end
+                && (index == track_index
+                    || ripple_scope != RippleScope::LinkedTracks
+                    || slot
+                        .link_group
+                        .as_ref()
+                        .is_some_and(|group| linked_groups.contains(group)));
+            if should_shift {
+                let clip = Arc::make_mut(slot);
+                clip.timeline_start = clip
+                    .timeline_start
+                    .checked_sub(gap_len)
+                    .ok_or_else(|| CoreError::validation("ripple shift underflows"))?;
+            }
+        }
+        repair_track_crossfades(project, index);
+        project.repair_track_transitions(index);
+    }
+    Ok(())
+}
+
 pub(super) fn apply_import_subtitles(
     project: &mut Project,
     track_id: &TrackId,

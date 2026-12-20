@@ -156,6 +156,17 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
         PropertyChange::Opacity { value, .. } => {
             clip.transform.opacity = Animated::Static(*value);
         }
+        PropertyChange::VideoFade {
+            edge, duration_us, ..
+        } => {
+            if *duration_us < 0 {
+                return Err(CoreError::validation("video fades must be non-negative"));
+            }
+            match edge {
+                crate::command::TrimEdge::Start => clip.video_fade_in_us = *duration_us,
+                crate::command::TrimEdge::End => clip.video_fade_out_us = *duration_us,
+            }
+        }
         PropertyChange::Crop { value, .. } => clip.crop = *value,
         PropertyChange::BlendMode { value, .. } => clip.transform.blend_mode = *value,
         PropertyChange::LayerParam { param, value, .. } => match param {

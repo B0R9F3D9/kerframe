@@ -1,6 +1,7 @@
 //! Two-layer timeline `Canvas`: cached static geometry and lightweight playhead overlay.
 
 mod handles;
+mod marquee;
 mod move_drag;
 
 use std::collections::BTreeSet;
@@ -70,6 +71,30 @@ pub trait TimelineMessage: Sized {
         None
     }
     fn select(_clip: Option<ClipId>) -> Option<Self> {
+        None
+    }
+
+    fn select_toggle(_clip: ClipId) -> Option<Self> {
+        None
+    }
+
+    fn select_range(_clip: ClipId) -> Option<Self> {
+        None
+    }
+
+    fn box_select(_clips: Vec<ClipId>, _additive: bool) -> Option<Self> {
+        None
+    }
+
+    fn empty_menu(_p: Point, _track: Option<TrackId>, _time: TimeUs) -> Option<Self> {
+        None
+    }
+
+    fn move_clips(
+        _snapshot_id: u64,
+        _revision: u64,
+        _commands: Vec<kerframe_core::EditCommand>,
+    ) -> Option<Self> {
         None
     }
 
@@ -259,6 +284,7 @@ impl TimelineView {
             end_us: self.end_us(),
             width,
             track_height,
+            track_heights: SessionTrackHeights::default(),
             ruler_height: RULER_HEIGHT,
         }
     }
@@ -270,6 +296,52 @@ pub enum TimelineError {
     InvalidViewport,
 }
 
+/// Session-only per-track base heights copied inline so viewport/geometry stay `Copy`.
+pub const MAX_SESSION_TRACK_HEIGHTS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SessionTrackHeights {
+    len: u8,
+    values: [f32; MAX_SESSION_TRACK_HEIGHTS],
+}
+
+impl Default for SessionTrackHeights {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            values: [0.0; MAX_SESSION_TRACK_HEIGHTS],
+        }
+    }
+}
+
+impl SessionTrackHeights {
+    #[must_use]
+    pub fn from_vec(heights: Vec<f32>, fallback: f32) -> Self {
+        let mut result = Self::default();
+        let mut len = 0usize;
+        for (index, height) in heights
+            .into_iter()
+            .take(MAX_SESSION_TRACK_HEIGHTS)
+            .enumerate()
+        {
+            result.values[index] = if height.is_finite() && height > 0.0 {
+                height
+            } else {
+                fallback
+            };
+            len = index + 1;
+        }
+        result.len = len as u8;
+        result
+    }
+
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<f32> {
+        let len = usize::from(self.len);
+        (index < len && index < MAX_SESSION_TRACK_HEIGHTS).then(|| self.values[index])
+    }
+}
+
 /// Horizontal time viewport in microseconds plus pixel geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimelineViewport {
@@ -277,6 +349,8 @@ pub struct TimelineViewport {
     pub end_us: TimeUs,
     pub width: f32,
     pub track_height: f32,
+    /// Optional per-track base heights in logical pixels; missing entries use `track_height`.
+    pub track_heights: SessionTrackHeights,
     pub ruler_height: f32,
 }
 
@@ -290,8 +364,17 @@ impl TimelineViewport {
             end_us,
             width,
             track_height: DEFAULT_TRACK_HEIGHT,
+            track_heights: SessionTrackHeights::default(),
             ruler_height: RULER_HEIGHT,
         })
+    }
+
+    /// Installs session-only per-track base heights (logical pixels). Non-finite/non-positive
+    /// entries fall back to the default track height.
+    #[must_use]
+    pub fn with_track_heights(mut self, heights: Vec<f32>) -> Self {
+        self.track_heights = SessionTrackHeights::from_vec(heights, self.track_height);
+        self
     }
 
     /// Removes the ruler inset for a scrollable tracks-only surface.
@@ -386,6 +469,7 @@ pub struct TrackLayout {
     pub scale: f32,
     pub ruler_height: f32,
     pub track_height: f32,
+    pub track_heights: SessionTrackHeights,
     pub clip_inset: f32,
 }
 
@@ -413,22 +497,64 @@ impl TrackLayout {
             scale,
             ruler_height: ruler_height * scale,
             track_height: base_track_height * scale,
+            track_heights: {
+                let mut scaled = SessionTrackHeights::default();
+                let mut len = 0usize;
+                for (index, slot) in scaled.values.iter_mut().enumerate() {
+                    let Some(height) = viewport.track_heights.get(index) else {
+                        break;
+                    };
+                    *slot = height * scale;
+                    len += 1;
+                }
+                scaled.len = len as u8;
+                scaled
+            },
             clip_inset: CLIP_VERTICAL_INSET * scale,
         }
     }
 
     #[must_use]
+    pub fn track_height_at(self, track_index: usize) -> f32 {
+        self.track_heights
+            .get(track_index)
+            .unwrap_or(self.track_height)
+    }
+
+    #[must_use]
     pub fn track_top(self, track_index: usize) -> f32 {
-        self.ruler_height + track_index as f32 * self.track_height
+        let mut top = self.ruler_height;
+        for index in 0..track_index {
+            top += self.track_height_at(index);
+        }
+        top
     }
 
     #[must_use]
     pub fn clip_vertical_range(self, track_index: usize) -> (f32, f32) {
         let top = self.track_top(track_index);
-        (
-            top + self.clip_inset,
-            top + self.track_height - self.clip_inset,
-        )
+        let height = self.track_height_at(track_index);
+        (top + self.clip_inset, top + height - self.clip_inset)
+    }
+
+    #[must_use]
+    pub fn track_index_at_y(self, y: f32) -> usize {
+        if y < self.ruler_height {
+            return 0;
+        }
+        let mut top = self.ruler_height;
+        let mut index = 0usize;
+        loop {
+            let height = self.track_height_at(index);
+            if y < top + height {
+                return index;
+            }
+            top += height;
+            index += 1;
+            if index > 100_000 {
+                return index;
+            }
+        }
     }
 
     #[must_use]
@@ -512,11 +638,10 @@ pub fn hit_test_timeline<'a>(
     if y < geometry.ruler_height {
         return TimelineHit::Ruler;
     }
-    let content_y = y - geometry.ruler_height;
     if !geometry.track_height.is_finite() || geometry.track_height <= 0.0 {
         return TimelineHit::Empty;
     }
-    let track_index = (content_y / geometry.track_height).floor() as usize;
+    let track_index = geometry.track_index_at_y(y);
     let Some(track) = project.timeline.tracks.get(track_index) else {
         return TimelineHit::Empty;
     };
@@ -1013,6 +1138,29 @@ impl<'a> TimelineProgram<'a> {
         }
         self.draw_volume_lines(&mut overlay, viewport, state);
         self.draw_handles(&mut overlay, viewport, state);
+        if let Some(marquee) = state.marquee
+            && marquee.exceeded_threshold(self.tokens.ui_scale)
+        {
+            let (x0, y0, x1, y1) = marquee.rect_bounds();
+            let rect_x = x0.clamp(0.0, bounds.width);
+            let rect_y = y0.clamp(0.0, bounds.height);
+            let rect_w = x1.clamp(0.0, bounds.width) - rect_x;
+            let rect_h = y1.clamp(0.0, bounds.height) - rect_y;
+            if rect_w > 0.0 && rect_h > 0.0 {
+                overlay.fill_rectangle(
+                    Point::new(rect_x, rect_y),
+                    Size::new(rect_w, rect_h),
+                    self.tokens.nle.selection_ring.to_iced().scale_alpha(0.12),
+                );
+                overlay.stroke_rectangle(
+                    Point::new(rect_x, rect_y),
+                    Size::new(rect_w, rect_h),
+                    canvas::Stroke::default()
+                        .with_color(self.tokens.nle.selection_ring.to_iced())
+                        .with_width(self.tokens.metrics.border_width),
+                );
+            }
+        }
         let playhead_x = viewport.time_to_x((self.playhead)());
         if (0.0..=bounds.width).contains(&playhead_x) {
             overlay.fill_rectangle(
@@ -1177,7 +1325,7 @@ impl<'a> TimelineProgram<'a> {
             if y >= size.height {
                 break;
             }
-            let height = geometry.track_height;
+            let height = geometry.track_height_at(track_index);
             frame.fill_rectangle(
                 Point::new(0.0, y),
                 Size::new(size.width, 1.0),
@@ -1286,6 +1434,9 @@ pub struct TimelineState {
     scroll_offset: Vector,
     handle: Option<handles::Drag>,
     alt: bool,
+    ctrl: bool,
+    shift: bool,
+    marquee: Option<marquee::MarqueeDrag>,
     last_playhead_us: Option<TimeUs>,
     last_bounds: Option<(u32, u32)>,
     scrubbing: bool,
@@ -1469,9 +1620,14 @@ fn handle_move_press<Message: TimelineMessage>(
             });
             canvas::Action::capture()
         }
-        TimelineHit::Empty => Message::select(None).map_or_else(canvas::Action::capture, |m| {
-            canvas::Action::publish(m).and_capture()
-        }),
+        TimelineHit::Empty => {
+            state.marquee = Some(marquee::MarqueeDrag {
+                origin: Point::new(rel_x, rel_y),
+                current: Point::new(rel_x, rel_y),
+                additive: false,
+            });
+            canvas::Action::request_redraw().and_capture()
+        }
         TimelineHit::LockedTrack { .. } | TimelineHit::Outside => canvas::Action::capture(),
     }
 }
@@ -1556,6 +1712,10 @@ fn process_pending_cursor(
     }
     if state.clip_drag.is_some() {
         update_clip_drag_cursor(program, state, position, bounds);
+        return;
+    }
+    if let Some(marquee) = state.marquee.as_mut() {
+        marquee.current = Point::new(position.x - bounds.x, position.y - bounds.y);
         return;
     }
     if state.scrubbing {
@@ -1670,6 +1830,60 @@ fn finish_clip_drag_release<Message: TimelineMessage>(
                 canvas::Action::publish(m).and_capture()
             });
     }
+    if program.selected.contains(&drag.clip_id) && program.selected.len() > 1 {
+        let project = program.snapshot.project();
+        let Some(target_index) = candidate.target_track_index else {
+            cancel_move_drag(program, &drag, true);
+            return canvas::Action::request_redraw().and_capture();
+        };
+        let offset = target_index as i64 - drag.source_track_index as i64;
+        let delta = candidate.timeline_start - drag.source_start;
+        let mut commands = Vec::with_capacity(program.selected.len());
+        let mut valid = true;
+        for id in &program.selected {
+            let Some((source_track, _, clip)) = project.find_clip(id) else {
+                valid = false;
+                break;
+            };
+            let Some(source_index) = project
+                .timeline
+                .tracks
+                .iter()
+                .position(|track| track.id == source_track.id)
+            else {
+                valid = false;
+                break;
+            };
+            let Ok(target_index) = usize::try_from(source_index as i64 + offset) else {
+                valid = false;
+                break;
+            };
+            let Some(target_track) = project.timeline.tracks.get(target_index) else {
+                valid = false;
+                break;
+            };
+            let Some(new_start) = clip.timeline_start.checked_add(delta) else {
+                valid = false;
+                break;
+            };
+            commands.push(kerframe_core::EditCommand::MoveClip {
+                clip_id: id.clone(),
+                target_track_id: target_track.id.clone(),
+                timeline_start: new_start,
+            });
+        }
+        if !valid || commands.is_empty() {
+            cancel_move_drag(program, &drag, true);
+            return canvas::Action::request_redraw().and_capture();
+        }
+        let Some(message) = Message::move_clips(drag.base_identity, drag.base_revision, commands)
+        else {
+            cancel_move_drag(program, &drag, true);
+            return canvas::Action::capture();
+        };
+        cancel_move_drag(program, &drag, false);
+        return canvas::Action::publish(message).and_capture();
+    }
     let Some(message) = Message::move_clip(
         drag.base_identity,
         drag.clip_id.clone(),
@@ -1695,27 +1909,47 @@ fn handle_mouse<Message: TimelineMessage>(
             let p = cursor.position_over(bounds)?;
             let v = program.viewport_for_bounds(bounds);
             let project = program.snapshot.project();
+            let rel_x = p.x - bounds.x;
+            let rel_y = p.y - bounds.y;
             let hit = hit_test_timeline(
                 project,
                 v,
                 program.tokens.ui_scale,
-                p.x - bounds.x,
-                p.y - bounds.y,
+                rel_x,
+                rel_y,
                 bounds.height,
                 &BTreeSet::new(),
             );
-            let clip = if let TimelineHit::Clip { clip, .. } = hit {
-                Some(clip.id.clone())
-            } else {
-                None
-            };
-            let time = nearest_frame_boundary_us(project.canvas.fps, v.x_to_time(p.x - bounds.x));
-            Message::menu(p - state.scroll_offset, clip, time)
+            let time = nearest_frame_boundary_us(project.canvas.fps, v.x_to_time(rel_x));
+            if let TimelineHit::Clip { clip, .. } = hit {
+                return Message::menu(p - state.scroll_offset, Some(clip.id.clone()), time)
+                    .map(|m| canvas::Action::publish(m).and_capture());
+            }
+            let geometry = TimelineGeometry::new(v, program.tokens.ui_scale);
+            let track = (rel_y >= geometry.ruler_height && rel_x >= 0.0 && rel_x < v.width)
+                .then(|| {
+                    project
+                        .timeline
+                        .tracks
+                        .get(geometry.track_index_at_y(rel_y))
+                        .map(|track| track.id.clone())
+                })
+                .flatten();
+            if track.is_some()
+                && let Some(message) = Message::empty_menu(p - state.scroll_offset, track, time)
+            {
+                return Some(canvas::Action::publish(message).and_capture());
+            }
+            Message::menu(p - state.scroll_offset, None, time)
                 .map(|m| canvas::Action::publish(m).and_capture())
         }
 
         iced::mouse::Event::CursorLeft => {
-            if state.handle.is_some() || state.clip_drag.is_some() || state.scrubbing {
+            if state.handle.is_some()
+                || state.clip_drag.is_some()
+                || state.scrubbing
+                || state.marquee.is_some()
+            {
                 // Active gestures keep owning the pointer; pending coordinates are clamped
                 // to the canvas bounds on the next redraw instead of cancelling the gesture.
                 return Some(canvas::Action::request_redraw());
@@ -1732,6 +1966,37 @@ fn handle_mouse<Message: TimelineMessage>(
             let rel_y = position.y - bounds.y;
             let viewport = program.viewport_for_bounds(bounds);
             let p = Point::new(rel_x, rel_y);
+            if !state.alt && (state.ctrl || state.shift) && program.tool != TimelineTool::Razor {
+                let project = program.snapshot.project();
+                let hit = hit_test_timeline(
+                    project,
+                    viewport,
+                    program.tokens.ui_scale,
+                    rel_x,
+                    rel_y,
+                    bounds.height,
+                    &BTreeSet::new(),
+                );
+                if let TimelineHit::Clip { clip, .. } = hit {
+                    let message = if state.ctrl {
+                        Message::select_toggle(clip.id.clone())
+                    } else {
+                        Message::select_range(clip.id.clone())
+                    };
+                    return message.map_or_else(
+                        || Some(canvas::Action::capture()),
+                        |m| Some(canvas::Action::publish(m).and_capture()),
+                    );
+                }
+                if matches!(hit, TimelineHit::Empty) {
+                    state.marquee = Some(marquee::MarqueeDrag {
+                        origin: p,
+                        current: p,
+                        additive: true,
+                    });
+                    return Some(canvas::Action::request_redraw().and_capture());
+                }
+            }
             if let Some(h) = program.handle_at(bounds, p)
                 && let Some(d) = program.begin_handle(h, p)
             {
@@ -1776,7 +2041,16 @@ fn handle_mouse<Message: TimelineMessage>(
                                 canvas::Action::publish(message).and_capture()
                             }),
                         TimelineHit::Empty => {
-                            begin_scrub(program, state, bounds, viewport, rel_x, position)
+                            if state.ctrl || state.shift {
+                                state.marquee = Some(marquee::MarqueeDrag {
+                                    origin: p,
+                                    current: p,
+                                    additive: true,
+                                });
+                                canvas::Action::request_redraw().and_capture()
+                            } else {
+                                begin_scrub(program, state, bounds, viewport, rel_x, position)
+                            }
                         }
                         TimelineHit::LockedTrack { .. } | TimelineHit::Outside => {
                             canvas::Action::capture()
@@ -1792,7 +2066,11 @@ fn handle_mouse<Message: TimelineMessage>(
             })
         }
         iced::mouse::Event::CursorMoved { position } => {
-            if state.handle.is_some() || state.clip_drag.is_some() || state.scrubbing {
+            if state.handle.is_some()
+                || state.clip_drag.is_some()
+                || state.scrubbing
+                || state.marquee.is_some()
+            {
                 // Prefer the content-space cursor supplied by a parent scrollable; fall back to
                 // the raw event position for direct canvas usage.
                 let position = cursor.position().unwrap_or(*position + state.scroll_offset);
@@ -1831,6 +2109,37 @@ fn handle_mouse<Message: TimelineMessage>(
                 return Some(
                     finish_clip_drag_release(program, state, cursor, bounds).and_capture(),
                 );
+            }
+            if let Some(marquee) = state.marquee.take() {
+                state.pending_cursor = None;
+                let current = cursor
+                    .position()
+                    .map(|position| {
+                        let clamped = clamp_point_to_bounds(position, bounds);
+                        Point::new(clamped.x - bounds.x, clamped.y - bounds.y)
+                    })
+                    .unwrap_or(marquee.current);
+                let mut marquee = marquee;
+                marquee.current = current;
+                let drag = marquee.exceeded_threshold(program.tokens.ui_scale);
+                if drag {
+                    let viewport = program.viewport_for_bounds(bounds);
+                    let ids = marquee::clips_in_marquee(
+                        program.snapshot.project(),
+                        viewport,
+                        program.tokens.ui_scale,
+                        marquee.origin,
+                        marquee.current,
+                    );
+                    if let Some(message) = Message::box_select(ids, marquee.additive) {
+                        return Some(canvas::Action::publish(message).and_capture());
+                    }
+                } else if !marquee.additive
+                    && let Some(message) = Message::select(None)
+                {
+                    return Some(canvas::Action::publish(message).and_capture());
+                }
+                return Some(canvas::Action::request_redraw().and_capture());
             }
             if state.scrubbing {
                 state.scrubbing = false;
@@ -1960,9 +2269,13 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
     ) -> Option<canvas::Action<Message>> {
         if let canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m)) = event {
             state.alt = m.alt();
+            state.ctrl = m.control() || m.command();
+            state.shift = m.shift();
         }
         if matches!(event, canvas::Event::Window(iced::window::Event::Unfocused)) {
             state.alt = false;
+            state.ctrl = false;
+            state.shift = false;
         }
         if (state.handle.as_ref().is_some_and(|d| {
             self.preview_controller
@@ -2013,6 +2326,15 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
                 canvas::Action::capture()
             });
         }
+        if let canvas::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            ..
+        }) = event
+            && state.marquee.take().is_some()
+        {
+            state.pending_cursor = None;
+            return Some(canvas::Action::request_redraw().and_capture());
+        }
         if let canvas::Event::Window(iced::window::Event::Unfocused) = event {
             state.pending_cursor = None;
             if let Some(drag) = state.clip_drag.take() {
@@ -2029,6 +2351,10 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
                 {
                     controller.scrub_cancel(token);
                 }
+                return Some(canvas::Action::request_redraw());
+            }
+            if state.marquee.take().is_some() {
+                state.pending_cursor = None;
                 return Some(canvas::Action::request_redraw());
             }
         }
@@ -2234,7 +2560,10 @@ impl<'a, Message: TimelineMessage> TimelineWidget<'a, Message> {
         let cursor_in_clip = cursor
             .position()
             .is_some_and(|position| clip.contains(position));
-        let active_gesture = state.handle.is_some() || state.clip_drag.is_some() || state.scrubbing;
+        let active_gesture = state.handle.is_some()
+            || state.clip_drag.is_some()
+            || state.scrubbing
+            || state.marquee.is_some();
         let blocked = match event {
             iced::Event::Mouse(
                 iced::mouse::Event::ButtonPressed(_) | iced::mouse::Event::WheelScrolled { .. },

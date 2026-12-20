@@ -2,10 +2,19 @@ use super::*;
 use kerframe_core::{Animated, EditCommand as Cmd, PropertyChange, TrimEdge};
 use kerframe_render::PreviewOverride;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FadeKind {
+    VideoIn,
+    VideoOut,
+    AudioIn,
+    AudioOut,
+}
+
 pub(super) enum Handle {
     Range(bool),
     Trim(ClipId, TrimEdge),
     Volume(ClipId, f32, f32),
+    Fade(ClipId, FadeKind),
 }
 
 pub(super) struct Drag {
@@ -85,6 +94,29 @@ impl TimelineProgram<'_> {
         if p.x < a || p.x > b {
             return None;
         }
+        let (clip_top, _) = g.clip_vertical_range(i);
+        let fade_size = 9. * g.scale;
+        let fade_top = clip_top + 1. * g.scale;
+        if p.y >= fade_top
+            && p.y <= fade_top + fade_size
+            && ((p.x - a).abs() <= fade_size || (p.x - b).abs() <= fade_size)
+        {
+            let audio = t.kind == TrackKind::Audio;
+            return Some(Handle::Fade(
+                c.id.clone(),
+                if (p.x - a).abs() <= fade_size {
+                    if audio {
+                        FadeKind::AudioIn
+                    } else {
+                        FadeKind::VideoIn
+                    }
+                } else if audio {
+                    FadeKind::AudioOut
+                } else {
+                    FadeKind::VideoOut
+                },
+            ));
+        }
         let edge = r.min((b - a) * 0.25);
         if p.x - a <= edge || b - p.x <= edge {
             return Some(Handle::Trim(
@@ -111,6 +143,7 @@ impl TimelineProgram<'_> {
             Handle::Range(_) => InteractiveEditKind::WorkAreaDrag,
             Handle::Trim(..) => InteractiveEditKind::TrimClip,
             Handle::Volume(..) => InteractiveEditKind::VolumeDrag,
+            Handle::Fade(..) => InteractiveEditKind::FadeDrag,
         };
         let token = self.preview_controller.as_ref()?.begin_interactive_edit(
             kind,
@@ -212,10 +245,145 @@ impl TimelineProgram<'_> {
                         })
                     })
                 }
+                Handle::Fade(id, kind) => {
+                    let pointer_time = v.x_to_time(p.x);
+                    project.find_clip(id).and_then(|(_, _, c)| {
+                        let max_duration = c.duration.max(0);
+                        let duration = match kind {
+                            FadeKind::VideoIn | FadeKind::AudioIn => {
+                                (pointer_time - c.timeline_start).clamp(0, max_duration)
+                            }
+                            FadeKind::VideoOut | FadeKind::AudioOut => {
+                                (c.timeline_end() - pointer_time).clamp(0, max_duration)
+                            }
+                        };
+                        match kind {
+                            FadeKind::VideoIn => {
+                                (duration != c.video_fade_in_us).then_some(Cmd::SetProperty {
+                                    change: PropertyChange::VideoFade {
+                                        clip_id: id.clone(),
+                                        edge: TrimEdge::Start,
+                                        duration_us: duration,
+                                    },
+                                })
+                            }
+                            FadeKind::VideoOut => {
+                                (duration != c.video_fade_out_us).then_some(Cmd::SetProperty {
+                                    change: PropertyChange::VideoFade {
+                                        clip_id: id.clone(),
+                                        edge: TrimEdge::End,
+                                        duration_us: duration,
+                                    },
+                                })
+                            }
+                            FadeKind::AudioIn => {
+                                (duration != c.audio.fade_in_us).then_some(Cmd::SetProperty {
+                                    change: PropertyChange::AudioFade {
+                                        clip_id: id.clone(),
+                                        fade_in_us: duration,
+                                        fade_out_us: c.audio.fade_out_us,
+                                    },
+                                })
+                            }
+                            FadeKind::AudioOut => {
+                                (duration != c.audio.fade_out_us).then_some(Cmd::SetProperty {
+                                    change: PropertyChange::AudioFade {
+                                        clip_id: id.clone(),
+                                        fade_in_us: c.audio.fade_in_us,
+                                        fade_out_us: duration,
+                                    },
+                                })
+                            }
+                        }
+                    })
+                }
             };
         }
         if matches!(d.handle, Handle::Trim(..)) {
             controller.move_preview(d.token, preview);
+        }
+    }
+
+    fn draw_fade_handles(
+        &self,
+        frame: &mut canvas::Frame,
+        v: TimelineViewport,
+        state: &TimelineState,
+    ) {
+        if self.mode == TimelineMode::RulerOnly {
+            return;
+        }
+        let project = self.snapshot.project();
+        let g = TrackLayout::new(v, self.tokens.ui_scale);
+        let n = &self.tokens.nle;
+        let scale = g.scale;
+        let size = 5. * scale;
+        for (track_index, track) in project.timeline.tracks.iter().enumerate() {
+            let (clip_top, clip_bottom) = g.clip_vertical_range(track_index);
+            if clip_bottom <= 0.0 || clip_top >= frame.height() {
+                continue;
+            }
+            let top = clip_top + 1. * scale;
+            for clip in visible_clips(track, v.start_us, v.end_us) {
+                let a = v.time_to_x(clip.timeline_start);
+                let b = v.time_to_x(clip.timeline_end());
+                if b < 0.0 || a > frame.width() {
+                    continue;
+                }
+                let color = if self.selected.contains(&clip.id)
+                    || state
+                        .handle
+                        .as_ref()
+                        .is_some_and(|d| matches!(&d.handle, Handle::Fade(id, _) if id == &clip.id))
+                {
+                    n.keyframe_diamond.to_iced()
+                } else {
+                    n.selection_ring.to_iced().scale_alpha(0.55)
+                };
+                if a >= 0.0 {
+                    frame.fill_rectangle(Point::new(a, top), Size::new(size, size), color);
+                }
+                if b <= frame.width() {
+                    frame.fill_rectangle(Point::new(b - size, top), Size::new(size, size), color);
+                }
+            }
+        }
+        if let Some(drag) = state.handle.as_ref() {
+            let label = match (&drag.handle, drag.command.as_ref()) {
+                (
+                    Handle::Fade(_, FadeKind::AudioOut),
+                    Some(Cmd::SetProperty {
+                        change: PropertyChange::AudioFade { fade_out_us, .. },
+                    }),
+                ) => Some(format!("fade {:.0} ms", *fade_out_us as f64 / 1000.0)),
+                (
+                    _,
+                    Some(Cmd::SetProperty {
+                        change: PropertyChange::VideoFade { duration_us, .. },
+                    }),
+                ) => Some(format!("fade {:.0} ms", *duration_us as f64 / 1000.0)),
+                (
+                    _,
+                    Some(Cmd::SetProperty {
+                        change: PropertyChange::AudioFade { fade_in_us, .. },
+                    }),
+                ) => Some(format!("fade {:.0} ms", *fade_in_us as f64 / 1000.0)),
+                _ => None,
+            };
+            if let Some(text_value) = label {
+                let box_size = Size::new(92. * scale, 18. * scale);
+                let x = (drag.point.x + 6. * scale)
+                    .clamp(0.0, (frame.width() - box_size.width).max(0.0));
+                let y = (drag.point.y - box_size.height - 4. * scale)
+                    .clamp(0.0, (frame.height() - box_size.height).max(0.0));
+                frame.fill_rectangle(Point::new(x, y), box_size, n.badge_bg.to_iced());
+                let mut label = canvas::Text::from(text_value);
+                label.position = Point::new(x + 4. * scale, y + 2. * scale);
+                label.size = (11. * scale).into();
+                label.font = fonts::GEIST_MONO;
+                label.color = n.keyframe_diamond.to_iced();
+                frame.fill_text(label);
+            }
         }
     }
 
@@ -228,6 +396,7 @@ impl TimelineProgram<'_> {
         let g = TrackLayout::new(v, self.tokens.ui_scale);
         let n = &self.tokens.nle;
         let command = state.handle.as_ref().and_then(|d| d.command.as_ref());
+        self.draw_fade_handles(frame, v, state);
         let range = match command {
             Some(Cmd::SetWorkArea { range }) => *range,
             _ => self.snapshot.project().timeline.work_area,

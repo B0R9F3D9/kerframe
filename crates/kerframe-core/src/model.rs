@@ -1359,6 +1359,10 @@ pub struct Clip {
     #[serde(default)]
     pub crop: Crop,
     #[serde(default)]
+    pub video_fade_in_us: TimeUs,
+    #[serde(default)]
+    pub video_fade_out_us: TimeUs,
+    #[serde(default)]
     pub layer_params: LayerParams,
     #[serde(default)]
     pub effects: Vec<Effect>,
@@ -1395,6 +1399,8 @@ impl Clip {
             enabled: true,
             transform: Transform::default(),
             crop: Crop::default(),
+            video_fade_in_us: 0,
+            video_fade_out_us: 0,
             layer_params: LayerParams::default(),
             effects: Vec::new(),
             mask: None,
@@ -2234,6 +2240,12 @@ impl Project {
         }
         clip.transform.validate(clip.duration)?;
         clip.crop.validate()?;
+        if clip.video_fade_in_us < 0 || clip.video_fade_out_us < 0 {
+            return Err(CoreError::validation(format!(
+                "clip {} video fades must be non-negative",
+                clip.id
+            )));
+        }
         clip.layer_params.validate(clip.duration)?;
         clip.mask
             .as_ref()

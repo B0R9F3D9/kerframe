@@ -28,6 +28,7 @@ pub enum InteractiveEditKind {
     VolumeDrag,
     WorkAreaDrag,
     TrackGainDrag,
+    FadeDrag,
     Scrub,
 }
 

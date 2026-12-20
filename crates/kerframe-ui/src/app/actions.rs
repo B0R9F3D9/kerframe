@@ -7,6 +7,8 @@ pub enum Action {
     Copy,
     Cut,
     Paste,
+    CopyAttributes,
+    PasteAttributes,
     Delete,
     Toggle,
     Forward,
@@ -81,6 +83,15 @@ impl App {
                 self.rename_focus = None;
                 self.export = None;
                 self.menu = None;
+                self.gap_menu = None;
+                return;
+            }
+            Action::CopyAttributes => {
+                self.copy_clip_attributes();
+                return;
+            }
+            Action::PasteAttributes => {
+                self.paste_clip_attributes();
                 return;
             }
             Action::Export => {

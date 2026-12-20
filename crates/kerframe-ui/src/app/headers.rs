@@ -435,6 +435,126 @@ impl canvas::Program<Message> for GainSliderProgram {
     }
 }
 
+struct HeightHandleProgram {
+    track_id: TrackId,
+    height: f32,
+    tokens: ThemeTokens,
+}
+
+#[derive(Default)]
+struct HeightHandleState {
+    drag: Option<(f32, f32)>,
+    preview: Option<f32>,
+    hovered: bool,
+}
+
+impl canvas::Program<Message> for HeightHandleProgram {
+    type State = HeightHandleState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let scale = if self.tokens.ui_scale > 0.0 {
+            self.tokens.ui_scale
+        } else {
+            1.0
+        };
+        match event {
+            canvas::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some((start_y, start_height)) = state.drag {
+                    let next = (start_height + (position.y - start_y) / scale).clamp(36.0, 180.0);
+                    state.preview = Some(next);
+                    return Some(canvas::Action::request_redraw().and_capture());
+                }
+                let hovered = cursor.is_over(bounds);
+                if hovered != state.hovered {
+                    state.hovered = hovered;
+                    return Some(canvas::Action::request_redraw());
+                }
+                None
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let position = cursor.position()?;
+                state.drag = Some((position.y, self.height));
+                state.preview = Some(self.height);
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let (start_y, start_height) = state.drag.take()?;
+                let position = cursor
+                    .position()
+                    .or_else(|| state.preview.map(|_| Point::new(0.0, start_y)))?;
+                let final_height =
+                    (start_height + (position.y - start_y) / scale).clamp(36.0, 180.0);
+                state.preview = None;
+                if (final_height - self.height).abs() > 0.5 {
+                    return Some(
+                        canvas::Action::publish(Message::SetTrackHeight {
+                            track_id: self.track_id.clone(),
+                            height: final_height,
+                        })
+                        .and_capture(),
+                    );
+                }
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            canvas::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            })
+            | canvas::Event::Window(iced::window::Event::Unfocused)
+                if state.drag.is_some() =>
+            {
+                state.drag = None;
+                state.preview = None;
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        _bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.drag.is_some() {
+            mouse::Interaction::Grabbing
+        } else if state.hovered || cursor.is_over(_bounds) {
+            mouse::Interaction::ResizingVertically
+        } else {
+            mouse::Interaction::None
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let active = state.drag.is_some() || state.hovered;
+        frame.fill_rectangle(
+            Point::ORIGIN,
+            bounds.size(),
+            if active {
+                self.tokens.ui.accent.to_iced().scale_alpha(0.65)
+            } else {
+                self.tokens.ui.border_subtle.to_iced()
+            },
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
 impl App {
     pub(super) fn compact_button<'a>(
         &'a self,
@@ -488,7 +608,8 @@ impl App {
 
     pub(super) fn headers(&self) -> Element<'_, Message> {
         let layout = crate::timeline::TrackLayout::new(
-            self.timeline_view.viewport(1.0).without_ruler(),
+            self.with_track_heights(self.timeline_view.viewport(1.0))
+                .without_ruler(),
             self.tokens.ui_scale,
         );
         let s = layout.scale;
@@ -641,14 +762,29 @@ impl App {
                     }),
                 ));
             }
+            let row_height = layout.track_height_at(track_index);
+            let handle_height = 4. * s;
+            let header_height = (row_height - handle_height).max(0.0);
             let header = container(column![title, buttons].spacing(4. * s))
                 .padding([0., 5. * s])
                 .width(Fill)
-                .center_y(layout.track_height);
+                .height(Length::Fixed(header_height))
+                .center_y(Length::Fixed(header_height));
+            let handle: Element<'_, Message> = canvas(HeightHandleProgram {
+                track_id: t.id.clone(),
+                height: self.track_height(&t.id),
+                tokens: self.tokens.clone(),
+            })
+            .width(Fill)
+            .height(Length::Fixed(handle_height))
+            .into();
+            let row_content = column![header, handle]
+                .width(Fill)
+                .height(Length::Fixed(row_height));
             let menu_id = t.id.clone();
             rows = rows.push(menu::right_click_area(
                 layout.track_top(track_index),
-                header,
+                row_content,
                 move |point| Message::Menu(point, None, Some(menu_id.clone()), 0),
             ));
         }
@@ -667,6 +803,67 @@ impl App {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn track_height_handle_drags_locally_and_commits_once_on_release() {
+        let tokens = ThemeRegistry::builtin()
+            .resolve(DEFAULT_THEME_ID, &ThemeOverrides::default())
+            .expect("theme");
+        let program = HeightHandleProgram {
+            track_id: TrackId::from("t1"),
+            height: 56.0,
+            tokens,
+        };
+        let mut state = HeightHandleState::default();
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 100.0,
+            width: 200.0,
+            height: 4.0,
+        };
+        let press = canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let action = <HeightHandleProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &press,
+            bounds,
+            mouse::Cursor::Available(Point::new(20.0, 102.0)),
+        )
+        .expect("press captured");
+        let (message, _, _) = action.into_inner();
+        assert!(message.is_none());
+        let move_event = canvas::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(20.0, 132.0),
+        });
+        let action = <HeightHandleProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &move_event,
+            bounds,
+            mouse::Cursor::Available(Point::new(20.0, 132.0)),
+        )
+        .expect("move captured");
+        let (message, _, _) = action.into_inner();
+        assert!(message.is_none(), "drag motion must stay local");
+        assert_eq!(state.preview, Some(86.0));
+        let release = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let action = <HeightHandleProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &release,
+            bounds,
+            mouse::Cursor::Available(Point::new(20.0, 132.0)),
+        )
+        .expect("release captured");
+        let (message, _, _) = action.into_inner();
+        let Some(Message::SetTrackHeight { track_id, height }) = message else {
+            panic!("expected SetTrackHeight, got {message:?}");
+        };
+        assert_eq!(track_id, TrackId::from("t1"));
+        assert!((height - 86.0).abs() < 0.01);
+        assert!(state.drag.is_none());
+        assert!(state.preview.is_none());
+    }
 
     #[test]
     fn gain_label_rounds_signed_zero_to_zero_db() {
