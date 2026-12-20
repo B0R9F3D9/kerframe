@@ -12,7 +12,7 @@ use kerframe_core::PropertyChange as P;
 struct RightClickArea<'a> {
     track_top: f32,
     content: Element<'a, Message>,
-    on_right_press: Box<dyn Fn(Point) -> Message + 'a>,
+    on_right_press: Option<Box<dyn Fn(Point) -> Message + 'a>>,
 }
 
 impl<'a> RightClickArea<'a> {
@@ -24,7 +24,7 @@ impl<'a> RightClickArea<'a> {
         Self {
             track_top,
             content: content.into(),
-            on_right_press: Box::new(on_right_press),
+            on_right_press: Some(Box::new(on_right_press)),
         }
     }
 }
@@ -111,7 +111,10 @@ impl<'a> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a> {
             }
             let origin = layout.bounds().y - self.track_top;
             let scroll_y = (viewport.y - origin).max(0.);
-            shell.publish((self.on_right_press)(position - Vector::new(0., scroll_y)));
+            let Some(handler) = &self.on_right_press else {
+                return;
+            };
+            shell.publish(handler(position - Vector::new(0., scroll_y)));
             shell.capture_event();
         }
     }
@@ -124,13 +127,18 @@ impl<'a> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a> {
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        self.content.as_widget().mouse_interaction(
+        let interaction = self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout,
             cursor,
             viewport,
             renderer,
-        )
+        );
+        if interaction == mouse::Interaction::Pointer {
+            mouse::Interaction::None
+        } else {
+            interaction
+        }
     }
 
     fn draw(
@@ -180,12 +188,260 @@ pub(super) fn right_click_area<'a>(
     Element::new(RightClickArea::new(track_top, content, on_right_press))
 }
 
+pub(super) fn arrows(content: Element<'_, Message>) -> Element<'_, Message> {
+    Element::new(RightClickArea {
+        track_top: 0.,
+        content,
+        on_right_press: None,
+    })
+}
+
+const MENU_CONTAINER_PAD_X: f32 = 8.0;
+const MENU_ITEM_PAD_X: f32 = 16.0;
+const MENU_CHECK_GUTTER: f32 = 16.0;
+const MENU_SHORTCUT_GAP: f32 = 24.0;
+const MENU_MIN_WIDTH: f32 = 152.0;
+const MENU_MAX_WIDTH: f32 = 260.0;
+
+/// Computes the compact width of one dropdown/context menu from its actual labels,
+/// shortcut hints and checkmark gutter instead of using one fixed wide constant.
+pub(super) struct MenuWidth {
+    scale: f32,
+    max_label: f32,
+    max_hint: f32,
+    has_shortcuts: bool,
+    has_checkable: bool,
+}
+
+impl MenuWidth {
+    pub(super) fn new(scale: f32) -> Self {
+        Self {
+            scale: if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            },
+            max_label: 0.0,
+            max_hint: 0.0,
+            has_shortcuts: false,
+            has_checkable: false,
+        }
+    }
+
+    pub(super) fn add(&mut self, label: &str, hint: Option<&str>, checkable: bool) {
+        let label_width =
+            elided::measure_text(label, style::FONT_CONTROL * self.scale, fonts::GEIST);
+        self.max_label = self.max_label.max(label_width);
+        if let Some(hint) = hint.filter(|hint| !hint.is_empty()) {
+            let hint_width =
+                elided::measure_text(hint, style::FONT_HUD * self.scale, fonts::GEIST_MONO);
+            self.max_hint = self.max_hint.max(hint_width);
+            self.has_shortcuts = true;
+        }
+        self.has_checkable |= checkable;
+    }
+
+    pub(super) fn width(&self) -> f32 {
+        let mut width = (MENU_CONTAINER_PAD_X + MENU_ITEM_PAD_X) * self.scale + self.max_label;
+        if self.has_checkable {
+            width += MENU_CHECK_GUTTER * self.scale;
+        }
+        if self.has_shortcuts {
+            width += MENU_SHORTCUT_GAP * self.scale + self.max_hint;
+        }
+        width.clamp(MENU_MIN_WIDTH * self.scale, MENU_MAX_WIDTH * self.scale)
+    }
+}
+
 impl App {
+    pub(super) fn menu_style(&self) -> container::Style {
+        container::Style {
+            background: Some(self.tokens.ui.context_menu_bg.to_iced().into()),
+            shadow: iced::Shadow {
+                color: self.tokens.ui.bg_base.to_iced().scale_alpha(0.5),
+                offset: Vector::new(0., 6.),
+                blur_radius: 16.,
+            },
+            ..style::modal_card(&self.tokens)
+        }
+    }
+    pub(super) fn menu_entry(&self, label: &'static str, msg: Message) -> Element<'_, Message> {
+        self.menu_entry_owned(label.to_owned(), msg)
+    }
+    pub(super) fn menu_entry_owned(&self, label: String, msg: Message) -> Element<'_, Message> {
+        self.menu_entry_stated(label, msg, None, None)
+    }
+
+    pub(super) fn menu_hint(label: &str, hint_override: Option<&str>) -> String {
+        if let Some(hint) = hint_override {
+            return hint.to_owned();
+        }
+        let key = match label {
+            "New Project" => "N",
+            "Open…" => "O",
+            "Save" => "S",
+            "Save As…" => "⇧S",
+            "Undo" => "Z",
+            "Redo" => "⇧Z",
+            "Copy" => "C",
+            "Cut" => "X",
+            "Paste" => "V",
+            _ => "",
+        };
+        if key.is_empty() {
+            match label {
+                "Set In" => "I",
+                "Set Out" => "O",
+                "Enable / Disable" => "D",
+                "Delete" => "Del",
+                _ => "",
+            }
+            .to_owned()
+        } else if cfg!(target_os = "macos") {
+            format!("⌘{key}")
+        } else {
+            format!("Ctrl+{}", key.replace('⇧', "Shift+"))
+        }
+    }
+
+    /// Builds one menu item. `checked` reserves a shared 16 px leading gutter for toggle
+    /// checkmarks; `hint_override` replaces the inferred shortcut label.
+    pub(super) fn menu_entry_stated(
+        &self,
+        label: String,
+        msg: Message,
+        checked: Option<bool>,
+        hint_override: Option<String>,
+    ) -> Element<'_, Message> {
+        self.menu_entry_stated_highlighted(label, msg, checked, hint_override, false)
+    }
+
+    pub(super) fn menu_entry_stated_highlighted(
+        &self,
+        label: String,
+        msg: Message,
+        checked: Option<bool>,
+        hint_override: Option<String>,
+        highlighted: bool,
+    ) -> Element<'_, Message> {
+        let s = self.tokens.ui_scale;
+        let hint = Self::menu_hint(&label, hint_override.as_deref());
+        let enabled = match label.as_str() {
+            "Paste" => !self.clipboard.clips.is_empty(),
+            "Paste Attributes" => {
+                self.attributes_clipboard.is_some() && !self.selected_clips.is_empty()
+            }
+            "Copy" | "Cut" | "Copy Attributes" => !self.selected_clips.is_empty(),
+            "Undo" => self.can_undo(),
+            "Redo" => self.engine.redo_depth() > 0,
+            _ => true,
+        };
+        let destructive = matches!(label.as_str(), "Delete" | "Remove Bin" | "Remove Track")
+            || label.starts_with("Ripple Delete");
+        let mut title = text(label)
+            .size(style::FONT_CONTROL * s)
+            .wrapping(text::Wrapping::None);
+        if destructive {
+            title = title.color(self.tokens.ui.danger.to_iced());
+        }
+        let mut content = row![].align_y(Alignment::Center).spacing(4. * s);
+        if let Some(checked) = checked {
+            let marker = if checked { "✓" } else { "" };
+            content = content.push(
+                container(
+                    text(marker)
+                        .size(11. * s)
+                        .font(fonts::GEIST_MONO)
+                        .wrapping(text::Wrapping::None)
+                        .color(if checked {
+                            self.tokens.ui.text_primary.to_iced()
+                        } else {
+                            iced::Color::TRANSPARENT
+                        }),
+                )
+                .width(Length::Fixed(16. * s))
+                .height(Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            );
+        }
+        content = content.push(title).push(space::horizontal()).push(
+            text(hint)
+                .font(fonts::GEIST_MONO)
+                .size(11. * s)
+                .wrapping(text::Wrapping::None)
+                .color(self.tokens.ui.text_muted.to_iced()),
+        );
+        let tokens = self.tokens.clone();
+        button(
+            container(content.width(Fill))
+                .height(Fill)
+                .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .height(Length::Fixed(style::CONTROL_HEIGHT * s))
+        .padding([0., 8. * s])
+        .on_press_maybe(enabled.then_some(msg))
+        .style(move |_, st| {
+            if highlighted {
+                button_ghost(&tokens, button::Status::Hovered)
+            } else {
+                button_ghost(&tokens, st)
+            }
+        })
+        .into()
+    }
+    pub(super) fn menu_rule(&self) -> Element<'_, Message> {
+        container(
+            container(space())
+                .width(Fill)
+                .height(self.tokens.metrics.border_width)
+                .style(|_| container::Style {
+                    background: Some(self.tokens.ui.border_subtle.to_iced().into()),
+                    ..Default::default()
+                }),
+        )
+        .padding([4. * self.tokens.ui_scale, 0.])
+        .into()
+    }
+
     pub(super) fn overlay<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
         if self.menu.is_none() && self.gap_menu.is_none() && self.export.is_none() {
             // Keep the same root widget so opening or closing a menu never resets
             // the scrollable tree below it.
             return stack![base].width(Fill).height(Fill).into();
+        }
+        if let Some(config) = &self.export {
+            let s = self.tokens.ui_scale;
+            let body = text(config.range.map_or_else(
+                || "Whole Timeline".to_owned(),
+                |(a, b)| {
+                    format!(
+                        "{} – {}",
+                        crate::timeline::format_timecode_us(a),
+                        crate::timeline::format_timecode_us(b)
+                    )
+                },
+            ))
+            .size(style::FONT_CONTROL * s);
+            let close = Message::Action(Action::Close);
+            let footer = row![
+                self.control_button(
+                    "Whole Timeline",
+                    false,
+                    true,
+                    Message::Action(Action::Whole)
+                ),
+                self.control_button("Close", false, true, close.clone())
+            ]
+            .spacing(8. * s);
+            return stack![
+                base,
+                self.modal_shell("Export range", body.into(), footer.into(), close)
+            ]
+            .width(Fill)
+            .height(Fill)
+            .into();
         }
         let close = Message::Action(Action::Close);
         let backdrop = opaque(
@@ -195,32 +451,12 @@ impl App {
         );
         let layer = responsive(move |size| {
             let s = self.tokens.ui_scale;
-            let mut choices = column![].spacing(2. * s);
+            let mut choices = column![];
             let mut items = Vec::new();
+            let mut widths = MenuWidth::new(s);
             let mut pos = Point::new(size.width * 0.4, size.height * 0.4);
             let mut extra_height = 0.0;
-            if let Some(config) = &self.export {
-                choices = choices
-                    .push(text("Export range").size(style::FONT_PRIMARY * s))
-                    .push(
-                        text(config.range.map_or_else(
-                            || "Whole Timeline".to_owned(),
-                            |(a, b)| {
-                                format!(
-                                    "{} – {}",
-                                    crate::timeline::format_timecode_us(a),
-                                    crate::timeline::format_timecode_us(b)
-                                )
-                            },
-                        ))
-                        .size(style::FONT_HUD * s),
-                    );
-                extra_height = 42. * s;
-                items.extend([
-                    ("Whole Timeline", Message::Action(Action::Whole)),
-                    ("Close", Message::Action(Action::Close)),
-                ]);
-            } else if let Some((point, clip, track, time)) = &self.menu {
+            if let Some((point, clip, track, time)) = &self.menu {
                 pos = *point;
                 let prop = |p| Message::Property(Box::new(p));
                 if let Some(id) = clip {
@@ -232,8 +468,8 @@ impl App {
                                 at_us: *time,
                             },
                         ),
-                        ("Copy", Message::Action(Action::Copy)),
                         ("Cut", Message::Action(Action::Cut)),
+                        ("Copy", Message::Action(Action::Copy)),
                         ("Paste", Message::Action(Action::Paste)),
                         ("Copy Attributes", Message::Action(Action::CopyAttributes)),
                         ("Paste Attributes", Message::Action(Action::PasteAttributes)),
@@ -364,40 +600,41 @@ impl App {
             let mut item_count = 0usize;
             for (label, msg) in items {
                 item_count += 1;
-                choices = choices.push(
-                    button(style::button_label(
+                if item_count > 1
+                    && matches!(
                         label,
-                        style::FONT_CONTROL * s,
-                        None,
-                        false,
-                    ))
-                    .width(Fill)
-                    .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-                    .padding([0., 8. * s])
-                    .style(|_, st| button_ghost(&self.tokens, st))
-                    .on_press(msg),
-                );
+                        "Cut"
+                            | "Copy Attributes"
+                            | "Enable / Disable"
+                            | "Delete"
+                            | "Set In"
+                            | "+ Video"
+                    )
+                {
+                    choices = choices.push(self.menu_rule());
+                    extra_height += 9. * s;
+                }
+                let hint = Self::menu_hint(label, None);
+                widths.add(label, Some(&hint), false);
+                choices = choices.push(self.menu_entry(label, msg));
             }
-            let panel_width = 210. * s;
+            let panel_width = widths.width().min((size.width - 12. * s).max(0.));
             let panel_height =
-                (extra_height + item_count as f32 * (style::CONTROL_HEIGHT + 2.0) * s + 12. * s)
-                    .max(40. * s);
+                extra_height + item_count as f32 * style::CONTROL_HEIGHT * s + 8. * s;
             let panel = container(choices)
                 .width(panel_width)
-                .padding(6. * s)
-                .style(|_| container::Style {
-                    background: Some(self.tokens.ui.context_menu_bg.to_iced().into()),
-                    ..crate::style::card_surface(&self.tokens)
-                });
+                .padding(4. * s)
+                .clip(true)
+                .style(|_| self.menu_style());
             pin(opaque(panel))
                 .x(pos
                     .x
-                    .min((size.width - panel_width - 4. * s).max(0.))
-                    .max(0.))
+                    .min((size.width - panel_width - 6. * s).max(0.))
+                    .max(6. * s))
                 .y(pos
                     .y
-                    .min((size.height - panel_height - 4. * s).max(0.))
-                    .max(0.))
+                    .min((size.height - panel_height - 6. * s).max(0.))
+                    .max(6. * s))
                 .into()
         });
         stack![base, backdrop, layer]

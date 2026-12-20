@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::TrySendError;
 use std::time::Instant;
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use kerframe_audio::{
-    DevicePlayback, PlaybackCommand, PlaybackEvent, PlaybackEventEnvelope, PlaybackMeters,
-    PlaybackSync, ShuttleRate,
+    DevicePlayback, LiveAudioOverride, PlaybackCommand, PlaybackEvent, PlaybackEventEnvelope,
+    PlaybackMeters, PlaybackSync, ShuttleRate,
 };
-use kerframe_core::{ProjectSnapshot, TimeUs, TrackId};
+use kerframe_core::{
+    ClipId, ProjectAudioUpdateKind, ProjectSnapshot, TimeUs, TrackId, classify_project_audio_update,
+};
 use kerframe_render::{ClockSample, MasterClock};
 
 /// UI-facing playback event with result/session metadata and silent-clock origin.
@@ -96,7 +98,8 @@ pub struct Transport {
     loop_enabled: AtomicBool,
     work_area: ArcSwapOption<(TimeUs, TimeUs)>,
     base_snapshot: ArcSwapOption<ProjectSnapshot>,
-    preview_gain: Mutex<Option<(TrackId, f32)>>,
+    audio_base_revision: AtomicU64,
+    live_audio: ArcSwap<LiveAudioOverride>,
     loop_wrap_command: AtomicU64,
     sync: ArcSwapOption<PlaybackSync>,
     playback: Mutex<Option<DevicePlayback>>,
@@ -106,6 +109,10 @@ pub struct Transport {
     end_us: AtomicI64,
     expected_command_id: AtomicU64,
     next_command_id: AtomicU64,
+    preroll_token: AtomicU64,
+    preroll_anchor_us: AtomicI64,
+    #[cfg(test)]
+    command_log: Mutex<Vec<PlaybackCommand>>,
     silent: ArcSwapOption<SilentClock>,
     device_unavailable: AtomicBool,
     silent_end_pending: AtomicBool,
@@ -138,7 +145,8 @@ impl Transport {
             loop_enabled: AtomicBool::new(false),
             work_area: ArcSwapOption::empty(),
             base_snapshot: ArcSwapOption::empty(),
-            preview_gain: Mutex::new(None),
+            audio_base_revision: AtomicU64::new(0),
+            live_audio: ArcSwap::from_pointee(LiveAudioOverride::new()),
             loop_wrap_command: AtomicU64::new(0),
             sync: ArcSwapOption::empty(),
             playback: Mutex::new(None),
@@ -148,6 +156,10 @@ impl Transport {
             end_us: AtomicI64::new(end_us.max(0)),
             expected_command_id: AtomicU64::new(0),
             next_command_id: AtomicU64::new(1),
+            preroll_token: AtomicU64::new(0),
+            preroll_anchor_us: AtomicI64::new(0),
+            #[cfg(test)]
+            command_log: Mutex::new(Vec::new()),
             silent: ArcSwapOption::empty(),
             device_unavailable: AtomicBool::new(false),
             silent_end_pending: AtomicBool::new(false),
@@ -168,12 +180,19 @@ impl Transport {
 
     fn install_playback(&self, playback: DevicePlayback) {
         let sync = playback.sync_handle();
+        let live = playback.live_audio_override();
+        live.copy_from(&self.live_audio.load());
+        self.live_audio.store(Arc::new(live));
         let notify = Arc::clone(&self.notify);
         playback.set_event_waker(Arc::new(move || notify.notify_one()));
         self.worker_stop_handled.store(false, Ordering::Release);
         self.worker_stop_event_sent.store(false, Ordering::Release);
         self.worker_fault_reported.store(false, Ordering::Release);
         *self.playback.lock().unwrap_or_else(PoisonError::into_inner) = Some(playback);
+        if let Some(snapshot) = self.base_snapshot.load_full() {
+            self.audio_base_revision
+                .store(snapshot.revision(), Ordering::Release);
+        }
         self.sync.store(Some(Arc::new(sync)));
     }
 
@@ -192,16 +211,35 @@ impl Transport {
                 *status = "Audio: ready".to_owned();
             }
             if self.playing.load(Ordering::Acquire) {
-                let id = self.reserve_recovery_token_locked();
-                if let Some(sync) = self.sync.load_full() {
-                    let _ = self.send_command_locked(
-                        &sync,
-                        PlaybackCommand::Locate {
-                            timeline_us: self.current_position(),
-                            rate: ShuttleRate::NORMAL,
-                        },
-                        id,
-                    );
+                let preroll = self.preroll_token.load(Ordering::Acquire);
+                if preroll != 0 {
+                    let position =
+                        self.clamp_playhead(self.preroll_anchor_us.load(Ordering::Acquire));
+                    let id = self.alloc_command_id();
+                    self.expected_command_id.store(id, Ordering::Release);
+                    if let Some(sync) = self.sync.load_full() {
+                        let _ = self.send_command_locked(
+                            &sync,
+                            PlaybackCommand::Arm {
+                                timeline_us: position,
+                                rate: ShuttleRate::NORMAL,
+                                token: preroll,
+                            },
+                            id,
+                        );
+                    }
+                } else {
+                    let id = self.reserve_recovery_token_locked();
+                    if let Some(sync) = self.sync.load_full() {
+                        let _ = self.send_command_locked(
+                            &sync,
+                            PlaybackCommand::Locate {
+                                timeline_us: self.current_position(),
+                                rate: ShuttleRate::NORMAL,
+                            },
+                            id,
+                        );
+                    }
                 }
             }
         }
@@ -310,6 +348,117 @@ impl Transport {
         }
     }
 
+    fn record_command(&self, command: PlaybackCommand) {
+        #[cfg(test)]
+        self.command_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(command);
+        #[cfg(not(test))]
+        let _ = (self, command);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_test_command_log(&self) -> Vec<PlaybackCommand> {
+        std::mem::take(
+            &mut *self
+                .command_log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Active preroll token while a start gate is waiting for its first frame, zero otherwise.
+    #[must_use]
+    pub fn active_preroll_token(&self) -> u64 {
+        self.preroll_token.load(Ordering::Acquire)
+    }
+
+    /// Arms the audio worker at the playback start position while keeping output gated and the
+    /// playhead frozen. Returns the exact anchored timeline position.
+    pub fn arm_preroll(&self, rate: ShuttleRate, token: u64) -> Option<TimeUs> {
+        if token == 0 {
+            return None;
+        }
+        let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        self.loop_wrap_command.store(0, Ordering::Release);
+        let end = self.end_us.load(Ordering::Acquire);
+        if end <= 0 {
+            self.set_status("Timeline is empty");
+            return None;
+        }
+        let mut start = self.clamp_playhead(self.anchor_us.load(Ordering::Acquire));
+        if let Some((a, b)) = self.loop_range()
+            && !(a..b).contains(&start)
+        {
+            start = a;
+        }
+        if start >= end {
+            start = 0;
+            self.anchor_us.store(start, Ordering::Release);
+        }
+        self.restore_status_after_seek(start);
+        self.silent_end_pending.store(false, Ordering::Release);
+        let sync = self.sync.load_full();
+        if let (Some(sync), Some(snapshot)) = (sync.as_ref(), self.base_snapshot.load_full()) {
+            let revision = snapshot.revision();
+            if revision != self.audio_base_revision.load(Ordering::Acquire) {
+                sync.update_project(snapshot);
+                self.audio_base_revision.store(revision, Ordering::Release);
+            }
+        }
+        let id = self.alloc_command_id();
+        self.anchor_us.store(start, Ordering::Release);
+        self.expected_command_id.store(id, Ordering::Release);
+        self.preroll_anchor_us.store(start, Ordering::Release);
+        self.preroll_token.store(token, Ordering::Release);
+        self.silent.store(None);
+        self.record_command(PlaybackCommand::Arm {
+            timeline_us: start,
+            rate,
+            token,
+        });
+        if let Some(sync) = sync.as_ref() {
+            let _ = self.send_command_locked(
+                sync,
+                PlaybackCommand::Arm {
+                    timeline_us: start,
+                    rate,
+                    token,
+                },
+                id,
+            );
+        }
+        self.playing.store(true, Ordering::Release);
+        self.notify.notify_one();
+        Some(start)
+    }
+
+    /// Opens a matching armed gate. Stale tokens leave transport state unchanged.
+    pub fn start_armed(&self, token: u64) -> bool {
+        let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        if token == 0 || self.preroll_token.load(Ordering::Acquire) != token {
+            return false;
+        }
+        let start = self.preroll_anchor_us.load(Ordering::Acquire).max(0);
+        self.preroll_token.store(0, Ordering::Release);
+        self.record_command(PlaybackCommand::StartArmed { token });
+        let sync = self.sync.load_full();
+        let unavailable = self.device_unavailable.load(Ordering::Acquire);
+        let mut sent = false;
+        if let Some(sync) = sync.as_ref()
+            && !unavailable
+        {
+            let id = self.expected_command_id.load(Ordering::Acquire);
+            sent = self.send_command_locked(sync, PlaybackCommand::StartArmed { token }, id);
+        }
+        if !sent && !self.silent_running() {
+            self.start_silent_locked(start, transport_now_ns());
+        }
+        self.notify.notify_one();
+        true
+    }
+
     /// Reads one coherent seqlock snapshot for this playback session, verifies the currently
     /// expected command identifier and returns the audible position computed on the audio
     /// callback monotonic timebase.
@@ -376,6 +525,9 @@ impl Transport {
     }
 
     fn current_position(&self) -> TimeUs {
+        if self.preroll_token.load(Ordering::Acquire) != 0 {
+            return self.clamp_playhead(self.preroll_anchor_us.load(Ordering::Acquire));
+        }
         if !self.is_playing() {
             return self.clamp_playhead(self.anchor_us());
         }
@@ -542,6 +694,7 @@ impl Transport {
         let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
         let was_playing = self.is_playing();
         let position = self.clamp_playhead(timeline_us);
+        self.preroll_token.store(0, Ordering::Release);
         if !was_playing {
             self.seek_locked(position);
             self.notify.notify_one();
@@ -559,15 +712,13 @@ impl Transport {
         if sync.is_none() || unavailable {
             self.start_silent_locked(position, transport_now_ns());
         }
+        let command = PlaybackCommand::Locate {
+            timeline_us: position,
+            rate: ShuttleRate::NORMAL,
+        };
+        self.record_command(command);
         if let Some(sync) = sync.as_ref() {
-            let sent = self.send_command_locked(
-                sync,
-                PlaybackCommand::Locate {
-                    timeline_us: position,
-                    rate: ShuttleRate::NORMAL,
-                },
-                id,
-            );
+            let sent = self.send_command_locked(sync, command, id);
             if !sent && !self.silent_running() {
                 self.start_silent_locked(position, transport_now_ns());
             }
@@ -577,6 +728,11 @@ impl Transport {
     }
 
     fn seek_locked(&self, position: TimeUs) {
+        self.preroll_token.store(0, Ordering::Release);
+        self.record_command(PlaybackCommand::Locate {
+            timeline_us: position,
+            rate: ShuttleRate::PAUSED,
+        });
         self.restore_status_after_seek(position);
         self.loop_wrap_command.store(0, Ordering::Release);
         let id = self.alloc_command_id();
@@ -595,6 +751,21 @@ impl Transport {
             );
         }
         self.playing.store(false, Ordering::Release);
+    }
+
+    /// Moves the paused playhead locally without sending audio commands. Scrub gestures call
+    /// this only after pausing playback; the next Arm positions the audio worker at the release
+    /// point directly.
+    pub fn scrub_seek(&self, timeline_us: TimeUs) {
+        let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        let position = self.clamp_playhead(timeline_us);
+        self.preroll_token.store(0, Ordering::Release);
+        self.restore_status_after_seek(position);
+        self.loop_wrap_command.store(0, Ordering::Release);
+        self.anchor_us.store(position, Ordering::Release);
+        self.silent.store(None);
+        self.silent_end_pending.store(false, Ordering::Release);
+        self.notify.notify_one();
     }
 
     pub fn play(&self) {
@@ -624,22 +795,28 @@ impl Transport {
         self.restore_status_after_seek(start);
         self.silent_end_pending.store(false, Ordering::Release);
         let sync = self.sync.load_full();
+        if let (Some(sync), Some(snapshot)) = (sync.as_ref(), self.base_snapshot.load_full()) {
+            let revision = snapshot.revision();
+            if revision != self.audio_base_revision.load(Ordering::Acquire) {
+                sync.update_project(snapshot);
+                self.audio_base_revision.store(revision, Ordering::Release);
+            }
+        }
         let unavailable = self.device_unavailable.load(Ordering::Acquire);
         let id = self.alloc_command_id();
+        self.preroll_token.store(0, Ordering::Release);
         self.anchor_us.store(start, Ordering::Release);
         self.expected_command_id.store(id, Ordering::Release);
+        let command = PlaybackCommand::Locate {
+            timeline_us: start,
+            rate: ShuttleRate::NORMAL,
+        };
+        self.record_command(command);
         if sync.is_none() || unavailable {
             self.start_silent_locked(start, transport_now_ns());
         }
         if let Some(sync) = sync.as_ref() {
-            let sent = self.send_command_locked(
-                sync,
-                PlaybackCommand::Locate {
-                    timeline_us: start,
-                    rate: ShuttleRate::NORMAL,
-                },
-                id,
-            );
+            let sent = self.send_command_locked(sync, command, id);
             if !sent && !self.silent_running() {
                 self.start_silent_locked(start, transport_now_ns());
             }
@@ -652,6 +829,8 @@ impl Transport {
         let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
         self.loop_wrap_command.store(0, Ordering::Release);
         let position = self.clamp_playhead(self.current_position());
+        self.preroll_token.store(0, Ordering::Release);
+        self.record_command(PlaybackCommand::Pause);
         let id = self.alloc_command_id();
         self.anchor_us.store(position, Ordering::Release);
         self.expected_command_id.store(id, Ordering::Release);
@@ -718,74 +897,75 @@ impl Transport {
         self.update_end_us(clip_end.max(work_end));
         self.work_area
             .store(project.timeline.work_area.map(Arc::new));
-        self.preview_gain
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        self.base_snapshot.store(Some(Arc::clone(&snapshot)));
-        if let Some(sync) = self.sync.load_full() {
-            sync.update_project(snapshot);
-        }
-    }
-
-    /// Applies a transient track-gain value to the audio worker without creating a transaction.
-    pub fn preview_track_gain(&self, track_id: &TrackId, gain_db: f32) {
-        let gain_db = gain_db.clamp(-96.0, 24.0);
-        let Some(base) = self.base_snapshot.load_full() else {
-            return;
-        };
-        let committed_gain = base
-            .project()
-            .find_track(track_id)
-            .map(|(_, track)| track.gain_db);
-        let Some(committed_gain) = committed_gain else {
-            return;
-        };
-        let mut last = self
-            .preview_gain
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let sync = self.sync.load_full();
-        if (committed_gain - gain_db).abs() <= f32::EPSILON {
-            if last.take().is_some()
-                && let Some(sync) = sync
-            {
-                sync.update_project(Arc::clone(&base));
+        let previous = self.base_snapshot.load_full();
+        let kind = match previous.as_ref() {
+            Some(previous) if snapshot.revision() > previous.revision() => {
+                classify_project_audio_update(previous.project(), project)
             }
-            return;
-        }
-        if last
-            .as_ref()
-            .is_some_and(|(id, value)| id == track_id && (*value - gain_db).abs() <= f32::EPSILON)
-        {
-            return;
-        }
-        let mut project = base.project().clone();
-        let Some((index, _)) = project.find_track(track_id) else {
-            return;
+            _ => ProjectAudioUpdateKind::StructuralAudio,
         };
-        let Some(track) = project.timeline.tracks.get_mut(index) else {
-            return;
-        };
-        Arc::make_mut(track).gain_db = gain_db;
-        let preview = Arc::new(ProjectSnapshot::new(base.revision(), project));
-        if let Some(sync) = sync {
-            sync.update_project(preview);
-            *last = Some((track_id.clone(), gain_db));
+        if kind == ProjectAudioUpdateKind::StructuralAudio {
+            self.live_audio.load().clear_all();
+        }
+        self.base_snapshot.store(Some(Arc::clone(&snapshot)));
+        match self.sync.load_full() {
+            Some(sync) => {
+                // Visual-only edits never wake the audio worker; its source still renders the
+                // same audio tracks. The latest snapshot is published before the next Locate.
+                if kind != ProjectAudioUpdateKind::VisualOnly {
+                    sync.update_project(snapshot);
+                    self.audio_base_revision
+                        .store(self.base_revision_from_latest(), Ordering::Release);
+                }
+            }
+            None => {
+                // A deferred playback worker receives the latest snapshot when it attaches.
+                self.audio_base_revision
+                    .store(self.base_revision_from_latest(), Ordering::Release);
+            }
         }
     }
 
-    /// Restores the committed project snapshot after a cancelled transient track-gain drag.
+    fn base_revision_from_latest(&self) -> u64 {
+        self.base_snapshot
+            .load()
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.revision())
+    }
+
+    /// Shared lock-free live audio override read by the playback worker.
+    #[must_use]
+    pub fn live_audio_override(&self) -> LiveAudioOverride {
+        self.live_audio.load_full().as_ref().clone()
+    }
+
+    fn base_revision(&self) -> u64 {
+        self.audio_base_revision.load(Ordering::Acquire)
+    }
+
+    /// Applies a transient track-gain value without creating a transaction, snapshot or
+    /// re-anchoring the audio worker.
+    pub fn preview_track_gain(&self, track_id: &TrackId, gain_db: f32) {
+        let live = self.live_audio.load_full();
+        live.set_track_gain_db(track_id.clone(), gain_db, self.base_revision());
+    }
+
+    /// Clears a transient track-gain drag (cancel or rejected commit).
     pub fn clear_track_gain_preview(&self) {
-        self.preview_gain
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(base) = self.base_snapshot.load_full()
-            && let Some(sync) = self.sync.load_full()
-        {
-            sync.update_project(base);
-        }
+        let live = self.live_audio.load_full();
+        live.clear_track_gains();
+    }
+
+    /// Applies a transient clip volume value without creating a transaction or snapshot.
+    pub fn preview_clip_volume(&self, clip_id: &ClipId, volume: f32) {
+        let live = self.live_audio.load_full();
+        live.set_clip_volume(clip_id.clone(), volume, self.base_revision());
+    }
+
+    /// Clears a transient clip-volume drag (cancel or rejected commit).
+    pub fn clear_clip_volume_preview(&self, clip_id: &ClipId) {
+        let live = self.live_audio.load_full();
+        live.clear_clip_volume(clip_id);
     }
 
     #[must_use]
@@ -916,7 +1096,11 @@ impl Transport {
                     }
                 }
                 self.device_unavailable.store(false, Ordering::Release);
-                let status = format!("Audio: {name} · {sample_rate} Hz · {channels} ch");
+                let _ = channels;
+                let status = format!(
+                    "Audio: {name} {}",
+                    crate::format::sample_rate_khz(sample_rate)
+                );
                 self.set_status(status.clone());
                 *self
                     .last_device_status
@@ -934,7 +1118,7 @@ impl Transport {
                     .last_device_status
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = None;
-                if self.is_playing() {
+                if self.is_playing() && self.preroll_token.load(Ordering::Acquire) == 0 {
                     let reserved = self.reserve_recovery_token_locked();
                     control.recovery = Some((event.command_id, reserved));
                 }

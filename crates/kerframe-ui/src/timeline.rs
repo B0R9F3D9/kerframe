@@ -115,6 +115,16 @@ pub trait TimelineMessage: Sized {
         None
     }
 
+    fn move_clip_to_new_track(
+        _snapshot_id: u64,
+        _revision: u64,
+        _clip_id: ClipId,
+        _kind: TrackKind,
+        _timeline_start: TimeUs,
+    ) -> Option<Self> {
+        None
+    }
+
     fn timeline_bounds_changed(_width: f32, _height: f32) -> Option<Self> {
         None
     }
@@ -322,11 +332,32 @@ pub enum TimelineError {
 /// Session-only per-track base heights (logical pixels) shared behind an `Arc` so arbitrary
 /// track counts are supported without a fixed inline ceiling.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SessionTrackHeights(Arc<[f32]>);
+pub struct SessionTrackHeights {
+    heights: Arc<[f32]>,
+    order: Arc<[usize]>,
+    tops: Arc<[f32]>,
+    audio_start: Option<usize>,
+    snap_enabled: bool,
+}
+
+pub(crate) fn display_order(project: &Project) -> Vec<usize> {
+    let tracks = &project.timeline.tracks;
+    (0..tracks.len())
+        .rev()
+        .filter(|&i| tracks[i].kind != TrackKind::Audio)
+        .chain((0..tracks.len()).filter(|&i| tracks[i].kind == TrackKind::Audio))
+        .collect()
+}
 
 impl Default for SessionTrackHeights {
     fn default() -> Self {
-        Self(Arc::from([]))
+        Self {
+            heights: Arc::from([]),
+            order: Arc::from([]),
+            tops: Arc::from([]),
+            audio_start: None,
+            snap_enabled: true,
+        }
     }
 }
 
@@ -343,22 +374,48 @@ impl SessionTrackHeights {
                 }
             })
             .collect();
-        Self(Arc::from(values))
+        Self {
+            heights: values.into(),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn arrange(&mut self, project: &Project, snap: bool) {
+        let order = display_order(project);
+        self.audio_start = order
+            .iter()
+            .copied()
+            .find(|&i| project.timeline.tracks[i].kind == TrackKind::Audio)
+            .filter(|i| Some(i) != order.first());
+        let mut tops = vec![0.; order.len()];
+        let mut y = 0.;
+        for &i in &order {
+            tops[i] = y;
+            y += self.heights[i];
+        }
+        self.tops = tops.into();
+        self.order = order.into();
+        self.snap_enabled = snap;
+    }
+    fn index(&self, row: usize) -> usize {
+        self.order.get(row).copied().unwrap_or(row)
+    }
+    pub(crate) fn divider(&self, index: usize) -> bool {
+        self.audio_start == Some(index)
     }
 
     #[must_use]
     pub fn get(&self, index: usize) -> Option<f32> {
-        self.0.get(index).copied()
+        self.heights.get(index).copied()
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.heights.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.heights.is_empty()
     }
 }
 
@@ -537,10 +594,18 @@ impl TrackLayout {
 
     #[must_use]
     pub fn track_top(&self, track_index: usize) -> f32 {
+        if let Some(top) = self.track_heights.tops.get(track_index) {
+            return self.ruler_height + top * self.scale;
+        }
         let mut top = self.ruler_height;
-        for index in 0..track_index {
+        for row in 0..self.track_heights.len() {
+            let index = self.track_heights.index(row);
+            if index == track_index {
+                return top;
+            }
             top += self.track_height_at(index);
         }
+        top += track_index.saturating_sub(self.track_heights.len()) as f32 * self.track_height;
         top
     }
 
@@ -562,7 +627,8 @@ impl TrackLayout {
         }
         let mut top = self.ruler_height;
         let count = self.track_heights.len();
-        for index in 0..count {
+        for row in 0..count {
+            let index = self.track_heights.index(row);
             let height = self.track_height_at(index);
             if !height.is_finite() || height <= 0.0 {
                 continue;
@@ -715,9 +781,8 @@ impl<'a> TimelineHit<'a> {
 /// Active timeline pointer tool.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TimelineTool {
-    #[default]
-    Scrub,
     Razor,
+    #[default]
     Move,
 }
 
@@ -855,6 +920,21 @@ fn clamp_point_to_bounds(position: Point, bounds: Rectangle) -> Point {
     )
 }
 
+/// Clip-move drags keep an unclamped vertical coordinate so the pointer can leave the track
+/// rows above the top visual track or below the bottom audio track to create a new track.
+fn clip_drag_pointer(position: Point, bounds: Rectangle) -> Point {
+    let x = position.x.clamp(bounds.x, bounds.x + bounds.width.max(0.0));
+    let y = if position.y.is_finite() {
+        position.y.clamp(
+            bounds.y - 100_000.0,
+            bounds.y + bounds.height.max(0.0) + 100_000.0,
+        )
+    } else {
+        bounds.y
+    };
+    Point::new(x, y)
+}
+
 /// Formats microseconds as `HH:MM:SS.mmm`.
 #[must_use]
 pub fn format_timecode_us(time_us: TimeUs) -> String {
@@ -888,8 +968,17 @@ fn clip_badge_text(project: &Project, clip: &Clip, proxy_assets: &BTreeSet<Asset
     if !clip.effects.is_empty() || !clip.audio.effects.is_empty() {
         badges.push("fx".to_owned());
     }
-    if clip.link_group.is_some() {
-        badges.push("link".to_owned());
+    if let Some(group) = &clip.link_group {
+        let participants = project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|other| other.link_group.as_ref() == Some(group))
+            .count();
+        if participants >= 2 {
+            badges.push("link".to_owned());
+        }
     }
     match &clip.time_remap {
         TimeRemap::Constant { speed, reverse } if *speed != 1.0 || *reverse => {
@@ -918,7 +1007,8 @@ fn clip_badge_text(project: &Project, clip: &Clip, proxy_assets: &BTreeSet<Asset
 }
 
 fn badge_background_width(label: &str, rect_width: f32, scale: f32) -> f32 {
-    (label.chars().count() as f32 * 6.8 * scale).min((rect_width - 3.0 * scale).max(0.0))
+    (label.chars().count() as f32 * 6.2 * scale + 4.0 * scale)
+        .min((rect_width - 4.0 * scale).max(0.0))
 }
 
 // Canvas text wraps vertically with no height limit. Reserve a single line of
@@ -988,7 +1078,7 @@ impl<'a> TimelineProgram<'a> {
             viewport,
             selected: BTreeSet::new(),
             markers: Vec::new(),
-            tool: TimelineTool::Scrub,
+            tool: TimelineTool::Move,
             proxy_assets: BTreeSet::new(),
             emit_bounds: true,
             mode: TimelineMode::Full,
@@ -1014,8 +1104,8 @@ impl<'a> TimelineProgram<'a> {
         self.show_clip_badges
     }
 
-    fn allows_clip_drag(&self, drag: &ClipDrag) -> bool {
-        self.tool == TimelineTool::Move || (self.tool == TimelineTool::Scrub && drag.is_duplicate())
+    fn allows_clip_drag(&self, _drag: &ClipDrag) -> bool {
+        self.tool == TimelineTool::Move
     }
 
     #[must_use]
@@ -1268,30 +1358,32 @@ impl<'a> TimelineProgram<'a> {
                 );
                 if self.show_clip_badges {
                     let badge_text = clip_badge_text(project, clip, &self.proxy_assets);
-                    let badge_area = (rect_width - 3.0 * scale).max(0.0);
+                    let badge_area = (rect_width - 8.0 * scale).max(0.0);
+                    let badge_height = 14.0 * scale;
+                    let badge_y = (clip_bottom - badge_height - 4.0 * scale).max(clip_top);
                     if let Some(s) = timeline_label(&badge_text, badge_area, scale) {
                         let mut badge = canvas::Text::from(s);
-                        badge.position =
-                            Point::new(visible_x0 + 3. * scale, clip_bottom - 15. * scale);
-                        badge.size = (11. * scale).into();
+                        let badge_x = visible_x0 + 4.0 * scale;
+                        let badge_width = badge_background_width(&badge.content, rect_width, scale);
+                        badge.position = Point::new(badge_x + 2.0 * scale, badge_y + 2.0 * scale);
+                        badge.size = (10.0 * scale).into();
                         badge.color = tokens.ui.text_primary.to_iced();
                         badge.font = fonts::GEIST_MONO;
                         frame.fill_rectangle(
-                            badge.position,
-                            Size::new(
-                                badge_background_width(&badge.content, rect_width, scale),
-                                14. * scale,
-                            ),
+                            Point::new(badge_x, badge_y),
+                            Size::new(badge_width, badge_height),
                             tokens.nle.badge_bg.to_iced(),
                         );
                         frame.fill_text(badge);
                     }
                 }
-                let Some(name) = timeline_label(clip.id.as_str(), rect_width, scale) else {
+                let Some(name) =
+                    timeline_label(clip.id.as_str(), (rect_width - 8.0 * scale).max(0.0), scale)
+                else {
                     continue;
                 };
                 let mut label = canvas::Text::from(name);
-                label.position = Point::new(visible_x0 + 4.0 * scale, clip_top + 1.5 * scale);
+                label.position = Point::new(visible_x0 + 12.0 * scale, clip_top + 1.5 * scale);
                 label.color = tokens.ui.text_primary.to_iced();
                 label.size = (11.0 * scale).into();
                 label.font = fonts::GEIST_MONO;
@@ -1324,13 +1416,13 @@ impl<'a> TimelineProgram<'a> {
             while tick <= viewport.end_us {
                 let x = viewport.time_to_x(tick);
                 frame.fill_rectangle(
-                    Point::new(x, ruler_height - 8.0 * scale),
-                    Size::new(1.0, 8.0 * scale),
+                    Point::new(x, ruler_height - 6.0 * scale),
+                    Size::new(1.0, 6.0 * scale),
                     ruler_color,
                 );
                 if x + 88.0 * scale <= size.width {
                     let mut label = canvas::Text::from(format_timecode_us(tick));
-                    label.position = Point::new(x + 4.0 * scale, 4.0 * scale);
+                    label.position = Point::new(x + 4.0 * scale, 5.0 * scale);
                     label.color = tokens.nle.ruler_text.to_iced();
                     label.size = (11.0 * scale).into();
                     label.font = fonts::GEIST_MONO;
@@ -1347,14 +1439,10 @@ impl<'a> TimelineProgram<'a> {
             return;
         }
 
-        let mut y = if self.mode == TimelineMode::TracksOnly {
-            0.0
-        } else {
-            geometry.ruler_height
-        };
         for (track_index, track) in project.timeline.tracks.iter().enumerate() {
+            let y = geometry.track_top(track_index);
             if y >= size.height {
-                break;
+                continue;
             }
             let height = geometry.track_height_at(track_index);
             frame.fill_rectangle(
@@ -1438,7 +1526,13 @@ impl<'a> TimelineProgram<'a> {
                         }),
                 );
             }
-            y += height;
+            if geometry.track_heights.divider(track_index) {
+                frame.fill_rectangle(
+                    Point::new(0., y),
+                    Size::new(size.width, 2. * scale),
+                    tokens.ui.border_strong.to_iced(),
+                );
+            }
         }
 
         for marker in &self.markers {
@@ -1471,10 +1565,13 @@ pub struct TimelineState {
     last_playhead_us: Option<TimeUs>,
     last_bounds: Option<(u32, u32)>,
     scrubbing: bool,
+    resume_after_scrub: bool,
     scrub_dragged: bool,
     scrub_origin: Option<Point>,
     scrub_edit: Option<ActiveInteractiveEdit>,
     clip_drag: Option<ClipDrag>,
+    pan: Option<(iced::mouse::Button, f32)>,
+    space_down: bool,
     pending_cursor: Option<Point>,
 }
 
@@ -1520,6 +1617,7 @@ fn begin_scrub<Message: TimelineMessage>(
 ) -> canvas::Action<Message> {
     let time = scrub_time_us(viewport, bounds.width, rel_x);
     state.scrubbing = true;
+    state.resume_after_scrub = (program.is_playing)();
     state.scrub_dragged = false;
     state.scrub_origin = Some(origin);
     state.pending_cursor = None;
@@ -1672,7 +1770,7 @@ fn update_clip_drag_cursor(
     let Some(mut drag) = state.clip_drag.take() else {
         return;
     };
-    let position = clamp_point_to_bounds(position, bounds);
+    let position = clip_drag_pointer(position, bounds);
     let rel_x = position.x - bounds.x;
     let rel_y = position.y - bounds.y;
     if drag.candidate.is_none() && !drag.exceeds_threshold(rel_x, rel_y, program.tokens.ui_scale) {
@@ -1787,7 +1885,7 @@ fn finish_clip_drag_release<Message: TimelineMessage>(
         cancel_move_drag(program, &drag, true);
         return canvas::Action::request_redraw().and_capture();
     };
-    let position = clamp_point_to_bounds(raw_position, bounds);
+    let position = clip_drag_pointer(raw_position, bounds);
     if drag.candidate.is_none()
         && !drag.exceeds_threshold(
             position.x - bounds.x,
@@ -1827,6 +1925,24 @@ fn finish_clip_drag_release<Message: TimelineMessage>(
             position.y - bounds.y,
         )
     };
+    if candidate.validity == move_drag::ClipMoveValidity::NewTrack {
+        let Some(kind) = candidate.new_track_kind else {
+            cancel_move_drag(program, &drag, true);
+            return canvas::Action::request_redraw().and_capture();
+        };
+        let Some(message) = Message::move_clip_to_new_track(
+            drag.base_identity,
+            drag.base_revision,
+            drag.clip_id.clone(),
+            kind,
+            candidate.timeline_start,
+        ) else {
+            cancel_move_drag(program, &drag, true);
+            return canvas::Action::capture();
+        };
+        cancel_move_drag(program, &drag, false);
+        return canvas::Action::publish(message).and_capture();
+    }
     let Some(target_track_id) = candidate
         .target_track_id
         .as_ref()
@@ -1868,7 +1984,17 @@ fn finish_clip_drag_release<Message: TimelineMessage>(
         };
         let offset = target_index as i64 - drag.source_track_index as i64;
         let delta = candidate.timeline_start - drag.source_start;
-        let mut commands = Vec::with_capacity(program.selected.len());
+        let overwrite = candidate.validity == move_drag::ClipMoveValidity::Overwrite;
+        let mut commands = Vec::with_capacity(program.selected.len() * 2);
+        if overwrite {
+            commands.extend(
+                program
+                    .selected
+                    .iter()
+                    .cloned()
+                    .map(|clip_id| kerframe_core::EditCommand::RemoveClip { clip_id }),
+            );
+        }
         let mut valid = true;
         for id in &program.selected {
             let Some((source_track, _, clip)) = project.find_clip(id) else {
@@ -1896,16 +2022,50 @@ fn finish_clip_drag_release<Message: TimelineMessage>(
                 valid = false;
                 break;
             };
-            commands.push(kerframe_core::EditCommand::MoveClip {
-                clip_id: id.clone(),
-                target_track_id: target_track.id.clone(),
-                timeline_start: new_start,
-            });
+            if overwrite {
+                let mut copy = clip.clone();
+                copy.timeline_start = new_start;
+                commands.push(kerframe_core::EditCommand::OverwriteClip {
+                    track_id: target_track.id.clone(),
+                    clip: Box::new(copy),
+                });
+            } else {
+                commands.push(kerframe_core::EditCommand::MoveClip {
+                    clip_id: id.clone(),
+                    target_track_id: target_track.id.clone(),
+                    timeline_start: new_start,
+                });
+            }
         }
         if !valid || commands.is_empty() {
             cancel_move_drag(program, &drag, true);
             return canvas::Action::request_redraw().and_capture();
         }
+        let Some(message) = Message::move_clips(drag.base_identity, drag.base_revision, commands)
+        else {
+            cancel_move_drag(program, &drag, true);
+            return canvas::Action::capture();
+        };
+        cancel_move_drag(program, &drag, false);
+        return canvas::Action::publish(message).and_capture();
+    }
+    if candidate.validity == move_drag::ClipMoveValidity::Overwrite {
+        let project = program.snapshot.project();
+        let Some((_, _, clip)) = project.find_clip(&drag.clip_id) else {
+            cancel_move_drag(program, &drag, true);
+            return canvas::Action::request_redraw().and_capture();
+        };
+        let mut copy = clip.clone();
+        copy.timeline_start = candidate.timeline_start;
+        let commands = vec![
+            kerframe_core::EditCommand::RemoveClip {
+                clip_id: drag.clip_id.clone(),
+            },
+            kerframe_core::EditCommand::OverwriteClip {
+                track_id: target_track_id.clone(),
+                clip: Box::new(copy),
+            },
+        ];
         let Some(message) = Message::move_clips(drag.base_identity, drag.base_revision, commands)
         else {
             cancel_move_drag(program, &drag, true);
@@ -1927,6 +2087,14 @@ fn finish_clip_drag_release<Message: TimelineMessage>(
     canvas::Action::publish(message).and_capture()
 }
 
+fn pan_action<M: TimelineMessage>(dx: f32, width: f32) -> canvas::Action<M> {
+    if dx != 0.
+        && let Some(message) = M::timeline_wheel(ScrollDelta::Pixels { x: dx, y: 0. }, 0., width)
+    {
+        return canvas::Action::publish(message);
+    }
+    canvas::Action::request_redraw()
+}
 fn handle_mouse<Message: TimelineMessage>(
     program: &TimelineProgram<'_>,
     state: &mut TimelineState,
@@ -1934,8 +2102,36 @@ fn handle_mouse<Message: TimelineMessage>(
     bounds: Rectangle,
     cursor: iced::mouse::Cursor,
 ) -> Option<canvas::Action<Message>> {
+    use iced::mouse::{Button, Event};
+    if let Some((button, last)) = state.pan {
+        match mouse_event {
+            Event::CursorMoved { position } => {
+                state.pending_cursor = Some(*position);
+                return Some(canvas::Action::request_redraw().and_capture());
+            }
+            Event::ButtonReleased(b) if *b == button => {
+                state.pan = None;
+                let x = cursor
+                    .position()
+                    .or(state.pending_cursor.take())
+                    .map_or(last, |p| p.x);
+                return Some(pan_action(x - last, bounds.width).and_capture());
+            }
+            _ => return Some(canvas::Action::capture()),
+        }
+    }
+    if let Event::ButtonPressed(b) = mouse_event
+        && (*b == Button::Middle || (*b == Button::Left && state.space_down))
+        && !state.scrubbing
+        && state.clip_drag.is_none()
+        && state.handle.is_none()
+        && state.marquee.is_none()
+    {
+        state.pan = Some((*b, cursor.position_over(bounds)?.x));
+        return Some(canvas::Action::request_redraw().and_capture());
+    }
     match mouse_event {
-        iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right) => {
+        Event::ButtonPressed(Button::Right) => {
             let p = cursor.position_over(bounds)?;
             let v = program.viewport_for_bounds(bounds);
             let project = program.snapshot.project();
@@ -1975,7 +2171,7 @@ fn handle_mouse<Message: TimelineMessage>(
                 .map(|m| canvas::Action::publish(m).and_capture())
         }
 
-        iced::mouse::Event::CursorLeft => {
+        Event::CursorLeft => {
             if state.handle.is_some()
                 || state.clip_drag.is_some()
                 || state.scrubbing
@@ -1987,7 +2183,7 @@ fn handle_mouse<Message: TimelineMessage>(
             }
             None
         }
-        iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left) => {
+        Event::ButtonPressed(Button::Left) => {
             state.pending_cursor = None;
             if state.clip_drag.is_some() {
                 return Some(canvas::Action::capture());
@@ -2034,51 +2230,7 @@ fn handle_mouse<Message: TimelineMessage>(
                 state.handle = Some(d);
                 return Some(canvas::Action::capture());
             }
-            if state.alt && program.tool == TimelineTool::Scrub {
-                return Some(handle_move_press(
-                    program, state, bounds, &viewport, rel_x, rel_y,
-                ));
-            }
             Some(match program.tool {
-                TimelineTool::Scrub => {
-                    let project = program.snapshot.project();
-                    let hit = hit_test_timeline(
-                        project,
-                        &viewport,
-                        program.tokens.ui_scale,
-                        rel_x,
-                        rel_y,
-                        bounds.height,
-                        &program.locked_tracks,
-                    );
-                    let hit = match hit {
-                        TimelineHit::LockedTrack { .. } => hit_test_timeline(
-                            project,
-                            &viewport,
-                            program.tokens.ui_scale,
-                            rel_x,
-                            rel_y,
-                            bounds.height,
-                            &BTreeSet::new(),
-                        ),
-                        other => other,
-                    };
-                    match hit {
-                        TimelineHit::Ruler => {
-                            begin_scrub(program, state, bounds, &viewport, rel_x, position)
-                        }
-                        TimelineHit::Clip { clip, .. } => Message::select(Some(clip.id.clone()))
-                            .map_or_else(canvas::Action::capture, |message| {
-                                canvas::Action::publish(message).and_capture()
-                            }),
-                        TimelineHit::Empty => {
-                            begin_scrub(program, state, bounds, &viewport, rel_x, position)
-                        }
-                        TimelineHit::LockedTrack { .. } | TimelineHit::Outside => {
-                            canvas::Action::capture()
-                        }
-                    }
-                }
                 TimelineTool::Razor => {
                     handle_razor_press(program, state, bounds, &viewport, rel_x, rel_y)
                 }
@@ -2087,7 +2239,7 @@ fn handle_mouse<Message: TimelineMessage>(
                 }
             })
         }
-        iced::mouse::Event::CursorMoved { position } => {
+        Event::CursorMoved { position } => {
             if state.handle.is_some()
                 || state.clip_drag.is_some()
                 || state.scrubbing
@@ -2103,10 +2255,14 @@ fn handle_mouse<Message: TimelineMessage>(
             }
             None
         }
-        iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left) => {
+        Event::ButtonReleased(Button::Left) => {
             if let Some(mut d) = state.handle.take() {
                 state.pending_cursor = None;
                 let controller = program.preview_controller.as_ref()?;
+                let volume_id = match &d.handle {
+                    handles::Handle::Volume(id, ..) => Some(id.clone()),
+                    _ => None,
+                };
                 if controller.is_edit_active(d.token) {
                     let p = match cursor.position() {
                         Some(raw) => {
@@ -2124,6 +2280,9 @@ fn handle_mouse<Message: TimelineMessage>(
                     {
                         return Some(canvas::Action::publish(m).and_capture());
                     }
+                }
+                if let Some(id) = volume_id {
+                    controller.clear_clip_volume_preview(&id);
                 }
                 return Some(canvas::Action::request_redraw().and_capture());
             }
@@ -2166,6 +2325,7 @@ fn handle_mouse<Message: TimelineMessage>(
             }
             if state.scrubbing {
                 state.scrubbing = false;
+                let resume = std::mem::take(&mut state.resume_after_scrub);
                 let dragged = state.scrub_dragged;
                 state.scrub_dragged = false;
                 state.scrub_origin = None;
@@ -2180,16 +2340,16 @@ fn handle_mouse<Message: TimelineMessage>(
                     && let Some(controller) = &program.preview_controller
                 {
                     if dragged {
-                        controller.scrub_end(token, final_time);
+                        controller.scrub_end(token, final_time, resume);
                     } else {
-                        controller.scrub_end_click(token, final_time);
+                        controller.scrub_end_click(token, final_time, resume);
                     }
                 }
                 return Some(canvas::Action::request_redraw().and_capture());
             }
             None
         }
-        iced::mouse::Event::WheelScrolled { delta } => {
+        Event::WheelScrolled { delta } => {
             if let Some(position) = cursor.position_over(bounds) {
                 // Iced can deliver several deltas before rebuilding this canvas.
                 if let Some(message) =
@@ -2205,6 +2365,46 @@ fn handle_mouse<Message: TimelineMessage>(
     }
 }
 
+fn draw_overlap_hatch(frame: &mut canvas::Frame, rect: Rectangle, tokens: &ThemeTokens) {
+    if !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return;
+    }
+    let color = tokens.ui.warning.to_iced();
+    frame.fill_rectangle(rect.position(), rect.size(), color.scale_alpha(0.18));
+    frame.stroke_rectangle(
+        rect.position(),
+        rect.size(),
+        canvas::Stroke::default()
+            .with_color(color)
+            .with_width(tokens.metrics.border_width),
+    );
+    let spacing = (7.0 * tokens.ui_scale.max(0.25)).max(3.0);
+    let height = rect.height;
+    let mut start_x = rect.x - height;
+    let end_x = rect.x + rect.width;
+    while start_x < end_x {
+        let t0 = (rect.x - start_x).max(0.0);
+        let t1 = (end_x - start_x).min(height);
+        if t1 > t0 {
+            let line = canvas::Path::line(
+                Point::new(start_x + t0, rect.y + height - t0),
+                Point::new(start_x + t1, rect.y + height - t1),
+            );
+            frame.stroke(
+                &line,
+                canvas::Stroke::default()
+                    .with_color(color.scale_alpha(0.8))
+                    .with_width(tokens.metrics.border_width),
+            );
+        }
+        start_x += spacing;
+    }
+}
+
 fn draw_move_overlay(
     frame: &mut canvas::Frame,
     size: Size,
@@ -2217,6 +2417,82 @@ fn draw_move_overlay(
 ) {
     let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
     let scale = geometry.scale;
+    if let Some(kind) = candidate.new_track_kind {
+        let tracks = &project.timeline.tracks;
+        let (min_top, max_bottom) = if tracks.is_empty() {
+            (geometry.ruler_height, geometry.ruler_height)
+        } else {
+            let mut top = f32::INFINITY;
+            let mut bottom = f32::NEG_INFINITY;
+            for index in 0..tracks.len() {
+                top = top.min(geometry.track_top(index));
+                bottom = bottom.max(geometry.track_top(index) + geometry.track_height_at(index));
+            }
+            (top, bottom)
+        };
+        let row_top = if kind == TrackKind::Audio {
+            max_bottom
+        } else {
+            min_top
+        };
+        let row_height = geometry.track_height;
+        frame.fill_rectangle(
+            Point::new(0.0, row_top),
+            Size::new(size.width, row_height),
+            tokens.ui.bg_hover.to_iced().scale_alpha(0.55),
+        );
+        frame.stroke_rectangle(
+            Point::new(0.0, row_top),
+            Size::new(size.width, row_height),
+            canvas::Stroke::default()
+                .with_color(tokens.nle.selection_ring.to_iced())
+                .with_width(tokens.metrics.border_width),
+        );
+        let prefix = match kind {
+            TrackKind::Video => "V",
+            TrackKind::Audio => "A",
+            TrackKind::OverlayText => "T",
+        };
+        let next_number = tracks.iter().filter(|track| track.kind == kind).count() + 1;
+        let mut row_label = canvas::Text::from(format!("+ {prefix}{next_number}"));
+        row_label.position = Point::new(8.0 * scale, row_top + 4.0 * scale);
+        row_label.color = tokens.ui.text_primary.to_iced();
+        row_label.size = (11.0 * scale).into();
+        row_label.font = fonts::GEIST_MONO;
+        frame.fill_text(row_label);
+        let clip_top = row_top + geometry.clip_inset;
+        let clip_bottom = row_top + row_height - geometry.clip_inset;
+        let start_us = candidate.timeline_start.max(0);
+        let end_us = start_us.saturating_add(drag.duration);
+        let visible_x0 = viewport.time_to_x(start_us).max(0.0);
+        let visible_x1 = viewport.time_to_x(end_us).min(size.width);
+        if visible_x1 > visible_x0 && clip_bottom > clip_top {
+            let rect = Rectangle {
+                x: visible_x0,
+                y: clip_top,
+                width: visible_x1 - visible_x0,
+                height: clip_bottom - clip_top,
+            };
+            let (fill, border) = move_drag::ghost_colors(tokens, drag.clip_is_text, kind, true);
+            frame.fill_rectangle(rect.position(), rect.size(), fill);
+            frame.stroke_rectangle(
+                rect.position(),
+                rect.size(),
+                canvas::Stroke::default()
+                    .with_color(border)
+                    .with_width(2.0 * tokens.metrics.border_width),
+            );
+            if let Some(label) = timeline_label(drag.clip_id.as_str(), rect.width, scale) {
+                let mut text = canvas::Text::from(label);
+                text.position = Point::new(rect.x + 4.0 * scale, rect.y + 4.0 * scale);
+                text.color = tokens.ui.text_primary.to_iced();
+                text.size = (11.0 * scale).into();
+                text.font = fonts::GEIST_MONO;
+                frame.fill_text(text);
+            }
+        }
+        return;
+    }
     let target_index = candidate
         .target_track_index
         .unwrap_or(drag.source_track_index);
@@ -2270,6 +2546,13 @@ fn draw_move_overlay(
             candidate.timeline_start,
         ));
     }
+    let overwrite = candidate.validity == move_drag::ClipMoveValidity::Overwrite;
+    let moved_selected: BTreeSet<ClipId> =
+        if !drag.is_duplicate() && selected.contains(&drag.clip_id) && selected.len() > 1 {
+            selected.clone()
+        } else {
+            BTreeSet::from([drag.clip_id.clone()])
+        };
     for (clip_id, clip_is_text, duration, track_kind, lane_index, start_us) in placements {
         let (clip_top, clip_bottom) = geometry.clip_vertical_range(lane_index);
         let start_us = start_us.max(0);
@@ -2297,6 +2580,33 @@ fn draw_move_overlay(
                 .with_color(border)
                 .with_width(2.0 * tokens.metrics.border_width),
         );
+        if overwrite && let Some(lane) = project.timeline.tracks.get(lane_index) {
+            for existing in &lane.clips {
+                if moved_selected.contains(&existing.id) {
+                    continue;
+                }
+                let overlap_start = start_us.max(existing.timeline_start);
+                let overlap_end = end_us.min(existing.timeline_end());
+                if overlap_end <= overlap_start {
+                    continue;
+                }
+                let overlap_x0 = viewport.time_to_x(overlap_start).max(0.0);
+                let overlap_x1 = viewport.time_to_x(overlap_end).min(size.width);
+                if overlap_x1 > overlap_x0 {
+                    let (lane_top, lane_bottom) = geometry.clip_vertical_range(lane_index);
+                    draw_overlap_hatch(
+                        frame,
+                        Rectangle {
+                            x: overlap_x0,
+                            y: lane_top,
+                            width: overlap_x1 - overlap_x0,
+                            height: (lane_bottom - lane_top).max(0.0),
+                        },
+                        tokens,
+                    );
+                }
+            }
+        }
         if let Some(label) = timeline_label(clip_id.as_str(), rect.width, scale) {
             let mut text = canvas::Text::from(label);
             text.position = Point::new(rect.x + 4.0 * scale, rect.y + 4.0 * scale);
@@ -2364,8 +2674,36 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
             && let Some(c) = &self.preview_controller
         {
             state.pending_cursor = None;
+            if let handles::Handle::Volume(id, ..) = &d.handle {
+                c.clear_clip_volume_preview(id);
+            }
             c.finish_move_edit(d.token, true);
             return Some(canvas::Action::request_redraw().and_capture());
+        }
+        {
+            use iced::keyboard::{Event as KeyEvent, Key, key::Named};
+            match event {
+                canvas::Event::Keyboard(KeyEvent::KeyPressed {
+                    key: Key::Named(Named::Space),
+                    ..
+                }) => state.space_down = true,
+                canvas::Event::Keyboard(KeyEvent::KeyReleased {
+                    key: Key::Named(Named::Space),
+                    ..
+                }) => state.space_down = false,
+                canvas::Event::Window(iced::window::Event::Unfocused)
+                | canvas::Event::Keyboard(KeyEvent::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    ..
+                }) => {
+                    state.space_down = false;
+                    if state.pan.take().is_some() {
+                        state.pending_cursor = None;
+                        return Some(canvas::Action::request_redraw());
+                    }
+                }
+                _ => {}
+            }
         }
         let scrub_stale = state.scrubbing
             && state.scrub_edit.is_some_and(|token| {
@@ -2378,6 +2716,7 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
             });
         if scrub_stale {
             state.scrubbing = false;
+            state.resume_after_scrub = false;
             state.scrub_dragged = false;
             state.scrub_origin = None;
             state.pending_cursor = None;
@@ -2416,6 +2755,7 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
             }
             if state.scrubbing {
                 state.scrubbing = false;
+                state.resume_after_scrub = false;
                 state.scrub_dragged = false;
                 state.scrub_origin = None;
                 if let Some(token) = state.scrub_edit.take()
@@ -2456,6 +2796,13 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
                 state.pending_cursor = None;
                 cancel_move_drag(self, &drag, true);
             }
+            if let Some((_, last)) = &mut state.pan
+                && let Some(p) = state.pending_cursor.take()
+            {
+                let dx = p.x - *last;
+                *last = p.x;
+                return Some(pan_action(dx, bounds.width));
+            }
             process_pending_cursor(self, state, bounds);
             if self.emit_bounds
                 && let Some(message) = take_bounds_message(state, bounds)
@@ -2489,14 +2836,27 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
         bounds: Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> iced::mouse::Interaction {
+        if state.pan.is_some() {
+            return iced::mouse::Interaction::Grabbing;
+        }
+        if state.space_down && cursor.is_over(bounds) {
+            return iced::mouse::Interaction::Grab;
+        }
         if let Some(drag) = &state.clip_drag
             && self.allows_clip_drag(drag)
             && !drag.is_stale(self.snapshot.revision(), self.snapshot.identity())
         {
+            if drag
+                .candidate
+                .as_ref()
+                .is_some_and(|c| !c.validity.is_valid())
+            {
+                return iced::mouse::Interaction::NotAllowed;
+            }
             return iced::mouse::Interaction::Grabbing;
         }
         if state.scrubbing {
-            return iced::mouse::Interaction::Grabbing;
+            return iced::mouse::Interaction::ResizingHorizontally;
         }
         let Some(position) = cursor.position_over(bounds) else {
             return iced::mouse::Interaction::None;
@@ -2512,7 +2872,6 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
             };
         }
         match self.tool {
-            TimelineTool::Scrub => iced::mouse::Interaction::Grab,
             TimelineTool::Razor => {
                 let viewport = self.viewport_for_bounds(bounds);
                 match hit_test_timeline(
@@ -2524,7 +2883,7 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
                     bounds.height,
                     &self.locked_tracks,
                 ) {
-                    TimelineHit::Ruler => iced::mouse::Interaction::Grab,
+                    TimelineHit::Ruler => iced::mouse::Interaction::ResizingHorizontally,
                     hit @ TimelineHit::Clip { .. }
                         if hit
                             .split_target(self.snapshot.project().canvas.fps)
@@ -2532,9 +2891,10 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
                     {
                         iced::mouse::Interaction::Crosshair
                     }
-                    TimelineHit::Clip { .. }
-                    | TimelineHit::LockedTrack { .. }
-                    | TimelineHit::Empty => iced::mouse::Interaction::NotAllowed,
+                    TimelineHit::Clip { .. } | TimelineHit::LockedTrack { .. } => {
+                        iced::mouse::Interaction::NotAllowed
+                    }
+                    TimelineHit::Empty => iced::mouse::Interaction::Crosshair,
                     TimelineHit::Outside => iced::mouse::Interaction::None,
                 }
             }
@@ -2555,10 +2915,10 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
                     bounds.height,
                     locked,
                 ) {
-                    TimelineHit::Ruler | TimelineHit::Clip { .. } => iced::mouse::Interaction::Grab,
-                    TimelineHit::LockedTrack { .. } | TimelineHit::Empty => {
-                        iced::mouse::Interaction::NotAllowed
-                    }
+                    TimelineHit::Ruler => iced::mouse::Interaction::ResizingHorizontally,
+                    TimelineHit::Clip { .. } => iced::mouse::Interaction::None,
+                    TimelineHit::Empty => iced::mouse::Interaction::None,
+                    TimelineHit::LockedTrack { .. } => iced::mouse::Interaction::NotAllowed,
                     TimelineHit::Outside => iced::mouse::Interaction::None,
                 }
             }
@@ -2632,7 +2992,8 @@ impl<'a, Message: TimelineMessage> TimelineWidget<'a, Message> {
         let cursor_in_clip = cursor
             .position()
             .is_some_and(|position| clip.contains(position));
-        let active_gesture = state.handle.is_some()
+        let active_gesture = state.pan.is_some()
+            || state.handle.is_some()
             || state.clip_drag.is_some()
             || state.scrubbing
             || state.marquee.is_some();
@@ -3154,7 +3515,7 @@ mod tests {
         let action = update_timeline(
             &mut state,
             &press,
-            iced::mouse::Cursor::Available(Point::new(400.0, 100.0)),
+            iced::mouse::Cursor::Available(Point::new(400.0, 10.0)),
         )
         .ok_or("press action")?;
         let (message, _, status) = action.into_inner();
@@ -3162,12 +3523,12 @@ mod tests {
         assert_eq!(status, iced::event::Status::Captured);
         assert_eq!(transport.playhead_us(), 5_000_000);
         let drag = canvas::Event::Mouse(iced::mouse::Event::CursorMoved {
-            position: Point::new(200.0, 100.0),
+            position: Point::new(200.0, 10.0),
         });
         let action = update_timeline(
             &mut state,
             &drag,
-            iced::mouse::Cursor::Available(Point::new(200.0, 100.0)),
+            iced::mouse::Cursor::Available(Point::new(200.0, 10.0)),
         )
         .ok_or("drag action")?;
         let (message, redraw_request, status) = action.into_inner();
@@ -3199,7 +3560,7 @@ mod tests {
         let action = update_timeline(
             &mut state,
             &release,
-            iced::mouse::Cursor::Available(Point::new(600.0, 100.0)),
+            iced::mouse::Cursor::Available(Point::new(600.0, 10.0)),
         )
         .ok_or("release action")?;
         let (message, _, status) = action.into_inner();
@@ -3208,13 +3569,13 @@ mod tests {
         assert_eq!(transport.playhead_us(), 7_500_000);
         assert_eq!(controller.active_edit(), None);
         let moved = canvas::Event::Mouse(iced::mouse::Event::CursorMoved {
-            position: Point::new(100.0, 100.0),
+            position: Point::new(100.0, 10.0),
         });
         assert!(
             update_timeline(
                 &mut state,
                 &moved,
-                iced::mouse::Cursor::Available(Point::new(100.0, 100.0)),
+                iced::mouse::Cursor::Available(Point::new(100.0, 10.0)),
             )
             .is_none()
         );
@@ -3305,7 +3666,7 @@ mod tests {
             &mut state,
             &press,
             bounds,
-            iced::mouse::Cursor::Available(Point::new(500.0, 150.0)),
+            iced::mouse::Cursor::Available(Point::new(500.0, 60.0)),
         )
         .ok_or("inside press action")?;
         let (message, _, status) = action.into_inner();
@@ -3893,6 +4254,12 @@ mod tests {
             target_track_id: TrackId,
             timeline_start: TimeUs,
         },
+        MoveClips(Vec<kerframe_core::EditCommand>),
+        MoveToNewTrack {
+            clip_id: ClipId,
+            kind: TrackKind,
+            timeline_start: TimeUs,
+        },
     }
 
     impl TimelineMessage for TestAction {
@@ -3913,6 +4280,28 @@ mod tests {
             Some(Self::Move {
                 clip_id,
                 target_track_id,
+                timeline_start,
+            })
+        }
+
+        fn move_clips(
+            _snapshot_id: u64,
+            _revision: u64,
+            commands: Vec<kerframe_core::EditCommand>,
+        ) -> Option<Self> {
+            Some(Self::MoveClips(commands))
+        }
+
+        fn move_clip_to_new_track(
+            _snapshot_id: u64,
+            _revision: u64,
+            clip_id: ClipId,
+            kind: TrackKind,
+            timeline_start: TimeUs,
+        ) -> Option<Self> {
+            Some(Self::MoveToNewTrack {
+                clip_id,
+                kind,
                 timeline_start,
             })
         }
@@ -4075,7 +4464,7 @@ mod tests {
                 bounds,
                 cursor(seam_x, inside_y),
             ),
-            iced::mouse::Interaction::NotAllowed
+            iced::mouse::Interaction::Crosshair
         );
         assert_eq!(
             <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
@@ -4084,7 +4473,7 @@ mod tests {
                 bounds,
                 cursor(inside_x, ruler_y),
             ),
-            iced::mouse::Interaction::Grab
+            iced::mouse::Interaction::ResizingHorizontally
         );
         assert_eq!(
             <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
@@ -4123,7 +4512,7 @@ mod tests {
                 bounds,
                 cursor(inside_x, inside_y),
             ),
-            iced::mouse::Interaction::Grab
+            iced::mouse::Interaction::None
         );
         let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
             &scrub,
@@ -4144,7 +4533,7 @@ mod tests {
                 bounds,
                 cursor(inside_x, inside_y),
             ),
-            iced::mouse::Interaction::Grabbing
+            iced::mouse::Interaction::ResizingHorizontally
         );
 
         let release_action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
@@ -4669,7 +5058,7 @@ mod tests {
                 bounds,
                 iced::mouse::Cursor::Available(press_point),
             ),
-            iced::mouse::Interaction::Grab
+            iced::mouse::Interaction::None
         );
         let (message, _) =
             move_press(&program, &mut state, bounds, press_point).ok_or("scaled press")?;
@@ -5502,38 +5891,75 @@ mod tests {
         let (message, _) = move_move(&program, &mut state, bounds, point_at(bounds, 310.0, 106.0))
             .ok_or("overlap move")?;
         assert_eq!(message, None);
-        assert_no_move_preview(&program);
+        assert_move_preview(
+            &program,
+            &PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
+                trim: None,
+                clip_id: ClipId::from("a"),
+                source_start: 1_000_000,
+                target_track_id: TrackId::from("t2"),
+                timeline_start: 2_900_000,
+            },
+        );
         assert_eq!(
             state
                 .clip_drag
                 .as_ref()
                 .and_then(|drag| drag.candidate.as_ref())
                 .map(|candidate| candidate.validity),
-            Some(super::move_drag::ClipMoveValidity::Overlap)
+            Some(super::move_drag::ClipMoveValidity::Overwrite)
         );
         let (message, _) =
             move_release(&program, &mut state, bounds, point_at(bounds, 310.0, 106.0))
                 .ok_or("overlap release")?;
-        assert_eq!(message, None);
+        assert!(matches!(
+            message,
+            Some(TestAction::MoveClips(commands))
+                if matches!(commands.as_slice(), [
+                    kerframe_core::EditCommand::RemoveClip { .. },
+                    kerframe_core::EditCommand::OverwriteClip { .. }
+                ])
+        ));
         assert_no_move_preview(&program);
-        assert!(!matches!(message, Some(TestAction::Move { .. })));
 
         let _ = move_press(&program, &mut state, bounds, point_at(bounds, 120.0, 50.0))
             .ok_or("same-track overlap press")?;
         let (message, _) = move_move(&program, &mut state, bounds, point_at(bounds, 470.0, 50.0))
             .ok_or("same-track overlap move")?;
         assert_eq!(message, None);
-        assert_no_move_preview(&program);
+        assert_move_preview(
+            &program,
+            &PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
+                trim: None,
+                clip_id: ClipId::from("a"),
+                source_start: 1_000_000,
+                target_track_id: TrackId::from("t1"),
+                timeline_start: 4_500_000,
+            },
+        );
         assert_eq!(
             state
                 .clip_drag
                 .as_ref()
                 .and_then(|drag| drag.candidate.as_ref())
                 .map(|candidate| candidate.validity),
-            Some(super::move_drag::ClipMoveValidity::Overlap)
+            Some(super::move_drag::ClipMoveValidity::Overwrite)
         );
-        let _ = move_release(&program, &mut state, bounds, point_at(bounds, 470.0, 50.0))
-            .ok_or("same-track overlap release")?;
+        let (message, _) =
+            move_release(&program, &mut state, bounds, point_at(bounds, 470.0, 50.0))
+                .ok_or("same-track overlap release")?;
+        assert!(matches!(
+            message,
+            Some(TestAction::MoveClips(commands))
+                if matches!(commands.as_slice(), [
+                    kerframe_core::EditCommand::RemoveClip { .. },
+                    kerframe_core::EditCommand::OverwriteClip { .. }
+                ])
+        ));
 
         let video_meta = AssetMetadata {
             duration_us: 10_000_000,
@@ -5616,9 +6042,14 @@ mod tests {
             &video_clip,
             TrackKind::Video
         ));
-        assert!(clip_compatible_with_track(
+        assert!(!clip_compatible_with_track(
             &compat_project,
             &video_clip,
+            TrackKind::OverlayText
+        ));
+        assert!(!clip_compatible_with_track(
+            &compat_project,
+            &image_clip,
             TrackKind::OverlayText
         ));
         assert!(clip_compatible_with_track(
@@ -5648,11 +6079,6 @@ mod tests {
         ));
         assert!(clip_compatible_with_track(
             &compat_project,
-            &image_clip,
-            TrackKind::OverlayText
-        ));
-        assert!(clip_compatible_with_track(
-            &compat_project,
             &text_clip,
             TrackKind::OverlayText
         ));
@@ -5666,6 +6092,148 @@ mod tests {
             &text_clip,
             TrackKind::Audio
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn link_badge_requires_at_least_two_group_members() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings::default());
+        let mut single = text_clip("single", 0, 1_000_000);
+        Arc::make_mut(&mut single).link_group = Some("orphan".into());
+        project.push_track(Track {
+            clips: vec![Arc::clone(&single)],
+            ..Track::new(TrackId::from("t1"), TrackKind::OverlayText, "t1")
+        });
+        assert!(!super::clip_badge_text(&project, &single, &BTreeSet::new()).contains("link"));
+        let mut paired = (*single).clone();
+        paired.id = ClipId::from("pair");
+        let mut second = Track::new(TrackId::from("t2"), TrackKind::OverlayText, "t2");
+        second.push_clip(paired);
+        project.push_track(second);
+        assert!(super::clip_badge_text(&project, &single, &BTreeSet::new()).contains("link"));
+        Ok(())
+    }
+
+    #[test]
+    fn move_to_new_track_requires_dragging_beyond_top_or_bottom_edge()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tokens = tokens_for_timeline()?;
+        let snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(1, move_project()));
+        let viewport = TimelineViewport::new(0, 10_000_000, 1000.0)?;
+        let cache = canvas::Cache::new();
+        let program = move_program(
+            snapshot,
+            &tokens,
+            &viewport,
+            &cache,
+            &BTreeSet::new(),
+            Vec::new(),
+            0,
+        );
+        let bounds = move_bounds();
+        let mut state = super::TimelineState::default();
+        let press = point_at(bounds, 120.0, 50.0);
+        move_press(&program, &mut state, bounds, press).ok_or("press")?;
+        let above = point_at(bounds, 130.0, 5.0);
+        move_move(&program, &mut state, bounds, above).ok_or("top move")?;
+        let candidate = state
+            .clip_drag
+            .as_ref()
+            .and_then(|drag| drag.candidate.as_ref())
+            .ok_or("candidate")?;
+        assert_eq!(
+            candidate.validity,
+            super::move_drag::ClipMoveValidity::NewTrack
+        );
+        assert_eq!(candidate.new_track_kind, Some(TrackKind::OverlayText));
+        let (message, _) = move_release(&program, &mut state, bounds, above).ok_or("release")?;
+        assert!(matches!(
+            message,
+            Some(TestAction::MoveToNewTrack {
+                kind: TrackKind::OverlayText,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn move_overlay_draws_overwrite_hatch_and_new_track_ghost()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::advanced::renderer::Headless;
+        let tokens = tokens_for_timeline()?;
+        let mut project = move_project();
+        Arc::make_mut(&mut project.timeline.tracks[0])
+            .clips
+            .push(text_clip("b", 7_000_000, 1_000_000));
+        let viewport = TimelineViewport::new(0, 10_000_000, 1000.0)?;
+        let size = iced::Size::new(1000.0, 300.0);
+        let renderer = pollster::block_on(iced::Renderer::new(
+            crate::fonts::GEIST,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .ok_or("renderer")?;
+        let clip = &project.timeline.tracks[0].clips[0];
+        let drag = super::ClipDrag {
+            base_revision: 1,
+            base_identity: 1,
+            edit: None,
+            duplicate: false,
+            clip_id: clip.id.clone(),
+            source_track_id: TrackId::from("t1"),
+            source_track_index: 0,
+            source_track_kind: TrackKind::OverlayText,
+            source_start: clip.timeline_start,
+            duration: clip.duration,
+            grab_offset_us: 0,
+            press_x: 0.0,
+            press_y: 0.0,
+            clip_is_text: true,
+            last_position: Point::ORIGIN,
+            candidate: None,
+        };
+        let overwrite = super::ClipMoveCandidate {
+            target_track_index: Some(0),
+            target_track_id: Some(TrackId::from("t1")),
+            new_track_kind: None,
+            timeline_start: 7_000_000,
+            snap: None,
+            validity: super::move_drag::ClipMoveValidity::Overwrite,
+        };
+        let mut frame = canvas::Frame::new(&renderer, size);
+        super::draw_move_overlay(
+            &mut frame,
+            size,
+            &viewport,
+            &tokens,
+            &project,
+            &drag,
+            &overwrite,
+            &BTreeSet::new(),
+        );
+        let _ = frame.into_geometry();
+
+        let new_track = super::ClipMoveCandidate {
+            target_track_index: None,
+            target_track_id: None,
+            new_track_kind: Some(TrackKind::OverlayText),
+            timeline_start: 1_000_000,
+            snap: None,
+            validity: super::move_drag::ClipMoveValidity::NewTrack,
+        };
+        let mut frame = canvas::Frame::new(&renderer, size);
+        super::draw_move_overlay(
+            &mut frame,
+            size,
+            &viewport,
+            &tokens,
+            &project,
+            &drag,
+            &new_track,
+            &BTreeSet::new(),
+        );
+        let _ = frame.into_geometry();
         Ok(())
     }
 
@@ -5921,7 +6489,7 @@ mod tests {
         assert!(!state.scrubbing);
         assert!(messages.is_empty());
 
-        // The same click inside the visible slice hits the track surface and starts scrub.
+        // The same click inside the visible slice hits the track surface and starts marquee.
         let visible_point = Point::new(840.0, 105.0);
         let mut shell = iced::advanced::Shell::new(&mut messages);
         widget.update_input_clipped(
@@ -5932,7 +6500,7 @@ mod tests {
             iced::mouse::Cursor::Available(visible_point),
             &mut shell,
         );
-        assert!(state.scrubbing);
+        assert!(state.marquee.is_some());
         assert!(shell.is_event_captured());
         let outside = Point::new(840., -5.);
         widget.update_input_clipped(

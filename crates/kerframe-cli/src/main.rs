@@ -353,6 +353,7 @@ fn run_editor(
     let options = kerframe_ui::app::EditorOptions {
         project,
         project_dir,
+        project_path: args.project,
         playback: None,
         playback_error: None,
     };

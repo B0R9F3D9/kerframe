@@ -1681,7 +1681,7 @@ fn visible_timeline_clips<'a>(
     for (track_index, track) in project.timeline.tracks.iter().enumerate() {
         let track_top = geometry.track_top(track_index);
         if track_top >= canvas_height {
-            break;
+            continue;
         }
         let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
         let (content_top, content_bottom) = geometry.clip_content_range(track_index);

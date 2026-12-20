@@ -30,15 +30,20 @@ pub(super) struct ClipMoveSnap {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ClipMoveValidity {
     Valid,
+    /// Drop is allowed and overwrites the covered portions of clips already on the target track.
+    Overwrite,
+    /// Drop above the top visual track or below the bottom audio track creates a new track.
+    NewTrack,
     NoTrack,
     Locked,
     Incompatible,
+    /// Only duplicate/selection operations that cannot overwrite use this invalid overlap state.
     Overlap,
 }
 
 impl ClipMoveValidity {
     pub(super) fn is_valid(self) -> bool {
-        self == Self::Valid
+        matches!(self, Self::Valid | Self::Overwrite | Self::NewTrack)
     }
 }
 
@@ -46,6 +51,7 @@ impl ClipMoveValidity {
 pub(super) struct ClipMoveCandidate {
     pub(super) target_track_index: Option<usize>,
     pub(super) target_track_id: Option<TrackId>,
+    pub(super) new_track_kind: Option<TrackKind>,
     pub(super) timeline_start: TimeUs,
     pub(super) snap: Option<ClipMoveSnap>,
     pub(super) validity: ClipMoveValidity,
@@ -54,8 +60,8 @@ pub(super) struct ClipMoveCandidate {
 impl ClipMoveCandidate {
     pub(super) fn is_valid(&self) -> bool {
         self.validity.is_valid()
-            && self.target_track_index.is_some()
-            && self.target_track_id.is_some()
+            && (self.new_track_kind.is_some()
+                || (self.target_track_index.is_some() && self.target_track_id.is_some()))
     }
 }
 
@@ -115,6 +121,25 @@ fn raw_track_index(rel_y: f32, geometry: &TimelineGeometry) -> Option<usize> {
     Some(geometry.track_index_at_y(rel_y))
 }
 
+fn display_vertical_bounds(project: &Project, geometry: &TimelineGeometry) -> Option<(f32, f32)> {
+    let tracks = &project.timeline.tracks;
+    if tracks.is_empty() {
+        return None;
+    }
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for index in 0..tracks.len() {
+        let track_top = geometry.track_top(index);
+        let track_height = geometry.track_height_at(index);
+        if !track_top.is_finite() || !track_height.is_finite() {
+            continue;
+        }
+        top = top.min(track_top);
+        bottom = bottom.max(track_top + track_height);
+    }
+    (top.is_finite() && bottom.is_finite()).then_some((top, bottom))
+}
+
 pub(super) fn exact_track_index(
     rel_y: f32,
     geometry: &TimelineGeometry,
@@ -164,12 +189,48 @@ pub(super) fn compute_clip_move(
     let raw = i128::from(pointer_time) - i128::from(drag.grab_offset_us);
     let proposed = raw.clamp(0, i128::from(max_start)) as TimeUs;
     let tracks = &project.timeline.tracks;
+    let is_group_move =
+        !drag.is_duplicate() && selected.contains(&drag.clip_id) && selected.len() > 1;
+    let source_locked = project
+        .find_track(&drag.source_track_id)
+        .is_some_and(|(_, track)| track.locked);
+    if !drag.is_duplicate()
+        && !is_group_move
+        && !source_locked
+        && !locked_tracks.contains(&drag.source_track_id)
+        && let Some((top, bottom)) = display_vertical_bounds(project, &geometry)
+    {
+        let new_track_kind = if drag.source_track_kind == TrackKind::Audio {
+            (pointer_y.is_finite()
+                && pointer_y >= bottom
+                && clip_compatible_with_track(project, source_clip, TrackKind::Audio))
+            .then_some(TrackKind::Audio)
+        } else if pointer_y.is_finite()
+            && pointer_y < top
+            && clip_compatible_with_track(project, source_clip, drag.source_track_kind)
+        {
+            Some(drag.source_track_kind)
+        } else {
+            None
+        };
+        if let Some(kind) = new_track_kind {
+            return ClipMoveCandidate {
+                target_track_index: None,
+                target_track_id: None,
+                new_track_kind: Some(kind),
+                timeline_start: proposed,
+                snap: None,
+                validity: ClipMoveValidity::NewTrack,
+            };
+        }
+    }
     let Some((target_track_index, target_track)) = raw_track_index(pointer_y, &geometry)
         .and_then(|index| tracks.get(index).map(|track| (index, track)))
     else {
         return ClipMoveCandidate {
             target_track_index: None,
             target_track_id: None,
+            new_track_kind: None,
             timeline_start: proposed,
             snap: None,
             validity: ClipMoveValidity::NoTrack,
@@ -181,9 +242,6 @@ pub(super) fn compute_clip_move(
     } else {
         &drag.clip_id
     };
-    let source_locked = project
-        .find_track(&drag.source_track_id)
-        .is_some_and(|(_, track)| track.locked);
     let mut validity = if locked_tracks.contains(&target_track.id)
         || target_track.locked
         || (!drag.is_duplicate()
@@ -198,29 +256,32 @@ pub(super) fn compute_clip_move(
         ClipMoveValidity::Valid
     };
     let unchanged = target_track.id == drag.source_track_id && proposed == drag.source_start;
-    let (timeline_start, snap) = if validity.is_valid() && !unchanged {
-        snap_clip_move_start(
-            project,
-            target_track,
-            markers,
-            playhead_us,
-            skip,
-            raw,
-            drag.duration,
-            SNAP_RADIUS_PX,
-            viewport,
-            geometry.scale,
-        )
-    } else {
-        (proposed, None)
-    };
-    let is_group_move =
-        !drag.is_duplicate() && selected.contains(&drag.clip_id) && selected.len() > 1;
+    let (timeline_start, snap) =
+        if viewport.track_heights.snap_enabled && validity.is_valid() && !unchanged {
+            snap_clip_move_start(
+                project,
+                target_track,
+                markers,
+                playhead_us,
+                skip,
+                raw,
+                drag.duration,
+                SNAP_RADIUS_PX,
+                viewport,
+                geometry.scale,
+            )
+        } else {
+            (proposed, None)
+        };
     if validity.is_valid()
         && !is_group_move
         && overlaps_track(target_track, skip, timeline_start, drag.duration)
     {
-        validity = ClipMoveValidity::Overlap;
+        validity = if drag.is_duplicate() {
+            ClipMoveValidity::Overlap
+        } else {
+            ClipMoveValidity::Overwrite
+        };
     }
     if validity.is_valid() && drag.is_duplicate() && selected.contains(&drag.clip_id) {
         let offset = target_track_index as i64 - drag.source_track_index as i64;
@@ -235,11 +296,7 @@ pub(super) fn compute_clip_move(
             target_track_index,
             timeline_start,
         );
-    } else if validity.is_valid()
-        && !drag.is_duplicate()
-        && selected.contains(&drag.clip_id)
-        && selected.len() > 1
-    {
+    } else if validity.is_valid() && is_group_move {
         let offset = target_track_index as i64 - drag.source_track_index as i64;
         let delta = timeline_start - drag.source_start;
         validity = validate_group_move(project, locked_tracks, selected, delta, offset);
@@ -247,6 +304,7 @@ pub(super) fn compute_clip_move(
     ClipMoveCandidate {
         target_track_index: Some(target_track_index),
         target_track_id: Some(target_track.id.clone()),
+        new_track_kind: None,
         timeline_start,
         snap,
         validity,
@@ -271,11 +329,12 @@ pub(super) fn clip_compatible_with_track(
                 return false;
             };
             match track_kind {
-                TrackKind::Video | TrackKind::OverlayText => asset.kind.is_visual(),
+                TrackKind::Video => asset.kind.is_visual(),
                 TrackKind::Audio => {
                     matches!(asset.kind, AssetKind::Video | AssetKind::Audio)
                         && asset.metadata.has_audio_stream(clip.audio.stream_index)
                 }
+                TrackKind::OverlayText => false,
             }
         }
     }
@@ -416,6 +475,7 @@ fn validate_group_move(
         };
         moved.push((target_index, new_start, new_end));
     }
+    let mut overwrites = false;
     for (index, &(target_index, new_start, new_end)) in moved.iter().enumerate() {
         let Some(target_track) = project.timeline.tracks.get(target_index) else {
             return ClipMoveValidity::Incompatible;
@@ -425,16 +485,20 @@ fn validate_group_move(
                 continue;
             }
             if clip.timeline_start < new_end && clip.timeline_end() > new_start {
-                return ClipMoveValidity::Overlap;
+                overwrites = true;
             }
         }
         for &(other_target, other_start, other_end) in moved.iter().skip(index + 1) {
             if other_target == target_index && new_start < other_end && new_end > other_start {
-                return ClipMoveValidity::Overlap;
+                return ClipMoveValidity::Incompatible;
             }
         }
     }
-    ClipMoveValidity::Valid
+    if overwrites {
+        ClipMoveValidity::Overwrite
+    } else {
+        ClipMoveValidity::Valid
+    }
 }
 
 fn overlaps_track(track: &Track, clip_id: &ClipId, start: TimeUs, duration: TimeUs) -> bool {

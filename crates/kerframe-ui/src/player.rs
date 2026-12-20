@@ -45,7 +45,7 @@ pub struct PlayerPipeline {
     active_session: Option<u64>,
     bind_group_count: u64,
     sampled_size: (u32, u32),
-    last_bounds: Option<(u32, u32)>,
+    last_bounds: Option<(u32, u32, Option<(u32, u32)>, u32)>,
     last_background: Option<Color>,
     linear_background: [f32; 4],
     srgb_target: bool,
@@ -291,6 +291,7 @@ pub enum PlayerFrameState {
 /// over the neutral viewport background.
 #[derive(Debug, Clone)]
 pub struct PlayerPrimitive {
+    native_size: Option<(u32, u32)>,
     state: PlayerFrameState,
     session: u64,
     background: Color,
@@ -306,6 +307,7 @@ impl PlayerPrimitive {
         Self {
             state,
             session: 0,
+            native_size: None,
             background,
         }
     }
@@ -315,6 +317,7 @@ impl PlayerPrimitive {
         Self {
             state,
             session: 0,
+            native_size: None,
             background,
         }
     }
@@ -365,7 +368,25 @@ impl Primitive for PlayerPrimitive {
             pipeline.current_lease = None;
             pipeline.last_bounds = None;
         }
-        let bounds_key = (bounds.width.to_bits(), bounds.height.to_bits());
+        let dpi = _viewport.scale_factor();
+        let bounds_key = (
+            bounds.width.to_bits(),
+            bounds.height.to_bits(),
+            self.native_size,
+            dpi.to_bits(),
+        );
+        let vertices_for = |width, height| {
+            let mut vertices = fit_vertices(width, height, bounds, pipeline.linear_background);
+            if let Some((w, h)) = self.native_size {
+                for v in &mut vertices {
+                    v.position[0] =
+                        v.position[0].signum() * w as f32 / (bounds.width * dpi).max(1.);
+                    v.position[1] =
+                        v.position[1].signum() * h as f32 / (bounds.height * dpi).max(1.);
+                }
+            }
+            vertices
+        };
         match &self.state {
             PlayerFrameState::Clear => {
                 pipeline.frame_key = None;
@@ -375,7 +396,7 @@ impl Primitive for PlayerPrimitive {
             PlayerFrameState::Waiting => {
                 if pipeline.frame_key.is_some() && pipeline.last_bounds != Some(bounds_key) {
                     let (width, height) = pipeline.sampled_size;
-                    let vertices = fit_vertices(width, height, bounds, pipeline.linear_background);
+                    let vertices = vertices_for(width, height);
                     queue.write_buffer(&pipeline.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
                     pipeline.last_bounds = Some(bounds_key);
                 }
@@ -398,12 +419,7 @@ impl Primitive for PlayerPrimitive {
                 if pipeline.sampled_size != (image.width, image.height)
                     || pipeline.last_bounds != Some(bounds_key)
                 {
-                    let vertices = fit_vertices(
-                        image.width,
-                        image.height,
-                        bounds,
-                        pipeline.linear_background,
-                    );
+                    let vertices = vertices_for(image.width, image.height);
                     queue.write_buffer(&pipeline.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
                     pipeline.last_bounds = Some(bounds_key);
                 }
@@ -472,6 +488,7 @@ struct LivePlayerSource {
 /// `App::view`, and requests redraws only while playing or waiting for a paused frame.
 #[derive(Clone)]
 pub struct PlayerProgram {
+    native_size: Option<(u32, u32)>,
     frame: Option<Arc<PreviewFrame>>,
     live: Option<Arc<LivePlayerSource>>,
     background: Color,
@@ -489,11 +506,17 @@ impl std::fmt::Debug for PlayerProgram {
 }
 
 impl PlayerProgram {
+    pub(crate) fn with_native_size(mut self, size: Option<(u32, u32)>) -> Self {
+        self.native_size = size;
+        self
+    }
+
     #[must_use]
     pub fn new(frame: Option<Arc<PreviewFrame>>, background: Color) -> Self {
         Self {
             frame,
             live: None,
+            native_size: None,
             background,
         }
     }
@@ -524,6 +547,7 @@ impl PlayerProgram {
     ) -> Self {
         Self {
             frame: None,
+            native_size: None,
             live: Some(Arc::new(LivePlayerSource {
                 state,
                 playhead,
@@ -576,7 +600,7 @@ impl<Message> shader::Program<Message> for PlayerProgram {
         _cursor: iced::mouse::Cursor,
         _bounds: Rectangle,
     ) -> Self::Primitive {
-        match &self.live {
+        let mut primitive = match &self.live {
             Some(live) => {
                 let state = (live.state)((live.playhead)());
                 PlayerPrimitive::from_state(state, self.background).with_session(live.session)
@@ -588,19 +612,22 @@ impl<Message> shader::Program<Message> for PlayerProgram {
                 };
                 PlayerPrimitive::from_state(state, self.background)
             }
-        }
+        };
+        primitive.native_size = self.native_size;
+        primitive
     }
 }
 
 pub(crate) const METERS_PANEL_VERTICAL_PADDING: f32 = 4.0;
-pub(crate) const METERS_PANEL_HORIZONTAL_PADDING: f32 = 5.0;
-const METERS_WIDTH: f32 = 110.0;
-const METERS_COMPACT_WIDTH: f32 = 92.0;
+
+const METERS_WIDTH: f32 = 64.0;
+const METERS_COMPACT_WIDTH: f32 = 56.0;
 const METERS_NORMAL_TOP: f32 = 4.0;
 const METERS_NORMAL_LED_HEIGHT: f32 = 7.0;
 const METERS_NORMAL_LED_GAP: f32 = 8.0;
 const METERS_NORMAL_LINE_FACTOR: f32 = 1.25;
 const METERS_NORMAL_LUFS_GAP: f32 = 3.0;
+const METERS_LUFS_TOP_GAP: f32 = 4.0;
 const METERS_NORMAL_INNER_PADDING: f32 = 4.0;
 const METERS_NORMAL_TICK_WIDTH: f32 = 26.0;
 const METERS_NORMAL_GAP: f32 = 4.0;
@@ -618,8 +645,10 @@ const METERS_MIN_TICK_HEIGHT: f32 = 24.0;
 pub(crate) fn meters_compact_for_canvas_height(height: f32, scale: f32) -> bool {
     let normal_bars_top =
         (METERS_NORMAL_TOP + METERS_NORMAL_LED_HEIGHT + METERS_NORMAL_LED_GAP) * scale;
-    let normal_lufs_height =
-        (style::FONT_HUD * METERS_NORMAL_LINE_FACTOR * 4.0 + METERS_NORMAL_LUFS_GAP) * scale;
+    let normal_lufs_height = (style::FONT_HUD * METERS_NORMAL_LINE_FACTOR * 4.0
+        + METERS_NORMAL_LUFS_GAP
+        + METERS_LUFS_TOP_GAP)
+        * scale;
     height - normal_bars_top - normal_lufs_height < METERS_COMPACT_THRESHOLD * scale
 }
 
@@ -677,7 +706,9 @@ impl MetersProgram {
                     METERS_COMPACT_LED_HEIGHT * scale,
                     METERS_COMPACT_LED_GAP * scale,
                     line_height,
-                    line_height * 3.0 + (style::FONT_HUD + METERS_COMPACT_LINE_BOTTOM) * scale,
+                    line_height * 3.0
+                        + (style::FONT_HUD + METERS_COMPACT_LINE_BOTTOM + METERS_LUFS_TOP_GAP)
+                            * scale,
                     METERS_COMPACT_TICK_WIDTH * scale,
                     METERS_COMPACT_GAP * scale,
                 )
@@ -688,7 +719,9 @@ impl MetersProgram {
                     METERS_NORMAL_LED_HEIGHT * scale,
                     METERS_NORMAL_LED_GAP * scale,
                     style::FONT_HUD * METERS_NORMAL_LINE_FACTOR * scale,
-                    (style::FONT_HUD * METERS_NORMAL_LINE_FACTOR * 4.0 + METERS_NORMAL_LUFS_GAP)
+                    (style::FONT_HUD * METERS_NORMAL_LINE_FACTOR * 4.0
+                        + METERS_NORMAL_LUFS_GAP
+                        + METERS_LUFS_TOP_GAP)
                         * scale,
                     METERS_NORMAL_TICK_WIDTH * scale,
                     METERS_NORMAL_GAP * scale,
@@ -798,16 +831,23 @@ impl MetersProgram {
                     format!("{db:.0}")
                 };
                 let mut label = canvas::Text::from(label_text);
-                label.position = Point::new(layout.padding, (y - 6.0 * s).max(0.0));
-                label.size = (style::FONT_HUD * s).into();
+                label.position = Point::new(bars_left - 4. * s, (y - 6.0 * s).max(0.0));
+                label.align_x = iced::alignment::Horizontal::Right.into();
+                label.size = (10. * s).into();
                 label.font = fonts::GEIST_MONO;
                 label.color = tokens.nle.ruler_text.to_iced();
                 frame.fill_text(label);
             }
         }
 
+        frame.fill_rectangle(
+            Point::new(0., layout.lufs_top),
+            Size::new(bounds.width, tokens.metrics.border_width),
+            tokens.ui.border_subtle.to_iced(),
+        );
+        let lufs_content_top = layout.lufs_top + 3.0 * s;
         let mut title = canvas::Text::from("LUFS");
-        title.position = Point::new(layout.padding, layout.lufs_top);
+        title.position = Point::new(layout.padding, lufs_content_top);
         title.size = (style::FONT_HUD * s).into();
         title.font = fonts::GEIST_MONO;
         title.color = tokens.ui.text_muted.to_iced();
@@ -825,10 +865,10 @@ impl MetersProgram {
             let mut label = canvas::Text::from(text);
             label.position = Point::new(
                 layout.padding,
-                layout.lufs_top + layout.line_height * (index as f32 + 1.0),
+                lufs_content_top + layout.line_height * (index as f32 + 1.0),
             );
             label.color = tokens.ui.text_primary.to_iced();
-            label.size = (style::FONT_HUD * s).into();
+            label.size = (10. * s).into();
             label.font = fonts::GEIST_MONO;
             label.max_width = (bounds.width - layout.padding * 2.0).max(1.0);
             frame.fill_text(label);

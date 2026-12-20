@@ -52,6 +52,7 @@ iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
 iced_runtime = "0.14"
 iced_wgpu = "0.14"
 objc = "0.2"
+rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "tokio"] }
 
 # CLI / async / diagnostics
 anyhow = "1.0"

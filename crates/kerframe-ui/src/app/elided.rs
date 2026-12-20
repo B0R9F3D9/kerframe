@@ -150,7 +150,7 @@ fn build_paragraph(
     })
 }
 
-fn measure_text(content: &str, size: f32, font: iced::Font) -> f32 {
+pub(super) fn measure_text(content: &str, size: f32, font: iced::Font) -> f32 {
     if content.is_empty() {
         return 0.0;
     }
@@ -163,26 +163,6 @@ fn measure_text(content: &str, size: f32, font: iced::Font) -> f32 {
         text::Wrapping::None,
     );
     paragraph.min_bounds().width
-}
-
-pub(super) fn wrapped_text_height(
-    content: &str,
-    size: f32,
-    font: iced::Font,
-    max_width: f32,
-) -> f32 {
-    if content.is_empty() {
-        return 0.0;
-    }
-    let paragraph = build_paragraph(
-        content,
-        Size::new(max_width.max(1.0), 100_000.0),
-        size,
-        font,
-        alignment::Vertical::Top,
-        text::Wrapping::WordOrGlyph,
-    );
-    paragraph.min_bounds().height
 }
 
 fn elide_text(content: &str, size: f32, font: iced::Font, max_width: f32) -> String {

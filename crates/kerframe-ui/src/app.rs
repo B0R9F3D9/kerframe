@@ -4,9 +4,17 @@ mod actions;
 mod attributes;
 mod elided;
 mod headers;
+mod importing;
+mod media_panel;
 mod menu;
+mod panels;
+mod project_io;
+mod still_frame;
+mod top_menu;
 pub use actions::Action;
 use elided::ElidedText;
+pub use top_menu::TopMenu;
+use top_menu::{MenuItemId, SafeTriangle, SubmenuId};
 type MenuTarget = (iced::Point, Option<ClipId>, Option<TrackId>, TimeUs);
 use kerframe_core::{PropertyChange, Track, TrackKind};
 use std::cell::RefCell;
@@ -21,8 +29,8 @@ use iced::{Alignment, Element, Fill, Length, Subscription, Task, Theme};
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
     ApplyOutcome, ArcSwapOption, AssetId, CanvasSettings, ClipId, CoreError, EditCommand,
-    EditSource, GpuAdapterPolicy, Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId,
-    Transaction,
+    EditSource, GpuAdapterPolicy, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs,
+    TrackId, Transaction,
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
@@ -34,11 +42,12 @@ use crate::gpu_runtime::{
     DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot, install_gpu_hooks,
 };
 use crate::macos;
+use crate::persist::LatestFileWriter;
 use crate::player::{MetersProgram, PlayerFrameState, PlayerProgram};
 use crate::preview_control::{ActiveInteractiveEdit, PreviewController};
 use crate::settings::Settings;
 use crate::style;
-use crate::style::{button_ghost, button_primary, button_secondary, error_banner, panel_container};
+use crate::style::{button_ghost, button_primary, panel_container};
 use crate::theme::{
     DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc, iced_theme,
 };
@@ -48,6 +57,7 @@ use crate::timeline::{
 };
 use crate::timeline_media::TimelineMediaService;
 use crate::transport::{Transport, TransportPlaybackEvent, transport_monotonic_ns};
+use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
 
 #[derive(Default, Clone)]
 struct TimelineClipboard {
@@ -62,12 +72,97 @@ const PREVIEW_SCALES: [PreviewScale; 4] = [
     PreviewScale::Eighth,
 ];
 
+/// Destructive project action gated by the Unsaved changes dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DestructiveIntent {
+    NewProject,
+    Open,
+    OpenRecent(PathBuf),
+    CloseWindow,
+}
+
+/// User choice in the `Save / Don't Save / Cancel` modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsavedDecision {
+    Save,
+    DontSave,
+    Cancel,
+}
+
+/// Collapsible shell panels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelKind {
+    Left,
+    Inspector,
+    Timeline,
+}
+
+/// Panel splitters that commit a new logical size on `MouseUp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitterKind {
+    LeftWidth,
+    InspectorWidth,
+    TimelineHeight,
+}
+
+/// Editable canvas fields in the Project Settings dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectSettingsField {
+    Width,
+    Height,
+    FpsNum,
+    FpsDen,
+    SampleRate,
+}
+
+/// Aspect-ratio presets in Project Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AspectPreset {
+    Widescreen16x9,
+    Vertical9x16,
+    Square1x1,
+}
+
+/// Panels/targets of the Media Pool panel context menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MediaMenuTarget {
+    Bin(MediaBinId),
+    Asset(AssetId),
+    Empty,
+}
+
+/// Verified relocation plan entry produced on a background thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelinkTarget {
+    pub asset_id: AssetId,
+    pub relative_path: String,
+    pub fallback_absolute_path: String,
+    pub metadata: kerframe_core::AssetMetadata,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProjectSettingsDraft {
+    pub width: String,
+    pub height: String,
+    pub custom: bool,
+    pub fps_num: String,
+    pub fps_den: String,
+    pub sample_rate: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     Action(Action),
     Menu(iced::Point, Option<ClipId>, Option<TrackId>, TimeUs),
     Edit(u64, u64, Box<EditCommand>),
     MoveClips(u64, u64, Vec<EditCommand>),
+    MoveClipToNewTrack {
+        snapshot_id: u64,
+        revision: u64,
+        clip_id: ClipId,
+        kind: TrackKind,
+        timeline_start: TimeUs,
+    },
     Select(Option<ClipId>),
     SelectToggle(ClipId),
     SelectRange(ClipId),
@@ -108,6 +203,10 @@ pub enum Message {
     Undo,
     Redo,
     SetTimelineTool(TimelineTool),
+    ToastTick,
+    ToastHover(bool),
+    Reveal,
+    Revealed(Result<(), String>),
     DismissActionError,
     TimelineZoomIn,
     TimelineZoomOut,
@@ -135,6 +234,97 @@ pub enum Message {
     SetTheme(String),
     SystemFontsScan,
     SystemFontsLoaded,
+    NewProject,
+    OpenProject,
+    OpenRecent(PathBuf),
+    RequestSave,
+    RequestSaveAs,
+    OpenProjectSettings,
+    ProjectSettingsInput(ProjectSettingsField, String),
+    Fps(&'static str),
+    DismissWelcome,
+    ProjectSettingsAspect(AspectPreset),
+    ApplyProjectSettings,
+    CancelProjectSettings,
+    UnsavedDecision(UnsavedDecision),
+    SavePickFinished {
+        token: u64,
+        path: Option<PathBuf>,
+    },
+    OpenPickFinished {
+        token: u64,
+        path: Option<PathBuf>,
+    },
+    SaveFinished {
+        token: u64,
+        path: PathBuf,
+        project: Box<Project>,
+        result: Result<(), String>,
+    },
+    OpenFinished {
+        token: u64,
+        path: PathBuf,
+        result: Result<Box<Project>, String>,
+    },
+    CloseRequested,
+    WindowResized(iced::Size),
+    TogglePanel(PanelKind),
+    SplitterCommitted(SplitterKind, f32),
+    SetLeftTab(LeftTab),
+    SetInspectorTab(InspectorTab),
+    PanelMenu(iced::Point, PanelKind),
+    TopMenu(TopMenu),
+    TopMenuHover(TopMenu),
+    TopMenuCursor(iced::Point),
+    SubmenuGraceElapsed {
+        generation: u64,
+    },
+    CloseTopMenu,
+    ToggleSnap,
+    ToggleLink,
+    ToggleSafe,
+    ToggleZoom,
+    SplitSelected,
+    OpenRecentMenu,
+    ResetLayout,
+    FileDropped(PathBuf),
+    ImportFinished {
+        generation: u64,
+        path: PathBuf,
+        result: Result<importing::PreparedImport, String>,
+    },
+    MatchFirstClip,
+    DismissMatchBanner,
+    SetMatchFirstClipPolicy(kerframe_core::MatchFirstClipPolicy),
+    CreateBin,
+    CreateChildBin(MediaBinId),
+    BeginRenameBin(MediaBinId),
+    BinRenameInput(String),
+    CommitBinRename,
+    CancelBinRename,
+    RemoveBin(MediaBinId),
+    MoveAssetToBin(AssetId, Option<MediaBinId>),
+    SelectAsset(AssetId),
+    SelectBin(MediaBinId),
+    MediaMenu(iced::Point, MediaMenuTarget),
+    RelinkMissingMedia,
+    RelinkPickFinished {
+        generation: u64,
+        path: Option<PathBuf>,
+    },
+    RelinkPicked(PathBuf),
+    RelinkFinished {
+        generation: u64,
+        result: Result<Vec<RelinkTarget>, String>,
+    },
+    StillPickFinished {
+        token: u64,
+        path: Option<PathBuf>,
+    },
+    StillExportFinished {
+        path: PathBuf,
+        result: Result<kerframe_render::StillFrameResult, String>,
+    },
 }
 
 impl TimelineMessage for Message {
@@ -168,6 +358,22 @@ impl TimelineMessage for Message {
         Some(Self::MoveClips(snapshot_id, revision, commands))
     }
 
+    fn move_clip_to_new_track(
+        snapshot_id: u64,
+        revision: u64,
+        clip_id: ClipId,
+        kind: TrackKind,
+        timeline_start: TimeUs,
+    ) -> Option<Self> {
+        Some(Self::MoveClipToNewTrack {
+            snapshot_id,
+            revision,
+            clip_id,
+            kind,
+            timeline_start,
+        })
+    }
+
     fn timeline_wheel(delta: iced::mouse::ScrollDelta, x: f32, width: f32) -> Option<Self> {
         Some(Self::TimelineWheel { delta, x, width })
     }
@@ -199,6 +405,8 @@ impl TimelineMessage for Message {
 pub struct EditorOptions {
     pub project: Project,
     pub project_dir: Option<PathBuf>,
+    /// Path of the explicitly opened `.kerframe.json`, when started from the CLI.
+    pub project_path: Option<PathBuf>,
     pub playback: Option<DevicePlayback>,
     pub playback_error: Option<String>,
 }
@@ -267,6 +475,46 @@ pub struct App {
     device_lost_monitor: Arc<DeviceLostMonitor>,
     device_lost_handler: Option<DeviceLostHandler>,
     device_lost_handled: bool,
+    project_path: Option<PathBuf>,
+    saved_project: Option<Project>,
+    show_welcome: bool,
+    unsaved_prompt: Option<DestructiveIntent>,
+    pending_destructive: Option<DestructiveIntent>,
+    project_settings: Option<ProjectSettingsDraft>,
+    save_generation: u64,
+    save_latest: Arc<AtomicU64>,
+    save_lock: Arc<tokio::sync::Mutex<()>>,
+    save_as_generation: u64,
+    pending_save_as_intent: Option<DestructiveIntent>,
+    open_generation: u64,
+    startup_project_path: Option<PathBuf>,
+    layout: UiLayout,
+    layout_writer: Option<LatestFileWriter<UiLayout>>,
+    settings_writer: Option<LatestFileWriter<Settings>>,
+    viewport_size: iced::Size,
+    panel_menu: Option<(iced::Point, PanelKind)>,
+    active_menu: Option<TopMenu>,
+    submenu_open: Option<SubmenuId>,
+    cursor_pos: iced::Point,
+    safe_triangle: Option<SafeTriangle>,
+    submenu_timer_gen: u64,
+    pending_parent_hover: Option<MenuItemId>,
+    submenu_timer_pending: bool,
+    snap_enabled: bool,
+    link_selection: bool,
+    safe_zones: bool,
+    native_zoom: bool,
+    match_banner: Option<CanvasSettings>,
+    asset_selection: Option<AssetId>,
+    bin_rename: Option<(MediaBinId, String)>,
+    media_menu: Option<(iced::Point, MediaMenuTarget)>,
+    relink_generation: u64,
+    still_generation: u64,
+    pending_still_time_us: TimeUs,
+    toast_ticks: u8,
+    toast_hover: bool,
+    toast_path: Option<PathBuf>,
+    status_notice: Option<String>,
 }
 
 fn resolve_theme_for(
@@ -315,6 +563,12 @@ fn transport_end_us(project: &Project) -> TimeUs {
     timeline_end_us(project).max(project.timeline.work_area.map_or(0, |(_, end)| end))
 }
 
+fn current_unix_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
 fn blank_engine() -> ProjectEngine {
     match ProjectEngine::new(Project::new(CanvasSettings::default())) {
         Ok(engine) => engine,
@@ -340,35 +594,12 @@ struct EditorLayoutMetrics {
     meter_width: f32,
 }
 
-fn action_error_height(size: iced::Size, scale: f32, panel_gap: f32, error: &str) -> f32 {
-    let content_width = (size.width - 2.0 * panel_gap).max(1.0);
-    let text_width =
-        (content_width - 12.0 * scale - 6.0 * scale - style::COMPACT_HEIGHT * scale).max(1.0);
-    let text_height = elided::wrapped_text_height(
-        error,
-        style::FONT_HUD * scale,
-        fonts::GEIST_MONO,
-        text_width,
-    );
-    text_height.max(style::COMPACT_HEIGHT * scale) + 8.0 * scale
-}
-
-fn editor_layout_metrics(
-    size: iced::Size,
-    scale: f32,
-    panel_gap: f32,
-    action_error: Option<&str>,
-) -> EditorLayoutMetrics {
+fn editor_layout_metrics(size: iced::Size, scale: f32, panel_gap: f32) -> EditorLayoutMetrics {
     let toolbar_height = (style::CONTROL_HEIGHT + 8.0) * scale;
     let transport_height = (style::CONTROL_HEIGHT + 6.0) * scale;
     let controls_height = (style::CONTROL_HEIGHT + 6.0) * scale;
-    let error_height = action_error
-        .map(|error| action_error_height(size, scale, panel_gap, error))
-        .unwrap_or(0.0);
-    let gap_count = if action_error.is_some() { 5.0 } else { 4.0 };
     let content_height = (size.height - 2.0 * panel_gap).max(0.0);
-    let fixed =
-        toolbar_height + transport_height + controls_height + error_height + gap_count * panel_gap;
+    let fixed = toolbar_height + transport_height + controls_height + 4.0 * panel_gap;
     let remaining = (content_height - fixed).max(0.0);
     let min_timeline = (crate::timeline::RULER_HEIGHT
         + crate::timeline::DEFAULT_TRACK_HEIGHT
@@ -482,6 +713,19 @@ impl App {
             PreviewScale::Full,
             Arc::clone(&transport),
         );
+        let startup_project_path =
+            if settings.general.startup == kerframe_core::StartupBehavior::LastProject {
+                settings
+                    .recent_projects
+                    .iter()
+                    .find(|recent| recent.is_available())
+                    .map(|recent| recent.path.clone())
+            } else {
+                None
+            };
+        let saved_project = Some(snapshot.project().clone());
+        let show_welcome = startup_project_path.is_none()
+            || settings.general.startup == kerframe_core::StartupBehavior::Welcome;
         Self {
             engine,
             snapshot,
@@ -494,7 +738,7 @@ impl App {
             ruler_cache: canvas::Cache::new(),
             timeline_key: RefCell::new(None),
             timeline_view,
-            timeline_tool: TimelineTool::Scrub,
+            timeline_tool: TimelineTool::Move,
             selected_clips: BTreeSet::new(),
             selection_anchor: None,
             attributes_clipboard: None,
@@ -532,6 +776,46 @@ impl App {
             device_lost_monitor,
             device_lost_handler,
             device_lost_handled: false,
+            project_path: None,
+            saved_project,
+            show_welcome,
+            unsaved_prompt: None,
+            pending_destructive: None,
+            project_settings: None,
+            save_generation: 0,
+            save_latest: Arc::new(AtomicU64::new(0)),
+            save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            save_as_generation: 0,
+            pending_save_as_intent: None,
+            open_generation: 0,
+            startup_project_path,
+            layout: UiLayout::default(),
+            layout_writer: None,
+            settings_writer: None,
+            viewport_size: iced::Size::new(1280.0, 800.0),
+            panel_menu: None,
+            active_menu: None,
+            submenu_open: None,
+            cursor_pos: iced::Point::ORIGIN,
+            safe_triangle: None,
+            submenu_timer_gen: 0,
+            pending_parent_hover: None,
+            submenu_timer_pending: false,
+            snap_enabled: true,
+            link_selection: false,
+            safe_zones: false,
+            native_zoom: false,
+            match_banner: None,
+            asset_selection: None,
+            bin_rename: None,
+            media_menu: None,
+            relink_generation: 0,
+            still_generation: 0,
+            pending_still_time_us: 0,
+            toast_ticks: 0,
+            toast_hover: false,
+            toast_path: None,
+            status_notice: None,
         }
     }
 
@@ -576,9 +860,14 @@ impl App {
         let EditorOptions {
             project,
             project_dir,
+            project_path,
             playback,
             playback_error,
         } = options;
+        let mut settings = settings;
+        if let Some(path) = &project_path {
+            settings.record_recent_project(path.clone(), current_unix_s());
+        }
         let tokens = resolve_theme(&registry, &settings);
         let theme_registry = registry;
         let engine = match recovery_snapshot {
@@ -602,6 +891,22 @@ impl App {
             PreviewScale::Full,
             Arc::clone(&transport),
         );
+        let explicit_project = project_path.is_some();
+        let startup_project_path = if !explicit_project
+            && settings.general.startup == kerframe_core::StartupBehavior::LastProject
+        {
+            settings
+                .recent_projects
+                .iter()
+                .find(|recent| recent.is_available())
+                .map(|recent| recent.path.clone())
+        } else {
+            None
+        };
+        let saved_project = Some(snapshot.project().clone());
+        let show_welcome = !explicit_project
+            && (settings.general.startup == kerframe_core::StartupBehavior::Welcome
+                || startup_project_path.is_none());
         let app = Self {
             engine,
             snapshot,
@@ -614,7 +919,7 @@ impl App {
             ruler_cache: canvas::Cache::new(),
             timeline_key: RefCell::new(None),
             timeline_view,
-            timeline_tool: TimelineTool::Scrub,
+            timeline_tool: TimelineTool::Move,
             selected_clips: BTreeSet::new(),
             selection_anchor: None,
             attributes_clipboard: None,
@@ -652,6 +957,46 @@ impl App {
             device_lost_monitor,
             device_lost_handler,
             device_lost_handled: false,
+            project_path,
+            saved_project,
+            show_welcome,
+            unsaved_prompt: None,
+            pending_destructive: None,
+            project_settings: None,
+            save_generation: 0,
+            save_latest: Arc::new(AtomicU64::new(0)),
+            save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            save_as_generation: 0,
+            pending_save_as_intent: None,
+            open_generation: 0,
+            startup_project_path,
+            layout: UiLayout::default(),
+            layout_writer: None,
+            settings_writer: None,
+            viewport_size: iced::Size::new(1280.0, 800.0),
+            panel_menu: None,
+            active_menu: None,
+            submenu_open: None,
+            cursor_pos: iced::Point::ORIGIN,
+            safe_triangle: None,
+            submenu_timer_gen: 0,
+            pending_parent_hover: None,
+            submenu_timer_pending: false,
+            snap_enabled: true,
+            link_selection: false,
+            safe_zones: false,
+            native_zoom: false,
+            match_banner: None,
+            asset_selection: None,
+            bin_rename: None,
+            media_menu: None,
+            relink_generation: 0,
+            still_generation: 0,
+            pending_still_time_us: 0,
+            toast_ticks: 0,
+            toast_hover: false,
+            toast_path: None,
+            status_notice: None,
         };
         Ok(app)
     }
@@ -659,35 +1004,46 @@ impl App {
     /// Schedules heavy GPU preview initialization and deferred audio worker startup after the
     /// first window frame is presented. Errors and readiness arrive as iced tasks; the latest
     /// project snapshot and playhead are used when initialization finishes.
+    fn start_preview_init_task(&mut self) -> Task<Message> {
+        if self.preview_init_started {
+            return Task::none();
+        }
+        self.preview_init_started = true;
+        let slot = Arc::clone(&self.preview_slot);
+        let transport = Arc::clone(&self.transport);
+        let project_dir = self.project_dir.clone();
+        let started = self.startup_started;
+        let gpu_slot = Arc::clone(&self.gpu_slot);
+        Task::perform(
+            async move {
+                let result = match gpu_slot.wait().await {
+                    Ok(gpu) => tokio::task::spawn_blocking(move || {
+                        build_preview_renderer(gpu, project_dir, transport)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("Preview init task failed: {error}"))),
+                    Err(error) => Err(format!("Preview GPU unavailable: {error}")),
+                };
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+                if let Some(started) = started {
+                    tracing::info!(
+                        elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
+                        "preview initialization finished"
+                    );
+                }
+            },
+            |()| Message::PreviewInitialized,
+        )
+    }
+
     fn background_init_task(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
-        if !self.preview_init_started {
-            self.preview_init_started = true;
-            let slot = Arc::clone(&self.preview_slot);
-            let transport = Arc::clone(&self.transport);
-            let project_dir = self.project_dir.clone();
-            let started = self.startup_started;
-            let gpu_slot = Arc::clone(&self.gpu_slot);
-            tasks.push(Task::perform(
-                async move {
-                    let result = match gpu_slot.wait().await {
-                        Ok(gpu) => tokio::task::spawn_blocking(move || {
-                            build_preview_renderer(gpu, project_dir, transport)
-                        })
-                        .await
-                        .unwrap_or_else(|error| Err(format!("Preview init task failed: {error}"))),
-                        Err(error) => Err(format!("Preview GPU unavailable: {error}")),
-                    };
-                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
-                    if let Some(started) = started {
-                        tracing::info!(
-                            elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
-                            "preview initialization finished"
-                        );
-                    }
-                },
-                |()| Message::PreviewInitialized,
-            ));
+        if self.startup_project_path.is_some() {
+            if let Some(path) = self.startup_project_path.take() {
+                tasks.push(self.begin_open_path(&path));
+            }
+        } else if !self.preview_init_started {
+            tasks.push(self.start_preview_init_task());
         }
         if let Some(factory) = self.playback_factory.take() {
             let slot = Arc::clone(&self.playback_slot);
@@ -740,6 +1096,7 @@ impl App {
         self.tokens = tokens;
         self.theme_generation = self.theme_generation.wrapping_add(1);
         self.settings.theme = theme_id.to_owned();
+        self.schedule_settings_save();
         self.clear_timeline_caches();
         *self.timeline_key.borrow_mut() = None;
         self.sync_timeline_media();
@@ -801,7 +1158,10 @@ impl App {
                     .unwrap_or(crate::timeline::DEFAULT_TRACK_HEIGHT)
             })
             .collect();
-        viewport.with_track_heights(heights)
+        let mut view = viewport.with_track_heights(heights);
+        view.track_heights
+            .arrange(self.snapshot.project(), self.snap_enabled);
+        view
     }
 
     /// Session-only track height in logical pixels; never touches `Project`, `Undo/Redo` or
@@ -910,8 +1270,15 @@ impl App {
         self.set_timeline_view(next)
     }
 
+    fn notify(&mut self, notice: String, path: Option<PathBuf>) {
+        self.status_notice = Some(notice);
+        self.toast_ticks = 45;
+        self.toast_hover = false;
+        self.toast_path = path;
+    }
     fn record_action_error(&mut self, message: String) {
         tracing::warn!(%message, "editor action rejected");
+        self.notify(message.clone(), None);
         self.action_error = Some(message);
     }
 
@@ -947,6 +1314,25 @@ impl App {
     fn select_single(&mut self, id: Option<ClipId>) {
         self.selection_anchor = id.clone();
         self.selected_clips = id.into_iter().collect();
+        if self.link_selection
+            && let Some(group) = self
+                .selection_anchor
+                .as_ref()
+                .and_then(|id| self.snapshot.project().find_clip(id))
+                .and_then(|(_, _, clip)| clip.link_group.as_ref())
+        {
+            self.selected_clips.extend(
+                self.snapshot
+                    .project()
+                    .timeline
+                    .tracks
+                    .iter()
+                    .filter(|t| !t.locked)
+                    .flat_map(|t| t.clips.iter())
+                    .filter(|c| c.link_group.as_ref() == Some(group))
+                    .map(|c| c.id.clone()),
+            );
+        }
         self.clear_timeline_caches();
     }
 
@@ -964,12 +1350,10 @@ impl App {
     }
 
     fn select_clip_range(&mut self, id: ClipId) {
-        let ordered: Vec<ClipId> = self
-            .snapshot
-            .project()
-            .timeline
-            .tracks
-            .iter()
+        let project = self.snapshot.project();
+        let ordered: Vec<ClipId> = crate::timeline::display_order(project)
+            .into_iter()
+            .map(|i| &project.timeline.tracks[i])
             .filter(|track| !track.locked)
             .flat_map(|track| track.clips.iter().map(|clip| clip.id.clone()))
             .collect();
@@ -1092,11 +1476,21 @@ impl App {
         self.clipboard = TimelineClipboard::default();
         self.menu = None;
         self.gap_menu = None;
+        self.panel_menu = None;
+        self.close_top_menu();
+        self.project_settings = None;
+        self.saved_project = Some(snapshot.project().clone());
+        self.asset_selection = None;
+        self.bin_rename = None;
+        self.media_menu = None;
+        self.match_banner = None;
+        self.unsaved_prompt = None;
+        self.pending_destructive = None;
         self.track_heights.clear();
         self.export = None;
         self.rename = None;
         self.rename_focus = None;
-        self.timeline_tool = TimelineTool::Scrub;
+        self.timeline_tool = TimelineTool::Move;
         self.timeline_view = TimelineView::fit(timeline_bound_us(snapshot.project()));
         self.clear_timeline_caches();
         *self.timeline_key.borrow_mut() = None;
@@ -1215,15 +1609,27 @@ impl App {
         {
             self.selection_anchor = self.selected_clips.iter().next().cloned();
         }
+        let audio_only = self.snapshot.revision() != snapshot.revision()
+            && kerframe_core::projects_equivalent_ignoring_audio_mix_params(
+                self.snapshot.project(),
+                snapshot.project(),
+            );
         self.snapshot = Arc::clone(snapshot);
-        self.preview_controller
-            .on_project_changed(Arc::clone(&self.snapshot));
+        if audio_only {
+            self.preview_controller
+                .on_project_changed_audio_only(Arc::clone(&self.snapshot));
+        } else {
+            self.preview_controller
+                .on_project_changed(Arc::clone(&self.snapshot));
+        }
         self.transport
             .update_end_us(transport_end_us(snapshot.project()));
         self.transport.update_project(Arc::clone(&self.snapshot));
         self.normalize_timeline_view();
-        self.submit_preview_request();
-        self.sync_timeline_media();
+        if !audio_only {
+            self.submit_preview_request();
+            self.sync_timeline_media();
+        }
     }
 
     fn sync_timeline_media(&self) {
@@ -1319,11 +1725,35 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(message, Message::Action(Action::Close)) && self.active_menu.is_some() {
+            self.dismiss_top_menu();
+            return Task::none();
+        }
+        if self.active_menu.is_some()
+            && matches!(
+                message,
+                Message::NewProject
+                    | Message::OpenProject
+                    | Message::RequestSave
+                    | Message::RequestSaveAs
+                    | Message::OpenProjectSettings
+                    | Message::OpenRecent(_)
+                    | Message::Action(_)
+                    | Message::Undo
+                    | Message::Redo
+                    | Message::TogglePanel(_)
+                    | Message::SetPreviewScale(_)
+                    | Message::ResetLayout
+            )
+        {
+            self.close_top_menu();
+        }
         if matches!(
             message,
             Message::Action(_)
                 | Message::Edit(..)
                 | Message::MoveClips(..)
+                | Message::MoveClipToNewTrack { .. }
                 | Message::AddTrack(_)
                 | Message::SplitClip { .. }
                 | Message::Property(_)
@@ -1341,6 +1771,7 @@ impl App {
             | Message::BeginRename(_)
             | Message::Edit(..)
             | Message::MoveClips(..)
+            | Message::MoveClipToNewTrack { .. }
             | Message::Select(_)
             | Message::SelectToggle(_)
             | Message::SelectRange(_)
@@ -1355,6 +1786,10 @@ impl App {
         }
         match message {
             Message::Action(a) => {
+                if a == Action::ExportStill {
+                    self.clear_rename_state();
+                    return self.export_still_frame();
+                }
                 if a == Action::Close {
                     self.clear_rename_state();
                     self.action(a);
@@ -1567,8 +2002,7 @@ impl App {
             }
             Message::TogglePlayback => {
                 self.reset_scrub();
-                self.transport.toggle_play();
-                self.submit_preview_request();
+                self.preview_controller.toggle_playback();
                 Task::none()
             }
             Message::DeviceLost(info) => {
@@ -1650,7 +2084,45 @@ impl App {
                 self.set_timeline_tool(tool);
                 Task::none()
             }
+            Message::ToastTick => {
+                if !self.toast_hover {
+                    self.toast_ticks = self.toast_ticks.saturating_sub(1);
+                    if self.toast_ticks == 0 {
+                        self.status_notice = None;
+                        self.toast_path = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::ToastHover(h) => {
+                self.toast_hover = h;
+                Task::none()
+            }
+            Message::Reveal => {
+                let Some(path) = self.toast_path.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || panels::reveal(&path))
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::Revealed,
+                )
+            }
+            Message::Revealed(result) => {
+                if let Err(err) = result {
+                    self.record_action_error(err);
+                }
+                Task::none()
+            }
             Message::DismissActionError => {
+                self.toast_ticks = 0;
+                self.toast_hover = false;
+                self.status_notice = None;
+                self.toast_path = None;
                 self.action_error = None;
                 Task::none()
             }
@@ -1700,6 +2172,54 @@ impl App {
                 }
                 Task::none()
             }
+            Message::MoveClipToNewTrack {
+                snapshot_id,
+                revision,
+                clip_id,
+                kind,
+                timeline_start,
+            } => {
+                if snapshot_id == self.snapshot.identity()
+                    && revision == self.snapshot.revision()
+                    && self.timeline_tool == TimelineTool::Move
+                {
+                    self.reset_scrub();
+                    let source_track = self
+                        .snapshot
+                        .project()
+                        .find_clip(&clip_id)
+                        .map(|(track, _, _)| track.id.clone());
+                    if let Some(source_track) = source_track
+                        && !self.is_track_locked(&source_track)
+                    {
+                        let (base, name) = match kind {
+                            TrackKind::Video => ("track_video", "Video"),
+                            TrackKind::Audio => ("track_audio", "Audio"),
+                            TrackKind::OverlayText => ("track_text", "Text"),
+                        };
+                        let track = Track::new(self.engine.fresh_track_id(base), kind, name);
+                        let target_track_id = track.id.clone();
+                        let transaction = Transaction::new(
+                            "Move clip to new track",
+                            EditSource::Human,
+                            vec![
+                                EditCommand::AddTrack { track },
+                                EditCommand::MoveClip {
+                                    clip_id,
+                                    target_track_id,
+                                    timeline_start,
+                                },
+                            ],
+                        );
+                        if self.apply_gesture_transaction(transaction).is_err() {
+                            self.preview_controller.cancel_interactions(true);
+                        }
+                    } else {
+                        self.preview_controller.cancel_interactions(true);
+                    }
+                }
+                Task::none()
+            }
             Message::TimelineBounds { width, height } => {
                 self.timeline_bounds = (width, height);
                 self.sync_timeline_media();
@@ -1730,6 +2250,231 @@ impl App {
                 }
                 Task::none()
             }
+            Message::NewProject => self.request_destructive(DestructiveIntent::NewProject),
+            Message::OpenProject => self.request_destructive(DestructiveIntent::Open),
+            Message::OpenRecent(path) => {
+                self.request_destructive(DestructiveIntent::OpenRecent(path))
+            }
+            Message::RequestSave => self.request_save(),
+            Message::RequestSaveAs => self.request_save_as(),
+            Message::OpenProjectSettings => {
+                self.open_project_settings();
+                Task::none()
+            }
+            Message::ProjectSettingsInput(field, value) => {
+                self.project_settings_input(field, value);
+                Task::none()
+            }
+            Message::DismissWelcome => {
+                self.show_welcome = false;
+                Task::none()
+            }
+            Message::Fps(label) => {
+                if let Some(d) = self.project_settings.as_mut() {
+                    d.custom = label == "Custom";
+                    if let Some((_, n, k)) = panels::FPS.iter().find(|v| v.0 == label) {
+                        d.fps_num = n.to_string();
+                        d.fps_den = k.to_string();
+                    }
+                }
+                Task::none()
+            }
+            Message::ProjectSettingsAspect(preset) => {
+                self.project_settings_aspect(preset);
+                Task::none()
+            }
+            Message::ApplyProjectSettings => {
+                self.apply_project_settings();
+                Task::none()
+            }
+            Message::CancelProjectSettings => {
+                self.project_settings = None;
+                Task::none()
+            }
+            Message::UnsavedDecision(decision) => self.apply_unsaved_decision(decision),
+            Message::SavePickFinished { token, path } => self.handle_save_pick(token, path),
+            Message::OpenPickFinished { token, path } => self.handle_open_pick(token, path),
+            Message::SaveFinished {
+                token,
+                path,
+                project,
+                result,
+            } => self.handle_save_finished(token, path, project, result),
+            Message::OpenFinished {
+                token,
+                path,
+                result,
+            } => self.handle_open_finished(token, path, result),
+            Message::CloseRequested => self.request_destructive(DestructiveIntent::CloseWindow),
+            Message::WindowResized(size) => {
+                self.viewport_size = size;
+                self.clamp_layout_to_viewport();
+                Task::none()
+            }
+            Message::TogglePanel(kind) => {
+                match kind {
+                    PanelKind::Left => self.layout.left_collapsed = !self.layout.left_collapsed,
+                    PanelKind::Inspector => {
+                        self.layout.inspector_collapsed = !self.layout.inspector_collapsed;
+                    }
+                    PanelKind::Timeline => {
+                        self.layout.timeline_collapsed = !self.layout.timeline_collapsed;
+                    }
+                }
+                self.schedule_layout_save();
+                Task::none()
+            }
+            Message::SplitterCommitted(kind, size) => {
+                self.commit_splitter(kind, size);
+                Task::none()
+            }
+            Message::SetLeftTab(tab) => {
+                if self.layout.active_left_tab != tab {
+                    self.layout.active_left_tab = tab;
+                    self.schedule_layout_save();
+                }
+                Task::none()
+            }
+            Message::SetInspectorTab(tab) => {
+                if self.layout.active_inspector_tab != tab {
+                    self.layout.active_inspector_tab = tab;
+                    self.schedule_layout_save();
+                }
+                Task::none()
+            }
+            Message::PanelMenu(point, kind) => {
+                self.menu = None;
+                self.gap_menu = None;
+                self.close_top_menu();
+                self.panel_menu = Some((point, kind));
+                Task::none()
+            }
+            Message::TopMenu(menu) => {
+                self.toggle_top_menu(menu);
+                Task::none()
+            }
+            Message::TopMenuHover(menu) => {
+                self.hover_top_menu(menu);
+                Task::none()
+            }
+            Message::TopMenuCursor(point) => self.handle_top_menu_cursor(point),
+            Message::SubmenuGraceElapsed { generation } => {
+                self.handle_submenu_grace_elapsed(generation);
+                Task::none()
+            }
+            Message::CloseTopMenu => {
+                self.close_top_menu();
+                Task::none()
+            }
+            Message::SplitSelected => {
+                if let Some(clip_id) = self.primary_selected_clip() {
+                    self.update(Message::SplitClip {
+                        clip_id,
+                        at_us: self.transport.playhead_us(),
+                    })
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleLink => {
+                self.link_selection = !self.link_selection;
+                Task::none()
+            }
+            Message::ToggleSafe => {
+                self.safe_zones = !self.safe_zones;
+                self.native_zoom = false;
+                Task::none()
+            }
+            Message::ToggleZoom => {
+                self.native_zoom = !self.native_zoom;
+                self.safe_zones = false;
+                Task::none()
+            }
+            Message::ToggleSnap => {
+                self.snap_enabled = !self.snap_enabled;
+                Task::none()
+            }
+            Message::OpenRecentMenu => {
+                self.menu = None;
+                self.gap_menu = None;
+                self.panel_menu = None;
+                self.open_recent_submenu_at(self.cursor_pos);
+                Task::none()
+            }
+            Message::ResetLayout => {
+                self.panel_menu = None;
+                self.reset_layout();
+                Task::none()
+            }
+            Message::FileDropped(path) => self.handle_file_dropped(path),
+            Message::ImportFinished {
+                generation,
+                path,
+                result,
+            } => self.handle_import_finished(generation, path, result),
+            Message::MatchFirstClip => self.accept_match_first_clip(),
+            Message::DismissMatchBanner => self.dismiss_match_first_clip(),
+            Message::SetMatchFirstClipPolicy(policy) => self.set_match_first_clip_policy(policy),
+            Message::CreateBin => self.create_bin_action(None),
+            Message::CreateChildBin(parent) => self.create_bin_action(Some(parent)),
+            Message::BeginRenameBin(bin_id) => {
+                self.bin_rename = self
+                    .snapshot
+                    .project()
+                    .bins
+                    .iter()
+                    .find(|bin| bin.id == bin_id)
+                    .map(|bin| (bin_id, bin.name.clone()));
+                self.media_menu = None;
+                Task::none()
+            }
+            Message::BinRenameInput(value) => {
+                if let Some((_, current)) = self.bin_rename.as_mut() {
+                    *current = value;
+                }
+                Task::none()
+            }
+            Message::CommitBinRename => {
+                self.commit_bin_rename();
+                Task::none()
+            }
+            Message::CancelBinRename => {
+                self.bin_rename = None;
+                Task::none()
+            }
+            Message::RemoveBin(bin_id) => {
+                self.remove_bin_action(bin_id);
+                Task::none()
+            }
+            Message::MoveAssetToBin(asset_id, bin_id) => {
+                self.move_asset_to_bin_action(asset_id, bin_id);
+                Task::none()
+            }
+            Message::SelectAsset(asset_id) => {
+                self.asset_selection = Some(asset_id);
+                Task::none()
+            }
+            Message::SelectBin(_) => Task::none(),
+            Message::MediaMenu(point, target) => {
+                self.menu = None;
+                self.gap_menu = None;
+                self.panel_menu = None;
+                self.close_top_menu();
+                self.media_menu = Some((point, target));
+                Task::none()
+            }
+            Message::RelinkMissingMedia => self.begin_relink_dialog(),
+            Message::RelinkPickFinished { generation, path } => {
+                self.handle_relink_pick(generation, path)
+            }
+            Message::RelinkPicked(path) => self.begin_relink_path(path),
+            Message::RelinkFinished { generation, result } => {
+                self.handle_relink_finished(generation, result)
+            }
+            Message::StillPickFinished { token, path } => self.handle_still_pick(token, path),
+            Message::StillExportFinished { path, result } => {
+                self.handle_still_finished(path, result)
+            }
         }
     }
 
@@ -1757,19 +2502,17 @@ impl App {
             self.timeline_label_cache.clear();
         }
         let base = iced::widget::responsive(move |size| self.editor_view(size));
-        self.overlay(base.into())
+        let base = self.overlay(base.into());
+        let editor = menu::arrows(self.shell_overlays(base));
+        self.toast(editor)
     }
 
     fn editor_view<'a>(&'a self, size: iced::Size) -> Element<'a, Message> {
         let viewport =
             self.with_track_heights(self.timeline_view.viewport(self.timeline_bounds.0.max(1.0)));
         let scale = self.tokens.ui_scale;
-        let metrics = editor_layout_metrics(
-            size,
-            scale,
-            self.tokens.metrics.panel_gap,
-            self.action_error.as_deref(),
-        );
+        let metrics = editor_layout_metrics(size, scale, self.tokens.metrics.panel_gap);
+        let layout = self.effective_layout(size);
         let transport_playhead = Arc::clone(&self.transport);
         let playhead: Arc<dyn Fn() -> TimeUs + Send + Sync> =
             Arc::new(move || transport_playhead.playhead_us());
@@ -1825,7 +2568,7 @@ impl App {
             Arc::clone(&is_playing),
         );
 
-        let toolbar = self.toolbar();
+        let toolbar = self.toolbar(size);
         let ruler_program = TimelineProgram::new(
             Arc::clone(&self.snapshot),
             self.tokens.clone(),
@@ -1846,80 +2589,118 @@ impl App {
             .width(Fill)
             .height(Length::Fixed(crate::timeline::RULER_HEIGHT * scale))
             .into();
-        let player_widget = shader(player).width(Fill).height(Fill);
+        let c = &self.snapshot.project().canvas;
+        let dimensions = (c.width, c.height);
+        let player_widget = shader(player.with_native_size(self.native_zoom.then_some(dimensions)))
+            .width(Fill)
+            .height(Fill);
+        let mut player_widget = iced::widget::stack![player_widget].width(Fill).height(Fill);
+        if self.safe_zones {
+            let ratio = c.width as f32 / c.height.max(1) as f32;
+            player_widget = player_widget.push(iced::widget::responsive(move |bounds| {
+                let width = bounds.width.min(bounds.height * ratio);
+                let height = width / ratio;
+                let guide = |factor: f32| {
+                    container(space())
+                        .width(width * factor)
+                        .height(height * factor)
+                        .style(|_| container::Style {
+                            border: iced::Border {
+                                color: self.tokens.ui.text_primary.to_iced().scale_alpha(0.55),
+                                width: self.tokens.metrics.border_width,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                };
+                container(iced::widget::stack![
+                    container(guide(0.9)).center(Fill),
+                    container(guide(0.8)).center(Fill)
+                ])
+                .center(Fill)
+                .into()
+            }));
+        }
         let meters_widget = canvas(meters).width(Fill).height(Fill);
-        let transport_row = row![
-            self.control_button(
-                if self.transport.is_playing() {
-                    "Pause"
-                } else {
-                    "Play"
-                },
-                self.transport.is_playing(),
-                true,
+        let playing = self.transport.is_playing();
+        let transport_group = row![
+            self.toolbar_button("|‹", Message::Seek(0)),
+            self.toolbar_button("-1f", Message::StepFrame(-1)),
+            self.toolbar_toggle(
+                if playing { "Pause" } else { "Play" },
+                playing,
                 Message::TogglePlayback,
             ),
-            self.control_button(
-                "Loop",
-                self.transport.loop_enabled(),
-                true,
-                Message::ToggleLoop,
-            ),
-            self.control_button("-1f", false, true, Message::StepFrame(-1)),
-            self.control_button("+1f", false, true, Message::StepFrame(1)),
-            canvas(timecode)
-                .width(Length::Fixed(132.0 * scale))
-                .height(Length::Fixed(style::CONTROL_HEIGHT * scale)),
-            self.status_widget(scale),
+            self.toolbar_button("+1f", Message::StepFrame(1)),
+            self.toolbar_toggle("Loop", self.transport.loop_enabled(), Message::ToggleLoop),
         ]
-        .spacing(6.0 * scale)
-        .align_y(Alignment::Center)
-        .width(Fill);
+        .spacing(2. * scale)
+        .align_y(Alignment::Center);
+        let transport_row = row![
+            transport_group,
+            self.divider(),
+            canvas(timecode)
+                .width(Length::Fixed(109.0 * scale))
+                .height(Length::Fixed(style::CONTROL_HEIGHT * scale)),
+            self.toolbar_button("Still", Message::Action(Action::ExportStill)),
+        ]
+        .spacing(8. * scale)
+        .align_y(Alignment::Center);
         let transport_panel = container(transport_row)
-            .width(Fill)
-            .padding([3.0 * scale, 4.0 * scale])
-            .style({
-                let tokens = self.tokens.clone();
-                move |_theme| panel_container(&tokens)
-            });
-        let meters_panel = container(meters_widget)
-            .width(Length::Fixed(metrics.meter_width))
+            .center_x(Fill)
+            .center_y(32. * scale)
+            .clip(true)
+            .style(|_| panel_container(&self.tokens));
+        let meter_title = container(
+            text("dB")
+                .size(10. * scale)
+                .font(fonts::GEIST_MONO)
+                .color(self.tokens.ui.text_muted.to_iced()),
+        )
+        .center_x(Fill)
+        .center_y(crate::timeline::RULER_HEIGHT * scale);
+        let meters_panel = container(column![meter_title, meters_widget])
+            .width(metrics.meter_width)
             .height(Fill)
-            .padding([
-                crate::player::METERS_PANEL_VERTICAL_PADDING * scale,
-                crate::player::METERS_PANEL_HORIZONTAL_PADDING * scale,
-            ])
-            .style({
-                let tokens = self.tokens.clone();
-                move |_theme| panel_container(&tokens)
-            });
+            .clip(true)
+            .style(|_| panel_container(&self.tokens));
         let tool_button = |tool: TimelineTool| {
             let label = match tool {
-                TimelineTool::Scrub => "Scrub",
                 TimelineTool::Razor => "Razor",
-                TimelineTool::Move => "Move",
+                TimelineTool::Move => "Select",
             };
-            self.control_button(
+            self.segment_button(
                 label,
                 self.timeline_tool == tool,
-                true,
                 Message::SetTimelineTool(tool),
             )
         };
-        let timeline_controls = container(
+        let timeline_controls_inner = container(
             row![
-                row![
-                    tool_button(TimelineTool::Scrub),
-                    tool_button(TimelineTool::Razor),
-                    tool_button(TimelineTool::Move),
-                ]
-                .spacing(5.0 * scale)
-                .align_y(Alignment::Center),
+                self.segment(
+                    row![
+                        tool_button(TimelineTool::Move),
+                        tool_button(TimelineTool::Razor),
+                    ]
+                    .spacing(scale)
+                    .align_y(Alignment::Center)
+                    .into()
+                ),
+                self.divider(),
+                self.toolbar_toggle("Snap", self.snap_enabled, Message::ToggleSnap),
+                self.toolbar_toggle("Link", self.link_selection, Message::ToggleLink),
+                self.divider(),
+                self.control_button(
+                    "Split",
+                    false,
+                    self.primary_selected_clip().is_some(),
+                    Message::SplitSelected
+                ),
                 space::horizontal(),
                 row![
-                    self.control_button("-", false, true, Message::TimelineZoomOut),
-                    self.control_button("+", false, true, Message::TimelineZoomIn),
-                    self.control_button("Fit", false, true, Message::TimelineFit),
+                    self.compact_button("-", false, Message::TimelineZoomOut),
+                    self.compact_button("+", false, Message::TimelineZoomIn),
+                    self.compact_button("Fit", false, Message::TimelineFit),
                 ]
                 .spacing(4.0 * scale)
                 .align_y(Alignment::Center),
@@ -1929,33 +2710,53 @@ impl App {
             .width(Fill),
         )
         .width(Fill)
-        .padding([3.0 * scale, 6.0 * scale])
+        .padding([0., 6. * scale])
+        .center_y(28. * scale)
+        .clip(true)
         .style({
             let tokens = self.tokens.clone();
             move |_theme| panel_container(&tokens)
         });
-        let mut content = column![toolbar, player_widget, transport_panel, timeline_controls,];
-        if let Some(error) = self.action_error.as_ref() {
-            content = content.push(
+        let timeline_controls = menu::right_click_area(0.0, timeline_controls_inner, |point| {
+            Message::PanelMenu(point, PanelKind::Timeline)
+        });
+        let program_bar = container(
+            row![
+                text("Program")
+                    .size(style::FONT_CONTROL * scale)
+                    .color(self.tokens.ui.text_primary.to_iced()),
+                space::horizontal(),
+                self.toolbar_toggle("Safe zones", self.safe_zones, Message::ToggleSafe),
+                self.toolbar_toggle(
+                    if self.native_zoom {
+                        "100%"
+                    } else {
+                        "Fit to frame"
+                    },
+                    self.native_zoom,
+                    Message::ToggleZoom
+                )
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([0., 8. * scale])
+        .center_y(28. * scale)
+        .width(Fill)
+        .clip(true)
+        .style(|_| panel_container(&self.tokens));
+        let mut center_column = column![program_bar, player_widget, transport_panel];
+        if let Some(canvas) = self.match_banner.as_ref() {
+            let summary = importing::canvas_summary(canvas);
+            center_column = center_column.push(
                 container(
                     row![
-                        text(error.as_str())
+                        text(format!("Match canvas to first clip? {summary}"))
                             .size(style::FONT_HUD * scale)
                             .font(fonts::GEIST_MONO)
-                            .width(Fill)
-                            .wrapping(text::Wrapping::WordOrGlyph)
-                            .color(self.tokens.ui.danger.to_iced()),
-                        button(style::button_label(
-                            "×",
-                            style::FONT_PRIMARY * scale,
-                            Some(fonts::GEIST_MONO),
-                            true,
-                        ))
-                        .width(Length::Fixed(style::COMPACT_HEIGHT * scale))
-                        .height(Length::Fixed(style::COMPACT_HEIGHT * scale))
-                        .padding([0., 0.])
-                        .on_press(Message::DismissActionError)
-                        .style(|_theme, status| button_ghost(&self.tokens, status)),
+                            .color(self.tokens.ui.text_primary.to_iced())
+                            .width(Fill),
+                        self.compact_button("Match Canvas", true, Message::MatchFirstClip),
+                        self.compact_button("Keep Current", false, Message::DismissMatchBanner),
                     ]
                     .spacing(6.0 * scale)
                     .align_y(Alignment::Center),
@@ -1964,7 +2765,15 @@ impl App {
                 .padding([4.0 * scale, 6.0 * scale])
                 .style({
                     let tokens = self.tokens.clone();
-                    move |_theme| error_banner(&tokens)
+                    move |_| container::Style {
+                        background: Some(tokens.ui.bg_surface.to_iced().into()),
+                        border: iced::Border {
+                            color: tokens.ui.warning.to_iced(),
+                            width: tokens.metrics.border_width,
+                            radius: tokens.metrics.radius_sm.into(),
+                        },
+                        ..container::Style::default()
+                    }
                 }),
             );
         }
@@ -1981,24 +2790,19 @@ impl App {
             .max(150. * scale);
         let ruler_height = crate::timeline::RULER_HEIGHT * scale;
         let fixed_header_cell: Element<'_, Message> = container(
-            text("TRACKS")
-                .size(style::FONT_HUD * scale)
-                .font(fonts::GEIST_MONO)
-                .color(self.tokens.ui.text_muted.to_iced()),
+            canvas(TimecodeProgram::new(
+                self.tokens.clone(),
+                Arc::clone(&playhead),
+                Arc::clone(&is_playing),
+            ))
+            .width(128. * scale)
+            .height(ruler_height),
         )
-        .width(Length::Fixed(header_width))
-        .height(Length::Fixed(ruler_height))
-        .center_y(Length::Fixed(ruler_height))
         .padding([0., 6. * scale])
-        .style(|_| container::Style {
-            background: Some(self.tokens.ui.bg_panel.to_iced().into()),
-            border: iced::Border {
-                color: self.tokens.ui.border_subtle.to_iced(),
-                width: self.tokens.metrics.border_width,
-                radius: 0.0.into(),
-            },
-            ..container::Style::default()
-        })
+        .width(header_width)
+        .height(ruler_height)
+        .clip(true)
+        .style(|_| panel_container(&self.tokens))
         .into();
         let top_strip: Element<'_, Message> = row![fixed_header_cell, ruler_widget]
             .width(Fill)
@@ -2007,10 +2811,12 @@ impl App {
         let footer: Element<'_, Message> = container(self.headers_footer())
             .width(Length::Fixed(header_width))
             .into();
-        let footer_row: Element<'_, Message> = row![footer, space::horizontal()]
-            .width(Fill)
-            .align_y(Alignment::Center)
-            .into();
+        let footer_row: Element<'_, Message> =
+            container(row![footer, space::horizontal()].align_y(Alignment::Center))
+                .clip(true)
+                .width(Fill)
+                .style(|_| panel_container(&self.tokens))
+                .into();
         let tracks_scroll = iced::widget::responsive(move |size| {
             let timeline = TimelineProgram::new(
                 Arc::clone(&self.snapshot),
@@ -2033,30 +2839,133 @@ impl App {
                 .width(Fill)
                 .height(Fill)
                 .into();
-            iced::widget::scrollable(
-                row![self.headers(), timeline_widget]
+            container(
+                iced::widget::scrollable(
+                    row![
+                        self.headers(),
+                        container(timeline_widget)
+                            .width(Fill)
+                            .height(Fill)
+                            .clip(true)
+                    ]
                     .height(Length::Fixed(tracks_height.max(size.height))),
+                )
+                .width(Fill)
+                .height(Fill),
             )
             .width(Fill)
             .height(Fill)
+            .clip(true)
             .into()
         });
         let timeline_area: Element<'_, Message> = row![
             column![top_strip, tracks_scroll, footer_row]
+                .clip(true)
                 .width(Fill)
                 .height(Fill),
+            container(space())
+                .width(self.tokens.metrics.border_width)
+                .height(Fill)
+                .style(|_| container::Style {
+                    background: Some(self.tokens.ui.border_subtle.to_iced().into()),
+                    ..Default::default()
+                }),
             meters_panel,
         ]
         .width(Fill)
-        .height(Length::Fixed(metrics.timeline_height))
+        .height(Length::Fixed(layout.timeline_height_px * scale))
         .into();
-        content
-            .push(timeline_area)
-            .spacing(self.tokens.metrics.panel_gap)
-            .padding(self.tokens.metrics.panel_gap)
+        let logical_width = size.width / scale.max(0.01);
+        let logical_height = size.height / scale.max(0.01);
+        let (max_left, _, _) = crate::clamp_layout_values(
+            logical_width,
+            logical_height,
+            1_000_000.0,
+            layout.inspector_width_px,
+            layout.timeline_height_px,
+        );
+        let (_, max_inspector, _) = crate::clamp_layout_values(
+            logical_width,
+            logical_height,
+            layout.left_width_px,
+            1_000_000.0,
+            layout.timeline_height_px,
+        );
+        let (_, _, max_timeline) = crate::clamp_layout_values(
+            logical_width,
+            logical_height,
+            layout.left_width_px,
+            layout.inspector_width_px,
+            1_000_000.0,
+        );
+        let mut mid_row = row![].width(Fill).height(Fill).align_y(Alignment::Start);
+        if !layout.left_collapsed {
+            mid_row = mid_row
+                .push(
+                    container(self.left_panel(&layout))
+                        .clip(true)
+                        .width(Length::Fixed(layout.left_width_px * scale))
+                        .height(Fill),
+                )
+                .push(self.splitter_handle(
+                    SplitterKind::LeftWidth,
+                    panels::SplitterOrientation::Vertical,
+                    layout.left_width_px,
+                    crate::MIN_LEFT_WIDTH_PX,
+                    max_left,
+                ));
+        }
+        mid_row = mid_row.push(
+            container(center_column)
+                .clip(true)
+                .width(Fill)
+                .height(Fill)
+                .style({
+                    let tokens = self.tokens.clone();
+                    move |_| panel_container(&tokens)
+                }),
+        );
+        if !layout.inspector_collapsed {
+            mid_row = mid_row
+                .push(self.splitter_handle(
+                    SplitterKind::InspectorWidth,
+                    panels::SplitterOrientation::Vertical,
+                    layout.inspector_width_px,
+                    crate::MIN_INSPECTOR_WIDTH_PX,
+                    max_inspector,
+                ))
+                .push(
+                    container(self.inspector_panel(&layout))
+                        .clip(true)
+                        .width(Length::Fixed(layout.inspector_width_px * scale))
+                        .height(Fill),
+                );
+        }
+        let seam = || space().height(self.tokens.metrics.border_width).width(Fill);
+        let mut content = column![toolbar, seam(), mid_row];
+        if !layout.timeline_collapsed {
+            content = content
+                .push(self.splitter_handle(
+                    SplitterKind::TimelineHeight,
+                    panels::SplitterOrientation::Horizontal,
+                    layout.timeline_height_px,
+                    crate::MIN_TIMELINE_HEIGHT_PX,
+                    max_timeline,
+                ))
+                .push(timeline_controls)
+                .push(seam())
+                .push(timeline_area);
+        }
+        container(content.push(seam()).push(self.status_bar()))
+            .clip(true)
+            .width(Fill)
+            .height(Fill)
+            .style(|_| container::Style {
+                background: Some(self.tokens.ui.border_subtle.to_iced().into()),
+                ..Default::default()
+            })
             .into()
     }
-
     fn status_line(&self) -> Option<(String, bool)> {
         if let Some(error) = self
             .preview_error
@@ -2099,16 +3008,82 @@ impl App {
             ),
         )
         .width(Fill)
-        .height(Length::Fixed(style::CONTROL_HEIGHT * scale))
+        .height(Length::Fixed(style::COMPACT_HEIGHT * scale))
         .align_y(Alignment::Center)
         .into()
     }
 
-    fn control_button<'a>(
+    fn history_button(&self, msg: Message, enabled: bool) -> Element<'_, Message> {
+        let s = self.tokens.ui_scale;
+        let color = if enabled {
+            self.tokens.ui.text_primary
+        } else {
+            self.tokens.ui.text_muted
+        };
+        button(
+            container(
+                canvas(panels::HistoryIcon(
+                    matches!(msg, Message::Redo),
+                    color.to_iced(),
+                ))
+                .width(14. * s)
+                .height(14. * s),
+            )
+            .center(Fill),
+        )
+        .width(style::CONTROL_HEIGHT * s)
+        .height(style::CONTROL_HEIGHT * s)
+        .padding(0)
+        .on_press_maybe(enabled.then_some(msg))
+        .style(|_, st| button_ghost(&self.tokens, st))
+        .into()
+    }
+    fn toolbar_button<'a>(&'a self, label: &'a str, msg: Message) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        button(style::button_label(
+            label,
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(style::CONTROL_HEIGHT * s))
+        .padding([0., 7. * s])
+        .on_press(msg)
+        .style(|_, status| button_ghost(&self.tokens, status))
+        .into()
+    }
+    fn top_menu_button(&self, menu: TopMenu) -> Element<'_, Message> {
+        let s = self.tokens.ui_scale;
+        let tokens = self.tokens.clone();
+        let active = self.active_menu == Some(menu);
+        let button = button(style::button_label(
+            menu.label(),
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(style::CONTROL_HEIGHT * s))
+        .padding([0., 7. * s])
+        .on_press(Message::TopMenu(menu))
+        .style(move |_, status| {
+            if active {
+                button_ghost(&tokens, button::Status::Hovered)
+            } else {
+                button_ghost(&tokens, status)
+            }
+        });
+        if self.active_menu.is_some() {
+            iced::widget::mouse_area(button)
+                .on_enter(Message::TopMenuHover(menu))
+                .into()
+        } else {
+            button.into()
+        }
+    }
+    fn toolbar_toggle<'a>(
         &'a self,
         label: &'a str,
         active: bool,
-        enabled: bool,
         msg: Message,
     ) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
@@ -2119,70 +3094,274 @@ impl App {
             false,
         ))
         .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-        .padding([0., 8. * s])
+        .padding([0., 7. * s])
+        .on_press(msg)
+        .style(move |_, status| style::button_toggle(&self.tokens, active, status))
+        .into()
+    }
+    fn segment_button<'a>(
+        &'a self,
+        label: &'a str,
+        active: bool,
+        msg: Message,
+    ) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        button(style::button_label(
+            label,
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(style::CONTROL_HEIGHT * s))
+        .padding([0., 6. * s])
+        .on_press(msg)
+        .style(move |_, status| style::button_segment(&self.tokens, active, status))
+        .into()
+    }
+    fn control_button<'a>(
+        &'a self,
+        label: &'a str,
+        active: bool,
+        enabled: bool,
+        msg: Message,
+    ) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let modal = matches!(
+            label,
+            "Cancel"
+                | "Apply"
+                | "Open…"
+                | "New Project"
+                | "Save"
+                | "Don't Save"
+                | "Whole Timeline"
+                | "Close"
+        );
+        button(style::button_label(
+            label,
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(
+            if modal {
+                style::MODAL_HEIGHT
+            } else {
+                style::CONTROL_HEIGHT
+            } * s,
+        ))
+        .padding([0., 10. * s])
         .on_press_maybe(enabled.then_some(msg))
         .style(move |_, status| {
-            if active {
+            if active && matches!(label, "New Project" | "Save" | "Apply" | "Export") {
                 button_primary(&self.tokens, status)
+            } else if modal {
+                style::button_secondary(&self.tokens, status)
+            } else if active {
+                style::button_segment(&self.tokens, true, status)
             } else {
-                button_secondary(&self.tokens, status)
+                button_ghost(&self.tokens, status)
             }
         })
         .into()
     }
 
-    fn toolbar(&self) -> Element<'_, Message> {
+    fn toolbar(&self, size: iced::Size) -> Element<'_, Message> {
         let tokens = self.tokens.clone();
         let scale = tokens.ui_scale;
-        let can_undo = self.engine.can_undo();
-        let can_redo = self.engine.can_redo();
         let full_title = self.snapshot.project().metadata.name.clone();
-        let title: Element<'_, Message> = container(
-            ElidedText::new(
-                full_title,
-                style::FONT_PRIMARY * scale,
-                fonts::GEIST,
-                tokens.ui.text_primary.to_iced(),
+        let dirty = self.is_project_dirty();
+        let status_label = if dirty { "Unsaved" } else { "Saved" };
+        let status_color = if dirty {
+            tokens.ui.warning.to_iced()
+        } else {
+            tokens.ui.text_muted.to_iced()
+        };
+        let title_cap = if size.width <= 640.0 {
+            (size.width * 0.10).max(28.0)
+        } else {
+            184.0 * scale
+        };
+        let title = button(
+            container(
+                container(
+                    row![
+                        ElidedText::new(
+                            full_title,
+                            style::FONT_PRIMARY * scale,
+                            fonts::GEIST,
+                            tokens.ui.text_primary.to_iced(),
+                        )
+                        .with_tooltip(elided::TooltipConfig::new(
+                            fonts::GEIST,
+                            style::FONT_PRIMARY * scale,
+                            tokens.ui.text_primary.to_iced(),
+                            style::tooltip_box(&tokens),
+                            4.0 * scale,
+                            4.0 * scale,
+                        )),
+                        text(status_label)
+                            .size(style::FONT_HUD * scale)
+                            .font(fonts::GEIST_MONO)
+                            .color(status_color),
+                    ]
+                    .spacing(6.0 * scale)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Shrink)
+                .max_width(title_cap)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
             )
-            .with_tooltip(elided::TooltipConfig::new(
-                fonts::GEIST,
-                style::FONT_PRIMARY * scale,
-                tokens.ui.text_primary.to_iced(),
-                style::tooltip_box(&tokens),
-                4.0 * scale,
-                4.0 * scale,
-            )),
+            .width(Length::Shrink)
+            .height(Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
         )
-        .width(Fill)
+        .width(Length::Shrink)
         .height(Length::Fixed(style::CONTROL_HEIGHT * scale))
-        .align_y(Alignment::Center)
-        .into();
-        let mut controls = row![title]
-            .spacing(6.0 * scale)
-            .align_y(Alignment::Center)
-            .width(Fill);
-        controls = controls
-            .push(self.control_button("Undo", false, can_undo, Message::Undo))
-            .push(self.control_button("Redo", false, can_redo, Message::Redo))
-            .push(self.control_button(
-                "Export range",
-                self.export.is_some(),
-                true,
-                Message::Action(Action::Export),
-            ));
-        for scale_option in PREVIEW_SCALES {
-            let active = scale_option == self.preview_scale;
-            controls = controls.push(self.control_button(
-                scale_label(scale_option),
-                active,
-                true,
-                Message::SetPreviewScale(scale_option),
-            ));
+        .padding([0., 10. * scale])
+        .on_press(Message::OpenProjectSettings)
+        .style(|_, st| button_ghost(&self.tokens, st));
+        let narrow = size.width / scale < 810.;
+        let mut left = row![
+            self.top_menu_button(TopMenu::File),
+            self.top_menu_button(TopMenu::Edit),
+            self.top_menu_button(TopMenu::View)
+        ]
+        .spacing(3. * scale)
+        .align_y(Alignment::Center);
+        if !narrow {
+            left = left
+                .push(self.history_button(Message::Undo, self.can_undo()))
+                .push(self.history_button(Message::Redo, self.can_redo()));
         }
-        container(controls)
+        let mut right = row![].align_y(Alignment::Center).spacing(5. * scale);
+        if !narrow {
+            let mut scales = row![].spacing(scale);
+            for option in PREVIEW_SCALES {
+                scales = scales.push(self.segment_button(
+                    scale_label(option),
+                    option == self.preview_scale,
+                    Message::SetPreviewScale(option),
+                ));
+            }
+            right = right.push(self.segment(scales.into()));
+            for (name, kind, shown) in [
+                ("Left", PanelKind::Left, !self.layout.left_collapsed),
+                (
+                    "Timeline",
+                    PanelKind::Timeline,
+                    !self.layout.timeline_collapsed,
+                ),
+                (
+                    "Inspector",
+                    PanelKind::Inspector,
+                    !self.layout.inspector_collapsed,
+                ),
+            ] {
+                let icon = canvas(panels::DockIcon(
+                    kind,
+                    if shown {
+                        tokens.ui.text_primary
+                    } else {
+                        tokens.ui.text_muted
+                    }
+                    .to_iced(),
+                    scale,
+                ))
+                .width(18. * scale)
+                .height(18. * scale);
+                let toggle = button(container(icon).center(Fill))
+                    .width(Length::Fixed(style::CONTROL_HEIGHT * scale))
+                    .height(Length::Fixed(style::CONTROL_HEIGHT * scale))
+                    .padding(0)
+                    .on_press(Message::TogglePanel(kind))
+                    .style(move |_, st| style::button_toggle(&self.tokens, shown, st));
+                right = right.push(
+                    iced::widget::tooltip(
+                        toggle,
+                        text(name).size(11. * scale),
+                        iced::widget::tooltip::Position::Bottom,
+                    )
+                    .style(|_| style::tooltip_box(&self.tokens)),
+                );
+            }
+        }
+        right =
+            right.push(self.control_button("Export", true, true, Message::Action(Action::Export)));
+        container(
+            row![
+                container(left).width(Fill).clip(true),
+                title,
+                container(right).align_right(Fill).clip(true)
+            ]
+            .align_y(Alignment::Center),
+        )
+        .center_y(36. * scale)
+        .padding([0., 6. * scale])
+        .width(Fill)
+        .clip(true)
+        .style(|_| panel_container(&self.tokens))
+        .into()
+    }
+    fn divider(&self) -> Element<'_, Message> {
+        container(space())
+            .width(self.tokens.metrics.border_width)
+            .height(12. * self.tokens.ui_scale)
+            .style(|_| container::Style {
+                background: Some(self.tokens.ui.border_subtle.to_iced().into()),
+                ..Default::default()
+            })
+            .into()
+    }
+    fn segment<'a>(&'a self, items: Element<'a, Message>) -> Element<'a, Message> {
+        container(items)
+            .padding(2. * self.tokens.ui_scale)
+            .style(|_| container::Style {
+                background: Some(self.tokens.ui.bg_base.to_iced().into()),
+                ..style::card_surface(&self.tokens)
+            })
+            .into()
+    }
+    fn status_bar(&self) -> Element<'_, Message> {
+        let s = self.tokens.ui_scale;
+        let c = &self.snapshot.project().canvas;
+        let gpu = self.gpu_slot.current().map_or_else(
+            || "GPU: …".to_owned(),
+            |ctx| format!("GPU: {} ({:?})", ctx.info().name, ctx.info().backend),
+        );
+        let label = |value: String| {
+            text(value)
+                .font(fonts::GEIST_MONO)
+                .size(10. * s)
+                .wrapping(text::Wrapping::None)
+                .color(self.tokens.ui.text_secondary.to_iced())
+        };
+        let mut bar = row![
+            label(format!("{}×{}", c.width, c.height)),
+            label(format!("{} fps", crate::format::fps(c.fps))),
+            self.divider(),
+            self.status_widget(s)
+        ]
+        .spacing(8. * s)
+        .align_y(Alignment::Center);
+        if self.viewport_size.width > 800. * s {
+            let (peaks, thumbs) = self.timeline_media.pending_counts();
+            bar = bar
+                .push(self.divider())
+                .push(label(gpu))
+                .push(self.divider())
+                .push(label("MCP: offline".into()))
+                .push(self.divider())
+                .push(label(format!("Jobs: {}", peaks + thumbs)));
+        }
+        container(bar)
+            .padding([0., 8. * s])
+            .center_y(22. * s)
             .width(Fill)
-            .padding([4.0 * scale, 6.0 * scale])
-            .style(move |_theme| panel_container(&tokens))
+            .clip(true)
+            .style(|_| panel_container(&self.tokens))
             .into()
     }
 
@@ -2192,6 +3371,9 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let window_open = iced::window::open_events().map(Message::WindowOpened);
+        let window_close = iced::window::close_requests().map(|_| Message::CloseRequested);
+        let window_resize =
+            iced::window::resize_events().map(|(_, size)| Message::WindowResized(size));
         let color_space = if cfg!(target_os = "macos")
             && !self.srgb_configured
             && self.color_space_attempts < MAX_COLOR_SPACE_ATTEMPTS
@@ -2214,8 +3396,27 @@ impl App {
             Subscription::none()
         };
         let device_lost = device_lost_subscription(Arc::clone(&self.device_lost_monitor));
+        let top_menu_cursor = if self.active_menu.is_some() {
+            iced::event::listen_with(|event, _, _| {
+                if let iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) = event {
+                    Some(Message::TopMenuCursor(position))
+                } else {
+                    None
+                }
+            })
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
+            if self.toast_ticks > 0 && !self.toast_hover {
+                iced::time::every(Duration::from_millis(100)).map(|_| Message::ToastTick)
+            } else {
+                Subscription::none()
+            },
             iced::event::listen_with(|e, status, _| {
+                if let iced::Event::Window(iced::window::Event::FileDropped(path)) = &e {
+                    return Some(Message::FileDropped(path.clone()));
+                }
                 if status == iced::event::Status::Ignored {
                     actions::shortcut(e)
                 } else {
@@ -2223,12 +3424,15 @@ impl App {
                 }
             }),
             window_open,
+            window_close,
+            window_resize,
             color_space,
             transport_events,
             media_events,
             system_fonts_scan,
             system_fonts_events,
             device_lost,
+            top_menu_cursor,
         ])
     }
 }
@@ -2470,6 +3674,7 @@ fn run_application(
                 Arc::clone(&boot_monitor),
                 handler_for_boot.clone(),
             );
+            app.enable_default_persistence();
             let task = app.background_init_task();
             (app, task)
         },
@@ -2482,6 +3687,7 @@ fn run_application(
     // presented frame, pushing UI passes past the frame budget; Kerframe's GPU primitives
     // antialias in their shaders and the editor renders UI triangles single-sample.
     .antialiasing(false)
+    .exit_on_close_request(false)
     .default_font(fonts::GEIST)
     .title("Kerframe");
     for bytes in fonts::EMBEDDED_FONTS {
@@ -2630,6 +3836,9 @@ pub fn run_editor_with_init_and_handler(
 }
 
 #[cfg(test)]
+mod tests_34b;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
@@ -2720,6 +3929,7 @@ mod tests {
             EditorOptions {
                 project,
                 project_dir: None,
+                project_path: None,
                 playback: None,
                 playback_error: Some("test audio disabled".to_owned()),
             },
@@ -3062,6 +4272,7 @@ mod tests {
             EditorOptions {
                 project: Project::new(CanvasSettings::default()),
                 project_dir: None,
+                project_path: None,
                 playback: None,
                 playback_error: Some("test audio disabled".to_owned()),
             },
@@ -3517,6 +4728,7 @@ mod tests {
             EditorOptions {
                 project: Project::new(CanvasSettings::default()),
                 project_dir: None,
+                project_path: None,
                 playback: None,
                 playback_error: Some("test audio disabled".to_owned()),
             },
@@ -3638,6 +4850,7 @@ mod tests {
             EditorOptions {
                 project: invalid_project,
                 project_dir: None,
+                project_path: None,
                 playback: None,
                 playback_error: Some("test audio disabled".to_owned()),
             },
@@ -3858,7 +5071,7 @@ mod tests {
                 span_us: 12_000_000
             }
         );
-        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        assert_eq!(app.timeline_tool(), TimelineTool::Move);
         assert!(!app.can_undo());
         assert!(!app.can_redo());
 
@@ -3919,7 +5132,7 @@ mod tests {
         let replacement = project_with_clips(Rational::new(30, 1), &[("new", 0, 20_000_000)]);
         app.set_timeline_tool(TimelineTool::Razor);
         let loaded = app.load_project(replacement)?;
-        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        assert_eq!(app.timeline_tool(), TimelineTool::Move);
         assert_eq!(app.timeline_view(), TimelineView::fit(20_000_000));
         assert_eq!(app.transport().playhead_us(), 0);
         assert!(!app.can_undo());
@@ -4151,8 +5364,8 @@ mod tests {
         let mut state = TimelineState::default();
         let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
         let viewport = app.timeline_view().viewport(bounds.width);
-        let track0_y = bounds.y + 50.0;
-        let track1_y = bounds.y + 106.0;
+        let track0_y = bounds.y + 106.0;
+        let track1_y = bounds.y + 50.0;
 
         let seam_x = bounds.x + viewport.time_to_x(2_000_000);
         let program = timeline_program(&app, &cache);
@@ -4250,8 +5463,8 @@ mod tests {
         assert_eq!(status, iced::event::Status::Captured);
         assert_eq!(app.transport().playhead_us(), 3_000_000);
 
-        let _ = app.update(Message::SetTimelineTool(TimelineTool::Scrub));
-        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
+        assert_eq!(app.timeline_tool(), TimelineTool::Move);
         let mut state = TimelineState::default();
         let program = timeline_program(&app, &cache);
         let point = Point::new(bounds.x + viewport.time_to_x(500_000), ruler_y);
@@ -4262,7 +5475,7 @@ mod tests {
                 bounds,
                 mouse::Cursor::Available(point),
             ),
-            mouse::Interaction::Grab
+            mouse::Interaction::ResizingHorizontally
         );
         let (message, status) =
             timeline_press(&program, &mut state, bounds, point).ok_or("scrub press")?;
@@ -4277,11 +5490,54 @@ mod tests {
                 bounds,
                 mouse::Cursor::Available(point),
             ),
-            mouse::Interaction::Grabbing
+            mouse::Interaction::ResizingHorizontally
         );
         Ok(())
     }
 
+    #[test]
+    fn middle_drag_coalesces_pointer_motion() -> Result<(), Box<dyn std::error::Error>> {
+        let app = test_app_with_project(widget_project())?;
+        let cache = canvas::Cache::new();
+        let program = timeline_program(&app, &cache);
+        let mut state = TimelineState::default();
+        let bounds = widget_bounds();
+        let start = Point::new(120., 70.);
+        seed_timeline_geometry(&program, &mut state, bounds, start);
+        let mut send = |event, point| {
+            timeline_mouse_update(&program, &mut state, &event, bounds, point).and_then(|v| v.0)
+        };
+        assert!(
+            send(
+                canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)),
+                start
+            )
+            .is_none()
+        );
+        for x in [125., 133., 145.] {
+            let position = Point::new(x, 70.);
+            assert!(
+                send(
+                    canvas::Event::Mouse(mouse::Event::CursorMoved { position }),
+                    position
+                )
+                .is_none()
+            );
+        }
+        assert!(matches!(
+            send(
+                canvas::Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now()
+                )),
+                start
+            ),
+            Some(Message::TimelineWheel {
+                delta: mouse::ScrollDelta::Pixels { x: 25., y: 0. },
+                ..
+            })
+        ));
+        Ok(())
+    }
     #[test]
     fn zoom_scroll_wheel_and_fit_do_not_rerender_preview_or_change_playhead()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -4603,40 +5859,38 @@ mod tests {
     #[test]
     fn stale_move_preview_and_commit_before_switching_tools_are_ignored()
     -> Result<(), Box<dyn std::error::Error>> {
-        for tool in [TimelineTool::Scrub, TimelineTool::Razor] {
-            let mut app = test_app_with_project(move_test_project())?;
-            app.set_timeline_tool(TimelineTool::Move);
-            let snapshot_id = app.snapshot.identity();
-            let placement = PreviewOverride {
-                video_fade: None,
-                group: Vec::new(),
-                trim: None,
-                clip_id: ClipId::from("a"),
-                source_start: 1_000_000,
-                target_track_id: TrackId::from("t2"),
-                timeline_start: 3_000_000,
-            };
-            let token = begin_move_preview(&app, placement.clone());
-            assert_eq!(app.preview_override(), Some(placement.clone()));
-            assert_eq!(app.active_interactive_edit(), Some(token));
-            let _ = app.update(Message::SetTimelineTool(tool));
-            assert!(app.preview_override().is_none());
-            assert!(app.active_interactive_edit().is_none());
-            app.preview_controller
-                .move_preview(token, Some(placement.clone()));
-            assert!(
-                app.preview_override().is_none(),
-                "stale preview results must not restore an override after tool switch"
-            );
-            let _ = app.update(Message::MoveClip {
-                snapshot_id,
-                clip_id: placement.clip_id,
-                target_track_id: placement.target_track_id,
-                timeline_start: placement.timeline_start,
-            });
-            assert_eq!(app.snapshot().identity(), snapshot_id);
-            assert!(!app.can_undo());
-        }
+        let mut app = test_app_with_project(move_test_project())?;
+        app.set_timeline_tool(TimelineTool::Move);
+        let snapshot_id = app.snapshot.identity();
+        let placement = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
+            trim: None,
+            clip_id: ClipId::from("a"),
+            source_start: 1_000_000,
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 3_000_000,
+        };
+        let token = begin_move_preview(&app, placement.clone());
+        assert_eq!(app.preview_override(), Some(placement.clone()));
+        assert_eq!(app.active_interactive_edit(), Some(token));
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
+        assert!(app.preview_override().is_none());
+        assert!(app.active_interactive_edit().is_none());
+        app.preview_controller
+            .move_preview(token, Some(placement.clone()));
+        assert!(
+            app.preview_override().is_none(),
+            "stale preview results must not restore an override after tool switch"
+        );
+        let _ = app.update(Message::MoveClip {
+            snapshot_id,
+            clip_id: placement.clip_id,
+            target_track_id: placement.target_track_id,
+            timeline_start: placement.timeline_start,
+        });
+        assert_eq!(app.snapshot().identity(), snapshot_id);
+        assert!(!app.can_undo());
         Ok(())
     }
 
@@ -4781,8 +6035,8 @@ mod tests {
         };
         let cache = canvas::Cache::new();
         let mut state = TimelineState::default();
-        let press_point = Point::new(bounds.x + 120.0, bounds.y + 50.0);
-        let moved_point = Point::new(bounds.x + 310.0, bounds.y + 50.0);
+        let press_point = Point::new(bounds.x + 120.0, bounds.y + 106.0);
+        let moved_point = Point::new(bounds.x + 310.0, bounds.y + 106.0);
         let program = timeline_program(&app, &cache);
         seed_timeline_geometry(&program, &mut state, bounds, moved_point);
         let (message, status) =
@@ -4973,9 +6227,9 @@ mod tests {
 
         let _ = begin_move_preview(&app, preview.clone());
         assert!(app.preview_override().is_some());
-        let _ = app.update(Message::SetTimelineTool(TimelineTool::Scrub));
+        let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
         assert!(app.preview_override().is_none());
-        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        assert_eq!(app.timeline_tool(), TimelineTool::Razor);
         app.set_timeline_tool(TimelineTool::Move);
 
         let _ = app.update(Message::MoveClip {
@@ -5022,8 +6276,8 @@ mod tests {
         };
         let cache = canvas::Cache::new();
         let mut state = TimelineState::default();
-        let press_point = Point::new(bounds.x + 120.0, bounds.y + 50.0);
-        let moved_point = Point::new(bounds.x + 310.0, bounds.y + 50.0);
+        let press_point = Point::new(bounds.x + 120.0, bounds.y + 106.0);
+        let moved_point = Point::new(bounds.x + 310.0, bounds.y + 106.0);
         let mut program = timeline_program(&app, &cache);
         seed_timeline_geometry(&program, &mut state, bounds, moved_point);
         let (message, _) =
@@ -5087,6 +6341,8 @@ mod tests {
             "release after stale cancel must not commit"
         );
 
+        let press_point = Point::new(press_point.x, press_point.y + 56.);
+        let moved_point = Point::new(moved_point.x, moved_point.y + 56.);
         let (message, _) =
             timeline_press(&program, &mut state, bounds, press_point).ok_or("load press")?;
         assert_eq!(message, None);
@@ -5097,12 +6353,13 @@ mod tests {
         assert!(app.preview_override().is_some());
         app.load_project(move_test_project())?;
         assert!(app.preview_override().is_none());
-        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        assert_eq!(app.timeline_tool(), TimelineTool::Move);
         let loaded_revision = app.snapshot().revision();
         assert_eq!(app.engine.undo_depth(), 0);
         let loaded_program = timeline_program(&app, &cache);
         assert!(
-            timeline_move_drag(&loaded_program, &mut state, bounds, moved_point).is_none(),
+            timeline_move_drag(&loaded_program, &mut state, bounds, moved_point)
+                .is_none_or(|(msg, _)| msg.is_none()),
             "project load invalidates the old drag instead of committing it"
         );
         assert!(!state.has_clip_drag());
@@ -5158,7 +6415,7 @@ mod tests {
         let playhead_before = app.transport().playhead_us();
         let view_before = app.timeline_view();
         let viewport = app.timeline_view().viewport(bounds.width);
-        let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 50.0);
+        let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 106.0);
         let press = widget_event(
             &widget,
             &mut state,
@@ -5182,8 +6439,10 @@ mod tests {
         let mut rendered_frames = renderer.rendered_count();
         for group in 0..5 {
             for _ in 0..20 {
-                let point =
-                    Point::new(bounds.x + viewport.time_to_x(pointer_time), bounds.y + 50.0);
+                let point = Point::new(
+                    bounds.x + viewport.time_to_x(pointer_time),
+                    bounds.y + 106.0,
+                );
                 pointer_time += 20_000;
                 last_point = point;
                 let moved = widget_event(
@@ -5674,8 +6933,8 @@ mod tests {
         let cache = canvas::Cache::new();
         let bounds = widget_bounds();
         let viewport = app.timeline_view().viewport(bounds.width);
-        let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 50.0);
-        let moved_point = Point::new(bounds.x + viewport.time_to_x(2_200_000), bounds.y + 50.0);
+        let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 106.0);
+        let moved_point = Point::new(bounds.x + viewport.time_to_x(2_200_000), bounds.y + 106.0);
         let mut messages = Vec::new();
 
         // Escape captures and cancels even before the drag threshold.
@@ -5950,6 +7209,8 @@ mod tests {
         assert_eq!(app.snapshot().revision(), changed_revision);
         assert_eq!(app.engine.undo_depth(), undo_after_edit);
 
+        let press_point = Point::new(press_point.x, press_point.y + 56.);
+        let moved_point = Point::new(moved_point.x, moved_point.y + 56.);
         // Late results from the old gesture never clobber a newer active gesture.
         let widget = TimelineWidget::new(timeline_program(&app, &cache));
         let mut state = TimelineState::default();
@@ -6066,6 +7327,7 @@ mod tests {
             EditorOptions {
                 project,
                 project_dir: Some(dir.path().to_path_buf()),
+                project_path: None,
                 playback: None,
                 playback_error: Some("test audio disabled".to_owned()),
             },
@@ -6182,8 +7444,8 @@ mod tests {
     fn timeline_handles_coalesce_and_commit_once() -> Result<(), Box<dyn std::error::Error>> {
         use InteractiveEditKind::{DuplicateClips, TrimClip, VolumeDrag, WorkAreaDrag};
         for (kind, x, y, dx, dy) in [
-            (TrimClip, 101., 50., 50., 0.),
-            (DuplicateClips, 150., 50., 300., 0.),
+            (TrimClip, 101., 106., 50., 0.),
+            (DuplicateClips, 150., 106., 300., 0.),
             (WorkAreaDrag, 100., 10., 50., 0.),
             (VolumeDrag, 150., 163., 0., 18.),
         ] {
@@ -6372,6 +7634,34 @@ mod tests {
             Some(Message::Redo)
         );
         assert_eq!(
+            shortcut(key_event(Code::KeyV, "м", Modifiers::NONE)),
+            Some(Message::SetTimelineTool(TimelineTool::Move))
+        );
+        assert_eq!(
+            shortcut(key_event(Code::KeyC, "с", Modifiers::NONE)),
+            Some(Message::SetTimelineTool(TimelineTool::Razor))
+        );
+        assert_eq!(
+            shortcut(key_event(Code::Digit1, "1", Modifiers::SHIFT)),
+            Some(Message::TogglePanel(super::PanelKind::Left))
+        );
+        assert_eq!(
+            shortcut(key_event(Code::Digit2, "2", Modifiers::SHIFT)),
+            Some(Message::TogglePanel(super::PanelKind::Inspector))
+        );
+        assert_eq!(
+            shortcut(key_event(Code::Digit3, "3", Modifiers::SHIFT)),
+            Some(Message::TogglePanel(super::PanelKind::Timeline))
+        );
+        assert_eq!(
+            shortcut(key_event(Code::Digit2, "2", Modifiers::CTRL)),
+            Some(Message::SetPreviewScale(PreviewScale::Half))
+        );
+        assert_eq!(
+            shortcut(key_event(Code::Digit4, "4", Modifiers::CTRL)),
+            Some(Message::SetPreviewScale(PreviewScale::Eighth))
+        );
+        assert_eq!(
             shortcut(key_event(Code::KeyD, "в", Modifiers::NONE)),
             Some(Message::Action(Action::Toggle))
         );
@@ -6512,6 +7802,15 @@ mod tests {
         seed_timeline_geometry(&program, &mut state, bounds, clip_point);
         let (message, status) =
             timeline_press(&program, &mut state, bounds, clip_point).ok_or("clip press")?;
+        assert!(message.is_none());
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            clip_point,
+        )
+        .ok_or("release")?;
         assert_eq!(message, Some(Message::Select(Some(ClipId::from("a")))));
         assert_eq!(status, iced::event::Status::Captured);
         if let Some(message) = message {
@@ -6616,7 +7915,7 @@ mod tests {
         let bounds = widget_bounds();
         let program = timeline_program(&app, &cache);
         let mut state = TimelineState::default();
-        let start = Point::new(bounds.x + 150.0, bounds.y + 50.0);
+        let start = Point::new(bounds.x + 150.0, bounds.y + 106.0);
         seed_timeline_geometry(&program, &mut state, bounds, start);
         let _ = timeline_mouse_update(
             &program,
@@ -6634,7 +7933,7 @@ mod tests {
             app.active_interactive_edit().map(|edit| edit.kind),
             Some(InteractiveEditKind::DuplicateClips)
         );
-        let end = Point::new(bounds.x + 350.0, bounds.y + 106.0);
+        let end = Point::new(bounds.x + 350.0, bounds.y + 50.0);
         let (message, status) =
             timeline_mouse_update(&program, &mut state, &move_drag_event(end), bounds, end)
                 .ok_or("alt motion")?;
@@ -6769,6 +8068,9 @@ mod tests {
             translation: iced::Vector,
             state: &mut dyn iced::advanced::widget::operation::Scrollable,
         ) {
+            if bounds.height <= 28. * 1.5 {
+                return;
+            }
             self.translation = Some(translation);
             self.bounds = Some(bounds);
             if let Some(y) = self.set_y.take() {
@@ -6887,6 +8189,7 @@ mod tests {
         renderer: &iced::Renderer,
         size: iced::Size,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        app.show_welcome = false;
         let track_id = TrackId::from("t1");
         let input_id = super::headers::track_name_input_id(&track_id);
         let (messages, captured) = {
@@ -6975,6 +8278,7 @@ mod tests {
         ensure_test_fonts();
         let renderer = test_renderer()?;
         let mut app = test_app_with_project(many_track_project())?;
+        app.show_welcome = false;
         app.fit_timeline();
         let size = iced::Size::new(1100.0, 760.0);
         let mut tree = Tree::new(app.view());
@@ -7101,12 +8405,8 @@ mod tests {
             (1100.0, 760.0, 1.0),
             (1440.0, 1000.0, 1.0),
         ] {
-            let metrics = super::editor_layout_metrics(
-                iced::Size::new(width, height),
-                scale,
-                panel_gap,
-                None,
-            );
+            let metrics =
+                super::editor_layout_metrics(iced::Size::new(width, height), scale, panel_gap);
             let min_timeline =
                 (crate::timeline::RULER_HEIGHT + crate::timeline::DEFAULT_TRACK_HEIGHT + 28.0)
                     * scale;
@@ -7116,9 +8416,9 @@ mod tests {
                 metrics.timeline_height
             );
             let expected_meter = if width <= 800.0 {
-                92.0 * scale
+                56.0 * scale
             } else {
-                110.0 * scale
+                64.0 * scale
             };
             assert_eq!(
                 metrics.meter_width, expected_meter,
@@ -7131,6 +8431,7 @@ mod tests {
                 EditorOptions {
                     project: many_track_project(),
                     project_dir: None,
+                    project_path: None,
                     playback: None,
                     playback_error: Some("test audio disabled".to_owned()),
                 },
@@ -7204,6 +8505,7 @@ mod tests {
             EditorOptions {
                 project: Project::new(CanvasSettings::default()),
                 project_dir: None,
+                project_path: None,
                 playback: None,
                 playback_error: None,
             },
@@ -7233,6 +8535,7 @@ mod tests {
             EditorOptions {
                 project: Project::new(CanvasSettings::default()),
                 project_dir: None,
+                project_path: None,
                 playback: None,
                 playback_error: None,
             },
@@ -7449,7 +8752,7 @@ mod tests {
         let size = iced::Size::new(1100.0, 760.0);
         let track_id = TrackId::from("t1");
 
-        for label in ["Play", "Loop", "Move", "+", "Fit"] {
+        for label in ["Play", "Loop", "Select", "+", "Fit"] {
             let mut app = test_app_with_project(video_project_with_work_area())?;
             let before_span = app.timeline_view().span_us;
             let mut tree = Tree::new(app.view());
@@ -7521,7 +8824,7 @@ mod tests {
                     app.transport.pause();
                 }
                 "Loop" => assert!(app.transport.loop_enabled()),
-                "Move" => assert_eq!(app.timeline_tool, TimelineTool::Move),
+                "Select" => assert_eq!(app.timeline_tool, TimelineTool::Move),
                 "+" => assert!(app.timeline_view().span_us < before_span),
                 "Fit" => assert_eq!(app.timeline_view().span_us, before_span),
                 _ => {}
@@ -7955,6 +9258,7 @@ mod tests {
             EditorOptions {
                 project: video_project_with_work_area(),
                 project_dir: None,
+                project_path: None,
                 playback: None,
                 playback_error: None,
             },
@@ -8076,7 +9380,7 @@ mod tests {
             Ok(app.snapshot().project().clone())
         };
         for (kind, x, y, dx, dy) in [
-            (TrimClip, 101.0, 50.0, 50.0, 0.0),
+            (TrimClip, 101.0, 106.0, 50.0, 0.0),
             (WorkAreaDrag, 100.0, 10.0, 50.0, 0.0),
             (VolumeDrag, 150.0, 163.0, 0.0, 18.0),
         ] {
@@ -8110,12 +9414,12 @@ mod tests {
             "T2",
         ));
         let mut app = test_app_with_project(project)?;
-        assert_eq!(app.timeline_tool(), TimelineTool::Scrub);
+        assert_eq!(app.timeline_tool(), TimelineTool::Move);
         let cache = canvas::Cache::new();
         let bounds = widget_bounds();
         let program = timeline_program(&app, &cache);
         let mut state = TimelineState::default();
-        let start = Point::new(bounds.x + 150.0, bounds.y + 50.0);
+        let start = Point::new(bounds.x + 150.0, bounds.y + 106.0);
         seed_timeline_geometry(&program, &mut state, bounds, start);
         let _ = timeline_mouse_update(
             &program,
@@ -8136,7 +9440,7 @@ mod tests {
             app.active_interactive_edit().map(|edit| edit.kind),
             Some(InteractiveEditKind::DuplicateClips)
         );
-        let end = Point::new(bounds.x + 350.0, bounds.y + 106.0);
+        let end = Point::new(bounds.x + 350.0, bounds.y + 50.0);
         let (message, status) =
             timeline_mouse_update(&program, &mut state, &move_drag_event(end), bounds, end)
                 .ok_or("motion")?;
@@ -8170,26 +9474,21 @@ mod tests {
     }
 
     #[test]
-    fn multiline_action_error_reserves_measured_banner_height() {
-        ensure_test_fonts();
-        let short = "short";
-        let long = "Open rejected: this is a deliberately long multi-line editor error that wraps across several lines in the narrow 440x400 window and must reserve its full height without clipping the first track";
-        let size = iced::Size::new(440.0, 400.0);
-        let short_height = super::action_error_height(size, 1.0, 1.0, short);
-        let long_height = super::action_error_height(size, 1.0, 1.0, long);
-        assert!(
-            long_height > short_height * 2.0,
-            "{short_height} vs {long_height}"
-        );
-        let metrics = super::editor_layout_metrics(size, 1.0, 1.0, Some(long));
-        let min_timeline =
-            (crate::timeline::RULER_HEIGHT + crate::timeline::DEFAULT_TRACK_HEIGHT + 28.0) * 1.0;
-        assert!(metrics.timeline_height >= min_timeline);
-        let no_error = super::editor_layout_metrics(size, 1.0, 1.0, None);
-        assert!(
-            no_error.timeline_height > metrics.timeline_height,
-            "wrapped error height must reduce the flexible player, not clip tracks"
-        );
+    fn transient_action_errors_do_not_reserve_editor_layout_space() {
+        for size in [
+            iced::Size::new(1280.0, 800.0),
+            iced::Size::new(440.0, 400.0),
+        ] {
+            let metrics = super::editor_layout_metrics(size, 1.0, 1.0);
+            let min_timeline = crate::timeline::RULER_HEIGHT
+                + crate::timeline::DEFAULT_TRACK_HEIGHT
+                + super::headers::FOOTER_HEIGHT;
+            assert!(
+                metrics.timeline_height + 0.01 >= min_timeline,
+                "{size:?}: timeline {} < {min_timeline}",
+                metrics.timeline_height
+            );
+        }
     }
 
     #[test]
@@ -8232,6 +9531,7 @@ mod tests {
             EditorOptions {
                 project: project.clone(),
                 project_dir: None,
+                project_path: None,
                 playback: None,
                 playback_error: Some("test audio disabled".to_owned()),
             },
@@ -8286,6 +9586,15 @@ mod tests {
         // Plain click selects one clip and establishes the range anchor.
         let (message, _) =
             timeline_press(&program, &mut state, bounds, point(1_200_000)).ok_or("plain press")?;
+        assert!(message.is_none());
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            point(1_200_000),
+        )
+        .ok_or("release")?;
         assert_eq!(message, Some(Message::Select(Some(ClipId::from("a")))));
         let _ = app.update(message.ok_or("select")?);
         assert_eq!(app.selected_clips, BTreeSet::from([ClipId::from("a")]));
@@ -8743,6 +10052,170 @@ mod tests {
     }
 
     #[test]
+    fn mixed_track_rows_hit_the_original_model_indices() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings::default());
+        for (id, kind) in [
+            ("v1", TrackKind::Video),
+            ("a1", TrackKind::Audio),
+            ("v2", TrackKind::Video),
+            ("a2", TrackKind::Audio),
+            ("t1", TrackKind::OverlayText),
+        ] {
+            project.push_track(Track::new(TrackId::from(id), kind, id));
+        }
+        let mut app = test_app_with_project(project)?;
+        assert!(app.set_track_height(TrackId::from("v2"), 84.0));
+        let viewport = app.timeline_viewport(800.0);
+        let geometry = crate::timeline::TrackLayout::new(&viewport, 1.0);
+        let mut y = geometry.ruler_height;
+        for index in [4, 2, 0, 1, 3] {
+            assert_eq!(geometry.track_top(index), y);
+            y += geometry.track_height_at(index);
+            assert_eq!(geometry.track_index_at_y(y - 1.0), index);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_audio_preview_drag_writes_override_without_history_or_project_revision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(audio_move_project())?;
+        let revision = app.snapshot().revision();
+        let undo_depth = app.engine.undo_depth();
+        let history_len = app.engine.history_entries().len();
+        let track = TrackId::from("audio");
+        let clip = ClipId::from("sound-clip");
+
+        app.transport.preview_track_gain(&track, -6.0);
+        app.transport.preview_clip_volume(&clip, 0.5);
+        let live = app.transport.live_audio_override();
+        assert_eq!(live.track_gain_db(&track, revision), Some(-6.0));
+        assert_eq!(live.clip_volume(&clip, revision), Some(0.5));
+        assert_eq!(app.snapshot().revision(), revision);
+        assert_eq!(app.engine.undo_depth(), undo_depth);
+        assert_eq!(app.engine.history_entries().len(), history_len);
+
+        app.transport.clear_track_gain_preview();
+        app.transport.clear_clip_volume_preview(&clip);
+        let live = app.transport.live_audio_override();
+        assert_eq!(live.track_gain_db(&track, revision), None);
+        assert_eq!(live.clip_volume(&clip, revision), None);
+
+        // MouseUp commits exactly one transaction / one history step.
+        let _ = app.update(Message::CommitTrackGain {
+            track_id: track,
+            gain_db: -6.0,
+        });
+        assert_eq!(app.snapshot().revision(), revision + 1);
+        assert_eq!(app.engine.undo_depth(), undo_depth + 1);
+        assert_eq!(app.engine.history_entries().len(), history_len + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn splitter_commit_uses_the_same_viewport_clamp_as_drag_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        let _ = app.update(Message::WindowResized(iced::Size::new(1280.0, 900.0)));
+        let scale = app.tokens.ui_scale.max(0.01);
+        let (_, _, expected_max) = crate::clamp_layout_values(
+            1280.0 / scale,
+            900.0 / scale,
+            app.ui_layout().left_width_px,
+            app.ui_layout().inspector_width_px,
+            1_000_000.0,
+        );
+        let _ = app.update(Message::SplitterCommitted(
+            super::SplitterKind::TimelineHeight,
+            10_000.0,
+        ));
+        assert_eq!(app.ui_layout().timeline_height_px, expected_max);
+        let (_, _, after) = crate::clamp_layout_values(
+            1280.0 / scale,
+            900.0 / scale,
+            app.ui_layout().left_width_px,
+            app.ui_layout().inspector_width_px,
+            10_000.0,
+        );
+        assert_eq!(app.ui_layout().timeline_height_px, after);
+        Ok(())
+    }
+
+    #[test]
+    fn action_close_dismisses_welcome_settings_and_top_menu()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        assert!(app.show_welcome);
+        let _ = app.update(Message::Action(Action::Close));
+        assert!(!app.show_welcome);
+        let _ = app.update(Message::OpenProjectSettings);
+        assert!(app.project_settings.is_some());
+        let _ = app.update(Message::Action(Action::Close));
+        assert!(app.project_settings.is_none());
+        let _ = app.update(Message::TopMenu(super::TopMenu::File));
+        assert!(app.active_menu.is_some());
+        let _ = app.update(Message::Action(Action::Close));
+        assert!(app.active_menu.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn visual_tracks_follow_strict_z_order_and_new_text_tracks_append_on_top()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings::default());
+        project.push_track(Track::new(TrackId::from("v1"), TrackKind::Video, "V1"));
+        project.push_track(Track::new(TrackId::from("a1"), TrackKind::Audio, "A1"));
+        project.push_track(Track::new(
+            TrackId::from("t1"),
+            TrackKind::OverlayText,
+            "T1",
+        ));
+        project.push_track(Track::new(TrackId::from("v2"), TrackKind::Video, "V2"));
+        assert_eq!(crate::timeline::display_order(&project), vec![3, 2, 0, 1]);
+        let mut app = test_app_with_project(project)?;
+        let _ = app.update(Message::AddTrack(TrackKind::OverlayText));
+        let snapshot = app.snapshot();
+        let order = crate::timeline::display_order(snapshot.project());
+        assert_eq!(order.first().copied(), Some(4));
+        let tracks = &snapshot.project().timeline.tracks;
+        let audio_row = order
+            .iter()
+            .position(|&index| tracks[index].kind == TrackKind::Audio)
+            .ok_or("audio track")?;
+        assert!(
+            order[audio_row..]
+                .iter()
+                .all(|&index| tracks[index].kind == TrackKind::Audio),
+            "all audio rows stay grouped below visual tracks"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn toast_pause_and_fps_presets_preserve_project() -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        let revision = app.snapshot.revision();
+        app.notify("Saved".into(), Some("frame.png".into()));
+        let _ = app.update(Message::ToastHover(true));
+        let _ = app.update(Message::ToastTick);
+        assert_eq!(app.toast_ticks, 45);
+        let _ = app.update(Message::ToastHover(false));
+        for _ in 0..45 {
+            let _ = app.update(Message::ToastTick);
+        }
+        assert!(app.status_notice.is_none() && app.toast_path.is_none());
+        app.open_project_settings();
+        let _ = app.update(Message::Fps("29.97"));
+        let draft = app.project_settings.as_ref().ok_or("draft")?;
+        assert_eq!(
+            (draft.fps_num.as_str(), draft.fps_den.as_str()),
+            ("30000", "1001")
+        );
+        let _ = app.update(Message::CancelProjectSettings);
+        assert_eq!(app.snapshot.revision(), revision);
+        Ok(())
+    }
+    #[test]
     fn track_height_resize_is_session_only_and_clamped() -> Result<(), Box<dyn std::error::Error>> {
         let mut project = project_with_clips(Rational::new(30, 1), &[("a", 0, 1_000_000)]);
         push_text_track(&mut project, "t2", &[("b", 1_500_000, 1_000_000)]);
@@ -8758,13 +10231,13 @@ mod tests {
         assert_eq!(app.snapshot().revision(), revision);
         assert_eq!(app.engine.undo_depth(), 0);
         assert!(!app.can_undo());
-        // Geometry places the second track below the resized first track.
+        // Higher visual layers appear above the resized base layer.
         let viewport = app.timeline_viewport(800.0);
         let geometry = crate::timeline::TrackLayout::new(&viewport, 1.0);
         assert_eq!(geometry.track_height_at(0), 84.0);
-        assert_eq!(geometry.track_top(1), geometry.ruler_height + 84.0);
+        assert_eq!(geometry.track_top(0), geometry.ruler_height + 56.0);
         assert_eq!(geometry.track_index_at_y(geometry.ruler_height + 70.0), 0);
-        assert_eq!(geometry.track_index_at_y(geometry.ruler_height + 90.0), 1);
+        assert_eq!(geometry.track_index_at_y(geometry.ruler_height + 20.0), 1);
         // Clamps to usable bounds and ignores non-finite values.
         assert!(app.set_track_height(TrackId::from("t1"), 5000.0));
         assert_eq!(app.track_height(&TrackId::from("t1")), 180.0);
@@ -9076,14 +10549,14 @@ mod tests {
             );
         }
         let mut app = test_app_with_project(project)?;
-        assert!(app.set_track_height(TrackId::from("track-0"), 36.0));
-        assert!(app.set_track_height(TrackId::from("track-39"), 84.0));
+        assert!(app.set_track_height(TrackId::from("track-39"), 36.0));
+        assert!(app.set_track_height(TrackId::from("track-0"), 84.0));
         let viewport = app.timeline_viewport(800.0);
         let geometry = crate::timeline::TrackLayout::new(&viewport, 1.0);
-        assert_eq!(geometry.track_height_at(0), 36.0);
-        assert_eq!(geometry.track_height_at(39), 84.0);
+        assert_eq!(geometry.track_height_at(39), 36.0);
+        assert_eq!(geometry.track_height_at(0), 84.0);
         let expected_top = 22.0 + 36.0 + 38.0 * 56.0;
-        assert!((geometry.track_top(39) - expected_top).abs() < 0.01);
+        assert!((geometry.track_top(0) - expected_top).abs() < 0.01);
 
         let mut element = app.headers();
         let mut tree = Tree::new(&element);
@@ -9127,11 +10600,11 @@ mod tests {
         let last_text = probe
             .texts
             .iter()
-            .find(|(text, _)| text == "T40")
-            .ok_or("T40 text")?;
+            .find(|(text, _)| text == "T1")
+            .ok_or("T1 text")?;
         assert!(
             last_text.1.y >= header_last_top - 0.5,
-            "T40 at {:?} expected >= {header_last_top}",
+            "T1 at {:?} expected >= {header_last_top}",
             last_text.1
         );
         assert!(last_text.1.y + last_text.1.height <= header_last_top + 84.5);
@@ -9211,7 +10684,8 @@ mod tests {
         let bounds = widget_bounds();
         let viewport = app.timeline_view().viewport(bounds.width);
         let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-        let y_track = |index: usize| bounds.y + 22.0 + 50.0 + index as f32 * 56.0;
+        let geometry = crate::timeline::TrackLayout::new(app.timeline_viewport(bounds.width), 1.);
+        let y_track = |index: usize| bounds.y + geometry.track_top(index) + 50.;
         let track_starts = |app: &App, track: &str| -> Vec<(String, TimeUs)> {
             let snapshot = app.snapshot();
             snapshot
@@ -10617,6 +12091,639 @@ mod tests {
         let clip = &snapshot.project().timeline.tracks[0].clips[0];
         assert_eq!(clip.audio.fade_in_us, 300_000);
         assert_eq!(clip.audio.fade_out_us, 250_000);
+        Ok(())
+    }
+
+    #[test]
+    fn single_linked_clip_copy_paste_and_delete_clear_orphaned_group()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings::default());
+        push_text_track(&mut project, "t1", &[("video-only", 0, 1_000_000)]);
+        push_text_track(&mut project, "t2", &[("audio-only", 0, 1_000_000)]);
+        for track in &mut project.timeline.tracks {
+            let track = Arc::make_mut(track);
+            let clip = track.clip_mut(0).ok_or("clip")?;
+            clip.link_group = Some("pair".into());
+        }
+        let mut app = test_app_with_project(project)?;
+        app.selected_clips = BTreeSet::from([ClipId::from("video-only")]);
+        app.action(Action::Copy);
+        app.action(Action::Paste);
+        assert!(app.action_error().is_none(), "{:?}", app.action_error());
+        let pasted_group = app
+            .snapshot()
+            .project()
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .find(|clip| {
+                clip.id != ClipId::from("video-only") && clip.id != ClipId::from("audio-only")
+            })
+            .ok_or("pasted clip")?
+            .link_group
+            .clone();
+        assert_eq!(
+            pasted_group, None,
+            "single pasted member must not stay linked"
+        );
+        app.undo()?;
+
+        let mut app = test_app_with_project({
+            let mut project = Project::new(CanvasSettings::default());
+            push_text_track(&mut project, "t1", &[("video-only", 0, 1_000_000)]);
+            push_text_track(&mut project, "t2", &[("audio-only", 0, 1_000_000)]);
+            for track in &mut project.timeline.tracks {
+                let track = Arc::make_mut(track);
+                let clip = track.clip_mut(0).ok_or("clip")?;
+                clip.link_group = Some("pair".into());
+            }
+            project
+        })?;
+        app.selected_clips = BTreeSet::from([ClipId::from("video-only")]);
+        app.action(Action::Delete);
+        let remaining_group = app.snapshot().project().timeline.tracks[1].clips[0]
+            .link_group
+            .clone();
+        assert_eq!(remaining_group, None);
+        app.undo()?;
+        assert_eq!(
+            app.snapshot().project().timeline.tracks[1].clips[0].link_group,
+            Some("pair".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drag_overwrite_splits_underlying_clip_and_is_one_undo_step()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        push_text_track(
+            &mut project,
+            "t1",
+            &[("a", 0, 1_000_000), ("b", 2_000_000, 2_000_000)],
+        );
+        let mut app = test_app_with_project(project)?;
+        app.set_timeline_tool(TimelineTool::Move);
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
+        let geometry = crate::timeline::TrackLayout::new(app.timeline_viewport(bounds.width), 1.);
+        let y_track = bounds.y + geometry.track_top(0) + 30.0;
+        let message = drive_group_drag(
+            &mut app,
+            &cache,
+            bounds,
+            Point::new(x_at(250_000), y_track),
+            Point::new(x_at(2_750_000), y_track),
+            None,
+        )?
+        .ok_or("overwrite commit")?;
+        assert!(
+            matches!(message, Message::MoveClips(_, _, ref commands) if commands.len() == 2),
+            "unexpected overwrite message: {message:?}"
+        );
+        assert!(app.action_error().is_none(), "{:?}", app.action_error());
+        let snapshot = app.snapshot();
+        let track = &snapshot.project().timeline.tracks[0];
+        let intervals: Vec<(ClipId, TimeUs, TimeUs)> = track
+            .clips
+            .iter()
+            .map(|clip| (clip.id.clone(), clip.timeline_start, clip.timeline_end()))
+            .collect();
+        assert_eq!(intervals.len(), 3, "overwrite must split the covered clip");
+        assert_eq!(intervals[0].1, 2_000_000);
+        assert_eq!(intervals[0].2, 2_500_000);
+        assert_eq!(intervals[1].0, ClipId::from("a"));
+        assert_eq!((intervals[1].1, intervals[1].2), (2_500_000, 3_500_000));
+        assert_eq!(intervals[2].1, 3_500_000);
+        assert_eq!(intervals[2].2, 4_000_000);
+        assert_eq!(app.engine.undo_depth(), 1);
+        app.undo()?;
+        let snapshot = app.snapshot();
+        let track = &snapshot.project().timeline.tracks[0];
+        assert_eq!(track.clips.len(), 2);
+        assert_eq!(track.clips[0].id, ClipId::from("a"));
+        assert_eq!(
+            (track.clips[0].timeline_start, track.clips[0].timeline_end()),
+            (0, 1_000_000)
+        );
+        assert_eq!(
+            (track.clips[1].timeline_start, track.clips[1].timeline_end()),
+            (2_000_000, 4_000_000)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dragging_beyond_top_video_or_bottom_audio_track_creates_track_atomically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata};
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        project.insert_asset(Asset::new(
+            AssetId::from("video-asset"),
+            AssetKind::Video,
+            "v.mp4",
+            "",
+            AssetMetadata {
+                duration_us: 5_000_000,
+                width: 64,
+                height: 36,
+                ..AssetMetadata::default()
+            },
+        ));
+        let mut video = Track::new(TrackId::from("v1"), TrackKind::Video, "V1");
+        video.push_clip(Clip::new_media(
+            ClipId::from("video-clip"),
+            AssetId::from("video-asset"),
+            1_000_000,
+            0,
+            1_000_000,
+        ));
+        project.push_track(video);
+        let mut app = test_app_with_project(project)?;
+        app.set_timeline_tool(TimelineTool::Move);
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
+        let geometry = crate::timeline::TrackLayout::new(app.timeline_viewport(bounds.width), 1.);
+        let y_track = bounds.y + geometry.track_top(0) + 30.0;
+        let message = drive_group_drag(
+            &mut app,
+            &cache,
+            bounds,
+            Point::new(x_at(1_250_000), y_track),
+            Point::new(x_at(1_250_000), bounds.y + 5.0),
+            None,
+        )?
+        .ok_or("new video track commit")?;
+        assert!(matches!(
+            message,
+            Message::MoveClipToNewTrack {
+                kind: TrackKind::Video,
+                ..
+            }
+        ));
+        assert!(app.action_error().is_none(), "{:?}", app.action_error());
+        let snapshot = app.snapshot();
+        let project = snapshot.project();
+        assert_eq!(project.timeline.tracks.len(), 2);
+        assert!(project.timeline.tracks[0].clips.is_empty());
+        assert_eq!(project.timeline.tracks[1].kind, TrackKind::Video);
+        assert_eq!(project.timeline.tracks[1].clips.len(), 1);
+        assert_eq!(
+            project.timeline.tracks[1].clips[0].id,
+            ClipId::from("video-clip")
+        );
+        assert_eq!(
+            project.timeline.tracks[1].clips[0].timeline_start,
+            1_000_000
+        );
+        assert_eq!(app.engine.undo_depth(), 1);
+        app.undo()?;
+        assert_eq!(app.snapshot().project().timeline.tracks.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dragging_audio_clip_below_bottom_track_creates_audio_track()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(audio_move_project())?;
+        app.set_timeline_tool(TimelineTool::Move);
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
+        let geometry = crate::timeline::TrackLayout::new(app.timeline_viewport(bounds.width), 1.);
+        let audio_track_index = app
+            .snapshot()
+            .project()
+            .timeline
+            .tracks
+            .iter()
+            .position(|track| track.kind == TrackKind::Audio)
+            .ok_or("audio track")?;
+        let (audio_clip_top, _) = geometry.clip_vertical_range(audio_track_index);
+        let press_y = bounds.y + audio_clip_top + 6.0;
+        let below_y = bounds.y
+            + geometry.track_top(audio_track_index)
+            + geometry.track_height_at(audio_track_index)
+            + 20.0;
+        let message = drive_group_drag(
+            &mut app,
+            &cache,
+            bounds,
+            Point::new(x_at(500_000), press_y),
+            Point::new(x_at(500_000), below_y),
+            None,
+        )?
+        .ok_or("new audio track commit")?;
+        assert!(
+            matches!(
+                message,
+                Message::MoveClipToNewTrack {
+                    kind: TrackKind::Audio,
+                    ..
+                }
+            ),
+            "unexpected message: {message:?}"
+        );
+        assert!(app.action_error().is_none(), "{:?}", app.action_error());
+        let snapshot = app.snapshot();
+        let tracks = &snapshot.project().timeline.tracks;
+        assert_eq!(tracks.len(), 4);
+        let new_track = tracks.last().ok_or("new track")?;
+        assert_eq!(new_track.kind, TrackKind::Audio);
+        assert_eq!(new_track.clips.len(), 1);
+        assert_eq!(new_track.clips[0].id, ClipId::from("sound-clip"));
+        assert_eq!(new_track.clips[0].timeline_start, 0);
+        assert_eq!(app.engine.undo_depth(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn menus_measure_compact_width_and_use_del_hint() -> Result<(), Box<dyn std::error::Error>> {
+        ensure_test_fonts();
+        let mut edit = super::menu::MenuWidth::new(1.0);
+        edit.add("Paste Attributes", None, false);
+        edit.add("Undo", Some("⌘Z"), false);
+        edit.add("Redo", Some("⇧⌘Z"), false);
+        let edit_width = edit.width();
+        assert!(
+            (152.0..=260.0).contains(&edit_width),
+            "edit width {edit_width}"
+        );
+        assert!(
+            edit_width < 212.0,
+            "Edit menu should shrink below the old fixed width: {edit_width}"
+        );
+        let mut view = super::menu::MenuWidth::new(1.0);
+        view.add("Quarter resolution", Some("Shift+3"), true);
+        let view_width = view.width();
+        assert!(view_width >= edit_width);
+        assert!(view_width <= 260.0);
+        assert_eq!(App::menu_hint("Delete", None), "Del");
+        assert_eq!(App::menu_hint("Paste Attributes", None), "");
+        let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        let _ = app.update(Message::TopMenu(super::TopMenu::Edit));
+        assert_eq!(app.active_menu, Some(super::TopMenu::Edit));
+        Ok(())
+    }
+    #[test]
+    fn top_menu_hover_safe_triangle_and_grace_timer_state_machine()
+    -> Result<(), Box<dyn std::error::Error>> {
+        ensure_test_fonts();
+        let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        app.settings.recent_projects = vec![
+            kerframe_core::RecentProject {
+                path: std::path::PathBuf::from("/tmp/one.kerframe.json"),
+                opened_at_unix_s: 1,
+            },
+            kerframe_core::RecentProject {
+                path: std::path::PathBuf::from("/tmp/two.kerframe.json"),
+                opened_at_unix_s: 2,
+            },
+        ];
+        let _ = app.update(Message::WindowResized(iced::Size::new(1280.0, 800.0)));
+
+        // Closed menu: hover never opens anything and emits no cursor state changes.
+        let closed_gen = app.submenu_timer_gen;
+        let _ = app.update(Message::TopMenuHover(super::TopMenu::Edit));
+        assert_eq!(app.active_menu, None);
+        assert_eq!(app.submenu_open, None);
+        assert_eq!(app.submenu_timer_gen, closed_gen);
+
+        let _ = app.update(Message::TopMenu(super::TopMenu::File));
+        assert_eq!(app.active_menu, Some(super::TopMenu::File));
+        assert_eq!(app.submenu_open, None);
+        let _ = app.update(Message::TopMenu(super::TopMenu::File));
+        assert_eq!(
+            app.active_menu, None,
+            "repeat click on the open item closes it"
+        );
+        let _ = app.update(Message::TopMenu(super::TopMenu::File));
+
+        let layout = app.top_menu_layout();
+        let row_point = Point::new(
+            layout.open_recent_row.x + 10.0,
+            layout.open_recent_row.y + layout.open_recent_row.height * 0.5,
+        );
+        let _ = app.update(Message::TopMenuCursor(row_point));
+        assert_eq!(
+            app.submenu_open,
+            Some(super::top_menu::SubmenuId::OpenRecent)
+        );
+        assert_eq!(app.pending_parent_hover, None);
+        assert!(!app.submenu_timer_pending);
+        let triangle = app.safe_triangle.ok_or("row hover builds safe triangle")?;
+        assert!((triangle.anchor.x - row_point.x).abs() < 0.001);
+
+        // Moving through the safe triangle keeps the submenu even over a File item.
+        let save = layout
+            .item_rect(super::top_menu::MenuItemId::Save)
+            .ok_or("save item geometry")?;
+        let save_point = Point::new(save.x + save.width - 4.0, save.center_y());
+        assert!(save.contains(save_point));
+        assert!(triangle.contains(save_point));
+        let _ = app.update(Message::TopMenuCursor(save_point));
+        assert_eq!(
+            app.submenu_open,
+            Some(super::top_menu::SubmenuId::OpenRecent),
+            "traversing other parent rows inside the triangle keeps the submenu"
+        );
+        assert_eq!(app.pending_parent_hover, None);
+        assert!(!app.submenu_timer_pending);
+        assert_eq!(app.safe_triangle.map(|tri| tri.anchor), Some(save_point));
+
+        let inside_triangle = Point::new(
+            layout.submenu.x - 2.0,
+            layout.open_recent_row.y + layout.open_recent_row.height + 12.0,
+        );
+        assert!(!layout.submenu.contains(inside_triangle));
+        assert!(!layout.open_recent_row.contains(inside_triangle));
+        let advanced = app.safe_triangle.ok_or("updated triangle")?;
+        assert!(advanced.contains(inside_triangle));
+        let _ = app.update(Message::TopMenuCursor(inside_triangle));
+        assert_eq!(
+            app.submenu_open,
+            Some(super::top_menu::SubmenuId::OpenRecent)
+        );
+        assert_eq!(
+            app.safe_triangle.map(|tri| tri.anchor),
+            Some(inside_triangle)
+        );
+
+        // Leaving row/submenu/triangle starts one grace timer with the current generation.
+        let export = layout
+            .item_rect(super::top_menu::MenuItemId::ExportStill)
+            .ok_or("export item geometry")?;
+        let outside_point = export.center();
+        let _ = app.update(Message::TopMenuCursor(outside_point));
+        assert_eq!(
+            app.pending_parent_hover,
+            Some(super::top_menu::MenuItemId::ExportStill)
+        );
+        assert!(app.submenu_timer_pending);
+        let grace_gen = app.submenu_timer_gen;
+        let _ = app.update(Message::TopMenuCursor(Point::new(
+            outside_point.x + 1.0,
+            outside_point.y,
+        )));
+        assert!(app.submenu_timer_pending);
+        assert_eq!(app.submenu_timer_gen, grace_gen, "one timer per exit");
+
+        // Returning into the submenu cancels that timer and invalidates its generation.
+        let submenu_point = layout.submenu.center();
+        let _ = app.update(Message::TopMenuCursor(submenu_point));
+        assert_eq!(
+            app.submenu_open,
+            Some(super::top_menu::SubmenuId::OpenRecent)
+        );
+        assert_eq!(app.pending_parent_hover, None);
+        assert!(!app.submenu_timer_pending);
+        assert_ne!(app.submenu_timer_gen, grace_gen);
+        let _ = app.update(Message::SubmenuGraceElapsed {
+            generation: grace_gen,
+        });
+        assert_eq!(
+            app.submenu_open,
+            Some(super::top_menu::SubmenuId::OpenRecent),
+            "stale grace generation must be ignored"
+        );
+
+        // Exit again; only the new generation closes the submenu.
+        let _ = app.update(Message::TopMenuCursor(outside_point));
+        assert!(app.submenu_timer_pending);
+        let second_gen = app.submenu_timer_gen;
+        assert_ne!(second_gen, grace_gen);
+        let _ = app.update(Message::SubmenuGraceElapsed {
+            generation: grace_gen,
+        });
+        assert_eq!(
+            app.submenu_open,
+            Some(super::top_menu::SubmenuId::OpenRecent)
+        );
+        let _ = app.update(Message::SubmenuGraceElapsed {
+            generation: second_gen,
+        });
+        assert_eq!(app.submenu_open, None);
+        assert_eq!(app.safe_triangle, None);
+        assert_eq!(app.active_menu, Some(super::TopMenu::File));
+
+        // Hovering another top-bar item switches immediately and cancels the submenu.
+        let _ = app.update(Message::TopMenuCursor(row_point));
+        assert_eq!(
+            app.submenu_open,
+            Some(super::top_menu::SubmenuId::OpenRecent)
+        );
+        let _ = app.update(Message::TopMenuCursor(Point::new(60.0, 10.0)));
+        assert_eq!(app.active_menu, Some(super::TopMenu::Edit));
+        assert_eq!(app.submenu_open, None);
+        assert_eq!(app.safe_triangle, None);
+        let _ = app.update(Message::TopMenuHover(super::TopMenu::View));
+        assert_eq!(app.active_menu, Some(super::TopMenu::View));
+        let _ = app.update(Message::TopMenu(super::TopMenu::View));
+        assert_eq!(app.active_menu, None);
+
+        // Escape closes the submenu first, then the main menu.
+        let _ = app.update(Message::TopMenu(super::TopMenu::File));
+        let _ = app.update(Message::TopMenuCursor(row_point));
+        assert_eq!(
+            app.submenu_open,
+            Some(super::top_menu::SubmenuId::OpenRecent)
+        );
+        let _ = app.update(Message::Action(Action::Close));
+        assert_eq!(app.submenu_open, None);
+        assert_eq!(app.active_menu, Some(super::TopMenu::File));
+        let _ = app.update(Message::Action(Action::Close));
+        assert_eq!(app.active_menu, None);
+        Ok(())
+    }
+
+    #[test]
+    fn widget_ruler_scrub_during_playback_pauses_and_rearms_once_without_locate_spam()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        push_text_track(&mut project, "t1", &[("title", 0, 8_000_000)]);
+        let mut app = test_app_with_project(project)?;
+        let _ = app.update(Message::TogglePlayback);
+        assert!(app.transport().is_playing());
+        let _ = app.transport().take_test_command_log();
+
+        let cache = canvas::Cache::new();
+        let widget = TimelineWidget::new(timeline_program(&app, &cache));
+        let mut state = TimelineState::default();
+        let bounds = widget_bounds();
+        let mut messages = Vec::new();
+        seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let ruler_y = bounds.y + 10.0;
+        let press_time = 500_000;
+        let press_point = Point::new(bounds.x + viewport.time_to_x(press_time), ruler_y);
+        let press = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(press_point),
+            &mut messages,
+        );
+        assert!(press.captured);
+        assert!(!app.transport().is_playing(), "ruler press pauses audio");
+        assert_eq!(app.transport().playhead_us(), press_time);
+        let commands = app.transport().take_test_command_log();
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [kerframe_audio::PlaybackCommand::Pause]
+            ),
+            "only Pause on press: {commands:?}"
+        );
+
+        for pointer_time in [1_000_000, 2_000_000] {
+            let point = Point::new(bounds.x + viewport.time_to_x(pointer_time), ruler_y);
+            let moved = widget_event(
+                &widget,
+                &mut state,
+                &mouse_event(mouse::Event::CursorMoved { position: point }),
+                bounds,
+                mouse::Cursor::Available(point),
+                &mut messages,
+            );
+            assert!(moved.captured);
+            let redraw = widget_event(
+                &widget,
+                &mut state,
+                &redraw_event(),
+                bounds,
+                mouse::Cursor::Available(point),
+                &mut messages,
+            );
+            assert!(!redraw.captured);
+            assert_eq!(app.transport().playhead_us(), pointer_time);
+            assert!(
+                app.transport().take_test_command_log().is_empty(),
+                "drag moves must not emit Locate or Pause commands"
+            );
+            assert!(messages.is_empty());
+        }
+        let release_time = 2_500_000;
+        let release_point = Point::new(bounds.x + viewport.time_to_x(release_time), ruler_y);
+        let release = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(release_point),
+            &mut messages,
+        );
+        assert!(release.captured);
+        assert!(messages.is_empty());
+        assert!(!state.is_scrubbing());
+        assert!(app.transport().is_playing());
+        assert_eq!(app.transport().anchor_us(), release_time);
+        assert!(app.transport().playhead_us() >= release_time);
+        let commands = app.transport().take_test_command_log();
+        assert_eq!(
+            commands.len(),
+            2,
+            "drag release arms exactly once: {commands:?}"
+        );
+        let token = match commands[0] {
+            kerframe_audio::PlaybackCommand::Arm {
+                timeline_us, token, ..
+            } => {
+                assert_eq!(timeline_us, release_time);
+                token
+            }
+            ref other => return Err(format!("expected Arm, got {other:?}").into()),
+        };
+        assert_eq!(
+            commands[1],
+            kerframe_audio::PlaybackCommand::StartArmed { token }
+        );
+
+        // A quick ruler click during playback equally pauses on press and arms once on release.
+        let click_time = 3_000_000;
+        let click_point = Point::new(bounds.x + viewport.time_to_x(click_time), ruler_y);
+        let press = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(click_point),
+            &mut messages,
+        );
+        assert!(press.captured);
+        assert!(!app.transport().is_playing());
+        let commands = app.transport().take_test_command_log();
+        assert!(matches!(
+            commands.as_slice(),
+            [kerframe_audio::PlaybackCommand::Pause]
+        ));
+        let release = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::CursorMoved {
+                position: click_point,
+            }),
+            bounds,
+            mouse::Cursor::Available(click_point),
+            &mut messages,
+        );
+        assert!(release.captured);
+        let release = widget_event(
+            &widget,
+            &mut state,
+            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(click_point),
+            &mut messages,
+        );
+        assert!(release.captured);
+        assert!(messages.is_empty());
+        assert!(app.transport().is_playing());
+        assert_eq!(app.transport().anchor_us(), click_time);
+        assert!(app.transport().playhead_us() >= click_time);
+        let commands = app.transport().take_test_command_log();
+        assert_eq!(
+            commands.len(),
+            2,
+            "click release arms exactly once: {commands:?}"
+        );
+        let token = match commands[0] {
+            kerframe_audio::PlaybackCommand::Arm {
+                timeline_us, token, ..
+            } => {
+                assert_eq!(timeline_us, click_time);
+                token
+            }
+            ref other => return Err(format!("expected Arm, got {other:?}").into()),
+        };
+        assert_eq!(
+            commands[1],
+            kerframe_audio::PlaybackCommand::StartArmed { token }
+        );
         Ok(())
     }
 }

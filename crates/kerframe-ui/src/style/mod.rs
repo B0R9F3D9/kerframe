@@ -1,13 +1,14 @@
 //! Pure `iced` style functions driven exclusively by [`ThemeTokens`].
 
-use iced::widget::{button, container, text, text_input};
+use iced::widget::{button, container, pick_list, text, text_input};
 use iced::{Alignment, Background, Border, Element, Fill, Shadow};
 
 use crate::theme::{ThemeTokens, UiTokens};
 
 /// Shared control sizing and typography scale from `DESIGN_SYSTEM.md` §1.
 pub const CONTROL_HEIGHT: f32 = 24.0;
-pub const COMPACT_HEIGHT: f32 = 20.0;
+pub const COMPACT_HEIGHT: f32 = 22.0;
+pub const MODAL_HEIGHT: f32 = 28.;
 pub const FONT_HUD: f32 = 11.0;
 pub const FONT_CONTROL: f32 = 12.0;
 pub const FONT_PRIMARY: f32 = 13.0;
@@ -43,7 +44,7 @@ pub fn button_label<'a, Message: 'a>(
     font: Option<iced::Font>,
     center_x: bool,
 ) -> Element<'a, Message> {
-    let mut label = text(label).size(size);
+    let mut label = text(label).size(size).wrapping(text::Wrapping::None);
     if let Some(font) = font {
         label = label.font(font);
     }
@@ -71,6 +72,81 @@ pub fn button_primary(tokens: &ThemeTokens, status: button::Status) -> button::S
 }
 
 #[must_use]
+pub fn selected(tokens: &ThemeTokens, status: button::Status) -> button::Style {
+    button_segment(tokens, true, status)
+}
+
+/// Active item inside a segmented control: soft fill, primary text, no outline.
+#[must_use]
+pub fn button_segment(tokens: &ThemeTokens, active: bool, status: button::Status) -> button::Style {
+    let ui = &tokens.ui;
+    let border = Border {
+        color: iced::Color::TRANSPARENT,
+        width: tokens.metrics.border_width,
+        radius: tokens.metrics.radius_sm.into(),
+    };
+    if active {
+        let text = match status {
+            button::Status::Disabled => ui.text_muted.to_iced(),
+            _ => ui.text_primary.to_iced(),
+        };
+        return button::Style {
+            background: Some(Background::Color(ui.bg_hover.to_iced())),
+            text_color: text,
+            border,
+            shadow: Shadow::default(),
+            snap: true,
+        };
+    }
+    match status {
+        button::Status::Active | button::Status::Pressed | button::Status::Disabled => {
+            button::Style {
+                background: None,
+                text_color: ui.text_muted.to_iced(),
+                border,
+                shadow: Shadow::default(),
+                snap: true,
+            }
+        }
+        button::Status::Hovered => button::Style {
+            background: Some(Background::Color(ui.bg_hover.to_iced())),
+            text_color: ui.text_primary.to_iced(),
+            border,
+            shadow: Shadow::default(),
+            snap: true,
+        },
+    }
+}
+
+/// Toggle button outside a segmented control. Active toggles use a quiet surface fill
+/// instead of the stronger segmented selection so mutually exclusive tools stay distinct.
+#[must_use]
+pub fn button_toggle(tokens: &ThemeTokens, active: bool, status: button::Status) -> button::Style {
+    if !active {
+        return button_ghost(tokens, status);
+    }
+    let ui = &tokens.ui;
+    let (background, text) = match status {
+        button::Status::Hovered => (ui.bg_hover.to_iced(), ui.text_primary.to_iced()),
+        button::Status::Disabled => (ui.bg_surface.to_iced(), ui.text_muted.to_iced()),
+        button::Status::Active | button::Status::Pressed => {
+            (ui.bg_surface.to_iced(), ui.text_primary.to_iced())
+        }
+    };
+    let border = Border {
+        color: iced::Color::TRANSPARENT,
+        width: tokens.metrics.border_width,
+        radius: tokens.metrics.radius_sm.into(),
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: text,
+        border,
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+#[must_use]
 pub fn button_secondary(tokens: &ThemeTokens, status: button::Status) -> button::Style {
     let ui = &tokens.ui;
     let (background, text) = match status {
@@ -80,7 +156,7 @@ pub fn button_secondary(tokens: &ThemeTokens, status: button::Status) -> button:
         button::Status::Hovered => (ui.bg_hover.to_iced(), ui.text_primary.to_iced()),
         button::Status::Disabled => (ui.bg_surface.to_iced(), ui.text_muted.to_iced()),
     };
-    button_style(tokens, background, text, ui.border_subtle.to_iced())
+    button_style(tokens, background, text, ui.border_strong.to_iced())
 }
 
 #[must_use]
@@ -151,13 +227,11 @@ fn container_style(
 
 #[must_use]
 pub fn panel_container(tokens: &ThemeTokens) -> container::Style {
-    container_style(
-        tokens,
-        tokens.ui.bg_panel.to_iced(),
-        tokens.ui.border_subtle.to_iced(),
-        tokens.metrics.radius_md,
-        tokens.ui.text_primary.to_iced(),
-    )
+    container::Style {
+        background: Some(tokens.ui.bg_panel.to_iced().into()),
+        text_color: Some(tokens.ui.text_primary.to_iced()),
+        ..Default::default()
+    }
 }
 
 #[must_use]
@@ -172,14 +246,22 @@ pub fn card_surface(tokens: &ThemeTokens) -> container::Style {
 }
 
 #[must_use]
-pub fn modal_backdrop(tokens: &ThemeTokens) -> container::Style {
+pub fn modal_card(tokens: &ThemeTokens) -> container::Style {
     container_style(
         tokens,
-        tokens.ui.bg_base.to_iced().scale_alpha(0.8),
+        tokens.ui.bg_panel.to_iced(),
         tokens.ui.border_strong.to_iced(),
         tokens.metrics.radius_md,
         tokens.ui.text_primary.to_iced(),
     )
+}
+#[must_use]
+pub fn modal_backdrop(tokens: &ThemeTokens) -> container::Style {
+    container::Style {
+        background: Some(tokens.ui.bg_base.to_iced().scale_alpha(0.60).into()),
+        text_color: Some(tokens.ui.text_primary.to_iced()),
+        ..Default::default()
+    }
 }
 
 #[must_use]
@@ -209,9 +291,9 @@ pub fn segmented_item(tokens: &ThemeTokens, active: bool) -> container::Style {
     let ui = &tokens.ui;
     let (background, border_color, text) = if active {
         (
-            ui.accent.to_iced(),
-            ui.accent.to_iced(),
-            ui.accent_foreground.to_iced(),
+            ui.bg_hover.to_iced(),
+            ui.border_strong.to_iced(),
+            ui.text_primary.to_iced(),
         )
     } else {
         (
@@ -252,6 +334,26 @@ pub fn input_numeric(tokens: &ThemeTokens, focused: bool) -> text_input::Style {
     input_text(tokens, focused)
 }
 
+#[must_use]
+pub fn pick_list_style(tokens: &ThemeTokens, highlighted: bool) -> pick_list::Style {
+    let ui = &tokens.ui;
+    pick_list::Style {
+        text_color: ui.text_primary.to_iced(),
+        placeholder_color: ui.text_muted.to_iced(),
+        handle_color: ui.text_secondary.to_iced(),
+        background: ui.bg_surface.to_iced().into(),
+        border: Border {
+            color: if highlighted {
+                ui.border_strong.to_iced()
+            } else {
+                ui.border_subtle.to_iced()
+            },
+            width: tokens.metrics.border_width,
+            radius: tokens.metrics.radius_sm.into(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use iced::widget::button;
@@ -277,7 +379,7 @@ mod tests {
         );
         assert_eq!(
             segmented_item(&zinc, true).text_color,
-            Some(zinc.ui.accent_foreground.to_iced())
+            Some(zinc.ui.text_primary.to_iced())
         );
 
         let primary_oled = button_primary(&oled, button::Status::Active);

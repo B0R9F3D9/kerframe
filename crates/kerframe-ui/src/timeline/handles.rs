@@ -288,6 +288,9 @@ impl TimelineProgram<'_> {
         let threshold = ((v.span_us() as f64) * 6. / f64::from(v.width.max(1.0))) as i64;
         let playhead = (self.playhead)();
         let time = |exclude: Option<&ClipId>| {
+            if !v.track_heights.snap_enabled {
+                return v.x_to_time(p.x).max(0);
+            }
             snap_time_us_with_context(
                 project,
                 &self.markers,
@@ -347,6 +350,7 @@ impl TimelineProgram<'_> {
                     } else {
                         10_f32.powf(db / 20.)
                     };
+                    controller.preview_clip_volume(id, value);
                     project.find_clip(id).and_then(|(_, _, c)| {
                         let current = static_volume(c)?;
                         ((current - value).abs() > f32::EPSILON).then_some(Cmd::SetProperty {
@@ -582,17 +586,21 @@ impl TimelineProgram<'_> {
             Some(Cmd::SetWorkArea { range }) => *range,
             _ => self.snapshot.project().timeline.work_area,
         };
-        if let Some((a, b)) = range {
+        if g.ruler_height > 0.0
+            && let Some((a, b)) = range
+        {
+            // Keep the work-area strip in its own top band so it never paints over ruler
+            // labels or competes with the tick marks at the bottom edge.
             let (x, y) = (v.time_to_x(a), v.time_to_x(b));
             frame.fill_rectangle(
-                Point::new(x, 0.),
-                Size::new(y - x, g.ruler_height),
+                Point::new(x, 0.0),
+                Size::new((y - x).max(0.0), 4. * g.scale),
                 n.work_area_fill.to_iced(),
             );
             for p in [x, y] {
                 frame.fill_rectangle(
-                    Point::new(p - 2. * g.scale, 0.),
-                    Size::new(4. * g.scale, g.ruler_height),
+                    Point::new(p - 2. * g.scale, 0.0),
+                    Size::new(4. * g.scale, 4. * g.scale),
                     n.snap_guide.to_iced(),
                 );
             }

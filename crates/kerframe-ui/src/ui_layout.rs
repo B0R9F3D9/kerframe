@@ -26,6 +26,65 @@ pub const MIN_TIMELINE_HEIGHT_PX: f32 =
     RULER_HEIGHT + DEFAULT_TRACK_HEIGHT + style::COMPACT_HEIGHT + 8.0;
 /// Working timeline height for a fresh layout.
 pub const DEFAULT_TIMELINE_HEIGHT_PX: f32 = 240.0;
+/// Minimum width available to the center column between side panels.
+const MIN_CENTER_WIDTH_PX: f32 = 320.0;
+/// Fixed horizontal chrome reserved around both side panels (splitters/seams).
+const CHROME_WIDTH_PX: f32 = 2.0 * style::COMPACT_HEIGHT + 24.0;
+/// Fixed vertical chrome outside the upper area and timeline (toolbar, controls, seams, status).
+const CHROME_HEIGHT_PX: f32 = 95.0;
+/// Minimum height of the upper player area; the video scales via `Fit` inside whatever remains.
+pub const MIN_PLAYER_HEIGHT_PX: f32 = 180.0;
+
+/// Pure layout clamp shared by splitter drag guides and committed panel sizes.
+///
+/// Inputs are logical pixels. Non-finite or non-positive dimensions fall back to the layout
+/// defaults, then every panel is clamped to the current viewport.
+#[must_use]
+pub fn clamp_layout_values(
+    viewport_width: f32,
+    viewport_height: f32,
+    mut left_width_px: f32,
+    mut inspector_width_px: f32,
+    mut timeline_height_px: f32,
+) -> (f32, f32, f32) {
+    if !left_width_px.is_finite() || left_width_px <= 0.0 {
+        left_width_px = DEFAULT_LEFT_WIDTH_PX;
+    }
+    if !inspector_width_px.is_finite() || inspector_width_px <= 0.0 {
+        inspector_width_px = DEFAULT_INSPECTOR_WIDTH_PX;
+    }
+    if !timeline_height_px.is_finite() || timeline_height_px <= 0.0 {
+        timeline_height_px = DEFAULT_TIMELINE_HEIGHT_PX;
+    }
+    clamp_positive_minimum(&mut left_width_px, MIN_LEFT_WIDTH_PX);
+    clamp_positive_minimum(&mut inspector_width_px, MIN_INSPECTOR_WIDTH_PX);
+    clamp_positive_minimum(&mut timeline_height_px, MIN_TIMELINE_HEIGHT_PX);
+    if viewport_width.is_finite() && viewport_width > 0.0 {
+        let available =
+            (viewport_width - MIN_CENTER_WIDTH_PX - CHROME_WIDTH_PX).max(MIN_LEFT_WIDTH_PX);
+        let max_left = (available - MIN_INSPECTOR_WIDTH_PX).max(MIN_LEFT_WIDTH_PX);
+        left_width_px = left_width_px.min(max_left);
+        let max_inspector = (available - left_width_px).max(MIN_INSPECTOR_WIDTH_PX);
+        inspector_width_px = inspector_width_px.min(max_inspector);
+        let max_side_total = (viewport_width - MIN_CENTER_WIDTH_PX - CHROME_WIDTH_PX)
+            .max(MIN_LEFT_WIDTH_PX + MIN_INSPECTOR_WIDTH_PX);
+        let total = left_width_px + inspector_width_px;
+        if total > max_side_total {
+            let overflow = total - max_side_total;
+            let left_slack = left_width_px - MIN_LEFT_WIDTH_PX;
+            let left_cut = overflow.min(left_slack);
+            left_width_px -= left_cut;
+            let remaining = overflow - left_cut;
+            inspector_width_px = (inspector_width_px - remaining).max(MIN_INSPECTOR_WIDTH_PX);
+        }
+    }
+    if viewport_height.is_finite() && viewport_height > 0.0 {
+        let max_timeline =
+            (viewport_height - CHROME_HEIGHT_PX - MIN_PLAYER_HEIGHT_PX).max(MIN_TIMELINE_HEIGHT_PX);
+        timeline_height_px = timeline_height_px.min(max_timeline);
+    }
+    (left_width_px, inspector_width_px, timeline_height_px)
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -161,6 +220,29 @@ impl UiLayout {
     #[must_use]
     pub fn clamped(mut self) -> Self {
         self.clamp_sizes();
+        self
+    }
+
+    /// Clamps panel dimensions to the current window viewport in logical pixels (before UI
+    /// scale). Keeps a minimum center area and footer/toolbar room; non-finite values are
+    /// replaced by defaults.
+    pub fn clamp_for_viewport(&mut self, viewport_width: f32, viewport_height: f32) {
+        let (left, inspector, timeline) = clamp_layout_values(
+            viewport_width,
+            viewport_height,
+            self.left_width_px,
+            self.inspector_width_px,
+            self.timeline_height_px,
+        );
+        self.left_width_px = left;
+        self.inspector_width_px = inspector;
+        self.timeline_height_px = timeline;
+    }
+
+    /// Returns a layout clamped to the given viewport dimensions without mutating `self`.
+    #[must_use]
+    pub fn clamped_for_viewport(mut self, viewport_width: f32, viewport_height: f32) -> Self {
+        self.clamp_for_viewport(viewport_width, viewport_height);
         self
     }
 
@@ -634,5 +716,57 @@ mod tests {
     fn layout_is_send_sync() {
         fn assert_send_sync<T: Send + Sync + 'static>() {}
         assert_send_sync::<UiLayout>();
+    }
+
+    #[test]
+    fn clamp_layout_values_allow_tall_timeline_and_saturate_at_drag_limits() {
+        use super::{MIN_PLAYER_HEIGHT_PX, clamp_layout_values};
+        let viewport_width = 1280.0;
+        let viewport_height = 900.0;
+        let (_, _, max_timeline) = clamp_layout_values(
+            viewport_width,
+            viewport_height,
+            DEFAULT_LEFT_WIDTH_PX,
+            DEFAULT_INSPECTOR_WIDTH_PX,
+            1_000_000.0,
+        );
+        assert_eq!(max_timeline, viewport_height - 95.0 - MIN_PLAYER_HEIGHT_PX);
+        assert!(
+            max_timeline >= viewport_height * 0.69,
+            "timeline should reach ~70% of the window, got {max_timeline}"
+        );
+        let (_, _, clamped) = clamp_layout_values(
+            viewport_width,
+            viewport_height,
+            DEFAULT_LEFT_WIDTH_PX,
+            DEFAULT_INSPECTOR_WIDTH_PX,
+            max_timeline + 200.0,
+        );
+        assert_eq!(
+            clamped, max_timeline,
+            "drag guide and commit share one bound"
+        );
+        let mut layout = UiLayout {
+            timeline_height_px: 1_000_000.0,
+            ..UiLayout::default()
+        };
+        layout.clamp_for_viewport(viewport_width, viewport_height);
+        assert_eq!(layout.timeline_height_px, max_timeline);
+
+        let (max_left, _, _) = clamp_layout_values(
+            viewport_width,
+            viewport_height,
+            1_000_000.0,
+            DEFAULT_INSPECTOR_WIDTH_PX,
+            MIN_TIMELINE_HEIGHT_PX,
+        );
+        let (saturated_left, _, _) = clamp_layout_values(
+            viewport_width,
+            viewport_height,
+            max_left + 100.0,
+            DEFAULT_INSPECTOR_WIDTH_PX,
+            MIN_TIMELINE_HEIGHT_PX,
+        );
+        assert_eq!(max_left, saturated_left);
     }
 }

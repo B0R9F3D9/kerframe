@@ -1,5 +1,8 @@
 use super::*;
-use iced::keyboard::{Event, Key};
+use iced::keyboard::{
+    Event, Key, Modifiers,
+    key::{Code, Named, Physical},
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -17,11 +20,16 @@ pub enum Action {
     Clear,
     Close,
     Export,
+    ExportStill,
     Whole,
 }
-
 pub(super) fn shortcut(event: iced::Event) -> Option<Message> {
-    use iced::keyboard::key::{Code, Named, Physical};
+    const NONE: Modifiers = Modifiers::empty();
+    const CMD: Modifiers = Modifiers::COMMAND;
+    const ALT: Modifiers = Modifiers::ALT;
+    const SHIFT: Modifiers = Modifiers::SHIFT;
+    const CMD_SHIFT: Modifiers = Modifiers::COMMAND.union(Modifiers::SHIFT);
+
     let iced::Event::Keyboard(Event::KeyPressed {
         key,
         physical_key,
@@ -32,33 +40,53 @@ pub(super) fn shortcut(event: iced::Event) -> Option<Message> {
     else {
         return None;
     };
-    if key == Key::Named(Named::Escape) {
-        return Some(Message::Action(Action::Close));
+
+    match (key, modifiers) {
+        (Key::Named(Named::Escape), NONE) => return Some(Message::Action(Action::Close)),
+        (Key::Named(Named::Delete | Named::Backspace), NONE) => {
+            return Some(Message::Action(Action::Delete));
+        }
+        _ => {}
     }
-    if matches!(key, Key::Named(Named::Delete | Named::Backspace)) {
-        return Some(Message::Action(Action::Delete));
-    }
+
     let Physical::Code(code) = physical_key else {
         return None;
     };
-    let ctrl = modifiers.control() || modifiers.command();
-    let alt = modifiers.alt();
-    let shift = modifiers.shift();
-    let action = match (code, ctrl, alt, shift) {
-        (Code::KeyC, true, false, false) => Action::Copy,
-        (Code::KeyX, true, false, false) => Action::Cut,
-        (Code::KeyV, true, false, false) => Action::Paste,
-        (Code::KeyX, false, true, false) => Action::Clear,
-        (Code::KeyA, false, false, false) => Action::Forward,
-        (Code::KeyD, false, false, false) => Action::Toggle,
-        (Code::KeyI, false, false, false) => Action::In,
-        (Code::KeyO, false, false, false) => Action::Out,
-        (Code::KeyZ, true, false, _) => {
-            return Some(if shift { Message::Redo } else { Message::Undo });
-        }
+
+    #[cfg(target_os = "macos")]
+    let modifiers = if modifiers.contains(Modifiers::CTRL) && !modifiers.contains(CMD) {
+        (modifiers - Modifiers::CTRL) | CMD
+    } else {
+        modifiers
+    };
+    let msg = match (code, modifiers) {
+        (Code::KeyC, NONE) => Message::SetTimelineTool(TimelineTool::Razor),
+        (Code::KeyV, NONE) => Message::SetTimelineTool(TimelineTool::Move),
+        (Code::KeyC, CMD) => Message::Action(Action::Copy),
+        (Code::KeyX, CMD) => Message::Action(Action::Cut),
+        (Code::KeyV, CMD) => Message::Action(Action::Paste),
+        (Code::KeyX, ALT) => Message::Action(Action::Clear),
+        (Code::KeyA, NONE) => Message::Action(Action::Forward),
+        (Code::KeyD, NONE) => Message::Action(Action::Toggle),
+        (Code::KeyI, NONE) => Message::Action(Action::In),
+        (Code::KeyO, NONE) => Message::Action(Action::Out),
+        (Code::KeyS, CMD) => Message::RequestSave,
+        (Code::KeyS, CMD_SHIFT) => Message::RequestSaveAs,
+        (Code::KeyO, CMD) => Message::OpenProject,
+        (Code::KeyN, CMD) => Message::NewProject,
+        (Code::KeyZ, CMD) => Message::Undo,
+        (Code::KeyZ, CMD_SHIFT) => Message::Redo,
+        (Code::Digit1, CMD) => Message::SetPreviewScale(PreviewScale::Full),
+        (Code::Digit2, CMD) => Message::SetPreviewScale(PreviewScale::Half),
+        (Code::Digit3, CMD) => Message::SetPreviewScale(PreviewScale::Quarter),
+        (Code::Digit4, CMD) => Message::SetPreviewScale(PreviewScale::Eighth),
+        (Code::Digit1, SHIFT) => Message::TogglePanel(PanelKind::Left),
+        (Code::Digit2, SHIFT) => Message::TogglePanel(PanelKind::Inspector),
+        (Code::Digit3, SHIFT) => Message::TogglePanel(PanelKind::Timeline),
         _ => return None,
     };
-    Some(Message::Action(action))
+
+    Some(msg)
 }
 
 impl App {
@@ -84,6 +112,17 @@ impl App {
                 self.export = None;
                 self.menu = None;
                 self.gap_menu = None;
+                self.panel_menu = None;
+                self.media_menu = None;
+                self.close_top_menu();
+                self.project_settings = None;
+                self.bin_rename = None;
+                if self.show_welcome {
+                    self.show_welcome = false;
+                }
+                if self.unsaved_prompt.is_some() {
+                    self.unsaved_prompt = None;
+                }
                 return;
             }
             Action::CopyAttributes => {
@@ -101,6 +140,7 @@ impl App {
                 });
                 return;
             }
+            Action::ExportStill => return,
             Action::Whole => {
                 if let Some(c) = &mut self.export {
                     c.range = None;
@@ -176,6 +216,13 @@ impl App {
                 let mut ids = BTreeSet::new();
                 let mut groups: BTreeMap<kerframe_core::LinkGroupId, kerframe_core::LinkGroupId> =
                     BTreeMap::new();
+                let mut source_group_counts: BTreeMap<kerframe_core::LinkGroupId, usize> =
+                    BTreeMap::new();
+                for (_, _, source) in &self.clipboard.clips {
+                    if let Some(group) = &source.link_group {
+                        *source_group_counts.entry(group.clone()).or_default() += 1;
+                    }
+                }
                 for (n, (index, kind, source)) in self.clipboard.clips.iter().enumerate() {
                     let Some(t) = project
                         .timeline
@@ -202,13 +249,16 @@ impl App {
                             .fresh_effect_id(&format!("{}_fx_{j}", c.id.as_str()));
                     }
                     c.audio.crossfade_out = None;
-                    c.link_group = source.link_group.as_ref().map(|g| {
+                    c.link_group = source.link_group.as_ref().and_then(|g| {
+                        if source_group_counts.get(g).copied().unwrap_or(0) < 2 {
+                            return None;
+                        }
                         if let Some(existing) = groups.get(g) {
-                            return existing.clone();
+                            return Some(existing.clone());
                         }
                         let fresh = self.engine.fresh_link_group_id(&format!("paste_{n}_link"));
                         groups.insert(g.clone(), fresh.clone());
-                        fresh
+                        Some(fresh)
                     });
                     commands.push(EditCommand::OverwriteClip {
                         track_id: t.id.clone(),

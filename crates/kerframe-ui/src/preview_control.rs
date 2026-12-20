@@ -12,12 +12,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
-use kerframe_core::{Project, ProjectSnapshot, TimeUs};
+use kerframe_audio::ShuttleRate;
+use kerframe_core::{ClipId, Project, ProjectSnapshot, TimeUs, TrackId};
 use kerframe_render::{PreviewBackend, PreviewOverride, PreviewRequest, PreviewScale};
 
 use crate::transport::Transport;
 
 pub(crate) const SCRUB_DEBOUNCE: Duration = Duration::from_millis(60);
+const PREROLL_TIMEOUT: Duration = Duration::from_millis(45);
+const PREROLL_POLL: Duration = Duration::from_millis(2);
 
 /// Kind of pointer gesture that currently owns a transient interactive edit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,6 +53,12 @@ pub struct ActivePreviewOverride {
     pub preview: PreviewOverride,
 }
 
+struct PrerollWait {
+    token: u64,
+    view_key: [u8; 32],
+    deadline: Instant,
+}
+
 struct ControlState {
     snapshot: Arc<ProjectSnapshot>,
     preview_scale: PreviewScale,
@@ -60,6 +69,8 @@ struct ControlState {
     scrub_generation: u64,
     scrub_last_seek_at: Option<Instant>,
     deadline: Option<(u64, Instant)>,
+    preroll: Option<PrerollWait>,
+    next_preroll_token: u64,
     has_timer: bool,
     shutdown: bool,
 }
@@ -79,6 +90,14 @@ impl ControlState {
             self.scrub_generation = 1;
         }
         self.scrub_generation
+    }
+
+    fn next_preroll_token(&mut self) -> u64 {
+        self.next_preroll_token = self.next_preroll_token.wrapping_add(1);
+        if self.next_preroll_token == 0 {
+            self.next_preroll_token = 1;
+        }
+        self.next_preroll_token
     }
 
     fn clear_scrub_timer(&mut self) {
@@ -118,17 +137,22 @@ impl ControllerInner {
         true
     }
 
-    fn build_request(&self, state: &ControlState) -> PreviewRequest {
+    fn base_request(state: &ControlState, playhead_us: TimeUs) -> PreviewRequest {
         let project = state.snapshot.project();
-        let mut request = PreviewRequest {
+        PreviewRequest {
             snapshot: Arc::clone(&state.snapshot),
-            playhead_us: self.transport.playhead_us(),
+            playhead_us,
             preview_scale: state.preview_scale,
             viewport_width: project.canvas.width,
             viewport_height: project.canvas.height,
             preview_override: None,
             interactive_scrub: state.interactive_scrub,
-        };
+        }
+    }
+
+    fn build_request(&self, state: &ControlState) -> PreviewRequest {
+        let project = state.snapshot.project();
+        let mut request = Self::base_request(state, self.transport.playhead_us());
         let Some(edit) = state.active_edit else {
             return request;
         };
@@ -187,6 +211,35 @@ impl ControllerInner {
             && active.revision == edit.revision)
             .then_some(active.preview.clone())
     }
+
+    /// Arms audio at the current playhead and asks for the exact preroll frame. The waiting
+    /// gate opens as soon as that frame completes or the bounded timeout expires.
+    fn begin_preroll_locked(&self, state: &mut ControlState) -> bool {
+        state.preroll = None;
+        state.interactive_scrub = false;
+        state.deadline = None;
+        state.scrub_last_seek_at = None;
+        let _ = state.next_scrub_generation();
+        let token = state.next_preroll_token();
+        let Some(target) = self.transport.arm_preroll(ShuttleRate::NORMAL, token) else {
+            return false;
+        };
+        self.override_slot.store(None);
+        let request = Self::base_request(state, target);
+        if let Some(backend) = state.backend.as_ref().map(Arc::clone) {
+            let view_key = request.view_key();
+            backend.request(request);
+            state.preroll = Some(PrerollWait {
+                token,
+                view_key,
+                deadline: Instant::now() + PREROLL_TIMEOUT,
+            });
+            self.wake.notify_all();
+        } else {
+            let _ = self.transport.start_armed(token);
+        }
+        true
+    }
 }
 
 /// Shared controller coordinating the transient override slot, scrub debounce timer and preview
@@ -216,6 +269,8 @@ impl PreviewController {
                 scrub_generation: 0,
                 scrub_last_seek_at: None,
                 deadline: None,
+                preroll: None,
+                next_preroll_token: 0,
                 has_timer: false,
                 shutdown: false,
             }),
@@ -245,6 +300,32 @@ impl PreviewController {
         self.inner.lock_state().preview_scale = scale;
     }
 
+    /// Live track-gain drag update written straight into the lock-free audio override.
+    pub fn preview_track_gain(&self, track_id: &TrackId, gain_db: f32) {
+        self.inner.transport.preview_track_gain(track_id, gain_db);
+    }
+
+    /// Cancels whatever live track-gain preview the transport currently holds.
+    pub fn clear_track_gain_preview(&self) {
+        self.inner.transport.clear_track_gain_preview();
+    }
+
+    /// Live clip-volume drag update written straight into the lock-free audio override.
+    pub fn preview_clip_volume(&self, clip_id: &ClipId, volume: f32) {
+        self.inner.transport.preview_clip_volume(clip_id, volume);
+    }
+
+    /// Removes a cancelled clip-volume live preview.
+    pub fn clear_clip_volume_preview(&self, clip_id: &ClipId) {
+        self.inner.transport.clear_clip_volume_preview(clip_id);
+    }
+
+    /// Updates the cached snapshot without submitting a preview request or clearing video caches.
+    pub(crate) fn on_project_changed_audio_only(&self, snapshot: Arc<ProjectSnapshot>) {
+        let mut state = self.inner.lock_state();
+        state.snapshot = snapshot;
+    }
+
     pub(crate) fn set_backend(&self, backend: Option<Arc<dyn PreviewBackend>>) {
         self.inner.lock_state().backend = backend;
     }
@@ -252,6 +333,13 @@ impl PreviewController {
     #[must_use]
     pub fn is_interactive_scrub(&self) -> bool {
         self.inner.lock_state().interactive_scrub
+    }
+
+    /// True while playback is armed waiting for its preroll frame or the hard timeout.
+    #[must_use]
+    pub fn is_preroll_waiting(&self) -> bool {
+        let state = self.inner.lock_state();
+        state.preroll.is_some() && self.inner.transport.active_preroll_token() != 0
     }
 
     /// Time remaining until the pending 60 ms scrub debounce fires, so the timeline can schedule
@@ -436,7 +524,8 @@ impl PreviewController {
         }
     }
 
-    /// Starts a scrub gesture at `time_us`, pausing/seeking the shared transport immediately.
+    /// Starts a scrub gesture at `time_us`: active playback pauses immediately with the
+    /// transport fade-out, while the playhead/frame move locally with no audio command spam.
     pub fn scrub_begin(&self, token: ActiveInteractiveEdit, time_us: TimeUs) {
         let mut state = self.inner.lock_state();
         if !ControllerInner::token_is_current(&state, token)
@@ -444,7 +533,11 @@ impl PreviewController {
         {
             return;
         }
-        self.inner.transport.seek_preserving_playback(time_us);
+        state.preroll = None;
+        if self.inner.transport.is_playing() {
+            self.inner.transport.pause();
+        }
+        self.inner.transport.scrub_seek(time_us);
         state.interactive_scrub = false;
         state.deadline = None;
         state.scrub_last_seek_at = Some(Instant::now());
@@ -453,7 +546,25 @@ impl PreviewController {
         self.inner.submit_locked(&mut state);
     }
 
+    fn scrub_seek_locked(&self, state: &mut ControlState, time_us: TimeUs, moving: bool) {
+        self.inner.transport.scrub_seek(time_us);
+        let now = Instant::now();
+        let interactive = state.has_timer
+            && (moving
+                || state.interactive_scrub
+                || state
+                    .scrub_last_seek_at
+                    .is_some_and(|last| now.saturating_duration_since(last) < SCRUB_DEBOUNCE));
+        state.scrub_last_seek_at = Some(now);
+        let generation = state.next_scrub_generation();
+        state.interactive_scrub = interactive;
+        state.deadline = interactive.then_some((generation, now + SCRUB_DEBOUNCE));
+        self.inner.wake.notify_all();
+        self.inner.submit_locked(state);
+    }
+
     fn seek_locked(&self, state: &mut ControlState, time_us: TimeUs, moving: bool) {
+        state.preroll = None;
         self.inner.transport.seek(time_us);
         let now = Instant::now();
         let interactive = state.has_timer
@@ -471,7 +582,7 @@ impl PreviewController {
     }
 
     /// Updates an active scrub gesture: seeks locally, enters interactive downscale and resets
-    /// the single 60 ms debounce deadline.
+    /// the single 60 ms debounce deadline. No audio command is queued while dragging.
     pub fn scrub_update(&self, token: ActiveInteractiveEdit, time_us: TimeUs) {
         let mut state = self.inner.lock_state();
         if !ControllerInner::token_is_current(&state, token)
@@ -485,52 +596,76 @@ impl PreviewController {
         {
             return;
         }
-        self.seek_locked(&mut state, time_us, true);
+        self.scrub_seek_locked(&mut state, time_us, true);
     }
 
-    /// Ends a scrub gesture with an exact final seek and immediately requests the full-quality
-    /// frame, cancelling the debounce.
-    pub fn scrub_end(&self, token: ActiveInteractiveEdit, final_time_us: Option<TimeUs>) {
-        let mut state = self.inner.lock_state();
-        if !ControllerInner::token_is_current(&state, token)
+    fn finish_scrub_locked(
+        &self,
+        state: &mut ControlState,
+        token: ActiveInteractiveEdit,
+        final_time_us: Option<TimeUs>,
+        resume_playback: bool,
+    ) {
+        if !ControllerInner::token_is_current(state, token)
             || token.kind != InteractiveEditKind::Scrub
         {
             return;
         }
         if let Some(time_us) = final_time_us {
-            self.inner.transport.seek(time_us);
+            self.inner.transport.scrub_seek(time_us);
         }
         state.active_edit = None;
         state.clear_scrub_timer();
-        self.inner.wake.notify_all();
-        self.inner.submit_locked(&mut state);
-    }
-
-    /// Ends a ruler click that never became a drag, preserving playback when it was running.
-    pub fn scrub_end_click(&self, token: ActiveInteractiveEdit, final_time_us: Option<TimeUs>) {
-        let mut state = self.inner.lock_state();
-        if !ControllerInner::token_is_current(&state, token)
-            || token.kind != InteractiveEditKind::Scrub
-        {
+        if resume_playback && self.inner.begin_preroll_locked(state) {
+            self.inner.wake.notify_all();
             return;
         }
-        if let Some(time_us) = final_time_us {
-            if self.inner.transport.is_playing() {
-                self.inner.transport.seek_preserving_playback(time_us);
-            } else {
-                self.inner.transport.seek(time_us);
-            }
-        }
-        state.active_edit = None;
-        state.clear_scrub_timer();
         self.inner.wake.notify_all();
-        self.inner.submit_locked(&mut state);
+        self.inner.submit_locked(state);
+    }
+
+    /// Ends a drag scrub at the exact final position and starts playback through the one
+    /// bounded preroll when playback was running before the gesture.
+    pub fn scrub_end(
+        &self,
+        token: ActiveInteractiveEdit,
+        final_time_us: Option<TimeUs>,
+        resume_playback: bool,
+    ) {
+        let mut state = self.inner.lock_state();
+        self.finish_scrub_locked(&mut state, token, final_time_us, resume_playback);
+    }
+
+    /// Ends a quick ruler click at the exact target, cancelling the debounce immediately and
+    /// resuming through the same single preroll when playback was running before the click.
+    pub fn scrub_end_click(
+        &self,
+        token: ActiveInteractiveEdit,
+        final_time_us: Option<TimeUs>,
+        resume_playback: bool,
+    ) {
+        let mut state = self.inner.lock_state();
+        self.finish_scrub_locked(&mut state, token, final_time_us, resume_playback);
     }
 
     /// Cancels a scrub gesture (focus loss/tool change) at the current playhead and requests the
     /// exact frame while cancelling its timer.
     pub fn scrub_cancel(&self, token: ActiveInteractiveEdit) {
-        self.scrub_end(token, None);
+        self.scrub_end(token, None, false);
+    }
+
+    /// Toggles playback. Starting goes through the bounded preroll gate; pausing fades out.
+    pub fn toggle_playback(&self) {
+        if self.inner.transport.is_playing() {
+            self.inner.transport.pause();
+            let mut state = self.inner.lock_state();
+            state.preroll = None;
+            self.inner.wake.notify_all();
+            self.inner.submit_locked(&mut state);
+        } else {
+            let mut state = self.inner.lock_state();
+            let _ = self.inner.begin_preroll_locked(&mut state);
+        }
     }
 
     /// Programmatic `Message::Seek`: seeks the shared transport and preserves the single-click
@@ -573,28 +708,65 @@ fn scrub_timer_loop(weak: Weak<ControllerInner>) {
         if state.shutdown {
             return;
         }
-        let Some((generation, deadline)) = state.deadline else {
-            state = inner
-                .wake
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-            continue;
-        };
         let now = Instant::now();
-        if deadline > now {
-            let (next, _) = inner
-                .wake
-                .wait_timeout(state, deadline.saturating_duration_since(now))
-                .unwrap_or_else(PoisonError::into_inner);
-            state = next;
+        let mut changed = false;
+        if let Some(wait) = state.preroll.as_ref() {
+            if inner.transport.active_preroll_token() != wait.token {
+                state.preroll = None;
+                changed = true;
+            } else {
+                let ready = state.backend.as_ref().is_none_or(|backend| {
+                    backend.current_view_key() == Some(wait.view_key)
+                        && backend.is_current_complete()
+                });
+                if ready || now >= wait.deadline {
+                    let wait = state.preroll.take();
+                    if let Some(wait) = wait {
+                        let _ = inner.transport.start_armed(wait.token);
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if let Some((generation, deadline)) = state.deadline
+            && deadline <= Instant::now()
+        {
+            state.deadline = None;
+            if state.interactive_scrub && state.scrub_generation == generation {
+                state.interactive_scrub = false;
+                state.scrub_last_seek_at = None;
+                let _ = state.next_scrub_generation();
+                inner.submit_locked(&mut state);
+                changed = true;
+            }
+        }
+        if changed {
             continue;
         }
-        state.deadline = None;
-        if state.interactive_scrub && state.scrub_generation == generation {
-            state.interactive_scrub = false;
-            state.scrub_last_seek_at = None;
-            let _ = state.next_scrub_generation();
-            inner.submit_locked(&mut state);
+        let mut next = state.deadline.map(|(_, deadline)| deadline);
+        if let Some(wait) = &state.preroll {
+            let poll = Instant::now() + PREROLL_POLL;
+            let limit = wait.deadline.min(poll);
+            next = Some(next.map_or(limit, |current| current.min(limit)));
+        }
+        match next {
+            Some(deadline) => {
+                let now = Instant::now();
+                if deadline <= now {
+                    continue;
+                }
+                let (next_state, _) = inner
+                    .wake
+                    .wait_timeout(state, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next_state;
+            }
+            None => {
+                state = inner
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
     }
 }
@@ -823,7 +995,8 @@ mod tests {
     }
 
     #[test]
-    fn ruler_click_preserves_playback_while_drag_scrub_pauses() {
+    fn ruler_click_and_drag_pause_immediately_then_arm_once_on_release()
+    -> Result<(), Box<dyn std::error::Error>> {
         let transport = Arc::new(Transport::new(None, None, 1_000_000));
         let snapshot = snapshot();
         let identity = snapshot.identity();
@@ -832,31 +1005,228 @@ mod tests {
             PreviewController::new(snapshot, PreviewScale::Full, Arc::clone(&transport));
         transport.play();
         assert!(transport.is_playing());
+        let _ = transport.take_test_command_log();
+
         let click =
             controller.begin_interactive_edit(InteractiveEditKind::Scrub, identity, revision);
         controller.scrub_begin(click, 300_000);
-        assert!(transport.is_playing(), "ruler click keeps playback running");
-        assert!((300_000..310_000).contains(&transport.playhead_us()));
-        controller.scrub_end_click(click, Some(300_000));
         assert!(
-            transport.is_playing(),
-            "click release keeps playback running"
+            !transport.is_playing(),
+            "ruler press during playback pauses audio immediately"
+        );
+        assert_eq!(transport.playhead_us(), 300_000);
+        assert_eq!(
+            transport.take_test_command_log(),
+            vec![kerframe_audio::PlaybackCommand::Pause]
+        );
+        controller.scrub_end_click(click, Some(300_000), true);
+        assert!(transport.is_playing());
+        let commands = transport.take_test_command_log();
+        assert_eq!(
+            commands.len(),
+            2,
+            "exactly one Arm+StartArmed: {commands:?}"
+        );
+        let token = match commands[0] {
+            kerframe_audio::PlaybackCommand::Arm {
+                timeline_us, token, ..
+            } => {
+                assert_eq!(timeline_us, 300_000);
+                token
+            }
+            ref other => return Err(format!("expected Arm, got {other:?}").into()),
+        };
+        assert_eq!(
+            commands[1],
+            kerframe_audio::PlaybackCommand::StartArmed { token }
         );
         assert!(controller.active_edit().is_none());
 
         let drag =
             controller.begin_interactive_edit(InteractiveEditKind::Scrub, identity, revision);
         controller.scrub_begin(drag, 100_000);
-        assert!(transport.is_playing());
-        controller.scrub_update(drag, 200_000);
-        assert!(
-            !transport.is_playing(),
-            "dragging the ruler pauses playback for scrubbing"
-        );
-        assert_eq!(transport.playhead_us(), 200_000);
-        controller.scrub_end(drag, Some(250_000));
         assert!(!transport.is_playing());
-        assert_eq!(transport.playhead_us(), 250_000);
+        assert_eq!(transport.playhead_us(), 100_000);
+        let _ = transport.take_test_command_log();
+        for time in [150_000, 200_000, 250_000] {
+            controller.scrub_update(drag, time);
+            assert_eq!(transport.playhead_us(), time);
+        }
+        assert!(
+            transport.take_test_command_log().is_empty(),
+            "dragging must not send Locate/Pause commands"
+        );
+        controller.scrub_end(drag, Some(250_000), true);
+        assert!(transport.is_playing());
+        let commands = transport.take_test_command_log();
+        assert_eq!(
+            commands.len(),
+            2,
+            "drag release must arm once: {commands:?}"
+        );
+        let token = match commands[0] {
+            kerframe_audio::PlaybackCommand::Arm {
+                timeline_us, token, ..
+            } => {
+                assert_eq!(timeline_us, 250_000);
+                token
+            }
+            ref other => return Err(format!("expected Arm, got {other:?}").into()),
+        };
+        assert_eq!(
+            commands[1],
+            kerframe_audio::PlaybackCommand::StartArmed { token }
+        );
+        assert_eq!(transport.anchor_us(), 250_000);
+        assert!(transport.playhead_us() >= 250_000);
         assert!(controller.active_edit().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn preroll_waits_for_exact_frame_before_opening_audio_gate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct GatedBackend {
+            complete: std::sync::atomic::AtomicBool,
+            view_key: Mutex<Option<[u8; 32]>>,
+            requests: Mutex<Vec<PreviewRequest>>,
+        }
+        impl PreviewBackend for GatedBackend {
+            fn request(&self, request: PreviewRequest) {
+                *self.view_key.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(request.view_key());
+                self.requests
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(request);
+            }
+            fn clear(&self) {}
+            fn frame_for_current(
+                &self,
+                _playhead_us: TimeUs,
+            ) -> Option<Arc<PreviewFrame<kerframe_render::GpuPreviewImage>>> {
+                None
+            }
+            fn current_view_key(&self) -> Option<[u8; 32]> {
+                *self.view_key.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+            fn is_current_complete(&self) -> bool {
+                self.complete.load(std::sync::atomic::Ordering::Acquire)
+            }
+            fn current_error(&self) -> Option<String> {
+                None
+            }
+        }
+        let transport = Arc::new(Transport::new(None, None, 1_000_000));
+        transport.seek(400_000);
+        let snapshot = snapshot();
+        let controller =
+            PreviewController::new(snapshot, PreviewScale::Full, Arc::clone(&transport));
+        let backend = Arc::new(GatedBackend {
+            complete: std::sync::atomic::AtomicBool::new(false),
+            view_key: Mutex::new(None),
+            requests: Mutex::new(Vec::new()),
+        });
+        let backend_clone = Arc::clone(&backend);
+        let backend_dyn: Arc<dyn PreviewBackend> = backend_clone;
+        controller.set_backend(Some(backend_dyn));
+        let _ = transport.take_test_command_log();
+        controller.toggle_playback();
+        assert!(transport.is_playing());
+        assert!(controller.is_preroll_waiting());
+        assert_eq!(transport.playhead_us(), 400_000);
+        let commands = transport.take_test_command_log();
+        assert!(matches!(
+            commands.as_slice(),
+            [kerframe_audio::PlaybackCommand::Arm {
+                timeline_us: 400_000,
+                ..
+            }]
+        ));
+        let requests = backend
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].interactive_scrub);
+        assert_eq!(requests[0].playhead_us, 400_000);
+        drop(requests);
+        thread::sleep(Duration::from_millis(10));
+        assert!(
+            transport.take_test_command_log().is_empty(),
+            "gate stays closed until the exact frame completes"
+        );
+        assert_eq!(transport.playhead_us(), 400_000);
+        backend
+            .complete
+            .store(true, std::sync::atomic::Ordering::Release);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while controller.is_preroll_waiting() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!controller.is_preroll_waiting());
+        let commands = transport.take_test_command_log();
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            commands[0],
+            kerframe_audio::PlaybackCommand::StartArmed { .. }
+        ));
+        assert!(transport.is_playing());
+        Ok(())
+    }
+
+    #[test]
+    fn preroll_timeout_opens_gate_when_frame_never_completes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct NeverBackend;
+        impl PreviewBackend for NeverBackend {
+            fn request(&self, _request: PreviewRequest) {}
+            fn clear(&self) {}
+            fn frame_for_current(
+                &self,
+                _playhead_us: TimeUs,
+            ) -> Option<Arc<PreviewFrame<kerframe_render::GpuPreviewImage>>> {
+                None
+            }
+            fn current_view_key(&self) -> Option<[u8; 32]> {
+                Some([1; 32])
+            }
+            fn is_current_complete(&self) -> bool {
+                false
+            }
+            fn current_error(&self) -> Option<String> {
+                None
+            }
+        }
+        let transport = Arc::new(Transport::new(None, None, 1_000_000));
+        transport.seek(250_000);
+        let snapshot = snapshot();
+        let controller =
+            PreviewController::new(snapshot, PreviewScale::Full, Arc::clone(&transport));
+        controller.set_backend(Some(Arc::new(NeverBackend)));
+        let _ = transport.take_test_command_log();
+        let started = Instant::now();
+        controller.toggle_playback();
+        assert!(controller.is_preroll_waiting());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while controller.is_preroll_waiting() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let elapsed = started.elapsed();
+        assert!(!controller.is_preroll_waiting());
+        assert!(elapsed >= Duration::from_millis(40), "elapsed {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "hard cap: {elapsed:?}"
+        );
+        let commands = transport.take_test_command_log();
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                kerframe_audio::PlaybackCommand::Arm { token, .. },
+                kerframe_audio::PlaybackCommand::StartArmed { token: opened }
+            ] if token == opened
+        ));
+        Ok(())
     }
 }

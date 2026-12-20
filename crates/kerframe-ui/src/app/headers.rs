@@ -377,10 +377,8 @@ impl canvas::Program<Message> for GainSliderProgram {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if state.drag.is_some() {
-            mouse::Interaction::Grabbing
-        } else if cursor.is_over(bounds) {
-            mouse::Interaction::Grab
+        if state.drag.is_some() || cursor.is_over(bounds) {
+            mouse::Interaction::ResizingHorizontally
         } else {
             mouse::Interaction::None
         }
@@ -524,9 +522,7 @@ impl canvas::Program<Message> for HeightHandleProgram {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if state.drag.is_some() {
-            mouse::Interaction::Grabbing
-        } else if state.hovered || cursor.is_over(bounds) {
+        if state.drag.is_some() || state.hovered || cursor.is_over(bounds) {
             mouse::Interaction::ResizingVertically
         } else {
             mouse::Interaction::None
@@ -543,11 +539,12 @@ impl canvas::Program<Message> for HeightHandleProgram {
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let active = state.drag.is_some() || state.hovered;
+        let thickness = self.tokens.metrics.border_width * if active { 2.0 } else { 1.0 };
         frame.fill_rectangle(
-            Point::ORIGIN,
-            bounds.size(),
+            Point::new(0.0, (bounds.height - thickness).max(0.0)),
+            Size::new(bounds.width, thickness),
             if active {
-                self.tokens.ui.accent.to_iced().scale_alpha(0.65)
+                self.tokens.ui.border_strong.to_iced()
             } else {
                 self.tokens.ui.border_subtle.to_iced()
             },
@@ -599,7 +596,7 @@ impl App {
         .on_press(msg)
         .style(move |_, status| {
             if active {
-                button_primary(&self.tokens, status)
+                style::selected(&self.tokens, status)
             } else {
                 button_ghost(&self.tokens, status)
             }
@@ -650,13 +647,18 @@ impl App {
             (C::Red, self.tokens.nle.track_color_red),
             (C::Gray, self.tokens.nle.track_color_gray),
         ];
-        for (track_index, t) in self.snapshot.project().timeline.tracks.iter().enumerate() {
+        let project = self.snapshot.project();
+        for track_index in crate::timeline::display_order(project) {
+            let t = &project.timeline.tracks[track_index];
             let (prefix, i) = match t.kind {
                 K::Video => ("V", 0),
                 K::Audio => ("A", 1),
                 K::OverlayText => ("T", 2),
             };
-            counts[i] += 1;
+            counts[i] = project.timeline.tracks[..=track_index]
+                .iter()
+                .filter(|track| track.kind == t.kind)
+                .count();
             let index = palette
                 .iter()
                 .position(|(c, _)| Some(c) == t.color.as_ref());
@@ -686,10 +688,13 @@ impl App {
                     name: name.into(),
                 }))
                 .style(|_, status| {
-                    crate::style::input_text(
-                        &self.tokens,
-                        matches!(status, text_input::Status::Focused { .. }),
-                    )
+                    let focused = matches!(status, text_input::Status::Focused { .. });
+                    let mut appearance = crate::style::input_text(&self.tokens, focused);
+                    if matches!(status, text_input::Status::Active) {
+                        appearance.background = self.tokens.ui.bg_panel.to_iced().into();
+                        appearance.border = iced::Border::default();
+                    }
+                    appearance
                 });
             let input = tracked_rename_input(input.into(), input_id, &t.id);
             let color_marker = container(space())
@@ -727,7 +732,7 @@ impl App {
             }))
             .into();
             let lock = self.compact_button(
-                "Lock",
+                "L",
                 t.locked,
                 change(P::TrackLocked {
                     track_id: t.id.clone(),
@@ -807,7 +812,7 @@ impl App {
                     }
                 } else {
                     compact_row = compact_row.push(self.compact_button(
-                        "Hide",
+                        "H",
                         t.hidden,
                         change(P::TrackHidden {
                             track_id: t.id.clone(),
@@ -839,7 +844,7 @@ impl App {
                 }
                 if t.kind != K::Audio {
                     buttons = buttons.push(self.compact_button(
-                        "Hide",
+                        "H",
                         t.hidden,
                         change(P::TrackHidden {
                             track_id: t.id.clone(),
@@ -848,10 +853,15 @@ impl App {
                     ));
                 }
                 container(column![title, buttons].spacing(4. * s))
-                    .padding([0., 5. * s])
+                    .padding(iced::Padding {
+                        top: 6. * s,
+                        right: 5. * s,
+                        bottom: 0.,
+                        left: 5. * s,
+                    })
                     .width(Fill)
                     .height(Length::Fixed(header_height))
-                    .center_y(Length::Fixed(header_height))
+                    .align_y(Alignment::Start)
             };
             let handle: Element<'_, Message> = canvas(HeightHandleProgram {
                 track_id: t.id.clone(),
@@ -861,9 +871,25 @@ impl App {
             .width(Fill)
             .height(Length::Fixed(handle_height))
             .into();
-            let row_content = column![header, handle]
+            let divider = if layout.track_heights.divider(track_index) {
+                2. * s
+            } else {
+                0.
+            };
+            let rule = container(space())
+                .height(divider)
                 .width(Fill)
-                .height(Length::Fixed(row_height));
+                .style(|_| container::Style {
+                    background: Some(self.tokens.ui.border_strong.to_iced().into()),
+                    ..Default::default()
+                });
+            let row_content = column![
+                rule,
+                container(header).clip(true).height(header_height - divider),
+                handle
+            ]
+            .width(Fill)
+            .height(Length::Fixed(row_height));
             let menu_id = t.id.clone();
             rows = rows.push(menu::right_click_area(
                 layout.track_top(track_index),
@@ -872,6 +898,7 @@ impl App {
             ));
         }
         container(rows)
+            .clip(true)
             .width(Length::Fixed(self.headers_width()))
             .height(Fill)
             .style(|_| container::Style {
