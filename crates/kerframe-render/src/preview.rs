@@ -338,6 +338,9 @@ struct SharedState<I: PreviewImage> {
     completed_hash: Option<[u8; 32]>,
     error_epoch: u64,
     error_hash: Option<[u8; 32]>,
+    /// Last displayed frame retained across a playback revision change until the new epoch
+    /// publishes its first frame.
+    fallback_frame: Option<Arc<PreviewFrame<I>>>,
 }
 
 impl<I: PreviewImage> SharedState<I> {
@@ -357,6 +360,7 @@ impl<I: PreviewImage> SharedState<I> {
             completed_hash: None,
             error_epoch: 0,
             error_hash: None,
+            fallback_frame: None,
         }
     }
 
@@ -385,8 +389,13 @@ impl<I: PreviewImage> SharedState<I> {
 
     /// Removes every queued frame except an optional exact `(view_key, root_node_hash)` hit,
     /// which becomes the sole frame of the new epoch and completes the request without a
-    /// re-render.
-    fn begin_epoch(&mut self, view_key: [u8; 32], hash: [u8; 32]) {
+    /// re-render. `fallback` keeps the displayed frame visible while a playback update renders.
+    fn begin_epoch(
+        &mut self,
+        view_key: [u8; 32],
+        hash: [u8; 32],
+        fallback: Option<Arc<PreviewFrame<I>>>,
+    ) {
         self.bump_epoch();
         let hit = self
             .frames
@@ -404,6 +413,9 @@ impl<I: PreviewImage> SharedState<I> {
             });
             self.completed_epoch = epoch;
             self.completed_hash = Some(hash);
+            self.fallback_frame = None;
+        } else {
+            self.fallback_frame = fallback;
         }
     }
 
@@ -420,6 +432,7 @@ impl<I: PreviewImage> SharedState<I> {
             })
             .max_by_key(|(index, queued)| (queued.frame.pts_us, *index))
             .map(|(_, queued)| Arc::clone(&queued.frame))
+            .or_else(|| self.fallback_frame.clone())
     }
 }
 
@@ -678,9 +691,19 @@ impl<I: PreviewImage> PreviewRenderer<I> {
         let pair_changed =
             state.current_view_key != Some(view_key) || state.current_request_hash != Some(hash);
         if pair_changed {
+            let preserve = state.current_view_key.is_some()
+                && self
+                    .clock
+                    .as_ref()
+                    .is_some_and(|clock| clock.snapshot().is_some_and(|sample| sample.playing));
+            let fallback = preserve.then(|| {
+                state
+                    .find_current(request.playhead_us)
+                    .or_else(|| state.frames.back().map(|queued| Arc::clone(&queued.frame)))
+            });
             state.current_view_key = Some(view_key);
             state.current_request_hash = Some(hash);
-            state.begin_epoch(view_key, hash);
+            state.begin_epoch(view_key, hash, fallback.flatten());
             state.latest_request = Some(request);
             state.has_new_request = true;
         } else {
@@ -690,6 +713,7 @@ impl<I: PreviewImage> PreviewRenderer<I> {
             state.error_epoch = 0;
             state.error_hash = None;
             if present {
+                state.fallback_frame = None;
                 state.completed_epoch = state.current_epoch;
                 state.completed_hash = Some(hash);
             } else {
@@ -711,6 +735,7 @@ impl<I: PreviewImage> PreviewRenderer<I> {
         state.has_new_request = false;
         state.current_view_key = None;
         state.current_request_hash = None;
+        state.fallback_frame = None;
         state.last_error = None;
         state.wake_sequence = state.wake_sequence.wrapping_add(1);
         if state.wake_sequence == 0 {
@@ -1188,6 +1213,7 @@ where
             }
             // Evict an older completed frame only after this render really publishes;
             // errors and stale results keep the previously ready frames intact.
+            state.fallback_frame = None;
             while state.frames.len() >= I::MAX_QUEUED_FRAMES {
                 state.frames.pop_front();
             }
@@ -1274,7 +1300,7 @@ fn run_worker<I, F>(
             if state.current_epoch != active.epoch || state.has_new_request {
                 continue;
             }
-            state.begin_epoch(active.view_key, hash);
+            state.begin_epoch(active.view_key, hash, None);
             active.epoch = state.current_epoch;
         }
         last_clock_playhead = playing_at;
@@ -2404,6 +2430,66 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn playback_revision_change_keeps_displayed_frame_until_successor_renders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = project_with_canvas(16, 16);
+        project.canvas.fps = Rational::new(30, 1);
+        let first_snapshot = snapshot(project.clone());
+        let second_snapshot = Arc::new(ProjectSnapshot::new(2, project));
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_worker = Arc::clone(&release);
+        let renderer = PreviewRenderer::spawn_with_config(
+            move |request: &PreviewRequest| {
+                if request.snapshot.revision() == 2 {
+                    let (lock, wake) = &*release_worker;
+                    let mut released = lock
+                        .lock()
+                        .map_err(|_| RenderError::Validation("release lock poisoned".to_owned()))?;
+                    while !*released {
+                        released = wake
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                raster(request)
+            },
+            PreviewRendererConfig {
+                clock: Some(Arc::new(TestClock::new(0, true))),
+                vsync_interval: Duration::from_millis(5),
+            },
+        )?;
+        let first_request = request(&first_snapshot, 0, PreviewScale::Full);
+        renderer.request(first_request.clone());
+        let first = renderer
+            .wait_for_request(&first_request, Duration::from_secs(2))
+            .ok_or("first playback frame")?;
+
+        let second_request = request(&second_snapshot, 0, PreviewScale::Full);
+        renderer.request(second_request.clone());
+        let displayed = renderer
+            .frame_for_current(0)
+            .ok_or("displayed frame must survive a revision change")?;
+        assert!(
+            Arc::ptr_eq(&first, &displayed),
+            "playback must keep showing the previous frame while the new epoch renders"
+        );
+
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().map_err(|_| "release lock poisoned")? = true;
+            wake.notify_all();
+        }
+        let second = renderer
+            .wait_for_request(&second_request, Duration::from_secs(2))
+            .ok_or("second playback frame")?;
+        let displayed = renderer.frame_for_current(0).ok_or("successor frame")?;
+        assert!(Arc::ptr_eq(&second, &displayed));
+        assert!(!Arc::ptr_eq(&first, &second));
         Ok(())
     }
 

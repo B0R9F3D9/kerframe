@@ -149,7 +149,8 @@ pub fn encode_still(
         }
         StillFormat::Jpeg => {
             let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-            for pixel in rgba.chunks_exact(4) {
+            let (pixels, _) = rgba.as_chunks::<4>();
+            for pixel in pixels {
                 let alpha = u16::from(pixel[3]);
                 for channel in &pixel[..3] {
                     let value = (u16::from(*channel) * alpha + 127) / 255;
