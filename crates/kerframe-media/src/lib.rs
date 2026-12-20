@@ -107,6 +107,7 @@ pub use peaks::{
 pub use probe::{
     DEFAULT_IMAGE_SEQUENCE_FPS, ProbeOptions, ProbeResult, asset_from_probe, probe_file,
     probe_file_isolated, probe_file_with_options, probe_file_with_sequence_fps,
+    probe_summary_by_path, probe_summary_by_path_cancellable,
 };
 pub use pts_index::{FramePtsIndex, PtsIndexSource};
 pub use stream_audio::{AudioStreamHub, AudioStreamSession, PreparedAudioWindow, ReadyAudioWindow};

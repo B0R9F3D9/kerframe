@@ -589,7 +589,8 @@ fn cancelled_error() -> MediaError {
     MediaError::Other("thumbnail job cancelled".to_owned())
 }
 
-fn load_or_decode_batch(
+/// Runs a cancellable thumbnail request on the caller’s worker thread.
+pub fn load_or_decode_batch(
     request: &ThumbnailBatchRequest,
     cancel: &AtomicBool,
 ) -> Result<ThumbnailBatchResult, MediaError> {

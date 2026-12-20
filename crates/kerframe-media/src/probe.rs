@@ -971,6 +971,361 @@ fn value_to_i64(value: Option<&Value>) -> Option<i64> {
     }
 }
 
+const SUMMARY_CACHE_VERSION: u32 = 2;
+const SUMMARY_CACHE_MAX_FILES: usize = 2048;
+const SUMMARY_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const SUMMARY_CACHE_PRUNE_INTERVAL: u64 = 64;
+
+#[derive(Serialize, Deserialize)]
+struct SummaryCacheEntry {
+    version: u32,
+    result: Result<ProbeResult, String>,
+}
+
+struct InFlightSummary {
+    outcome: std::sync::Mutex<InFlightOutcome>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct InFlightOutcome {
+    result: Option<Result<ProbeResult, String>>,
+    abandoned: bool,
+}
+
+struct InFlightGuard {
+    path: PathBuf,
+    shared: std::sync::Arc<InFlightSummary>,
+    disarmed: bool,
+}
+
+impl InFlightGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        {
+            let mut outcome = self
+                .shared
+                .outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if outcome.result.is_none() && !outcome.abandoned {
+                outcome.result = Some(Err("probe worker interrupted".to_owned()));
+            }
+        }
+        remove_in_flight(&self.path, &self.shared);
+        self.shared.ready.notify_all();
+    }
+}
+
+fn remove_in_flight(path: &Path, shared: &std::sync::Arc<InFlightSummary>) {
+    let mut map = in_flight_summaries()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map
+        .get(path)
+        .is_some_and(|current| std::sync::Arc::ptr_eq(current, shared))
+    {
+        map.remove(path);
+    }
+}
+
+fn summary_cache_root() -> Option<&'static Path> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        use kerframe_core::{APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER};
+        directories::ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_APPLICATION)
+            .map(|dirs| dirs.cache_dir().join("explorer_meta"))
+    })
+    .as_deref()
+}
+
+fn in_flight_summaries()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<InFlightSummary>>> {
+    static IN_FLIGHT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<InFlightSummary>>>,
+    > = std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn summary_cancelled() -> MediaError {
+    MediaError::Other("probe cancelled".to_owned())
+}
+
+/// Reads a single file's preview metadata without scanning for numbered siblings.
+pub fn probe_summary_by_path(path: &Path) -> Result<ProbeResult, MediaError> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    probe_summary_by_path_cancellable(path, &cancel)
+}
+
+/// Cancellable variant used by background Explorer workers. Cache reads/writes are atomic,
+/// sharded, schema-versioned, bounded by an LRU quota, and concurrent requests for the same
+/// path share one in-flight probe.
+pub fn probe_summary_by_path_cancellable(
+    path: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<ProbeResult, MediaError> {
+    use std::sync::atomic::Ordering;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(summary_cancelled());
+        }
+        let cache = summary_cache_path(path);
+        if let Some(file) = &cache
+            && let Ok(bytes) = std::fs::read(file)
+            && let Ok(entry) = serde_json::from_slice::<SummaryCacheEntry>(&bytes)
+            && entry.version == SUMMARY_CACHE_VERSION
+        {
+            return entry.result.map_err(MediaError::Other);
+        }
+        let shared = {
+            let mut map = in_flight_summaries()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = map.get(path) {
+                Err(std::sync::Arc::clone(existing))
+            } else {
+                let entry = std::sync::Arc::new(InFlightSummary {
+                    outcome: std::sync::Mutex::new(InFlightOutcome::default()),
+                    ready: std::sync::Condvar::new(),
+                });
+                map.insert(path.to_path_buf(), std::sync::Arc::clone(&entry));
+                Ok(entry)
+            }
+        };
+        let shared = match shared {
+            Ok(shared) => shared,
+            Err(shared) => {
+                let mut guard = shared
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if let Some(outcome) = guard.result.as_ref() {
+                        return outcome.clone().map_err(MediaError::Other);
+                    }
+                    if guard.abandoned {
+                        break;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(summary_cancelled());
+                    }
+                    let (next, timeout) = shared
+                        .ready
+                        .wait_timeout(guard, Duration::from_millis(25))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = next;
+                    if timeout.timed_out() {
+                        continue;
+                    }
+                }
+                drop(guard);
+                continue;
+            }
+        };
+        let mut flight = InFlightGuard {
+            path: path.to_path_buf(),
+            shared: std::sync::Arc::clone(&shared),
+            disarmed: false,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            {
+                let mut outcome = flight
+                    .shared
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                outcome.abandoned = true;
+            }
+            remove_in_flight(path, &flight.shared);
+            flight.disarm();
+            flight.shared.ready.notify_all();
+            return Err(summary_cancelled());
+        }
+        let outcome = probe_file_with_options(
+            path,
+            ProbeOptions {
+                auto_detect_concrete_sequence: false,
+                ..ProbeOptions::default()
+            },
+        )
+        .map_err(|error| error.to_string());
+        if outcome.is_ok()
+            && let Some(file) = &cache
+            && let Ok(bytes) = serde_json::to_vec(&SummaryCacheEntry {
+                version: SUMMARY_CACHE_VERSION,
+                result: outcome.clone(),
+            })
+        {
+            write_summary_cache_atomic(file, &bytes);
+        }
+        {
+            let mut shared_outcome = shared
+                .outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared_outcome.result = Some(outcome.clone());
+        }
+        remove_in_flight(path, &shared);
+        flight.disarm();
+        shared.ready.notify_all();
+        if cancel.load(Ordering::Relaxed) {
+            return Err(summary_cancelled());
+        }
+        return outcome.map_err(MediaError::Other);
+    }
+}
+
+fn write_summary_cache_atomic(file: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+    let Some(parent) = file.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let temp = parent.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_ok = std::fs::File::create(&temp)
+        .and_then(|mut handle| handle.write_all(bytes))
+        .is_ok();
+    if !write_ok {
+        let _ = std::fs::remove_file(&temp);
+        return;
+    }
+    if std::fs::rename(&temp, file).is_err() {
+        // Windows cannot rename over an existing destination; retry after removing the old file.
+        let _ = std::fs::remove_file(file);
+        if std::fs::rename(&temp, file).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
+    }
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    if WRITES
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(SUMMARY_CACHE_PRUNE_INTERVAL)
+    {
+        spawn_prune_summary_cache();
+    }
+}
+
+fn spawn_prune_summary_cache() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("kerframe-probe-prune".to_owned())
+        .spawn(|| {
+            prune_summary_cache();
+            RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::Release);
+    }
+}
+
+fn prune_summary_cache() {
+    use std::time::{Duration, SystemTime};
+    let Some(root) = summary_cache_root() else {
+        return;
+    };
+    let tmp_cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".tmp-"))
+            {
+                if modified < tmp_cutoff {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(meta.len());
+            files.push((modified, meta.len(), path));
+        }
+    }
+    if files.len() <= SUMMARY_CACHE_MAX_FILES && total_bytes <= SUMMARY_CACHE_MAX_BYTES {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    let target_files = SUMMARY_CACHE_MAX_FILES.saturating_mul(4) / 5;
+    let target_bytes = SUMMARY_CACHE_MAX_BYTES.saturating_mul(4) / 5;
+    let mut remaining = files.len();
+    for (_, len, path) in files {
+        if remaining <= target_files && total_bytes <= target_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+fn summary_cache_path(path: &Path) -> Option<PathBuf> {
+    let root = summary_cache_root()?;
+    let metadata = path.metadata().ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(&SUMMARY_CACHE_VERSION.to_le_bytes());
+    hash.update(path.as_os_str().as_encoded_bytes());
+    hash.update(&metadata.len().to_le_bytes());
+    hash.update(&modified.as_nanos().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hash.update(&metadata.dev().to_le_bytes());
+        hash.update(&metadata.ino().to_le_bytes());
+    }
+    let hex = hash.finalize().to_hex();
+    let text = hex.as_str();
+    if text.len() < 4 {
+        return Some(root.join(text));
+    }
+    Some(root.join(&text[..2]).join(&text[2..4]).join(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1136,6 +1491,87 @@ mod tests {
         )
         .expect_err("slow worker must time out");
         assert!(error.to_string().contains("timed out"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn summary_cache_atomic_writes_survive_concurrent_writers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{SUMMARY_CACHE_VERSION, SummaryCacheEntry, write_summary_cache_atomic};
+        let work = tempfile::tempdir()?;
+        let file = work.path().join("ab").join("cd").join("entry");
+        let payloads: Vec<Vec<u8>> = (0..8)
+            .map(|index| {
+                serde_json::to_vec(&SummaryCacheEntry {
+                    version: SUMMARY_CACHE_VERSION,
+                    result: Err(format!("error-{index}")),
+                })
+                .map_err(|error| error.to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        let mut handles = Vec::new();
+        for payload in payloads {
+            let file = file.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..16 {
+                    write_summary_cache_atomic(&file, &payload);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().map_err(|_| "writer panicked")?;
+        }
+        let bytes = std::fs::read(&file)?;
+        let entry: SummaryCacheEntry = serde_json::from_slice(&bytes)?;
+        assert_eq!(entry.version, SUMMARY_CACHE_VERSION);
+        assert!(entry.result.is_err());
+        let leftovers = std::fs::read_dir(file.parent().ok_or("no parent")?)
+            .map_err(|error| error.to_string())?
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".tmp-"))
+            });
+        assert!(!leftovers);
+        Ok(())
+    }
+
+    #[test]
+    fn in_flight_guard_releases_waiters_on_panic() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{InFlightGuard, InFlightOutcome, InFlightSummary, in_flight_summaries};
+        use std::sync::{Arc, Mutex};
+        let path =
+            std::env::temp_dir().join(format!("kerframe-probe-panic-{}", std::process::id()));
+        let shared = Arc::new(InFlightSummary {
+            outcome: Mutex::new(InFlightOutcome::default()),
+            ready: std::sync::Condvar::new(),
+        });
+        in_flight_summaries()
+            .lock()
+            .map_err(|_| "in-flight mutex poisoned")?
+            .insert(path.clone(), Arc::clone(&shared));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = InFlightGuard {
+                path: path.clone(),
+                shared: Arc::clone(&shared),
+                disarmed: false,
+            };
+            panic!("simulated probe worker panic");
+        }));
+        assert!(result.is_err());
+        assert!(
+            !in_flight_summaries()
+                .lock()
+                .map_err(|_| "in-flight mutex poisoned")?
+                .contains_key(&path)
+        );
+        let outcome = shared
+            .outcome
+            .lock()
+            .map_err(|_| "outcome mutex poisoned")?;
+        assert!(matches!(outcome.result.as_ref(), Some(Err(_))));
         Ok(())
     }
 
