@@ -50,10 +50,12 @@ pub enum InspectorTab {
 }
 
 /// Session layout persisted independently of the project file.
+///
+/// Sizes are bounded below by panel minimums only. There is intentionally no arbitrary upper
+/// bound here: the effective maximum depends on the runtime viewport and is applied by the UI.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiLayout {
-    #[serde(default = "default_schema")]
     pub schema_version: u32,
     pub left_width_px: f32,
     pub inspector_width_px: f32,
@@ -66,8 +68,21 @@ pub struct UiLayout {
     pub explorer_favorites: Vec<PathBuf>,
 }
 
-const fn default_schema() -> u32 {
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+}
+
+const fn default_schema_version() -> u32 {
     UI_LAYOUT_SCHEMA_VERSION
+}
+
+fn check_schema_version(version: u32) -> Result<(), UiLayoutError> {
+    if version != UI_LAYOUT_SCHEMA_VERSION {
+        return Err(UiLayoutError::UnsupportedSchema(version));
+    }
+    Ok(())
 }
 
 impl Default for UiLayout {
@@ -103,9 +118,7 @@ pub enum UiLayoutError {
 
 impl UiLayout {
     pub fn validate(&self) -> Result<(), UiLayoutError> {
-        if self.schema_version != UI_LAYOUT_SCHEMA_VERSION {
-            return Err(UiLayoutError::UnsupportedSchema(self.schema_version));
-        }
+        check_schema_version(self.schema_version)?;
         for (name, value, minimum) in [
             ("left_width_px", self.left_width_px, MIN_LEFT_WIDTH_PX),
             (
@@ -152,10 +165,9 @@ impl UiLayout {
     }
 
     pub fn parse(text: &str) -> Result<Self, UiLayoutError> {
+        let probe: VersionProbe = serde_json::from_str(text)?;
+        check_schema_version(probe.schema_version)?;
         let mut layout: Self = serde_json::from_str(text)?;
-        if layout.schema_version != UI_LAYOUT_SCHEMA_VERSION {
-            return Err(UiLayoutError::UnsupportedSchema(layout.schema_version));
-        }
         layout.clamp_sizes();
         layout.validate()?;
         Ok(layout)
@@ -201,14 +213,19 @@ impl UiLayout {
     }
 
     /// Writes atomically through a unique sibling temporary file, syncing data before persist.
+    ///
+    /// Callers that own one layout path must serialize saves in change order (for example
+    /// through a single UI controller task): [`Self::save_to_async`] uses `spawn_blocking`,
+    /// which does not guarantee FIFO completion, so an older snapshot can otherwise win the
+    /// final rename.
     pub fn save_to(&self, path: &Path) -> Result<(), UiLayoutError> {
         self.validate()?;
+        let bytes = serde_json::to_vec_pretty(self)?;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
-        let bytes = serde_json::to_vec_pretty(self)?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
@@ -231,13 +248,16 @@ impl UiLayout {
         tokio::task::spawn_blocking(move || Self::load_from(&path)).await?
     }
 
-    /// Runs [`Self::save_to`] on the blocking pool for background UI tasks.
+    /// Runs [`Self::save_to`] on the blocking pool for background UI tasks. The calling
+    /// controller still has to sequence saves of the same path in change order because
+    /// `spawn_blocking` does not preserve task completion order.
     pub async fn save_to_async(&self, path: PathBuf) -> Result<(), UiLayoutError> {
         let layout = self.clone();
         tokio::task::spawn_blocking(move || layout.save_to(&path)).await?
     }
 
     /// Runs [`Self::load_or_default_from`] on the blocking pool.
+    #[must_use]
     pub async fn load_or_default_from_async(path: PathBuf) -> Self {
         match tokio::task::spawn_blocking(move || Self::load_or_default_from(&path)).await {
             Ok(layout) => layout,
@@ -267,8 +287,9 @@ fn clamp_positive_minimum(value: &mut f32, minimum: f32) {
     }
 }
 
-/// `~/.config/kerframe/ui_layout.json` on Unix/macOS and `%APPDATA%\kerframe\ui_layout.json`
-/// on Windows.
+/// `$XDG_CONFIG_HOME/kerframe/ui_layout.json` (falling back to
+/// `$HOME/.config/kerframe/ui_layout.json` when `XDG_CONFIG_HOME` is unset) on Unix/macOS and
+/// `%APPDATA%\kerframe\ui_layout.json` on Windows, matching [`config_dir`].
 #[must_use]
 pub fn ui_layout_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("ui_layout.json"))
@@ -428,6 +449,41 @@ mod tests {
     }
 
     #[test]
+    fn future_schema_version_is_probed_before_v2_payload() {
+        for payload in [
+            r#"{"schema_version":2,"active_left_tab":"future_tab"}"#,
+            r#"{"schema_version":2,"active_inspector_tab":{"panel":"color"}}"#,
+            r#"{"schema_version":2,"left_width_px":{"px":300},"explorer_favorites":"not-a-list"}"#,
+        ] {
+            let result = UiLayout::parse(payload);
+            assert!(
+                matches!(result, Err(UiLayoutError::UnsupportedSchema(2))),
+                "{payload}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_optional_fields_are_ignored_in_v1() {
+        let parsed = UiLayout::parse(
+            r#"{
+                "schema_version": 1,
+                "left_width_px": 333.0,
+                "active_left_tab": "media",
+                "active_inspector_tab": "color",
+                "explorer_favorites": ["/tmp/clips"],
+                "future_panel": {"width": 123},
+                "future_flag": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.left_width_px, 333.0);
+        assert_eq!(parsed.active_left_tab, LeftTab::Media);
+        assert_eq!(parsed.active_inspector_tab, InspectorTab::Color);
+        assert_eq!(parsed.explorer_favorites, vec![PathBuf::from("/tmp/clips")]);
+    }
+
+    #[test]
     fn below_minimum_sizes_clamp_and_invalid_dimensions_reject() {
         let parsed = UiLayout::parse(
             r#"{"left_width_px": 1.0, "inspector_width_px": 2.0, "timeline_height_px": 3.0}"#,
@@ -478,6 +534,49 @@ mod tests {
             ..UiLayout::default()
         };
         assert!(empty_favorite.validate().is_err());
+    }
+
+    #[test]
+    fn failed_saves_preserve_existing_file_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui_layout.json");
+        let valid = sample_layout(dir.path());
+        valid.save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let nan = UiLayout {
+            left_width_px: f32::NAN,
+            ..UiLayout::default()
+        };
+        assert!(matches!(nan.save_to(&path), Err(UiLayoutError::Invalid(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let empty_favorite = UiLayout {
+            explorer_favorites: vec![PathBuf::new()],
+            ..UiLayout::default()
+        };
+        assert!(matches!(
+            empty_favorite.save_to(&path),
+            Err(UiLayoutError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(UiLayout::load_from(&path).unwrap(), valid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serialization_failure_does_not_create_missing_parent() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("ui_layout.json");
+        let layout = UiLayout {
+            explorer_favorites: vec![PathBuf::from(OsString::from_vec(vec![b'c', 0xff]))],
+            ..UiLayout::default()
+        };
+        assert!(matches!(layout.save_to(&path), Err(UiLayoutError::Json(_))));
+        assert!(!path.parent().unwrap().exists());
     }
 
     #[test]
