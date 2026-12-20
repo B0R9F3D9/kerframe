@@ -6,8 +6,231 @@ use iced::{Point, Rectangle, Size, mouse};
 use kerframe_core::{PropertyChange as P, TrackColor as C, TrackKind as K};
 
 pub(super) const HEADERS_WIDTH: f32 = 206.0;
+pub(super) const FOOTER_HEIGHT: f32 = style::COMPACT_HEIGHT + 8.0;
 const GAIN_SLIDER_WIDTH: f32 = 112.0;
 const GAIN_SLIDER_HEIGHT: f32 = 18.0;
+
+pub(super) fn track_name_input_id(track_id: &TrackId) -> iced::widget::Id {
+    iced::widget::Id::from(format!("track-name:{}", track_id.as_str()))
+}
+
+fn gain_db_label(value: f32) -> String {
+    if value <= -95.5 {
+        "-96 dB".to_owned()
+    } else if value.round() == 0.0 {
+        "0 dB".to_owned()
+    } else {
+        format!("{value:+.0} dB")
+    }
+}
+
+struct RenameFocusArea<'a> {
+    content: Element<'a, Message>,
+    target_id: iced::widget::Id,
+    on_focus: Message,
+    on_blur: Message,
+}
+
+struct FocusProbe<'a> {
+    target: &'a iced::widget::Id,
+    focused: bool,
+}
+
+impl iced::advanced::widget::Operation for FocusProbe<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&iced::widget::Id>,
+        _bounds: Rectangle,
+        state: &mut dyn iced::advanced::widget::operation::Focusable,
+    ) {
+        if id == Some(self.target) {
+            self.focused = state.is_focused();
+        }
+    }
+}
+
+impl<'a> iced::advanced::Widget<Message, Theme, iced::Renderer> for RenameFocusArea<'a> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::stateless()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::None
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let observe_focus = matches!(
+            event,
+            iced::Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_))
+                | iced::Event::Keyboard(_)
+                | iced::Event::Window(iced::window::Event::Unfocused)
+        );
+        let focus_state = |content: &mut Element<'_, Message>,
+                           tree: &mut iced::advanced::widget::Tree| {
+            let mut probe = FocusProbe {
+                target: &self.target_id,
+                focused: false,
+            };
+            content
+                .as_widget_mut()
+                .operate(&mut tree.children[0], layout, renderer, &mut probe);
+            probe.focused
+        };
+        let before = observe_focus && focus_state(&mut self.content, tree);
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        let mut after = observe_focus && focus_state(&mut self.content, tree);
+        let outside_press = matches!(event, iced::Event::Mouse(mouse::Event::ButtonPressed(_)))
+            && cursor.position_over(layout.bounds()).is_none();
+        let window_unfocused = matches!(event, iced::Event::Window(iced::window::Event::Unfocused));
+        if after && (outside_press || window_unfocused) {
+            let mut unfocus = iced::advanced::widget::operation::focusable::unfocus::<()>();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut unfocus,
+            );
+            after = false;
+        }
+        if !before && after {
+            shell.publish(self.on_focus.clone());
+        } else if before && !after {
+            shell.publish(self.on_blur.clone());
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+fn tracked_rename_input<'a>(
+    content: Element<'a, Message>,
+    target_id: iced::widget::Id,
+    track_id: &TrackId,
+) -> Element<'a, Message> {
+    Element::new(RenameFocusArea {
+        content,
+        target_id,
+        on_focus: Message::RenameFocus {
+            track_id: track_id.clone(),
+            focused: true,
+        },
+        on_blur: Message::RenameFocus {
+            track_id: track_id.clone(),
+            focused: false,
+        },
+    })
+}
 
 struct GainSliderProgram {
     track_id: TrackId,
@@ -196,11 +419,7 @@ impl canvas::Program<Message> for GainSliderProgram {
             self.tokens.metrics.radius_sm * scale,
         );
         frame.fill(&handle, self.tokens.ui.accent.to_iced());
-        let text = if value <= -95.5 {
-            "-96 dB".to_owned()
-        } else {
-            format!("{value:+.0} dB")
-        };
+        let text = gain_db_label(value);
         let mut label = canvas::Text::from(text);
         let line_height = style::FONT_HUD * scale * 1.2;
         label.position = Point::new(60. * scale, ((bounds.height - line_height) * 0.5).max(0.0));
@@ -306,7 +525,9 @@ impl App {
                 .as_ref()
                 .filter(|(k, _)| k == &id)
                 .map_or(t.name.as_str(), |(_, v)| v);
+            let input_id = track_name_input_id(&t.id);
             let input = text_input("Track", name)
+                .id(input_id.clone())
                 .size(style::FONT_CONTROL * s)
                 .padding([2. * s, 4. * s])
                 .on_input(move |v| Message::Rename(id.clone(), v))
@@ -320,6 +541,7 @@ impl App {
                         matches!(status, text_input::Status::Focused { .. }),
                     )
                 });
+            let input = tracked_rename_input(input.into(), input_id, &t.id);
             let color_marker = container(space())
                 .width(Length::Fixed(3. * s))
                 .height(Length::Fixed(16. * s))
@@ -445,6 +667,16 @@ impl App {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn gain_label_rounds_signed_zero_to_zero_db() {
+        assert_eq!(gain_db_label(-0.4), "0 dB");
+        assert_eq!(gain_db_label(0.4), "0 dB");
+        assert_eq!(gain_db_label(-0.0), "0 dB");
+        assert_eq!(gain_db_label(-95.5), "-96 dB");
+        assert_eq!(gain_db_label(-3.6), "-4 dB");
+        assert_eq!(gain_db_label(3.4), "+3 dB");
+    }
 
     #[test]
     fn gain_slider_drag_is_zero_message_until_release_commit() {

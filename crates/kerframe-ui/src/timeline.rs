@@ -730,6 +730,44 @@ fn ruler_step_us(viewport: TimelineViewport, scale: f32) -> TimeUs {
         .unwrap_or_else(|| (minimum.saturating_add(HOUR - 1) / HOUR) * HOUR)
 }
 
+fn clip_badge_text(project: &Project, clip: &Clip, proxy_assets: &BTreeSet<AssetId>) -> String {
+    let mut badges: Vec<String> = Vec::new();
+    if !clip.effects.is_empty() || !clip.audio.effects.is_empty() {
+        badges.push("fx".to_owned());
+    }
+    if clip.link_group.is_some() {
+        badges.push("link".to_owned());
+    }
+    match &clip.time_remap {
+        TimeRemap::Constant { speed, reverse } if *speed != 1.0 || *reverse => {
+            badges.push(format!("speed {speed:.1}x"));
+        }
+        TimeRemap::SpeedCurve { .. } => badges.push("speed".to_owned()),
+        TimeRemap::FreezeFrame { .. } => badges.push("freeze".to_owned()),
+        _ => {}
+    }
+    if let Some(id) = clip.asset_id() {
+        if proxy_assets.contains(id) {
+            badges.push("proxy".to_owned());
+        }
+        if project
+            .assets
+            .get(id)
+            .is_some_and(|asset| asset.status == kerframe_core::AssetStatus::MissingMedia)
+        {
+            badges.push("offline".to_owned());
+        }
+    }
+    if !clip.enabled {
+        badges.push("off".to_owned());
+    }
+    badges.join(" ")
+}
+
+fn badge_background_width(label: &str, rect_width: f32, scale: f32) -> f32 {
+    (label.chars().count() as f32 * 6.8 * scale).min((rect_width - 3.0 * scale).max(0.0))
+}
+
 // Canvas text wraps vertically with no height limit. Reserve a single line of
 // Geist Mono, including padding, even when a split leaves a very short clip.
 fn timeline_label(text: &str, width: f32, scale: f32) -> Option<String> {
@@ -769,6 +807,7 @@ pub struct TimelineProgram<'a> {
     label_cache: Option<&'a canvas::Cache>,
     media: Option<Arc<TimelineMediaService>>,
     preview_controller: Option<Arc<PreviewController>>,
+    show_clip_badges: bool,
 }
 
 impl<'a> TimelineProgram<'a> {
@@ -806,7 +845,23 @@ impl<'a> TimelineProgram<'a> {
             label_cache: None,
             media: None,
             preview_controller: None,
+            show_clip_badges: true,
         }
+    }
+
+    #[must_use]
+    pub fn with_clip_badges(mut self, show: bool) -> Self {
+        self.show_clip_badges = show;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shows_clip_badges(&self) -> bool {
+        self.show_clip_badges
+    }
+
+    fn allows_clip_drag(&self, drag: &ClipDrag) -> bool {
+        self.tool == TimelineTool::Move || (self.tool == TimelineTool::Scrub && drag.is_duplicate())
     }
 
     #[must_use]
@@ -942,7 +997,7 @@ impl<'a> TimelineProgram<'a> {
         let viewport = self.viewport_for_bounds(bounds);
         let mut overlay = canvas::Frame::new(renderer, bounds.size());
         if let Some(drag) = &state.clip_drag
-            && self.tool == TimelineTool::Move
+            && self.allows_clip_drag(drag)
             && !drag.is_stale(self.snapshot.revision(), self.snapshot.identity())
             && let Some(candidate) = &drag.candidate
         {
@@ -1032,49 +1087,26 @@ impl<'a> TimelineProgram<'a> {
                     Size::new(rect_width, plate_height),
                     tokens.ui.bg_base.to_iced().scale_alpha(0.72),
                 );
-                let mut badges: Vec<String> = Vec::new();
-                if !clip.effects.is_empty() || !clip.audio.effects.is_empty() {
-                    badges.push("fx".to_owned());
-                }
-                if clip.link_group.is_some() {
-                    badges.push("link".to_owned());
-                }
-                match &clip.time_remap {
-                    TimeRemap::Constant { speed, reverse } if *speed != 1.0 || *reverse => {
-                        badges.push(format!("speed {speed:.1}x"));
+                if self.show_clip_badges {
+                    let badge_text = clip_badge_text(project, clip, &self.proxy_assets);
+                    let badge_area = (rect_width - 3.0 * scale).max(0.0);
+                    if let Some(s) = timeline_label(&badge_text, badge_area, scale) {
+                        let mut badge = canvas::Text::from(s);
+                        badge.position =
+                            Point::new(visible_x0 + 3. * scale, clip_bottom - 15. * scale);
+                        badge.size = (11. * scale).into();
+                        badge.color = tokens.ui.text_primary.to_iced();
+                        badge.font = fonts::GEIST_MONO;
+                        frame.fill_rectangle(
+                            badge.position,
+                            Size::new(
+                                badge_background_width(&badge.content, rect_width, scale),
+                                14. * scale,
+                            ),
+                            tokens.nle.badge_bg.to_iced(),
+                        );
+                        frame.fill_text(badge);
                     }
-                    TimeRemap::SpeedCurve { .. } => badges.push("speed".to_owned()),
-                    TimeRemap::FreezeFrame { .. } => badges.push("freeze".to_owned()),
-                    _ => {}
-                }
-                if let Some(id) = clip.asset_id() {
-                    if self.proxy_assets.contains(id) {
-                        badges.push("proxy".to_owned());
-                    }
-                    if project.assets.get(id).is_some_and(|asset| {
-                        asset.status == kerframe_core::AssetStatus::MissingMedia
-                    }) {
-                        badges.push("offline".to_owned());
-                    }
-                }
-                if !clip.enabled {
-                    badges.push("off".to_owned());
-                }
-                if let Some(s) = timeline_label(&badges.join(" "), rect_width, scale) {
-                    let mut badge = canvas::Text::from(s);
-                    badge.position = Point::new(visible_x0 + 3. * scale, clip_bottom - 15. * scale);
-                    badge.size = (11. * scale).into();
-                    badge.color = tokens.ui.text_primary.to_iced();
-                    badge.font = fonts::GEIST_MONO;
-                    frame.fill_rectangle(
-                        badge.position,
-                        Size::new(
-                            (badge.content.chars().count() as f32 * 6.8 * scale).min(rect_width),
-                            14. * scale,
-                        ),
-                        tokens.nle.badge_bg.to_iced(),
-                    );
-                    frame.fill_text(badge);
                 }
                 let Some(name) = timeline_label(clip.id.as_str(), rect_width, scale) else {
                     continue;
@@ -1164,17 +1196,6 @@ impl<'a> TimelineProgram<'a> {
                 track_tint,
             );
             let visible = visible_clips(track, viewport.start_us, viewport.end_us);
-            let gap = visible
-                .first()
-                .map_or(size.width, |clip| viewport.time_to_x(clip.timeline_start));
-            if let Some(name) = timeline_label(&track.name, gap, scale) {
-                let mut track_label = canvas::Text::from(name);
-                track_label.position = Point::new(4.0 * scale, y + 4.0 * scale);
-                track_label.color = tokens.ui.text_muted.to_iced();
-                track_label.size = (11.0 * scale).into();
-                track_label.font = fonts::GEIST_MONO;
-                frame.fill_text(track_label);
-            }
             for clip in visible {
                 let x0 = viewport.time_to_x(clip.timeline_start);
                 let x1 = viewport.time_to_x(clip.timeline_end());
@@ -1291,7 +1312,7 @@ impl TimelineState {
 
 fn invalid_move(program: &TimelineProgram<'_>, drag: &ClipDrag) -> bool {
     drag.is_stale(program.snapshot.revision(), program.snapshot.identity())
-        || program.tool != TimelineTool::Move
+        || !program.allows_clip_drag(drag)
         || (!drag.is_duplicate() && program.locked_tracks.contains(&drag.source_track_id))
         || drag.edit.is_some_and(|token| {
             program
@@ -1717,6 +1738,11 @@ fn handle_mouse<Message: TimelineMessage>(
                 state.handle = Some(d);
                 return Some(canvas::Action::capture());
             }
+            if state.alt && program.tool == TimelineTool::Scrub {
+                return Some(handle_move_press(
+                    program, state, bounds, viewport, rel_x, rel_y,
+                ));
+            }
             Some(match program.tool {
                 TimelineTool::Scrub => {
                     let project = program.snapshot.project();
@@ -1782,14 +1808,15 @@ fn handle_mouse<Message: TimelineMessage>(
                 state.pending_cursor = None;
                 let controller = program.preview_controller.as_ref()?;
                 if controller.is_edit_active(d.token) {
-                    if let Some(raw) = cursor.position().or(Some(d.point)) {
-                        let clamped = clamp_point_to_bounds(raw, bounds);
-                        let p = Point::new(clamped.x - bounds.x, clamped.y - bounds.y);
-                        if p != d.point {
-                            program.handle_motion(&mut d, p, bounds);
+                    let p = match cursor.position() {
+                        Some(raw) => {
+                            let clamped = clamp_point_to_bounds(raw, bounds);
+                            Point::new(clamped.x - bounds.x, clamped.y - bounds.y)
                         }
-                    } else {
-                        d.command = None;
+                        None => d.point,
+                    };
+                    if p != d.point {
+                        program.handle_motion(&mut d, p, bounds);
                     }
                     controller.finish_move_edit(d.token, true);
                     if let Some(cmd) = d.command
@@ -2005,11 +2032,13 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
                 return Some(canvas::Action::request_redraw());
             }
         }
-        if self.tool != TimelineTool::Move
-            && let Some(drag) = state.clip_drag.take()
-        {
-            state.pending_cursor = None;
-            cancel_move_drag(self, &drag, true);
+        if let Some(drag) = state.clip_drag.take() {
+            if self.allows_clip_drag(&drag) {
+                state.clip_drag = Some(drag);
+            } else {
+                state.pending_cursor = None;
+                cancel_move_drag(self, &drag, true);
+            }
         }
         if let canvas::Event::Mouse(mouse_event) = event
             && let Some(action) = handle_mouse(self, state, mouse_event, bounds, cursor)
@@ -2063,7 +2092,7 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
         cursor: iced::mouse::Cursor,
     ) -> iced::mouse::Interaction {
         if let Some(drag) = &state.clip_drag
-            && self.tool == TimelineTool::Move
+            && self.allows_clip_drag(drag)
             && !drag.is_stale(self.snapshot.revision(), self.snapshot.identity())
         {
             return iced::mouse::Interaction::Grabbing;

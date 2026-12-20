@@ -113,6 +113,9 @@ pub struct Transport {
     worker_stop_handled: AtomicBool,
     worker_stop_event_sent: AtomicBool,
     status: Mutex<String>,
+    default_status: Mutex<String>,
+    last_device_status: Mutex<Option<String>>,
+    status_generation: AtomicU64,
     notify: Arc<tokio::sync::Notify>,
 }
 
@@ -151,7 +154,10 @@ impl Transport {
             worker_fault_reported: AtomicBool::new(false),
             worker_stop_handled: AtomicBool::new(false),
             worker_stop_event_sent: AtomicBool::new(false),
-            status: Mutex::new(status),
+            status: Mutex::new(status.clone()),
+            default_status: Mutex::new(status),
+            last_device_status: Mutex::new(None),
+            status_generation: AtomicU64::new(0),
             notify,
         };
         if let Some(playback) = playback {
@@ -177,11 +183,13 @@ impl Transport {
         {
             let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
             self.install_playback(playback);
-            {
-                let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
-                if *status == "Audio: starting" {
-                    *status = "Audio: ready".to_owned();
-                }
+            *self
+                .default_status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = "Audio: ready".to_owned();
+            let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+            if *status == "Audio: starting" {
+                *status = "Audio: ready".to_owned();
             }
             if self.playing.load(Ordering::Acquire) {
                 let id = self.reserve_recovery_token_locked();
@@ -220,6 +228,51 @@ impl Transport {
 
     pub fn set_status(&self, status: impl Into<String>) {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status.into();
+    }
+
+    pub fn set_default_status(&self, status: impl Into<String>) {
+        *self
+            .default_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = status.into();
+    }
+
+    pub fn set_audio_status(&self, status: impl Into<String>) {
+        let status = status.into();
+        self.set_default_status(status.clone());
+        self.set_status(status);
+    }
+
+    #[must_use]
+    pub fn status_generation(&self) -> u64 {
+        self.status_generation.load(Ordering::Acquire)
+    }
+
+    fn restore_status_after_seek(&self, position: TimeUs) {
+        let end = self.end_us.load(Ordering::Acquire);
+        if end > 0 && position >= end {
+            return;
+        }
+        let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        if *status != "End of input" {
+            return;
+        }
+        let fallback = self
+            .last_device_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| {
+                self.default_status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            });
+        if *status != fallback {
+            *status = fallback;
+            self.status_generation.fetch_add(1, Ordering::AcqRel);
+            self.notify.notify_one();
+        }
     }
 
     #[must_use]
@@ -494,6 +547,7 @@ impl Transport {
             self.notify.notify_one();
             return;
         }
+        self.restore_status_after_seek(position);
         self.loop_wrap_command.store(0, Ordering::Release);
         let id = self.alloc_command_id();
         self.anchor_us.store(position, Ordering::Release);
@@ -523,6 +577,7 @@ impl Transport {
     }
 
     fn seek_locked(&self, position: TimeUs) {
+        self.restore_status_after_seek(position);
         self.loop_wrap_command.store(0, Ordering::Release);
         let id = self.alloc_command_id();
         self.anchor_us.store(position, Ordering::Release);
@@ -566,6 +621,7 @@ impl Transport {
             start = 0;
             self.anchor_us.store(start, Ordering::Release);
         }
+        self.restore_status_after_seek(start);
         self.silent_end_pending.store(false, Ordering::Release);
         let sync = self.sync.load_full();
         let unavailable = self.device_unavailable.load(Ordering::Acquire);
@@ -860,7 +916,12 @@ impl Transport {
                     }
                 }
                 self.device_unavailable.store(false, Ordering::Release);
-                self.set_status(format!("Audio: {name} · {sample_rate} Hz · {channels} ch"));
+                let status = format!("Audio: {name} · {sample_rate} Hz · {channels} ch");
+                self.set_status(status.clone());
+                *self
+                    .last_device_status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(status);
                 self.notify.notify_one();
                 false
             }
@@ -869,6 +930,10 @@ impl Transport {
                     return false;
                 }
                 self.device_unavailable.store(true, Ordering::Release);
+                *self
+                    .last_device_status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
                 if self.is_playing() {
                     let reserved = self.reserve_recovery_token_locked();
                     control.recovery = Some((event.command_id, reserved));
@@ -910,6 +975,10 @@ impl Transport {
                 self.silent_end_pending.store(false, Ordering::Release);
                 self.playing.store(false, Ordering::Release);
                 self.worker_fault_reported.store(true, Ordering::Release);
+                *self
+                    .last_device_status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
                 tracing::warn!(%message, "audio transport fault; paused");
                 self.set_status(format!("Audio fault: {message}"));
                 self.notify.notify_one();
@@ -1530,6 +1599,74 @@ mod tests {
         assert!(!transport.is_playing());
         assert_eq!(transport.status_text(), "End of input");
         Ok(())
+    }
+
+    #[test]
+    fn seek_back_after_end_restores_device_status_and_keeps_errors() {
+        let transport = Transport::new(None, None, 2_000_000);
+        assert_eq!(transport.status_text(), "Audio: no playback device");
+        assert!(!transport.apply_playback_event(PlaybackEvent::Device {
+            name: "Test DAC".to_owned(),
+            sample_rate: 48_000,
+            channels: 2,
+        }));
+        assert!(transport.status_text().contains("Test DAC"));
+        assert!(transport.apply_playback_event(PlaybackEvent::EndOfInput));
+        assert_eq!(transport.status_text(), "End of input");
+        transport.seek(500_000);
+        assert!(
+            transport.status_text().contains("Test DAC"),
+            "seek back restores remembered device status: {}",
+            transport.status_text()
+        );
+        assert!(transport.apply_playback_event(PlaybackEvent::EndOfInput));
+        transport.seek_preserving_playback(250_000);
+        assert!(transport.status_text().contains("Test DAC"));
+
+        let silent = Transport::new(None, None, 2_000_000);
+        assert!(silent.apply_playback_event(PlaybackEvent::EndOfInput));
+        assert_eq!(silent.status_text(), "End of input");
+        silent.seek(100_000);
+        assert_eq!(silent.status_text(), "Audio: no playback device");
+
+        let faulty = Transport::new(None, None, 2_000_000);
+        assert!(faulty.apply_playback_event(PlaybackEvent::Fault("boom".to_owned())));
+        assert!(faulty.status_text().contains("Audio fault: boom"));
+        faulty.seek(100_000);
+        assert!(
+            faulty.status_text().contains("Audio fault: boom"),
+            "seek must not overwrite error status: {}",
+            faulty.status_text()
+        );
+        let unavailable = Transport::new(None, Some("no device".to_owned()), 2_000_000);
+        unavailable.seek(100_000);
+        assert!(unavailable.status_text().contains("no device"));
+        assert!(unavailable.apply_playback_event(PlaybackEvent::EndOfInput));
+        assert_eq!(unavailable.status_text(), "End of input");
+        unavailable.seek(100_000);
+        assert_eq!(unavailable.status_text(), "Audio unavailable: no device");
+
+        let dropped = Transport::new(None, None, 2_000_000);
+        assert!(!dropped.apply_playback_event(PlaybackEvent::Device {
+            name: "Old DAC".to_owned(),
+            sample_rate: 48_000,
+            channels: 2,
+        }));
+        assert!(dropped.status_text().contains("Old DAC"));
+        assert!(!dropped.apply_playback_event(PlaybackEvent::WaitingForDevice));
+        assert!(dropped.apply_playback_event(PlaybackEvent::EndOfInput));
+        dropped.seek(100_000);
+        assert_eq!(dropped.status_text(), "Audio: no playback device");
+
+        let generation = transport.status_generation();
+        assert!(transport.apply_playback_event(PlaybackEvent::EndOfInput));
+        assert_eq!(
+            transport.status_generation(),
+            generation,
+            "playback-event status is rendered by the TransportEvent update itself"
+        );
+        transport.seek(250_000);
+        assert!(transport.status_generation() > generation);
     }
 
     #[test]

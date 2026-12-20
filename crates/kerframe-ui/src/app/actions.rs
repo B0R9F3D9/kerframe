@@ -78,6 +78,7 @@ impl App {
         let label = match action {
             Action::Close => {
                 self.rename = None;
+                self.rename_focus = None;
                 self.export = None;
                 self.menu = None;
                 return;

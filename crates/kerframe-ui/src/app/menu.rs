@@ -183,7 +183,9 @@ pub(super) fn right_click_area<'a>(
 impl App {
     pub(super) fn overlay<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
         if self.menu.is_none() && self.export.is_none() {
-            return base;
+            // Keep the same root widget so opening or closing a menu never resets
+            // the scrollable tree below it.
+            return stack![base].width(Fill).height(Fill).into();
         }
         let close = Message::Action(Action::Close);
         let backdrop = opaque(
@@ -272,6 +274,7 @@ impl App {
                             }),
                         ));
                     }
+                    items.push(("Rename Track", Message::BeginRename(t.id.clone())));
                     items.push(("Add Track", Message::AddTrack(t.kind)));
                     items.push((
                         "Remove Track",
@@ -334,6 +337,9 @@ impl App {
                     .max(0.))
                 .into()
         });
-        stack![base, backdrop, layer].into()
+        stack![base, backdrop, layer]
+            .width(Fill)
+            .height(Fill)
+            .into()
     }
 }

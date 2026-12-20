@@ -2020,6 +2020,7 @@ dependencies = [
  "arc-swap",
  "bytemuck",
  "iced",
+ "iced_runtime",
  "iced_wgpu",
  "kerframe-audio",
  "kerframe-core",

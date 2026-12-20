@@ -41,6 +41,20 @@ fn volume_db(value: f32) -> f64 {
     }
 }
 
+fn volume_db_label(value: f32) -> String {
+    match volume_db(value) {
+        db if db.is_finite() => {
+            let rounded = (db * 10.0).round() / 10.0;
+            if rounded == 0.0 {
+                "0.0 dB".to_owned()
+            } else {
+                format!("{db:+.1} dB")
+            }
+        }
+        _ => "-\u{221e} dB".to_owned(),
+    }
+}
+
 impl TimelineProgram<'_> {
     pub(super) fn handle_at(&self, bounds: Rectangle, p: Point) -> Option<Handle> {
         let view = self.viewport_for_bounds(bounds);
@@ -291,10 +305,7 @@ impl TimelineProgram<'_> {
                 change: PropertyChange::AudioVolume { value, .. },
             }) => {
                 if let Some(d) = &state.handle {
-                    let text = match volume_db(*value) {
-                        db if db.is_finite() => format!("{db:+.1} dB"),
-                        _ => "-\u{221e} dB".to_owned(),
-                    };
+                    let text = volume_db_label(*value);
                     let box_size = Size::new(64. * g.scale, 18. * g.scale);
                     let x = (d.point.x + 6. * g.scale)
                         .clamp(0.0, (frame.width() - box_size.width).max(0.0));
@@ -357,5 +368,19 @@ impl TimelineProgram<'_> {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::volume_db_label;
+
+    #[test]
+    fn volume_tooltip_rounds_signed_zero_to_zero_db() {
+        assert_eq!(volume_db_label(0.999), "0.0 dB");
+        assert_eq!(volume_db_label(1.0), "0.0 dB");
+        assert_eq!(volume_db_label(2.0), "+6.0 dB");
+        assert_eq!(volume_db_label(0.5), "-6.0 dB");
+        assert_eq!(volume_db_label(0.0), "-\u{221e} dB");
     }
 }

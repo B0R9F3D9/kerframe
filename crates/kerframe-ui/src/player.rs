@@ -592,6 +592,47 @@ impl<Message> shader::Program<Message> for PlayerProgram {
     }
 }
 
+pub(crate) const METERS_PANEL_VERTICAL_PADDING: f32 = 4.0;
+pub(crate) const METERS_PANEL_HORIZONTAL_PADDING: f32 = 5.0;
+const METERS_WIDTH: f32 = 110.0;
+const METERS_COMPACT_WIDTH: f32 = 92.0;
+const METERS_NORMAL_TOP: f32 = 4.0;
+const METERS_NORMAL_LED_HEIGHT: f32 = 7.0;
+const METERS_NORMAL_LED_GAP: f32 = 8.0;
+const METERS_NORMAL_LINE_FACTOR: f32 = 1.25;
+const METERS_NORMAL_LUFS_GAP: f32 = 3.0;
+const METERS_NORMAL_INNER_PADDING: f32 = 4.0;
+const METERS_NORMAL_TICK_WIDTH: f32 = 26.0;
+const METERS_NORMAL_GAP: f32 = 4.0;
+const METERS_COMPACT_TOP: f32 = 2.0;
+const METERS_COMPACT_LED_HEIGHT: f32 = 5.0;
+const METERS_COMPACT_LED_GAP: f32 = 4.0;
+const METERS_COMPACT_LINE_FACTOR: f32 = 1.12;
+const METERS_COMPACT_LINE_BOTTOM: f32 = 1.0;
+const METERS_COMPACT_INNER_PADDING: f32 = 3.0;
+const METERS_COMPACT_TICK_WIDTH: f32 = 24.0;
+const METERS_COMPACT_GAP: f32 = 3.0;
+const METERS_COMPACT_THRESHOLD: f32 = 60.0;
+const METERS_MIN_TICK_HEIGHT: f32 = 24.0;
+
+pub(crate) fn meters_compact_for_canvas_height(height: f32, scale: f32) -> bool {
+    let normal_bars_top =
+        (METERS_NORMAL_TOP + METERS_NORMAL_LED_HEIGHT + METERS_NORMAL_LED_GAP) * scale;
+    let normal_lufs_height =
+        (style::FONT_HUD * METERS_NORMAL_LINE_FACTOR * 4.0 + METERS_NORMAL_LUFS_GAP) * scale;
+    height - normal_bars_top - normal_lufs_height < METERS_COMPACT_THRESHOLD * scale
+}
+
+pub(crate) fn meters_width_for_timeline_height(timeline_height: f32, scale: f32) -> f32 {
+    let canvas_height = (timeline_height - 2.0 * METERS_PANEL_VERTICAL_PADDING * scale).max(1.0);
+    let compact = meters_compact_for_canvas_height(canvas_height, scale);
+    if compact {
+        METERS_COMPACT_WIDTH * scale
+    } else {
+        METERS_WIDTH * scale
+    }
+}
+
 /// Draws segmented stereo Peak/VU bars, per-channel clip LEDs and compact LUFS readings.
 pub struct MetersProgram {
     tokens: ThemeTokens,
@@ -626,17 +667,36 @@ impl MetersProgram {
         let scale = tokens.ui_scale;
         let width = bounds.width.max(1.0);
         let height = bounds.height.max(1.0);
-        let padding = 4.0 * scale;
-        let top = 4.0 * scale;
-        let led_height = 7.0 * scale;
-        let led_gap = 8.0 * scale;
+        let compact = meters_compact_for_canvas_height(height, scale);
+        let (padding, top, led_height, led_gap, line_height, lufs_height, tick_width, gap) =
+            if compact {
+                let line_height = style::FONT_HUD * METERS_COMPACT_LINE_FACTOR * scale;
+                (
+                    METERS_COMPACT_INNER_PADDING * scale,
+                    METERS_COMPACT_TOP * scale,
+                    METERS_COMPACT_LED_HEIGHT * scale,
+                    METERS_COMPACT_LED_GAP * scale,
+                    line_height,
+                    line_height * 3.0 + (style::FONT_HUD + METERS_COMPACT_LINE_BOTTOM) * scale,
+                    METERS_COMPACT_TICK_WIDTH * scale,
+                    METERS_COMPACT_GAP * scale,
+                )
+            } else {
+                (
+                    METERS_NORMAL_INNER_PADDING * scale,
+                    METERS_NORMAL_TOP * scale,
+                    METERS_NORMAL_LED_HEIGHT * scale,
+                    METERS_NORMAL_LED_GAP * scale,
+                    style::FONT_HUD * METERS_NORMAL_LINE_FACTOR * scale,
+                    (style::FONT_HUD * METERS_NORMAL_LINE_FACTOR * 4.0 + METERS_NORMAL_LUFS_GAP)
+                        * scale,
+                    METERS_NORMAL_TICK_WIDTH * scale,
+                    METERS_NORMAL_GAP * scale,
+                )
+            };
         let bars_top = top + led_height + led_gap;
-        let line_height = style::FONT_HUD * 1.25 * scale;
-        let lufs_height = line_height * 4.0 + 3.0 * scale;
         let bars_bottom = (height - lufs_height).max(bars_top + 1.0);
         let bar_height = (bars_bottom - bars_top).max(1.0);
-        let tick_width = 26.0 * scale;
-        let gap = 4.0 * scale;
         let bars_left = padding + tick_width + gap;
         let bar_width = ((width - bars_left - padding - gap) * 0.5).max(1.0);
         let left_bar_x = bars_left;
@@ -644,6 +704,7 @@ impl MetersProgram {
         let _ = state;
         MetersLayout {
             scale,
+            compact,
             padding,
             top,
             led_height,
@@ -660,7 +721,8 @@ impl MetersProgram {
     fn draw_bars(&self, frame: &mut Frame, bounds: Size, state: &MetersState) {
         let tokens = &self.tokens;
         frame.fill_rectangle(Point::ORIGIN, bounds, tokens.ui.bg_panel.to_iced());
-        let meters = state.last.unwrap_or_default();
+        let playing = (self.is_playing)();
+        let meters = visible_meters(state.last, playing);
         let layout = self.layout(Rectangle::with_size(bounds), state);
         let s = layout.scale;
 
@@ -716,11 +778,12 @@ impl MetersProgram {
 
         let bars_left = layout.left_bar_x;
         let bars_right = layout.right_bar_x + layout.bar_width;
-        if layout.bar_height >= 40.0 * s {
+        if layout.bar_height >= METERS_MIN_TICK_HEIGHT * s {
+            let label_spacing = if layout.compact { 12.0 * s } else { 14.0 * s };
             let mut last_tick_y: Option<f32> = None;
             for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
                 let y = layout.bars_top + layout.bar_height * ((-db) / 60.0);
-                if last_tick_y.is_some_and(|previous| y - previous < 14.0 * s) {
+                if last_tick_y.is_some_and(|previous| y - previous < label_spacing) {
                     continue;
                 }
                 last_tick_y = Some(y);
@@ -775,6 +838,7 @@ impl MetersProgram {
 
 struct MetersLayout {
     scale: f32,
+    compact: bool,
     padding: f32,
     top: f32,
     led_height: f32,
@@ -822,12 +886,49 @@ fn meters_changed(previous: Option<PlaybackMeters>, current: Option<PlaybackMete
     }
 }
 
+fn visible_meters(meters: Option<PlaybackMeters>, playing: bool) -> PlaybackMeters {
+    let mut visible = meters.unwrap_or_default();
+    if !playing {
+        visible.vu_left = 0.0;
+        visible.vu_right = 0.0;
+        visible.loudness.momentary_lufs = None;
+        visible.loudness.short_term_lufs = None;
+    }
+    visible
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipLedSide {
+    Left,
+    Right,
+}
+
+impl MetersLayout {
+    fn clip_led_at(&self, position: Point) -> Option<ClipLedSide> {
+        if position.y < self.top || position.y > self.top + self.led_height {
+            return None;
+        }
+        let in_left =
+            position.x >= self.left_bar_x && position.x <= self.left_bar_x + self.bar_width;
+        let in_right =
+            position.x >= self.right_bar_x && position.x <= self.right_bar_x + self.bar_width;
+        if in_right {
+            Some(ClipLedSide::Right)
+        } else if in_left {
+            Some(ClipLedSide::Left)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct MetersState {
     clipped_left: bool,
     clipped_right: bool,
     generation: u64,
     last: Option<PlaybackMeters>,
+    was_playing: bool,
 }
 
 impl<Message> canvas::Program<Message> for MetersProgram {
@@ -846,14 +947,10 @@ impl<Message> canvas::Program<Message> for MetersProgram {
         ) && let Some(position) = cursor.position_in(bounds)
         {
             let layout = self.layout(bounds, state);
-            if position.y < layout.bars_top {
-                if position.x >= layout.right_bar_x {
-                    state.clipped_right = false;
-                } else if position.x >= layout.left_bar_x {
-                    state.clipped_left = false;
-                } else {
-                    state.clipped_left = false;
-                    state.clipped_right = false;
+            if let Some(side) = layout.clip_led_at(position) {
+                match side {
+                    ClipLedSide::Left => state.clipped_left = false,
+                    ClipLedSide::Right => state.clipped_right = false,
                 }
                 return Some(canvas::Action::request_redraw().and_capture());
             }
@@ -868,22 +965,50 @@ impl<Message> canvas::Program<Message> for MetersProgram {
                 state.clipped_left = false;
                 state.clipped_right = false;
                 state.last = None;
+                state.was_playing = false;
             }
+            let playing = (self.is_playing)();
+            let was_playing = state.was_playing;
             let current = (self.meters)();
-            state.clipped_left |= current.is_some_and(|m| m.vu_left.is_finite() && m.vu_left > 1.0);
-            state.clipped_right |=
-                current.is_some_and(|m| m.vu_right.is_finite() && m.vu_right > 1.0);
-            let changed = meters_changed(state.last, current);
-            if changed {
+            if playing || was_playing {
+                state.clipped_left |=
+                    current.is_some_and(|m| m.vu_left.is_finite() && m.vu_left > 1.0);
+                state.clipped_right |=
+                    current.is_some_and(|m| m.vu_right.is_finite() && m.vu_right > 1.0);
+            }
+            if (playing || current.is_some() || state.last.is_none())
+                && meters_changed(state.last, current)
+            {
                 state.last = current;
             }
-            if (self.is_playing)() {
+            state.was_playing = playing;
+            if playing {
                 return Some(canvas::Action::request_redraw_at(
                     iced::time::Instant::now() + std::time::Duration::from_millis(8),
                 ));
             }
+            if was_playing {
+                return Some(canvas::Action::request_redraw());
+            }
         }
         None
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> iced::mouse::Interaction {
+        let Some(position) = cursor.position_in(bounds) else {
+            return iced::mouse::Interaction::None;
+        };
+        let layout = self.layout(bounds, state);
+        if layout.clip_led_at(position).is_some() {
+            iced::mouse::Interaction::Pointer
+        } else {
+            iced::mouse::Interaction::None
+        }
     }
 
     fn draw(
@@ -1180,35 +1305,166 @@ mod tests {
     #[test]
     fn meters_canvas_does_not_self_redraw_when_paused_but_schedules_in_playback()
     -> Result<(), Box<dyn std::error::Error>> {
-        use super::MetersProgram;
+        use super::{MetersProgram, visible_meters};
         use crate::theme::{ThemeOverrides, ThemeRegistry};
         use iced::widget::canvas;
+        use std::sync::{Mutex, PoisonError};
         let registry = ThemeRegistry::builtin();
         let tokens =
             registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
         let playing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&playing);
+        let values = Arc::new(Mutex::new(Some(PlaybackMeters {
+            vu_left: 0.5,
+            vu_right: 0.25,
+            loudness: LoudnessReading {
+                momentary_lufs: Some(-8.0),
+                short_term_lufs: Some(-10.0),
+                integrated_lufs: Some(-14.0),
+                true_peak_dbtp: Some(-0.5),
+            },
+        })));
+        let source = Arc::clone(&values);
         let meters = MetersProgram::new(
             tokens,
-            Arc::new(|| {
-                Some(PlaybackMeters {
-                    vu_left: 0.5,
-                    vu_right: 0.25,
-                    ..PlaybackMeters::default()
-                })
-            }),
+            Arc::new(move || *source.lock().unwrap_or_else(PoisonError::into_inner)),
             Arc::new(move || flag.load(std::sync::atomic::Ordering::Acquire)),
         );
-        let mut state = Default::default();
+        let mut state = super::MetersState::default();
         let bounds = iced::Rectangle {
             x: 0.0,
             y: 0.0,
             width: 200.0,
-            height: 48.0,
+            height: 105.0,
         };
         let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
             iced::time::Instant::now(),
         ));
+        let paused = <MetersProgram as canvas::Program<()>>::update(
+            &meters,
+            &mut state,
+            &redraw,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(paused.is_none());
+        let visible = visible_meters(state.last, false);
+        assert_eq!(visible.vu_left, 0.0);
+        assert_eq!(visible.vu_right, 0.0);
+        assert_eq!(visible.loudness.momentary_lufs, None);
+        assert_eq!(visible.loudness.short_term_lufs, None);
+        assert_eq!(visible.loudness.integrated_lufs, Some(-14.0));
+
+        playing.store(true, std::sync::atomic::Ordering::Release);
+        *values.lock().unwrap_or_else(PoisonError::into_inner) = Some(PlaybackMeters {
+            vu_left: 2.0,
+            vu_right: 0.25,
+            loudness: LoudnessReading {
+                momentary_lufs: Some(-8.0),
+                short_term_lufs: Some(-10.0),
+                integrated_lufs: Some(-14.0),
+                true_peak_dbtp: Some(-0.5),
+            },
+        });
+        assert!(
+            <MetersProgram as canvas::Program<()>>::update(
+                &meters,
+                &mut state,
+                &redraw,
+                bounds,
+                iced::mouse::Cursor::Unavailable,
+            )
+            .is_some()
+        );
+        assert!(state.clipped_left);
+        assert!(!state.clipped_right);
+        let visible = visible_meters(state.last, true);
+        assert_eq!(visible.vu_left, 2.0);
+        assert_eq!(visible.loudness.momentary_lufs, Some(-8.0));
+        assert_eq!(visible.loudness.short_term_lufs, Some(-10.0));
+        assert_eq!(visible.loudness.integrated_lufs, Some(-14.0));
+
+        // Stopping asks for exactly one final redraw, then stays idle while the
+        // stale audio snapshot still holds the last playing VU levels.
+        playing.store(false, std::sync::atomic::Ordering::Release);
+        let final_redraw = <MetersProgram as canvas::Program<()>>::update(
+            &meters,
+            &mut state,
+            &redraw,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(final_redraw.is_some());
+        assert!(state.clipped_left, "clip latch survives pause/EndOfInput");
+        assert!(
+            <MetersProgram as canvas::Program<()>>::update(
+                &meters,
+                &mut state,
+                &redraw,
+                bounds,
+                iced::mouse::Cursor::Unavailable,
+            )
+            .is_none(),
+            "paused meters must not keep scheduling redraws"
+        );
+        let paused_visible = visible_meters(state.last, false);
+        assert_eq!(paused_visible.vu_left, 0.0);
+        assert_eq!(paused_visible.vu_right, 0.0);
+        assert_eq!(paused_visible.loudness.momentary_lufs, None);
+        assert_eq!(paused_visible.loudness.short_term_lufs, None);
+        assert_eq!(paused_visible.loudness.integrated_lufs, Some(-14.0));
+
+        // Clicking the clip LEDs clears the latch and a stale snapshot must not
+        // re-latch it while stopped.
+        let layout = meters.layout(bounds, &state);
+        let left_led = iced::Point::new(layout.left_bar_x + 1.0, layout.top + 1.0);
+        let right_led = iced::Point::new(layout.right_bar_x + 1.0, layout.top + 1.0);
+        let pointer = <MetersProgram as canvas::Program<()>>::mouse_interaction(
+            &meters,
+            &state,
+            bounds,
+            iced::mouse::Cursor::Available(left_led),
+        );
+        assert_eq!(pointer, iced::mouse::Interaction::Pointer);
+        let pointer = <MetersProgram as canvas::Program<()>>::mouse_interaction(
+            &meters,
+            &state,
+            bounds,
+            iced::mouse::Cursor::Available(right_led),
+        );
+        assert_eq!(pointer, iced::mouse::Interaction::Pointer);
+        let pointer = <MetersProgram as canvas::Program<()>>::mouse_interaction(
+            &meters,
+            &state,
+            bounds,
+            iced::mouse::Cursor::Available(iced::Point::new(
+                layout.left_bar_x + 1.0,
+                layout.bars_top + 4.0,
+            )),
+        );
+        assert_eq!(pointer, iced::mouse::Interaction::None);
+        let pointer = <MetersProgram as canvas::Program<()>>::mouse_interaction(
+            &meters,
+            &state,
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert_eq!(pointer, iced::mouse::Interaction::None);
+
+        let click =
+            canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+        assert!(
+            <MetersProgram as canvas::Program<()>>::update(
+                &meters,
+                &mut state,
+                &click,
+                bounds,
+                iced::mouse::Cursor::Available(left_led),
+            )
+            .is_some()
+        );
+        assert!(!state.clipped_left);
+        assert!(!state.clipped_right);
         assert!(
             <MetersProgram as canvas::Program<()>>::update(
                 &meters,
@@ -1219,6 +1475,16 @@ mod tests {
             )
             .is_none()
         );
+        assert!(
+            !state.clipped_left,
+            "old peak must not re-latch after reset while paused"
+        );
+        assert_eq!(
+            visible_meters(state.last, false).loudness.integrated_lufs,
+            Some(-14.0)
+        );
+
+        // Playback still latches a fresh over-0 dBFS peak after reset.
         playing.store(true, std::sync::atomic::Ordering::Release);
         assert!(
             <MetersProgram as canvas::Program<()>>::update(
@@ -1230,6 +1496,60 @@ mod tests {
             )
             .is_some()
         );
+        assert!(state.clipped_left);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_meter_layout_keeps_tick_divisions_at_small_heights()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{MetersProgram, MetersState};
+        use crate::theme::{ThemeOverrides, ThemeRegistry};
+        let registry = ThemeRegistry::builtin();
+        for (height, scale, expect_compact) in [
+            (105.0_f32, 1.0_f32, true),
+            (147.0, 1.5, true),
+            (240.0, 1.0, false),
+        ] {
+            let mut tokens =
+                registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+            tokens.ui_scale = scale;
+            let program = MetersProgram::new(tokens, Arc::new(|| None), Arc::new(|| false));
+            let state = MetersState::default();
+            let layout = program.layout(
+                iced::Rectangle::with_size(iced::Size::new(110.0 * scale, height)),
+                &state,
+            );
+            assert_eq!(
+                layout.compact, expect_compact,
+                "height={height} scale={scale}"
+            );
+            assert!(
+                layout.bar_height >= 24.0 * scale,
+                "height={height} scale={scale} bar_height={}",
+                layout.bar_height
+            );
+            let label_spacing = if layout.compact {
+                12.0 * scale
+            } else {
+                14.0 * scale
+            };
+            let mut last_tick_y: Option<f32> = None;
+            let mut ticks = 0;
+            for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
+                let y = layout.bars_top + layout.bar_height * ((-db) / 60.0);
+                if last_tick_y.is_some_and(|previous| y - previous < label_spacing) {
+                    continue;
+                }
+                last_tick_y = Some(y);
+                ticks += 1;
+            }
+            assert!(
+                ticks >= 3,
+                "height={height} scale={scale} ticks={ticks} bar_height={}",
+                layout.bar_height
+            );
+        }
         Ok(())
     }
 

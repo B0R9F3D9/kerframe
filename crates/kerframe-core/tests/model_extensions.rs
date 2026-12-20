@@ -2809,3 +2809,108 @@ fn clamp_trim_boundary_handles_neighbors_source_limit_and_max_time() {
     assert_eq!(clip.duration, 8_000_000);
     assert_eq!(clip.timeline_end(), 8_000_000);
 }
+
+#[test]
+fn timeline_snapshot_diff_and_overwrite_retirement() {
+    use kerframe_core::ProjectEvent;
+    let project = project_with_tracks(
+        vec![],
+        vec![
+            track_with("t", TrackKind::OverlayText, vec![text_clip("old", 0, 10)]),
+            track_with("audio", TrackKind::Audio, vec![]),
+        ],
+        [],
+    );
+    let mut engine = ProjectEngine::new(project).unwrap();
+    let tx = |command| Transaction::new("edit", EditSource::Human, vec![command]);
+    let changes = |event| match event {
+        ProjectEvent::TransactionApplied {
+            changed_entities, ..
+        }
+        | ProjectEvent::Undone {
+            changed_entities, ..
+        }
+        | ProjectEvent::Redone {
+            changed_entities, ..
+        } => changed_entities,
+        _ => panic!("expected edit event"),
+    };
+    let overwrite = |id| {
+        tx(EditCommand::OverwriteClip {
+            track_id: "t".into(),
+            clip: Box::new(text_clip(id, 0, 10)),
+        })
+    };
+    let diff = changes(engine.apply(overwrite("new")).unwrap().event);
+    assert_eq!(diff.clips, [ClipId::from("new"), ClipId::from("old")]);
+    assert_eq!(diff.tracks, [TrackId::from("t")]);
+    for round in 0..2 {
+        if round == 1 {
+            engine.undo().unwrap();
+            engine.redo().unwrap();
+        }
+        assert!(
+            matches!(engine.apply(overwrite("old")),Err(CoreError::DuplicateId{kind:"clip",id}) if id=="old")
+        );
+    }
+    let diff = changes(
+        engine
+            .apply(tx(EditCommand::DuplicateClips {
+                clip_ids: vec!["new".into()],
+                delta_us: 10,
+                target_track_offset: 0,
+            }))
+            .unwrap()
+            .event,
+    );
+    assert_eq!(diff.tracks, [TrackId::from("t")]);
+    assert_eq!(
+        diff.clips,
+        [engine.project().timeline.tracks[0].clips[1].id.clone()]
+    );
+    let area = tx(EditCommand::SetWorkArea {
+        range: Some((0, 10)),
+    });
+    assert!(changes(engine.apply(area).unwrap().event).work_area_changed);
+    assert!(changes(engine.undo().unwrap().event).work_area_changed);
+    assert!(changes(engine.redo().unwrap().event).work_area_changed);
+    for (id, change) in [
+        (
+            "audio",
+            PropertyChange::TrackGain {
+                track_id: "audio".into(),
+                gain_db: -3.0,
+            },
+        ),
+        (
+            "t",
+            PropertyChange::TrackColor {
+                track_id: "t".into(),
+                color: Some(TrackColor::Teal),
+            },
+        ),
+        (
+            "t",
+            PropertyChange::TrackHidden {
+                track_id: "t".into(),
+                hidden: true,
+            },
+        ),
+        (
+            "t",
+            PropertyChange::TrackLocked {
+                track_id: "t".into(),
+                locked: true,
+            },
+        ),
+    ] {
+        let diff = changes(
+            engine
+                .apply(tx(EditCommand::SetProperty { change }))
+                .unwrap()
+                .event,
+        );
+        assert_eq!(diff.tracks, [TrackId::from(id)]);
+        assert!(!diff.work_area_changed);
+    }
+}

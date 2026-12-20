@@ -32,3 +32,4 @@ objc.workspace = true
 
 [dev-dependencies]
 pollster.workspace = true
+iced_runtime.workspace = true

@@ -45,6 +45,8 @@ pub const MAX_UNDO_STEPS: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ChangedEntities {
     #[serde(default)]
+    pub work_area_changed: bool,
+    #[serde(default)]
     pub assets: Vec<AssetId>,
     #[serde(default)]
     pub tracks: Vec<TrackId>,
@@ -559,6 +561,7 @@ fn diff_entities(before: &Project, after: &Project) -> ChangedEntities {
     let (tracks, clips) = diff_tracks_and_clips(before, after);
     let effects = diff_effects(before, after);
     ChangedEntities {
+        work_area_changed: before.timeline.work_area != after.timeline.work_area,
         assets,
         tracks,
         clips,
@@ -621,6 +624,8 @@ fn diff_tracks_and_clips(before: &Project, after: &Project) -> (Vec<TrackId>, Ve
 fn track_meta_equal(old: &Track, new: &Track) -> bool {
     old.kind == new.kind
         && old.name == new.name
+        && old.gain_db == new.gain_db
+        && old.color == new.color
         && old.mute == new.mute
         && old.solo == new.solo
         && old.locked == new.locked

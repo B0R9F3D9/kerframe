@@ -325,7 +325,7 @@
 ### 4.4. `ProjectEvent` и подписчики
 
 - События: `TransactionApplied { revision, label, source, changed_entities }`, `Undone { revision, ... }`, `Redone { revision, ... }`, `HistoryJumped { revision, from_index, to_index, label, source }`, `ProjectLoaded { revision }`.
-- `changed_entities` содержит ID изменённых клипов/дорожек/ассетов/эффектов; UI использует его для `agent_highlight` (последняя транзакция `Agent` подсвечивает клипы до следующего ручного действия).
+- `changed_entities` содержит ID изменённых клипов/дорожек/ассетов/эффектов и флаг `work_area_changed` для изменения диапазона таймлайна; UI использует его для `agent_highlight` (последняя транзакция `Agent` подсвечивает клипы до следующего ручного действия).
 - Подписчики (`kerframe-ui`, `kerframe-media`, `kerframe-audio`, `kerframe-render`) не блокируют `apply` длительными операциями: получают снэпшот/событие и работают асинхронно. `ProjectEngine` — единственный владелец `Project`, `revision`, `Undo/Redo`; `Arc<Mutex<Project>>` и прямые мутации запрещены.
 
 ---

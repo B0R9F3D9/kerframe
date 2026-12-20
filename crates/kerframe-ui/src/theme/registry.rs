@@ -158,6 +158,10 @@ mod tests {
         assert!(registry.get("broken").is_none());
         let latte = registry.resolve("catppuccin-latte", &ThemeOverrides::default())?;
         assert_eq!(latte.appearance, crate::theme::Appearance::Light);
+        assert_eq!(
+            latte.nle.safe_zone_guide,
+            HexColor::parse("#4c4f69cc").map_err(|error| error.to_string())?
+        );
         assert_eq!(latte.nle.viewport_bg, latte.viewport_background(false));
         assert_eq!(
             latte.viewport_background(true),

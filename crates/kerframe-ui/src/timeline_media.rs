@@ -257,6 +257,7 @@ struct TimelineMediaInner {
     events: Mutex<VecDeque<MediaEvent>>,
     notify: Arc<tokio::sync::Notify>,
     wake_pending: AtomicBool,
+    show_thumbnails: AtomicBool,
     thumbnail_cache: Option<ThumbnailCache>,
     peaks_cache_dir: Option<PathBuf>,
 }
@@ -347,6 +348,7 @@ impl TimelineMediaService {
                 events: Mutex::new(VecDeque::new()),
                 notify: Arc::new(tokio::sync::Notify::new()),
                 wake_pending: AtomicBool::new(false),
+                show_thumbnails: AtomicBool::new(true),
                 thumbnail_cache: ThumbnailCache::user(),
                 peaks_cache_dir: None,
             }),
@@ -363,6 +365,7 @@ impl TimelineMediaService {
                 events: Mutex::new(VecDeque::new()),
                 notify: Arc::new(tokio::sync::Notify::new()),
                 wake_pending: AtomicBool::new(false),
+                show_thumbnails: AtomicBool::new(true),
                 thumbnail_cache: Some(ThumbnailCache::new(root.clone())),
                 peaks_cache_dir: Some(root.join("peaks")),
             }),
@@ -421,6 +424,23 @@ impl TimelineMediaService {
         }
     }
 
+    pub fn set_show_thumbnails(&self, show: bool) {
+        if self.inner.show_thumbnails.swap(show, Ordering::AcqRel) == show {
+            return;
+        }
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !show {
+            state.wanted_thumbnails.clear();
+            cancel_unwanted_thumbnails(&mut state);
+        }
+        state.bump_media();
+        state.gpu_frame = None;
+    }
+
     #[must_use]
     pub fn pending_counts(&self) -> (usize, usize) {
         let state = self
@@ -451,6 +471,7 @@ impl TimelineMediaService {
         {
             return;
         }
+        let show_thumbnails = self.inner.show_thumbnails.load(Ordering::Acquire);
         let viewport = viewport.with_width(canvas_width);
         let geometry = TimelineGeometry::new(viewport, ui_scale);
         let visible = visible_timeline_clips(
@@ -602,6 +623,9 @@ impl TimelineMediaService {
                     needed_peaks
                         .entry((asset_id.clone(), key))
                         .or_insert_with(|| ((**asset).clone(), generation, expected_fingerprint));
+                    continue;
+                }
+                if !show_thumbnails {
                     continue;
                 }
                 if !matches!(
@@ -899,6 +923,7 @@ impl TimelineMediaService {
         {
             return Arc::new(TimelineGpuFrame::empty());
         }
+        let show_thumbnails = self.inner.show_thumbnails.load(Ordering::Acquire);
         let viewport = viewport.with_width(canvas_width);
         let mut state = self
             .inner
@@ -1011,6 +1036,9 @@ impl TimelineMediaService {
                     );
                     let remaining = MAX_TOTAL_PEAK_BARS.saturating_sub(bars.len());
                     bars.extend(clip_bars.into_iter().take(remaining));
+                    continue;
+                }
+                if !show_thumbnails {
                     continue;
                 }
                 if filmstrip_instances.len() >= MAX_FILMSTRIP_SLOTS_TOTAL {
@@ -2647,5 +2675,65 @@ mod tests {
         let frame = service.build_gpu_frame(&snapshot, &tokens, viewport, 800.0, 300.0);
         assert!(frame.peaks.is_none());
         assert_eq!(service.session(), 2);
+    }
+
+    #[test]
+    fn hiding_timeline_thumbnails_skips_and_cancels_thumbnail_jobs() {
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        let Some(video_path) = make_video_fixture(dir.path()) else {
+            return;
+        };
+        let Some(video_asset) = online_asset("video", &video_path) else {
+            return;
+        };
+        let mut project = Project::new(CanvasSettings::default());
+        project
+            .assets
+            .insert(video_asset.id.clone(), Arc::new(video_asset.clone()));
+        let mut track = Track::new(TrackId::from("v1"), TrackKind::Video, "Video");
+        track.push_clip(Clip::new_media(
+            ClipId::from("vclip"),
+            video_asset.id,
+            0,
+            0,
+            2_000_000,
+        ));
+        project.push_track(track);
+        let viewport = TimelineViewport::new(0, 2_000_000, 800.0).expect("viewport");
+        let service = TimelineMediaService::with_cache_root(dir.path(), 1);
+        service.sync_visible(1, &project, None, viewport, 800.0, 300.0, 1.0, 1.0);
+        assert!(
+            service.pending_counts().1 > 0,
+            "thumbnails are requested by default"
+        );
+        service.set_show_thumbnails(false);
+        assert_eq!(
+            service.pending_counts().1,
+            0,
+            "hiding thumbnails cancels queued thumbnail batches"
+        );
+        service.sync_visible(1, &project, None, viewport, 800.0, 300.0, 1.0, 1.0);
+        assert_eq!(service.pending_counts().1, 0);
+        let snapshot = kerframe_core::ProjectSnapshot::new(0, project);
+        let registry = crate::theme::ThemeRegistry::builtin();
+        let tokens = registry
+            .resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())
+            .expect("tokens");
+        let frame = service.build_gpu_frame(&snapshot, &tokens, viewport, 800.0, 300.0);
+        assert!(frame.filmstrip.is_none());
+        service.set_show_thumbnails(true);
+        service.sync_visible(
+            1,
+            &snapshot.project().clone(),
+            None,
+            viewport,
+            800.0,
+            300.0,
+            1.0,
+            1.0,
+        );
+        assert!(service.pending_counts().1 > 0);
     }
 }
