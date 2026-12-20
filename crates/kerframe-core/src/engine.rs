@@ -78,6 +78,13 @@ pub enum ProjectEvent {
         source: EditSource,
         changed_entities: ChangedEntities,
     },
+    HistoryJumped {
+        revision: u64,
+        from_index: usize,
+        to_index: usize,
+        label: String,
+        source: EditSource,
+    },
     ProjectLoaded {
         revision: u64,
     },
@@ -89,6 +96,7 @@ impl ProjectEvent {
             Self::TransactionApplied { revision, .. }
             | Self::Undone { revision, .. }
             | Self::Redone { revision, .. }
+            | Self::HistoryJumped { revision, .. }
             | Self::ProjectLoaded { revision } => *revision,
         }
     }
@@ -144,6 +152,26 @@ impl Deref for ProjectSnapshot {
     }
 }
 
+/// Position of a history step relative to the current project state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryState {
+    Applied,
+    Current,
+    Redoable,
+}
+
+/// Read-only view of a single step in the chronological history list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub index: usize,
+    pub label: String,
+    pub source: EditSource,
+    pub revision: u64,
+    pub changed_entities: ChangedEntities,
+    pub state: HistoryState,
+}
+
 /// Result of a committed `apply`, `undo` or `redo`.
 #[derive(Debug, Clone)]
 pub struct ApplyOutcome {
@@ -160,10 +188,12 @@ pub struct EngineNotification {
 }
 
 #[derive(Debug, Clone)]
-struct HistoryEntry {
+struct HistoryRecord {
     snapshot: Project,
     label: String,
     source: EditSource,
+    revision: u64,
+    changed_entities: ChangedEntities,
 }
 
 #[derive(Debug, Default)]
@@ -179,8 +209,8 @@ struct ActiveIds {
 pub struct ProjectEngine {
     project: Project,
     revision: u64,
-    undo_stack: VecDeque<HistoryEntry>,
-    redo_stack: VecDeque<HistoryEntry>,
+    undo_stack: VecDeque<HistoryRecord>,
+    redo_stack: VecDeque<HistoryRecord>,
     retired: RetiredIds,
     subscribers: Vec<Sender<EngineNotification>>,
     snapshot: Arc<ProjectSnapshot>,
@@ -300,17 +330,19 @@ impl ProjectEngine {
         let changed_entities = diff_entities(&self.project, &working);
         update_retired(&mut self.retired, &self.project, &working);
         let previous = std::mem::replace(&mut self.project, working);
-        let entry = HistoryEntry {
+        self.revision = self.revision.saturating_add(1);
+        let entry = HistoryRecord {
             snapshot: previous,
             label: transaction.label.clone(),
             source: transaction.source,
+            revision: self.revision,
+            changed_entities: changed_entities.clone(),
         };
         self.undo_stack.push_back(entry);
         while self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.pop_front();
         }
         self.redo_stack.clear();
-        self.revision = self.revision.saturating_add(1);
         let event = ProjectEvent::TransactionApplied {
             revision: self.revision,
             label: transaction.label,
@@ -340,10 +372,12 @@ impl ProjectEngine {
             source: entry.source,
             changed_entities,
         };
-        self.redo_stack.push_back(HistoryEntry {
+        self.redo_stack.push_back(HistoryRecord {
             snapshot: after_snapshot,
             label: entry.label,
             source: entry.source,
+            revision: entry.revision,
+            changed_entities: entry.changed_entities,
         });
         let snapshot = self.publish(event.clone());
         Ok(ApplyOutcome {
@@ -374,10 +408,12 @@ impl ProjectEngine {
             source: entry.source,
             changed_entities,
         };
-        self.undo_stack.push_back(HistoryEntry {
+        self.undo_stack.push_back(HistoryRecord {
             snapshot: before_snapshot,
             label: entry.label,
             source: entry.source,
+            revision: entry.revision,
+            changed_entities: entry.changed_entities,
         });
         while self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.pop_front();
@@ -388,6 +424,116 @@ impl ProjectEngine {
             event,
             snapshot,
         })
+    }
+
+    /// Returns history steps in chronological order: applied undo steps followed by redo steps.
+    pub fn history_entries(&self) -> Vec<HistoryEntry> {
+        let mut entries = Vec::with_capacity(self.undo_stack.len() + self.redo_stack.len());
+        let mut index = 0;
+        let undo_len = self.undo_stack.len();
+        for (position, record) in self.undo_stack.iter().enumerate() {
+            entries.push(HistoryEntry {
+                index,
+                label: record.label.clone(),
+                source: record.source,
+                revision: record.revision,
+                changed_entities: record.changed_entities.clone(),
+                state: if position + 1 == undo_len {
+                    HistoryState::Current
+                } else {
+                    HistoryState::Applied
+                },
+            });
+            index += 1;
+        }
+        for record in self.redo_stack.iter().rev() {
+            entries.push(HistoryEntry {
+                index,
+                label: record.label.clone(),
+                source: record.source,
+                revision: record.revision,
+                changed_entities: record.changed_entities.clone(),
+                state: HistoryState::Redoable,
+            });
+            index += 1;
+        }
+        entries
+    }
+
+    /// Moves the project state to the step at `index` by transferring existing snapshots between
+    /// the undo and redo stacks without re-executing commands.
+    pub fn jump_to_history(&mut self, index: usize) -> Result<u64, CoreError> {
+        let undo_len = self.undo_stack.len();
+        let redo_len = self.redo_stack.len();
+        let total = undo_len + redo_len;
+        if index >= total {
+            return Err(CoreError::HistoryIndexOutOfBounds { index, len: total });
+        }
+        let (label, source) = if index < undo_len {
+            let record = &self.undo_stack[index];
+            (record.label.clone(), record.source)
+        } else {
+            let redo_position = redo_len - 1 - (index - undo_len);
+            let record = &self.redo_stack[redo_position];
+            (record.label.clone(), record.source)
+        };
+        let from_index = undo_len.saturating_sub(1);
+
+        if index < undo_len {
+            while self.undo_stack.len() > index + 1 {
+                let Some(record) = self.undo_stack.pop_back() else {
+                    break;
+                };
+                unretire_active(&mut self.retired, &record.snapshot);
+                let after_snapshot = std::mem::replace(&mut self.project, record.snapshot);
+                self.redo_stack.push_back(HistoryRecord {
+                    snapshot: after_snapshot,
+                    label: record.label,
+                    source: record.source,
+                    revision: record.revision,
+                    changed_entities: record.changed_entities,
+                });
+            }
+        } else {
+            let forward_steps = index + 1 - undo_len;
+            let mut retired = self.retired.clone();
+            let mut current = &self.project;
+            for step in 0..forward_steps {
+                let position = redo_len - 1 - step;
+                let record = &self.redo_stack[position];
+                ensure_no_retired_ids_introduced(&retired, current, &record.snapshot)?;
+                update_retired(&mut retired, current, &record.snapshot);
+                current = &record.snapshot;
+            }
+            for _ in 0..forward_steps {
+                let Some(record) = self.redo_stack.pop_back() else {
+                    break;
+                };
+                update_retired(&mut self.retired, &self.project, &record.snapshot);
+                let before_snapshot = std::mem::replace(&mut self.project, record.snapshot);
+                self.undo_stack.push_back(HistoryRecord {
+                    snapshot: before_snapshot,
+                    label: record.label,
+                    source: record.source,
+                    revision: record.revision,
+                    changed_entities: record.changed_entities,
+                });
+            }
+            while self.undo_stack.len() > MAX_UNDO_STEPS {
+                self.undo_stack.pop_front();
+            }
+        }
+
+        self.revision = self.revision.saturating_add(1);
+        let event = ProjectEvent::HistoryJumped {
+            revision: self.revision,
+            from_index,
+            to_index: index,
+            label,
+            source,
+        };
+        self.publish(event);
+        Ok(self.revision)
     }
 
     /// Replaces the whole project (e.g. after opening a file), clears history and publishes `ProjectLoaded`.

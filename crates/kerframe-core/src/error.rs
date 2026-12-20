@@ -43,6 +43,9 @@ pub enum CoreError {
     #[error("nothing to redo")]
     NothingToRedo,
 
+    #[error("history index {index} out of bounds for {len} entries")]
+    HistoryIndexOutOfBounds { index: usize, len: usize },
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
