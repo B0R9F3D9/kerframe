@@ -26,7 +26,9 @@ use crate::audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking, audi
 use crate::effects::{Effect, EffectKind};
 use crate::error::CoreError;
 use crate::geometry::{Animated, Crop, LayerParams, Rgba, Transform, Vec2, finite_in_range};
-use crate::ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId, TrackId, TransitionId};
+use crate::ids::{
+    AssetId, ClipId, CompoundId, EffectId, LinkGroupId, MediaBinId, TrackId, TransitionId,
+};
 use crate::time::{Rational, TimeUs, scale_time_us};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -446,6 +448,28 @@ impl Asset {
             )));
         }
         Ok(())
+    }
+}
+
+/// Folder in the Media Pool (`Project.bins`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaBin {
+    pub id: MediaBinId,
+    pub name: String,
+    #[serde(default)]
+    pub parent_id: Option<MediaBinId>,
+    #[serde(default)]
+    pub asset_ids: Vec<AssetId>,
+}
+
+impl MediaBin {
+    pub fn new(id: MediaBinId, name: impl Into<String>, parent_id: Option<MediaBinId>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            parent_id,
+            asset_ids: Vec::new(),
+        }
     }
 }
 
@@ -1608,6 +1632,8 @@ pub struct Project {
     #[serde(default)]
     pub compounds: BTreeMap<CompoundId, Timeline>,
     #[serde(default)]
+    pub bins: Vec<MediaBin>,
+    #[serde(default)]
     pub audio_master: AudioMaster,
 }
 
@@ -1620,6 +1646,7 @@ impl Project {
             assets: BTreeMap::new(),
             timeline: Timeline::default(),
             compounds: BTreeMap::new(),
+            bins: Vec::new(),
             audio_master: AudioMaster::default(),
         }
     }
@@ -1704,6 +1731,7 @@ impl Project {
         }
         self.canvas.validate()?;
         self.audio_master.validate()?;
+        self.validate_bins()?;
         for (asset_id, asset) in &self.assets {
             if asset_id != &asset.id {
                 return Err(CoreError::validation(format!(
@@ -1733,6 +1761,80 @@ impl Project {
             crate::audio_dsp::audio_dsp_levels_in_tracks(&timeline.tracks)?;
         }
         audio_dsp_levels(self)?;
+        Ok(())
+    }
+
+    fn validate_bins(&self) -> Result<(), CoreError> {
+        let mut ids = BTreeSet::new();
+        for bin in &self.bins {
+            if bin.id.as_str().is_empty() {
+                return Err(CoreError::validation("media bin id must not be empty"));
+            }
+            if !ids.insert(bin.id.clone()) {
+                return Err(CoreError::DuplicateId {
+                    kind: "media_bin",
+                    id: bin.id.to_string(),
+                });
+            }
+            if bin.name.trim().is_empty() {
+                return Err(CoreError::validation("media bin name must not be empty"));
+            }
+            if let Some(parent_id) = &bin.parent_id {
+                if parent_id == &bin.id {
+                    return Err(CoreError::validation(format!(
+                        "media bin {} cannot be its own parent",
+                        bin.id
+                    )));
+                }
+                if !self.bins.iter().any(|candidate| &candidate.id == parent_id) {
+                    return Err(CoreError::validation(format!(
+                        "media bin {} references unknown parent {parent_id}",
+                        bin.id
+                    )));
+                }
+            }
+        }
+        let mut seen_assets = BTreeSet::new();
+        for bin in &self.bins {
+            let mut cursor = bin.parent_id.as_ref();
+            let mut steps = 0usize;
+            while let Some(parent_id) = cursor {
+                steps += 1;
+                if steps > self.bins.len() + 1 {
+                    return Err(CoreError::validation(format!(
+                        "media bin {} has a parent cycle",
+                        bin.id
+                    )));
+                }
+                let Some(parent) = self
+                    .bins
+                    .iter()
+                    .find(|candidate| &candidate.id == parent_id)
+                else {
+                    break;
+                };
+                if parent.id == bin.id {
+                    return Err(CoreError::validation(format!(
+                        "media bin {} has a parent cycle",
+                        bin.id
+                    )));
+                }
+                cursor = parent.parent_id.as_ref();
+            }
+            for asset_id in &bin.asset_ids {
+                if !self.assets.contains_key(asset_id) {
+                    return Err(CoreError::validation(format!(
+                        "media bin {} references unknown asset {asset_id}",
+                        bin.id
+                    )));
+                }
+                if !seen_assets.insert(asset_id.clone()) {
+                    return Err(CoreError::validation(format!(
+                        "asset {asset_id} appears in more than one media bin"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 

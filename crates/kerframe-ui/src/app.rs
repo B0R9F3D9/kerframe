@@ -278,7 +278,7 @@ fn resolve_theme_for(
     let base = registry.get(id)?;
     let mut tokens = base.clone();
     tokens.ui_scale = ui_scale;
-    if let Err(error) = overrides.apply(&mut tokens) {
+    if let Err(error) = crate::theme::apply_theme_overrides(overrides, &mut tokens) {
         tracing::warn!(theme=id,%error,"invalid theme override; loading selected theme without overrides");
         let mut tokens = base.clone();
         tokens.ui_scale = ui_scale;
@@ -410,7 +410,7 @@ impl App {
     /// Boots state from `settings.json`, user themes and a blank project canvas.
     #[must_use]
     pub fn boot() -> Self {
-        let settings = Settings::load_or_default();
+        let settings = crate::settings::load_or_default();
         let mut registry = ThemeRegistry::builtin();
         if let Some(dir) = crate::theme::user_themes_dir() {
             registry.load_user_dir(&dir);
@@ -2498,7 +2498,7 @@ fn run_application(
 }
 
 fn load_boot_assets() -> (Settings, ThemeRegistry) {
-    let settings = Settings::load_or_default();
+    let settings = crate::settings::load_or_default();
     let mut registry = ThemeRegistry::builtin();
     if let Some(dir) = crate::theme::user_themes_dir() {
         registry.load_user_dir(&dir);

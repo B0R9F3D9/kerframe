@@ -83,3 +83,7 @@ define_id!(
     /// Link-group identifier shared by synchronized audio/video clips.
     LinkGroupId
 );
+define_id!(
+    /// Stable opaque media-bin identifier, never reused after removal.
+    MediaBinId
+);

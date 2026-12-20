@@ -39,7 +39,7 @@ use crate::command::{
     apply_move_clips_group,
 };
 use crate::error::CoreError;
-use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, TrackId};
+use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, MediaBinId, TrackId};
 use crate::model::{Clip, Project, Track};
 
 /// Maximum number of Undo snapshots retained in history (`CORE_SCHEMA.md` 4.3).
@@ -62,6 +62,8 @@ pub struct ChangedEntities {
     pub clips: Vec<ClipId>,
     #[serde(default)]
     pub effects: Vec<EffectId>,
+    #[serde(default)]
+    pub bins: Vec<MediaBinId>,
 }
 
 /// Events published after every committed state change.
@@ -210,6 +212,7 @@ struct ActiveIds {
     tracks: BTreeSet<TrackId>,
     clips: BTreeSet<ClipId>,
     effects: BTreeSet<EffectId>,
+    bins: BTreeSet<MediaBinId>,
 }
 
 /// Single owner of `Project`, revision counter and `Undo/Redo` history.
@@ -358,6 +361,15 @@ impl ProjectEngine {
     #[must_use]
     pub fn fresh_link_group_id(&self, base: &str) -> LinkGroupId {
         fresh_id(base, |candidate| self.project.link_group_exists(candidate))
+    }
+
+    /// Returns a project- and history-unique media bin identifier derived from `base`.
+    #[must_use]
+    pub fn fresh_media_bin_id(&self, base: &str) -> MediaBinId {
+        fresh_id(base, |candidate| {
+            self.project.bins.iter().any(|bin| &bin.id == candidate)
+                || self.retired.bins.contains(candidate)
+        })
     }
 
     pub fn snapshot(&self) -> Arc<ProjectSnapshot> {
@@ -906,12 +918,21 @@ fn merge_changed_entities(existing: &ChangedEntities, next: &ChangedEntities) ->
             .into_iter()
             .collect()
     };
+    let union_bin = |left: &[MediaBinId], right: &[MediaBinId]| {
+        left.iter()
+            .chain(right.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
     ChangedEntities {
         work_area_changed: existing.work_area_changed || next.work_area_changed,
         assets: union(&existing.assets, &next.assets),
         tracks: union_track(&existing.tracks, &next.tracks),
         clips: union_clip(&existing.clips, &next.clips),
         effects: union_effect(&existing.effects, &next.effects),
+        bins: union_bin(&existing.bins, &next.bins),
     }
 }
 
@@ -962,6 +983,7 @@ fn execute_commands(
 fn collect_active_ids(project: &Project) -> ActiveIds {
     let mut ids = ActiveIds {
         assets: project.assets.keys().cloned().collect(),
+        bins: project.bins.iter().map(|bin| bin.id.clone()).collect(),
         ..ActiveIds::default()
     };
     for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
@@ -1017,6 +1039,14 @@ fn ensure_no_retired_ids_introduced(
             });
         }
     }
+    for id in new.bins.difference(&old.bins) {
+        if retired.bins.contains(id) {
+            return Err(CoreError::DuplicateId {
+                kind: "media_bin",
+                id: id.to_string(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1035,6 +1065,7 @@ fn update_retired(retired: &mut RetiredIds, before: &Project, after: &Project) {
     retired
         .effects
         .extend(old.effects.difference(&new.effects).cloned());
+    retired.bins.extend(old.bins.difference(&new.bins).cloned());
     unretire_active(retired, after);
 }
 
@@ -1054,18 +1085,53 @@ fn unretire_active(retired: &mut RetiredIds, project: &Project) {
     for id in &active.effects {
         retired.effects.remove(id);
     }
+    for id in &active.bins {
+        retired.bins.remove(id);
+    }
 }
 
 fn diff_entities(before: &Project, after: &Project) -> ChangedEntities {
-    let assets = diff_assets(before, after);
+    let mut assets = diff_assets(before, after);
+    for asset_id in before.assets.keys().chain(after.assets.keys()) {
+        let before_bin = before
+            .bins
+            .iter()
+            .find(|bin| bin.asset_ids.contains(asset_id))
+            .map(|bin| &bin.id);
+        let after_bin = after
+            .bins
+            .iter()
+            .find(|bin| bin.asset_ids.contains(asset_id))
+            .map(|bin| &bin.id);
+        if before_bin != after_bin && !assets.contains(asset_id) {
+            assets.push(asset_id.clone());
+        }
+    }
+    assets.sort();
+    assets.dedup();
     let (tracks, clips) = diff_tracks_and_clips(before, after);
     let effects = diff_effects(before, after);
+    let mut bins = Vec::new();
+    for bin_id in before
+        .bins
+        .iter()
+        .map(|bin| &bin.id)
+        .chain(after.bins.iter().map(|bin| &bin.id))
+    {
+        let old = before.bins.iter().find(|bin| &bin.id == bin_id);
+        let new = after.bins.iter().find(|bin| &bin.id == bin_id);
+        if old != new && !bins.contains(bin_id) {
+            bins.push(bin_id.clone());
+        }
+    }
+    bins.sort();
     ChangedEntities {
         work_area_changed: before.timeline.work_area != after.timeline.work_area,
         assets,
         tracks,
         clips,
         effects,
+        bins,
     }
 }
 

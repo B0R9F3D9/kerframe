@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::tokens::{ThemeError, ThemeOverrides, ThemeTokens};
+use super::tokens::{ThemeError, ThemeOverrides, ThemeTokens, apply_theme_overrides};
 
 const BUILTIN_THEMES: &[(&str, &str)] = &[
     (
@@ -103,7 +103,7 @@ impl ThemeRegistry {
             .or_else(|| self.themes.get(DEFAULT_THEME_ID))
             .ok_or_else(|| ThemeError::InvalidField("missing default theme".to_owned()))?;
         let mut resolved = base.clone();
-        overrides.apply(&mut resolved)?;
+        apply_theme_overrides(overrides, &mut resolved)?;
         Ok(resolved)
     }
 }

@@ -55,6 +55,9 @@ pub(super) fn apply_remove_asset(
         }
     }
     project.assets.remove(asset_id);
+    for bin in &mut project.bins {
+        bin.asset_ids.retain(|id| id != asset_id);
+    }
     Ok(())
 }
 

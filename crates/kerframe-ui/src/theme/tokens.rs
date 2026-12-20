@@ -475,20 +475,17 @@ impl ThemeTokens {
     }
 }
 
-/// Partial token overrides stored in `settings.json` as `section.field` strings.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ThemeOverrides {
-    #[serde(flatten)]
-    pub values: std::collections::BTreeMap<String, String>,
-}
+pub use kerframe_core::ThemeOverrides;
 
-impl ThemeOverrides {
-    pub fn apply(&self, tokens: &mut ThemeTokens) -> Result<(), ThemeError> {
-        for (key, value) in &self.values {
-            apply_override(tokens, key, value)?;
-        }
-        tokens.validate()
+/// Applies `settings.json` token overrides to resolved theme tokens.
+pub fn apply_theme_overrides(
+    overrides: &ThemeOverrides,
+    tokens: &mut ThemeTokens,
+) -> Result<(), ThemeError> {
+    for (key, value) in &overrides.values {
+        apply_override(tokens, key, value)?;
     }
+    tokens.validate()
 }
 
 fn set_color(target: &mut HexColor, value: &str) -> Result<(), ThemeError> {

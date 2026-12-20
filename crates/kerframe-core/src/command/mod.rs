@@ -11,7 +11,7 @@ use crate::audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking};
 use crate::effects::{Effect, EffectParam};
 use crate::error::CoreError;
 use crate::geometry::{BlendMode, Crop, LayerParam, Rgba, Vec2};
-use crate::ids::{AssetId, ClipId, EffectId, TrackId};
+use crate::ids::{AssetId, ClipId, EffectId, MediaBinId, TrackId};
 use crate::model::{
     Asset, AssetMetadata, AudioChannelMode, AudioCrossfade, CanvasSettings, Clip, ProjectMetadata,
     TextClipData, TimeRemap,
@@ -19,6 +19,7 @@ use crate::model::{
 use crate::time::TimeUs;
 
 mod asset_track;
+mod bins;
 mod clip;
 mod keyframe;
 mod property;
@@ -389,6 +390,24 @@ pub enum EditCommand {
         track_id: TrackId,
         clips: Vec<Clip>,
     },
+    CreateBin {
+        bin_id: MediaBinId,
+        name: String,
+        #[serde(default)]
+        parent_id: Option<MediaBinId>,
+    },
+    RenameBin {
+        bin_id: MediaBinId,
+        name: String,
+    },
+    RemoveBin {
+        bin_id: MediaBinId,
+    },
+    MoveAssetToBin {
+        asset_id: AssetId,
+        #[serde(default)]
+        bin_id: Option<MediaBinId>,
+    },
 }
 
 /// Identifiers removed by committed transactions; later forward transactions may not reuse them.
@@ -398,6 +417,7 @@ pub(crate) struct RetiredIds {
     pub(crate) tracks: BTreeSet<TrackId>,
     pub(crate) clips: BTreeSet<ClipId>,
     pub(crate) effects: BTreeSet<EffectId>,
+    pub(crate) bins: BTreeSet<MediaBinId>,
 }
 
 impl RetiredIds {
@@ -498,6 +518,16 @@ pub(crate) fn apply_command(
         } => keyframe::apply_remove_keyframe(project, clip_id, property, *time_us),
         EditCommand::ImportSubtitles { track_id, clips } => {
             clip::apply_import_subtitles(project, track_id, clips)
+        }
+        EditCommand::CreateBin {
+            bin_id,
+            name,
+            parent_id,
+        } => bins::apply_create_bin(project, bin_id, name, parent_id.as_ref()),
+        EditCommand::RenameBin { bin_id, name } => bins::apply_rename_bin(project, bin_id, name),
+        EditCommand::RemoveBin { bin_id } => bins::apply_remove_bin(project, bin_id),
+        EditCommand::MoveAssetToBin { asset_id, bin_id } => {
+            bins::apply_move_asset_to_bin(project, asset_id, bin_id.as_ref())
         }
     }
 }

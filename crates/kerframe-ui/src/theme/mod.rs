@@ -8,5 +8,5 @@ pub use iced_adapter::{iced_palette, iced_theme};
 pub use registry::{DEFAULT_THEME_ID, ThemeRegistry, config_dir, load_theme_file, user_themes_dir};
 pub use tokens::{
     Appearance, HexColor, MetricTokens, NEUTRAL_VIEWPORT, NleTokens, SUPPORTED_SCHEMA_VERSION,
-    ThemeError, ThemeOverrides, ThemeTokens, UiTokens, fallback_shadcn_zinc,
+    ThemeError, ThemeOverrides, ThemeTokens, UiTokens, apply_theme_overrides, fallback_shadcn_zinc,
 };
