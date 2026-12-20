@@ -6,7 +6,7 @@ use kerframe_core::ClipId;
 use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, AudioChannelMode, AudioEffect, AudioTimeStretch,
     Crop, EditCommand, Effect, Keyframe, LayerParam, LayerParams, Project, ProjectEngine,
-    PropertyChange, TimeUs, Transform, TrimEdge,
+    PropertyChange, TimeUs, TrackKind, Transform, TrimEdge,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,10 +25,23 @@ pub(super) struct ClipAttributes {
     audio_micro_fade_us: TimeUs,
     audio_time_stretch: AudioTimeStretch,
     audio_effects: Vec<AudioEffect>,
+    source_has_visual: bool,
+    source_has_audio: bool,
 }
 
 impl ClipAttributes {
-    pub fn from_clip(clip: &kerframe_core::Clip) -> Self {
+    pub fn from_clip(clip: &kerframe_core::Clip, track_kind: TrackKind, project: &Project) -> Self {
+        let source_has_visual = track_kind != TrackKind::Audio;
+        let source_has_audio = match track_kind {
+            TrackKind::Audio => true,
+            TrackKind::Video | TrackKind::OverlayText => match clip.asset_id() {
+                Some(asset_id) => project.assets.get(asset_id).is_some_and(|asset| {
+                    asset.metadata.has_audio_stream(clip.audio.stream_index)
+                        || !asset.metadata.audio_streams.is_empty()
+                }),
+                None => clip.is_compound(),
+            },
+        };
         Self {
             transform: clip.transform.clone(),
             crop: clip.crop,
@@ -44,6 +57,8 @@ impl ClipAttributes {
             audio_micro_fade_us: clip.audio.micro_fade_us,
             audio_time_stretch: clip.audio.time_stretch,
             audio_effects: clip.audio.effects.clone(),
+            source_has_visual,
+            source_has_audio,
         }
     }
 }
@@ -164,161 +179,179 @@ pub(super) fn paste_attribute_commands(
     engine: &ProjectEngine,
     clip_id: &ClipId,
     target: &kerframe_core::Clip,
+    target_track_kind: TrackKind,
 ) -> Vec<EditCommand> {
     let mut commands = Vec::new();
-    let property = AnimatedProperty::TransformPosition;
-    replace_vec2(
-        &mut commands,
-        clip_id,
-        property,
-        &target.transform.position,
-        &attributes.transform.position,
-        target.duration,
-        |value| PropertyChange::TransformPosition {
-            clip_id: clip_id.clone(),
-            value,
-        },
-    );
-    replace_f32(
-        &mut commands,
-        clip_id,
-        AnimatedProperty::TransformScale,
-        &target.transform.scale,
-        &attributes.transform.scale,
-        target.duration,
-        |value| PropertyChange::TransformScale {
-            clip_id: clip_id.clone(),
-            value,
-        },
-    );
-    replace_f32(
-        &mut commands,
-        clip_id,
-        AnimatedProperty::TransformRotation,
-        &target.transform.rotation,
-        &attributes.transform.rotation,
-        target.duration,
-        |value| PropertyChange::TransformRotation {
-            clip_id: clip_id.clone(),
-            value,
-        },
-    );
-    replace_f32(
-        &mut commands,
-        clip_id,
-        AnimatedProperty::Opacity,
-        &target.transform.opacity,
-        &attributes.transform.opacity,
-        target.duration,
-        |value| PropertyChange::Opacity {
-            clip_id: clip_id.clone(),
-            value,
-        },
-    );
-    if target.transform.anchor != attributes.transform.anchor {
-        commands.push(EditCommand::SetProperty {
-            change: PropertyChange::TransformAnchor {
+    let target_has_visual = attributes.source_has_visual && target_track_kind != TrackKind::Audio;
+    if target_has_visual {
+        let property = AnimatedProperty::TransformPosition;
+        replace_vec2(
+            &mut commands,
+            clip_id,
+            property,
+            &target.transform.position,
+            &attributes.transform.position,
+            target.duration,
+            |value| PropertyChange::TransformPosition {
                 clip_id: clip_id.clone(),
-                value: attributes.transform.anchor,
+                value,
             },
-        });
-    }
-    if target.transform.blend_mode != attributes.transform.blend_mode {
-        commands.push(EditCommand::SetProperty {
-            change: PropertyChange::BlendMode {
+        );
+        replace_f32(
+            &mut commands,
+            clip_id,
+            AnimatedProperty::TransformScale,
+            &target.transform.scale,
+            &attributes.transform.scale,
+            target.duration,
+            |value| PropertyChange::TransformScale {
                 clip_id: clip_id.clone(),
-                value: attributes.transform.blend_mode,
+                value,
             },
-        });
-    }
-    if target.crop != attributes.crop {
-        commands.push(EditCommand::SetProperty {
-            change: PropertyChange::Crop {
+        );
+        replace_f32(
+            &mut commands,
+            clip_id,
+            AnimatedProperty::TransformRotation,
+            &target.transform.rotation,
+            &attributes.transform.rotation,
+            target.duration,
+            |value| PropertyChange::TransformRotation {
                 clip_id: clip_id.clone(),
-                value: attributes.crop,
+                value,
             },
-        });
-    }
-    replace_f32(
-        &mut commands,
-        clip_id,
-        AnimatedProperty::LayerParam {
-            param: LayerParam::CornerRadius,
-        },
-        &target.layer_params.corner_radius,
-        &attributes.layer_params.corner_radius,
-        target.duration,
-        |value| PropertyChange::LayerParam {
-            clip_id: clip_id.clone(),
-            param: LayerParam::CornerRadius,
-            value,
-        },
-    );
-    replace_f32(
-        &mut commands,
-        clip_id,
-        AnimatedProperty::LayerParam {
-            param: LayerParam::BorderWidth,
-        },
-        &target.layer_params.border_width,
-        &attributes.layer_params.border_width,
-        target.duration,
-        |value| PropertyChange::LayerParam {
-            clip_id: clip_id.clone(),
-            param: LayerParam::BorderWidth,
-            value,
-        },
-    );
-    if target.layer_params.border_color != attributes.layer_params.border_color {
-        commands.push(EditCommand::SetProperty {
-            change: PropertyChange::LayerBorderColor {
+        );
+        replace_f32(
+            &mut commands,
+            clip_id,
+            AnimatedProperty::Opacity,
+            &target.transform.opacity,
+            &attributes.transform.opacity,
+            target.duration,
+            |value| PropertyChange::Opacity {
                 clip_id: clip_id.clone(),
-                value: attributes.layer_params.border_color,
+                value,
             },
-        });
-    }
-    if target.video_fade_in_us != attributes.video_fade_in_us {
-        commands.push(EditCommand::SetProperty {
-            change: PropertyChange::VideoFade {
-                clip_id: clip_id.clone(),
-                edge: TrimEdge::Start,
-                duration_us: attributes.video_fade_in_us,
-            },
-        });
-    }
-    if target.video_fade_out_us != attributes.video_fade_out_us {
-        commands.push(EditCommand::SetProperty {
-            change: PropertyChange::VideoFade {
-                clip_id: clip_id.clone(),
-                edge: TrimEdge::End,
-                duration_us: attributes.video_fade_out_us,
-            },
-        });
-    }
-    if !effects_equivalent(&target.effects, &attributes.effects) {
-        for effect in &target.effects {
-            commands.push(EditCommand::RemoveEffect {
-                clip_id: clip_id.clone(),
-                effect_id: effect.id.clone(),
+        );
+        if target.transform.anchor != attributes.transform.anchor {
+            commands.push(EditCommand::SetProperty {
+                change: PropertyChange::TransformAnchor {
+                    clip_id: clip_id.clone(),
+                    value: attributes.transform.anchor,
+                },
             });
         }
-        for (index, effect) in attributes.effects.iter().enumerate() {
-            let base = format!("{}__{}__{}", clip_id.as_str(), effect.id.as_str(), index);
-            let mut pasted = effect.clone();
-            pasted.id = engine.fresh_effect_id(&base);
-            commands.push(EditCommand::AddEffect {
-                clip_id: clip_id.clone(),
-                effect: pasted,
-                index: None,
+        if target.transform.blend_mode != attributes.transform.blend_mode {
+            commands.push(EditCommand::SetProperty {
+                change: PropertyChange::BlendMode {
+                    clip_id: clip_id.clone(),
+                    value: attributes.transform.blend_mode,
+                },
             });
         }
+        if target.crop != attributes.crop {
+            commands.push(EditCommand::SetProperty {
+                change: PropertyChange::Crop {
+                    clip_id: clip_id.clone(),
+                    value: attributes.crop,
+                },
+            });
+        }
+        replace_f32(
+            &mut commands,
+            clip_id,
+            AnimatedProperty::LayerParam {
+                param: LayerParam::CornerRadius,
+            },
+            &target.layer_params.corner_radius,
+            &attributes.layer_params.corner_radius,
+            target.duration,
+            |value| PropertyChange::LayerParam {
+                clip_id: clip_id.clone(),
+                param: LayerParam::CornerRadius,
+                value,
+            },
+        );
+        replace_f32(
+            &mut commands,
+            clip_id,
+            AnimatedProperty::LayerParam {
+                param: LayerParam::BorderWidth,
+            },
+            &target.layer_params.border_width,
+            &attributes.layer_params.border_width,
+            target.duration,
+            |value| PropertyChange::LayerParam {
+                clip_id: clip_id.clone(),
+                param: LayerParam::BorderWidth,
+                value,
+            },
+        );
+        if target.layer_params.border_color != attributes.layer_params.border_color {
+            commands.push(EditCommand::SetProperty {
+                change: PropertyChange::LayerBorderColor {
+                    clip_id: clip_id.clone(),
+                    value: attributes.layer_params.border_color,
+                },
+            });
+        }
+        if target.video_fade_in_us != attributes.video_fade_in_us {
+            commands.push(EditCommand::SetProperty {
+                change: PropertyChange::VideoFade {
+                    clip_id: clip_id.clone(),
+                    edge: TrimEdge::Start,
+                    duration_us: attributes.video_fade_in_us,
+                },
+            });
+        }
+        if target.video_fade_out_us != attributes.video_fade_out_us {
+            commands.push(EditCommand::SetProperty {
+                change: PropertyChange::VideoFade {
+                    clip_id: clip_id.clone(),
+                    edge: TrimEdge::End,
+                    duration_us: attributes.video_fade_out_us,
+                },
+            });
+        }
+        if !effects_equivalent(&target.effects, &attributes.effects) {
+            for effect in &target.effects {
+                commands.push(EditCommand::RemoveEffect {
+                    clip_id: clip_id.clone(),
+                    effect_id: effect.id.clone(),
+                });
+            }
+            for (index, effect) in attributes.effects.iter().enumerate() {
+                let base = format!("{}__{}__{}", clip_id.as_str(), effect.id.as_str(), index);
+                let mut pasted = effect.trimmed_to_duration(target.duration);
+                pasted.id = engine.fresh_effect_id(&base);
+                commands.push(EditCommand::AddEffect {
+                    clip_id: clip_id.clone(),
+                    effect: pasted,
+                    index: None,
+                });
+            }
+        }
     }
-    let target_has_audio = target.asset_id().is_some_and(|asset_id| {
-        project
-            .assets
-            .get(asset_id)
-            .is_some_and(|asset| asset.metadata.has_audio_stream(target.audio.stream_index))
-    });
+    if !attributes.source_has_audio {
+        return commands;
+    }
+    let (target_has_audio, target_has_audio_stream) = if target_track_kind == TrackKind::Audio {
+        match &target.content {
+            kerframe_core::ClipContent::Media { asset_id } => {
+                let has_stream = project.assets.get(asset_id).is_some_and(|asset| {
+                    asset.metadata.has_audio_stream(target.audio.stream_index)
+                });
+                (has_stream, has_stream)
+            }
+            kerframe_core::ClipContent::Compound { .. } => (true, false),
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+    if !target_has_audio {
+        return commands;
+    }
     replace_f32(
         &mut commands,
         clip_id,
@@ -350,7 +383,7 @@ pub(super) fn paste_attribute_commands(
             },
         });
     }
-    if target_has_audio && target.audio.channel_mode != attributes.audio_channel_mode {
+    if target_has_audio_stream && target.audio.channel_mode != attributes.audio_channel_mode {
         commands.push(EditCommand::SetProperty {
             change: PropertyChange::AudioChannelMode {
                 clip_id: clip_id.clone(),
@@ -367,12 +400,23 @@ pub(super) fn paste_attribute_commands(
         });
     }
     if target.audio.time_stretch != attributes.audio_time_stretch {
-        commands.push(EditCommand::SetProperty {
-            change: PropertyChange::AudioTimeStretch {
-                clip_id: clip_id.clone(),
-                value: attributes.audio_time_stretch,
-            },
-        });
+        let target_pitch_compatible = matches!(
+            &target.time_remap,
+            kerframe_core::TimeRemap::Constant {
+                speed,
+                reverse: false,
+            } if (0.125..=8.0).contains(speed)
+        );
+        if attributes.audio_time_stretch != AudioTimeStretch::PitchPreserved
+            || target_pitch_compatible
+        {
+            commands.push(EditCommand::SetProperty {
+                change: PropertyChange::AudioTimeStretch {
+                    clip_id: clip_id.clone(),
+                    value: attributes.audio_time_stretch,
+                },
+            });
+        }
     }
     if target.audio.effects != attributes.audio_effects {
         commands.push(EditCommand::SetProperty {

@@ -265,31 +265,12 @@ fn clip_is_time_dependent(project: &Project, clip: &Clip) -> bool {
     }
 }
 
-fn clamp_mask_size(value: crate::geometry::Vec2) -> crate::geometry::Vec2 {
-    let clamp_axis = |axis: f32| {
-        if axis.is_finite() && axis > 0.0 {
-            axis.min(1.0)
-        } else {
-            f32::EPSILON
-        }
-    };
-    crate::geometry::Vec2::new(clamp_axis(value.x), clamp_axis(value.y))
-}
-
 fn trim_mask_animations_start(mask: &mut Mask, delta_us: TimeUs) {
-    mask.center = trim_animated_start_with(&mask.center, delta_us, |value| value);
-    mask.size = trim_animated_start_with(&mask.size, delta_us, clamp_mask_size);
-    mask.rotation_deg = trim_animated_start_with(&mask.rotation_deg, delta_us, |value| value);
-    mask.feather = trim_animated_start_with(&mask.feather, delta_us, |value| value.clamp(0.0, 1.0));
+    mask.trim_animations_start(delta_us);
 }
 
 fn trim_mask_animations_end(mask: &mut Mask, new_duration_us: TimeUs) {
-    mask.center = trim_animated_end_with(&mask.center, new_duration_us, |value| value);
-    mask.size = trim_animated_end_with(&mask.size, new_duration_us, clamp_mask_size);
-    mask.rotation_deg = trim_animated_end_with(&mask.rotation_deg, new_duration_us, |value| value);
-    mask.feather = trim_animated_end_with(&mask.feather, new_duration_us, |value| {
-        value.clamp(0.0, 1.0)
-    });
+    mask.trim_animations_end(new_duration_us);
 }
 
 fn trim_effect_animations_start(effect: &mut Effect, delta_us: TimeUs) {
@@ -306,16 +287,7 @@ fn trim_effect_animations_start(effect: &mut Effect, delta_us: TimeUs) {
 }
 
 fn trim_effect_animations_end(effect: &mut Effect, new_duration_us: TimeUs) {
-    effect.kind.map_f32_params(&mut |animated| {
-        *animated = trim_animated_end_with(animated, new_duration_us, |value| value);
-    });
-    effect.kind.map_color_params(&mut |animated| {
-        *animated = trim_animated_end_with(animated, new_duration_us, |value| value);
-    });
-    effect.kind.clamp_animated_params();
-    if let Some(mask) = &mut effect.mask {
-        trim_mask_animations_end(mask, new_duration_us);
-    }
+    *effect = effect.trimmed_to_duration(new_duration_us);
 }
 
 fn trim_clip_animations_start(clip: &mut Clip, delta_us: TimeUs) {

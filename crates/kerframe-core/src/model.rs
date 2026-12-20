@@ -1337,6 +1337,46 @@ impl Mask {
         })?;
         Ok(())
     }
+
+    pub(crate) fn trim_animations_start(&mut self, delta_us: TimeUs) {
+        use crate::animation::trim_animated_start_with;
+        fn clamp_size(value: Vec2) -> Vec2 {
+            let clamp_axis = |axis: f32| {
+                if axis.is_finite() && axis > 0.0 {
+                    axis.min(1.0)
+                } else {
+                    f32::EPSILON
+                }
+            };
+            Vec2::new(clamp_axis(value.x), clamp_axis(value.y))
+        }
+        self.center = trim_animated_start_with(&self.center, delta_us, |value| value);
+        self.size = trim_animated_start_with(&self.size, delta_us, clamp_size);
+        self.rotation_deg = trim_animated_start_with(&self.rotation_deg, delta_us, |value| value);
+        self.feather =
+            trim_animated_start_with(&self.feather, delta_us, |value| value.clamp(0.0, 1.0));
+    }
+
+    pub(crate) fn trim_animations_end(&mut self, new_duration_us: TimeUs) {
+        use crate::animation::trim_animated_end_with;
+        fn clamp_size(value: Vec2) -> Vec2 {
+            let clamp_axis = |axis: f32| {
+                if axis.is_finite() && axis > 0.0 {
+                    axis.min(1.0)
+                } else {
+                    f32::EPSILON
+                }
+            };
+            Vec2::new(clamp_axis(value.x), clamp_axis(value.y))
+        }
+        self.center = trim_animated_end_with(&self.center, new_duration_us, |value| value);
+        self.size = trim_animated_end_with(&self.size, new_duration_us, clamp_size);
+        self.rotation_deg =
+            trim_animated_end_with(&self.rotation_deg, new_duration_us, |value| value);
+        self.feather = trim_animated_end_with(&self.feather, new_duration_us, |value| {
+            value.clamp(0.0, 1.0)
+        });
+    }
 }
 
 /// A timeline clip with tagged content, time remapping and optional mask.

@@ -539,6 +539,26 @@ fn default_true() -> bool {
 }
 
 impl Effect {
+    /// Returns a copy adapted to `new_duration_us` using the same trim-end rules as
+    /// `TrimClip`: keyframes after the cut are dropped, an interpolated boundary key is added
+    /// when the cut falls inside a segment, values are clamped and effect masks are trimmed.
+    #[must_use]
+    pub fn trimmed_to_duration(&self, new_duration_us: TimeUs) -> Self {
+        use crate::animation::trim_animated_end_with;
+        let mut effect = self.clone();
+        effect.kind.map_f32_params(&mut |animated| {
+            *animated = trim_animated_end_with(animated, new_duration_us, |value| value);
+        });
+        effect.kind.map_color_params(&mut |animated| {
+            *animated = trim_animated_end_with(animated, new_duration_us, |value| value);
+        });
+        effect.kind.clamp_animated_params();
+        if let Some(mask) = &mut effect.mask {
+            mask.trim_animations_end(new_duration_us);
+        }
+        effect
+    }
+
     pub fn new(id: EffectId, kind: EffectKind) -> Self {
         Self {
             id,
