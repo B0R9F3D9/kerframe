@@ -385,6 +385,7 @@ fn cancelled(generation: &AtomicU64, n: u64) -> bool {
     generation.load(std::sync::atomic::Ordering::Relaxed) != n
 }
 
+#[cfg(target_os = "linux")]
 fn decode_mount_field(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -412,6 +413,7 @@ fn decode_mount_field(field: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+#[cfg(target_os = "linux")]
 fn is_network_fs(fstype: &str) -> bool {
     matches!(
         fstype,

@@ -634,6 +634,7 @@ fn build_preview_renderer(
     project_dir: Option<PathBuf>,
     transport: Arc<Transport>,
 ) -> Result<Arc<dyn PreviewBackend>, String> {
+    let started = Instant::now();
     let clock: Arc<dyn MasterClock> = transport;
     let config = PreviewRendererConfig {
         clock: Some(clock),
@@ -641,6 +642,10 @@ fn build_preview_renderer(
     };
     let renderer = PreviewRenderer::spawn_gpu(gpu, project_dir, config)
         .map_err(|error| format!("Preview renderer failed: {error}"))?;
+    tracing::info!(
+        elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
+        "preview initialization finished"
+    );
     Ok(Arc::new(renderer))
 }
 
@@ -1039,7 +1044,6 @@ impl App {
         let slot = Arc::clone(&self.preview_slot);
         let transport = Arc::clone(&self.transport);
         let project_dir = self.project_dir.clone();
-        let started = self.startup_started;
         let gpu_slot = Arc::clone(&self.gpu_slot);
         Task::perform(
             async move {
@@ -1052,12 +1056,6 @@ impl App {
                     Err(error) => Err(format!("Preview GPU unavailable: {error}")),
                 };
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
-                if let Some(started) = started {
-                    tracing::info!(
-                        elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
-                        "preview initialization finished"
-                    );
-                }
             },
             |()| Message::PreviewInitialized,
         )
