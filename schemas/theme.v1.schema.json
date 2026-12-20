@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kerframe.dev/schemas/theme.v1.schema.json",
+  "title": "Kerframe theme v1",
+  "description": "Minimal semantic theme contract: required core UI palette, optional metrics and NLE tokens derived from the core when omitted. Colors accept #RGB, #RGBA, #RRGGBB or #RRGGBBAA.",
+  "type": "object",
+  "required": ["schema_version", "id", "name", "appearance", "ui"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "name": { "type": "string", "minLength": 1 },
+    "appearance": { "enum": ["dark", "light"] },
+    "ui": {
+      "type": "object",
+      "required": [
+        "bg_base",
+        "bg_panel",
+        "bg_surface",
+        "bg_hover",
+        "border_subtle",
+        "border_strong",
+        "text_primary",
+        "text_secondary",
+        "text_muted",
+        "accent",
+        "accent_foreground",
+        "danger",
+        "warning",
+        "success"
+      ],
+      "properties": {
+        "bg_base": { "$ref": "#/$defs/color" },
+        "bg_panel": { "$ref": "#/$defs/color" },
+        "bg_surface": { "$ref": "#/$defs/color" },
+        "bg_hover": { "$ref": "#/$defs/color" },
+        "border_subtle": { "$ref": "#/$defs/color" },
+        "border_strong": { "$ref": "#/$defs/color" },
+        "text_primary": { "$ref": "#/$defs/color" },
+        "text_secondary": { "$ref": "#/$defs/color" },
+        "text_muted": { "$ref": "#/$defs/color" },
+        "accent": { "$ref": "#/$defs/color" },
+        "accent_foreground": { "$ref": "#/$defs/color" },
+        "danger": { "$ref": "#/$defs/color" },
+        "warning": { "$ref": "#/$defs/color" },
+        "success": { "$ref": "#/$defs/color" },
+        "context_menu_bg": {
+          "$ref": "#/$defs/color",
+          "description": "Optional; defaults to ui.bg_surface."
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "description": "Optional metric overrides; ui_scale belongs to settings.json appearance.ui_scale, not themes.",
+      "properties": {
+        "radius_sm": { "type": "number", "minimum": 0, "maximum": 32 },
+        "radius_md": { "type": "number", "minimum": 0, "maximum": 32 },
+        "border_width": { "type": "number", "minimum": 0.5, "maximum": 8 },
+        "panel_gap": { "type": "number", "minimum": 0, "maximum": 32 }
+      },
+      "additionalProperties": false
+    },
+    "nle": {
+      "type": "object",
+      "description": "Optional video-editor tokens. Defaults use the resolved UI palette and NLE colors.",
+      "properties": {
+        "viewport_bg": { "$ref": "#/$defs/color" },
+        "playhead": { "$ref": "#/$defs/color" },
+        "selection_ring": { "$ref": "#/$defs/color" },
+        "snap_guide": { "$ref": "#/$defs/color" },
+        "ruler_text": { "$ref": "#/$defs/color" },
+        "ruler_tick": { "$ref": "#/$defs/color" },
+        "clip_video_bg": { "$ref": "#/$defs/color" },
+        "clip_video_border": { "$ref": "#/$defs/color" },
+        "clip_audio_bg": { "$ref": "#/$defs/color" },
+        "clip_audio_border": { "$ref": "#/$defs/color" },
+        "clip_text_bg": { "$ref": "#/$defs/color" },
+        "clip_text_border": { "$ref": "#/$defs/color" },
+        "waveform_fill": { "$ref": "#/$defs/color" },
+        "keyframe_diamond": { "$ref": "#/$defs/color" },
+        "work_area_fill": { "$ref": "#/$defs/color" },
+        "clip_volume_line": { "$ref": "#/$defs/color" },
+        "meter_green": { "$ref": "#/$defs/color" },
+        "meter_yellow": { "$ref": "#/$defs/color" },
+        "meter_red": { "$ref": "#/$defs/color" },
+        "badge_bg": { "$ref": "#/$defs/color" },
+        "safe_zone_guide": { "$ref": "#/$defs/color" },
+        "track_color_blue": { "$ref": "#/$defs/color" },
+        "track_color_teal": { "$ref": "#/$defs/color" },
+        "track_color_green": { "$ref": "#/$defs/color" },
+        "track_color_yellow": { "$ref": "#/$defs/color" },
+        "track_color_orange": { "$ref": "#/$defs/color" },
+        "track_color_red": { "$ref": "#/$defs/color" },
+        "track_color_purple": { "$ref": "#/$defs/color" },
+        "track_color_gray": { "$ref": "#/$defs/color" },
+        "meter_clip": { "$ref": "#/$defs/color" },
+        "agent_highlight": { "$ref": "#/$defs/color" }
+      }
+    }
+  },
+  "$defs": {
+    "color": {
+      "type": "string",
+      "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+    }
+  }
+}

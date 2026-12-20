@@ -72,6 +72,7 @@ use crate::color::linear_premultiplied;
 /// Transient placement of a clip for the preview compositor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreviewOverride {
+    pub trim: Option<(kerframe_core::TrimEdge, TimeUs)>,
     pub clip_id: ClipId,
     /// Original start in the immutable snapshot, for binary lookup while dragging.
     pub source_start: TimeUs,
@@ -80,6 +81,28 @@ pub struct PreviewOverride {
 }
 
 impl PreviewOverride {
+    /// Rounded frame timestamp sampled for a transient trim preview.
+    ///
+    /// The preview renderer quantizes `playhead_us` to `frame_to_us_round`, so the returned
+    /// timestamp is already on that grid: the first frame at or after a start boundary and the
+    /// last frame strictly before an end boundary.
+    pub fn boundary_frame(&self, fps: kerframe_core::Rational) -> Option<TimeUs> {
+        self.trim.map(|(edge, t)| {
+            if edge == kerframe_core::TrimEdge::End {
+                let frame = fps.us_to_rounded_frame_floor(t.saturating_sub(1).max(0));
+                fps.frame_to_us_round(frame).max(0)
+            } else {
+                let t = t.max(0);
+                let frame = fps.us_to_rounded_frame_floor(t);
+                let boundary = fps.frame_to_us_round(frame);
+                if boundary >= t {
+                    boundary
+                } else {
+                    fps.frame_to_us_round(frame.saturating_add(1))
+                }
+            }
+        })
+    }
     fn resolve<'a>(&self, project: &'a Project) -> Option<(&'a Clip, TrackKind, TrackKind)> {
         if self.timeline_start < 0 {
             return None;
@@ -489,6 +512,10 @@ pub fn prepare_scene_with_override(
     max_texture_dimension_2d: u32,
     preview_override: Option<&PreviewOverride>,
 ) -> PreparedScene {
+    let trimmed = preview_override.and_then(|p| {
+        let (edge, t) = p.trim?;
+        project.preview_trim(&p.clip_id, edge, t).ok()
+    });
     let mut layers = Vec::new();
     let mut decode_time = Duration::ZERO;
     let logical_w = if project.canvas.width > 0 {
@@ -515,7 +542,7 @@ pub fn prepare_scene_with_override(
     });
 
     for track in &project.timeline.tracks {
-        if track.kind == TrackKind::Audio {
+        if track.hidden || track.kind == TrackKind::Audio {
             continue;
         }
         let first = track
@@ -528,7 +555,9 @@ pub fn prepare_scene_with_override(
             .map(|clip| (clip.as_ref(), clip.timeline_start));
         let inserted = moved
             .filter(|(_, placement)| placement.target_track_id == track.id)
-            .map(|(clip, placement)| (clip, placement.timeline_start));
+            .map(|(clip, placement)| {
+                (trimmed.as_deref().unwrap_or(clip), placement.timeline_start)
+            });
         let mut active_slot: u8 = 0;
         for (clip, timeline_start) in original.chain(inserted) {
             if !clip.enabled {
@@ -880,6 +909,8 @@ mod tests {
             solo: false,
             locked: false,
             hidden: false,
+            gain_db: 0.,
+            color: None,
             audio_effects: Vec::new(),
             ducking: None,
             transitions: Vec::new(),
@@ -936,6 +967,8 @@ mod tests {
             solo: false,
             locked: false,
             hidden: false,
+            gain_db: 0.,
+            color: None,
             audio_effects: Vec::new(),
             ducking: None,
             transitions: Vec::new(),
@@ -988,12 +1021,20 @@ mod tests {
         }
         project.push_track(track);
         let placement = PreviewOverride {
+            trim: None,
             clip_id: ClipId::from("a"),
             source_start: 0,
             target_track_id: TrackId::from("titles"),
             timeline_start: 2_000_000,
         };
+        Arc::make_mut(&mut project.timeline.tracks[0]).hidden = true;
         let mut provider = FailingProvider;
+        assert!(
+            prepare_scene_with_override(&project, 0, &mut provider, 640, 360, 8192, None)
+                .layers
+                .is_empty()
+        );
+        Arc::make_mut(&mut project.timeline.tracks[0]).hidden = false;
         for (time, count) in [
             (0, 0),
             (999_999, 0),
@@ -1013,6 +1054,105 @@ mod tests {
             );
             assert_eq!(frame.layers.len(), count, "at {time} us");
         }
+    }
+
+    #[test]
+    fn preview_override_trims_clip_visibility_without_mutating_project() {
+        let mut project = Project::new(kerframe_core::CanvasSettings::default());
+        let mut track = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
+        track.clips.push(Arc::new(Clip::new_text(
+            ClipId::from("c1"),
+            kerframe_core::TextClipData::plain("title"),
+            1_000_000,
+            2_000_000,
+        )));
+        project.timeline.tracks.push(Arc::new(track));
+        let mut provider = FailingProvider;
+        let trim_start = PreviewOverride {
+            trim: Some((kerframe_core::TrimEdge::Start, 2_000_000)),
+            clip_id: ClipId::from("c1"),
+            source_start: 1_000_000,
+            target_track_id: TrackId::from("t1"),
+            timeline_start: 2_000_000,
+        };
+        assert_eq!(
+            trim_start.boundary_frame(kerframe_core::Rational::new(30, 1)),
+            Some(2_000_000)
+        );
+        assert!(
+            prepare_scene_with_override(
+                &project,
+                1_500_000,
+                &mut provider,
+                64,
+                36,
+                4096,
+                Some(&trim_start),
+            )
+            .layers
+            .is_empty()
+        );
+        assert_eq!(
+            prepare_scene_with_override(
+                &project,
+                2_500_000,
+                &mut provider,
+                64,
+                36,
+                4096,
+                Some(&trim_start),
+            )
+            .layers
+            .len(),
+            1
+        );
+        let trim_end = PreviewOverride {
+            trim: Some((kerframe_core::TrimEdge::End, 2_500_000)),
+            clip_id: ClipId::from("c1"),
+            source_start: 1_000_000,
+            target_track_id: TrackId::from("t1"),
+            timeline_start: 1_000_000,
+        };
+        let fps = kerframe_core::Rational::new(30, 1);
+        let end_boundary = trim_end.boundary_frame(fps);
+        assert_eq!(end_boundary, Some(2_466_667));
+        assert_eq!(
+            fps.frame_to_us_round(fps.us_to_rounded_frame_floor(2_466_667)),
+            2_466_667,
+            "trim-end preview timestamp must be idempotent under renderer quantization"
+        );
+        assert_eq!(
+            prepare_scene_with_override(
+                &project,
+                2_466_667,
+                &mut provider,
+                64,
+                36,
+                4096,
+                Some(&trim_end),
+            )
+            .layers
+            .len(),
+            1,
+            "the last frame before the end boundary must not be black"
+        );
+        assert!(
+            prepare_scene_with_override(
+                &project,
+                2_500_000,
+                &mut provider,
+                64,
+                36,
+                4096,
+                Some(&trim_end),
+            )
+            .layers
+            .is_empty()
+        );
+        let original = project.find_clip(&ClipId::from("c1")).unwrap().2;
+        assert_eq!(original.timeline_start, 1_000_000);
+        assert_eq!(original.duration, 2_000_000);
+        assert!(project.validate().is_ok());
     }
 
     #[test]
@@ -1038,6 +1178,7 @@ mod tests {
         assert!(base_late.layers.is_empty());
 
         let moved = PreviewOverride {
+            trim: None,
             clip_id: ClipId::from("c1"),
             source_start: 0,
             target_track_id: TrackId::from("t2"),
@@ -1082,6 +1223,7 @@ mod tests {
             assert!(!invalid.affects_preview(&project, None));
         }
         let unknown = PreviewOverride {
+            trim: None,
             clip_id: ClipId::from("missing"),
             source_start: 0,
             target_track_id: TrackId::from("t2"),

@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{EditCommand, EditSource, RetiredIds, Transaction, apply_command};
 use crate::error::CoreError;
-use crate::ids::{AssetId, ClipId, EffectId, TrackId};
+use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, TrackId};
 use crate::model::{Clip, Project, Track};
 
 /// Maximum number of Undo snapshots retained in history (`CORE_SCHEMA.md` 4.3).
@@ -226,6 +226,36 @@ impl ProjectEngine {
         self.revision
     }
 
+    /// Returns a project- and history-unique clip identifier derived from `base`.
+    #[must_use]
+    pub fn fresh_clip_id(&self, base: &str) -> ClipId {
+        fresh_id(base, |candidate| {
+            self.project.clip_id_exists(candidate) || self.retired.clips.contains(candidate)
+        })
+    }
+
+    /// Returns a project- and history-unique effect identifier derived from `base`.
+    #[must_use]
+    pub fn fresh_effect_id(&self, base: &str) -> EffectId {
+        fresh_id(base, |candidate| {
+            self.project.effect_id_exists(candidate) || self.retired.effects.contains(candidate)
+        })
+    }
+
+    /// Returns a project- and history-unique track identifier derived from `base`.
+    #[must_use]
+    pub fn fresh_track_id(&self, base: &str) -> TrackId {
+        fresh_id(base, |candidate| {
+            self.project.track_id_exists(candidate) || self.retired.tracks.contains(candidate)
+        })
+    }
+
+    /// Returns a link-group identifier not used by any active clip.
+    #[must_use]
+    pub fn fresh_link_group_id(&self, base: &str) -> LinkGroupId {
+        fresh_id(base, |candidate| self.project.link_group_exists(candidate))
+    }
+
     pub fn snapshot(&self) -> Arc<ProjectSnapshot> {
         Arc::clone(&self.snapshot)
     }
@@ -386,6 +416,20 @@ impl ProjectEngine {
         });
         snapshot
     }
+}
+
+fn fresh_id<T: From<String>>(base: &str, taken: impl Fn(&T) -> bool) -> T {
+    let first = T::from(base.to_owned());
+    if !taken(&first) {
+        return first;
+    }
+    for suffix in 2u32..=u32::MAX {
+        let candidate = T::from(format!("{base}_{suffix}"));
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    T::from(format!("{base}_overflow"))
 }
 
 fn validate_transaction(transaction: &Transaction) -> Result<(), CoreError> {

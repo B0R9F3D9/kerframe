@@ -158,7 +158,7 @@ struct GpuFrameKey {
     height_bits: u32,
     ui_scale_bits: u32,
     border_width_bits: u32,
-    waveform_rgb: [u8; 3],
+    waveform_rgba: [u8; 4],
     media_generation: u64,
 }
 
@@ -914,12 +914,13 @@ impl TimelineMediaService {
             viewport_end_us: viewport.end_us,
             width_bits: canvas_width.to_bits(),
             height_bits: canvas_height.to_bits(),
-            ui_scale_bits: tokens.metrics.ui_scale.to_bits(),
+            ui_scale_bits: tokens.ui_scale.to_bits(),
             border_width_bits: tokens.metrics.border_width.to_bits(),
-            waveform_rgb: [
+            waveform_rgba: [
                 tokens.nle.waveform_fill.r,
                 tokens.nle.waveform_fill.g,
                 tokens.nle.waveform_fill.b,
+                tokens.nle.waveform_fill.a,
             ],
             media_generation: state.media_generation,
         };
@@ -928,13 +929,13 @@ impl TimelineMediaService {
         {
             return Arc::clone(frame);
         }
-        let geometry = TimelineGeometry::new(viewport, tokens.metrics.ui_scale);
+        let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
         let visible = visible_timeline_clips(
             snapshot.project(),
             viewport,
             geometry,
             canvas_height,
-            tokens.metrics.ui_scale,
+            tokens.ui_scale,
             tokens.metrics.border_width,
         );
         let mut bars = Vec::new();
@@ -1027,7 +1028,7 @@ impl TimelineMediaService {
                     item.clip_visible_end_us,
                     viewport,
                     item.content_rect,
-                    tokens.metrics.ui_scale,
+                    tokens.ui_scale,
                     item.asset_kind == kerframe_core::AssetKind::Image,
                 );
                 let mut slots = Vec::new();
@@ -1653,6 +1654,7 @@ fn visible_timeline_clips<'a>(
             break;
         }
         let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
+        let (content_top, content_bottom) = geometry.clip_content_range(track_index);
         if clip_bottom <= 0.0 || clip_top >= canvas_height {
             continue;
         }
@@ -1681,9 +1683,9 @@ fn visible_timeline_clips<'a>(
             }
             let content_rect = Rectangle {
                 x: visible_x0 + border_pad,
-                y: clip_top + border_pad,
+                y: content_top + border_pad,
                 width: (visible_x1 - visible_x0 - border_pad * 2.0).max(0.0),
-                height: (clip_bottom - clip_top - border_pad * 2.0).max(0.0),
+                height: (content_bottom - content_top - border_pad * 2.0).max(0.0),
             };
             if content_rect.width <= 0.0 || content_rect.height <= 0.0 {
                 continue;
@@ -2396,7 +2398,7 @@ mod tests {
             "unchanged zoom/viewport reuses the cached GPU frame without re-encoding"
         );
         let mut recolored = tokens.clone();
-        recolored.nle.waveform_fill.r ^= 1;
+        recolored.nle.waveform_fill.a ^= 1;
         let changed = service.build_gpu_frame(&snapshot, &recolored, viewport, 1200.0, 600.0);
         assert!(!Arc::ptr_eq(&frame, &changed));
         // Zoomed in to 1s over 1200px: only 100 source bars per track are encoded (1000 total).

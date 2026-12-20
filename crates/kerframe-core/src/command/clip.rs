@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::{
     RetiredIds, TrimEdge, ensure_clip_id_unique, ensure_effect_id_unique, locate_clip,
-    locate_effect, locate_track,
+    locate_effect, writable_track,
 };
 use crate::animation::{trim_animated_end_with, trim_animated_start_with};
 use crate::effects::Effect;
@@ -27,7 +27,7 @@ pub(super) fn apply_add_clip(
     clip: &Clip,
 ) -> Result<(), CoreError> {
     ensure_clip_id_unique(project, &clip.id)?;
-    let track_index = locate_track(project, track_id)?;
+    let track_index = writable_track(project, track_id)?;
     let track = project
         .track_mut(track_index)
         .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
@@ -47,6 +47,7 @@ pub(super) fn apply_remove_clip(project: &mut Project, clip_id: &ClipId) -> Resu
         track.clips.remove(clip_index);
     }
     repair_track_crossfades(project, track_index);
+    project.repair_track_transitions(track_index);
     Ok(())
 }
 
@@ -446,7 +447,7 @@ fn generate_right_clip_id(
             format!("{base}_{suffix}")
         };
         let id = ClipId::new(candidate);
-        if project.find_clip(&id).is_none() && !retired.is_clip_retired(&id) {
+        if !project.clip_id_exists(&id) && !retired.is_clip_retired(&id) {
             return id;
         }
     }
@@ -624,29 +625,18 @@ pub(super) fn apply_split_clip(
     }
     insert_clip_sorted(track, Arc::new(right));
     repair_track_crossfades(project, track_index);
+    project.repair_track_transitions(track_index);
     Ok(())
 }
 
-pub(super) fn apply_trim_clip(
-    project: &mut Project,
-    clip_id: &ClipId,
+pub(super) fn trim_clip_preview(
+    project: &Project,
+    original: &Clip,
     edge: TrimEdge,
     new_boundary: TimeUs,
-) -> Result<(), CoreError> {
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
-    let track = project
-        .timeline
-        .tracks
-        .get(track_index)
-        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-    let track_id = track.id.clone();
-    let original = track
-        .clips
-        .get(clip_index)
-        .cloned()
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
-    let time_dependent = clip_is_time_dependent(project, &original);
-    let mut trimmed = (*original).clone();
+) -> Result<Clip, CoreError> {
+    let time_dependent = clip_is_time_dependent(project, original);
+    let mut trimmed = original.clone();
     match edge {
         TrimEdge::Start => {
             let delta = new_boundary
@@ -815,7 +805,7 @@ pub(super) fn apply_trim_clip(
                             reverse: *reverse,
                         };
                     } else {
-                        if let Some(available) = project_media_source_duration(project, &original)
+                        if let Some(available) = project_media_source_duration(project, original)
                             && let Some(max_source) = available.checked_sub(original.source_in)
                         {
                             let wanted = curve.integral_us(new_duration).ok_or_else(|| {
@@ -850,15 +840,115 @@ pub(super) fn apply_trim_clip(
             }
         }
     }
+    Ok(trimmed)
+}
+
+pub(super) fn apply_trim_clip(
+    project: &mut Project,
+    clip_id: &ClipId,
+    edge: TrimEdge,
+    new_boundary: TimeUs,
+) -> Result<(), CoreError> {
+    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let original = project
+        .timeline
+        .tracks
+        .get(track_index)
+        .and_then(|track| track.clips.get(clip_index))
+        .cloned()
+        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let trimmed = trim_clip_preview(project, &original, edge, new_boundary)?;
     let track = project
         .track_mut(track_index)
-        .ok_or(CoreError::UnknownTrack(track_id))?;
+        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
     if clip_index >= track.clips.len() {
         return Err(CoreError::UnknownClip(clip_id.clone()));
     }
     track.clips.remove(clip_index);
     insert_clip_sorted(track, Arc::new(trimmed));
     repair_track_crossfades(project, track_index);
+    project.repair_track_transitions(track_index);
+    Ok(())
+}
+
+pub(super) fn preview_trim(
+    project: &Project,
+    clip_id: &ClipId,
+    edge: TrimEdge,
+    new_boundary: TimeUs,
+) -> Result<Arc<Clip>, CoreError> {
+    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let track = project
+        .timeline
+        .tracks
+        .get(track_index)
+        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+    let original = track
+        .clips
+        .get(clip_index)
+        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let trimmed = trim_clip_preview(project, original, edge, new_boundary)?;
+    let new_start = trimmed.timeline_start;
+    let new_end = trimmed
+        .timeline_start
+        .checked_add(trimmed.duration)
+        .ok_or_else(|| CoreError::validation("trimmed clip timeline range overflows"))?;
+    if new_start < 0 || trimmed.duration <= 0 {
+        return Err(CoreError::validation("invalid trimmed clip bounds"));
+    }
+    if clip_index > 0 && track.clips[clip_index - 1].timeline_end() > new_start {
+        return Err(CoreError::validation("trim overlaps previous clip"));
+    }
+    if let Some(next) = track.clips.get(clip_index + 1)
+        && next.timeline_start < new_end
+    {
+        return Err(CoreError::validation("trim overlaps next clip"));
+    }
+    validate_preview_source_bounds(project, &trimmed)?;
+    Ok(Arc::new(trimmed))
+}
+
+fn validate_preview_source_bounds(project: &Project, clip: &Clip) -> Result<(), CoreError> {
+    match &clip.content {
+        ClipContent::Media { asset_id } => {
+            let asset = project
+                .assets
+                .get(asset_id)
+                .ok_or_else(|| CoreError::UnknownAsset(asset_id.clone()))?;
+            if asset.kind.is_static() {
+                if clip.source_in != 0 {
+                    return Err(CoreError::validation(
+                        "static clip must keep source_in at 0",
+                    ));
+                }
+                return Ok(());
+            }
+            if clip.source_in < 0 {
+                return Err(CoreError::validation("clip has negative source_in"));
+            }
+            let source_end = clip
+                .source_end()
+                .ok_or_else(|| CoreError::validation("clip source range overflows"))?;
+            if source_end > asset.metadata.duration_us {
+                return Err(CoreError::validation(
+                    "clip source range exceeds asset duration",
+                ));
+            }
+        }
+        ClipContent::Compound { .. } => {
+            let source_end = clip
+                .source_end()
+                .ok_or_else(|| CoreError::validation("clip source range overflows"))?;
+            let limit = project_media_source_duration(project, clip)
+                .ok_or_else(|| CoreError::validation("unknown compound clip"))?;
+            if source_end > limit {
+                return Err(CoreError::validation(
+                    "clip source range exceeds compound duration",
+                ));
+            }
+        }
+        ClipContent::Text(_) | ClipContent::Adjustment => {}
+    }
     Ok(())
 }
 
@@ -874,7 +964,7 @@ pub(super) fn apply_move_clip(
         ));
     }
     let (source_track_index, clip_index) = locate_clip(project, clip_id)?;
-    let target_track_index = locate_track(project, target_track_id)?;
+    let target_track_index = writable_track(project, target_track_id)?;
     let source_track = project
         .track_mut(source_track_index)
         .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
@@ -888,8 +978,10 @@ pub(super) fn apply_move_clip(
         .ok_or_else(|| CoreError::UnknownTrack(target_track_id.clone()))?;
     insert_clip_sorted(target_track, clip);
     repair_track_crossfades(project, source_track_index);
+    project.repair_track_transitions(source_track_index);
     if target_track_index != source_track_index {
         repair_track_crossfades(project, target_track_index);
+        project.repair_track_transitions(target_track_index);
     }
     Ok(())
 }
@@ -970,7 +1062,7 @@ pub(super) fn apply_import_subtitles(
             "ImportSubtitles requires at least one clip",
         ));
     }
-    let track_index = locate_track(project, track_id)?;
+    let track_index = writable_track(project, track_id)?;
     let track = project
         .timeline
         .tracks
@@ -1113,4 +1205,102 @@ fn project_media_source_duration(project: &Project, clip: &Clip) -> Option<TimeU
         }
         ClipContent::Text(_) | ClipContent::Adjustment => None,
     }
+}
+
+pub(super) fn duplicate(
+    project: &mut Project,
+    ids: &[ClipId],
+    delta: TimeUs,
+    offset: i32,
+    retired: &RetiredIds,
+) -> Result<(), CoreError> {
+    if ids.is_empty() || ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+        return Err(CoreError::validation("expected distinct clips"));
+    }
+    let mut groups = BTreeMap::new();
+    for id in ids {
+        let (source, _, original) = project
+            .find_clip(id)
+            .ok_or_else(|| CoreError::UnknownClip(id.clone()))?;
+        let index = super::locate_track(project, &source.id)?;
+        let target = index
+            .checked_add_signed(offset as isize)
+            .and_then(|i| project.timeline.tracks.get(i))
+            .filter(|t| t.kind == source.kind)
+            .ok_or_else(|| CoreError::validation("invalid duplicate destination"))?;
+        let target_id = target.id.clone();
+        let mut copy = original.clone();
+        copy.timeline_start = copy
+            .timeline_start
+            .checked_add(delta)
+            .ok_or_else(|| CoreError::validation("duplicate time overflow"))?;
+        let fresh = generate_right_clip_id(project, original, copy.timeline_start, retired);
+        assign_unique_split_effect_ids(project, retired, &mut copy, &fresh);
+        if let Some(group) = copy.link_group.take() {
+            copy.link_group = Some(
+                groups
+                    .entry(group)
+                    .or_insert_with(|| {
+                        let base = format!("group_{fresh}");
+                        let mut candidate = crate::LinkGroupId::new(base.clone());
+                        let mut suffix = 1u32;
+                        while project.link_group_exists(&candidate) {
+                            suffix = suffix.saturating_add(1);
+                            candidate = crate::LinkGroupId::new(format!("{base}_{suffix}"));
+                            if suffix == u32::MAX {
+                                break;
+                            }
+                        }
+                        candidate
+                    })
+                    .clone(),
+            );
+        }
+        copy.id = fresh;
+        copy.audio.crossfade_out = None;
+        apply_add_clip(project, &target_id, &copy)?;
+    }
+    Ok(())
+}
+
+pub(super) fn overwrite(
+    project: &mut Project,
+    target: &TrackId,
+    clip: &Clip,
+    retired: &RetiredIds,
+) -> Result<(), CoreError> {
+    let i = writable_track(project, target)?;
+    ensure_clip_id_unique(project, &clip.id)?;
+    for effect in &clip.effects {
+        ensure_effect_id_unique(project, &effect.id)?;
+    }
+    let start = clip.timeline_start;
+    let end = start
+        .checked_add(clip.duration)
+        .filter(|e| *e > start && start >= 0)
+        .ok_or_else(|| CoreError::validation("invalid overwrite interval"))?;
+    let track = Arc::make_mut(&mut project.timeline.tracks[i]);
+    let affected: Vec<_> = track
+        .clips
+        .iter()
+        .filter(|c| c.timeline_start < end && c.timeline_end() > start)
+        .cloned()
+        .collect();
+    for c in affected {
+        match (c.timeline_start < start, c.timeline_end() > end) {
+            (true, true) => {
+                apply_split_clip(project, &c.id, end, retired)?;
+                apply_trim_clip(project, &c.id, TrimEdge::End, start)?;
+            }
+            (true, false) => apply_trim_clip(project, &c.id, TrimEdge::End, start)?,
+            (false, true) => apply_trim_clip(project, &c.id, TrimEdge::Start, end)?,
+            (false, false) => apply_remove_clip(project, &c.id)?,
+        }
+    }
+    let mut inserted = clip.clone();
+    inserted.audio.crossfade_out = None;
+    apply_add_clip(project, target, &inserted)?;
+    repair_track_crossfades(project, i);
+    project.repair_track_transitions(i);
+    Ok(())
 }

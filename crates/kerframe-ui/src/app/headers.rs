@@ -1,0 +1,615 @@
+use super::*;
+use crate::preview_control::InteractiveEditKind;
+use crate::style;
+use iced::widget::{column, text_input};
+use iced::{Point, Rectangle, Size, mouse};
+use kerframe_core::{PropertyChange as P, TrackColor as C, TrackKind as K};
+
+pub(super) const HEADERS_WIDTH: f32 = 206.0;
+const GAIN_SLIDER_WIDTH: f32 = 112.0;
+const GAIN_SLIDER_HEIGHT: f32 = 18.0;
+
+struct GainSliderProgram {
+    track_id: TrackId,
+    value: f32,
+    tokens: ThemeTokens,
+    controller: Arc<PreviewController>,
+    identity: u64,
+    revision: u64,
+    on_preview: Arc<dyn Fn(&TrackId, f32) + Send + Sync>,
+    on_cancel: Arc<dyn Fn(&TrackId) + Send + Sync>,
+}
+
+#[derive(Default)]
+struct GainSliderState {
+    track_id: Option<TrackId>,
+    drag: Option<f32>,
+    origin: Option<f32>,
+    pending: Option<Point>,
+    token: Option<ActiveInteractiveEdit>,
+}
+
+impl GainSliderProgram {
+    fn sync_state(&self, state: &mut GainSliderState) {
+        if state.track_id.as_ref() != Some(&self.track_id) {
+            if let Some(token) = state.token.take() {
+                self.controller.finish_move_edit(token, false);
+                (self.on_cancel)(&self.track_id);
+            }
+            *state = GainSliderState {
+                track_id: Some(self.track_id.clone()),
+                ..GainSliderState::default()
+            };
+        }
+    }
+
+    fn value_at(&self, bounds: Rectangle, position: Point) -> f32 {
+        let scale = self.tokens.ui_scale;
+        let rail_left = bounds.x + 2. * scale;
+        let rail_width = 54. * scale;
+        let ratio = ((position.x - rail_left) / rail_width.max(1.0)).clamp(0., 1.);
+        -96. + ratio * 120.
+    }
+
+    fn apply_pending(&self, state: &mut GainSliderState, bounds: Rectangle) {
+        let Some(position) = state.pending.take() else {
+            return;
+        };
+        let value = self.value_at(bounds, position);
+        let current = state.drag.unwrap_or(self.value);
+        if (value - current).abs() > 0.01 {
+            state.drag = Some(value);
+            (self.on_preview)(&self.track_id, value);
+        }
+    }
+}
+
+impl canvas::Program<Message> for GainSliderProgram {
+    type State = GainSliderState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        self.sync_state(state);
+        match event {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let position = cursor.position_in(bounds)?;
+                let token = self.controller.begin_interactive_edit(
+                    InteractiveEditKind::TrackGainDrag,
+                    self.identity,
+                    self.revision,
+                );
+                state.token = self.controller.is_edit_active(token).then_some(token);
+                state.origin = Some(self.value);
+                state.drag = Some(self.value);
+                state.pending = Some(Point::new(bounds.x + position.x, bounds.y + position.y));
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            canvas::Event::Mouse(mouse::Event::CursorMoved { position })
+                if state.drag.is_some() =>
+            {
+                state.pending = Some(*position);
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            canvas::Event::Window(iced::window::Event::RedrawRequested(_)) => {
+                self.apply_pending(state, bounds);
+                None
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let mut value = state.drag.take()?;
+                if let Some(pending) = state.pending.take() {
+                    let computed = self.value_at(bounds, pending);
+                    if (computed - value).abs() > 0.01 {
+                        value = computed;
+                        (self.on_preview)(&self.track_id, value);
+                    }
+                }
+                let origin = state.origin.take().unwrap_or(self.value);
+                let token = state.token.take();
+                if (value - origin).abs() > 0.01 {
+                    if let Some(token) = token {
+                        self.controller.finish_move_edit(token, false);
+                    }
+                    return Some(
+                        canvas::Action::publish(Message::CommitTrackGain {
+                            track_id: self.track_id.clone(),
+                            gain_db: value,
+                        })
+                        .and_capture(),
+                    );
+                }
+                (self.on_cancel)(&self.track_id);
+                if let Some(token) = token {
+                    self.controller.finish_move_edit(token, false);
+                }
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            canvas::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            })
+            | canvas::Event::Window(iced::window::Event::Unfocused)
+                if state.drag.is_some() || state.origin.is_some() =>
+            {
+                state.drag = None;
+                state.origin = None;
+                state.pending = None;
+                (self.on_cancel)(&self.track_id);
+                if let Some(token) = state.token.take() {
+                    self.controller.finish_move_edit(token, false);
+                }
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.drag.is_some() {
+            mouse::Interaction::Grabbing
+        } else if cursor.is_over(bounds) {
+            mouse::Interaction::Grab
+        } else {
+            mouse::Interaction::None
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let scale = self.tokens.ui_scale;
+        let value = state
+            .drag
+            .or_else(|| state.track_id.as_ref().map(|_| self.value))
+            .unwrap_or(self.value);
+        let ratio = ((value + 96.) / 120.).clamp(0., 1.);
+        let rail_left = 2. * scale;
+        let rail_width = 54. * scale;
+        let center_y = bounds.height * 0.5;
+        frame.fill_rectangle(
+            Point::new(rail_left, center_y - 1.5 * scale),
+            Size::new(rail_width, 3. * scale),
+            self.tokens.ui.bg_hover.to_iced(),
+        );
+        frame.fill_rectangle(
+            Point::new(rail_left, center_y - 1.5 * scale),
+            Size::new(rail_width * ratio, 3. * scale),
+            self.tokens.ui.accent.to_iced(),
+        );
+        let handle = canvas::Path::circle(
+            Point::new(rail_left + rail_width * ratio, center_y),
+            self.tokens.metrics.radius_sm * scale,
+        );
+        frame.fill(&handle, self.tokens.ui.accent.to_iced());
+        let text = if value <= -95.5 {
+            "-96 dB".to_owned()
+        } else {
+            format!("{value:+.0} dB")
+        };
+        let mut label = canvas::Text::from(text);
+        let line_height = style::FONT_HUD * scale * 1.2;
+        label.position = Point::new(60. * scale, ((bounds.height - line_height) * 0.5).max(0.0));
+        label.size = (style::FONT_HUD * scale).into();
+        label.font = fonts::GEIST_MONO;
+        label.color = if state.drag.is_some() {
+            self.tokens.ui.text_primary.to_iced()
+        } else {
+            self.tokens.ui.text_secondary.to_iced()
+        };
+        frame.fill_text(label);
+        vec![frame.into_geometry()]
+    }
+}
+
+impl App {
+    pub(super) fn compact_button<'a>(
+        &'a self,
+        label: &'a str,
+        active: bool,
+        msg: Message,
+    ) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        button(style::button_label(
+            label,
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(style::COMPACT_HEIGHT * s))
+        .padding([0., 5. * s])
+        .on_press(msg)
+        .style(move |_, status| {
+            if active {
+                button_primary(&self.tokens, status)
+            } else {
+                button_ghost(&self.tokens, status)
+            }
+        })
+        .into()
+    }
+
+    pub(super) fn headers_width(&self) -> f32 {
+        HEADERS_WIDTH * self.tokens.ui_scale
+    }
+
+    pub(super) fn headers_footer(&self) -> Element<'_, Message> {
+        let s = self.tokens.ui_scale;
+        container(
+            row![
+                self.compact_button("+ Video", false, Message::AddTrack(TrackKind::Video)),
+                self.compact_button("+ Audio", false, Message::AddTrack(TrackKind::Audio)),
+                self.compact_button("+ Text", false, Message::AddTrack(TrackKind::OverlayText)),
+            ]
+            .spacing(3. * s)
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .padding([4. * s, 5. * s])
+        .style(|_| container::Style {
+            background: Some(self.tokens.ui.bg_panel.to_iced().into()),
+            ..panel_container(&self.tokens)
+        })
+        .into()
+    }
+
+    pub(super) fn headers(&self) -> Element<'_, Message> {
+        let layout = crate::timeline::TrackLayout::new(
+            self.timeline_view.viewport(1.0).without_ruler(),
+            self.tokens.ui_scale,
+        );
+        let s = layout.scale;
+        let mut rows = column![];
+        let mut counts = [0; 3];
+        let palette = [
+            (C::Blue, self.tokens.nle.track_color_blue),
+            (C::Teal, self.tokens.nle.track_color_teal),
+            (C::Green, self.tokens.nle.track_color_green),
+            (C::Yellow, self.tokens.nle.track_color_yellow),
+            (C::Orange, self.tokens.nle.track_color_orange),
+            (C::Purple, self.tokens.nle.track_color_purple),
+            (C::Red, self.tokens.nle.track_color_red),
+            (C::Gray, self.tokens.nle.track_color_gray),
+        ];
+        for (track_index, t) in self.snapshot.project().timeline.tracks.iter().enumerate() {
+            let (prefix, i) = match t.kind {
+                K::Video => ("V", 0),
+                K::Audio => ("A", 1),
+                K::OverlayText => ("T", 2),
+            };
+            counts[i] += 1;
+            let index = palette
+                .iter()
+                .position(|(c, _)| Some(c) == t.color.as_ref());
+            let marker = index.map_or(self.tokens.ui.text_muted, |i| palette[i].1);
+            let next = palette
+                .get(index.map_or(0, |i| i + 1))
+                .map(|(c, _)| c.clone());
+            let change = |change| Message::Property(Box::new(change));
+            let id = t.id.clone();
+            let name = self
+                .rename
+                .as_ref()
+                .filter(|(k, _)| k == &id)
+                .map_or(t.name.as_str(), |(_, v)| v);
+            let input = text_input("Track", name)
+                .size(style::FONT_CONTROL * s)
+                .padding([2. * s, 4. * s])
+                .on_input(move |v| Message::Rename(id.clone(), v))
+                .on_submit(change(P::TrackName {
+                    track_id: t.id.clone(),
+                    name: name.into(),
+                }))
+                .style(|_, status| {
+                    crate::style::input_text(
+                        &self.tokens,
+                        matches!(status, text_input::Status::Focused { .. }),
+                    )
+                });
+            let color_marker = container(space())
+                .width(Length::Fixed(3. * s))
+                .height(Length::Fixed(16. * s))
+                .style(move |_| container::Style {
+                    background: Some(marker.to_iced().into()),
+                    ..container::Style::default()
+                });
+            let has_fx = !t.audio_effects.is_empty() || t.ducking.is_some();
+            let fx = container(
+                text(if has_fx { "fx" } else { "" })
+                    .size(style::FONT_HUD * s)
+                    .font(fonts::GEIST_MONO)
+                    .color(self.tokens.ui.warning.to_iced()),
+            )
+            .width(Length::Fixed(14. * s))
+            .align_x(Alignment::Center);
+            let title = row![
+                color_marker,
+                button(
+                    container(
+                        text(format!("{prefix}{}", counts[i]))
+                            .color(marker.to_iced())
+                            .size(style::FONT_CONTROL * s)
+                            .font(fonts::GEIST_MONO)
+                    )
+                    .height(Fill)
+                    .align_y(Alignment::Center)
+                )
+                .height(Length::Fixed(style::COMPACT_HEIGHT * s))
+                .padding([0., 4. * s])
+                .style(|_, st| button_ghost(&self.tokens, st))
+                .on_press(change(P::TrackColor {
+                    track_id: t.id.clone(),
+                    color: next
+                })),
+                container(input).width(Fill),
+                fx,
+            ]
+            .align_y(Alignment::Center)
+            .spacing(3. * s)
+            .width(Fill);
+            let mut buttons = row![self.compact_button(
+                "Lock",
+                t.locked,
+                change(P::TrackLocked {
+                    track_id: t.id.clone(),
+                    locked: !t.locked
+                })
+            )]
+            .align_y(Alignment::Center)
+            .spacing(3. * s);
+            if t.kind == K::Audio {
+                let transport = Arc::clone(&self.transport);
+                let transport_cancel = Arc::clone(&self.transport);
+                let gain = canvas(GainSliderProgram {
+                    track_id: t.id.clone(),
+                    value: t.gain_db,
+                    tokens: self.tokens.clone(),
+                    controller: Arc::clone(&self.preview_controller),
+                    identity: self.snapshot.identity(),
+                    revision: self.snapshot.revision(),
+                    on_preview: Arc::new(move |track_id, gain_db| {
+                        transport.preview_track_gain(track_id, gain_db);
+                    }),
+                    on_cancel: Arc::new(move |track_id| {
+                        let _ = track_id;
+                        transport_cancel.clear_track_gain_preview();
+                    }),
+                })
+                .width(Length::Fixed(GAIN_SLIDER_WIDTH * s))
+                .height(Length::Fixed(GAIN_SLIDER_HEIGHT * s));
+                buttons = buttons
+                    .push(self.compact_button(
+                        "M",
+                        t.mute,
+                        change(P::TrackMute {
+                            track_id: t.id.clone(),
+                            mute: !t.mute,
+                        }),
+                    ))
+                    .push(self.compact_button(
+                        "S",
+                        t.solo,
+                        change(P::TrackSolo {
+                            track_id: t.id.clone(),
+                            solo: !t.solo,
+                        }),
+                    ))
+                    .push(gain);
+            } else {
+                buttons = buttons.push(self.compact_button(
+                    "Hide",
+                    t.hidden,
+                    change(P::TrackHidden {
+                        track_id: t.id.clone(),
+                        hidden: !t.hidden,
+                    }),
+                ));
+            }
+            let header = container(column![title, buttons].spacing(4. * s))
+                .padding([0., 5. * s])
+                .width(Fill)
+                .center_y(layout.track_height);
+            let menu_id = t.id.clone();
+            rows = rows.push(menu::right_click_area(
+                layout.track_top(track_index),
+                header,
+                move |point| Message::Menu(point, None, Some(menu_id.clone()), 0),
+            ));
+        }
+        container(rows)
+            .width(Length::Fixed(self.headers_width()))
+            .height(Fill)
+            .style(|_| container::Style {
+                background: Some(self.tokens.ui.bg_panel.to_iced().into()),
+                ..panel_container(&self.tokens)
+            })
+            .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn gain_slider_drag_is_zero_message_until_release_commit() {
+        let tokens = ThemeRegistry::builtin()
+            .resolve(DEFAULT_THEME_ID, &ThemeOverrides::default())
+            .expect("theme");
+        let previews = Arc::new(Mutex::new(Vec::new()));
+        let previews_for_cb = Arc::clone(&previews);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_for_cb = Arc::clone(&cancelled);
+        let snapshot = Arc::new(ProjectSnapshot::new(
+            0,
+            Project::new(CanvasSettings::default()),
+        ));
+        let transport = Arc::new(Transport::new(None, None, 1_000_000));
+        let controller =
+            PreviewController::new(Arc::clone(&snapshot), PreviewScale::Full, transport);
+        let program = GainSliderProgram {
+            track_id: TrackId::from("audio"),
+            value: 0.0,
+            tokens,
+            controller,
+            identity: snapshot.identity(),
+            revision: snapshot.revision(),
+            on_preview: Arc::new(move |_, gain_db| {
+                previews_for_cb
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(gain_db);
+            }),
+            on_cancel: Arc::new(move |_| {
+                cancelled_for_cb.store(true, Ordering::Release);
+            }),
+        };
+        let bounds = Rectangle {
+            x: 10.0,
+            y: 10.0,
+            width: GAIN_SLIDER_WIDTH,
+            height: GAIN_SLIDER_HEIGHT,
+        };
+        let cursor = |x: f32, y: f32| mouse::Cursor::Available(Point::new(x, y));
+        let press = canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let move_event = canvas::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(bounds.x + 50.6, bounds.y + 9.0),
+        });
+        let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+        let release = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let mut state = GainSliderState::default();
+        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &press,
+            bounds,
+            cursor(bounds.x + 45.2, bounds.y + 9.0),
+        )
+        .expect("press");
+        let (message, _, status) = action.into_inner();
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
+        assert_eq!(
+            program.controller.active_edit().map(|edit| edit.kind),
+            Some(InteractiveEditKind::TrackGainDrag),
+            "gain drag must register an interactive edit to block shortcuts/MCP"
+        );
+        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &move_event,
+            bounds,
+            cursor(bounds.x + 50.6, bounds.y + 9.0),
+        )
+        .expect("move");
+        let (message, _, status) = action.into_inner();
+        assert_eq!(message, None, "slider motion must not publish App messages");
+        assert_eq!(status, iced::event::Status::Captured);
+        assert!(
+            previews
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "preview updates are coalesced until the redraw pass"
+        );
+        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &redraw,
+            bounds,
+            cursor(bounds.x + 50.6, bounds.y + 9.0),
+        );
+        assert!(action.is_none());
+        let previews = previews
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(previews.len(), 1);
+        assert!((previews[0] - 12.0).abs() < 0.2, "{previews:?}");
+        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &release,
+            bounds,
+            cursor(bounds.x + 50.6, bounds.y + 9.0),
+        )
+        .expect("release");
+        let (message, _, status) = action.into_inner();
+        let Some(Message::CommitTrackGain { track_id, gain_db }) = message else {
+            panic!("expected CommitTrackGain, got {message:?}");
+        };
+        assert_eq!(track_id, TrackId::from("audio"));
+        assert!((gain_db - 12.0).abs() < 0.2);
+        assert_eq!(status, iced::event::Status::Captured);
+        assert!(program.controller.active_edit().is_none());
+        assert!(!cancelled.load(Ordering::Acquire));
+
+        // Returning the fader to its origin cancels the transient preview without committing.
+        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &press,
+            bounds,
+            cursor(bounds.x + 45.2, bounds.y + 9.0),
+        );
+        assert!(action.is_some());
+        let _ = <GainSliderProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &move_event,
+            bounds,
+            cursor(bounds.x + 50.6, bounds.y + 9.0),
+        );
+        let _ = <GainSliderProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &redraw,
+            bounds,
+            cursor(bounds.x + 50.6, bounds.y + 9.0),
+        );
+        let back_to_origin = canvas::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(bounds.x + 45.2, bounds.y + 9.0),
+        });
+        let _ = <GainSliderProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &back_to_origin,
+            bounds,
+            cursor(bounds.x + 45.2, bounds.y + 9.0),
+        );
+        let _ = <GainSliderProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &redraw,
+            bounds,
+            cursor(bounds.x + 45.2, bounds.y + 9.0),
+        );
+        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+            &program,
+            &mut state,
+            &release,
+            bounds,
+            cursor(bounds.x + 45.2, bounds.y + 9.0),
+        )
+        .expect("release at origin");
+        let (message, _, _) = action.into_inner();
+        assert!(message.is_none());
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(program.controller.active_edit().is_none());
+    }
+}

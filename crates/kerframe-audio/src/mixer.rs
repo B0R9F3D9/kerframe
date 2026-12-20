@@ -112,6 +112,7 @@ struct BuiltMixer {
 }
 
 struct AudioLane {
+    gain: f32,
     chain: EffectChain,
     compensation: DelayLine,
     sidechain: Option<(usize, usize, Dynamics)>,
@@ -273,7 +274,8 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
                 || project.audio_master.true_peak_dbtp.is_some()))
             || project.timeline.tracks.iter().any(|track| {
                 track.kind == TrackKind::Audio
-                    && (!track.audio_effects.is_empty()
+                    && (track.gain_db != 0.0
+                        || !track.audio_effects.is_empty()
                         || track.ducking.is_some()
                         || track
                             .clips
@@ -445,6 +447,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
                     ],
                 });
                 level.push(AudioLane {
+                    gain: db_gain(track.gain_db),
                     chain,
                     compensation,
                     sidechain,
@@ -664,10 +667,13 @@ fn process_lane_chain(lane: &mut AudioLane, count: usize) {
         compensation,
         left,
         right,
+        gain,
         ..
     } = lane;
     for (l, r) in left[..count].iter_mut().zip(&mut right[..count]) {
         [*l, *r] = compensation.apply(chain.process([*l, *r]));
+        *l *= *gain;
+        *r *= *gain;
     }
 }
 

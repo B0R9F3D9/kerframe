@@ -9,8 +9,9 @@ use kerframe_core::{
     CoreError, EditCommand, EditSource, Effect, EffectId, EffectKind, EffectParam, ExportConfig,
     ExportStatus, Interpolation, Keyframe, LinkGroupId, Mask, MaskKind, Project, ProjectEngine,
     PropertyChange, RippleScope, SlideDirection, SmartCutStats, SpeedCurve, SpeedPoint,
-    TextClipData, TimeRemap, Timeline, Track, TrackId, TrackKind, Transaction, Transition,
-    TransitionAlignment, TransitionKind, TransitionParams, TrimEdge, Vec2, online_asset,
+    TextClipData, TimeRemap, Timeline, Track, TrackColor, TrackId, TrackKind, Transaction,
+    Transition, TransitionAlignment, TransitionKind, TransitionParams, TrimEdge, Vec2,
+    from_json_str, online_asset, to_json_string,
 };
 
 fn video_asset(id: &str, duration_us: i64) -> Asset {
@@ -70,6 +71,7 @@ fn track_with(id: &str, kind: TrackKind, clips: Vec<Clip>) -> Track {
 
 fn timeline_with(track_id: &str, clips: Vec<Clip>) -> Timeline {
     Timeline {
+        work_area: None,
         tracks: vec![Arc::new(track_with(track_id, TrackKind::Video, clips))],
     }
 }
@@ -2103,6 +2105,7 @@ fn crossfade_speed_curve_head_and_compound_clips() {
 
     // Compound audio clips keep valid crossfades across TrimClip repairs.
     let inner_timeline = Timeline {
+        work_area: None,
         tracks: vec![Arc::new(track_with(
             "inner-audio",
             TrackKind::Audio,
@@ -2198,4 +2201,611 @@ fn split_clip_keeps_link_group_on_left_only() {
             .link_group,
         Some(LinkGroupId::from("group-1"))
     );
+}
+
+#[test]
+fn overwrite_ranges_are_atomic() {
+    for (start, duration, expected) in [
+        (0, 40, vec![(0, 40)]),
+        (0, 15, vec![(0, 15), (15, 30)]),
+        (20, 20, vec![(10, 20), (20, 40)]),
+        (15, 5, vec![(10, 15), (15, 20), (20, 30)]),
+    ] {
+        let p = simple_project(text_clip("old", 10, 20), TrackKind::OverlayText, vec![]);
+        let mut e = ProjectEngine::new(p.clone()).unwrap();
+        e.apply(Transaction::new(
+            "paste",
+            EditSource::Human,
+            vec![EditCommand::OverwriteClip {
+                track_id: "t1".into(),
+                clip: Box::new(text_clip("new", start, duration)),
+            }],
+        ))
+        .unwrap();
+        assert_eq!(
+            e.project().timeline.tracks[0]
+                .clips
+                .iter()
+                .map(|c| (c.timeline_start, c.timeline_end()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        e.undo().unwrap();
+        assert_eq!(e.project(), &p);
+        e.redo().unwrap();
+    }
+}
+#[test]
+fn timeline_edits_validate_lock_groups_and_range() {
+    let mut clips = vec![text_clip("a", 0, 10), text_clip("b", 10, 10)];
+    for c in &mut clips {
+        c.link_group = Some("pair".into());
+    }
+    let p = project_with_tracks(
+        vec![],
+        vec![track_with("t1", TrackKind::OverlayText, clips)],
+        [],
+    );
+    let mut e = ProjectEngine::new(p.clone()).unwrap();
+    let tx = |commands| Transaction::new("edit", EditSource::Human, commands);
+    let dup = |delta_us| EditCommand::DuplicateClips {
+        clip_ids: vec!["a".into(), "b".into()],
+        delta_us,
+        target_track_offset: 0,
+    };
+    assert!(e.apply(tx(vec![dup(5)])).is_err());
+    assert!(
+        e.apply(tx(vec![EditCommand::SetWorkArea {
+            range: Some((1, 1))
+        }]))
+        .is_err()
+    );
+    e.apply(tx(vec![
+        dup(20),
+        EditCommand::SetWorkArea {
+            range: Some((0, 20)),
+        },
+        EditCommand::SetProperty {
+            change: PropertyChange::TrackHidden {
+                track_id: "t1".into(),
+                hidden: true,
+            },
+        },
+        EditCommand::SetProperty {
+            change: PropertyChange::TrackLocked {
+                track_id: "t1".into(),
+                locked: true,
+            },
+        },
+    ]))
+    .unwrap();
+    let cs = &e.project().timeline.tracks[0].clips;
+    assert_eq!(cs[2].link_group, cs[3].link_group);
+    assert_ne!(cs[0].link_group, cs[2].link_group);
+    assert_eq!(
+        &serde_json::from_str::<Project>(&serde_json::to_string(e.project()).unwrap()).unwrap(),
+        e.project()
+    );
+    for cmd in [
+        dup(40),
+        EditCommand::SplitClip {
+            clip_id: "a".into(),
+            at_us: 5,
+        },
+        EditCommand::RemoveClip {
+            clip_id: "a".into(),
+        },
+        EditCommand::TrimClip {
+            clip_id: "a".into(),
+            edge: TrimEdge::End,
+            new_boundary: 5,
+        },
+        EditCommand::MoveClip {
+            clip_id: "a".into(),
+            target_track_id: "t1".into(),
+            timeline_start: 50,
+        },
+        EditCommand::OverwriteClip {
+            track_id: "t1".into(),
+            clip: Box::new(text_clip("new", 0, 10)),
+        },
+    ] {
+        assert!(e.apply(tx(vec![cmd])).is_err());
+    }
+    e.undo().unwrap();
+    assert_eq!(e.project(), &p);
+}
+
+#[test]
+fn track_color_gain_and_work_area_roundtrip_and_validate() {
+    let mut project = simple_project(text_clip("a", 0, 1_000), TrackKind::OverlayText, vec![]);
+    project.timeline.work_area = Some((100, 900));
+    let mut audio = track_with("audio", TrackKind::Audio, vec![]);
+    audio.color = Some(TrackColor::Teal);
+    audio.gain_db = -6.0;
+    project.timeline.tracks.push(Arc::new(audio));
+    let json = to_json_string(&project).unwrap();
+    let decoded = from_json_str(&json).unwrap();
+    assert_eq!(decoded, project);
+    assert_eq!(decoded.timeline.tracks[1].color, Some(TrackColor::Teal));
+    assert_eq!(decoded.timeline.tracks[1].gain_db, -6.0);
+    assert_eq!(decoded.timeline.work_area, Some((100, 900)));
+
+    let mut invalid = decoded.clone();
+    Arc::make_mut(&mut invalid.timeline.tracks[1]).gain_db = 24.5;
+    assert!(invalid.validate().is_err());
+    let mut invalid = decoded.clone();
+    Arc::make_mut(&mut invalid.timeline.tracks[1]).gain_db = f32::NAN;
+    assert!(invalid.validate().is_err());
+    let mut invalid = decoded.clone();
+    Arc::make_mut(&mut invalid.timeline.tracks[0]).gain_db = -1.0;
+    assert!(invalid.validate().is_err());
+    let mut invalid = decoded;
+    invalid.timeline.work_area = Some((900, 900));
+    assert!(invalid.validate().is_err());
+
+    let mut engine = ProjectEngine::new(project).unwrap();
+    let revision = engine.project().clone();
+    for gain_db in [25.0, -97.0, f32::NAN] {
+        assert!(
+            engine
+                .apply(Transaction::new(
+                    "invalid gain",
+                    EditSource::Human,
+                    vec![EditCommand::SetProperty {
+                        change: PropertyChange::TrackGain {
+                            track_id: "audio".into(),
+                            gain_db,
+                        },
+                    }],
+                ))
+                .is_err()
+        );
+    }
+    assert_eq!(engine.project(), &revision);
+    engine
+        .apply(Transaction::new(
+            "valid gain",
+            EditSource::Human,
+            vec![EditCommand::SetProperty {
+                change: PropertyChange::TrackGain {
+                    track_id: "audio".into(),
+                    gain_db: 24.0,
+                },
+            }],
+        ))
+        .unwrap();
+    assert_eq!(engine.project().timeline.tracks[1].gain_db, 24.0);
+}
+
+#[test]
+fn duplicate_clips_refreshes_ids_groups_and_resets_crossfades() {
+    let mut a = media_clip("a", "a1", 0, 0, 1_000_000);
+    a.link_group = Some("pair".into());
+    a.effects.push(Effect::new(
+        EffectId::from("fx_a"),
+        EffectKind::color_grade(),
+    ));
+    a.audio.crossfade_out = Some(AudioCrossfade {
+        next_clip_id: ClipId::from("b"),
+        duration_us: 1_000_000,
+        curve: Default::default(),
+    });
+    let mut b = media_clip("b", "a1", 1_000_000, 700_000, 1_000_000);
+    b.link_group = Some("pair".into());
+    let mut source = track_with("src", TrackKind::Audio, vec![a, b]);
+    source.locked = true;
+    let target = track_with("dst", TrackKind::Audio, vec![]);
+    let project = project_with_tracks(
+        vec![audio_asset("a1", 10_000_000)],
+        vec![source, target],
+        [],
+    );
+    project.validate().unwrap();
+    let original = project.clone();
+    let mut engine = ProjectEngine::new(project).unwrap();
+    let dup = |delta_us| {
+        Transaction::new(
+            "duplicate",
+            EditSource::Human,
+            vec![EditCommand::DuplicateClips {
+                clip_ids: vec!["a".into(), "b".into()],
+                delta_us,
+                target_track_offset: 1,
+            }],
+        )
+    };
+    engine.apply(dup(3_000_000)).unwrap();
+    let source_track = &engine.project().timeline.tracks[0];
+    let target_track = &engine.project().timeline.tracks[1];
+    assert!(source_track.locked);
+    assert_eq!(source_track.clips.len(), 2);
+    assert_eq!(
+        source_track.clips[0]
+            .audio
+            .crossfade_out
+            .as_ref()
+            .unwrap()
+            .next_clip_id,
+        ClipId::from("b")
+    );
+    assert_eq!(source_track.clips[0].id, ClipId::from("a"));
+    assert_eq!(source_track.clips[0].effects[0].id, EffectId::from("fx_a"));
+    assert_eq!(target_track.clips.len(), 2);
+    assert_eq!(target_track.clips[0].timeline_start, 3_000_000);
+    assert_eq!(target_track.clips[1].timeline_start, 4_000_000);
+    assert_ne!(target_track.clips[0].id, ClipId::from("a"));
+    assert_ne!(target_track.clips[1].id, ClipId::from("b"));
+    assert_ne!(target_track.clips[0].effects[0].id, EffectId::from("fx_a"));
+    assert!(
+        target_track
+            .clips
+            .iter()
+            .all(|clip| clip.audio.crossfade_out.is_none())
+    );
+    let copy_group = target_track.clips[0].link_group.clone().unwrap();
+    assert_eq!(target_track.clips[1].link_group, Some(copy_group.clone()));
+    assert_ne!(copy_group, LinkGroupId::from("pair"));
+
+    engine
+        .apply(Transaction::new(
+            "lock target",
+            EditSource::Human,
+            vec![EditCommand::SetProperty {
+                change: PropertyChange::TrackLocked {
+                    track_id: "dst".into(),
+                    locked: true,
+                },
+            }],
+        ))
+        .unwrap();
+    let locked_revision = engine.project().clone();
+    assert!(engine.apply(dup(6_000_000)).is_err());
+    assert_eq!(engine.project(), &locked_revision);
+    engine.undo().unwrap();
+    assert!(
+        engine
+            .apply(Transaction::new(
+                "duplicate overlap",
+                EditSource::Human,
+                vec![EditCommand::DuplicateClips {
+                    clip_ids: vec!["a".into()],
+                    delta_us: 3_000_000,
+                    target_track_offset: 1,
+                }],
+            ))
+            .is_err()
+    );
+    engine.undo().unwrap();
+    assert_eq!(engine.project(), &original);
+    engine.redo().unwrap();
+    assert_eq!(engine.project().timeline.tracks[1].clips.len(), 2);
+}
+
+#[test]
+fn duplicate_clips_rejects_incompatible_and_out_of_range_tracks() {
+    let source = track_with(
+        "audio",
+        TrackKind::Audio,
+        vec![media_clip("a", "a1", 0, 0, 1_000_000)],
+    );
+    let video = track_with("video", TrackKind::Video, vec![]);
+    let project = project_with_tracks(vec![audio_asset("a1", 10_000_000)], vec![source, video], []);
+    let mut engine = ProjectEngine::new(project.clone()).unwrap();
+    for offset in [1, 2, -1, i32::MIN, i32::MAX] {
+        assert!(
+            engine
+                .apply(Transaction::new(
+                    "duplicate invalid target",
+                    EditSource::Human,
+                    vec![EditCommand::DuplicateClips {
+                        clip_ids: vec!["a".into()],
+                        delta_us: 2_000_000,
+                        target_track_offset: offset,
+                    }],
+                ))
+                .is_err(),
+            "offset {offset} must be rejected"
+        );
+    }
+    assert_eq!(engine.project(), &project);
+}
+
+#[test]
+fn overwrite_clip_clears_transitions_and_crossfades() {
+    let a = media_clip("a", "v1", 0, 2_000_000, 2_000_000);
+    let b = media_clip("b", "v1", 2_000_000, 5_000_000, 2_000_000);
+    let mut track = track_with("v", TrackKind::Video, vec![a, b]);
+    track.transitions.push(Transition {
+        id: kerframe_core::TransitionId::from("tr"),
+        left_clip_id: ClipId::from("a"),
+        right_clip_id: ClipId::from("b"),
+        kind: TransitionKind::CrossDissolve,
+        duration_us: 1_000_000,
+        alignment: TransitionAlignment::Center,
+        params: TransitionParams::CrossDissolve,
+    });
+    let project = project_with_tracks(vec![video_asset("v1", 10_000_000)], vec![track], []);
+    project.validate().unwrap();
+    let original = project.clone();
+    let mut engine = ProjectEngine::new(project).unwrap();
+    let mut inserted = media_clip("new", "v1", 1_500_000, 1_000_000, 1_000_000);
+    inserted.audio.crossfade_out = Some(AudioCrossfade {
+        next_clip_id: ClipId::from("x"),
+        duration_us: 100_000,
+        curve: Default::default(),
+    });
+    engine
+        .apply(Transaction::new(
+            "overwrite",
+            EditSource::Human,
+            vec![EditCommand::OverwriteClip {
+                track_id: "v".into(),
+                clip: Box::new(inserted),
+            }],
+        ))
+        .unwrap();
+    let track = &engine.project().timeline.tracks[0];
+    let spans = track
+        .clips
+        .iter()
+        .map(|clip| (clip.id.clone(), clip.timeline_start, clip.timeline_end()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        spans,
+        vec![
+            (ClipId::from("a"), 0, 1_500_000),
+            (ClipId::from("new"), 1_500_000, 2_500_000),
+            (ClipId::from("b"), 2_500_000, 4_000_000),
+        ]
+    );
+    assert!(track.transitions.is_empty());
+    assert!(track.clips[1].audio.crossfade_out.is_none());
+    engine.undo().unwrap();
+    assert_eq!(engine.project(), &original);
+}
+
+#[test]
+fn overwrite_preserves_valid_unaffected_transition_and_clears_broken_audio_crossfade() {
+    let a = media_clip("a", "v1", 0, 2_000_000, 2_000_000);
+    let b = media_clip("b", "v1", 2_000_000, 5_000_000, 2_000_000);
+    let c = media_clip("c", "v1", 4_000_000, 5_000_000, 2_000_000);
+    let mut track = track_with("v", TrackKind::Video, vec![a, b, c]);
+    track.transitions.push(Transition {
+        id: kerframe_core::TransitionId::from("ab"),
+        left_clip_id: ClipId::from("a"),
+        right_clip_id: ClipId::from("b"),
+        kind: TransitionKind::CrossDissolve,
+        duration_us: 1_000_000,
+        alignment: TransitionAlignment::Center,
+        params: TransitionParams::CrossDissolve,
+    });
+    let project = project_with_tracks(vec![video_asset("v1", 10_000_000)], vec![track], []);
+    project.validate().unwrap();
+    let mut engine = ProjectEngine::new(project).unwrap();
+    engine
+        .apply(Transaction::new(
+            "overwrite b tail",
+            EditSource::Human,
+            vec![EditCommand::OverwriteClip {
+                track_id: "v".into(),
+                clip: Box::new(media_clip("new", "v1", 3_000_000, 1_000_000, 900_000)),
+            }],
+        ))
+        .unwrap();
+    let track = &engine.project().timeline.tracks[0];
+    assert_eq!(track.transitions.len(), 1);
+    assert_eq!(track.transitions[0].id.as_str(), "ab");
+    assert_eq!(
+        track
+            .clips
+            .iter()
+            .map(|clip| (clip.id.as_str(), clip.timeline_start, clip.timeline_end()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("a", 0, 2_000_000),
+            ("b", 2_000_000, 3_000_000),
+            ("new", 3_000_000, 3_900_000),
+            ("b_split_3900000", 3_900_000, 4_000_000),
+            ("c", 4_000_000, 6_000_000),
+        ]
+    );
+
+    // Overwriting the start of B breaks A's crossfade into B and must clear it.
+    let mut a = media_clip("a", "a1", 0, 1_000_000, 2_000_000);
+    a.audio.crossfade_out = Some(AudioCrossfade {
+        next_clip_id: ClipId::from("b"),
+        duration_us: 1_000_000,
+        curve: Default::default(),
+    });
+    let mut b = media_clip("b", "a1", 2_000_000, 5_000_000, 2_000_000);
+    b.audio.crossfade_out = None;
+    let audio = track_with("audio", TrackKind::Audio, vec![a, b]);
+    let project = project_with_tracks(vec![audio_asset("a1", 10_000_000)], vec![audio], []);
+    project.validate().unwrap();
+    let mut engine = ProjectEngine::new(project).unwrap();
+    engine
+        .apply(Transaction::new(
+            "overwrite b start",
+            EditSource::Human,
+            vec![EditCommand::OverwriteClip {
+                track_id: "audio".into(),
+                clip: Box::new(media_clip("new", "a1", 2_000_000, 0, 500_000)),
+            }],
+        ))
+        .unwrap();
+    let track = &engine.project().timeline.tracks[0];
+    let a = track
+        .clips
+        .iter()
+        .find(|clip| clip.id.as_str() == "a")
+        .unwrap();
+    assert!(a.audio.crossfade_out.is_none());
+    assert_eq!(
+        track
+            .clips
+            .iter()
+            .map(|clip| (clip.id.as_str(), clip.timeline_start, clip.timeline_end()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("a", 0, 2_000_000),
+            ("new", 2_000_000, 2_500_000),
+            ("b", 2_500_000, 4_000_000),
+        ]
+    );
+}
+
+#[test]
+fn fresh_identifiers_avoid_project_compounds_and_retired_ids() {
+    let mut project = Project::new(CanvasSettings::default());
+    project.insert_asset(video_asset("v1", 10_000_000));
+    project.push_track(track_with(
+        "track_video",
+        TrackKind::Video,
+        vec![media_clip("paste_0", "v1", 0, 0, 1_000_000)],
+    ));
+    let mut compound_timeline =
+        timeline_with("compound-track", vec![text_clip("compound_clip", 0, 1_000)]);
+    Arc::make_mut(&mut compound_timeline.tracks[0]).id = TrackId::from("track_compound");
+    Arc::make_mut(&mut compound_timeline.tracks[0]).kind = TrackKind::OverlayText;
+    let mut compound_clip = text_clip("in_compound", 0, 1_000);
+    compound_clip.effects.push(Effect::new(
+        EffectId::from("fx_compound"),
+        EffectKind::color_grade(),
+    ));
+    Arc::make_mut(&mut compound_timeline.tracks[0]).clips = vec![Arc::new(compound_clip)];
+    project
+        .compounds
+        .insert(CompoundId::from("c1"), compound_timeline);
+    let mut engine = ProjectEngine::new(project).unwrap();
+    assert_eq!(engine.fresh_clip_id("paste_0").as_str(), "paste_0_2");
+    assert_eq!(
+        engine.fresh_clip_id("in_compound").as_str(),
+        "in_compound_2"
+    );
+    assert_eq!(
+        engine.fresh_effect_id("fx_compound").as_str(),
+        "fx_compound_2"
+    );
+    assert_eq!(
+        engine.fresh_track_id("track_video").as_str(),
+        "track_video_2"
+    );
+    assert_eq!(
+        engine.fresh_track_id("track_compound").as_str(),
+        "track_compound_2"
+    );
+
+    // Removing an ID retires it: it must not be generated again by fresh helpers.
+    let mut clip = media_clip("retired_clip", "v1", 2_000_000, 0, 1_000);
+    clip.link_group = Some(LinkGroupId::from("retired_link"));
+    engine
+        .apply(Transaction::new(
+            "add retired clip",
+            EditSource::Human,
+            vec![EditCommand::AddClip {
+                track_id: "track_video".into(),
+                clip: Box::new(clip),
+            }],
+        ))
+        .unwrap();
+    assert_eq!(
+        engine.fresh_link_group_id("retired_link").as_str(),
+        "retired_link_2"
+    );
+    engine
+        .apply(Transaction::new(
+            "remove retired clip",
+            EditSource::Human,
+            vec![EditCommand::RemoveClip {
+                clip_id: "retired_clip".into(),
+            }],
+        ))
+        .unwrap();
+    assert_eq!(
+        engine.fresh_clip_id("retired_clip").as_str(),
+        "retired_clip_2"
+    );
+}
+
+#[test]
+fn locked_track_allows_track_removal_and_reordering() {
+    let mut locked = track_with(
+        "locked",
+        TrackKind::OverlayText,
+        vec![text_clip("a", 0, 1_000)],
+    );
+    locked.locked = true;
+    let other = track_with("other", TrackKind::Audio, vec![]);
+    let project = project_with_tracks(vec![], vec![locked, other], []);
+    let mut engine = ProjectEngine::new(project).unwrap();
+    engine
+        .apply(Transaction::new(
+            "reorder locked track",
+            EditSource::Human,
+            vec![EditCommand::ReorderTrack {
+                track_id: "locked".into(),
+                new_index: 1,
+            }],
+        ))
+        .unwrap();
+    assert_eq!(
+        engine
+            .project()
+            .timeline
+            .tracks
+            .iter()
+            .map(|track| track.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["other", "locked"]
+    );
+    engine
+        .apply(Transaction::new(
+            "remove locked track",
+            EditSource::Human,
+            vec![EditCommand::RemoveTrack {
+                track_id: "locked".into(),
+            }],
+        ))
+        .unwrap();
+    assert_eq!(engine.project().timeline.tracks.len(), 1);
+}
+
+#[test]
+fn clamp_trim_boundary_handles_neighbors_source_limit_and_max_time() {
+    let neighbor_project = project_with_tracks(
+        vec![],
+        vec![track_with(
+            "t1",
+            TrackKind::OverlayText,
+            vec![
+                text_clip("a", 0, 1_000),
+                text_clip("b", 1_000, 2_000),
+                text_clip("c", 4_000, 1_000),
+            ],
+        )],
+        [],
+    );
+    let (start, clip) = neighbor_project
+        .clamp_trim_boundary(&ClipId::from("b"), TrimEdge::Start, 0)
+        .unwrap();
+    assert_eq!(start, 1_000);
+    assert_eq!(clip.timeline_start, 1_000);
+    let (end, clip) = neighbor_project
+        .clamp_trim_boundary(&ClipId::from("b"), TrimEdge::End, 100_000)
+        .unwrap();
+    assert_eq!(end, 4_000);
+    assert_eq!(clip.timeline_end(), 4_000);
+
+    let source_project = simple_project(
+        media_clip("m", "v1", 0, 2_000_000, 2_000_000),
+        TrackKind::Video,
+        vec![video_asset("v1", 10_000_000)],
+    );
+    let (end, clip) = source_project
+        .clamp_trim_boundary(&ClipId::from("m"), TrimEdge::End, i64::MAX)
+        .unwrap();
+    assert_eq!(end, 8_000_000);
+    assert_eq!(clip.duration, 8_000_000);
+    assert_eq!(clip.timeline_end(), 8_000_000);
 }

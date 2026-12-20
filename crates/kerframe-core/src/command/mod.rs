@@ -205,6 +205,22 @@ pub enum PropertyChange {
     AudioMaster {
         value: AudioMaster,
     },
+    TrackLocked {
+        track_id: TrackId,
+        locked: bool,
+    },
+    TrackHidden {
+        track_id: TrackId,
+        hidden: bool,
+    },
+    TrackColor {
+        track_id: TrackId,
+        color: Option<crate::model::TrackColor>,
+    },
+    TrackGain {
+        track_id: TrackId,
+        gain_db: f32,
+    },
     TrackMute {
         track_id: TrackId,
         mute: bool,
@@ -225,7 +241,11 @@ pub enum PropertyChange {
 impl PropertyChange {
     pub fn clip_id(&self) -> Option<&ClipId> {
         match self {
-            Self::TrackMute { .. }
+            Self::TrackLocked { .. }
+            | Self::TrackHidden { .. }
+            | Self::TrackColor { .. }
+            | Self::TrackGain { .. }
+            | Self::TrackMute { .. }
             | Self::TrackAudioEffects { .. }
             | Self::TrackDucking { .. }
             | Self::AudioMaster { .. }
@@ -287,6 +307,18 @@ pub enum EditCommand {
     ReorderTrack {
         track_id: TrackId,
         new_index: usize,
+    },
+    SetWorkArea {
+        range: Option<(TimeUs, TimeUs)>,
+    },
+    DuplicateClips {
+        clip_ids: Vec<ClipId>,
+        delta_us: TimeUs,
+        target_track_offset: i32,
+    },
+    OverwriteClip {
+        track_id: TrackId,
+        clip: Box<Clip>,
     },
     AddClip {
         track_id: TrackId,
@@ -388,6 +420,18 @@ pub(crate) fn apply_command(
             track_id,
             new_index,
         } => asset_track::apply_reorder_track(project, track_id, *new_index),
+        EditCommand::SetWorkArea { range } => {
+            project.timeline.work_area = *range;
+            Ok(())
+        }
+        EditCommand::DuplicateClips {
+            clip_ids,
+            delta_us,
+            target_track_offset,
+        } => clip::duplicate(project, clip_ids, *delta_us, *target_track_offset, retired),
+        EditCommand::OverwriteClip { track_id, clip } => {
+            clip::overwrite(project, track_id, clip, retired)
+        }
         EditCommand::AddClip { track_id, clip } => clip::apply_add_clip(project, track_id, clip),
         EditCommand::RemoveClip { clip_id } => clip::apply_remove_clip(project, clip_id),
         EditCommand::SplitClip { clip_id, at_us } => {
@@ -446,12 +490,26 @@ pub(super) fn locate_track(
         .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))
 }
 
+fn writable_track(project: &crate::model::Project, id: &TrackId) -> Result<usize, CoreError> {
+    let i = locate_track(project, id)?;
+    if project.timeline.tracks[i].locked {
+        return Err(CoreError::validation(format!("track {id} is locked")));
+    }
+    Ok(i)
+}
+
 pub(super) fn locate_clip(
     project: &crate::model::Project,
     clip_id: &ClipId,
 ) -> Result<(usize, usize), CoreError> {
     for (track_index, track) in project.timeline.tracks.iter().enumerate() {
         if let Some(clip_index) = track.clips.iter().position(|clip| &clip.id == clip_id) {
+            if track.locked {
+                return Err(CoreError::validation(format!(
+                    "track {} is locked",
+                    track.id
+                )));
+            }
             return Ok((track_index, clip_index));
         }
     }
@@ -485,7 +543,7 @@ pub(super) fn ensure_clip_id_unique(
     if clip_id.as_str().is_empty() {
         return Err(CoreError::validation("clip id must not be empty"));
     }
-    if project.find_clip(clip_id).is_some() {
+    if project.clip_id_exists(clip_id) {
         return Err(CoreError::DuplicateId {
             kind: "clip",
             id: clip_id.to_string(),
@@ -498,15 +556,98 @@ pub(super) fn ensure_effect_id_unique(
     project: &crate::model::Project,
     effect_id: &EffectId,
 ) -> Result<(), CoreError> {
-    for track in &project.timeline.tracks {
-        for clip in &track.clips {
-            if clip.has_effect(effect_id) {
-                return Err(CoreError::DuplicateId {
-                    kind: "effect",
-                    id: effect_id.to_string(),
-                });
-            }
-        }
+    if project.effect_id_exists(effect_id) {
+        return Err(CoreError::DuplicateId {
+            kind: "effect",
+            id: effect_id.to_string(),
+        });
     }
     Ok(())
+}
+
+impl crate::Project {
+    pub fn preview_trim(
+        &self,
+        id: &ClipId,
+        edge: TrimEdge,
+        boundary: TimeUs,
+    ) -> Result<std::sync::Arc<Clip>, CoreError> {
+        clip::preview_trim(self, id, edge, boundary)
+    }
+
+    /// Clamps `desired` to the nearest boundary that produces a valid local trim preview.
+    pub fn clamp_trim_boundary(
+        &self,
+        id: &ClipId,
+        edge: TrimEdge,
+        desired: TimeUs,
+    ) -> Result<(TimeUs, std::sync::Arc<Clip>), CoreError> {
+        let (track_index, clip_index) = locate_clip(self, id)?;
+        let track = &self.timeline.tracks[track_index];
+        let clip = track
+            .clips
+            .get(clip_index)
+            .ok_or_else(|| CoreError::UnknownClip(id.clone()))?;
+        let original_boundary = match edge {
+            TrimEdge::Start => clip.timeline_start,
+            TrimEdge::End => clip.timeline_end(),
+        };
+        let clamped = match edge {
+            TrimEdge::Start => {
+                let min = if clip_index > 0 {
+                    track.clips[clip_index - 1].timeline_end()
+                } else {
+                    0
+                };
+                let max = clip.timeline_end().saturating_sub(1).max(min);
+                desired.clamp(min, max)
+            }
+            TrimEdge::End => {
+                let min = clip.timeline_start.saturating_add(1);
+                let max = track
+                    .clips
+                    .get(clip_index + 1)
+                    .map_or(TimeUs::MAX, |next| next.timeline_start)
+                    .max(min);
+                desired.clamp(min, max)
+            }
+        };
+        if clamped == original_boundary {
+            return Ok((clamped, std::sync::Arc::clone(clip)));
+        }
+        if let Ok(trimmed) = self.preview_trim(id, edge, clamped) {
+            return Ok((clamped, trimmed));
+        }
+        let (mut lo, mut hi) = if clamped < original_boundary {
+            (clamped, original_boundary)
+        } else {
+            (original_boundary, clamped)
+        };
+        if clamped < original_boundary {
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.preview_trim(id, edge, mid).is_ok() {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+        } else {
+            while lo < hi {
+                let span = hi - lo;
+                let mid = lo + span / 2 + span % 2;
+                if self.preview_trim(id, edge, mid).is_ok() {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+        }
+        let trimmed = if lo == original_boundary {
+            std::sync::Arc::clone(clip)
+        } else {
+            self.preview_trim(id, edge, lo)?
+        };
+        Ok((lo, trimmed))
+    }
 }

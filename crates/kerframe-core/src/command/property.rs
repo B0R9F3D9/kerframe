@@ -31,6 +31,26 @@ pub(super) fn apply_set_property(
             project.audio_master = *value;
             Ok(())
         }
+        PropertyChange::TrackLocked { track_id, locked } => {
+            let i = locate_track(project, track_id)?;
+            std::sync::Arc::make_mut(&mut project.timeline.tracks[i]).locked = *locked;
+            Ok(())
+        }
+        PropertyChange::TrackHidden { track_id, hidden } => {
+            let i = locate_track(project, track_id)?;
+            std::sync::Arc::make_mut(&mut project.timeline.tracks[i]).hidden = *hidden;
+            Ok(())
+        }
+        PropertyChange::TrackColor { track_id, color } => {
+            let i = locate_track(project, track_id)?;
+            std::sync::Arc::make_mut(&mut project.timeline.tracks[i]).color = color.clone();
+            Ok(())
+        }
+        PropertyChange::TrackGain { track_id, gain_db } => {
+            let i = locate_track(project, track_id)?;
+            std::sync::Arc::make_mut(&mut project.timeline.tracks[i]).gain_db = *gain_db;
+            Ok(())
+        }
         PropertyChange::TrackMute { track_id, mute } => {
             let index = locate_track(project, track_id)?;
             let track = project
@@ -52,6 +72,9 @@ pub(super) fn apply_set_property(
             let track = project
                 .track_mut(index)
                 .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
+            if name.trim().is_empty() {
+                return Err(CoreError::validation("empty track name"));
+            }
             track.name = name.clone();
             Ok(())
         }
@@ -255,7 +278,11 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
             };
             *text = value.clone();
         }
-        PropertyChange::TrackMute { .. }
+        PropertyChange::TrackLocked { .. }
+        | PropertyChange::TrackHidden { .. }
+        | PropertyChange::TrackColor { .. }
+        | PropertyChange::TrackGain { .. }
+        | PropertyChange::TrackMute { .. }
         | PropertyChange::TrackDucking { .. }
         | PropertyChange::TrackAudioEffects { .. }
         | PropertyChange::AudioMaster { .. }

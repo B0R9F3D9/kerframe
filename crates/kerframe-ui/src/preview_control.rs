@@ -23,6 +23,11 @@ pub(crate) const SCRUB_DEBOUNCE: Duration = Duration::from_millis(60);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InteractiveEditKind {
     MoveClip,
+    TrimClip,
+    DuplicateClips,
+    VolumeDrag,
+    WorkAreaDrag,
+    TrackGainDrag,
     Scrub,
 }
 
@@ -126,7 +131,7 @@ impl ControllerInner {
         let Some(edit) = state.active_edit else {
             return request;
         };
-        if edit.kind != InteractiveEditKind::MoveClip
+        if edit.kind == InteractiveEditKind::Scrub
             || edit.identity != state.snapshot.identity()
             || edit.revision != state.snapshot.revision()
         {
@@ -139,6 +144,14 @@ impl ControllerInner {
             || active.identity != state.snapshot.identity()
             || active.revision != state.snapshot.revision()
         {
+            return request;
+        }
+        if let Some(t) = active
+            .preview
+            .boundary_frame(state.snapshot.project().canvas.fps)
+        {
+            request.playhead_us = t;
+            request.preview_override = Some(active.preview.clone());
             return request;
         }
         let paused_frame = (!self.transport.is_playing()).then(|| request.render_playhead_us());
@@ -161,7 +174,7 @@ impl ControllerInner {
 
     fn current_override(&self, state: &ControlState) -> Option<PreviewOverride> {
         let edit = state.active_edit?;
-        if edit.kind != InteractiveEditKind::MoveClip
+        if edit.kind == InteractiveEditKind::Scrub
             || edit.identity != state.snapshot.identity()
             || edit.revision != state.snapshot.revision()
         {
@@ -350,7 +363,7 @@ impl PreviewController {
             .active_edit
             .take()
             .is_some_and(|previous| self.inner.clear_override_generation(previous.generation));
-        if kind == InteractiveEditKind::MoveClip {
+        if kind != InteractiveEditKind::Scrub {
             let restore = state.interactive_scrub || cleared;
             state.clear_scrub_timer();
             self.inner.wake.notify_all();
@@ -367,7 +380,13 @@ impl PreviewController {
     pub fn move_preview(&self, token: ActiveInteractiveEdit, placement: Option<PreviewOverride>) {
         let mut state = self.inner.lock_state();
         if !ControllerInner::token_is_current(&state, token)
-            || token.kind != InteractiveEditKind::MoveClip
+            || matches!(
+                token.kind,
+                InteractiveEditKind::Scrub
+                    | InteractiveEditKind::VolumeDrag
+                    | InteractiveEditKind::WorkAreaDrag
+                    | InteractiveEditKind::TrackGainDrag
+            )
         {
             return;
         }
@@ -405,7 +424,7 @@ impl PreviewController {
     pub fn finish_move_edit(&self, token: ActiveInteractiveEdit, submit_base: bool) {
         let mut state = self.inner.lock_state();
         if !ControllerInner::token_is_current(&state, token)
-            || token.kind != InteractiveEditKind::MoveClip
+            || token.kind == InteractiveEditKind::Scrub
         {
             return;
         }
@@ -424,7 +443,13 @@ impl PreviewController {
         {
             return;
         }
-        self.seek_locked(&mut state, time_us, false);
+        self.inner.transport.seek_preserving_playback(time_us);
+        state.interactive_scrub = false;
+        state.deadline = None;
+        state.scrub_last_seek_at = Some(Instant::now());
+        let _ = state.next_scrub_generation();
+        self.inner.wake.notify_all();
+        self.inner.submit_locked(&mut state);
     }
 
     fn seek_locked(&self, state: &mut ControlState, time_us: TimeUs, moving: bool) {
@@ -473,6 +498,27 @@ impl PreviewController {
         }
         if let Some(time_us) = final_time_us {
             self.inner.transport.seek(time_us);
+        }
+        state.active_edit = None;
+        state.clear_scrub_timer();
+        self.inner.wake.notify_all();
+        self.inner.submit_locked(&mut state);
+    }
+
+    /// Ends a ruler click that never became a drag, preserving playback when it was running.
+    pub fn scrub_end_click(&self, token: ActiveInteractiveEdit, final_time_us: Option<TimeUs>) {
+        let mut state = self.inner.lock_state();
+        if !ControllerInner::token_is_current(&state, token)
+            || token.kind != InteractiveEditKind::Scrub
+        {
+            return;
+        }
+        if let Some(time_us) = final_time_us {
+            if self.inner.transport.is_playing() {
+                self.inner.transport.seek_preserving_playback(time_us);
+            } else {
+                self.inner.transport.seek(time_us);
+            }
         }
         state.active_edit = None;
         state.clear_scrub_timer();
@@ -656,6 +702,7 @@ mod tests {
         let second =
             controller.begin_interactive_edit(InteractiveEditKind::MoveClip, identity, revision);
         let placement = PreviewOverride {
+            trim: None,
             clip_id: "a".into(),
             source_start: 0,
             target_track_id: "t".into(),
@@ -770,5 +817,43 @@ mod tests {
             1,
             "cancelled debounce must not fire a second timer"
         );
+    }
+
+    #[test]
+    fn ruler_click_preserves_playback_while_drag_scrub_pauses() {
+        let transport = Arc::new(Transport::new(None, None, 1_000_000));
+        let snapshot = snapshot();
+        let identity = snapshot.identity();
+        let revision = snapshot.revision();
+        let controller =
+            PreviewController::new(snapshot, PreviewScale::Full, Arc::clone(&transport));
+        transport.play();
+        assert!(transport.is_playing());
+        let click =
+            controller.begin_interactive_edit(InteractiveEditKind::Scrub, identity, revision);
+        controller.scrub_begin(click, 300_000);
+        assert!(transport.is_playing(), "ruler click keeps playback running");
+        assert!((300_000..310_000).contains(&transport.playhead_us()));
+        controller.scrub_end_click(click, Some(300_000));
+        assert!(
+            transport.is_playing(),
+            "click release keeps playback running"
+        );
+        assert!(controller.active_edit().is_none());
+
+        let drag =
+            controller.begin_interactive_edit(InteractiveEditKind::Scrub, identity, revision);
+        controller.scrub_begin(drag, 100_000);
+        assert!(transport.is_playing());
+        controller.scrub_update(drag, 200_000);
+        assert!(
+            !transport.is_playing(),
+            "dragging the ruler pauses playback for scrubbing"
+        );
+        assert_eq!(transport.playhead_us(), 200_000);
+        controller.scrub_end(drag, Some(250_000));
+        assert!(!transport.is_playing());
+        assert_eq!(transport.playhead_us(), 250_000);
+        assert!(controller.active_edit().is_none());
     }
 }

@@ -1,9 +1,16 @@
 //! Pure `iced` style functions driven exclusively by [`ThemeTokens`].
 
-use iced::widget::{button, container, text_input};
-use iced::{Background, Border, Shadow};
+use iced::widget::{button, container, text, text_input};
+use iced::{Alignment, Background, Border, Element, Fill, Shadow};
 
 use crate::theme::{ThemeTokens, UiTokens};
+
+/// Shared control sizing and typography scale from `DESIGN_SYSTEM.md` §1.
+pub const CONTROL_HEIGHT: f32 = 24.0;
+pub const COMPACT_HEIGHT: f32 = 20.0;
+pub const FONT_HUD: f32 = 11.0;
+pub const FONT_CONTROL: f32 = 12.0;
+pub const FONT_PRIMARY: f32 = 13.0;
 
 fn border(tokens: &ThemeTokens, color: iced::Color) -> Border {
     Border {
@@ -26,6 +33,25 @@ fn button_style(
         shadow: Shadow::default(),
         snap: true,
     }
+}
+
+/// Vertically centered single-line label for fixed-height buttons.
+#[must_use]
+pub fn button_label<'a, Message: 'a>(
+    label: &'a str,
+    size: f32,
+    font: Option<iced::Font>,
+    center_x: bool,
+) -> Element<'a, Message> {
+    let mut label = text(label).size(size);
+    if let Some(font) = font {
+        label = label.font(font);
+    }
+    let mut content = container(label).height(Fill).align_y(Alignment::Center);
+    if center_x {
+        content = content.width(Fill).align_x(Alignment::Center);
+    }
+    content.into()
 }
 
 #[must_use]

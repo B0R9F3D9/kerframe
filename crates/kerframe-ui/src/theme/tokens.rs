@@ -1,4 +1,4 @@
-//! Theme token schema, validation and the built-in Shadcn Zinc palette.
+//! Theme token schema, validation, raw-to-resolved defaults and the built-in Shadcn Zinc palette.
 
 use std::fmt;
 
@@ -8,18 +8,24 @@ use thiserror::Error;
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 pub const NEUTRAL_VIEWPORT: HexColor = HexColor::new(5, 5, 5);
 
-/// Validated sRGB hex color stored as three 8-bit channels.
+/// Validated sRGB hex color with an optional 8-bit alpha channel (`#RRGGBB` or `#RRGGBBAA`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct HexColor {
     pub r: u8,
     pub g: u8,
     pub b: u8,
+    pub a: u8,
 }
 
 impl HexColor {
     #[must_use]
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
+        Self { r, g, b, a: 255 }
+    }
+
+    #[must_use]
+    pub const fn new_rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
     }
 
     pub fn parse(text: &str) -> Result<Self, ThemeError> {
@@ -35,33 +41,38 @@ impl HexColor {
                 .map_err(|_| ThemeError::InvalidColor(text.to_owned()))?;
             u8::from_str_radix(pair, 16).map_err(|_| ThemeError::InvalidColor(text.to_owned()))
         };
+        let short = |index: usize| -> Result<u8, ThemeError> {
+            let value = char::from(digits[index])
+                .to_digit(16)
+                .ok_or_else(|| ThemeError::InvalidColor(text.to_owned()))?;
+            Ok((value * 17) as u8)
+        };
         match digits.len() {
+            3 => Ok(Self::new(short(0)?, short(1)?, short(2)?)),
+            4 => Ok(Self::new_rgba(short(0)?, short(1)?, short(2)?, short(3)?)),
             6 => Ok(Self::new(channel(0)?, channel(2)?, channel(4)?)),
-            3 => {
-                let expand = |byte: u8| -> Result<u8, ThemeError> {
-                    let value = char::from(byte)
-                        .to_digit(16)
-                        .ok_or_else(|| ThemeError::InvalidColor(text.to_owned()))?;
-                    Ok((value * 17) as u8)
-                };
-                Ok(Self::new(
-                    expand(digits[0])?,
-                    expand(digits[1])?,
-                    expand(digits[2])?,
-                ))
-            }
+            8 => Ok(Self::new_rgba(
+                channel(0)?,
+                channel(2)?,
+                channel(4)?,
+                channel(6)?,
+            )),
             _ => Err(ThemeError::InvalidColor(text.to_owned())),
         }
     }
 
     #[must_use]
     pub fn to_hex(self) -> String {
-        format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+        if self.a == 255 {
+            format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+        } else {
+            format!("#{:02x}{:02x}{:02x}{:02x}", self.r, self.g, self.b, self.a)
+        }
     }
 
     #[must_use]
     pub fn to_iced(self) -> iced::Color {
-        iced::Color::from_rgb8(self.r, self.g, self.b)
+        iced::Color::from_rgba8(self.r, self.g, self.b, f32::from(self.a) / 255.0)
     }
 }
 
@@ -92,7 +103,7 @@ pub enum Appearance {
     Light,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct UiTokens {
     pub bg_base: HexColor,
     pub bg_panel: HexColor,
@@ -108,18 +119,18 @@ pub struct UiTokens {
     pub danger: HexColor,
     pub warning: HexColor,
     pub success: HexColor,
+    pub context_menu_bg: HexColor,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MetricTokens {
     pub radius_sm: f32,
     pub radius_md: f32,
     pub border_width: f32,
     pub panel_gap: f32,
-    pub ui_scale: f32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct NleTokens {
     pub viewport_bg: HexColor,
     pub playhead: HexColor,
@@ -135,20 +146,260 @@ pub struct NleTokens {
     pub clip_text_border: HexColor,
     pub waveform_fill: HexColor,
     pub keyframe_diamond: HexColor,
+    pub work_area_fill: HexColor,
+    pub clip_volume_line: HexColor,
+    pub meter_green: HexColor,
+    pub meter_yellow: HexColor,
+    pub meter_red: HexColor,
+    pub badge_bg: HexColor,
+    pub safe_zone_guide: HexColor,
+    pub track_color_blue: HexColor,
+    pub track_color_teal: HexColor,
+    pub track_color_green: HexColor,
+    pub track_color_yellow: HexColor,
+    pub track_color_orange: HexColor,
+    pub track_color_red: HexColor,
+    pub track_color_purple: HexColor,
+    pub track_color_gray: HexColor,
+    pub meter_clip: HexColor,
     pub agent_highlight: HexColor,
 }
 
 /// Complete, validated visual token set for one Kerframe theme.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ThemeTokens {
     pub schema_version: u32,
     pub id: String,
     pub name: String,
-    #[serde(default)]
     pub appearance: Appearance,
     pub ui: UiTokens,
     pub metrics: MetricTokens,
     pub nle: NleTokens,
+    /// Effective UI scale resolved from `settings.json` (`appearance.ui_scale`), never a theme field.
+    #[serde(skip)]
+    pub ui_scale: f32,
+}
+
+/// Raw JSON document accepted from built-in or user theme files. Only the core UI palette and
+/// metadata are required; `metrics`, `nle` and specialized `ui` tokens are optional and derived.
+#[derive(Deserialize)]
+struct RawTheme {
+    schema_version: u32,
+    id: String,
+    name: String,
+    appearance: Appearance,
+    ui: RawUi,
+    #[serde(default)]
+    metrics: RawMetrics,
+    #[serde(default)]
+    nle: RawNle,
+}
+
+#[derive(Deserialize)]
+struct RawUi {
+    bg_base: HexColor,
+    bg_panel: HexColor,
+    bg_surface: HexColor,
+    bg_hover: HexColor,
+    border_subtle: HexColor,
+    border_strong: HexColor,
+    text_primary: HexColor,
+    text_secondary: HexColor,
+    text_muted: HexColor,
+    accent: HexColor,
+    accent_foreground: HexColor,
+    danger: HexColor,
+    warning: HexColor,
+    success: HexColor,
+    #[serde(default)]
+    context_menu_bg: Option<HexColor>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawMetrics {
+    radius_sm: Option<f32>,
+    radius_md: Option<f32>,
+    border_width: Option<f32>,
+    panel_gap: Option<f32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawNle {
+    viewport_bg: Option<HexColor>,
+    playhead: Option<HexColor>,
+    selection_ring: Option<HexColor>,
+    snap_guide: Option<HexColor>,
+    ruler_text: Option<HexColor>,
+    ruler_tick: Option<HexColor>,
+    clip_video_bg: Option<HexColor>,
+    clip_video_border: Option<HexColor>,
+    clip_audio_bg: Option<HexColor>,
+    clip_audio_border: Option<HexColor>,
+    clip_text_bg: Option<HexColor>,
+    clip_text_border: Option<HexColor>,
+    waveform_fill: Option<HexColor>,
+    keyframe_diamond: Option<HexColor>,
+    work_area_fill: Option<HexColor>,
+    clip_volume_line: Option<HexColor>,
+    meter_green: Option<HexColor>,
+    meter_yellow: Option<HexColor>,
+    meter_red: Option<HexColor>,
+    badge_bg: Option<HexColor>,
+    safe_zone_guide: Option<HexColor>,
+    track_color_blue: Option<HexColor>,
+    track_color_teal: Option<HexColor>,
+    track_color_green: Option<HexColor>,
+    track_color_yellow: Option<HexColor>,
+    track_color_orange: Option<HexColor>,
+    track_color_red: Option<HexColor>,
+    track_color_purple: Option<HexColor>,
+    track_color_gray: Option<HexColor>,
+    meter_clip: Option<HexColor>,
+    agent_highlight: Option<HexColor>,
+}
+
+fn mix(left: HexColor, right: HexColor, amount: f32) -> HexColor {
+    let blend = |a: u8, b: u8| -> u8 {
+        (f32::from(a) + (f32::from(b) - f32::from(a)) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    HexColor::new_rgba(
+        blend(left.r, right.r),
+        blend(left.g, right.g),
+        blend(left.b, right.b),
+        blend(left.a, right.a),
+    )
+}
+
+fn with_alpha(color: HexColor, alpha: u8) -> HexColor {
+    HexColor::new_rgba(color.r, color.g, color.b, alpha)
+}
+
+impl RawTheme {
+    fn resolve(self) -> ThemeTokens {
+        let context_menu_bg = self.ui.context_menu_bg.unwrap_or(self.ui.bg_surface);
+        let ui = UiTokens {
+            bg_base: self.ui.bg_base,
+            bg_panel: self.ui.bg_panel,
+            bg_surface: self.ui.bg_surface,
+            bg_hover: self.ui.bg_hover,
+            border_subtle: self.ui.border_subtle,
+            border_strong: self.ui.border_strong,
+            text_primary: self.ui.text_primary,
+            text_secondary: self.ui.text_secondary,
+            text_muted: self.ui.text_muted,
+            accent: self.ui.accent,
+            accent_foreground: self.ui.accent_foreground,
+            danger: self.ui.danger,
+            warning: self.ui.warning,
+            success: self.ui.success,
+            context_menu_bg,
+        };
+        let metrics = MetricTokens {
+            radius_sm: self.metrics.radius_sm.unwrap_or(4.0),
+            radius_md: self.metrics.radius_md.unwrap_or(6.0),
+            border_width: self.metrics.border_width.unwrap_or(1.0),
+            panel_gap: self.metrics.panel_gap.unwrap_or(1.0),
+        };
+        let clip_video_bg = self
+            .nle
+            .clip_video_bg
+            .unwrap_or_else(|| mix(ui.bg_surface, ui.accent, 0.16));
+        let clip_audio_bg = self
+            .nle
+            .clip_audio_bg
+            .unwrap_or_else(|| mix(ui.bg_surface, ui.success, 0.18));
+        let clip_text_bg = self
+            .nle
+            .clip_text_bg
+            .unwrap_or_else(|| mix(ui.bg_surface, ui.warning, 0.16));
+        let meter_red = self.nle.meter_red.unwrap_or(ui.danger);
+        let nle = NleTokens {
+            viewport_bg: self.nle.viewport_bg.unwrap_or(ui.bg_base),
+            playhead: self.nle.playhead.unwrap_or(ui.danger),
+            selection_ring: self.nle.selection_ring.unwrap_or(ui.text_primary),
+            snap_guide: self.nle.snap_guide.unwrap_or(ui.warning),
+            ruler_text: self.nle.ruler_text.unwrap_or(ui.text_muted),
+            ruler_tick: self.nle.ruler_tick.unwrap_or(ui.border_subtle),
+            clip_video_bg,
+            clip_video_border: self
+                .nle
+                .clip_video_border
+                .unwrap_or_else(|| mix(clip_video_bg, ui.text_primary, 0.20)),
+            clip_audio_bg,
+            clip_audio_border: self
+                .nle
+                .clip_audio_border
+                .unwrap_or_else(|| mix(clip_audio_bg, ui.text_primary, 0.18)),
+            clip_text_bg,
+            clip_text_border: self
+                .nle
+                .clip_text_border
+                .unwrap_or_else(|| mix(clip_text_bg, ui.text_primary, 0.16)),
+            waveform_fill: self.nle.waveform_fill.unwrap_or(ui.success),
+            keyframe_diamond: self.nle.keyframe_diamond.unwrap_or(ui.warning),
+            work_area_fill: self
+                .nle
+                .work_area_fill
+                .unwrap_or_else(|| with_alpha(ui.accent, 0x40)),
+            clip_volume_line: self.nle.clip_volume_line.unwrap_or(ui.warning),
+            meter_green: self.nle.meter_green.unwrap_or(ui.success),
+            meter_yellow: self.nle.meter_yellow.unwrap_or(ui.warning),
+            meter_red,
+            badge_bg: self.nle.badge_bg.unwrap_or(ui.bg_hover),
+            safe_zone_guide: self
+                .nle
+                .safe_zone_guide
+                .unwrap_or_else(|| with_alpha(ui.text_secondary, 0x99)),
+            track_color_blue: self
+                .nle
+                .track_color_blue
+                .unwrap_or(HexColor::new(59, 130, 246)),
+            track_color_teal: self
+                .nle
+                .track_color_teal
+                .unwrap_or(HexColor::new(45, 212, 191)),
+            track_color_green: self
+                .nle
+                .track_color_green
+                .unwrap_or(HexColor::new(34, 197, 94)),
+            track_color_yellow: self
+                .nle
+                .track_color_yellow
+                .unwrap_or(HexColor::new(234, 179, 8)),
+            track_color_orange: self
+                .nle
+                .track_color_orange
+                .unwrap_or(HexColor::new(249, 115, 22)),
+            track_color_red: self
+                .nle
+                .track_color_red
+                .unwrap_or(HexColor::new(239, 68, 68)),
+            track_color_purple: self
+                .nle
+                .track_color_purple
+                .unwrap_or(HexColor::new(168, 85, 247)),
+            track_color_gray: self
+                .nle
+                .track_color_gray
+                .unwrap_or(HexColor::new(161, 161, 170)),
+            meter_clip: self.nle.meter_clip.unwrap_or(meter_red),
+            agent_highlight: self.nle.agent_highlight.unwrap_or(ui.accent),
+        };
+        ThemeTokens {
+            schema_version: self.schema_version,
+            id: self.id,
+            name: self.name,
+            appearance: self.appearance,
+            ui,
+            metrics,
+            nle,
+            ui_scale: 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -167,10 +418,19 @@ pub enum ThemeError {
     Io(#[from] std::io::Error),
 }
 
+impl<'de> Deserialize<'de> for ThemeTokens {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let tokens = RawTheme::deserialize(deserializer)?.resolve();
+        tokens.validate().map_err(serde::de::Error::custom)?;
+        Ok(tokens)
+    }
+}
+
 impl ThemeTokens {
-    /// Parses and validates a JSON theme document.
+    /// Parses a raw theme document, derives optional tokens and validates the result.
     pub fn from_json(text: &str) -> Result<Self, ThemeError> {
-        let tokens: Self = serde_json::from_str(text)?;
+        let raw: RawTheme = serde_json::from_str(text)?;
+        let tokens = raw.resolve();
         tokens.validate()?;
         Ok(tokens)
     }
@@ -196,7 +456,6 @@ impl ThemeTokens {
             ("radius_md", metrics.radius_md, 0.0, 32.0),
             ("border_width", metrics.border_width, 0.5, 8.0),
             ("panel_gap", metrics.panel_gap, 0.0, 32.0),
-            ("ui_scale", metrics.ui_scale, 0.5, 4.0),
         ];
         for (name, value, min, max) in values {
             if !value.is_finite() || !(min..=max).contains(&value) {
@@ -263,11 +522,11 @@ fn apply_override(tokens: &mut ThemeTokens, key: &str, value: &str) -> Result<()
         ("ui", "danger") => set_color(&mut tokens.ui.danger, value),
         ("ui", "warning") => set_color(&mut tokens.ui.warning, value),
         ("ui", "success") => set_color(&mut tokens.ui.success, value),
+        ("ui", "context_menu_bg") => set_color(&mut tokens.ui.context_menu_bg, value),
         ("metrics", "radius_sm") => set_metric(&mut tokens.metrics.radius_sm, value),
         ("metrics", "radius_md") => set_metric(&mut tokens.metrics.radius_md, value),
         ("metrics", "border_width") => set_metric(&mut tokens.metrics.border_width, value),
         ("metrics", "panel_gap") => set_metric(&mut tokens.metrics.panel_gap, value),
-        ("metrics", "ui_scale") => set_metric(&mut tokens.metrics.ui_scale, value),
         ("nle", "viewport_bg") => set_color(&mut tokens.nle.viewport_bg, value),
         ("nle", "playhead") => set_color(&mut tokens.nle.playhead, value),
         ("nle", "selection_ring") => set_color(&mut tokens.nle.selection_ring, value),
@@ -282,6 +541,22 @@ fn apply_override(tokens: &mut ThemeTokens, key: &str, value: &str) -> Result<()
         ("nle", "clip_text_border") => set_color(&mut tokens.nle.clip_text_border, value),
         ("nle", "waveform_fill") => set_color(&mut tokens.nle.waveform_fill, value),
         ("nle", "keyframe_diamond") => set_color(&mut tokens.nle.keyframe_diamond, value),
+        ("nle", "work_area_fill") => set_color(&mut tokens.nle.work_area_fill, value),
+        ("nle", "clip_volume_line") => set_color(&mut tokens.nle.clip_volume_line, value),
+        ("nle", "meter_green") => set_color(&mut tokens.nle.meter_green, value),
+        ("nle", "meter_yellow") => set_color(&mut tokens.nle.meter_yellow, value),
+        ("nle", "meter_red") => set_color(&mut tokens.nle.meter_red, value),
+        ("nle", "badge_bg") => set_color(&mut tokens.nle.badge_bg, value),
+        ("nle", "safe_zone_guide") => set_color(&mut tokens.nle.safe_zone_guide, value),
+        ("nle", "track_color_blue") => set_color(&mut tokens.nle.track_color_blue, value),
+        ("nle", "track_color_teal") => set_color(&mut tokens.nle.track_color_teal, value),
+        ("nle", "track_color_green") => set_color(&mut tokens.nle.track_color_green, value),
+        ("nle", "track_color_yellow") => set_color(&mut tokens.nle.track_color_yellow, value),
+        ("nle", "track_color_orange") => set_color(&mut tokens.nle.track_color_orange, value),
+        ("nle", "track_color_red") => set_color(&mut tokens.nle.track_color_red, value),
+        ("nle", "track_color_purple") => set_color(&mut tokens.nle.track_color_purple, value),
+        ("nle", "track_color_gray") => set_color(&mut tokens.nle.track_color_gray, value),
+        ("nle", "meter_clip") => set_color(&mut tokens.nle.meter_clip, value),
         ("nle", "agent_highlight") => set_color(&mut tokens.nle.agent_highlight, value),
         _ => Err(ThemeError::UnknownOverride(key.to_owned())),
     }
@@ -311,13 +586,13 @@ pub fn fallback_shadcn_zinc() -> ThemeTokens {
             danger: color(239, 68, 68),
             warning: color(234, 179, 8),
             success: color(34, 197, 94),
+            context_menu_bg: color(24, 24, 27),
         },
         metrics: MetricTokens {
             radius_sm: 4.0,
             radius_md: 6.0,
             border_width: 1.0,
             panel_gap: 1.0,
-            ui_scale: 1.0,
         },
         nle: NleTokens {
             viewport_bg: color(5, 5, 5),
@@ -334,8 +609,25 @@ pub fn fallback_shadcn_zinc() -> ThemeTokens {
             clip_text_border: color(79, 60, 43),
             waveform_fill: color(74, 222, 128),
             keyframe_diamond: color(251, 191, 36),
+            work_area_fill: HexColor::new_rgba(36, 59, 83, 153),
+            clip_volume_line: color(251, 191, 36),
+            meter_green: color(34, 197, 94),
+            meter_yellow: color(234, 179, 8),
+            meter_red: color(239, 68, 68),
+            badge_bg: color(39, 39, 42),
+            safe_zone_guide: HexColor::new_rgba(161, 161, 170, 0x99),
+            track_color_blue: color(59, 130, 246),
+            track_color_teal: color(45, 212, 191),
+            track_color_green: color(34, 197, 94),
+            track_color_yellow: color(234, 179, 8),
+            track_color_orange: color(249, 115, 22),
+            track_color_red: color(239, 68, 68),
+            track_color_purple: color(168, 85, 247),
+            track_color_gray: color(161, 161, 170),
+            meter_clip: color(239, 68, 68),
             agent_highlight: color(129, 140, 248),
         },
+        ui_scale: 1.0,
     }
 }
 
@@ -344,7 +636,7 @@ mod tests {
     use super::{Appearance, HexColor, NEUTRAL_VIEWPORT, ThemeError, ThemeTokens};
 
     #[test]
-    fn parses_colors_and_rejects_malformed_hex() {
+    fn parses_colors_including_alpha_and_rejects_malformed_hex() {
         assert_eq!(
             HexColor::parse("#09090b").ok(),
             Some(HexColor::new(9, 9, 11))
@@ -353,13 +645,74 @@ mod tests {
             HexColor::parse("#abc").ok(),
             Some(HexColor::new(170, 187, 204))
         );
+        assert_eq!(
+            HexColor::parse("#11223344").ok(),
+            Some(HexColor::new_rgba(17, 34, 51, 68))
+        );
+        assert_eq!(
+            HexColor::parse("#1234").ok(),
+            Some(HexColor::new_rgba(17, 34, 51, 68))
+        );
         assert_eq!(HexColor::new(9, 9, 11).to_hex(), "#09090b");
-        for bad in ["09090b", "#12345", "#ggg", "#1234567", "#+f+f+f", "#-1-2-3"] {
+        assert_eq!(HexColor::new_rgba(17, 34, 51, 68).to_hex(), "#11223344");
+        for bad in [
+            "09090b",
+            "#12345",
+            "#ggg",
+            "#1234567",
+            "#+f+f+f",
+            "#-1-2-3",
+            "#123456789",
+        ] {
             assert!(matches!(
                 HexColor::parse(bad),
                 Err(ThemeError::InvalidColor(_))
             ));
         }
+    }
+
+    #[test]
+    fn minimal_theme_derives_optional_tokens_and_alpha() {
+        let minimal = r##"{
+            "schema_version": 1,
+            "id": "minimal",
+            "name": "Minimal",
+            "appearance": "dark",
+            "ui": {
+                "bg_base": "#09090b", "bg_panel": "#111113", "bg_surface": "#18181b",
+                "bg_hover": "#27272a", "border_subtle": "#27272a", "border_strong": "#3f3f46",
+                "text_primary": "#fafafa", "text_secondary": "#a1a1aa", "text_muted": "#71717a",
+                "accent": "#fafafa", "accent_foreground": "#09090b", "danger": "#ef4444",
+                "warning": "#eab308", "success": "#22c55e"
+            }
+        }"##;
+        let mut doc: serde_json::Value = serde_json::from_str(minimal).unwrap();
+        doc["nle"] = serde_json::json!({"clip_video_bg":"#123","clip_audio_bg":"#345","clip_text_bg":"#678","meter_red":"#abc","future_token":true});
+        let t: ThemeTokens = serde_json::from_value(doc.clone()).unwrap();
+        assert_eq!(t.ui_scale, 1.);
+        assert_eq!(t.ui.context_menu_bg, t.ui.bg_surface);
+        assert_eq!(t.nle.meter_clip, HexColor::parse("#abc").unwrap());
+        for (color, border, amount) in [
+            ("#123", t.nle.clip_video_border, 0.20),
+            ("#345", t.nle.clip_audio_border, 0.18),
+            ("#678", t.nle.clip_text_border, 0.16),
+        ] {
+            assert_eq!(
+                border,
+                super::mix(HexColor::parse(color).unwrap(), t.ui.text_primary, amount)
+            );
+        }
+        doc["id"] = serde_json::json!("bad.id");
+        assert!(serde_json::from_value::<ThemeTokens>(doc).is_err());
+        let tokens = ThemeTokens::from_json(minimal).unwrap();
+        assert_eq!(tokens.appearance, Appearance::Dark);
+        assert_eq!(tokens.ui.context_menu_bg, tokens.ui.bg_surface);
+        assert_eq!(tokens.nle.playhead, tokens.ui.danger);
+        assert_eq!(tokens.nle.meter_green, tokens.ui.success);
+        assert_eq!(tokens.nle.meter_clip, tokens.ui.danger);
+        assert_eq!(tokens.nle.work_area_fill.a, 0x40);
+        assert_eq!(tokens.metrics.radius_sm, 4.0);
+        assert_eq!(tokens.ui_scale, 1.0);
     }
 
     #[test]

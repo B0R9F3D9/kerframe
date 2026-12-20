@@ -599,7 +599,24 @@ impl Transition {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackColor {
+    Blue,
+    Teal,
+    Green,
+    Yellow,
+    Orange,
+    Purple,
+    Red,
+    Gray,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub color: Option<TrackColor>,
     pub id: TrackId,
     pub kind: TrackKind,
     #[serde(default)]
@@ -632,6 +649,8 @@ impl Track {
             mute: false,
             solo: false,
             locked: false,
+            gain_db: 0.,
+            color: None,
             hidden: false,
             audio_effects: Vec::new(),
             ducking: None,
@@ -652,6 +671,8 @@ impl Track {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Timeline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_area: Option<(TimeUs, TimeUs)>,
     #[serde(default)]
     pub tracks: Vec<Arc<Track>>,
 }
@@ -1582,6 +1603,37 @@ impl Project {
         })
     }
 
+    pub(crate) fn clip_id_exists(&self, clip_id: &ClipId) -> bool {
+        std::iter::once(&self.timeline)
+            .chain(self.compounds.values())
+            .flat_map(|timeline| &timeline.tracks)
+            .flat_map(|track| &track.clips)
+            .any(|clip| &clip.id == clip_id)
+    }
+
+    pub(crate) fn effect_id_exists(&self, effect_id: &EffectId) -> bool {
+        std::iter::once(&self.timeline)
+            .chain(self.compounds.values())
+            .flat_map(|timeline| &timeline.tracks)
+            .flat_map(|track| &track.clips)
+            .any(|clip| clip.effects.iter().any(|effect| &effect.id == effect_id))
+    }
+
+    pub(crate) fn track_id_exists(&self, track_id: &TrackId) -> bool {
+        std::iter::once(&self.timeline)
+            .chain(self.compounds.values())
+            .flat_map(|timeline| &timeline.tracks)
+            .any(|track| &track.id == track_id)
+    }
+
+    pub(crate) fn link_group_exists(&self, group: &LinkGroupId) -> bool {
+        std::iter::once(&self.timeline)
+            .chain(self.compounds.values())
+            .flat_map(|timeline| &timeline.tracks)
+            .flat_map(|track| &track.clips)
+            .any(|clip| clip.link_group.as_ref() == Some(group))
+    }
+
     pub fn find_asset(&self, asset_id: &AssetId) -> Option<&Asset> {
         self.assets.get(asset_id).map(Arc::as_ref)
     }
@@ -1604,6 +1656,11 @@ impl Project {
                 )));
             }
             asset.validate()?;
+        }
+        for timeline in std::iter::once(&self.timeline).chain(self.compounds.values()) {
+            if timeline.work_area.is_some_and(|(a, b)| a < 0 || a >= b) {
+                return Err(CoreError::validation("invalid work area"));
+            }
         }
         self.validate_compounds()?;
         validate_unique_ids(self)?;
@@ -1685,7 +1742,12 @@ impl Project {
         Ok(())
     }
 
-    fn validate_track(&self, track: &Track) -> Result<(), CoreError> {
+    pub(crate) fn validate_track(&self, track: &Track) -> Result<(), CoreError> {
+        if !(-96.0..=24.0).contains(&track.gain_db)
+            || (track.kind != TrackKind::Audio && track.gain_db != 0.)
+        {
+            return Err(CoreError::validation("invalid track gain"));
+        }
         if track.id.as_str().is_empty() {
             return Err(CoreError::validation("track id must not be empty"));
         }
@@ -1708,6 +1770,105 @@ impl Project {
         validate_track_sequence(track)?;
         self.validate_transitions(track)?;
         self.validate_audio_crossfades(track)
+    }
+
+    pub(crate) fn repair_track_transitions(&mut self, track_index: usize) {
+        let Some(mut track) = self
+            .timeline
+            .tracks
+            .get(track_index)
+            .map(|track| (**track).clone())
+        else {
+            return;
+        };
+        if track.kind == TrackKind::Audio {
+            track.transitions.clear();
+            self.timeline.tracks[track_index] = Arc::new(track);
+            return;
+        }
+        let mut original = std::mem::take(&mut track.transitions);
+        original.sort_by_key(|transition| {
+            track
+                .clips
+                .iter()
+                .find(|clip| clip.id == transition.left_clip_id)
+                .map_or(TimeUs::MAX, |clip| clip.timeline_end())
+        });
+        let mut kept: Vec<Transition> = Vec::new();
+        let mut pairs = BTreeSet::new();
+        let mut previous_left_end: Option<TimeUs> = None;
+        for transition in original {
+            let pair = (
+                transition.left_clip_id.clone(),
+                transition.right_clip_id.clone(),
+            );
+            if pairs.contains(&pair) {
+                continue;
+            }
+            let Some(left_index) = track
+                .clips
+                .iter()
+                .position(|clip| clip.id == transition.left_clip_id)
+            else {
+                continue;
+            };
+            let Some(right_index) = track
+                .clips
+                .iter()
+                .position(|clip| clip.id == transition.right_clip_id)
+            else {
+                continue;
+            };
+            if right_index != left_index + 1 {
+                continue;
+            }
+            let left = &track.clips[left_index];
+            let right = &track.clips[right_index];
+            if left.timeline_end() != right.timeline_start {
+                continue;
+            }
+            if previous_left_end.is_some_and(|previous| left.timeline_end() < previous) {
+                continue;
+            }
+            if self
+                .validate_transition_handles(
+                    left,
+                    right,
+                    transition.overlap_after_end(),
+                    transition.overlap_before_start(),
+                )
+                .is_err()
+            {
+                continue;
+            }
+            let overlap_ok = track.clips.iter().all(|clip| {
+                let mut before: TimeUs = kept
+                    .iter()
+                    .filter(|existing| existing.right_clip_id == clip.id)
+                    .map(Transition::overlap_before_start)
+                    .sum();
+                let mut after: TimeUs = kept
+                    .iter()
+                    .filter(|existing| existing.left_clip_id == clip.id)
+                    .map(Transition::overlap_after_end)
+                    .sum();
+                if transition.right_clip_id == clip.id {
+                    before = before.saturating_add(transition.overlap_before_start());
+                }
+                if transition.left_clip_id == clip.id {
+                    after = after.saturating_add(transition.overlap_after_end());
+                }
+                before.saturating_add(after) <= clip.duration
+            });
+            if !overlap_ok {
+                continue;
+            }
+            pairs.insert(pair);
+            previous_left_end = Some(left.timeline_end());
+            kept.push(transition);
+        }
+        track.transitions = kept;
+        self.timeline.tracks[track_index] = Arc::new(track);
     }
 
     fn validate_transitions(&self, track: &Track) -> Result<(), CoreError> {

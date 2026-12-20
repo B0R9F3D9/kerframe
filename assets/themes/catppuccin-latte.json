@@ -17,14 +17,14 @@
     "accent_foreground": "#eff1f5",
     "danger": "#d20f39",
     "warning": "#df8e1d",
-    "success": "#40a02b"
+    "success": "#40a02b",
+    "context_menu_bg": "#dce0e8"
   },
   "metrics": {
     "radius_sm": 4.0,
     "radius_md": 6.0,
     "border_width": 1.0,
-    "panel_gap": 1.0,
-    "ui_scale": 1.0
+    "panel_gap": 1.0
   },
   "nle": {
     "viewport_bg": "#dce0e8",
@@ -41,6 +41,22 @@
     "clip_text_border": "#df8e1d",
     "waveform_fill": "#40a02b",
     "keyframe_diamond": "#df8e1d",
-    "agent_highlight": "#7287fd"
+    "agent_highlight": "#7287fd",
+    "work_area_fill": "#1e66f555",
+    "clip_volume_line": "#df8e1d",
+    "meter_green": "#40a02b",
+    "meter_yellow": "#df8e1d",
+    "meter_red": "#d20f39",
+    "badge_bg": "#ccd0da",
+    "safe_zone_guide": "#a1a1aa99",
+    "track_color_blue": "#1e66f5",
+    "track_color_teal": "#179299",
+    "track_color_green": "#40a02b",
+    "track_color_yellow": "#df8e1d",
+    "track_color_orange": "#fe640b",
+    "track_color_red": "#d20f39",
+    "track_color_purple": "#8839ef",
+    "track_color_gray": "#6c6f85",
+    "meter_clip": "#d20f39"
   }
 }

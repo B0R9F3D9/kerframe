@@ -196,6 +196,10 @@ fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&
         hasher.update(&(value.len() as u64).to_le_bytes());
         hasher.update(value.as_bytes());
     }
+    if let Some((edge, t)) = preview_override.trim {
+        hasher.update(&[edge as u8]);
+        hasher.update(&t.to_le_bytes());
+    }
     hasher.update(&preview_override.source_start.to_le_bytes());
     hasher.update(&preview_override.timeline_start.to_le_bytes());
 }
@@ -1484,6 +1488,7 @@ mod tests {
         let snapshot = snapshot(project_with_canvas(16, 16));
         let base = request(&snapshot, 0, PreviewScale::Full);
         let moved_override = PreviewOverride {
+            trim: None,
             clip_id: ClipId::from("c1"),
             source_start: 0,
             target_track_id: TrackId::from("t2"),
@@ -1561,6 +1566,7 @@ mod tests {
         let moved = PreviewRequest {
             snapshot: Arc::clone(&snapshot),
             preview_override: Some(PreviewOverride {
+                trim: None,
                 clip_id: ClipId::from("title"),
                 source_start: 0,
                 target_track_id: TrackId::from("text"),
@@ -2718,6 +2724,7 @@ mod tests {
         let moved = PreviewRequest {
             snapshot: Arc::clone(&snapshot),
             preview_override: Some(PreviewOverride {
+                trim: None,
                 clip_id: ClipId::from("title"),
                 source_start: 0,
                 target_track_id: TrackId::from("text"),

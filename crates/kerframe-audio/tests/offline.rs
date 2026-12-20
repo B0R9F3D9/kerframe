@@ -406,6 +406,8 @@ fn mute_solo_and_disabled_clips_do_not_contribute_audio() -> TestResult {
     on.audio.micro_fade_us = 0;
     let mut audible = track("solo", [on, disabled]);
     audible.solo = true;
+    audible.hidden = true;
+    audible.gain_db = -20.;
     let mut muted = track("muted", [new_clip("muted-clip", &asset, 0, 0, 10_000)]);
     muted.solo = true;
     muted.mute = true;
@@ -423,7 +425,11 @@ fn mute_solo_and_disabled_clips_do_not_contribute_audio() -> TestResult {
     let pcm = read_pcm(&project, &sources, BLOCKS)?;
     for plane in pcm {
         assert_eq!(plane.len(), 1_440);
-        assert!(plane[..480].iter().all(|&sample| sample == 0.25));
+        assert!(
+            plane[..480]
+                .iter()
+                .all(|&sample| (sample - 0.025).abs() < 1e-6)
+        );
         assert!(plane[480..].iter().all(|&sample| sample == 0.0));
     }
     Ok(())

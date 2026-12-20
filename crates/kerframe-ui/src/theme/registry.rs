@@ -189,4 +189,105 @@ mod tests {
         let _ = load_theme_file;
         Ok(())
     }
+
+    #[test]
+    fn minimal_user_theme_loads_with_optional_defaults_and_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let minimal = r##"{
+            "schema_version": 1,
+            "id": "minimal-user",
+            "name": "Minimal User",
+            "appearance": "light",
+            "ui": {
+                "bg_base": "#ffffff", "bg_panel": "#f4f4f5", "bg_surface": "#fafafa",
+                "bg_hover": "#e4e4e7", "border_subtle": "#e4e4e7", "border_strong": "#a1a1aa",
+                "text_primary": "#09090b", "text_secondary": "#52525b", "text_muted": "#71717a",
+                "accent": "#18181b", "accent_foreground": "#fafafa", "danger": "#dc2626",
+                "warning": "#d97706", "success": "#16a34a"
+            }
+        }"##;
+        std::fs::write(dir.path().join("minimal.json"), minimal).unwrap();
+        let mut registry = ThemeRegistry::builtin();
+        registry.load_user_dir(dir.path());
+        let tokens = registry
+            .resolve("minimal-user", &ThemeOverrides::default())
+            .unwrap();
+        assert_eq!(tokens.appearance, crate::theme::Appearance::Light);
+        assert_eq!(tokens.ui.context_menu_bg, tokens.ui.bg_surface);
+        assert_eq!(tokens.nle.playhead, tokens.ui.danger);
+        assert_eq!(tokens.nle.work_area_fill.a, 0x40);
+        assert_eq!(tokens.metrics.radius_sm, 4.0);
+        assert_eq!(tokens.ui_scale, 1.0);
+
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../schemas/theme.v1.schema.json")).unwrap();
+        assert_eq!(schema["properties"]["schema_version"]["const"], 1);
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "appearance")
+        );
+        for id in registry.ids() {
+            let raw: serde_json::Value = match id {
+                "shadcn-zinc" => {
+                    serde_json::from_str(include_str!("../../../../assets/themes/shadcn-zinc.json"))
+                        .unwrap()
+                }
+                "shadcn-oled" => {
+                    serde_json::from_str(include_str!("../../../../assets/themes/shadcn-oled.json"))
+                        .unwrap()
+                }
+                "catppuccin-mocha" => serde_json::from_str(include_str!(
+                    "../../../../assets/themes/catppuccin-mocha.json"
+                ))
+                .unwrap(),
+                "catppuccin-latte" => serde_json::from_str(include_str!(
+                    "../../../../assets/themes/catppuccin-latte.json"
+                ))
+                .unwrap(),
+                "tokyo-night" => {
+                    serde_json::from_str(include_str!("../../../../assets/themes/tokyo-night.json"))
+                        .unwrap()
+                }
+                "gruvbox-dark" => serde_json::from_str(include_str!(
+                    "../../../../assets/themes/gruvbox-dark.json"
+                ))
+                .unwrap(),
+                _ => continue,
+            };
+            assert!(raw.get("metrics").and_then(|m| m.get("ui_scale")).is_none());
+            assert!(raw["nle"].get("track_header_bg").is_none());
+            assert!(raw["nle"].get("context_menu_bg").is_none());
+            let color = raw["nle"]["work_area_fill"].as_str().unwrap();
+            assert_eq!(color.len(), 9, "built-in work area fill uses #RRGGBBAA");
+        }
+    }
+
+    #[test]
+    fn overrides_reject_removed_ui_scale_and_support_alpha_colors() {
+        let registry = ThemeRegistry::builtin();
+        let mut overrides = ThemeOverrides::default();
+        overrides
+            .values
+            .insert("metrics.ui_scale".to_owned(), "2.0".to_owned());
+        assert!(registry.resolve(DEFAULT_THEME_ID, &overrides).is_err());
+        let mut overrides = ThemeOverrides::default();
+        overrides
+            .values
+            .insert("nle.work_area_fill".to_owned(), "#11223344".to_owned());
+        overrides
+            .values
+            .insert("ui.context_menu_bg".to_owned(), "#aabbccdd".to_owned());
+        let tokens = registry.resolve(DEFAULT_THEME_ID, &overrides).unwrap();
+        assert_eq!(
+            tokens.nle.work_area_fill,
+            HexColor::new_rgba(0x11, 0x22, 0x33, 0x44)
+        );
+        assert_eq!(
+            tokens.ui.context_menu_bg,
+            HexColor::new_rgba(0xaa, 0xbb, 0xcc, 0xdd)
+        );
+    }
 }

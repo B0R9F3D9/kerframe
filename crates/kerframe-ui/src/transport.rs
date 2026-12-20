@@ -13,7 +13,7 @@ use kerframe_audio::{
     DevicePlayback, PlaybackCommand, PlaybackEvent, PlaybackEventEnvelope, PlaybackMeters,
     PlaybackSync, ShuttleRate,
 };
-use kerframe_core::{ProjectSnapshot, TimeUs};
+use kerframe_core::{ProjectSnapshot, TimeUs, TrackId};
 use kerframe_render::{ClockSample, MasterClock};
 
 /// UI-facing playback event with result/session metadata and silent-clock origin.
@@ -93,6 +93,11 @@ struct Control {
 
 /// Shared transport for the timeline, meters, player and preview worker.
 pub struct Transport {
+    loop_enabled: AtomicBool,
+    work_area: ArcSwapOption<(TimeUs, TimeUs)>,
+    base_snapshot: ArcSwapOption<ProjectSnapshot>,
+    preview_gain: Mutex<Option<(TrackId, f32)>>,
+    loop_wrap_command: AtomicU64,
     sync: ArcSwapOption<PlaybackSync>,
     playback: Mutex<Option<DevicePlayback>>,
     control: Mutex<Control>,
@@ -127,6 +132,11 @@ impl Transport {
             "Audio: no playback device".to_owned()
         };
         let transport = Self {
+            loop_enabled: AtomicBool::new(false),
+            work_area: ArcSwapOption::empty(),
+            base_snapshot: ArcSwapOption::empty(),
+            preview_gain: Mutex::new(None),
+            loop_wrap_command: AtomicU64::new(0),
             sync: ArcSwapOption::empty(),
             playback: Mutex::new(None),
             control: Mutex::new(Control::default()),
@@ -342,6 +352,10 @@ impl Transport {
         if position < end {
             return self.clamp_playhead(position);
         }
+        if let Some((a, _)) = self.loop_range() {
+            self.restart_locked(a);
+            return a;
+        }
         // A worker still retrying the device must not resume audio after silent EOF.
         self.seek_locked(end);
         self.silent_end_pending.store(true, Ordering::Release);
@@ -375,6 +389,31 @@ impl Transport {
     #[must_use]
     pub fn player_position(&self) -> TimeUs {
         let position = self.current_position();
+        if self.is_playing()
+            && let Some((a, b)) = self.loop_range()
+        {
+            let expected = self.expected_command_id.load(Ordering::Acquire);
+            let pending = self.loop_wrap_command.load(Ordering::Acquire);
+            if pending != 0 && pending == expected {
+                if position < b {
+                    self.loop_wrap_command.store(0, Ordering::Release);
+                } else {
+                    return position;
+                }
+            } else if position >= b {
+                let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+                let expected = self.expected_command_id.load(Ordering::Acquire);
+                let pending = self.loop_wrap_command.load(Ordering::Acquire);
+                if self.is_playing()
+                    && self.current_position() >= b
+                    && (pending == 0 || pending != expected)
+                {
+                    self.restart_locked(a);
+                    return a;
+                }
+                return self.current_position();
+            }
+        }
         let end = self.end_us();
         if end > 0 && position >= end && self.silent_running() {
             return self.finish_silent_end_if_due();
@@ -445,7 +484,46 @@ impl Transport {
         self.notify.notify_one();
     }
 
+    /// Moves the playhead immediately without stopping active playback.
+    pub fn seek_preserving_playback(&self, timeline_us: TimeUs) {
+        let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        let was_playing = self.is_playing();
+        let position = self.clamp_playhead(timeline_us);
+        if !was_playing {
+            self.seek_locked(position);
+            self.notify.notify_one();
+            return;
+        }
+        self.loop_wrap_command.store(0, Ordering::Release);
+        let id = self.alloc_command_id();
+        self.anchor_us.store(position, Ordering::Release);
+        self.expected_command_id.store(id, Ordering::Release);
+        self.silent.store(None);
+        self.silent_end_pending.store(false, Ordering::Release);
+        let sync = self.sync.load_full();
+        let unavailable = self.device_unavailable.load(Ordering::Acquire);
+        if sync.is_none() || unavailable {
+            self.start_silent_locked(position, transport_now_ns());
+        }
+        if let Some(sync) = sync.as_ref() {
+            let sent = self.send_command_locked(
+                sync,
+                PlaybackCommand::Locate {
+                    timeline_us: position,
+                    rate: ShuttleRate::NORMAL,
+                },
+                id,
+            );
+            if !sent && !self.silent_running() {
+                self.start_silent_locked(position, transport_now_ns());
+            }
+        }
+        self.playing.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
     fn seek_locked(&self, position: TimeUs) {
+        self.loop_wrap_command.store(0, Ordering::Release);
         let id = self.alloc_command_id();
         self.anchor_us.store(position, Ordering::Release);
         self.expected_command_id.store(id, Ordering::Release);
@@ -466,15 +544,24 @@ impl Transport {
 
     pub fn play(&self) {
         let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        self.play_locked();
+    }
+    fn play_locked(&self) {
         if self.playing.load(Ordering::Acquire) {
             return;
         }
+        self.loop_wrap_command.store(0, Ordering::Release);
         let end = self.end_us.load(Ordering::Acquire);
         if end <= 0 {
             self.set_status("Timeline is empty");
             return;
         }
         let mut start = self.clamp_playhead(self.anchor_us());
+        if let Some((a, b)) = self.loop_range()
+            && !(a..b).contains(&start)
+        {
+            start = a;
+        }
         if start >= end {
             start = 0;
             self.anchor_us.store(start, Ordering::Release);
@@ -507,6 +594,7 @@ impl Transport {
 
     pub fn pause(&self) {
         let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        self.loop_wrap_command.store(0, Ordering::Release);
         let position = self.clamp_playhead(self.current_position());
         let id = self.alloc_command_id();
         self.anchor_us.store(position, Ordering::Release);
@@ -528,9 +616,119 @@ impl Transport {
         }
     }
 
+    pub fn loop_enabled(&self) -> bool {
+        self.loop_enabled.load(Ordering::Acquire)
+    }
+    pub fn toggle_loop(&self) {
+        self.loop_enabled.fetch_xor(true, Ordering::AcqRel);
+    }
+    fn loop_range(&self) -> Option<(TimeUs, TimeUs)> {
+        if !self.loop_enabled() {
+            return None;
+        }
+        if let Some((a, b)) = self
+            .work_area
+            .load_full()
+            .as_deref()
+            .copied()
+            .filter(|(a, b)| *a >= 0 && *a < *b)
+        {
+            return Some((a, b));
+        }
+        let end = self.end_us();
+        (end > 0).then_some((0, end))
+    }
+    fn restart_locked(&self, start: TimeUs) {
+        self.playing.store(false, Ordering::Release);
+        self.silent.store(None);
+        self.anchor_us.store(start, Ordering::Release);
+        self.play_locked();
+        self.loop_wrap_command.store(
+            self.expected_command_id.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+    }
     pub fn update_project(&self, snapshot: Arc<ProjectSnapshot>) {
+        let project = snapshot.project();
+        let clip_end = project
+            .timeline
+            .tracks
+            .iter()
+            .filter_map(|track| track.clips.last())
+            .map(|clip| clip.timeline_end())
+            .max()
+            .unwrap_or(0);
+        let work_end = project.timeline.work_area.map_or(0, |(_, end)| end);
+        self.update_end_us(clip_end.max(work_end));
+        self.work_area
+            .store(project.timeline.work_area.map(Arc::new));
+        self.preview_gain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.base_snapshot.store(Some(Arc::clone(&snapshot)));
         if let Some(sync) = self.sync.load_full() {
             sync.update_project(snapshot);
+        }
+    }
+
+    /// Applies a transient track-gain value to the audio worker without creating a transaction.
+    pub fn preview_track_gain(&self, track_id: &TrackId, gain_db: f32) {
+        let gain_db = gain_db.clamp(-96.0, 24.0);
+        let Some(base) = self.base_snapshot.load_full() else {
+            return;
+        };
+        let committed_gain = base
+            .project()
+            .find_track(track_id)
+            .map(|(_, track)| track.gain_db);
+        let Some(committed_gain) = committed_gain else {
+            return;
+        };
+        let mut last = self
+            .preview_gain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sync = self.sync.load_full();
+        if (committed_gain - gain_db).abs() <= f32::EPSILON {
+            if last.take().is_some()
+                && let Some(sync) = sync
+            {
+                sync.update_project(Arc::clone(&base));
+            }
+            return;
+        }
+        if last
+            .as_ref()
+            .is_some_and(|(id, value)| id == track_id && (*value - gain_db).abs() <= f32::EPSILON)
+        {
+            return;
+        }
+        let mut project = base.project().clone();
+        let Some((index, _)) = project.find_track(track_id) else {
+            return;
+        };
+        let Some(track) = project.timeline.tracks.get_mut(index) else {
+            return;
+        };
+        Arc::make_mut(track).gain_db = gain_db;
+        let preview = Arc::new(ProjectSnapshot::new(base.revision(), project));
+        if let Some(sync) = sync {
+            sync.update_project(preview);
+            *last = Some((track_id.clone(), gain_db));
+        }
+    }
+
+    /// Restores the committed project snapshot after a cancelled transient track-gain drag.
+    pub fn clear_track_gain_preview(&self) {
+        self.preview_gain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(base) = self.base_snapshot.load_full()
+            && let Some(sync) = self.sync.load_full()
+        {
+            sync.update_project(base);
         }
     }
 
@@ -685,6 +883,12 @@ impl Transport {
                 }
                 let position = self.last_valid_position_locked();
                 self.anchor_us.store(position, Ordering::Release);
+                if self.is_playing()
+                    && let Some((a, _)) = self.loop_range()
+                {
+                    self.restart_locked(a);
+                    return true;
+                }
                 let was_playing = self.playing.load(Ordering::Acquire);
                 self.silent.store(None);
                 self.silent_end_pending.store(false, Ordering::Release);
@@ -736,6 +940,77 @@ mod tests {
     use kerframe_render::MasterClock;
 
     static PLAYBACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn loop_reanchors_silent_transport() {
+        let t = Transport::new(None, None, 1000000);
+        t.work_area.store(Some(std::sync::Arc::new((10000, 11000))));
+        t.toggle_loop();
+        t.play();
+        assert_eq!(t.anchor_us(), 10000);
+        std::thread::sleep(Duration::from_millis(4));
+        assert_eq!(t.playhead_us(), 10000);
+        assert!(t.is_playing());
+    }
+    #[test]
+    fn update_project_loads_initial_work_area_even_beyond_last_clip() {
+        use kerframe_core::{
+            CanvasSettings, Clip, ClipId, Project, ProjectSnapshot, TextClipData, Track, TrackId,
+            TrackKind,
+        };
+        use std::sync::Arc;
+        let mut project = Project::new(CanvasSettings::default());
+        let mut track = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
+        track.push_clip(Clip::new_text(
+            ClipId::from("a"),
+            TextClipData::plain("a"),
+            0,
+            100_000,
+        ));
+        project.push_track(track);
+        project.timeline.work_area = Some((2_000_000, 2_100_000));
+        let snapshot = Arc::new(ProjectSnapshot::new(0, project));
+        let transport = Transport::new(None, None, 0);
+        transport.update_project(Arc::clone(&snapshot));
+        assert_eq!(transport.end_us(), 2_100_000);
+        transport.toggle_loop();
+        assert_eq!(
+            transport.loop_range(),
+            Some((2_000_000, 2_100_000)),
+            "work area beyond the last clip must remain loopable"
+        );
+        transport.play();
+        assert_eq!(transport.anchor_us(), 2_000_000);
+        assert!(transport.is_playing());
+        transport.pause();
+    }
+
+    #[test]
+    fn loop_wrap_pending_guard_prevents_command_spam() {
+        use std::sync::atomic::Ordering;
+        let transport = Transport::new(None, None, 1_000_000);
+        transport
+            .work_area
+            .store(Some(std::sync::Arc::new((10_000, 30_000))));
+        transport.toggle_loop();
+        transport.play();
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(transport.player_position(), 10_000);
+        let wrapped_command = transport.expected_command_id.load(Ordering::Acquire);
+        assert_eq!(
+            transport.loop_wrap_command.load(Ordering::Acquire),
+            wrapped_command
+        );
+        for _ in 0..32 {
+            let _ = transport.player_position();
+        }
+        assert_eq!(
+            transport.expected_command_id.load(Ordering::Acquire),
+            wrapped_command,
+            "pending loop wrap must not enqueue repeated Locate commands"
+        );
+        transport.pause();
+    }
 
     struct SilentSource;
 

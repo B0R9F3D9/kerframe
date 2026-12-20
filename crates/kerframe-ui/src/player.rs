@@ -11,7 +11,8 @@ use kerframe_audio::PlaybackMeters;
 use kerframe_render::{PreviewFrame, PreviewSlotLease};
 
 use crate::fonts;
-use crate::theme::ThemeTokens;
+use crate::style;
+use crate::theme::{HexColor, ThemeTokens};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -591,11 +592,12 @@ impl<Message> shader::Program<Message> for PlayerProgram {
     }
 }
 
-/// Draws live VU bars and momentary/short-term/integrated LUFS from a lock-free snapshot.
+/// Draws segmented stereo Peak/VU bars, per-channel clip LEDs and compact LUFS readings.
 pub struct MetersProgram {
     tokens: ThemeTokens,
     meters: Arc<dyn Fn() -> Option<PlaybackMeters> + Send + Sync>,
     is_playing: Arc<dyn Fn() -> bool + Send + Sync>,
+    generation: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl MetersProgram {
@@ -609,44 +611,144 @@ impl MetersProgram {
             tokens,
             meters,
             is_playing,
+            generation: Arc::new(|| 0),
         }
     }
 
-    fn draw_bars(&self, frame: &mut Frame, bounds: Size) {
+    #[must_use]
+    pub fn with_generation(mut self, generation: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    fn layout(&self, bounds: Rectangle, state: &MetersState) -> MetersLayout {
         let tokens = &self.tokens;
-        frame.fill_rectangle(Point::ORIGIN, bounds, tokens.ui.bg_panel.to_iced());
-        let meters = (self.meters)().unwrap_or_default();
+        let scale = tokens.ui_scale;
         let width = bounds.width.max(1.0);
         let height = bounds.height.max(1.0);
-        let scale = tokens.metrics.ui_scale;
-        let left_zone = width * 0.35;
-        let padding = 6.0_f32 * scale;
-        let margin = padding.min(left_zone * 0.1);
-        let gap = 4.0_f32 * scale;
-        let bar_width = ((left_zone - margin * 2.0 - gap) * 0.5).max(1.0);
-        let top = padding.min(height * 0.25);
-        let bar_height = (height - top * 2.0).max(1.0);
-        for (index, level) in [meters.vu_left, meters.vu_right].into_iter().enumerate() {
-            let x = margin + index as f32 * (bar_width + gap);
+        let padding = 4.0 * scale;
+        let top = 4.0 * scale;
+        let led_height = 7.0 * scale;
+        let led_gap = 8.0 * scale;
+        let bars_top = top + led_height + led_gap;
+        let line_height = style::FONT_HUD * 1.25 * scale;
+        let lufs_height = line_height * 4.0 + 3.0 * scale;
+        let bars_bottom = (height - lufs_height).max(bars_top + 1.0);
+        let bar_height = (bars_bottom - bars_top).max(1.0);
+        let tick_width = 26.0 * scale;
+        let gap = 4.0 * scale;
+        let bars_left = padding + tick_width + gap;
+        let bar_width = ((width - bars_left - padding - gap) * 0.5).max(1.0);
+        let left_bar_x = bars_left;
+        let right_bar_x = bars_left + bar_width + gap;
+        let _ = state;
+        MetersLayout {
+            scale,
+            padding,
+            top,
+            led_height,
+            bars_top,
+            bar_height,
+            line_height,
+            lufs_top: bars_bottom,
+            left_bar_x,
+            right_bar_x,
+            bar_width,
+        }
+    }
+
+    fn draw_bars(&self, frame: &mut Frame, bounds: Size, state: &MetersState) {
+        let tokens = &self.tokens;
+        frame.fill_rectangle(Point::ORIGIN, bounds, tokens.ui.bg_panel.to_iced());
+        let meters = state.last.unwrap_or_default();
+        let layout = self.layout(Rectangle::with_size(bounds), state);
+        let s = layout.scale;
+
+        for (index, (level, clipped, bar_x)) in [
+            (meters.vu_left, state.clipped_left, layout.left_bar_x),
+            (meters.vu_right, state.clipped_right, layout.right_bar_x),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let led_color = if clipped {
+                tokens.nle.meter_clip
+            } else {
+                tokens.ui.bg_hover
+            };
             frame.fill_rectangle(
-                Point::new(x, top),
-                Size::new(bar_width, bar_height),
+                Point::new(bar_x, layout.top),
+                Size::new(layout.bar_width, layout.led_height),
+                led_color.to_iced(),
+            );
+            let _ = index;
+            frame.fill_rectangle(
+                Point::new(bar_x, layout.bars_top),
+                Size::new(layout.bar_width, layout.bar_height),
                 tokens.ui.bg_surface.to_iced(),
             );
-            let filled = bar_height * level.clamp(0.0, 1.0);
-            frame.fill_rectangle(
-                Point::new(x, top + bar_height - filled),
-                Size::new(bar_width, filled),
-                if level > 0.89 {
-                    tokens.ui.danger.to_iced()
-                } else {
-                    tokens.ui.success.to_iced()
-                },
-            );
+            let db = if level.is_finite() && level > 0.0 {
+                20.0 * level.log10()
+            } else {
+                -60.0
+            };
+            let top_db = db.clamp(-60.0, 0.0);
+            let y_of = |value: f32| {
+                layout.bars_top + layout.bar_height * ((0.0 - value.clamp(-60.0, 0.0)) / 60.0)
+            };
+            let draw_segment = |frame: &mut Frame, from_db: f32, to_db: f32, color: HexColor| {
+                let low = from_db.max(-60.0);
+                let high = top_db.min(to_db);
+                if high > low {
+                    let y_top = y_of(high);
+                    let y_bottom = y_of(low);
+                    frame.fill_rectangle(
+                        Point::new(bar_x, y_top),
+                        Size::new(layout.bar_width, (y_bottom - y_top).max(0.0)),
+                        color.to_iced(),
+                    );
+                }
+            };
+            draw_segment(frame, -60.0, -6.0, tokens.nle.meter_green);
+            draw_segment(frame, -6.0, -1.0, tokens.nle.meter_yellow);
+            draw_segment(frame, -1.0, 0.0, tokens.nle.meter_red);
         }
-        let text_x = width * 0.40;
-        let text_width = (width - text_x - padding).max(1.0);
-        let line_height = height / 3.0;
+
+        let bars_left = layout.left_bar_x;
+        let bars_right = layout.right_bar_x + layout.bar_width;
+        if layout.bar_height >= 40.0 * s {
+            let mut last_tick_y: Option<f32> = None;
+            for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
+                let y = layout.bars_top + layout.bar_height * ((-db) / 60.0);
+                if last_tick_y.is_some_and(|previous| y - previous < 14.0 * s) {
+                    continue;
+                }
+                last_tick_y = Some(y);
+                frame.fill_rectangle(
+                    Point::new(bars_left, y),
+                    Size::new((bars_right - bars_left).max(0.0), 1.0),
+                    tokens.nle.ruler_tick.to_iced(),
+                );
+                let label_text = if db == 0.0 {
+                    "0".to_owned()
+                } else {
+                    format!("{db:.0}")
+                };
+                let mut label = canvas::Text::from(label_text);
+                label.position = Point::new(layout.padding, (y - 6.0 * s).max(0.0));
+                label.size = (style::FONT_HUD * s).into();
+                label.font = fonts::GEIST_MONO;
+                label.color = tokens.nle.ruler_text.to_iced();
+                frame.fill_text(label);
+            }
+        }
+
+        let mut title = canvas::Text::from("LUFS");
+        title.position = Point::new(layout.padding, layout.lufs_top);
+        title.size = (style::FONT_HUD * s).into();
+        title.font = fonts::GEIST_MONO;
+        title.color = tokens.ui.text_muted.to_iced();
+        frame.fill_text(title);
         let readings = [
             ("M", meters.loudness.momentary_lufs),
             ("S", meters.loudness.short_term_lufs),
@@ -654,21 +756,35 @@ impl MetersProgram {
         ];
         for (index, (prefix, value)) in readings.into_iter().enumerate() {
             let text = match value {
-                Some(value) => format!("{prefix} {value:.1} LUFS"),
-                None => format!("{prefix} -- LUFS"),
+                Some(value) if value.is_finite() => format!("{prefix} {value:.1}"),
+                _ => format!("{prefix} --"),
             };
             let mut label = canvas::Text::from(text);
             label.position = Point::new(
-                text_x,
-                (tokens.metrics.panel_gap * 0.5).max(1.0) + index as f32 * line_height,
+                layout.padding,
+                layout.lufs_top + layout.line_height * (index as f32 + 1.0),
             );
             label.color = tokens.ui.text_primary.to_iced();
-            label.size = (10.0 * scale).into();
+            label.size = (style::FONT_HUD * s).into();
             label.font = fonts::GEIST_MONO;
-            label.max_width = text_width;
+            label.max_width = (bounds.width - layout.padding * 2.0).max(1.0);
             frame.fill_text(label);
         }
     }
+}
+
+struct MetersLayout {
+    scale: f32,
+    padding: f32,
+    top: f32,
+    led_height: f32,
+    bars_top: f32,
+    bar_height: f32,
+    line_height: f32,
+    lufs_top: f32,
+    left_bar_x: f32,
+    right_bar_x: f32,
+    bar_width: f32,
 }
 
 fn same_f32(left: f32, right: f32) -> bool {
@@ -708,6 +824,9 @@ fn meters_changed(previous: Option<PlaybackMeters>, current: Option<PlaybackMete
 
 #[derive(Default)]
 pub struct MetersState {
+    clipped_left: bool,
+    clipped_right: bool,
+    generation: u64,
     last: Option<PlaybackMeters>,
 }
 
@@ -718,14 +837,42 @@ impl<Message> canvas::Program<Message> for MetersProgram {
         &self,
         state: &mut Self::State,
         event: &canvas::Event,
-        _bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        if matches!(
+            event,
+            canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
+        ) && let Some(position) = cursor.position_in(bounds)
+        {
+            let layout = self.layout(bounds, state);
+            if position.y < layout.bars_top {
+                if position.x >= layout.right_bar_x {
+                    state.clipped_right = false;
+                } else if position.x >= layout.left_bar_x {
+                    state.clipped_left = false;
+                } else {
+                    state.clipped_left = false;
+                    state.clipped_right = false;
+                }
+                return Some(canvas::Action::request_redraw().and_capture());
+            }
+        }
         if matches!(
             event,
             canvas::Event::Window(iced::window::Event::RedrawRequested(_))
         ) {
+            let generation = (self.generation)();
+            if generation != state.generation {
+                state.generation = generation;
+                state.clipped_left = false;
+                state.clipped_right = false;
+                state.last = None;
+            }
             let current = (self.meters)();
+            state.clipped_left |= current.is_some_and(|m| m.vu_left.is_finite() && m.vu_left > 1.0);
+            state.clipped_right |=
+                current.is_some_and(|m| m.vu_right.is_finite() && m.vu_right > 1.0);
             let changed = meters_changed(state.last, current);
             if changed {
                 state.last = current;
@@ -741,14 +888,14 @@ impl<Message> canvas::Program<Message> for MetersProgram {
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &iced::Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        self.draw_bars(&mut frame, bounds.size());
+        self.draw_bars(&mut frame, bounds.size(), state);
         vec![frame.into_geometry()]
     }
 }

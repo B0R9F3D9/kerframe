@@ -88,9 +88,9 @@ pub use model::{
     AudioStreamInfo, CanvasSettings, Clip, ClipContent, ColorMatrix, ColorMetadata, ColorPrimaries,
     ColorRange, ColorSpace, CrossfadeCurve, MAX_CLIP_SPEED, Mask, MaskKind, PixelFormat, Project,
     ProjectMetadata, RippleScope, SCHEMA_VERSION, SlideDirection, SpeedCurve, SpeedPoint,
-    TextAlign, TextClipData, TextStyle, TimeRemap, Timeline, Track, TrackKind, TransferFunction,
-    Transition, TransitionAlignment, TransitionKind, TransitionParams, WordTiming, online_asset,
-    vec2,
+    TextAlign, TextClipData, TextStyle, TimeRemap, Timeline, Track, TrackColor, TrackKind,
+    TransferFunction, Transition, TransitionAlignment, TransitionKind, TransitionParams,
+    WordTiming, online_asset, vec2,
 };
 pub use persistence::{
     from_json_str, load_project_file, refresh_asset_statuses, resolve_asset_path,

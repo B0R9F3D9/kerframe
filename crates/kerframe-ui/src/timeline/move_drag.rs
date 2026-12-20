@@ -64,6 +64,7 @@ pub(super) struct ClipDrag {
     pub(super) base_revision: u64,
     pub(super) base_identity: u64,
     pub(super) edit: Option<ActiveInteractiveEdit>,
+    pub(super) duplicate: bool,
     pub(super) clip_id: ClipId,
     pub(super) source_track_id: TrackId,
     pub(super) source_track_index: usize,
@@ -79,6 +80,12 @@ pub(super) struct ClipDrag {
 }
 
 impl ClipDrag {
+    pub(super) fn is_duplicate(&self) -> bool {
+        self.duplicate
+            || self.edit.is_some_and(|e| {
+                e.kind == crate::preview_control::InteractiveEditKind::DuplicateClips
+            })
+    }
     pub(super) fn is_stale(&self, revision: u64, identity: u64) -> bool {
         self.base_revision != revision || self.base_identity != identity
     }
@@ -146,6 +153,7 @@ pub(super) fn compute_clip_move(
     playhead_us: TimeUs,
     drag: &ClipDrag,
     source_clip: &Clip,
+    selected: &BTreeSet<ClipId>,
     pointer_x: f32,
     pointer_y: f32,
 ) -> ClipMoveCandidate {
@@ -171,11 +179,19 @@ pub(super) fn compute_clip_move(
             validity: ClipMoveValidity::NoTrack,
         };
     };
+    let empty = ClipId::from("");
+    let skip = if drag.is_duplicate() {
+        &empty
+    } else {
+        &drag.clip_id
+    };
     let mut validity = if locked_tracks.contains(&target_track.id)
-        || locked_tracks.contains(&drag.source_track_id)
+        || (!drag.is_duplicate() && locked_tracks.contains(&drag.source_track_id))
     {
         ClipMoveValidity::Locked
-    } else if !clip_compatible_with_track(project, source_clip, target_track.kind) {
+    } else if (drag.is_duplicate() && target_track.kind != drag.source_track_kind)
+        || !clip_compatible_with_track(project, source_clip, target_track.kind)
+    {
         ClipMoveValidity::Incompatible
     } else {
         ClipMoveValidity::Valid
@@ -187,7 +203,7 @@ pub(super) fn compute_clip_move(
             target_track,
             markers,
             playhead_us,
-            &drag.clip_id,
+            skip,
             raw,
             drag.duration,
             SNAP_RADIUS_PX,
@@ -197,10 +213,22 @@ pub(super) fn compute_clip_move(
     } else {
         (proposed, None)
     };
-    if validity.is_valid()
-        && overlaps_track(target_track, &drag.clip_id, timeline_start, drag.duration)
-    {
+    if validity.is_valid() && overlaps_track(target_track, skip, timeline_start, drag.duration) {
         validity = ClipMoveValidity::Overlap;
+    }
+    if validity.is_valid() && drag.is_duplicate() && selected.contains(&drag.clip_id) {
+        let offset = target_track_index as i64 - drag.source_track_index as i64;
+        let delta = timeline_start - drag.source_start;
+        validity = validate_duplicate_selection(
+            project,
+            locked_tracks,
+            selected,
+            &drag.clip_id,
+            delta,
+            offset,
+            target_track_index,
+            timeline_start,
+        );
     }
     ClipMoveCandidate {
         target_track_index: Some(target_track_index),
@@ -236,6 +264,94 @@ pub(super) fn clip_compatible_with_track(
                 }
             }
         }
+    }
+}
+
+fn validate_duplicate_selection(
+    project: &Project,
+    locked_tracks: &BTreeSet<TrackId>,
+    selected: &BTreeSet<ClipId>,
+    primary_id: &ClipId,
+    delta: TimeUs,
+    offset: i64,
+    primary_target_index: usize,
+    primary_timeline_start: TimeUs,
+) -> ClipMoveValidity {
+    let mut copies: Vec<(usize, TimeUs, TimeUs)> = vec![(
+        primary_target_index,
+        primary_timeline_start,
+        primary_timeline_start.saturating_add(
+            project
+                .find_clip(primary_id)
+                .map_or(0, |(_, _, clip)| clip.duration),
+        ),
+    )];
+    let mut locked = false;
+    let mut incompatible = false;
+    let mut overlap = false;
+    for id in selected {
+        if id == primary_id {
+            continue;
+        }
+        let Some((source_track, _, clip)) = project.find_clip(id) else {
+            incompatible = true;
+            continue;
+        };
+        let Some(source_index) = project
+            .timeline
+            .tracks
+            .iter()
+            .position(|track| track.id == source_track.id)
+        else {
+            incompatible = true;
+            continue;
+        };
+        let Some(target_index) = usize::try_from(source_index as i64 + offset).ok() else {
+            incompatible = true;
+            continue;
+        };
+        let Some(target_track) = project.timeline.tracks.get(target_index) else {
+            incompatible = true;
+            continue;
+        };
+        if target_track.kind != source_track.kind
+            || !clip_compatible_with_track(project, clip, target_track.kind)
+        {
+            incompatible = true;
+            continue;
+        }
+        if locked_tracks.contains(&target_track.id) {
+            locked = true;
+            continue;
+        }
+        let Some(new_start) = clip.timeline_start.checked_add(delta).filter(|s| *s >= 0) else {
+            incompatible = true;
+            continue;
+        };
+        let Some(new_end) = new_start.checked_add(clip.duration) else {
+            incompatible = true;
+            continue;
+        };
+        if overlaps_track(target_track, &ClipId::from(""), new_start, clip.duration) {
+            overlap = true;
+            continue;
+        }
+        if copies.iter().any(|&(target, start, end)| {
+            target == target_index && new_start < end && new_end > start
+        }) {
+            overlap = true;
+            continue;
+        }
+        copies.push((target_index, new_start, new_end));
+    }
+    if locked {
+        ClipMoveValidity::Locked
+    } else if incompatible {
+        ClipMoveValidity::Incompatible
+    } else if overlap {
+        ClipMoveValidity::Overlap
+    } else {
+        ClipMoveValidity::Valid
     }
 }
 
@@ -556,13 +672,14 @@ pub(super) fn preview_override_for(
     drag: &ClipDrag,
     candidate: &ClipMoveCandidate,
 ) -> Option<PreviewOverride> {
-    if !candidate.is_valid() {
+    if drag.is_duplicate() || !candidate.is_valid() {
         return None;
     }
     let target_track_id = candidate.target_track_id.as_ref()?;
     let changed =
         target_track_id != &drag.source_track_id || candidate.timeline_start != drag.source_start;
     changed.then(|| PreviewOverride {
+        trim: None,
         clip_id: drag.clip_id.clone(),
         source_start: drag.source_start,
         target_track_id: target_track_id.clone(),

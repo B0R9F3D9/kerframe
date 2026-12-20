@@ -19,7 +19,72 @@ pub enum KeymapLayout {
     Vegas,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppearanceSettings {
+    #[serde(default)]
+    pub ui_font: Option<String>,
+    #[serde(default)]
+    pub mono_font: Option<String>,
+    #[serde(default = "default_base_font_size")]
+    pub base_font_size: f32,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_true")]
+    pub show_timeline_thumbnails: bool,
+    #[serde(default = "default_true")]
+    pub show_clip_badges: bool,
+    #[serde(default)]
+    pub effect_favorites: Vec<String>,
+}
+
+const fn default_base_font_size() -> f32 {
+    12.0
+}
+
+const fn default_ui_scale() -> f32 {
+    1.0
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            ui_font: None,
+            mono_font: None,
+            base_font_size: default_base_font_size(),
+            ui_scale: default_ui_scale(),
+            show_timeline_thumbnails: true,
+            show_clip_badges: true,
+            effect_favorites: Vec::new(),
+        }
+    }
+}
+
+impl AppearanceSettings {
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if !self.base_font_size.is_finite() || !(9.0..=24.0).contains(&self.base_font_size) {
+            return Err(SettingsError::Invalid(
+                "appearance.base_font_size must be within [9.0; 24.0]".to_owned(),
+            ));
+        }
+        if !self.ui_scale.is_finite() || !(0.5..=4.0).contains(&self.ui_scale) {
+            return Err(SettingsError::Invalid(
+                "appearance.ui_scale must be within [0.5; 4.0]".to_owned(),
+            ));
+        }
+        if self.effect_favorites.iter().any(|id| id.trim().is_empty()) {
+            return Err(SettingsError::Invalid(
+                "appearance.effect_favorites must contain non-empty IDs".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_schema")]
     pub schema_version: u32,
@@ -29,6 +94,8 @@ pub struct Settings {
     pub lock_viewport_neutral: bool,
     #[serde(default)]
     pub theme_overrides: ThemeOverrides,
+    #[serde(default)]
+    pub appearance: AppearanceSettings,
     #[serde(default)]
     pub keymap_layout: KeymapLayout,
     #[serde(default)]
@@ -54,6 +121,7 @@ impl Default for Settings {
             theme: default_theme(),
             lock_viewport_neutral: true,
             theme_overrides: ThemeOverrides::default(),
+            appearance: AppearanceSettings::default(),
             keymap_layout: KeymapLayout::default(),
             hardware: HardwareSettings::default(),
         }
@@ -85,6 +153,7 @@ impl Settings {
         self.hardware
             .validate()
             .map_err(|error| SettingsError::Invalid(error.to_string()))?;
+        self.appearance.validate()?;
         Ok(())
     }
 
@@ -246,5 +315,25 @@ mod tests {
         updated.save_to(&path)?;
         assert_eq!(Settings::load_from(&path)?, updated);
         Ok(())
+    }
+
+    #[test]
+    fn appearance_ui_scale_roundtrips_and_validates() {
+        let parsed = Settings::parse(
+            r#"{"schema_version":1,"appearance":{"ui_scale":1.5,"base_font_size":13.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.appearance.ui_scale, 1.5);
+        assert_eq!(parsed.appearance.base_font_size, 13.0);
+        assert!(parsed.appearance.show_timeline_thumbnails);
+        let json = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(Settings::parse(&json).unwrap(), parsed);
+        for bad in [
+            r#"{"schema_version":1,"appearance":{"ui_scale":0.4}}"#,
+            r#"{"schema_version":1,"appearance":{"ui_scale":4.1}}"#,
+            r#"{"schema_version":1,"appearance":{"base_font_size":8.0}}"#,
+        ] {
+            assert!(Settings::parse(bad).is_err(), "{bad}");
+        }
     }
 }
