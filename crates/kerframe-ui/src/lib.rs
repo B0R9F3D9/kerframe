@@ -14,5 +14,11 @@ pub mod theme;
 pub mod timeline;
 pub mod timeline_media;
 pub mod transport;
+pub mod ui_layout;
 
 pub use preview_control::{ActiveInteractiveEdit, ActivePreviewOverride, InteractiveEditKind};
+pub use ui_layout::{
+    DEFAULT_INSPECTOR_WIDTH_PX, DEFAULT_LEFT_WIDTH_PX, DEFAULT_TIMELINE_HEIGHT_PX, InspectorTab,
+    LeftTab, MIN_INSPECTOR_WIDTH_PX, MIN_LEFT_WIDTH_PX, MIN_TIMELINE_HEIGHT_PX,
+    UI_LAYOUT_SCHEMA_VERSION, UiLayout, UiLayoutError, ui_layout_path,
+};
