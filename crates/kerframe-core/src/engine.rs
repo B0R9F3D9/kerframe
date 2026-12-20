@@ -80,7 +80,7 @@ pub enum ProjectEvent {
     },
     HistoryJumped {
         revision: u64,
-        from_index: usize,
+        from_index: Option<usize>,
         to_index: usize,
         label: String,
         source: EditSource,
@@ -477,7 +477,7 @@ impl ProjectEngine {
             let record = &self.redo_stack[redo_position];
             (record.label.clone(), record.source)
         };
-        let from_index = undo_len.saturating_sub(1);
+        let from_index = undo_len.checked_sub(1);
 
         if index < undo_len {
             while self.undo_stack.len() > index + 1 {

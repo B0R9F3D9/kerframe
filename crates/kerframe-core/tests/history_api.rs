@@ -264,7 +264,7 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
         notification.event,
         ProjectEvent::HistoryJumped {
             revision: 4,
-            from_index: 2,
+            from_index: Some(2),
             to_index: 0,
             label: "step one".to_owned(),
             source: EditSource::Human,
@@ -294,7 +294,7 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
         notification.event,
         ProjectEvent::HistoryJumped {
             revision: 5,
-            from_index: 0,
+            from_index: Some(0),
             to_index: 2,
             label: "step three".to_owned(),
             source: EditSource::Human,
@@ -322,7 +322,7 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
         notification.event,
         ProjectEvent::HistoryJumped {
             revision: 6,
-            from_index: 2,
+            from_index: Some(2),
             to_index: 1,
             label: "step two".to_owned(),
             source: EditSource::Agent,
@@ -344,7 +344,7 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
             source,
         } => {
             assert_eq!(revision, 7);
-            assert_eq!(from_index, 1);
+            assert_eq!(from_index, Some(1));
             assert_eq!(to_index, 0);
             assert_eq!(label, "step one");
             assert_eq!(source, EditSource::Human);
@@ -369,7 +369,7 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
         notification.event,
         ProjectEvent::HistoryJumped {
             revision: 9,
-            from_index: 2,
+            from_index: Some(2),
             to_index: 2,
             label: "step three".to_owned(),
             source: EditSource::Human,
@@ -415,12 +415,83 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
         notification.event,
         ProjectEvent::HistoryJumped {
             revision,
-            from_index: 0,
+            from_index: None,
             to_index: 1,
             label: "step two".to_owned(),
             source: EditSource::Agent,
         }
     );
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn jump_from_fully_undone_history_and_from_current_zero_publish_distinct_events() {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    let s0 = engine.project().clone();
+    apply(
+        &mut engine,
+        "step one",
+        EditSource::Human,
+        vec![add_track("t1")],
+    );
+    let s1 = engine.project().clone();
+    apply(
+        &mut engine,
+        "step two",
+        EditSource::Agent,
+        vec![add_asset("v1")],
+    );
+    let events = engine.subscribe();
+    engine.undo().unwrap();
+    engine.undo().unwrap();
+    assert!(events.try_recv().is_ok());
+    assert!(events.try_recv().is_ok());
+    assert_eq!(engine.project(), &s0);
+    assert_eq!(engine.undo_depth(), 0);
+    assert_eq!(engine.redo_depth(), 2);
+    let revision_before = engine.revision();
+
+    let revision_from_none = engine.jump_to_history(0).unwrap();
+    assert_eq!(revision_from_none, revision_before + 1);
+    assert_eq!(engine.project(), &s1);
+    assert_eq!(engine.undo_depth(), 1);
+    assert_eq!(engine.redo_depth(), 1);
+    let first = events.try_recv().unwrap();
+    assert_eq!(
+        first.event,
+        ProjectEvent::HistoryJumped {
+            revision: revision_from_none,
+            from_index: None,
+            to_index: 0,
+            label: "step one".to_owned(),
+            source: EditSource::Human,
+        }
+    );
+    assert_eq!(first.event.revision(), revision_from_none);
+    assert_eq!(first.snapshot.revision(), revision_from_none);
+    assert_eq!(first.snapshot.project(), &s1);
+    assert!(events.try_recv().is_err());
+
+    let revision_from_zero = engine.jump_to_history(0).unwrap();
+    assert_eq!(revision_from_zero, revision_from_none + 1);
+    assert_eq!(engine.project(), &s1);
+    assert_eq!(engine.undo_depth(), 1);
+    assert_eq!(engine.redo_depth(), 1);
+    let second = events.try_recv().unwrap();
+    assert_eq!(
+        second.event,
+        ProjectEvent::HistoryJumped {
+            revision: revision_from_zero,
+            from_index: Some(0),
+            to_index: 0,
+            label: "step one".to_owned(),
+            source: EditSource::Human,
+        }
+    );
+    assert_ne!(first.event, second.event);
+    assert_eq!(second.event.revision(), revision_from_zero);
+    assert_eq!(second.snapshot.revision(), revision_from_zero);
+    assert_eq!(second.snapshot.project(), &s1);
     assert!(events.try_recv().is_err());
 }
 
