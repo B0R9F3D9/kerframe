@@ -153,7 +153,7 @@ pub(super) fn compute_clip_move(
     pointer_x: f32,
     pointer_y: f32,
 ) -> ClipMoveCandidate {
-    let geometry = TimelineGeometry::new(&viewport, ui_scale);
+    let geometry = TimelineGeometry::new(viewport, ui_scale);
     let width = if viewport.width.is_finite() && viewport.width > 0.0 {
         viewport.width
     } else {

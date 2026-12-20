@@ -1434,17 +1434,15 @@ impl App {
                 if snapshot_id == self.snapshot.identity()
                     && revision == self.snapshot.revision()
                     && !commands.is_empty()
-                {
-                    if self
+                    && self
                         .apply_gesture_transaction(Transaction::new(
                             "Move clips",
                             EditSource::Human,
                             commands,
                         ))
                         .is_err()
-                    {
-                        self.preview_controller.cancel_interactions(true);
-                    }
+                {
+                    self.preview_controller.cancel_interactions(true);
                 }
                 Task::none()
             }
@@ -8498,10 +8496,7 @@ mod tests {
         let viewport = app.timeline_view().viewport(bounds.width);
         let program = timeline_program(&app, &cache);
         let mut state = TimelineState::default();
-        let start = Point::new(
-            bounds.x + viewport.time_to_x(1_000_000) + 1.0,
-            bounds.y + 28.0,
-        );
+        let start = Point::new(bounds.x + viewport.time_to_x(1_000_000), bounds.y + 28.0);
         seed_timeline_geometry(&program, &mut state, bounds, start);
         let (message, status) =
             timeline_press(&program, &mut state, bounds, start).ok_or("fade press")?;
@@ -8520,6 +8515,19 @@ mod tests {
                 .ok_or("fade move")?;
         assert_eq!(message, None);
         let _ = timeline_redraw(&program, &mut state, bounds, end);
+        let preview = app
+            .preview_override()
+            .ok_or("video fade preview override")?;
+        assert_eq!(
+            preview.video_fade,
+            Some((kerframe_core::TrimEdge::Start, 500_000))
+        );
+        let snapshot = app.snapshot();
+        assert_eq!(
+            snapshot.project().timeline.tracks[0].clips[0].video_fade_in_us,
+            0,
+            "live preview must not mutate the project"
+        );
         let (message, _) = timeline_mouse_update(
             &program,
             &mut state,
@@ -8528,6 +8536,10 @@ mod tests {
             end,
         )
         .ok_or("fade release")?;
+        assert!(
+            app.preview_override().is_none(),
+            "MouseUp clears live preview"
+        );
         let Some(Message::Edit(_, _, command)) = message else {
             panic!("expected fade edit, got {message:?}");
         };
@@ -8599,10 +8611,7 @@ mod tests {
         let mut audio_app = test_app_with_project(audio_project)?;
         let program = timeline_program(&audio_app, &cache);
         let mut state = TimelineState::default();
-        let start = Point::new(
-            bounds.x + viewport.time_to_x(1_000_000) + 1.0,
-            bounds.y + 28.0,
-        );
+        let start = Point::new(bounds.x + viewport.time_to_x(1_000_000), bounds.y + 28.0);
         seed_timeline_geometry(&program, &mut state, bounds, start);
         let _ = timeline_press(&program, &mut state, bounds, start).ok_or("audio fade press")?;
         assert_eq!(
@@ -9476,7 +9485,7 @@ mod tests {
         };
         assert_eq!(track, TrackId::from("t1"));
         assert!(
-            time < 3_000_000 && time >= 1_000_000,
+            (1_000_000..3_000_000).contains(&time),
             "raw gap time {time} must not round into clip b"
         );
         let _ = app.update(Message::GapMenu(point, Some(track), time));
@@ -9830,6 +9839,127 @@ mod tests {
                 .2;
             assert_eq!(clip.audio.volume, Animated::Static(1.0));
         }
+        Ok(())
+    }
+    #[test]
+    fn fade_handle_regrab_uses_delta_keeps_tooltip_preview_and_cancels_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = project_with_clips(Rational::new(30, 1), &[("a", 1_000_000, 2_000_000)]);
+        {
+            let track = Arc::make_mut(&mut project.timeline.tracks[0]);
+            Arc::make_mut(&mut track.clips[0]).video_fade_in_us = 500_000;
+        }
+        let mut app = test_app_with_project(project)?;
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let program = timeline_program(&app, &cache);
+        let mut state = TimelineState::default();
+        let start = Point::new(bounds.x + viewport.time_to_x(1_000_000), bounds.y + 28.0);
+        seed_timeline_geometry(&program, &mut state, bounds, start);
+        let _ = timeline_press(&program, &mut state, bounds, start).ok_or("fade press")?;
+        assert_eq!(
+            app.active_interactive_edit().map(|edit| edit.kind),
+            Some(InteractiveEditKind::FadeDrag)
+        );
+        let moved = Point::new(bounds.x + viewport.time_to_x(1_200_000), bounds.y + 28.0);
+        let _ = timeline_mouse_update(&program, &mut state, &move_drag_event(moved), bounds, moved)
+            .ok_or("fade move")?;
+        let _ = timeline_redraw(&program, &mut state, bounds, moved);
+        assert_eq!(
+            app.preview_override()
+                .and_then(|preview| preview.video_fade),
+            Some((kerframe_core::TrimEdge::Start, 700_000)),
+            "re-grab must add drag delta to the existing fade"
+        );
+        // Return the pointer to the original position: tooltip/preview stay active, no commit.
+        let _ = timeline_mouse_update(&program, &mut state, &move_drag_event(start), bounds, start)
+            .ok_or("fade return move")?;
+        let _ = timeline_redraw(&program, &mut state, bounds, start);
+        {
+            let snapshot = app.snapshot();
+            assert_eq!(
+                snapshot.project().timeline.tracks[0].clips[0].video_fade_in_us,
+                500_000
+            );
+        }
+        assert_eq!(
+            app.preview_override()
+                .and_then(|preview| preview.video_fade),
+            Some((kerframe_core::TrimEdge::Start, 500_000))
+        );
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            start,
+        )
+        .ok_or("fade return release")?;
+        assert!(message.is_none(), "returning to original must not commit");
+        assert!(app.preview_override().is_none());
+        assert_eq!(app.engine.undo_depth(), 0);
+        // A fresh gesture commits once and undo restores the pre-gesture fade.
+        let program = timeline_program(&app, &cache);
+        let mut state = TimelineState::default();
+        let _ = timeline_press(&program, &mut state, bounds, start).ok_or("second press")?;
+        let moved = Point::new(bounds.x + viewport.time_to_x(1_300_000), bounds.y + 28.0);
+        let _ = timeline_mouse_update(&program, &mut state, &move_drag_event(moved), bounds, moved)
+            .ok_or("second move")?;
+        let _ = timeline_redraw(&program, &mut state, bounds, moved);
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            moved,
+        )
+        .ok_or("second release")?;
+        let Some(Message::Edit(_, _, command)) = message else {
+            panic!("expected second fade commit, got {message:?}");
+        };
+        let _ = app.update(Message::Edit(
+            app.snapshot().identity(),
+            app.snapshot().revision(),
+            command,
+        ));
+        assert_eq!(app.engine.undo_depth(), 1);
+        {
+            let snapshot = app.snapshot();
+            assert_eq!(
+                snapshot.project().timeline.tracks[0].clips[0].video_fade_in_us,
+                800_000
+            );
+        }
+        app.undo()?;
+        let snapshot = app.snapshot();
+        assert_eq!(
+            snapshot.project().timeline.tracks[0].clips[0].video_fade_in_us,
+            500_000
+        );
+        // Escape cancels a live fade drag without committing or leaving an override.
+        let program = timeline_program(&app, &cache);
+        let mut state = TimelineState::default();
+        let _ = timeline_press(&program, &mut state, bounds, start).ok_or("escape press")?;
+        let moved = Point::new(bounds.x + viewport.time_to_x(1_600_000), bounds.y + 28.0);
+        let _ = timeline_mouse_update(&program, &mut state, &move_drag_event(moved), bounds, moved)
+            .ok_or("escape move")?;
+        let _ = timeline_redraw(&program, &mut state, bounds, moved);
+        assert!(app.preview_override().is_some());
+        let escape = canvas::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::NONE,
+            text: None,
+            repeat: false,
+        });
+        let (message, _) = timeline_mouse_update(&program, &mut state, &escape, bounds, moved)
+            .ok_or("escape cancel")?;
+        assert!(message.is_none());
+        assert!(app.preview_override().is_none());
+        assert_eq!(app.engine.undo_depth(), 0);
         Ok(())
     }
 }

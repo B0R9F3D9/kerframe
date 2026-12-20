@@ -150,6 +150,7 @@ impl PreviewOverride {
     }
 }
 
+#[cfg(test)]
 fn video_fade_factor(clip: &Clip, local_time: TimeUs) -> f32 {
     video_fade_factor_with_override(clip, local_time, None)
 }
@@ -1319,5 +1320,30 @@ mod tests {
             1,
             "unknown override falls back to base scene"
         );
+    }
+    #[test]
+    fn preview_video_fade_override_is_live_and_clip_is_not_mutated() {
+        let mut clip = Clip::new_media(ClipId::from("c1"), AssetId::from("a1"), 0, 0, 2_000_000);
+        clip.video_fade_in_us = 0;
+        assert!(
+            (video_fade_factor_with_override(
+                &clip,
+                500_000,
+                Some((kerframe_core::TrimEdge::Start, 1_000_000)),
+            ) - 0.5)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (video_fade_factor_with_override(
+                &clip,
+                1_500_000,
+                Some((kerframe_core::TrimEdge::End, 1_000_000)),
+            ) - 0.5)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(clip.video_fade_in_us, 0);
+        assert_eq!(clip.video_fade_out_us, 0);
     }
 }

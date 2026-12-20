@@ -633,8 +633,7 @@ impl App {
 
     pub(super) fn headers(&self) -> Element<'_, Message> {
         let layout = crate::timeline::TrackLayout::new(
-            &self
-                .with_track_heights(self.timeline_view.viewport(1.0))
+            self.with_track_heights(self.timeline_view.viewport(1.0))
                 .without_ruler(),
             self.tokens.ui_scale,
         );

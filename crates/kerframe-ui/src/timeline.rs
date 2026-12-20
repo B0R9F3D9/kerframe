@@ -661,7 +661,7 @@ pub fn hit_test_timeline<'a>(
     {
         return TimelineHit::Outside;
     }
-    let geometry = TimelineGeometry::new(&viewport, ui_scale);
+    let geometry = TimelineGeometry::new(viewport, ui_scale);
     if y < geometry.ruler_height {
         return TimelineHit::Ruler;
     }
@@ -1229,7 +1229,7 @@ impl<'a> TimelineProgram<'a> {
         Some(media.build_gpu_frame(
             &self.snapshot,
             &self.tokens,
-            viewport.clone(),
+            viewport,
             bounds.width,
             bounds.height,
         ))
@@ -1242,7 +1242,7 @@ impl<'a> TimelineProgram<'a> {
         let size = frame.size();
         let tokens = &self.tokens;
         let project = self.snapshot.project();
-        let geometry = TimelineGeometry::new(&viewport, tokens.ui_scale);
+        let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
         let scale = geometry.scale;
         for (track_index, track) in project.timeline.tracks.iter().enumerate() {
             let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
@@ -1307,7 +1307,7 @@ impl<'a> TimelineProgram<'a> {
         frame.fill_rectangle(Point::ORIGIN, size, background);
 
         let project = self.snapshot.project();
-        let geometry = TimelineGeometry::new(&viewport, tokens.ui_scale);
+        let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
         let scale = geometry.scale;
         let ruler_height = geometry.ruler_height;
         let ruler_color = tokens.nle.ruler_tick.to_iced();
@@ -1518,7 +1518,7 @@ fn begin_scrub<Message: TimelineMessage>(
     rel_x: f32,
     origin: Point,
 ) -> canvas::Action<Message> {
-    let time = scrub_time_us(&viewport, bounds.width, rel_x);
+    let time = scrub_time_us(viewport, bounds.width, rel_x);
     state.scrubbing = true;
     state.scrub_dragged = false;
     state.scrub_origin = Some(origin);
@@ -1547,7 +1547,7 @@ fn handle_razor_press<Message: TimelineMessage>(
 ) -> canvas::Action<Message> {
     let hit = hit_test_timeline(
         program.snapshot.project(),
-        &viewport,
+        viewport,
         program.tokens.ui_scale,
         rel_x,
         rel_y,
@@ -1559,7 +1559,7 @@ fn handle_razor_press<Message: TimelineMessage>(
             program,
             state,
             bounds,
-            &viewport,
+            viewport,
             rel_x,
             Point::new(bounds.x + rel_x, bounds.y + rel_y),
         );
@@ -1589,7 +1589,7 @@ fn handle_move_press<Message: TimelineMessage>(
     };
     let hit = hit_test_timeline(
         project,
-        &viewport,
+        viewport,
         program.tokens.ui_scale,
         rel_x,
         rel_y,
@@ -1601,12 +1601,12 @@ fn handle_move_press<Message: TimelineMessage>(
             program,
             state,
             bounds,
-            &viewport,
+            viewport,
             rel_x,
             Point::new(bounds.x + rel_x, bounds.y + rel_y),
         ),
         TimelineHit::Clip { clip, time_us } => {
-            let geometry = TimelineGeometry::new(&viewport, program.tokens.ui_scale);
+            let geometry = TimelineGeometry::new(viewport, program.tokens.ui_scale);
             let Some(track_index) =
                 move_drag::exact_track_index(rel_y, &geometry, project.timeline.tracks.len())
             else {
@@ -6025,6 +6025,87 @@ mod tests {
         assert_eq!(bad_geometry.track_height_at(2), DEFAULT_TRACK_HEIGHT);
         assert_eq!(bad_geometry.track_height_at(3), DEFAULT_TRACK_HEIGHT);
         assert_eq!(bad_geometry.track_index_at_y(22.0 + 56.0 * 3.5), 3);
+        Ok(())
+    }
+    #[test]
+    fn narrow_clip_fade_hit_zones_leave_both_edges_and_trim_accessible_and_locked_has_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            fps: Rational::new(30, 1),
+            ..CanvasSettings::default()
+        });
+        project.push_track(text_track("t1", &[("narrow", 1_000_000, 50_000)]));
+        let tokens = tokens_for_timeline()?;
+        let viewport = TimelineViewport::new(0, 10_000_000, 1_000.0)?;
+        let cache = canvas::Cache::new();
+        let bounds = Rectangle {
+            x: 40.0,
+            y: 30.0,
+            width: 1_000.0,
+            height: 300.0,
+        };
+        let a = viewport.time_to_x(1_000_000);
+        let b = viewport.time_to_x(1_050_000);
+        assert!((b - a - 5.0).abs() < 0.01, "narrow clip is 5px wide");
+        let snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(1, project.clone()));
+        let program = TimelineProgram::new(
+            Arc::clone(&snapshot),
+            tokens.clone(),
+            &viewport,
+            Arc::new(|| 0),
+            Arc::new(|| false),
+            &cache,
+        );
+        let left_fade = program
+            .handle_at(bounds, Point::new(a + 0.4, 28.0))
+            .ok_or("left fade handle")?;
+        assert!(matches!(
+            left_fade,
+            super::handles::Handle::Fade(_, super::handles::FadeKind::VideoIn)
+        ));
+        let right_fade = program
+            .handle_at(bounds, Point::new(b - 0.4, 28.0))
+            .ok_or("right fade handle")?;
+        assert!(matches!(
+            right_fade,
+            super::handles::Handle::Fade(_, super::handles::FadeKind::VideoOut)
+        ));
+        let left_trim = program
+            .handle_at(bounds, Point::new(a + 0.4, 50.0))
+            .ok_or("left trim handle below fade band")?;
+        assert!(matches!(
+            left_trim,
+            super::handles::Handle::Trim(_, kerframe_core::TrimEdge::Start)
+        ));
+        let right_trim = program
+            .handle_at(bounds, Point::new(b - 0.4, 50.0))
+            .ok_or("right trim handle below fade band")?;
+        assert!(matches!(
+            right_trim,
+            super::handles::Handle::Trim(_, kerframe_core::TrimEdge::End)
+        ));
+        // Locked tracks expose no fade/trim handles.
+        let mut locked = project;
+        Arc::make_mut(&mut locked.timeline.tracks[0]).locked = true;
+        let locked_snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(2, locked));
+        let locked_program = TimelineProgram::new(
+            locked_snapshot,
+            tokens,
+            &viewport,
+            Arc::new(|| 0),
+            Arc::new(|| false),
+            &cache,
+        );
+        assert!(
+            locked_program
+                .handle_at(bounds, Point::new(a + 0.4, 28.0))
+                .is_none()
+        );
+        assert!(
+            locked_program
+                .handle_at(bounds, Point::new(a + 0.4, 50.0))
+                .is_none()
+        );
         Ok(())
     }
 }

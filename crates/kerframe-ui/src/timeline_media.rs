@@ -1984,7 +1984,7 @@ mod tests {
             if service.has_events() {
                 let _ = service.process_ready_events();
             }
-            service.sync_visible(1, project, None, &viewport, 800.0, 300.0, 1.0, 1.0);
+            service.sync_visible(1, project, None, viewport, 800.0, 300.0, 1.0, 1.0);
             if ready() {
                 return true;
             }
