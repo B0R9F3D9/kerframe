@@ -429,11 +429,10 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "shlex",
  "syn 3.0.10",
 ]
@@ -1005,7 +1004,7 @@ dependencies = [
  "cosmic-text",
  "etagere",
  "lru",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "wgpu",
 ]
 
@@ -1740,7 +1739,7 @@ dependencies = [
  "lilt",
  "log",
  "num-traits",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "smol_str",
  "thiserror 2.0.21",
  "web-time",
@@ -1766,7 +1765,7 @@ dependencies = [
  "futures",
  "iced_core",
  "log",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "tokio",
  "wasm-bindgen-futures",
  "wasmtimer",
@@ -1785,7 +1784,7 @@ dependencies = [
  "log",
  "lyon_path",
  "raw-window-handle",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "sys-locale",
  "thiserror 2.0.21",
  "unicode-segmentation",
@@ -1839,7 +1838,7 @@ dependencies = [
  "iced_graphics",
  "kurbo",
  "log",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "softbuffer",
  "tiny-skia",
 ]
@@ -1858,7 +1857,7 @@ dependencies = [
  "iced_graphics",
  "log",
  "lyon",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "thiserror 2.0.21",
  "wgpu",
 ]
@@ -1872,7 +1871,7 @@ dependencies = [
  "iced_renderer",
  "log",
  "num-traits",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "thiserror 2.0.21",
  "unicode-segmentation",
 ]
@@ -1887,7 +1886,7 @@ dependencies = [
  "iced_program",
  "log",
  "mundy",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "thiserror 2.0.21",
  "tracing",
  "wasm-bindgen-futures",
@@ -2187,7 +2186,7 @@ dependencies = [
  "lz4_flex",
  "rsmpeg",
  "rtrb",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "tempfile",
@@ -3697,9 +3696,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -4332,9 +4331,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -4344,7 +4343,7 @@ dependencies = [
  "socket2",
  "tokio-macros",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]

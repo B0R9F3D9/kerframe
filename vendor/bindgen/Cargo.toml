@@ -10,4 +10,4 @@ name = "bindgen"
 path = "src/lib.rs"
 
 [dependencies]
-bindgen_upstream = { package = "bindgen", version = "=0.73.2" }
+bindgen_upstream.workspace = true
