@@ -43,8 +43,8 @@ use crate::scene::{PreparedScene, prepare_scene};
 
 pub use self::args::{
     CodecFamily, EncoderFamily, ExportPlan, FFMPEG_PROGRAM, RawVideoFormat, available_encoders,
-    build_ffmpeg_args, encoder_family, export_range_us, format_command, parse_encoder_list,
-    plan_export, project_duration_us,
+    build_ffmpeg_args, encoder_family, export_range_us, format_command, native_video_spec,
+    parse_encoder_list, plan_export, project_duration_us,
 };
 
 /// Aggregated per-stage timings of an export run.
@@ -231,6 +231,8 @@ fn cancellation_requested(options: &ExportOptions) -> bool {
 /// Summary returned by a successful [`export_video`] call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportReport {
+    /// Video transfer and compositing paths.
+    pub paths: crate::FramePaths,
     /// Atomically published destination file path.
     pub output_path: String,
     /// Encoder id used (explicit or auto-selected).
@@ -460,7 +462,7 @@ fn run_export(
         return Err(RenderError::ExportCancelled);
     }
     let video = if config.include_video {
-        let spec = args::native_video_spec(&plan, config)?;
+        let spec = native_video_spec(&plan, config)?;
         let decode = source.start(
             project,
             &plan,
@@ -574,6 +576,7 @@ fn run_export(
     );
 
     Ok(ExportReport {
+        paths: crate::FramePaths::default(),
         output_path,
         encoder: plan.encoder,
         width: plan.width,

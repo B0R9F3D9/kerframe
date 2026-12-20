@@ -1240,7 +1240,7 @@ mod tests;
 
 /// Builds native codec options using the same typed rate control/profile logic
 /// as the legacy diagnostic command representation. No CLI is executed.
-pub(super) fn native_video_spec(
+pub fn native_video_spec(
     plan: &ExportPlan,
     config: &ExportConfig,
 ) -> Result<kerframe_media::VideoEncodeSpec, RenderError> {
@@ -1301,6 +1301,9 @@ pub(super) fn native_video_spec(
         config.pixel_format,
     )? {
         defaults.extend(["-profile".to_owned(), profile]);
+    }
+    if family == EncoderFamily::VideoToolbox {
+        push_args(&mut defaults, &["-realtime", "0"]);
     }
     let (default_pairs, default_tail) = defaults.as_chunks::<2>();
     if !default_tail.is_empty() {

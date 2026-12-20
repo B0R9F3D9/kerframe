@@ -82,6 +82,13 @@ impl RenderDevice {
     /// chroma. Devices provided from outside (e.g. `iced_wgpu`) without the feature take the
     /// `R16Uint`/`Rg16Uint` shader fallback instead.
     pub fn new_headless() -> Result<Self, RenderError> {
+        Self::headless(false)
+    }
+    /// Enables pass-boundary timing when supported by the adapter.
+    pub fn new_benchmark() -> Result<Self, RenderError> {
+        Self::headless(true)
+    }
+    fn headless(timing: bool) -> Result<Self, RenderError> {
         let backends = wgpu::Backends::from_env().unwrap_or_else(preferred_backends);
         let force_software = env_flag_enabled("KERFRAME_FORCE_SOFTWARE_ADAPTER");
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -115,7 +122,11 @@ impl RenderDevice {
         let ui_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         let render_device = Self::from_adapter(
             &adapter,
-            wgpu::Features::empty(),
+            if timing {
+                adapter.features() & wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            },
             ui_limits,
             "kerframe-render-headless",
             None,

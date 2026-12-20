@@ -795,6 +795,7 @@ pub(crate) fn encode_output(
     height: u32,
     format: OutputFormat,
     range: OutputRange,
+    queries: Option<&wgpu::QuerySet>,
     keep: &mut KeepAlive,
 ) -> Result<PendingReadback, RenderError> {
     let exact_bytes = format.byte_len(width, height)?;
@@ -866,7 +867,11 @@ pub(crate) fn encode_output(
         let (groups_x, groups_y) = format.workgroups(width, height);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("kerframe-output-compute-pass"),
-            timestamp_writes: None,
+            timestamp_writes: queries.map(|query_set| wgpu::ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: Some(2),
+                end_of_pass_write_index: Some(3),
+            }),
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);

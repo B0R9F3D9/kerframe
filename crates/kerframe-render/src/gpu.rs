@@ -1398,12 +1398,17 @@ fn dummy_texture_view(
 /// them in this arena until `queue.submit` guarantees the handles outlive GPU execution.
 #[derive(Default)]
 pub(crate) struct KeepAlive {
+    pub(crate) scene_start: Option<wgpu::QuerySet>,
     textures: Vec<wgpu::Texture>,
     buffers: Vec<wgpu::Buffer>,
     bind_groups: Vec<wgpu::BindGroup>,
 }
 
 impl KeepAlive {
+    /// The first conversion or mip pass consumes the scene start query. Cache hits leave it for the first draw.
+    pub(crate) fn take_scene_start(&mut self) -> Option<wgpu::QuerySet> {
+        self.scene_start.take()
+    }
     /// Stores a texture and returns a default 2D view for it.
     pub fn store_texture(&mut self, texture: wgpu::Texture) -> wgpu::TextureView {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1532,7 +1537,13 @@ pub(crate) fn generate_mipmaps(
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: keep.take_scene_start().as_ref().map(|query_set| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: None,
+                    }
+                }),
                 occlusion_query_set: None,
             });
             pass.set_pipeline(pipeline);

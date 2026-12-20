@@ -128,6 +128,11 @@ impl LayerFrameCache {
         });
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
     /// Number of textures currently cached.
     pub fn entry_count(&self) -> usize {
         self.entries.len()
@@ -505,7 +510,13 @@ pub(crate) fn encode_input_convert(
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: keep.take_scene_start().as_ref().map(|query_set| {
+                wgpu::RenderPassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: None,
+                }
+            }),
             occlusion_query_set: None,
         });
         pass.set_pipeline(pipeline);

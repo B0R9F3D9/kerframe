@@ -144,7 +144,7 @@ pub mod scene;
 pub mod shaders;
 
 pub use audio::AudioSampleSource;
-pub use compositor::{BenchFrameTimings, BenchOutputFormat, Compositor, FrameTimings};
+pub use compositor::{BenchFrameTimings, BenchOutputFormat, Compositor, FramePaths, FrameTimings};
 pub use device::RenderDevice;
 pub use error::RenderError;
 pub use export::{

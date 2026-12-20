@@ -68,6 +68,7 @@ pub use cache::{CacheStats, FrameCache, FrameCacheConfig, FrameCacheKey};
 pub use codec_probe::{
     CodecProbeIdentity, CodecProbeReport, CodecProbeTask, DecoderProbeInfo, decoder_candidate_ids,
     detect_decoder_candidate, preload_codec_cache, probe_decoders, spawn_codec_probe,
+    spawn_codec_probe_with_refresh,
 };
 pub use conform::{
     AudioConformCache, AudioPreparation, ConformEncoding, ConformedAudio, prepare_audio,

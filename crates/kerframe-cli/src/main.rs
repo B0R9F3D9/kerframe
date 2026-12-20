@@ -824,8 +824,8 @@ fn resolve_codec(codec: Option<String>, encoder: Option<&str>) -> String {
     "h264".to_owned()
 }
 
-fn begin_codec_probe(gpu: &RenderDevice) -> std::io::Result<(CodecProbeTask, bool)> {
-    let identity = CodecProbeIdentity::new(
+fn codec_identity(gpu: &RenderDevice) -> CodecProbeIdentity {
+    CodecProbeIdentity::new(
         format!(
             "{}+{}",
             env!("CARGO_PKG_VERSION"),
@@ -836,7 +836,10 @@ fn begin_codec_probe(gpu: &RenderDevice) -> std::io::Result<(CodecProbeTask, boo
             gpu.info.name, gpu.info.vendor, gpu.info.device, gpu.info.backend
         ),
         format!("{}:{}", gpu.info.driver, gpu.info.driver_info),
-    );
+    )
+}
+fn begin_codec_probe(gpu: &RenderDevice) -> std::io::Result<(CodecProbeTask, bool)> {
+    let identity = codec_identity(gpu);
     let cache_path = diagnostics::codec_cache_path();
     let warm = preload_codec_cache(&identity, &cache_path);
     let task = spawn_codec_probe(std::env::current_exe()?, identity, cache_path)?;

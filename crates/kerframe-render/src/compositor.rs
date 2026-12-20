@@ -139,17 +139,47 @@ pub enum BenchOutputFormat {
     Yuv420p10le,
 }
 
-/// Per-stage measured wall-clock durations for a single benchmarked frame.
+/// Execution paths used to produce a dense output frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct FramePaths {
+    /// Layer compositing strategy.
+    pub render_path: &'static str,
+    /// Output transfer strategy.
+    pub zero_copy_path: &'static str,
+    /// Host transfer requirement.
+    pub fallback_reason: &'static str,
+    /// Output surface tier.
+    pub output_tier: &'static str,
+}
+impl Default for FramePaths {
+    fn default() -> Self {
+        Self {
+            render_path: "Raster",
+            zero_copy_path: "RamStaging",
+            fallback_reason: "dense host readback",
+            output_tier: "Tier3",
+        }
+    }
+}
+/// Per-stage measurements for a single benchmarked frame.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BenchFrameTimings {
+    /// Paths used for this frame.
+    pub paths: FramePaths,
     /// CPU/decoder acquisition time inside [`FrameProvider::frames`].
     pub decode: Duration,
     /// CPU scene preparation, layer upload staging and command recording time.
     pub upload: Duration,
     /// GPU execution time after submission (uploads, input conversion and layer compositing).
     pub composite: Duration,
-    /// GPU output conversion/packing and staging readback time.
+    /// GPU compute duration or CPU elapsed time through staging map completion.
     pub output: Duration,
+    /// Host wait through staging map completion, overlapping GPU execution.
+    pub gpu_wait: Duration,
+    /// Dense host copy from the mapped staging buffer.
+    pub readback: Duration,
+    /// Invalid counter order or period makes this pair unusable.
+    pub invalid_gpu_sample: bool,
     /// Output byte payload size read back on host.
     pub byte_len: usize,
     /// Host-to-device layer uploads performed for this frame.
@@ -158,6 +188,8 @@ pub struct BenchFrameTimings {
     pub readback_copies: u32,
     /// Dense bytes read back for the frame (in the requested bench format).
     pub data: Vec<u8>,
+    /// Stage clock.
+    pub timing_source: &'static str,
 }
 
 /// Rendered output converted into its public frame container.
@@ -215,6 +247,7 @@ pub struct Compositor {
     preview_output_cache: PreviewOutputCache,
     multiply_scratch: Mutex<Option<ReusableScratch>>,
     output_cache: OutputPassCache,
+    bench_timer: Mutex<Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>>,
 }
 
 impl Compositor {
@@ -235,6 +268,7 @@ impl Compositor {
             preview_output_cache: PreviewOutputCache::new(),
             multiply_scratch: Mutex::new(None),
             output_cache: OutputPassCache::new(),
+            bench_timer: Mutex::new(None),
         })
     }
 
@@ -271,6 +305,11 @@ impl Compositor {
     /// (or export tests), not in startup diagnostics.
     pub fn supports_p010_surface(&self) -> bool {
         self.gpu.output_surface_p010().is_some()
+    }
+
+    /// Discards converted frames while preserving compiled pipelines and output resources.
+    pub fn clear_layer_cache(&self) {
+        lock_layer_cache(&self.layer_cache).clear();
     }
 
     /// Number of converted layer textures currently retained in the VRAM cache.
@@ -617,6 +656,8 @@ impl Compositor {
         width: u32,
         height: u32,
         bench_format: BenchOutputFormat,
+        gpu_timing: bool,
+        mut data: Vec<u8>,
     ) -> Result<BenchFrameTimings, RenderError> {
         self.gpu.ensure_device(device)?;
         let format = match bench_format {
@@ -650,12 +691,42 @@ impl Compositor {
                 limits.max_texture_dimension_2d,
             );
 
+            let timer = (gpu_timing && device.features().contains(wgpu::Features::TIMESTAMP_QUERY))
+                .then(|| {
+                    if let Some(timer) = self
+                        .bench_timer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        return timer;
+                    }
+                    let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+                        label: Some("bench stages"),
+                        ty: wgpu::QueryType::Timestamp,
+                        count: 4,
+                    });
+                    let buffer = |usage| {
+                        device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("bench timestamps"),
+                            size: 32,
+                            usage,
+                            mapped_at_creation: false,
+                        })
+                    };
+                    (
+                        queries,
+                        buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+                        buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+                    )
+                });
             let upload_started = Instant::now();
             let mut keep_scene = KeepAlive::default();
             let mut scene_encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kerframe-bench-scene"),
                 });
+            let queries = timer.as_ref().map(|(q, ..)| q);
             let (work_view, _work_generation, upload_copies) = self.encode_scene(
                 device,
                 queue,
@@ -663,23 +734,26 @@ impl Compositor {
                 width,
                 height,
                 &mut scene_encoder,
+                queries,
                 &mut keep_scene,
             )?;
             let upload = upload_started.elapsed();
             let composite_started = Instant::now();
-            let scene_sub = queue.submit(Some(scene_encoder.finish()));
-            check_poll_result(device.poll(wgpu::PollType::Wait {
-                submission_index: Some(scene_sub),
-                timeout: Some(Duration::from_secs(30)),
-            }))?;
-            drop(keep_scene);
-            let composite = composite_started.elapsed();
-
+            let mut out_encoder = if timer.is_some() {
+                scene_encoder
+            } else {
+                let scene_sub = queue.submit(Some(scene_encoder.finish()));
+                check_poll_result(device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(scene_sub),
+                    timeout: Some(Duration::from_secs(30)),
+                }))?;
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kerframe-bench-output"),
+                })
+            };
+            let mut composite = composite_started.elapsed();
             let output_started = Instant::now();
             let mut keep_out = KeepAlive::default();
-            let mut out_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kerframe-bench-output"),
-            });
             let mut pending = encode_output(
                 device,
                 queue,
@@ -691,20 +765,84 @@ impl Compositor {
                 height,
                 format,
                 OutputRange::Limited,
+                queries,
                 &mut keep_out,
             )?;
-            let out_sub = queue.submit(Some(out_encoder.finish()));
-            pending.arm(out_sub);
-            let data = pending.finish_with(
+            let (out_sub, mapped) = if let Some((q, resolve, read)) = &timer {
+                out_encoder.resolve_query_set(q, 0..4, resolve, 0);
+                out_encoder.copy_buffer_to_buffer(resolve, 0, read, 0, 32);
+                let submission = queue.submit([out_encoder.finish()]);
+                let (tx, rx) = std::sync::mpsc::channel();
+                read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+                (submission, Some(rx))
+            } else {
+                (queue.submit(Some(out_encoder.finish())), None)
+            };
+            pending.arm(out_sub.clone());
+            let wait_started = Instant::now();
+            let (mut output, gpu_wait, readback) = pending.finish_with(
                 device,
                 &self.gpu.staging_pool,
                 &self.output_cache,
-                |bytes| Ok(bytes.to_vec()),
+                |bytes| {
+                    let mapped_at = Instant::now();
+                    data.clear();
+                    data.extend_from_slice(bytes);
+                    Ok((
+                        mapped_at.duration_since(output_started),
+                        mapped_at.duration_since(wait_started),
+                        mapped_at.elapsed(),
+                    ))
+                },
             )?;
             let byte_len = data.len();
-            let output = output_started.elapsed();
 
+            let mut invalid_gpu_sample = false;
+            let timing_source = if let (Some((queries, resolve, read)), Some(rx)) = (timer, mapped)
+            {
+                let mapped = match rx.try_recv() {
+                    Ok(result) => result,
+                    Err(_) => {
+                        check_poll_result(device.poll(wgpu::PollType::Wait {
+                            submission_index: Some(out_sub),
+                            timeout: Some(Duration::from_secs(5)),
+                        }))?;
+                        rx.recv_timeout(Duration::from_secs(5))
+                            .map_err(|e| RenderError::Validation(e.to_string()))?
+                    }
+                };
+                mapped.map_err(|e| RenderError::Validation(e.to_string()))?;
+                let bytes = read.slice(..).get_mapped_range();
+                let ticks: &[u64] = bytemuck::cast_slice(&bytes);
+                let period = queue.get_timestamp_period();
+                if let (Some(c), Some(o)) = (
+                    gpu_elapsed(ticks[0], ticks[1], period),
+                    gpu_elapsed(ticks[2], ticks[3], period),
+                ) {
+                    composite = c;
+                    output = o;
+                } else {
+                    invalid_gpu_sample = true;
+                }
+                drop(bytes);
+                read.unmap();
+                *self
+                    .bench_timer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((queries, resolve, read));
+                "gpu-timestamps (upload CPU)"
+            } else {
+                "cpu-wall"
+            };
             Ok(BenchFrameTimings {
+                paths: FramePaths::default(),
+                timing_source,
+                gpu_wait,
+                readback,
+                invalid_gpu_sample,
                 decode: decode_time,
                 upload,
                 composite,
@@ -815,6 +953,7 @@ impl Compositor {
                 width,
                 height,
                 &mut encoder,
+                None,
                 &mut keep,
             )?;
             let mut pending = encode_output(
@@ -828,6 +967,7 @@ impl Compositor {
                 height,
                 format,
                 OutputRange::Limited,
+                None,
                 &mut keep,
             )?;
             let submission = queue.submit(Some(encoder.finish()));
@@ -1057,6 +1197,7 @@ impl Compositor {
                 width,
                 height,
                 &mut encoder,
+                None,
                 &mut keep,
             )?;
             let work_texture = work_view.texture();
@@ -1324,6 +1465,7 @@ impl Compositor {
                 width,
                 height,
                 &mut encoder,
+                None,
                 &mut keep,
             )?;
 
@@ -1499,10 +1641,12 @@ impl Compositor {
         width: u32,
         height: u32,
         encoder: &mut wgpu::CommandEncoder,
+        queries: Option<&wgpu::QuerySet>,
         keep: &mut KeepAlive,
     ) -> Result<(wgpu::TextureView, u64, u32), RenderError> {
         let (work_view, work_generation) = self.acquire_work_texture(device, width, height, keep);
         let work_texture = work_view.texture().clone();
+        keep.scene_start = queries.cloned();
         let mut uploaded_copies = 0_u32;
 
         // Prepare layer textures, uniforms metadata and the Multiply/opaque-backdrop state
@@ -1602,11 +1746,20 @@ impl Compositor {
         let uniform_buffer = layer_uniforms_buffer(device, queue, &uniforms);
         keep.store_buffer(uniform_buffer.clone());
 
+        let last = queries.and_then(|_| infos.iter().rfind(|i| !i.skipped).map(|i| i.layer_index));
         for (layer, info) in layers.iter().zip(&infos) {
             if info.skipped {
                 // Offscreen Multiply layer skipped during preparation.
                 continue;
             }
+            let start = keep.take_scene_start().is_some();
+            let timestamps = queries
+                .filter(|_| start || last == Some(info.layer_index))
+                .map(|query_set| wgpu::RenderPassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: start.then_some(0),
+                    end_of_pass_write_index: (last == Some(info.layer_index)).then_some(1),
+                });
             if let Some(aabb) = info.scratch_aabb {
                 let scratch = self.acquire_multiply_scratch(device, aabb.width, aabb.height, keep);
                 encode_multiply_backdrop(
@@ -1621,6 +1774,7 @@ impl Compositor {
                     &work_view,
                     &scratch,
                     aabb,
+                    timestamps,
                     keep,
                 )?;
             } else {
@@ -1644,6 +1798,7 @@ impl Compositor {
                     load_op,
                     info.first_layer,
                     info.backdrop_opaque,
+                    timestamps,
                     keep,
                 )?;
             }
@@ -1651,10 +1806,26 @@ impl Compositor {
         if !work_initialized {
             // Empty timeline or every layer skipped: the canvas must still be cleared to
             // transparent black.
-            encode_clear_work(encoder, &work_view);
+            let start = keep.take_scene_start().is_some();
+            encode_clear_work(
+                encoder,
+                &work_view,
+                queries.map(|query_set| wgpu::RenderPassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: start.then_some(0),
+                    end_of_pass_write_index: Some(1),
+                }),
+            );
         }
         Ok((work_view, work_generation, uploaded_copies))
     }
+}
+
+fn gpu_elapsed(start: u64, end: u64, period: f32) -> Option<Duration> {
+    if !period.is_finite() || period <= 0. {
+        return None;
+    }
+    Duration::try_from_secs_f64(end.checked_sub(start)? as f64 * f64::from(period) * 1e-9).ok()
 }
 
 fn lock_layer_cache(cache: &Mutex<LayerFrameCache>) -> MutexGuard<'_, LayerFrameCache> {
@@ -1910,6 +2081,14 @@ mod tests {
     }
 
     #[test]
+    fn gpu_time_distinguishes_quantization_from_invalid_counters() {
+        assert_eq!(gpu_elapsed(7, 7, 1.), Some(Duration::ZERO));
+        assert_eq!(gpu_elapsed(7, 6, 1.), None);
+        for period in [0., -1., f32::NAN, f32::INFINITY, f32::MAX] {
+            assert_eq!(gpu_elapsed(0, u64::MAX, period), None);
+        }
+    }
+    #[test]
     fn dimension_validation_rejects_zero_and_odd_for_yuv() {
         assert!(validate_dimensions(0, 180).is_err());
         assert!(validate_dimensions(320, 0).is_err());
@@ -1987,6 +2166,8 @@ mod tests {
                 640,
                 360,
                 BenchOutputFormat::Rgba8,
+                false,
+                Vec::new(),
             ),
             Err(RenderError::InvalidConfig(_))
         ));

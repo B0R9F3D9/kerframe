@@ -312,6 +312,16 @@ pub fn spawn_codec_probe(
     identity: CodecProbeIdentity,
     cache_path: PathBuf,
 ) -> std::io::Result<CodecProbeTask> {
+    spawn_codec_probe_with_refresh(executable, identity, cache_path, false)
+}
+
+/// Refreshes both codec catalogs on disk when requested, preserving the previous cache until completion.
+pub fn spawn_codec_probe_with_refresh(
+    executable: PathBuf,
+    identity: CodecProbeIdentity,
+    cache_path: PathBuf,
+    refresh: bool,
+) -> std::io::Result<CodecProbeTask> {
     let (send, receive) = mpsc::sync_channel(1);
     let cancel = Arc::new(AtomicBool::new(false));
     let thread_cancel = Arc::clone(&cancel);
@@ -321,8 +331,12 @@ pub fn spawn_codec_probe(
             let Some(_probe_slot) = lock_probe_slot(thread_cancel.as_ref()) else {
                 return;
             };
-            let report =
-                cached_or_probe_cancellable(&cache_path, identity, Some(&thread_cancel), || {
+            let report = cached_or_probe_cancellable(
+                &cache_path,
+                identity,
+                refresh,
+                Some(&thread_cancel),
+                || {
                     let encoders =
                         probe_encoders_cancellable(&executable, Some(Arc::clone(&thread_cancel)));
                     let decoders = if thread_cancel.load(Ordering::Relaxed) {
@@ -339,7 +353,8 @@ pub fn spawn_codec_probe(
                         decoders,
                         from_cache: false,
                     }
-                });
+                },
+            );
             let Some(report) = report else {
                 return;
             };
@@ -369,17 +384,18 @@ fn cached_or_probe(
     identity: CodecProbeIdentity,
     probe: impl FnOnce() -> CodecProbeReport,
 ) -> CodecProbeReport {
-    cached_or_probe_cancellable(path, identity, None, probe)
+    cached_or_probe_cancellable(path, identity, false, None, probe)
         .expect("uncancelled probe always returns a report")
 }
 
 fn cached_or_probe_cancellable(
     path: &Path,
     identity: CodecProbeIdentity,
+    refresh: bool,
     cancel: Option<&AtomicBool>,
     probe: impl FnOnce() -> CodecProbeReport,
 ) -> Option<CodecProbeReport> {
-    if let Some(report) = read_cache(path, &identity) {
+    if !refresh && let Some(report) = read_cache(path, &identity) {
         return Some(report);
     }
     let report = probe();
@@ -512,6 +528,23 @@ mod tests {
         };
         assert!(!cached_or_probe(&cache, third.clone(), valid_report).from_cache);
         assert!(cached_or_probe(&cache, third, || panic!("updated key must hit")).from_cache);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_replaces_a_valid_cache_for_the_same_identity() -> Result<(), std::io::Error> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("encoder_cache.json");
+        let id = CodecProbeIdentity::new("0.1.0", "gpu", "driver");
+        write_cache(&path, id.clone(), &valid_report())?;
+        let result = super::cached_or_probe_cancellable(&path, id.clone(), true, None, || {
+            let mut report = valid_report();
+            report.encoders[0].measured_ms = Some(42.);
+            report
+        });
+        assert!(result.is_some_and(|r| !r.from_cache));
+        let cached = cached_or_probe(&path, id, || panic!("expected refreshed cache"));
+        assert_eq!(cached.encoders[0].measured_ms, Some(42.));
         Ok(())
     }
 

@@ -744,6 +744,11 @@ fn bench_command_pipelined_input_reports_pipeline_metrics() -> TestResult {
         ]),
         "ffmpeg bench input fixture",
     )?;
+    let encoder = kerframe_media::detect_software_encoders()
+        .into_iter()
+        .find(|e| e.available && matches!(e.id.as_str(), "libopenh264" | "libx264"))
+        .ok_or("missing H.264 software encoder")?
+        .id;
     let stdout = run_checked(
         Command::new(env!("CARGO_BIN_EXE_kerframe"))
             .args([
@@ -751,7 +756,7 @@ fn bench_command_pipelined_input_reports_pipeline_metrics() -> TestResult {
                 "--input",
                 &input_string,
                 "--encoder",
-                "libopenh264",
+                &encoder,
                 "--pipelined",
                 "--frames",
                 "5",
@@ -767,10 +772,11 @@ fn bench_command_pipelined_input_reports_pipeline_metrics() -> TestResult {
         return Err(format!("unexpected bench input mode: {parsed}").into());
     }
     let pipelined = &parsed["pipelined"];
-    if pipelined["frames"].as_u64() != Some(5)
+    if parsed["format"] != pipelined["pixel_format"]
+        || pipelined["frames"].as_u64() != Some(5)
         || pipelined["requested_frames"].as_u64() != Some(5)
         || pipelined["fps"].as_f64().unwrap_or(0.0) <= 0.0
-        || pipelined["encoder"].as_str() != Some("libopenh264")
+        || pipelined["encoder"].as_str() != Some(encoder.as_str())
         || pipelined["pcie_copies_per_frame"].as_f64().unwrap_or(0.0) <= 0.0
         || pipelined["frame_interval"]["p50_ms"]
             .as_f64()

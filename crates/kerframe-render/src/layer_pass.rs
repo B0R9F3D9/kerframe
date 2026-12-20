@@ -282,7 +282,11 @@ fn select_pipeline<'a>(
 /// The compositor folds this clear into the first layer's render pass (`LoadOp::Clear`) and only
 /// emits this standalone pass when a frame has no draws (empty timeline or all layers skipped),
 /// so empty/transparent canvases never expose uninitialized texture contents.
-pub(crate) fn encode_clear_work(encoder: &mut wgpu::CommandEncoder, work_view: &wgpu::TextureView) {
+pub(crate) fn encode_clear_work(
+    encoder: &mut wgpu::CommandEncoder,
+    work_view: &wgpu::TextureView,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+) {
     let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("kerframe-work-clear"),
         color_attachments: &[Some(work_color_attachment(
@@ -290,7 +294,7 @@ pub(crate) fn encode_clear_work(encoder: &mut wgpu::CommandEncoder, work_view: &
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         ))],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes,
         occlusion_query_set: None,
     });
 }
@@ -315,6 +319,7 @@ pub(crate) fn encode_layer_direct(
     load_op: wgpu::LoadOp<wgpu::Color>,
     first_layer: bool,
     backdrop_opaque: bool,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     keep: &mut KeepAlive,
 ) -> Result<(), RenderError> {
     let placeholder = layer_placeholder(layer, layer_view);
@@ -332,6 +337,7 @@ pub(crate) fn encode_layer_direct(
         load_op,
         None,
         None,
+        timestamp_writes,
         keep,
     );
     Ok(())
@@ -356,6 +362,7 @@ pub(crate) fn encode_multiply_backdrop(
     work_view: &wgpu::TextureView,
     scratch: &wgpu::Texture,
     aabb: LayerAabb,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     keep: &mut KeepAlive,
 ) -> Result<(), RenderError> {
     let placeholder = layer_placeholder(layer, layer_view);
@@ -398,6 +405,7 @@ pub(crate) fn encode_multiply_backdrop(
         wgpu::LoadOp::Load,
         Some(&scratch_view),
         Some(aabb),
+        timestamp_writes,
         keep,
     );
     Ok(())
@@ -416,6 +424,7 @@ fn record_layer_draw(
     load_op: wgpu::LoadOp<wgpu::Color>,
     backdrop_view: Option<&wgpu::TextureView>,
     scissor: Option<LayerAabb>,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     keep: &mut KeepAlive,
 ) {
     let source_view = match (&layer.content, layer_view) {
@@ -450,7 +459,7 @@ fn record_layer_draw(
             label: Some("kerframe-layer-pass"),
             color_attachments: &[Some(work_color_attachment(target_view, load_op))],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
         });
         pass.set_pipeline(pipeline);
@@ -550,6 +559,7 @@ mod tests {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
             true,
             false,
+            None,
             &mut keep,
         )
         .expect("layer pipeline compiles");
