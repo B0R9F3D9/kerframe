@@ -2698,6 +2698,23 @@ mod tests {
         })
     }
 
+    fn paused_preview_request(
+        app: &App,
+        playhead_us: TimeUs,
+        preview_override: Option<PreviewOverride>,
+    ) -> kerframe_render::PreviewRequest {
+        let snapshot = app.snapshot();
+        kerframe_render::PreviewRequest {
+            viewport_width: snapshot.project().canvas.width,
+            viewport_height: snapshot.project().canvas.height,
+            snapshot,
+            playhead_us,
+            preview_scale: app.preview_scale(),
+            preview_override,
+            interactive_scrub: false,
+        }
+    }
+
     fn test_app_with_project(project: Project) -> Result<App, Box<dyn std::error::Error>> {
         App::try_from_editor_options(
             EditorOptions {
@@ -4628,6 +4645,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let project = audio_move_project();
         let mut app = test_app_with_project(project)?;
+        // Switch tools before attaching the preview backend so no playhead-zero request can
+        // race the first seek and clear its queued frame in a newer epoch.
+        app.set_timeline_tool(TimelineTool::Move);
         let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(|_| {
             Ok(kerframe_render::RgbaFrame {
                 width: 1,
@@ -4638,14 +4658,14 @@ mod tests {
         let backend = test_preview_backend(&renderer);
         app.preview = Some(Arc::clone(&backend));
         app.preview_controller.set_backend(Some(backend));
-        app.set_timeline_tool(TimelineTool::Move);
         let _ = app.update(Message::Seek(50_000));
+        let base_request = paused_preview_request(&app, 50_000, None);
         let base = renderer
-            .wait_rendered(1, Duration::from_secs(2))
+            .wait_for_request(&base_request, Duration::from_secs(2))
             .ok_or("base")?;
         assert_eq!(base.pts_us, 33_333);
         let base_key = renderer.current_view_key();
-        let id = app.snapshot.identity();
+        let id = app.snapshot().identity();
         let base_rendered = renderer.rendered_count();
         let token = app.preview_controller.begin_interactive_edit(
             InteractiveEditKind::MoveClip,
@@ -4677,28 +4697,55 @@ mod tests {
             assert_eq!(renderer.current_view_key(), base_key);
         }
         assert_eq!(renderer.rendered_count(), base_rendered);
+
         app.preview_controller
             .move_preview(token, Some(movement(33_333)));
-        renderer
-            .wait_rendered(base_rendered + 1, Duration::from_secs(2))
+        let visible_request = paused_preview_request(&app, 50_000, Some(movement(33_333)));
+        let visible = renderer
+            .wait_for_request(&visible_request, Duration::from_secs(2))
             .ok_or("visible drop")?;
+        assert_ne!(visible.root_node_hash, base.root_node_hash);
         assert_ne!(renderer.current_view_key(), base_key);
+
         app.preview_controller
             .move_preview(token, Some(movement(4_000_000)));
         let restored = renderer
-            .wait_rendered(base_rendered + 2, Duration::from_secs(2))
+            .wait_for_request(&base_request, Duration::from_secs(2))
             .ok_or("restore")?;
         assert_eq!(restored.root_node_hash, base.root_node_hash);
+        assert_eq!(restored.pts_us, base.pts_us);
+
         app.preview_controller.reset_scrub();
         let _ = app.update(Message::Seek(1_000_000));
+        let seek_source_request =
+            paused_preview_request(&app, 1_000_000, Some(movement(4_000_000)));
+        renderer
+            .wait_for_request(&seek_source_request, Duration::from_secs(2))
+            .ok_or("source seek")?;
         assert_ne!(renderer.current_view_key(), base_key);
+
         app.preview_controller.reset_scrub();
         let _ = app.update(Message::Seek(3_000_000));
+        let seek_gap_request = paused_preview_request(&app, 3_000_000, None);
+        renderer
+            .wait_for_request(&seek_gap_request, Duration::from_secs(2))
+            .ok_or("gap seek")?;
         assert_eq!(renderer.current_view_key(), base_key);
+
         app.preview_controller.reset_scrub();
         let _ = app.update(Message::Seek(4_000_000));
+        let seek_target_request =
+            paused_preview_request(&app, 4_000_000, Some(movement(4_000_000)));
+        renderer
+            .wait_for_request(&seek_target_request, Duration::from_secs(2))
+            .ok_or("target seek")?;
         assert_ne!(renderer.current_view_key(), base_key);
+
         app.preview_controller.move_preview(token, None);
+        let cleared_request = paused_preview_request(&app, 4_000_000, None);
+        renderer
+            .wait_for_request(&cleared_request, Duration::from_secs(2))
+            .ok_or("cleared override")?;
         assert_eq!(renderer.current_view_key(), base_key);
         app.preview_controller.finish_move_edit(token, false);
         Ok(())
