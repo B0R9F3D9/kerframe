@@ -6,6 +6,7 @@ mod clock;
 mod device_render;
 mod fade;
 mod fx;
+mod live;
 mod loudness;
 mod meters;
 mod mixer;
@@ -23,8 +24,9 @@ use kerframe_core::{AssetId, ClipId, CoreError};
 use thiserror::Error;
 
 pub use clock::{ClockSeqlock, ClockSnapshot, ClockState, ShuttleRate};
-pub use device_render::{DeviceRenderer, PlaybackSource};
+pub use device_render::{DeviceRenderer, PlaybackSource, ProjectUpdate};
 pub use kerframe_core::AudioChunk;
+pub use live::LiveAudioOverride;
 pub use loudness::{LoudnessMeter, LoudnessReading, NormalizationOptions, NormalizedAudio};
 pub use meters::PlaybackMeters;
 pub use mixer::{OfflineMixer, PcmBlock};

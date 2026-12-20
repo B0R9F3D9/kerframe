@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use kerframe_audio::{
-    AudioChunk, AudioError, AudioSourceProvider, LoudnessMeter, NormalizationOptions,
-    NormalizedAudio, OfflineMixer, PlaybackSource, ProjectPcmSource,
+    AudioChunk, AudioError, AudioSourceProvider, LiveAudioOverride, LoudnessMeter,
+    NormalizationOptions, NormalizedAudio, OfflineMixer, PlaybackSource, ProjectPcmSource,
+    ProjectUpdate,
 };
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode,
@@ -2526,5 +2527,234 @@ fn project_playback_source_applies_live_snapshot_without_recreation() -> TestRes
     assert_eq!(&right[..read], &expected_second[1][..read]);
     // The updated project clips only start at 50 ms; earlier frames are silent.
     assert!(left[..2_400].iter().all(|&sample| sample == 0.0));
+    Ok(())
+}
+
+#[test]
+fn live_audio_override_smooths_gain_and_audio_only_update_keeps_playback_stream() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let tone = register(
+        &mut project,
+        &mut sources,
+        "smooth-tone",
+        AssetKind::Audio,
+        48_000,
+        96_000,
+        1,
+        |_, _| 0.25,
+    )?;
+    let mut clip = new_clip("smooth", &tone, 0, 0, 1_000_000);
+    clip.audio.micro_fade_us = 0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("live-track", [clip])));
+
+    let mut source = ProjectPcmSource::new(Arc::new(project.clone()), sources)?;
+    let live = LiveAudioOverride::new();
+    source.install_live_audio_override(live.clone());
+    let mut left = vec![0.0; 512];
+    let mut right = vec![0.0; 512];
+    assert_eq!(source.read_frames(0, &mut left, &mut right)?, 512);
+    assert!(left.iter().all(|&sample| (sample - 0.25).abs() < 1e-5));
+    let last_before = left[511];
+    let gain = 10_f32.powf(6.0 / 20.0);
+
+    // +6 dB target ramps over 8 ms instead of stepping at a block boundary.
+    live.set_track_gain_db(TrackId::from("live-track"), 6.0, 0);
+    let mut tail = vec![0.0; 1_024];
+    let mut tail_right = vec![0.0; 1_024];
+    assert_eq!(source.read_frames(512, &mut tail, &mut tail_right)?, 1_024);
+    assert!(
+        tail.windows(2)
+            .all(|pair| (pair[1] - pair[0]).abs() < 0.002)
+    );
+    assert!(
+        (tail[0] - last_before).abs() < 0.002,
+        "first sample jumped {} -> {}",
+        last_before,
+        tail[0]
+    );
+    assert!((tail[1_023] - 0.25 * gain).abs() < 0.005);
+
+    // Clip-volume live override uses the same per-sample smoother.
+    let previous = tail[1_023];
+    live.set_clip_volume(ClipId::from("smooth"), 0.5, 0);
+    assert_eq!(
+        source.read_frames(1_536, &mut tail, &mut tail_right)?,
+        1_024
+    );
+    assert!((tail[0] - previous).abs() < 0.002);
+    assert!(
+        tail.windows(2)
+            .all(|pair| (pair[1] - pair[0]).abs() < 0.002)
+    );
+    assert!((tail[1_023] - 0.25 * gain * 0.5).abs() < 0.005);
+
+    // Committing both values as an audio-only transaction must not reset the source stream.
+    let mut committed = project.clone();
+    Arc::make_mut(&mut committed.timeline.tracks[0]).gain_db = 6.0;
+    Arc::make_mut(&mut committed.timeline.tracks[0])
+        .clip_mut(0)
+        .ok_or("clip")?
+        .audio
+        .volume = Animated::Static(0.5);
+    let snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(1, committed));
+    assert_eq!(
+        source.project_update_kind(&snapshot),
+        ProjectUpdate::AudioParamsOnly
+    );
+    assert_eq!(
+        source.update_project_live(snapshot)?,
+        ProjectUpdate::AudioParamsOnly
+    );
+    let steady = tail[1_023];
+    assert_eq!(source.read_frames(2_560, &mut left, &mut right)?, 512);
+    assert!(left.iter().all(|&sample| (sample - steady).abs() < 1e-4));
+    live.clear_all();
+
+    // Structural edits still require re-anchoring.
+    let mut moved = project.clone();
+    Arc::make_mut(&mut moved.timeline.tracks[0])
+        .clip_mut(0)
+        .ok_or("clip")?
+        .timeline_start = 48_000;
+    let moved_snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(2, moved));
+    assert_eq!(
+        source.project_update_kind(&moved_snapshot),
+        ProjectUpdate::StructuralAudio
+    );
+    Ok(())
+}
+
+#[test]
+fn visual_only_and_out_of_window_audio_updates_skip_reanchor_and_lufs_reset() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let tone = register(
+        &mut project,
+        &mut sources,
+        "smooth-struct",
+        AssetKind::Audio,
+        48_000,
+        96_000,
+        1,
+        |_, _| 0.25,
+    )?;
+    let mut early = new_clip("early", &tone, 0, 0, 200_000);
+    early.audio.micro_fade_us = 0;
+    let mut late = new_clip("late", &tone, 1_500_000, 0, 300_000);
+    late.audio.micro_fade_us = 0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [early, late])));
+
+    let mut source = ProjectPcmSource::new(Arc::new(project.clone()), sources)?;
+    let mut left = vec![0.0; 512];
+    let mut right = vec![0.0; 512];
+    assert_eq!(source.read_frames(0, &mut left, &mut right)?, 512);
+    assert!(left.iter().all(|&sample| (sample - 0.25).abs() < 1e-5));
+
+    // A visual-only edit must not touch the audio source stream at all.
+    let mut visual = project.clone();
+    let mut text_track = Track::new(TrackId::from("title"), TrackKind::OverlayText, "Title");
+    text_track.push_clip(Clip::new_text(
+        ClipId::from("caption"),
+        kerframe_core::TextClipData::plain("caption"),
+        0,
+        1_000_000,
+    ));
+    visual.push_track(text_track);
+    let visual_snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(1, visual));
+    assert_eq!(
+        source.project_update_kind(&visual_snapshot),
+        ProjectUpdate::VisualOnly
+    );
+    assert_eq!(
+        source.update_project_live(visual_snapshot)?,
+        ProjectUpdate::VisualOnly
+    );
+    assert_eq!(source.read_frames(512, &mut left, &mut right)?, 512);
+    assert!(left.iter().all(|&sample| (sample - 0.25).abs() < 1e-5));
+
+    // Moving an audio clip outside [playhead - 100 ms, playhead + 250 ms] swaps the snapshot in
+    // place without requesting a renderer/clock re-anchor or dropping meter history.
+    let mut moved_late = project.clone();
+    Arc::make_mut(&mut moved_late.timeline.tracks[0])
+        .clip_mut(1)
+        .ok_or("late clip")?
+        .timeline_start = 2_000_000;
+    let moved_snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(2, moved_late));
+    assert_eq!(
+        source.project_update_kind(&moved_snapshot),
+        ProjectUpdate::StructuralAudio
+    );
+    let playhead_us = 100_000;
+    assert!(source.update_project_smooth(moved_snapshot, playhead_us)?);
+    assert_eq!(source.read_frames(1_024, &mut left, &mut right)?, 512);
+    assert!(
+        left.windows(2)
+            .all(|pair| (pair[1] - pair[0]).abs() < 0.002),
+        "snapshot swap outside the playhead window must stay click-free"
+    );
+    assert!(left.iter().all(|&sample| (sample - 0.25).abs() < 1e-5));
+    Ok(())
+}
+
+#[test]
+fn in_window_structural_audio_update_crossfades_at_window_boundary() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let tone = register(
+        &mut project,
+        &mut sources,
+        "crossfade-tone",
+        AssetKind::Audio,
+        48_000,
+        96_000,
+        1,
+        |_, _| 0.25,
+    )?;
+    let mut clip = new_clip("under-playhead", &tone, 0, 0, 1_000_000);
+    clip.audio.micro_fade_us = 0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("audio", [clip])));
+
+    let mut source = ProjectPcmSource::new(Arc::new(project.clone()), sources)?;
+    let mut left = vec![0.0; 512];
+    let mut right = vec![0.0; 512];
+    assert_eq!(source.read_frames(0, &mut left, &mut right)?, 512);
+    assert!(left.iter().all(|&sample| (sample - 0.25).abs() < 1e-5));
+
+    let mut moved_away = project.clone();
+    Arc::make_mut(&mut moved_away.timeline.tracks[0])
+        .clip_mut(0)
+        .ok_or("clip")?
+        .timeline_start = 500_000;
+    let snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(1, moved_away));
+    assert_eq!(
+        source.project_update_kind(&snapshot),
+        ProjectUpdate::StructuralAudio
+    );
+    // Playhead 100 ms is inside the moved clip's old interval, so the source must crossfade.
+    assert!(source.update_project_smooth(snapshot, 100_000)?);
+    let mut long_left = vec![0.0; 2_048];
+    let mut long_right = vec![0.0; 2_048];
+    assert_eq!(
+        source.read_frames(512, &mut long_left, &mut long_right)?,
+        2_048
+    );
+    assert!(
+        long_left
+            .windows(2)
+            .all(|pair| (pair[1] - pair[0]).abs() < 0.003),
+        "in-window edit must crossfade, not step at a block boundary"
+    );
+    assert!((long_left[0] - 0.25).abs() < 0.01);
+    assert!(long_left.last().is_some_and(|sample| sample.abs() < 1e-5));
     Ok(())
 }

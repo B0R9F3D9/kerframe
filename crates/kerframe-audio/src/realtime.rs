@@ -22,6 +22,11 @@ fn ceil_samples_to_ns(samples: i128, rate: i128) -> u64 {
     u64::try_from(ns).unwrap_or(u64::MAX)
 }
 
+fn fade_frames(rate: u32) -> u32 {
+    let frames = (u64::from(rate).saturating_mul(5).saturating_add(999)) / 1_000;
+    frames.clamp(1, u64::from(u32::MAX)) as u32
+}
+
 #[derive(Clone, Copy)]
 struct Anchor {
     generation: u64,
@@ -29,6 +34,14 @@ struct Anchor {
     speed: ShuttleRate,
     session_id: u64,
     command_id: u64,
+    armed: bool,
+    token: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Control {
+    Anchor(Anchor),
+    StartArmed { generation: u64, token: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -39,15 +52,16 @@ struct Frame {
 
 /// Producer used by the mixing thread; payload remains stereo until device output.
 pub struct AudioDeviceWriter {
-    controls: Producer<Anchor>,
+    controls: Producer<Control>,
     samples: Producer<Frame>,
     generation: u64,
     writer_id: u64,
+    armed_token: Option<u64>,
 }
 
 /// Callback-owned endpoints; work per invocation is bounded.
 pub struct AudioDeviceReader {
-    controls: Consumer<Anchor>,
+    controls: Consumer<Control>,
     samples: Consumer<Frame>,
     writer_id: u64,
     anchor: Anchor,
@@ -58,6 +72,13 @@ pub struct AudioDeviceReader {
     last_valid_end_ns: u64,
     has_valid_clock: bool,
     last_published: Option<ClockState>,
+    armed: bool,
+    fade_out_remaining: u32,
+    fade_out_total: u32,
+    fade_out_start: [f32; 2],
+    fade_in_remaining: u32,
+    fade_in_total: u32,
+    last_output: [f32; 2],
 }
 
 /// Allocates the bounded SPSC queues before device playback starts.
@@ -76,6 +97,7 @@ pub fn device_audio_ring(
             samples: sample_tx,
             generation: 0,
             writer_id,
+            armed_token: None,
         },
         AudioDeviceReader {
             controls: control_rx,
@@ -87,6 +109,8 @@ pub fn device_audio_ring(
                 speed: ShuttleRate::PAUSED,
                 session_id: 0,
                 command_id: 0,
+                armed: false,
+                token: 0,
             },
             anchor_samples: 0,
             played_samples: 0,
@@ -95,6 +119,13 @@ pub fn device_audio_ring(
             last_valid_end_ns: 0,
             has_valid_clock: false,
             last_published: None,
+            armed: false,
+            fade_out_remaining: 0,
+            fade_out_total: 0,
+            fade_out_start: [0.0; 2],
+            fade_in_remaining: 0,
+            fade_in_total: 0,
+            last_output: [0.0; 2],
         },
     ))
 }
@@ -115,6 +146,51 @@ impl AudioDeviceWriter {
         session_id: u64,
         command_id: u64,
     ) -> bool {
+        self.push_anchor(time_us, speed, session_id, command_id, false, 0)
+    }
+
+    /// Queues a preroll gate anchor. The callback drops stale frames, fades out any current
+    /// output, keeps the new samples queued and publishes a frozen clock at `time_us` until
+    /// [`Self::try_start_armed`] opens the gate for the matching token.
+    pub(crate) fn try_arm_tagged(
+        &mut self,
+        time_us: TimeUs,
+        speed: ShuttleRate,
+        session_id: u64,
+        command_id: u64,
+        token: u64,
+    ) -> bool {
+        if token == 0 || !self.push_anchor(time_us, speed, session_id, command_id, true, token) {
+            return false;
+        }
+        self.armed_token = Some(token);
+        true
+    }
+
+    pub(crate) fn try_start_armed(&mut self, token: u64) -> bool {
+        if self.armed_token != Some(token) {
+            return false;
+        }
+        let control = Control::StartArmed {
+            generation: self.generation,
+            token,
+        };
+        if self.controls.push(control).is_err() {
+            return false;
+        }
+        self.armed_token = None;
+        true
+    }
+
+    fn push_anchor(
+        &mut self,
+        time_us: TimeUs,
+        speed: ShuttleRate,
+        session_id: u64,
+        command_id: u64,
+        armed: bool,
+        token: u64,
+    ) -> bool {
         let generation = self.generation.wrapping_add(1);
         let anchor = Anchor {
             generation,
@@ -122,11 +198,14 @@ impl AudioDeviceWriter {
             speed,
             session_id,
             command_id,
+            armed,
+            token,
         };
-        if self.controls.push(anchor).is_err() {
+        if self.controls.push(Control::Anchor(anchor)).is_err() {
             return false;
         }
         self.generation = generation;
+        self.armed_token = None;
         true
     }
 
@@ -186,20 +265,55 @@ impl AudioDeviceReader {
         clock: &ClockSeqlock,
         convert: impl Fn(f32) -> T,
     ) {
-        let mut anchor_changed = false;
+        let mut previous_was_active = !self.armed
+            && self.anchor.speed != ShuttleRate::PAUSED
+            && (self.played_samples > self.anchor_samples || self.has_valid_clock);
         for _ in 0..CONTROL_SLOTS {
-            let Ok(anchor) = self.controls.pop() else {
+            let Ok(control) = self.controls.pop() else {
                 break;
             };
-            self.anchor = anchor;
-            self.anchor_samples = self.played_samples;
-            anchor_changed = true;
-        }
-        if anchor_changed {
-            self.heard_floor = 0;
-            self.last_valid_end_ns = 0;
-            self.has_valid_clock = false;
-            self.last_published = None;
+            match control {
+                Control::Anchor(anchor) => {
+                    let new_is_gated = anchor.armed || anchor.speed == ShuttleRate::PAUSED;
+                    if previous_was_active && new_is_gated {
+                        let frames = fade_frames(timing.device_rate);
+                        self.fade_out_total = frames;
+                        self.fade_out_remaining = frames;
+                        self.fade_out_start = self.last_output;
+                    } else {
+                        self.fade_out_total = 0;
+                        self.fade_out_remaining = 0;
+                    }
+                    self.fade_in_total = 0;
+                    self.fade_in_remaining = 0;
+                    self.anchor = anchor;
+                    self.armed = anchor.armed;
+                    self.anchor_samples = self.played_samples;
+                    self.heard_floor = 0;
+                    self.last_valid_end_ns = 0;
+                    self.has_valid_clock = false;
+                    self.last_published = None;
+                    previous_was_active = false;
+                }
+                Control::StartArmed { generation, token } => {
+                    if self.armed
+                        && self.anchor.generation == generation
+                        && self.anchor.token == token
+                    {
+                        self.armed = false;
+                        self.anchor_samples = self.played_samples;
+                        self.heard_floor = 0;
+                        self.last_valid_end_ns = 0;
+                        self.has_valid_clock = false;
+                        self.last_published = None;
+                        self.fade_out_total = 0;
+                        self.fade_out_remaining = 0;
+                        let frames = fade_frames(timing.device_rate);
+                        self.fade_in_total = frames;
+                        self.fade_in_remaining = frames;
+                    }
+                }
+            }
         }
         let silence = convert(0.0);
         output.fill(silence);
@@ -212,30 +326,78 @@ impl AudioDeviceReader {
             )
             .unwrap_or(u64::MAX)
         });
-        if channels > 0 && self.anchor.speed != ShuttleRate::PAUSED {
+        if channels > 0 {
             let mut drop_budget = MAX_EXTRA_DROPS_PER_CALLBACK;
-            self.drop_stale(&mut drop_budget);
-            for samples in output.chunks_exact_mut(channels) {
-                let Some(frame) = self.next_frame() else {
-                    break;
-                };
-                if frame.generation > self.anchor.generation {
-                    // The sample queue can become visible after this call's
-                    // control poll. Keep the sample for the next boundary.
-                    self.pending = Some(frame);
-                    break;
+            if self.fade_out_remaining > 0 {
+                self.drop_stale(&mut drop_budget);
+                let mut emitted = 0usize;
+                for samples in output.chunks_exact_mut(channels) {
+                    if self.fade_out_remaining == 0 {
+                        break;
+                    }
+                    let factor = self.fade_out_remaining as f32 / self.fade_out_total.max(1) as f32;
+                    self.fade_out_remaining -= 1;
+                    let left = self.fade_out_start[0] * factor;
+                    let right = self.fade_out_start[1] * factor;
+                    if channels == 1 {
+                        samples[0] = convert(0.5 * left + 0.5 * right);
+                    } else {
+                        samples[0] = convert(left);
+                        samples[1] = convert(right);
+                    }
+                    self.last_output = [left, right];
+                    emitted += 1;
                 }
-                if frame.generation < self.anchor.generation {
-                    break;
+                if (emitted == 0 || self.fade_out_remaining == 0)
+                    && emitted < output.len() / channels
+                {
+                    self.last_output = [0.0, 0.0];
                 }
-                let [left, right] = frame.channels;
-                if channels == 1 {
-                    samples[0] = convert(0.5 * left + 0.5 * right);
-                } else {
-                    samples[0] = convert(left);
-                    samples[1] = convert(right);
+            } else if self.armed {
+                self.drop_stale(&mut drop_budget);
+                self.last_output = [0.0, 0.0];
+            } else if self.anchor.speed != ShuttleRate::PAUSED {
+                self.drop_stale(&mut drop_budget);
+                let mut completed = true;
+                for samples in output.chunks_exact_mut(channels) {
+                    let Some(frame) = self.next_frame() else {
+                        completed = false;
+                        break;
+                    };
+                    if frame.generation > self.anchor.generation {
+                        self.pending = Some(frame);
+                        completed = false;
+                        break;
+                    }
+                    if frame.generation < self.anchor.generation {
+                        completed = false;
+                        break;
+                    }
+                    let mut left = frame.channels[0];
+                    let mut right = frame.channels[1];
+                    if self.fade_in_remaining > 0 {
+                        let total = self.fade_in_total.max(1);
+                        let elapsed = total.saturating_sub(self.fade_in_remaining);
+                        let factor = elapsed as f32 / total as f32;
+                        self.fade_in_remaining -= 1;
+                        left *= factor;
+                        right *= factor;
+                    }
+                    self.last_output = [left, right];
+                    if channels == 1 {
+                        samples[0] = convert(0.5 * left + 0.5 * right);
+                    } else {
+                        samples[0] = convert(left);
+                        samples[1] = convert(right);
+                    }
+                    self.played_samples = self.played_samples.saturating_add(1);
                 }
-                self.played_samples = self.played_samples.saturating_add(1);
+                if !completed {
+                    self.last_output = [0.0, 0.0];
+                }
+            } else {
+                self.drop_stale(&mut drop_budget);
+                self.last_output = [0.0, 0.0];
             }
         }
         let available = first.saturating_sub(self.anchor_samples);
@@ -259,6 +421,11 @@ impl AudioDeviceReader {
             };
             (self.played_samples, reference_ns)
         };
+        let published_speed = if self.armed {
+            ShuttleRate::PAUSED
+        } else {
+            self.anchor.speed
+        };
         let state = ClockState {
             anchor_timeline_us: self.anchor.time_us,
             anchor_samples: self.anchor_samples,
@@ -267,7 +434,7 @@ impl AudioDeviceReader {
             callback_monotonic_ns,
             output_latency_samples: timing.output_latency_samples,
             device_rate: timing.device_rate,
-            speed: self.anchor.speed,
+            speed: published_speed,
             callback_period_ns: period_ns,
         };
         self.last_published = Some(state);
@@ -607,6 +774,111 @@ mod tests {
         // carries session/command/writer metadata to reject the previous writer's state.
         assert_eq!(second.anchor_generation, 1);
         assert_ne!(first.writer_id, second.writer_id);
+        Ok(())
+    }
+
+    #[test]
+    fn armed_preroll_discards_stale_audio_holds_clock_and_ramps_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut writer, mut reader) = device_audio_ring(64)?;
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        let timing = DeviceTiming {
+            device_rate: 1000,
+            callback_monotonic_ns: 1_000_000_000,
+            output_latency_samples: 0,
+        };
+        assert!(writer.try_set_anchor_tagged(1_000_000, ShuttleRate::NORMAL, 7, 3));
+        assert_eq!(writer.push_planar(&[0.8; 4], &[0.4; 4]), 4);
+        let mut old = [9.0_f32; 8];
+        reader.render(&mut old, 2, timing, &clock, |x| x);
+        assert!((old[0] - 0.8).abs() < 1e-6);
+        assert!((old[1] - 0.4).abs() < 1e-6);
+        let playing = clock.try_snapshot_full().ok_or("old snapshot")?;
+        assert_eq!(playing.state.speed, ShuttleRate::NORMAL);
+        assert_eq!(playing.command_id, 3);
+
+        // Old-generation samples still queued when Arm arrives must be discarded, while the
+        // new-generation preroll samples stay queued for audible playback.
+        assert_eq!(writer.push_planar(&[0.6; 8], &[0.3; 8]), 8);
+        assert!(writer.try_arm_tagged(5_000_000, ShuttleRate::NORMAL, 7, 4, 11));
+        assert_eq!(writer.push_planar(&[0.5; 8], &[0.25; 8]), 8);
+        assert!(
+            !writer.try_start_armed(10),
+            "stale token must not open gate"
+        );
+
+        let mut armed_out = [9.0_f32; 24];
+        reader.render(
+            &mut armed_out,
+            2,
+            DeviceTiming {
+                callback_monotonic_ns: 2_000_000_000,
+                ..timing
+            },
+            &clock,
+            |x| x,
+        );
+        assert!((armed_out[0] - 0.8).abs() < 1e-6);
+        assert!(armed_out[2] < armed_out[0] && armed_out[2] > 0.0);
+        for frame in 5..12 {
+            assert_eq!(armed_out[frame * 2], 0.0, "armed gate holds silence");
+            assert_eq!(armed_out[frame * 2 + 1], 0.0);
+        }
+        let armed = clock.try_snapshot_full().ok_or("armed snapshot")?;
+        assert_eq!(armed.command_id, 4);
+        assert_eq!(armed.anchor_generation, 2);
+        assert_eq!(armed.state.speed, ShuttleRate::PAUSED);
+        assert_eq!(armed.state.anchor_timeline_us, 5_000_000);
+        assert_eq!(armed.state.playhead_us(9_000_000_000), 5_000_000);
+        assert_eq!(armed.state.played_samples, 4);
+
+        let mut idle = [9.0_f32; 8];
+        reader.render(
+            &mut idle,
+            2,
+            DeviceTiming {
+                callback_monotonic_ns: 2_010_000_000,
+                ..timing
+            },
+            &clock,
+            |x| x,
+        );
+        assert_eq!(idle, [0.0; 8]);
+
+        assert!(writer.try_start_armed(11));
+        let mut open = [9.0_f32; 16];
+        reader.render(
+            &mut open,
+            2,
+            DeviceTiming {
+                callback_monotonic_ns: 3_000_000_000,
+                ..timing
+            },
+            &clock,
+            |x| x,
+        );
+        assert_eq!(open[0], 0.0);
+        for frame in 1..5 {
+            let factor = frame as f32 / 5.0;
+            assert!((open[frame * 2] - 0.5 * factor).abs() < 1e-6);
+            assert!((open[frame * 2 + 1] - 0.25 * factor).abs() < 1e-6);
+        }
+        for frame in 5..8 {
+            assert!((open[frame * 2] - 0.5).abs() < 1e-6);
+            assert!((open[frame * 2 + 1] - 0.25).abs() < 1e-6);
+        }
+        let resumed = clock.try_snapshot_full().ok_or("resumed snapshot")?;
+        assert_eq!(resumed.command_id, 4);
+        assert_eq!(resumed.state.speed, ShuttleRate::NORMAL);
+        assert_eq!(resumed.state.anchor_timeline_us, 5_000_000);
+        assert_eq!(resumed.state.playhead_us(3_008_000_000), 5_008_000);
+        assert_eq!(resumed.state.played_samples, 4);
+        assert_eq!(resumed.state.callback_period_ns, 8_000_000);
+
+        // A newer Arm invalidates the old token's StartArmed.
+        assert!(writer.try_arm_tagged(9_000_000, ShuttleRate::NORMAL, 7, 5, 12));
+        assert!(!writer.try_start_armed(11));
+        assert!(writer.try_start_armed(12));
         Ok(())
     }
 }

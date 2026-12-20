@@ -6,7 +6,21 @@ use kerframe_core::{ProjectSnapshot, TimeUs, us_to_sample};
 
 use crate::AudioError;
 use crate::clock::ShuttleRate;
+use crate::live::LiveAudioOverride;
 use crate::resample::VoiceResampler;
+
+/// Classification of a committed project update relative to the playback worker's snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectUpdate {
+    /// Only visual tracks or other audio-irrelevant state changed; the audio stream is untouched.
+    VisualOnly,
+    /// Only live-adjustable audio mix parameters changed; buffers and renderer stay intact.
+    AudioParamsOnly,
+    /// Audio timing, clips, routing, effects, assets or master parameters changed. Sources that
+    /// support seamless swaps apply them in place with a short crossfade near the playhead;
+    /// generic sources require a re-anchor.
+    StructuralAudio,
+}
 
 /// Random-access stereo project PCM. Implementations run on the audio worker,
 /// never in the callback; a short read leaves a silent suffix.
@@ -24,6 +38,40 @@ pub trait PlaybackSource {
     fn update_project(&mut self, _snapshot: Arc<ProjectSnapshot>) -> Result<(), AudioError> {
         Ok(())
     }
+
+    /// Classifies a pending project snapshot before the update is applied.
+    fn project_update_kind(&self, _snapshot: &ProjectSnapshot) -> ProjectUpdate {
+        ProjectUpdate::StructuralAudio
+    }
+
+    /// Applies a project edit and reports whether the playback transport must re-anchor.
+    fn update_project_live(
+        &mut self,
+        snapshot: Arc<ProjectSnapshot>,
+    ) -> Result<ProjectUpdate, AudioError> {
+        self.update_project(snapshot)?;
+        Ok(ProjectUpdate::StructuralAudio)
+    }
+
+    /// Adopts a visual-only snapshot without touching mixer state, windows or the clock anchor.
+    fn apply_visual_only(&mut self, _snapshot: Arc<ProjectSnapshot>) -> Result<(), AudioError> {
+        Ok(())
+    }
+
+    /// Applies a structural audio update at the next DSP window boundary while the output stream
+    /// keeps running. Returns `Ok(true)` when the source handled the swap in place (with a short
+    /// crossfade if the change touches `playhead_us`), or `Ok(false)` when the worker must
+    /// re-anchor the renderer and master clock.
+    fn update_project_smooth(
+        &mut self,
+        _snapshot: Arc<ProjectSnapshot>,
+        _playhead_us: TimeUs,
+    ) -> Result<bool, AudioError> {
+        Ok(false)
+    }
+
+    /// Installs the shared lock-free live mix override handle owned by the playback worker.
+    fn set_live_audio_override(&mut self, _live: LiveAudioOverride) {}
 }
 
 /// Reads in either direction and advances by an exact rational source/device

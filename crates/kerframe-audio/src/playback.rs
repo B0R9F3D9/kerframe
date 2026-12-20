@@ -1,5 +1,6 @@
 //! Native output transport. Device recovery and rendering never run in a callback.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -16,14 +17,16 @@ use crate::clock::ClockTag;
 use crate::meters::MeterSeqlock;
 use crate::{
     AudioDeviceReader, AudioDeviceWriter, AudioError, ClockSeqlock, ClockSnapshot, ClockState,
-    DeviceRenderer, DeviceTiming, LoudnessMeter, LoudnessReading, PlaybackMeters, PlaybackSource,
-    ShuttleRate, device_audio_ring,
+    DeviceRenderer, DeviceTiming, LiveAudioOverride, LoudnessMeter, LoudnessReading,
+    PlaybackMeters, PlaybackSource, ProjectUpdate, ShuttleRate, device_audio_ring,
 };
 
 const BLOCK: usize = 1024;
 const RING_FRAMES: usize = 8192;
 const MAX_RING_FRAMES: usize = 65_536;
 const POLL: Duration = Duration::from_millis(3);
+const PAUSE_DROP_DELAY: Duration = Duration::from_millis(20);
+const MAX_QUEUED_COMMANDS: usize = 128;
 const DEVICE_POLL: Duration = Duration::from_millis(500);
 const FIRST_RETRY: Duration = Duration::from_millis(50);
 const MAX_RETRY: Duration = Duration::from_secs(2);
@@ -42,6 +45,17 @@ pub enum PlaybackCommand {
         rate: ShuttleRate,
     },
     Pause,
+    /// Prefill output from `timeline_us` while holding the device gate closed until the
+    /// matching [`Self::StartArmed`] token or a newer arm replaces it.
+    Arm {
+        timeline_us: TimeUs,
+        rate: ShuttleRate,
+        token: u64,
+    },
+    /// Opens a previously armed gate if `token` still matches the active arm.
+    StartArmed {
+        token: u64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,6 +103,7 @@ struct PlaybackShared {
     next_command_id: AtomicU64,
     meters: Arc<MeterSeqlock>,
     project: Arc<ArcSwapOption<ProjectSnapshot>>,
+    live_audio: LiveAudioOverride,
     event_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     worker_exited: AtomicBool,
 }
@@ -176,6 +191,12 @@ impl PlaybackSync {
         self.shared.project.store(Some(snapshot));
     }
 
+    /// Shared lock-free live mix override handle read by the playback worker.
+    #[must_use]
+    pub fn live_audio_override(&self) -> LiveAudioOverride {
+        self.shared.live_audio.clone()
+    }
+
     #[must_use]
     pub fn try_meters(&self) -> Option<PlaybackMeters> {
         self.shared.meters.try_snapshot()
@@ -249,7 +270,7 @@ struct CommandQueue {
 }
 
 struct CommandQueueState {
-    pending: Option<QueuedCommand>,
+    pending: VecDeque<QueuedCommand>,
     closed: bool,
 }
 
@@ -318,9 +339,19 @@ fn coalesce_commands(older: PlaybackCommand, newer: PlaybackCommand) -> Playback
                 timeline_us,
                 rate: ShuttleRate::PAUSED,
             },
-            PlaybackCommand::Pause => PlaybackCommand::Pause,
+            PlaybackCommand::Pause
+            | PlaybackCommand::Arm { .. }
+            | PlaybackCommand::StartArmed { .. } => PlaybackCommand::Pause,
         },
+        PlaybackCommand::Arm { .. } | PlaybackCommand::StartArmed { .. } => newer,
     }
+}
+
+fn is_coalescible(command: &PlaybackCommand) -> bool {
+    matches!(
+        command,
+        PlaybackCommand::Locate { .. } | PlaybackCommand::Pause
+    )
 }
 
 fn coalesce_queued(older: QueuedCommand, newer: QueuedCommand) -> QueuedCommand {
@@ -356,10 +387,16 @@ impl CommandSender {
         if state.closed {
             return Err(TrySendError::Disconnected(incoming.command));
         }
-        state.pending = Some(match state.pending.take() {
-            Some(older) => coalesce_queued(older, incoming),
-            None => incoming,
-        });
+        if let Some(older) = state.pending.back_mut()
+            && is_coalescible(&older.command)
+            && is_coalescible(&incoming.command)
+        {
+            *older = coalesce_queued(*older, incoming);
+        } else if state.pending.len() < MAX_QUEUED_COMMANDS {
+            state.pending.push_back(incoming);
+        } else {
+            return Err(TrySendError::Full(incoming.command));
+        }
         self.queue.ready.notify_one();
         Ok(())
     }
@@ -372,7 +409,7 @@ impl CommandReceiver {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(command) = state.pending.take() {
+        if let Some(command) = state.pending.pop_front() {
             return Ok(command);
         }
         if state.closed {
@@ -389,7 +426,7 @@ impl CommandReceiver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         loop {
-            if let Some(command) = state.pending.take() {
+            if let Some(command) = state.pending.pop_front() {
                 return Ok(command);
             }
             if state.closed {
@@ -471,7 +508,7 @@ impl DevicePlayback {
         MONOTONIC_START.get_or_init(Instant::now);
         let queue = Arc::new(CommandQueue {
             state: Mutex::new(CommandQueueState {
-                pending: None,
+                pending: VecDeque::new(),
                 closed: false,
             }),
             ready: Condvar::new(),
@@ -491,6 +528,7 @@ impl DevicePlayback {
             next_command_id: AtomicU64::new(1),
             meters,
             project,
+            live_audio: LiveAudioOverride::new(),
             event_waker: Mutex::new(None),
             worker_exited: AtomicBool::new(false),
         });
@@ -590,6 +628,12 @@ impl DevicePlayback {
     /// without reopening the CPAL stream.
     pub fn update_project(&self, snapshot: Arc<ProjectSnapshot>) {
         self.shared.project.store(Some(snapshot));
+    }
+
+    /// Shared lock-free live mix override handle read by the playback worker.
+    #[must_use]
+    pub fn live_audio_override(&self) -> LiveAudioOverride {
+        self.shared.live_audio.clone()
     }
 
     /// Lock-free VU + EBU R128 snapshot published by the audio worker.
@@ -749,6 +793,7 @@ fn run(
     shared: &PlaybackShared,
 ) -> Result<(), PlaybackError> {
     let session_id = shared.session_id;
+    source.set_live_audio_override(shared.live_audio.clone());
     let host = cpal::default_host();
     let mut outlet: Option<Outlet> = None;
     let mut renderer: Option<DeviceRenderer> = None;
@@ -771,6 +816,9 @@ fn run(
     let mut retry_due = Instant::now();
     let mut retry = FIRST_RETRY;
     let mut awaiting_notice = false;
+    let mut pending_arm: Option<u64> = None;
+    let mut deferred_start_armed: Option<u64> = None;
+    let mut pause_drop_due: Option<Instant> = None;
     let mut left = [0.0; BLOCK];
     let mut right = [0.0; BLOCK];
     let mut meter_state = PlaybackMeters::default();
@@ -779,6 +827,10 @@ fn run(
 
     while !shutdown.load(Ordering::Acquire) {
         refresh_awaiting(&mut awaiting, session_id);
+        if pause_drop_due.is_some_and(|due| Instant::now() >= due) {
+            pause_drop_due = None;
+            drop(outlet.take());
+        }
         if let Some(drain) = draining
             && let Some(snapshot) = CLOCK.try_snapshot_full()
             && snapshot.session_id == session_id
@@ -829,12 +881,33 @@ fn run(
             match current.command {
                 PlaybackCommand::Pause => {
                     let position = paused_position(pending, &mut awaiting, retired, session_id);
-                    drop(outlet.take());
+                    let was_active = speed != ShuttleRate::PAUSED && renderer.is_some();
+                    let mut fading = false;
+                    if was_active
+                        && let Some(output) = outlet.as_mut()
+                        && output.writer.has_anchor_slot()
+                        && output.writer.try_set_anchor_tagged(
+                            position,
+                            ShuttleRate::PAUSED,
+                            session_id,
+                            command_id,
+                        )
+                    {
+                        fading = true;
+                    }
+                    if fading {
+                        pause_drop_due = Some(Instant::now() + PAUSE_DROP_DELAY);
+                    } else {
+                        pause_drop_due = None;
+                        drop(outlet.take());
+                    }
                     renderer = None;
                     meter = None;
                     reset_meters(&shared.meters, &mut meter_state);
                     draining = None;
                     pending = None;
+                    pending_arm = None;
+                    deferred_start_armed = None;
                     awaiting = None;
                     active_generation = AnchorToken {
                         writer_id: 0,
@@ -848,7 +921,62 @@ fn run(
                     publish_paused_at(position, session_id, command_id);
                 }
                 PlaybackCommand::Locate { timeline_us, rate } => {
-                    retired = timeline_us.max(0);
+                    let position = timeline_us.max(0);
+                    let was_active = speed != ShuttleRate::PAUSED && renderer.is_some();
+                    retired = position;
+                    speed = rate;
+                    renderer = None;
+                    draining = None;
+                    awaiting = None;
+                    pending_arm = None;
+                    deferred_start_armed = None;
+                    active_generation = AnchorToken {
+                        writer_id: 0,
+                        generation: 0,
+                    };
+                    rendered_frames = 0;
+                    retry = FIRST_RETRY;
+                    awaiting_notice = false;
+                    if rate == ShuttleRate::PAUSED {
+                        let mut fading = false;
+                        if was_active
+                            && let Some(output) = outlet.as_mut()
+                            && output.writer.has_anchor_slot()
+                            && output.writer.try_set_anchor_tagged(
+                                position,
+                                ShuttleRate::PAUSED,
+                                session_id,
+                                command_id,
+                            )
+                        {
+                            fading = true;
+                        }
+                        if fading {
+                            pause_drop_due = Some(Instant::now() + PAUSE_DROP_DELAY);
+                        } else {
+                            pause_drop_due = None;
+                            drop(outlet.take());
+                        }
+                        meter = None;
+                        reset_meters(&shared.meters, &mut meter_state);
+                        pending = None;
+                        publish_paused_at(retired, session_id, command_id);
+                    } else {
+                        pause_drop_due = None;
+                        pending = Some(current.start);
+                        if outlet.is_none() {
+                            publish_paused_at(retired, session_id, command_id);
+                        }
+                        retry_due = Instant::now();
+                    }
+                }
+                PlaybackCommand::Arm {
+                    timeline_us,
+                    rate,
+                    token,
+                } => {
+                    let position = timeline_us.max(0);
+                    retired = position;
                     speed = rate;
                     renderer = None;
                     draining = None;
@@ -860,18 +988,31 @@ fn run(
                     rendered_frames = 0;
                     retry = FIRST_RETRY;
                     awaiting_notice = false;
-                    if rate == ShuttleRate::PAUSED {
+                    pause_drop_due = None;
+                    deferred_start_armed = None;
+                    if rate == ShuttleRate::PAUSED || token == 0 {
+                        pending_arm = None;
+                        pending = None;
+                        speed = ShuttleRate::PAUSED;
                         drop(outlet.take());
                         meter = None;
                         reset_meters(&shared.meters, &mut meter_state);
-                        pending = None;
                         publish_paused_at(retired, session_id, command_id);
                     } else {
+                        pending_arm = Some(token);
                         pending = Some(current.start);
                         if outlet.is_none() {
                             publish_paused_at(retired, session_id, command_id);
                         }
                         retry_due = Instant::now();
+                    }
+                }
+                PlaybackCommand::StartArmed { token } => {
+                    let started = outlet
+                        .as_mut()
+                        .is_some_and(|output| output.writer.try_start_armed(token));
+                    if !started && pending_arm == Some(token) {
+                        deferred_start_armed = Some(token);
                     }
                 }
             }
@@ -892,49 +1033,131 @@ fn run(
                 .is_none_or(|previous| !Arc::ptr_eq(previous, snapshot))
         }) {
             let playing = speed != ShuttleRate::PAUSED && renderer.is_some();
-            let can_reanchor = !playing
-                || outlet
-                    .as_ref()
-                    .is_some_and(|output| output.writer.has_anchor_slot());
-            if can_reanchor {
-                match source.update_project(Arc::clone(&snapshot)) {
-                    Ok(()) => {
-                        if playing {
-                            let position = last_playhead(session_id).unwrap_or(retired).max(0);
-                            let Some(output) = outlet.as_mut() else {
-                                continue;
-                            };
-                            let anchor_set = output
-                                .writer
-                                .try_set_anchor_tagged(position, speed, session_id, command_id);
-                            if anchor_set {
-                                let token = AnchorToken {
-                                    writer_id: output.writer.writer_id(),
-                                    generation: output.writer.generation(),
-                                };
-                                match DeviceRenderer::new(source, position, output.rate, speed) {
-                                    Ok(new_renderer) => {
-                                        renderer = Some(new_renderer);
-                                        meter = match LoudnessMeter::new(output.rate) {
-                                            Ok(new_meter) => Some(new_meter),
-                                            Err(error) => {
-                                                tracing::warn!(
-                                                    %error,
-                                                    "playback loudness meter disabled"
-                                                );
-                                                None
-                                            }
+            let kind = source.project_update_kind(&snapshot);
+            match kind {
+                ProjectUpdate::VisualOnly => {
+                    match source.apply_visual_only(Arc::clone(&snapshot)) {
+                        Ok(()) => {
+                            applied_snapshot = Some(snapshot);
+                        }
+                        Err(error) => {
+                            applied_snapshot = Some(snapshot);
+                            sink.send(
+                                session_id,
+                                command_id,
+                                PlaybackEvent::Fault(error.to_string()),
+                            );
+                            drop(outlet.take());
+                            renderer = None;
+                            draining = None;
+                            pending = None;
+                            awaiting = None;
+                            speed = ShuttleRate::PAUSED;
+                            publish_paused_at(retired, session_id, command_id);
+                            continue;
+                        }
+                    }
+                }
+                ProjectUpdate::AudioParamsOnly => {
+                    match source.update_project_live(Arc::clone(&snapshot)) {
+                        Ok(_) => {
+                            applied_snapshot = Some(snapshot);
+                        }
+                        Err(error) => {
+                            applied_snapshot = Some(snapshot);
+                            sink.send(
+                                session_id,
+                                command_id,
+                                PlaybackEvent::Fault(error.to_string()),
+                            );
+                            drop(outlet.take());
+                            renderer = None;
+                            draining = None;
+                            pending = None;
+                            awaiting = None;
+                            speed = ShuttleRate::PAUSED;
+                            publish_paused_at(retired, session_id, command_id);
+                            continue;
+                        }
+                    }
+                }
+                ProjectUpdate::StructuralAudio if playing => {
+                    let position = last_playhead(session_id).unwrap_or(retired).max(0);
+                    match source.update_project_smooth(Arc::clone(&snapshot), position) {
+                        Ok(true) => {
+                            // The source swapped its snapshot at the next window boundary
+                            // (with a short crossfade near the playhead). Keep the output
+                            // stream, anchor clock and LUFS meter intact.
+                            applied_snapshot = Some(snapshot);
+                        }
+                        Ok(false) => {
+                            let can_reanchor = outlet
+                                .as_ref()
+                                .is_some_and(|output| output.writer.has_anchor_slot());
+                            if can_reanchor {
+                                match source.update_project_live(Arc::clone(&snapshot)) {
+                                    Ok(_) => {
+                                        let Some(output) = outlet.as_mut() else {
+                                            continue;
                                         };
-                                        reset_meters(&shared.meters, &mut meter_state);
-                                        meter_due = Instant::now();
-                                        anchor_us = position;
-                                        retired = position;
-                                        active_generation = token;
-                                        rendered_frames = 0;
-                                        awaiting = Some(token);
-                                        draining = None;
-                                        pending = None;
-                                        applied_snapshot = Some(snapshot);
+                                        let anchor_set = output.writer.try_set_anchor_tagged(
+                                            position, speed, session_id, command_id,
+                                        );
+                                        if anchor_set {
+                                            let token = AnchorToken {
+                                                writer_id: output.writer.writer_id(),
+                                                generation: output.writer.generation(),
+                                            };
+                                            match DeviceRenderer::new(
+                                                source,
+                                                position,
+                                                output.rate,
+                                                speed,
+                                            ) {
+                                                Ok(new_renderer) => {
+                                                    renderer = Some(new_renderer);
+                                                    meter = match LoudnessMeter::new(output.rate) {
+                                                        Ok(new_meter) => Some(new_meter),
+                                                        Err(error) => {
+                                                            tracing::warn!(
+                                                                %error,
+                                                                "playback loudness meter disabled"
+                                                            );
+                                                            None
+                                                        }
+                                                    };
+                                                    reset_meters(&shared.meters, &mut meter_state);
+                                                    meter_due = Instant::now();
+                                                    anchor_us = position;
+                                                    retired = position;
+                                                    active_generation = token;
+                                                    rendered_frames = 0;
+                                                    awaiting = Some(token);
+                                                    draining = None;
+                                                    pending = None;
+                                                    applied_snapshot = Some(snapshot);
+                                                }
+                                                Err(error) => {
+                                                    applied_snapshot = Some(snapshot);
+                                                    sink.send(
+                                                        session_id,
+                                                        command_id,
+                                                        PlaybackEvent::Fault(error.to_string()),
+                                                    );
+                                                    drop(outlet.take());
+                                                    renderer = None;
+                                                    draining = None;
+                                                    pending = None;
+                                                    awaiting = None;
+                                                    speed = ShuttleRate::PAUSED;
+                                                    retired = position;
+                                                    publish_paused_at(
+                                                        position, session_id, command_id,
+                                                    );
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                     }
                                     Err(error) => {
                                         applied_snapshot = Some(snapshot);
@@ -949,31 +1172,51 @@ fn run(
                                         pending = None;
                                         awaiting = None;
                                         speed = ShuttleRate::PAUSED;
-                                        retired = position;
-                                        publish_paused_at(position, session_id, command_id);
+                                        publish_paused_at(retired, session_id, command_id);
                                         continue;
                                     }
                                 }
                             }
-                        } else {
+                        }
+                        Err(error) => {
                             applied_snapshot = Some(snapshot);
+                            sink.send(
+                                session_id,
+                                command_id,
+                                PlaybackEvent::Fault(error.to_string()),
+                            );
+                            drop(outlet.take());
+                            renderer = None;
+                            draining = None;
+                            pending = None;
+                            awaiting = None;
+                            speed = ShuttleRate::PAUSED;
+                            publish_paused_at(retired, session_id, command_id);
+                            continue;
                         }
                     }
-                    Err(error) => {
-                        applied_snapshot = Some(snapshot);
-                        sink.send(
-                            session_id,
-                            command_id,
-                            PlaybackEvent::Fault(error.to_string()),
-                        );
-                        drop(outlet.take());
-                        renderer = None;
-                        draining = None;
-                        pending = None;
-                        awaiting = None;
-                        speed = ShuttleRate::PAUSED;
-                        publish_paused_at(retired, session_id, command_id);
-                        continue;
+                }
+                ProjectUpdate::StructuralAudio => {
+                    match source.update_project_live(Arc::clone(&snapshot)) {
+                        Ok(_) => {
+                            applied_snapshot = Some(snapshot);
+                        }
+                        Err(error) => {
+                            applied_snapshot = Some(snapshot);
+                            sink.send(
+                                session_id,
+                                command_id,
+                                PlaybackEvent::Fault(error.to_string()),
+                            );
+                            drop(outlet.take());
+                            renderer = None;
+                            draining = None;
+                            pending = None;
+                            awaiting = None;
+                            speed = ShuttleRate::PAUSED;
+                            publish_paused_at(retired, session_id, command_id);
+                            continue;
+                        }
                     }
                 }
             }
@@ -1000,6 +1243,9 @@ fn run(
             renderer = None;
             draining = None;
             awaiting = None;
+            pending_arm = None;
+            deferred_start_armed = None;
+            pause_drop_due = None;
             active_generation = AnchorToken {
                 writer_id: 0,
                 generation: 0,
@@ -1039,6 +1285,8 @@ fn run(
                     renderer = None;
                     draining = None;
                     pending = None;
+                    pending_arm = None;
+                    deferred_start_armed = None;
                     awaiting = None;
                     active_generation = AnchorToken {
                         writer_id: 0,
@@ -1080,10 +1328,16 @@ fn run(
                 let position = start.position(retired, Instant::now());
                 match DeviceRenderer::new(source, position, output.rate, speed) {
                     Ok(new_renderer) => {
-                        if output
-                            .writer
-                            .try_set_anchor_tagged(position, speed, session_id, command_id)
-                        {
+                        let arm_token = pending_arm;
+                        let anchored = match arm_token {
+                            Some(token) => output
+                                .writer
+                                .try_arm_tagged(position, speed, session_id, command_id, token),
+                            None => output
+                                .writer
+                                .try_set_anchor_tagged(position, speed, session_id, command_id),
+                        };
+                        if anchored {
                             let token = AnchorToken {
                                 writer_id: output.writer.writer_id(),
                                 generation: output.writer.generation(),
@@ -1104,7 +1358,13 @@ fn run(
                             rendered_frames = 0;
                             awaiting = Some(token);
                             pending = None;
+                            pending_arm = None;
                             anchor_set = true;
+                            if let Some(requested) = deferred_start_armed.take()
+                                && arm_token == Some(requested)
+                            {
+                                let _ = output.writer.try_start_armed(requested);
+                            }
                         }
                     }
                     Err(error) => renderer_error = Some(error),
@@ -1120,6 +1380,8 @@ fn run(
                 renderer = None;
                 draining = None;
                 pending = None;
+                pending_arm = None;
+                deferred_start_armed = None;
                 awaiting = None;
                 active_generation = AnchorToken {
                     writer_id: 0,
@@ -1348,6 +1610,7 @@ fn monotonic_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1390,7 +1653,7 @@ mod tests {
     fn command_queue() -> (CommandSender, CommandReceiver) {
         let queue = Arc::new(CommandQueue {
             state: Mutex::new(CommandQueueState {
-                pending: None,
+                pending: VecDeque::new(),
                 closed: false,
             }),
             ready: Condvar::new(),
@@ -1401,6 +1664,127 @@ mod tests {
             },
             CommandReceiver { queue },
         )
+    }
+
+    #[test]
+    fn arm_and_start_armed_preserve_order_across_locate_coalescing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (sender, receiver) = command_queue();
+        assert!(
+            sender
+                .try_send(
+                    PlaybackCommand::Locate {
+                        timeline_us: 100,
+                        rate: ShuttleRate::NORMAL,
+                    },
+                    1,
+                )
+                .is_ok()
+        );
+        assert!(
+            sender
+                .try_send(
+                    PlaybackCommand::Locate {
+                        timeline_us: 200,
+                        rate: ShuttleRate::NORMAL,
+                    },
+                    2,
+                )
+                .is_ok()
+        );
+        assert!(
+            sender
+                .try_send(
+                    PlaybackCommand::Arm {
+                        timeline_us: 300,
+                        rate: ShuttleRate::NORMAL,
+                        token: 7,
+                    },
+                    3,
+                )
+                .is_ok()
+        );
+        assert!(
+            sender
+                .try_send(PlaybackCommand::StartArmed { token: 7 }, 4)
+                .is_ok()
+        );
+        assert!(
+            sender
+                .try_send(
+                    PlaybackCommand::Arm {
+                        timeline_us: 400,
+                        rate: ShuttleRate::NORMAL,
+                        token: 8,
+                    },
+                    5,
+                )
+                .is_ok()
+        );
+        assert!(
+            sender
+                .try_send(PlaybackCommand::StartArmed { token: 7 }, 6)
+                .is_ok()
+        );
+        assert!(
+            sender
+                .try_send(
+                    PlaybackCommand::Locate {
+                        timeline_us: 500,
+                        rate: ShuttleRate::NORMAL,
+                    },
+                    7,
+                )
+                .is_ok()
+        );
+        assert!(sender.try_send(PlaybackCommand::Pause, 8).is_ok());
+        drop(sender);
+        let mut received = Vec::new();
+        while let Ok(command) = receiver.try_recv() {
+            received.push(command);
+        }
+        let summary: Vec<(u64, PlaybackCommand)> = received
+            .into_iter()
+            .map(|queued| (queued.command_id, queued.command))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    2,
+                    PlaybackCommand::Locate {
+                        timeline_us: 200,
+                        rate: ShuttleRate::NORMAL,
+                    }
+                ),
+                (
+                    3,
+                    PlaybackCommand::Arm {
+                        timeline_us: 300,
+                        rate: ShuttleRate::NORMAL,
+                        token: 7,
+                    }
+                ),
+                (4, PlaybackCommand::StartArmed { token: 7 }),
+                (
+                    5,
+                    PlaybackCommand::Arm {
+                        timeline_us: 400,
+                        rate: ShuttleRate::NORMAL,
+                        token: 8,
+                    }
+                ),
+                (6, PlaybackCommand::StartArmed { token: 7 }),
+                (
+                    8,
+                    PlaybackCommand::Locate {
+                        timeline_us: 500,
+                        rate: ShuttleRate::PAUSED,
+                    }
+                ),
+            ]
+        );
+        Ok(())
     }
 
     #[test]
