@@ -595,8 +595,10 @@ fn run_export(
         }
         std::thread::sleep(Duration::from_millis(6));
     }
-    let encode_samples = encoder.encode_samples();
-    let encoded = encoder.join()?;
+    let EncodeOutput {
+        timings: encoded,
+        encode_samples,
+    } = encoder.join()?;
     timings.encode_total = encoded.encode_total;
     timings.finalize_total = encoded.finalize_total;
     timings.audio_total = encoded.audio_total;
@@ -899,7 +901,6 @@ struct EncodeProgress {
     waiting: AtomicBool,
     encode_ns: AtomicU64,
     audio_ns: AtomicU64,
-    encode_samples: std::sync::Mutex<Vec<Duration>>,
 }
 
 impl EncodeProgress {
@@ -909,20 +910,6 @@ impl EncodeProgress {
 
     fn audio_elapsed(&self) -> Duration {
         Duration::from_nanos(self.audio_ns.load(Ordering::Relaxed))
-    }
-
-    fn push_encode_sample(&self, elapsed: Duration) {
-        self.encode_samples
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(elapsed);
-    }
-
-    fn encode_samples(&self) -> Vec<Duration> {
-        self.encode_samples
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 }
 
@@ -938,11 +925,16 @@ fn add_progress_ns(counter: &AtomicU64, elapsed: Duration) {
     }
 }
 
+struct EncodeOutput {
+    timings: ExportTimings,
+    encode_samples: Vec<Duration>,
+}
+
 struct EncodeWorker {
     input: Option<SyncSender<EncodeInputFrame>>,
     recycled: Receiver<EncodeInputFrame>,
     progress: Arc<EncodeProgress>,
-    task: Option<JoinHandle<Result<ExportTimings, RenderError>>>,
+    task: Option<JoinHandle<Result<EncodeOutput, RenderError>>>,
 }
 
 impl EncodeWorker {
@@ -1034,10 +1026,6 @@ impl EncodeWorker {
         self.progress.encode_elapsed()
     }
 
-    fn encode_samples(&self) -> Vec<Duration> {
-        self.progress.encode_samples()
-    }
-
     fn audio_elapsed(&self) -> Duration {
         self.progress.audio_elapsed()
     }
@@ -1046,7 +1034,7 @@ impl EncodeWorker {
         self.input = None;
     }
 
-    fn join(&mut self) -> Result<ExportTimings, RenderError> {
+    fn join(&mut self) -> Result<EncodeOutput, RenderError> {
         self.end_input();
         self.task
             .take()
@@ -1085,8 +1073,18 @@ fn encode_loop(
     normalize: bool,
     options: &ExportOptions,
     state: &EncodeProgress,
-) -> Result<ExportTimings, RenderError> {
+) -> Result<EncodeOutput, RenderError> {
     let mut timings = ExportTimings::default();
+    let mut encode_samples = if options.collect_frame_samples {
+        Vec::with_capacity(
+            video
+                .as_ref()
+                .and_then(|spec| usize::try_from(spec.expected_frames).ok())
+                .unwrap_or(0),
+        )
+    } else {
+        Vec::new()
+    };
     let mut audio_started = false;
     let mut deferred_flushed = false;
     while let Some(video) = &video
@@ -1101,7 +1099,7 @@ fn encode_loop(
         timings.encode_total += encode_elapsed;
         add_progress_ns(&state.encode_ns, encode_elapsed);
         if options.collect_frame_samples {
-            state.push_encode_sample(encode_elapsed);
+            encode_samples.push(encode_elapsed);
         }
         timings.frames += 1;
         reused
@@ -1185,7 +1183,10 @@ fn encode_loop(
     timings.finalize_total = timings
         .finalize_total
         .saturating_add(finalize_started.elapsed());
-    Ok(timings)
+    Ok(EncodeOutput {
+        timings,
+        encode_samples,
+    })
 }
 
 struct AudioFeed {

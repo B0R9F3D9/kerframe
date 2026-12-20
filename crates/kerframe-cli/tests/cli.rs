@@ -785,6 +785,7 @@ fn bench_command_pipelined_input_reports_pipeline_metrics() -> TestResult {
         || pipelined["decoder"].as_str().unwrap_or("").is_empty()
         || pipelined["decode"]["p50_ms"].as_f64().unwrap_or(0.0) <= 0.0
         || pipelined["composite"]["p50_ms"].as_f64().unwrap_or(0.0) <= 0.0
+        || pipelined["encode"]["p50_ms"].as_f64().unwrap_or(0.0) <= 0.0
         || pipelined["frame_interval"]["p50_ms"]
             .as_f64()
             .unwrap_or(0.0)

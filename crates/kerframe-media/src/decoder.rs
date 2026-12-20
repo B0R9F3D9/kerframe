@@ -1003,6 +1003,7 @@ impl MediaEngine {
     ) -> Result<(VideoFrame, bool), MediaError> {
         let fps_fallback_us = frame_period_us(asset.metadata.fps);
         let mut excluded: Vec<&'static str> = Vec::new();
+        let mut runtime_failure_reason: Option<&'static str> = None;
         loop {
             let key = self.ensure_video_session(
                 asset,
@@ -1056,12 +1057,16 @@ impl MediaEngine {
             };
             match attempt {
                 Ok(frame) => {
-                    stats.video_decoder = hw_name.unwrap_or("cpu");
-                    stats.decoder_fallback_reason = if hw_name.is_some() {
-                        None
-                    } else {
-                        fallback_reason
+                    let decoder = hw_name.unwrap_or("cpu");
+                    let current_decoder = stats.video_decoder;
+                    stats.video_decoder = match current_decoder {
+                        "" | "none" => decoder,
+                        existing if existing == decoder || existing == "mixed" => existing,
+                        _ => "mixed",
                     };
+                    if hw_name.is_none() && stats.decoder_fallback_reason.is_none() {
+                        stats.decoder_fallback_reason = runtime_failure_reason.or(fallback_reason);
+                    }
                     self.stats.set(stats);
                     return Ok((frame, is_primary));
                 }
@@ -1076,8 +1081,7 @@ impl MediaEngine {
                         error = %err,
                         "hardware video decode failed; trying next hardware candidate before CPU fallback"
                     );
-                    stats.decoder_fallback_reason =
-                        Some("hardware decode failed; software fallback");
+                    runtime_failure_reason = Some("hardware decode failed; software fallback");
                     self.stats.set(stats);
                     self.sessions.remove(&key);
                     if !excluded.contains(&hw_name) {

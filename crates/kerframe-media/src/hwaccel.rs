@@ -207,6 +207,26 @@ fn shared_library_loadable(soname: &CStr) -> bool {
     true
 }
 
+fn fallback_priority(reason: &'static str) -> u8 {
+    match reason {
+        "hardware decode failed; software fallback" => 9,
+        "hardware decoder previously failed" => 7,
+        "hardware decoder open failed" => 6,
+        "hardware device creation failed" => 5,
+        "codec has no matching hardware configuration" => 4,
+        "hardware decoder rejected by probe" => 3,
+        "hardware device type unavailable" => 2,
+        "hardware decoder runtime unavailable" => 1,
+        _ => 0,
+    }
+}
+
+fn record_fallback(slot: &mut Option<&'static str>, reason: &'static str) {
+    if slot.is_none_or(|existing| fallback_priority(reason) > fallback_priority(existing)) {
+        *slot = Some(reason);
+    }
+}
+
 /// Opens a video decoder, trying platform hardware acceleration first when `allow_hw` is set.
 ///
 /// Candidates whose name appears in `excluded` are skipped (used after a runtime hardware
@@ -228,15 +248,15 @@ pub(crate) fn open_video_decoder(
     if allow_hw {
         for candidate in HW_CANDIDATES {
             if excluded.contains(&candidate.name) {
-                fallback_reason.get_or_insert("hardware decoder previously failed");
+                record_fallback(&mut fallback_reason, "hardware decoder previously failed");
                 continue;
             }
             if crate::codec_probe::decoder_was_rejected(candidate.name) {
-                fallback_reason.get_or_insert("hardware decoder rejected by probe");
+                record_fallback(&mut fallback_reason, "hardware decoder rejected by probe");
                 continue;
             }
             if !candidate_runtime_available(candidate.name) {
-                fallback_reason.get_or_insert("hardware decoder runtime unavailable");
+                record_fallback(&mut fallback_reason, "hardware decoder runtime unavailable");
                 continue;
             }
             // SAFETY: `device_name` is a valid static NUL-terminated C string.
@@ -247,7 +267,7 @@ pub(crate) fn open_video_decoder(
                     candidate = candidate.name,
                     "hardware device type is unavailable in this FFmpeg build; trying next candidate"
                 );
-                fallback_reason.get_or_insert("hardware device type unavailable");
+                record_fallback(&mut fallback_reason, "hardware device type unavailable");
                 continue;
             }
             if !codec_supports_candidate(codec, candidate, device_type) {
@@ -256,7 +276,10 @@ pub(crate) fn open_video_decoder(
                     codec = %codec.name().to_string_lossy(),
                     "codec has no matching hardware configuration; skipping candidate"
                 );
-                fallback_reason.get_or_insert("codec has no matching hardware configuration");
+                record_fallback(
+                    &mut fallback_reason,
+                    "codec has no matching hardware configuration",
+                );
                 continue;
             }
             let device = match devices.device_for(device_type) {
@@ -267,7 +290,7 @@ pub(crate) fn open_video_decoder(
                         error = %err,
                         "hardware device creation failed; falling back to next candidate / CPU"
                     );
-                    fallback_reason.get_or_insert("hardware device creation failed");
+                    record_fallback(&mut fallback_reason, "hardware device creation failed");
                     continue;
                 }
             };
@@ -288,7 +311,7 @@ pub(crate) fn open_video_decoder(
                         error = %err,
                         "hardware decoder open failed; falling back to next candidate / CPU"
                     );
-                    fallback_reason.get_or_insert("hardware decoder open failed");
+                    record_fallback(&mut fallback_reason, "hardware decoder open failed");
                 }
             }
         }

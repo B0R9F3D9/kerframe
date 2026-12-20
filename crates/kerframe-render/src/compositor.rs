@@ -91,7 +91,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
-use kerframe_core::{BlendMode, PixelFormat, Project, TimeUs};
+use kerframe_core::{BlendMode, Project, TimeUs};
 use kerframe_media::{FrameProvider, VideoFrame};
 
 use crate::convert::{LayerFrameCache, encode_input_convert, frame_alpha_is_opaque};
@@ -112,6 +112,9 @@ use crate::scene::{
     LayerContent, LayerFrameKey, PreparedLayer, PreparedScene, PreviewOverride, prepare_scene,
     prepare_scene_with_override,
 };
+
+/// Reusable GPU timestamp timers retained by the compositor for pipelined captures.
+const STAGE_TIMER_POOL_CAP: usize = 8;
 
 /// Wall-clock stage timings of one rendered frame.
 ///
@@ -237,10 +240,14 @@ pub(crate) struct PendingFrame {
     gpu_timer: Option<PendingGpuTimer>,
 }
 
-struct PendingGpuTimer {
-    _queries: wgpu::QuerySet,
-    _resolve: wgpu::Buffer,
+struct StageTimer {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
     read: wgpu::Buffer,
+}
+
+struct PendingGpuTimer {
+    timer: StageTimer,
     rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     submission: wgpu::SubmissionIndex,
     period: f32,
@@ -275,7 +282,7 @@ pub struct Compositor {
     preview_output_cache: PreviewOutputCache,
     multiply_scratch: Mutex<Option<ReusableScratch>>,
     output_cache: OutputPassCache,
-    bench_timer: Mutex<Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>>,
+    stage_timers: Mutex<Vec<StageTimer>>,
 }
 
 impl Compositor {
@@ -296,7 +303,7 @@ impl Compositor {
             preview_output_cache: PreviewOutputCache::new(),
             multiply_scratch: Mutex::new(None),
             output_cache: OutputPassCache::new(),
-            bench_timer: Mutex::new(None),
+            stage_timers: Mutex::new(Vec::new()),
         })
     }
 
@@ -317,6 +324,37 @@ impl Compositor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        self.stage_timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn acquire_stage_timer(&self, device: &wgpu::Device) -> StageTimer {
+        if let Some(timer) = self
+            .stage_timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+        {
+            return timer;
+        }
+        let (queries, resolve, read) = create_stage_timer(device);
+        StageTimer {
+            queries,
+            resolve,
+            read,
+        }
+    }
+
+    fn recycle_stage_timer(&self, timer: StageTimer) {
+        let mut pool = self
+            .stage_timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < STAGE_TIMER_POOL_CAP {
+            pool.push(timer);
+        }
     }
 
     /// Whether the active GPU adapter supports direct `texture_storage_2d` NV12 plane writes.
@@ -720,41 +758,14 @@ impl Compositor {
             );
 
             let timer = (gpu_timing && device.features().contains(wgpu::Features::TIMESTAMP_QUERY))
-                .then(|| {
-                    if let Some(timer) = self
-                        .bench_timer
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                    {
-                        return timer;
-                    }
-                    let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
-                        label: Some("bench stages"),
-                        ty: wgpu::QueryType::Timestamp,
-                        count: 4,
-                    });
-                    let buffer = |usage| {
-                        device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("bench timestamps"),
-                            size: 32,
-                            usage,
-                            mapped_at_creation: false,
-                        })
-                    };
-                    (
-                        queries,
-                        buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
-                        buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
-                    )
-                });
+                .then(|| self.acquire_stage_timer(device));
             let upload_started = Instant::now();
             let mut keep_scene = KeepAlive::default();
             let mut scene_encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kerframe-bench-scene"),
                 });
-            let queries = timer.as_ref().map(|(q, ..)| q);
+            let queries = timer.as_ref().map(|t| &t.queries);
             let (work_view, _work_generation, upload_copies, upload_bytes) = self.encode_scene(
                 device,
                 queue,
@@ -796,14 +807,17 @@ impl Compositor {
                 queries,
                 &mut keep_out,
             )?;
-            let (out_sub, mapped) = if let Some((q, resolve, read)) = &timer {
-                out_encoder.resolve_query_set(q, 0..4, resolve, 0);
-                out_encoder.copy_buffer_to_buffer(resolve, 0, read, 0, 32);
+            let (out_sub, mapped) = if let Some(timer) = &timer {
+                out_encoder.resolve_query_set(&timer.queries, 0..4, &timer.resolve, 0);
+                out_encoder.copy_buffer_to_buffer(&timer.resolve, 0, &timer.read, 0, 32);
                 let submission = queue.submit([out_encoder.finish()]);
                 let (tx, rx) = mpsc::channel();
-                read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                    let _ = tx.send(r);
-                });
+                timer
+                    .read
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = tx.send(r);
+                    });
                 (submission, Some(rx))
             } else {
                 (queue.submit(Some(out_encoder.finish())), None)
@@ -828,8 +842,7 @@ impl Compositor {
             let byte_len = data.len();
 
             let mut invalid_gpu_sample = false;
-            let timing_source = if let (Some((queries, resolve, read)), Some(rx)) = (timer, mapped)
-            {
+            let timing_source = if let (Some(timer), Some(rx)) = (timer, mapped) {
                 let mapped = match rx.try_recv() {
                     Ok(result) => result,
                     Err(_) => {
@@ -842,25 +855,21 @@ impl Compositor {
                     }
                 };
                 mapped.map_err(|e| RenderError::Validation(e.to_string()))?;
-                let bytes = read.slice(..).get_mapped_range();
+                let bytes = timer.read.slice(..).get_mapped_range();
                 let ticks: &[u64] = bytemuck::cast_slice(&bytes);
                 let period = queue.get_timestamp_period();
-                if let (Some(c), Some(o)) = (
-                    gpu_elapsed(ticks[0], ticks[1], period),
-                    gpu_elapsed(ticks[2], ticks[3], period),
-                ) {
+                if let [t0, t1, t2, t3] = *ticks
+                    && let (Some(c), Some(o)) =
+                        (gpu_elapsed(t0, t1, period), gpu_elapsed(t2, t3, period))
+                {
                     composite = c;
                     output = o;
                 } else {
                     invalid_gpu_sample = true;
                 }
                 drop(bytes);
-                read.unmap();
-                *self
-                    .bench_timer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((queries, resolve, read));
+                timer.read.unmap();
+                self.recycle_stage_timer(timer);
                 "gpu-timestamps (upload CPU)"
             } else {
                 "cpu-wall"
@@ -1010,8 +1019,8 @@ impl Compositor {
                 decode_time,
             } = build(limits.max_texture_dimension_2d);
             let timer = (gpu_timing && device.features().contains(wgpu::Features::TIMESTAMP_QUERY))
-                .then(|| create_stage_timer(device));
-            let queries = timer.as_ref().map(|(queries, ..)| queries);
+                .then(|| self.acquire_stage_timer(device));
+            let queries = timer.as_ref().map(|timer| &timer.queries);
             let composite_started = Instant::now();
             let mut keep = KeepAlive::default();
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1041,12 +1050,14 @@ impl Compositor {
                 queries,
                 &mut keep,
             )?;
-            let (submission, map_rx) = if let Some((queries, resolve, read)) = &timer {
-                encoder.resolve_query_set(queries, 0..4, resolve, 0);
-                encoder.copy_buffer_to_buffer(resolve, 0, read, 0, 32);
+            let (submission, map_rx) = if let Some(timer) = &timer {
+                encoder.resolve_query_set(&timer.queries, 0..4, &timer.resolve, 0);
+                encoder.copy_buffer_to_buffer(&timer.resolve, 0, &timer.read, 0, 32);
                 let submission = queue.submit([encoder.finish()]);
                 let (tx, rx) = mpsc::channel();
-                read.slice(..)
+                timer
+                    .read
+                    .slice(..)
                     .map_async(wgpu::MapMode::Read, move |result| {
                         let _ = tx.send(result);
                     });
@@ -1056,17 +1067,12 @@ impl Compositor {
             };
             pending.arm(submission.clone());
             let composite_time = composite_started.elapsed();
-            let gpu_timer =
-                timer
-                    .zip(map_rx)
-                    .map(|((queries, resolve, read), rx)| PendingGpuTimer {
-                        _queries: queries,
-                        _resolve: resolve,
-                        read,
-                        rx,
-                        submission,
-                        period: queue.get_timestamp_period(),
-                    });
+            let gpu_timer = timer.zip(map_rx).map(|(timer, rx)| PendingGpuTimer {
+                timer,
+                rx,
+                submission,
+                period: queue.get_timestamp_period(),
+            });
             Ok(PendingFrame {
                 pending,
                 width,
@@ -1138,19 +1144,19 @@ impl Compositor {
         timings.readback_bytes = timings.readback_bytes.saturating_add(expected as u64);
         timings.readback = host_copy;
         timings.gpu_wait = wait_total.saturating_sub(host_copy);
-        if let Some(timer) = gpu_timer {
-            let mapped = match timer.rx.try_recv() {
+        if let Some(state) = gpu_timer {
+            let mapped = match state.rx.try_recv() {
                 Ok(result) => result,
                 Err(_) => {
                     let _ = device.poll(wgpu::PollType::Poll);
-                    match timer.rx.try_recv() {
+                    match state.rx.try_recv() {
                         Ok(result) => result,
                         Err(_) => {
                             check_poll_result(device.poll(wgpu::PollType::Wait {
-                                submission_index: Some(timer.submission),
+                                submission_index: Some(state.submission),
                                 timeout: Some(Duration::from_secs(5)),
                             }))?;
-                            timer
+                            state
                                 .rx
                                 .recv_timeout(Duration::from_secs(5))
                                 .map_err(|error| RenderError::Validation(error.to_string()))?
@@ -1159,18 +1165,21 @@ impl Compositor {
                 }
             };
             mapped.map_err(|error| RenderError::Validation(error.to_string()))?;
-            let bytes = timer.read.slice(..).get_mapped_range();
+            let bytes = state.timer.read.slice(..).get_mapped_range();
             let ticks: &[u64] = bytemuck::cast_slice(&bytes);
-            if let (Some(composite), Some(output)) = (
-                gpu_elapsed(ticks[0], ticks[1], timer.period),
-                gpu_elapsed(ticks[2], ticks[3], timer.period),
-            ) {
+            if let [t0, t1, t2, t3] = *ticks
+                && let (Some(composite), Some(output)) = (
+                    gpu_elapsed(t0, t1, state.period),
+                    gpu_elapsed(t2, t3, state.period),
+                )
+            {
                 timings.gpu_composite = Some(composite);
                 timings.gpu_output = Some(output);
                 timings.timing_source = "gpu-timestamps";
             }
             drop(bytes);
-            timer.read.unmap();
+            state.timer.read.unmap();
+            self.recycle_stage_timer(state.timer);
         }
         Ok((value, timings))
     }
@@ -1689,12 +1698,12 @@ impl Compositor {
                 return Ok((view, None));
             }
         }
-        let view =
+        let (view, upload_bytes) =
             encode_input_convert(device, queue, encoder, &self.gpu, frame, mip_levels, keep)?;
         if let Some(key) = cache_key {
             lock_layer_cache(&self.layer_cache).insert(key.clone(), mip_levels, view.clone());
         }
-        Ok((view, Some(frame_upload_bytes(frame))))
+        Ok((view, Some(upload_bytes)))
     }
 
     /// Returns the reusable full-frame work texture view for `(width, height)`, recreating the
@@ -1997,19 +2006,6 @@ fn create_stage_timer(device: &wgpu::Device) -> (wgpu::QuerySet, wgpu::Buffer, w
         buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
         buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
     )
-}
-
-fn frame_upload_bytes(frame: &VideoFrame) -> u64 {
-    let width = u64::from(frame.meta.width);
-    let height = u64::from(frame.meta.height);
-    let pixels = width.saturating_mul(height);
-    match frame.meta.format {
-        PixelFormat::Nv12 | PixelFormat::Yuv420p => pixels.saturating_mul(3) / 2,
-        PixelFormat::Yuva420p => pixels.saturating_mul(2),
-        PixelFormat::P010 => pixels.saturating_mul(3),
-        PixelFormat::Gray => pixels,
-        _ => pixels.saturating_mul(4),
-    }
 }
 
 fn gpu_elapsed(start: u64, end: u64, period: f32) -> Option<Duration> {

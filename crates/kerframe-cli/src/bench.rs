@@ -238,8 +238,8 @@ pub struct PipelinedBenchReport {
     pub finalize_ms: f64,
     pub decode: StagePercentiles,
     pub composite: StagePercentiles,
-    pub gpu_composite: StagePercentiles,
-    pub gpu_output: StagePercentiles,
+    pub gpu_composite: Option<StagePercentiles>,
+    pub gpu_output: Option<StagePercentiles>,
     pub gpu_wait: StagePercentiles,
     pub readback: StagePercentiles,
     pub encode: StagePercentiles,
@@ -1016,6 +1016,7 @@ fn execute_pipelined_bench(
     let _ = export_pixel_format(format)?;
     let requested_frames = frames.max(1);
     let warmup_frames = warmup;
+    let has_explicit_range = requested_range.is_some();
     let (source_label, source_kind, width, height, fps, project, project_dir, initial_range) =
         match source {
             RealBenchSource::Input(input) => {
@@ -1261,8 +1262,14 @@ fn execute_pipelined_bench(
     };
     let readback_stats = stage_stats(|s| s.readback);
     let gpu_wait_stats = stage_stats(|s| s.gpu_wait);
-    let gpu_composite_stats = optional_stats(|s| s.gpu_composite);
-    let gpu_output_stats = optional_stats(|s| s.gpu_output);
+    let (gpu_composite_stats, gpu_output_stats) = if timing_source == "gpu-timestamps" {
+        (
+            Some(optional_stats(|s| s.gpu_composite)),
+            Some(optional_stats(|s| s.gpu_output)),
+        )
+    } else {
+        (None, None)
+    };
     let sample_count = samples.len() as f64;
     let upload_copies_per_frame = if sample_count > 0.0 {
         samples
@@ -1326,8 +1333,12 @@ fn execute_pipelined_bench(
         source_kind,
         width: report.width,
         height: report.height,
-        requested_frames: u32::try_from(requested_measured).unwrap_or(u32::MAX),
-        warmup_frames,
+        requested_frames: if has_explicit_range {
+            u32::try_from(requested_measured).unwrap_or(u32::MAX)
+        } else {
+            requested_frames
+        },
+        warmup_frames: u32::try_from(skip).unwrap_or(u32::MAX),
         frames: measured_frames,
         fps,
         measured_ms,
@@ -1375,7 +1386,7 @@ fn execute_pipelined_bench(
         backend: format!("{:?}", gpu.info.backend),
         format: pipelined.pixel_format.clone(),
         mode: format!("{source_kind}-pipelined"),
-        note: "real export pipeline: decode worker → GPU composite/readback → native encoder/mux overlapped; warmup frames are rendered inside the pipeline and excluded from measured FPS/percentiles; finalize is included in total wall-clock".to_owned(),
+        note: "real export pipeline: decode worker → GPU composite/readback → native encoder/mux overlapped; warmup frames are rendered inside the pipeline and excluded from measured FPS/percentiles; source counters (decoded_frames/seeks/cache hits/misses) cover the whole export including warmup; finalize is included in total wall-clock".to_owned(),
         results: Vec::new(),
         pipelined: Some(pipelined),
     })
@@ -1656,8 +1667,6 @@ fn format_bench_report(report: &BenchReport) -> String {
         for (name, stats) in [
             ("decode", p.decode),
             ("composite", p.composite),
-            ("gpu-composite", p.gpu_composite),
-            ("gpu-output", p.gpu_output),
             ("gpu-wait", p.gpu_wait),
             ("readback", p.readback),
             ("encode-sub", p.encode),
@@ -1668,6 +1677,24 @@ fn format_bench_report(report: &BenchReport) -> String {
                 "  {name:<13} p50={:>7.3}ms  p95={:>7.3}ms  p99={:>7.3}ms  mean={:>7.3}ms",
                 stats.p50_ms, stats.p95_ms, stats.p99_ms, stats.mean_ms
             );
+        }
+        for (name, stats) in [
+            ("gpu-composite", p.gpu_composite),
+            ("gpu-output", p.gpu_output),
+        ] {
+            if let Some(stats) = stats {
+                let _ = writeln!(
+                    out,
+                    "  {name:<13} p50={:>7.3}ms  p95={:>7.3}ms  p99={:>7.3}ms  mean={:>7.3}ms",
+                    stats.p50_ms, stats.p95_ms, stats.p99_ms, stats.mean_ms
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {name:<13} n/a (TIMESTAMP_QUERY unavailable; timing source {})",
+                    p.timing_source
+                );
+            }
         }
         let _ = writeln!(
             out,

@@ -170,7 +170,7 @@ fn upload_plane(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     spec: UploadSpec<'_>,
-) -> Result<wgpu::Texture, RenderError> {
+) -> Result<(wgpu::Texture, u64), RenderError> {
     upload_plane_with_usage(
         device,
         queue,
@@ -185,7 +185,7 @@ fn upload_plane_with_usage(
     queue: &wgpu::Queue,
     spec: UploadSpec<'_>,
     usage: wgpu::TextureUsages,
-) -> Result<wgpu::Texture, RenderError> {
+) -> Result<(wgpu::Texture, u64), RenderError> {
     let rows = usize::try_from(spec.height)
         .map_err(|_| RenderError::InvalidFrame("plane height does not fit usize".to_owned()))?;
     let required = spec
@@ -256,7 +256,7 @@ fn upload_plane_with_usage(
             depth_or_array_layers: 1,
         },
     );
-    Ok(texture)
+    Ok((texture, tight.len() as u64))
 }
 
 fn plane_at(frame: &VideoFrame, index: usize) -> Result<PlaneRef<'_>, RenderError> {
@@ -345,7 +345,7 @@ fn upload_opaque_rgba_srgb(
     frame: &VideoFrame,
     mip_levels: u32,
     keep: &mut KeepAlive,
-) -> Result<wgpu::TextureView, RenderError> {
+) -> Result<(wgpu::TextureView, u64), RenderError> {
     let plane = plane_at(frame, 0)?;
     let format = match &frame.meta.format {
         PixelFormat::Rgba => wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -428,7 +428,7 @@ fn upload_opaque_rgba_srgb(
     if texture.mip_level_count() > 1 {
         generate_mipmaps(device, encoder, gpu, &texture, keep)?;
     }
-    Ok(keep.store_texture(texture))
+    Ok((keep.store_texture(texture), tight_len as u64))
 }
 
 /// Encodes the Input Convert Pass for `frame` into the current command encoder.
@@ -446,7 +446,7 @@ pub(crate) fn encode_input_convert(
     frame: &VideoFrame,
     mip_levels: u32,
     keep: &mut KeepAlive,
-) -> Result<wgpu::TextureView, RenderError> {
+) -> Result<(wgpu::TextureView, u64), RenderError> {
     frame
         .validate_layout()
         .map_err(|error| RenderError::InvalidFrame(error.to_string()))?;
@@ -481,7 +481,7 @@ pub(crate) fn encode_input_convert(
         ..wgpu::TextureViewDescriptor::default()
     });
 
-    let (pipeline, bind_group, label) = match &frame.meta.format {
+    let (pipeline, bind_group, label, upload_bytes) = match &frame.meta.format {
         PixelFormat::Nv12 | PixelFormat::Yuv420p | PixelFormat::Yuva420p | PixelFormat::Gray => {
             convert_yuv8(device, queue, gpu, frame, keep)?
         }
@@ -528,7 +528,7 @@ pub(crate) fn encode_input_convert(
         generate_mipmaps(device, encoder, gpu, &target, keep)?;
     }
     let target_view = keep.store_texture(target);
-    Ok(target_view)
+    Ok((target_view, upload_bytes))
 }
 
 fn convert_yuv8<'a>(
@@ -537,15 +537,16 @@ fn convert_yuv8<'a>(
     gpu: &'a GpuResources,
     frame: &VideoFrame,
     keep: &mut KeepAlive,
-) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str), RenderError> {
+) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str, u64), RenderError> {
     let width = frame.meta.width;
     let height = frame.meta.height;
     let chroma_w = width.div_ceil(2);
+    let mut upload_bytes = 0_u64;
     let chroma_h = height.div_ceil(2);
     let width_usize = u32_len(width);
 
     let y_plane = plane_at(frame, 0)?;
-    let y_tex = upload_plane(
+    let (y_tex, y_bytes) = upload_plane(
         device,
         queue,
         UploadSpec {
@@ -557,6 +558,7 @@ fn convert_yuv8<'a>(
             plane: y_plane,
         },
     )?;
+    upload_bytes = upload_bytes.saturating_add(y_bytes);
     let y_view = keep.store_texture(y_tex);
 
     let format_kind = match &frame.meta.format {
@@ -581,7 +583,7 @@ fn convert_yuv8<'a>(
     if frame.meta.format == PixelFormat::Nv12 {
         let uv_plane = plane_at(frame, 1)?;
         let uv_row_bytes = u32_len(chroma_w) * 2;
-        u_owned = Some(upload_plane(
+        let (uv_tex, uv_bytes) = upload_plane(
             device,
             queue,
             UploadSpec {
@@ -592,12 +594,14 @@ fn convert_yuv8<'a>(
                 row_bytes: uv_row_bytes,
                 plane: uv_plane,
             },
-        )?);
+        )?;
+        upload_bytes = upload_bytes.saturating_add(uv_bytes);
+        u_owned = Some(uv_tex);
     } else if frame.meta.format != PixelFormat::Gray {
         let u_plane = plane_at(frame, 1)?;
         let v_plane = plane_at(frame, 2)?;
         let chroma_row_bytes = u32_len(chroma_w);
-        u_owned = Some(upload_plane(
+        let (u_tex, u_bytes) = upload_plane(
             device,
             queue,
             UploadSpec {
@@ -608,8 +612,10 @@ fn convert_yuv8<'a>(
                 row_bytes: chroma_row_bytes,
                 plane: u_plane,
             },
-        )?);
-        v_owned = Some(upload_plane(
+        )?;
+        upload_bytes = upload_bytes.saturating_add(u_bytes);
+        u_owned = Some(u_tex);
+        let (v_tex, v_bytes) = upload_plane(
             device,
             queue,
             UploadSpec {
@@ -620,10 +626,12 @@ fn convert_yuv8<'a>(
                 row_bytes: chroma_row_bytes,
                 plane: v_plane,
             },
-        )?);
+        )?;
+        upload_bytes = upload_bytes.saturating_add(v_bytes);
+        v_owned = Some(v_tex);
         if frame.meta.format == PixelFormat::Yuva420p {
             let a_plane = plane_at(frame, 3)?;
-            a_owned = Some(upload_plane(
+            let (a_tex, a_bytes) = upload_plane(
                 device,
                 queue,
                 UploadSpec {
@@ -634,7 +642,9 @@ fn convert_yuv8<'a>(
                     row_bytes: width_usize,
                     plane: a_plane,
                 },
-            )?);
+            )?;
+            upload_bytes = upload_bytes.saturating_add(a_bytes);
+            a_owned = Some(a_tex);
         }
     }
 
@@ -689,6 +699,7 @@ fn convert_yuv8<'a>(
         gpu.input_yuv8_pipeline(format_kind)?,
         bind_group,
         "kerframe-convert-yuv8",
+        upload_bytes,
     ))
 }
 
@@ -698,7 +709,7 @@ fn convert_p010<'a>(
     gpu: &'a GpuResources,
     frame: &VideoFrame,
     keep: &mut KeepAlive,
-) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str), RenderError> {
+) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str, u64), RenderError> {
     let width = frame.meta.width;
     let height = frame.meta.height;
     let chroma_w = width.div_ceil(2);
@@ -723,7 +734,7 @@ fn convert_p010<'a>(
     } else {
         (wgpu::TextureFormat::R16Uint, wgpu::TextureFormat::Rg16Uint)
     };
-    let y_tex = upload_plane(
+    let (y_tex, y_bytes) = upload_plane(
         device,
         queue,
         UploadSpec {
@@ -735,7 +746,7 @@ fn convert_p010<'a>(
             plane: y_plane,
         },
     )?;
-    let uv_tex = upload_plane(
+    let (uv_tex, uv_bytes) = upload_plane(
         device,
         queue,
         UploadSpec {
@@ -747,6 +758,7 @@ fn convert_p010<'a>(
             plane: uv_plane,
         },
     )?;
+    let upload_bytes = y_bytes.saturating_add(uv_bytes);
     let y_view = keep.store_texture(y_tex);
     let uv_view = keep.store_texture(uv_tex);
 
@@ -788,6 +800,7 @@ fn convert_p010<'a>(
             gpu.input_p010_unorm_pipeline()?,
             bind_group,
             "kerframe-convert-p010-unorm",
+            upload_bytes,
         ))
     } else {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -813,6 +826,7 @@ fn convert_p010<'a>(
             gpu.input_p010_u32_pipeline()?,
             bind_group,
             "kerframe-convert-p010-u32",
+            upload_bytes,
         ))
     }
 }
@@ -823,10 +837,10 @@ fn convert_rgba8<'a>(
     gpu: &'a GpuResources,
     frame: &VideoFrame,
     keep: &mut KeepAlive,
-) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str), RenderError> {
+) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str, u64), RenderError> {
     let plane = plane_at(frame, 0)?;
     let row_bytes = u32_len(frame.meta.width) * 4;
-    let texture = upload_plane(
+    let (texture, upload_bytes) = upload_plane(
         device,
         queue,
         UploadSpec {
@@ -863,6 +877,7 @@ fn convert_rgba8<'a>(
         gpu.input_rgba_pipeline(order as usize)?,
         bind_group,
         "kerframe-convert-rgba",
+        upload_bytes,
     ))
 }
 
