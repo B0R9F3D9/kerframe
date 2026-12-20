@@ -11,7 +11,7 @@ use super::{
     RetiredIds, TrimEdge, ensure_clip_id_unique, ensure_effect_id_unique, locate_clip,
     locate_effect, writable_track,
 };
-use crate::animation::{trim_animated_end_with, trim_animated_start_with};
+use crate::animation::trim_animated_start_with;
 use crate::effects::Effect;
 use crate::error::CoreError;
 use crate::ids::{AssetId, ClipId, CompoundId, EffectId, TrackId};
@@ -319,29 +319,9 @@ fn trim_clip_animations_start(clip: &mut Clip, delta_us: TimeUs) {
 }
 
 fn trim_clip_animations_end(clip: &mut Clip, new_duration_us: TimeUs) {
-    clip.transform.position =
-        trim_animated_end_with(&clip.transform.position, new_duration_us, |value| value);
-    clip.transform.scale =
-        trim_animated_end_with(&clip.transform.scale, new_duration_us, |value| {
-            value.max(0.0)
-        });
-    clip.transform.rotation =
-        trim_animated_end_with(&clip.transform.rotation, new_duration_us, |value| value);
-    clip.transform.opacity =
-        trim_animated_end_with(&clip.transform.opacity, new_duration_us, |value| {
-            value.clamp(0.0, 1.0)
-        });
-    clip.layer_params.corner_radius =
-        trim_animated_end_with(&clip.layer_params.corner_radius, new_duration_us, |value| {
-            value.clamp(0.0, 0.5)
-        });
-    clip.layer_params.border_width =
-        trim_animated_end_with(&clip.layer_params.border_width, new_duration_us, |value| {
-            value.clamp(0.0, 0.5)
-        });
-    clip.audio.volume = trim_animated_end_with(&clip.audio.volume, new_duration_us, |value| {
-        value.clamp(0.0, 16.0)
-    });
+    clip.transform = clip.transform.trimmed_end(new_duration_us);
+    clip.layer_params = clip.layer_params.trimmed_end(new_duration_us);
+    clip.audio = clip.audio.trimmed_end(new_duration_us);
     if let Some(mask) = &mut clip.mask {
         trim_mask_animations_end(mask, new_duration_us);
     }

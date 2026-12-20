@@ -477,6 +477,22 @@ pub enum LayerParam {
 }
 
 impl LayerParams {
+    /// Trims animated layer parameters to `new_duration_us` using the TrimClip end rules and
+    /// the `[0; 0.5]` clamp for corner radius / border width.
+    #[must_use]
+    pub fn trimmed_end(&self, new_duration_us: TimeUs) -> Self {
+        use crate::animation::trim_animated_end_with;
+        Self {
+            corner_radius: trim_animated_end_with(&self.corner_radius, new_duration_us, |value| {
+                value.clamp(0.0, 0.5)
+            }),
+            border_width: trim_animated_end_with(&self.border_width, new_duration_us, |value| {
+                value.clamp(0.0, 0.5)
+            }),
+            border_color: self.border_color,
+        }
+    }
+
     pub fn validate(&self, duration_us: TimeUs) -> Result<(), CoreError> {
         self.corner_radius.validate_with(duration_us, |value| {
             finite_in_range(*value, 0.0, 0.5, "corner_radius")
@@ -568,6 +584,23 @@ pub struct SampledTransform {
 }
 
 impl Transform {
+    /// Trims animated transform properties to `new_duration_us` using the same TrimClip end
+    /// rules and clamps (`scale >= 0`, `opacity in [0; 1]`).
+    #[must_use]
+    pub fn trimmed_end(&self, new_duration_us: TimeUs) -> Self {
+        use crate::animation::trim_animated_end_with;
+        Self {
+            position: trim_animated_end_with(&self.position, new_duration_us, |value| value),
+            scale: trim_animated_end_with(&self.scale, new_duration_us, |value| value.max(0.0)),
+            rotation: trim_animated_end_with(&self.rotation, new_duration_us, |value| value),
+            anchor: self.anchor,
+            opacity: trim_animated_end_with(&self.opacity, new_duration_us, |value| {
+                value.clamp(0.0, 1.0)
+            }),
+            blend_mode: self.blend_mode,
+        }
+    }
+
     pub fn validate(&self, duration_us: TimeUs) -> Result<(), CoreError> {
         self.position.validate_with(duration_us, |value| {
             if value.is_finite() {

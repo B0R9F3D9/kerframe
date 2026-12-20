@@ -183,7 +183,10 @@ pub struct PreviewRequest {
     pub interactive_scrub: bool,
 }
 
-fn hash_preview_override_single(hasher: &mut blake3::Hasher, preview_override: &PreviewOverride) {
+fn hash_preview_override_placement(
+    hasher: &mut blake3::Hasher,
+    preview_override: &PreviewOverride,
+) {
     for value in [
         preview_override.clip_id.as_str(),
         preview_override.target_track_id.as_str(),
@@ -201,10 +204,6 @@ fn hash_preview_override_single(hasher: &mut blake3::Hasher, preview_override: &
     }
     hasher.update(&preview_override.source_start.to_le_bytes());
     hasher.update(&preview_override.timeline_start.to_le_bytes());
-    hasher.update(&(preview_override.group.len() as u64).to_le_bytes());
-    for placement in &preview_override.group {
-        hash_preview_override_single(hasher, placement);
-    }
 }
 
 fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&PreviewOverride>) {
@@ -213,7 +212,15 @@ fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&
         return;
     };
     hasher.update(&[1]);
-    hash_preview_override_single(hasher, preview_override);
+    let mut placements = preview_override.placements();
+    if let Some(root) = placements.next() {
+        hash_preview_override_placement(hasher, root);
+    }
+    let count = preview_override.placements().skip(1).count();
+    hasher.update(&(count as u64).to_le_bytes());
+    for placement in placements {
+        hash_preview_override_placement(hasher, placement);
+    }
 }
 
 impl PreviewRequest {
@@ -1528,6 +1535,54 @@ mod tests {
         assert_eq!(snapshot.revision(), 1);
         assert!(snapshot.project().timeline.tracks.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn nested_group_override_changes_view_and_frame_hash() {
+        let snapshot = snapshot(project_with_canvas(16, 16));
+        let base = request(&snapshot, 0, PreviewScale::Full);
+        let nested_override = PreviewOverride {
+            video_fade: None,
+            group: vec![PreviewOverride {
+                video_fade: None,
+                group: vec![PreviewOverride {
+                    video_fade: None,
+                    group: Vec::new(),
+                    trim: None,
+                    clip_id: ClipId::from("nested"),
+                    source_start: 0,
+                    target_track_id: TrackId::from("t3"),
+                    timeline_start: 100_000,
+                }],
+                trim: None,
+                clip_id: ClipId::from("sibling"),
+                source_start: 0,
+                target_track_id: TrackId::from("t2"),
+                timeline_start: 100_000,
+            }],
+            trim: None,
+            clip_id: ClipId::from("root"),
+            source_start: 0,
+            target_track_id: TrackId::from("t1"),
+            timeline_start: 100_000,
+        };
+        let mut nested = base.clone();
+        nested.preview_override = Some(nested_override.clone());
+        let mut changed = base.clone();
+        changed.preview_override = Some(PreviewOverride {
+            group: vec![PreviewOverride {
+                group: vec![PreviewOverride {
+                    timeline_start: 200_000,
+                    ..nested_override.group[0].group[0].clone()
+                }],
+                ..nested_override.group[0].clone()
+            }],
+            ..nested_override
+        });
+        assert_ne!(base.view_key(), nested.view_key());
+        assert_ne!(base.root_node_hash(), nested.root_node_hash());
+        assert_ne!(nested.view_key(), changed.view_key());
+        assert_ne!(nested.root_node_hash(), changed.root_node_hash());
     }
 
     #[test]

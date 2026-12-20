@@ -30,18 +30,9 @@ pub(super) struct ClipAttributes {
 }
 
 impl ClipAttributes {
-    pub fn from_clip(clip: &kerframe_core::Clip, track_kind: TrackKind, project: &Project) -> Self {
+    pub fn from_clip(clip: &kerframe_core::Clip, track_kind: TrackKind) -> Self {
         let source_has_visual = track_kind != TrackKind::Audio;
-        let source_has_audio = match track_kind {
-            TrackKind::Audio => true,
-            TrackKind::Video | TrackKind::OverlayText => match clip.asset_id() {
-                Some(asset_id) => project.assets.get(asset_id).is_some_and(|asset| {
-                    asset.metadata.has_audio_stream(clip.audio.stream_index)
-                        || !asset.metadata.audio_streams.is_empty()
-                }),
-                None => clip.is_compound(),
-            },
-        };
+        let source_has_audio = track_kind == TrackKind::Audio;
         Self {
             transform: clip.transform.clone(),
             crop: clip.crop,
@@ -69,7 +60,6 @@ fn replace_f32(
     property: AnimatedProperty,
     target: &Animated<f32>,
     source: &Animated<f32>,
-    target_duration: TimeUs,
     static_change: impl FnOnce(f32) -> PropertyChange,
 ) {
     if target == source {
@@ -89,26 +79,16 @@ fn replace_f32(
             change: static_change(*value),
         }),
         Animated::Keyframed(keyframes) => {
-            let kept: Vec<_> = keyframes
-                .iter()
-                .filter(|keyframe| keyframe.time_us <= target_duration)
-                .collect();
-            if kept.is_empty() {
-                commands.push(EditCommand::SetProperty {
-                    change: static_change(source.sample(0)),
+            for keyframe in keyframes {
+                commands.push(EditCommand::AddKeyframe {
+                    clip_id: clip_id.clone(),
+                    property: property.clone(),
+                    keyframe: Keyframe::new(
+                        keyframe.time_us,
+                        AnimatedValue::Float(keyframe.value),
+                        keyframe.interpolation,
+                    ),
                 });
-            } else {
-                for keyframe in kept {
-                    commands.push(EditCommand::AddKeyframe {
-                        clip_id: clip_id.clone(),
-                        property: property.clone(),
-                        keyframe: Keyframe::new(
-                            keyframe.time_us,
-                            AnimatedValue::Float(keyframe.value),
-                            keyframe.interpolation,
-                        ),
-                    });
-                }
             }
         }
     }
@@ -120,7 +100,6 @@ fn replace_vec2(
     property: AnimatedProperty,
     target: &Animated<kerframe_core::Vec2>,
     source: &Animated<kerframe_core::Vec2>,
-    target_duration: TimeUs,
     static_change: impl FnOnce(kerframe_core::Vec2) -> PropertyChange,
 ) {
     if target == source {
@@ -140,26 +119,16 @@ fn replace_vec2(
             change: static_change(*value),
         }),
         Animated::Keyframed(keyframes) => {
-            let kept: Vec<_> = keyframes
-                .iter()
-                .filter(|keyframe| keyframe.time_us <= target_duration)
-                .collect();
-            if kept.is_empty() {
-                commands.push(EditCommand::SetProperty {
-                    change: static_change(source.sample(0)),
+            for keyframe in keyframes {
+                commands.push(EditCommand::AddKeyframe {
+                    clip_id: clip_id.clone(),
+                    property: property.clone(),
+                    keyframe: Keyframe::new(
+                        keyframe.time_us,
+                        AnimatedValue::Vec2(keyframe.value),
+                        keyframe.interpolation,
+                    ),
                 });
-            } else {
-                for keyframe in kept {
-                    commands.push(EditCommand::AddKeyframe {
-                        clip_id: clip_id.clone(),
-                        property: property.clone(),
-                        keyframe: Keyframe::new(
-                            keyframe.time_us,
-                            AnimatedValue::Vec2(keyframe.value),
-                            keyframe.interpolation,
-                        ),
-                    });
-                }
             }
         }
     }
@@ -184,14 +153,14 @@ pub(super) fn paste_attribute_commands(
     let mut commands = Vec::new();
     let target_has_visual = attributes.source_has_visual && target_track_kind != TrackKind::Audio;
     if target_has_visual {
+        let transform = attributes.transform.trimmed_end(target.duration);
         let property = AnimatedProperty::TransformPosition;
         replace_vec2(
             &mut commands,
             clip_id,
             property,
             &target.transform.position,
-            &attributes.transform.position,
-            target.duration,
+            &transform.position,
             |value| PropertyChange::TransformPosition {
                 clip_id: clip_id.clone(),
                 value,
@@ -202,8 +171,7 @@ pub(super) fn paste_attribute_commands(
             clip_id,
             AnimatedProperty::TransformScale,
             &target.transform.scale,
-            &attributes.transform.scale,
-            target.duration,
+            &transform.scale,
             |value| PropertyChange::TransformScale {
                 clip_id: clip_id.clone(),
                 value,
@@ -214,8 +182,7 @@ pub(super) fn paste_attribute_commands(
             clip_id,
             AnimatedProperty::TransformRotation,
             &target.transform.rotation,
-            &attributes.transform.rotation,
-            target.duration,
+            &transform.rotation,
             |value| PropertyChange::TransformRotation {
                 clip_id: clip_id.clone(),
                 value,
@@ -226,26 +193,25 @@ pub(super) fn paste_attribute_commands(
             clip_id,
             AnimatedProperty::Opacity,
             &target.transform.opacity,
-            &attributes.transform.opacity,
-            target.duration,
+            &transform.opacity,
             |value| PropertyChange::Opacity {
                 clip_id: clip_id.clone(),
                 value,
             },
         );
-        if target.transform.anchor != attributes.transform.anchor {
+        if target.transform.anchor != transform.anchor {
             commands.push(EditCommand::SetProperty {
                 change: PropertyChange::TransformAnchor {
                     clip_id: clip_id.clone(),
-                    value: attributes.transform.anchor,
+                    value: transform.anchor,
                 },
             });
         }
-        if target.transform.blend_mode != attributes.transform.blend_mode {
+        if target.transform.blend_mode != transform.blend_mode {
             commands.push(EditCommand::SetProperty {
                 change: PropertyChange::BlendMode {
                     clip_id: clip_id.clone(),
-                    value: attributes.transform.blend_mode,
+                    value: transform.blend_mode,
                 },
             });
         }
@@ -257,6 +223,7 @@ pub(super) fn paste_attribute_commands(
                 },
             });
         }
+        let layer_params = attributes.layer_params.trimmed_end(target.duration);
         replace_f32(
             &mut commands,
             clip_id,
@@ -264,8 +231,7 @@ pub(super) fn paste_attribute_commands(
                 param: LayerParam::CornerRadius,
             },
             &target.layer_params.corner_radius,
-            &attributes.layer_params.corner_radius,
-            target.duration,
+            &layer_params.corner_radius,
             |value| PropertyChange::LayerParam {
                 clip_id: clip_id.clone(),
                 param: LayerParam::CornerRadius,
@@ -279,19 +245,18 @@ pub(super) fn paste_attribute_commands(
                 param: LayerParam::BorderWidth,
             },
             &target.layer_params.border_width,
-            &attributes.layer_params.border_width,
-            target.duration,
+            &layer_params.border_width,
             |value| PropertyChange::LayerParam {
                 clip_id: clip_id.clone(),
                 param: LayerParam::BorderWidth,
                 value,
             },
         );
-        if target.layer_params.border_color != attributes.layer_params.border_color {
+        if target.layer_params.border_color != layer_params.border_color {
             commands.push(EditCommand::SetProperty {
                 change: PropertyChange::LayerBorderColor {
                     clip_id: clip_id.clone(),
-                    value: attributes.layer_params.border_color,
+                    value: layer_params.border_color,
                 },
             });
         }
@@ -313,16 +278,21 @@ pub(super) fn paste_attribute_commands(
                 },
             });
         }
-        if !effects_equivalent(&target.effects, &attributes.effects) {
+        let trimmed_effects: Vec<Effect> = attributes
+            .effects
+            .iter()
+            .map(|effect| effect.trimmed_to_duration(target.duration))
+            .collect();
+        if !effects_equivalent(&target.effects, &trimmed_effects) {
             for effect in &target.effects {
                 commands.push(EditCommand::RemoveEffect {
                     clip_id: clip_id.clone(),
                     effect_id: effect.id.clone(),
                 });
             }
-            for (index, effect) in attributes.effects.iter().enumerate() {
+            for (index, effect) in trimmed_effects.iter().enumerate() {
                 let base = format!("{}__{}__{}", clip_id.as_str(), effect.id.as_str(), index);
-                let mut pasted = effect.trimmed_to_duration(target.duration);
+                let mut pasted = effect.clone();
                 pasted.id = engine.fresh_effect_id(&base);
                 commands.push(EditCommand::AddEffect {
                     clip_id: clip_id.clone(),
@@ -352,13 +322,14 @@ pub(super) fn paste_attribute_commands(
     if !target_has_audio {
         return commands;
     }
+    let audio_volume =
+        kerframe_core::trim_audio_volume_end(&attributes.audio_volume, target.duration);
     replace_f32(
         &mut commands,
         clip_id,
         AnimatedProperty::AudioVolume,
         &target.audio.volume,
-        &attributes.audio_volume,
-        target.duration,
+        &audio_volume,
         |value| PropertyChange::AudioVolume {
             clip_id: clip_id.clone(),
             value,

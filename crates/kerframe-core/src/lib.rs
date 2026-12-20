@@ -64,7 +64,9 @@ pub mod persistence;
 pub mod settings;
 pub mod time;
 
-pub use animation::{split_animated, trim_animated_end, trim_animated_start};
+pub use animation::{
+    split_animated, trim_animated_end, trim_animated_start, trim_audio_volume_end,
+};
 pub use arc_swap::ArcSwapOption;
 pub use audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking, audio_dsp_levels};
 pub use command::{

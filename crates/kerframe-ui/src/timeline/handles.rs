@@ -82,6 +82,72 @@ fn fade_edge(kind: FadeKind) -> TrimEdge {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FadeEnvelope {
+    clip_start_x: f32,
+    clip_end_x: f32,
+    clip_width: f32,
+    fade_in_us: TimeUs,
+    fade_out_us: TimeUs,
+    in_x: f32,
+    out_x: f32,
+}
+
+fn fade_envelope(
+    view: &TimelineViewport,
+    clip: &Clip,
+    track_kind: TrackKind,
+    active: Option<(FadeKind, TimeUs)>,
+) -> FadeEnvelope {
+    let audio = track_kind == TrackKind::Audio;
+    let mut fade_in_us = if audio {
+        clip.audio.fade_in_us
+    } else {
+        clip.video_fade_in_us
+    };
+    let mut fade_out_us = if audio {
+        clip.audio.fade_out_us
+    } else {
+        clip.video_fade_out_us
+    };
+    if let Some((kind, value)) = active {
+        match kind {
+            FadeKind::VideoIn | FadeKind::AudioIn => fade_in_us = value,
+            FadeKind::VideoOut | FadeKind::AudioOut => fade_out_us = value,
+        }
+    }
+    let duration = clip.duration.max(0);
+    let fade_in_us = fade_in_us.clamp(0, duration);
+    let fade_out_us = fade_out_us.clamp(0, duration);
+    // Unclamped projection keeps handles of partially scrolled-out clips outside the
+    // viewport instead of collapsing them onto the viewport edge.
+    let span = view.span_us().max(1) as f64;
+    let project_x = |time_us: TimeUs| {
+        ((time_us as f64 - view.start_us as f64) / span * f64::from(view.width)) as f32
+    };
+    let clip_start_x = project_x(clip.timeline_start);
+    let clip_end_x = project_x(clip.timeline_end());
+    let clip_width = (clip_end_x - clip_start_x).max(0.0);
+    let fraction = |fade_us: TimeUs| {
+        if duration > 0 {
+            (fade_us as f64 / duration as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    };
+    let in_span = clip_width * fraction(fade_in_us);
+    let out_span = clip_width * fraction(fade_out_us);
+    FadeEnvelope {
+        clip_start_x,
+        clip_end_x,
+        clip_width,
+        fade_in_us,
+        fade_out_us,
+        in_x: clip_start_x + in_span,
+        out_x: clip_end_x - out_span,
+    }
+}
+
 impl TimelineProgram<'_> {
     pub(super) fn handle_at(&self, bounds: Rectangle, p: Point) -> Option<Handle> {
         let view = self.viewport_for_bounds(bounds);
@@ -113,31 +179,43 @@ impl TimelineProgram<'_> {
             return None;
         }
         let (clip_top, clip_bottom) = g.clip_vertical_range(i);
-        let clip_width = (b - a).max(0.0);
         let clip_height = (clip_bottom - clip_top).max(0.0);
-        let fade_size = (9. * g.scale).min(clip_width * 0.2);
+        let envelope = fade_envelope(&view, c, t.kind, None);
+        let fade_size = (9. * g.scale).min(envelope.clip_width * 0.2);
         let fade_height = (9. * g.scale).min(clip_height * 0.4);
         let fade_top = clip_top + 1. * g.scale;
-        if fade_size > 0.0
-            && p.y >= fade_top
-            && p.y <= fade_top + fade_height
-            && ((p.x - a).abs() <= fade_size || (p.x - b).abs() <= fade_size)
-        {
-            let audio = t.kind == TrackKind::Audio;
-            return Some(Handle::Fade(
-                c.id.clone(),
-                if (p.x - a).abs() <= fade_size {
-                    if audio {
-                        FadeKind::AudioIn
-                    } else {
-                        FadeKind::VideoIn
-                    }
-                } else if audio {
-                    FadeKind::AudioOut
+        if fade_size > 0.0 && p.y >= fade_top && p.y <= fade_top + fade_height {
+            let in_visible = envelope.in_x >= 0.0 && envelope.in_x <= view.width;
+            let out_visible = envelope.out_x >= 0.0 && envelope.out_x <= view.width;
+            let d_in = (p.x - envelope.in_x).abs();
+            let d_out = (p.x - envelope.out_x).abs();
+            let in_hit = in_visible && d_in <= fade_size;
+            let out_hit = out_visible && d_out <= fade_size;
+            let selected = if in_hit && out_hit {
+                if (envelope.in_x - envelope.out_x).abs() <= f32::EPSILON {
+                    Some(p.x <= envelope.in_x)
                 } else {
-                    FadeKind::VideoOut
-                },
-            ));
+                    Some(d_in <= d_out)
+                }
+            } else if in_hit {
+                Some(true)
+            } else if out_hit {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(is_in) = selected {
+                let audio = t.kind == TrackKind::Audio;
+                return Some(Handle::Fade(
+                    c.id.clone(),
+                    match (is_in, audio) {
+                        (true, true) => FadeKind::AudioIn,
+                        (true, false) => FadeKind::VideoIn,
+                        (false, true) => FadeKind::AudioOut,
+                        (false, false) => FadeKind::VideoOut,
+                    },
+                ));
+            }
         }
         let edge = r.min((b - a) * 0.25);
         if p.x - a <= edge || b - p.x <= edge {
@@ -286,12 +364,30 @@ impl TimelineProgram<'_> {
                     let delta = pointer_time.saturating_sub(origin_time);
                     project.find_clip(id).and_then(|(track, _, c)| {
                         let max_duration = c.duration.max(0);
+                        let clip_start_x = v.time_to_x(c.timeline_start);
+                        let clip_end_x = v.time_to_x(c.timeline_end());
+                        // Pointer coordinates cross a bounds-relative round trip; a sub-pixel
+                        // tolerance keeps reaching the clip boundary exact even with a grab
+                        // offset inside the handle hit box.
+                        const BOUNDARY_EPSILON_PX: f32 = 0.5;
                         let duration = match kind {
                             FadeKind::VideoIn | FadeKind::AudioIn => {
-                                origin_value.saturating_add(delta)
+                                if p.x <= clip_start_x + BOUNDARY_EPSILON_PX
+                                    || pointer_time <= c.timeline_start
+                                {
+                                    0
+                                } else {
+                                    origin_value.saturating_add(delta)
+                                }
                             }
                             FadeKind::VideoOut | FadeKind::AudioOut => {
-                                origin_value.saturating_sub(delta)
+                                if p.x >= clip_end_x - BOUNDARY_EPSILON_PX
+                                    || pointer_time >= c.timeline_end()
+                                {
+                                    0
+                                } else {
+                                    origin_value.saturating_sub(delta)
+                                }
                             }
                         }
                         .clamp(0, max_duration);
@@ -369,57 +465,33 @@ impl TimelineProgram<'_> {
                 if b < 0.0 || a > frame.width() {
                     continue;
                 }
-                let clip_width = (b - a).max(0.0);
-                let size = (5. * scale).min(clip_width * 0.15);
-                // Draw the linear fade envelope of the existing (or actively previewed) fades.
-                let active_fade = state.handle.as_ref().and_then(|drag| match &drag.handle {
-                    Handle::Fade(id, kind) if id == &clip.id => drag.fade_value_us,
+                let active = state.handle.as_ref().and_then(|drag| match &drag.handle {
+                    Handle::Fade(id, kind) if id == &clip.id => {
+                        drag.fade_value_us.map(|value| (*kind, value))
+                    }
                     _ => None,
                 });
-                let (mut fade_in, mut fade_out) = match &state.handle {
-                    Some(drag) if matches!(&drag.handle, Handle::Fade(id, _) if id == &clip.id) => {
-                        match &drag.handle {
-                            Handle::Fade(_, FadeKind::VideoIn | FadeKind::AudioIn) => (
-                                active_fade.unwrap_or(clip.video_fade_in_us.min(clip.duration)),
-                                if track.kind == TrackKind::Audio {
-                                    clip.audio.fade_out_us
-                                } else {
-                                    clip.video_fade_out_us
-                                },
-                            ),
-                            Handle::Fade(_, FadeKind::VideoOut | FadeKind::AudioOut) => (
-                                if track.kind == TrackKind::Audio {
-                                    clip.audio.fade_in_us
-                                } else {
-                                    clip.video_fade_in_us
-                                },
-                                active_fade.unwrap_or(clip.video_fade_out_us.min(clip.duration)),
-                            ),
-                            _ => (0, 0),
-                        }
-                    }
-                    _ => {
-                        if track.kind == TrackKind::Audio {
-                            (clip.audio.fade_in_us, clip.audio.fade_out_us)
-                        } else {
-                            (clip.video_fade_in_us, clip.video_fade_out_us)
-                        }
-                    }
-                };
-                fade_in = fade_in.clamp(0, clip.duration);
-                fade_out = fade_out.clamp(0, clip.duration);
+                let envelope = fade_envelope(v, clip, track.kind, active);
+                let clip_width = envelope.clip_width;
+                let size = (5. * scale).min(clip_width * 0.15);
+                let fade_in = envelope.fade_in_us;
+                let fade_out = envelope.fade_out_us;
+                let clip_start_x = envelope.clip_start_x.clamp(0.0, frame.width());
+                let clip_end_x = envelope.clip_end_x.clamp(0.0, frame.width());
+                let in_x = envelope.in_x.clamp(0.0, frame.width());
+                let out_x = envelope.out_x.clamp(0.0, frame.width());
                 if fade_in > 0 && clip_width > 0.0 {
-                    let span = clip_width * (fade_in as f32 / clip.duration.max(1) as f32);
-                    let span = span.min(clip_width);
                     let path = canvas::Path::new(|builder| {
-                        builder.move_to(Point::new(a, clip_bottom));
-                        builder.line_to(Point::new(a + span, top));
-                        builder.line_to(Point::new(a, top));
+                        builder.move_to(Point::new(clip_start_x, clip_bottom));
+                        builder.line_to(Point::new(in_x, top));
+                        builder.line_to(Point::new(clip_start_x, top));
                         builder.close();
                     });
                     frame.fill(&path, fade_color.scale_alpha(0.16));
-                    let line =
-                        canvas::Path::line(Point::new(a, clip_bottom), Point::new(a + span, top));
+                    let line = canvas::Path::line(
+                        Point::new(clip_start_x, clip_bottom),
+                        Point::new(in_x, top),
+                    );
                     frame.stroke(
                         &line,
                         canvas::Stroke::default()
@@ -428,17 +500,17 @@ impl TimelineProgram<'_> {
                     );
                 }
                 if fade_out > 0 && clip_width > 0.0 {
-                    let span = clip_width * (fade_out as f32 / clip.duration.max(1) as f32);
-                    let span = span.min(clip_width);
                     let path = canvas::Path::new(|builder| {
-                        builder.move_to(Point::new(b - span, top));
-                        builder.line_to(Point::new(b, clip_bottom));
-                        builder.line_to(Point::new(b, top));
+                        builder.move_to(Point::new(out_x, top));
+                        builder.line_to(Point::new(clip_end_x, clip_bottom));
+                        builder.line_to(Point::new(clip_end_x, top));
                         builder.close();
                     });
                     frame.fill(&path, fade_color.scale_alpha(0.16));
-                    let line =
-                        canvas::Path::line(Point::new(b - span, top), Point::new(b, clip_bottom));
+                    let line = canvas::Path::line(
+                        Point::new(out_x, top),
+                        Point::new(clip_end_x, clip_bottom),
+                    );
                     frame.stroke(
                         &line,
                         canvas::Stroke::default()
@@ -456,11 +528,14 @@ impl TimelineProgram<'_> {
                 } else {
                     n.selection_ring.to_iced().scale_alpha(0.55)
                 };
-                if a >= 0.0 && size > 0.0 {
-                    frame.fill_rectangle(Point::new(a, top), Size::new(size, size), color);
-                }
-                if b <= frame.width() && size > 0.0 {
-                    frame.fill_rectangle(Point::new(b - size, top), Size::new(size, size), color);
+                if size > 0.0 {
+                    for handle_x in [envelope.in_x, envelope.out_x] {
+                        if handle_x >= 0.0 && handle_x <= frame.width() {
+                            let x =
+                                (handle_x - size * 0.5).clamp(0.0, (frame.width() - size).max(0.0));
+                            frame.fill_rectangle(Point::new(x, top), Size::new(size, size), color);
+                        }
+                    }
                 }
             }
         }
@@ -648,7 +723,8 @@ impl TimelineProgram<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::volume_db_label;
+    use super::{FadeKind, TimelineViewport, fade_envelope, volume_db_label};
+    use kerframe_core::{Clip, ClipId, TextClipData, TrackKind};
 
     #[test]
     fn volume_tooltip_rounds_signed_zero_to_zero_db() {
@@ -657,5 +733,64 @@ mod tests {
         assert_eq!(volume_db_label(2.0), "+6.0 dB");
         assert_eq!(volume_db_label(0.5), "-6.0 dB");
         assert_eq!(volume_db_label(0.0), "-\u{221e} dB");
+    }
+
+    #[test]
+    fn fade_envelope_geometry_tracks_zoom_active_values_clamps_and_audio_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut clip = Clip::new_text(
+            ClipId::from("clip"),
+            TextClipData::plain("title"),
+            1_000_000,
+            2_000_000,
+        );
+        clip.video_fade_in_us = 500_000;
+        clip.video_fade_out_us = 400_000;
+        clip.audio.fade_in_us = 300_000;
+        clip.audio.fade_out_us = 250_000;
+
+        let view = TimelineViewport::new(0, 10_000_000, 1_000.0)?;
+        let video = fade_envelope(&view, &clip, TrackKind::OverlayText, None);
+        assert!((video.in_x - view.time_to_x(1_500_000)).abs() < 1e-4);
+        assert!((video.out_x - view.time_to_x(2_600_000)).abs() < 1e-4);
+        let active = fade_envelope(
+            &view,
+            &clip,
+            TrackKind::OverlayText,
+            Some((FadeKind::VideoIn, 1_000_000)),
+        );
+        assert_eq!(active.fade_in_us, 1_000_000);
+        assert_eq!(active.fade_out_us, 400_000);
+        assert!((active.in_x - view.time_to_x(2_000_000)).abs() < 1e-4);
+        assert!((active.out_x - video.out_x).abs() < 1e-4);
+        let clamped = fade_envelope(
+            &view,
+            &clip,
+            TrackKind::OverlayText,
+            Some((FadeKind::VideoOut, 5_000_000)),
+        );
+        assert_eq!(clamped.fade_out_us, clip.duration);
+        assert!((clamped.out_x - clamped.clip_start_x).abs() < 1e-4);
+
+        // Audio handles use AudioParams fades, including active audio drags.
+        let audio = fade_envelope(&view, &clip, TrackKind::Audio, None);
+        assert!((audio.in_x - view.time_to_x(1_300_000)).abs() < 1e-4);
+        assert!((audio.out_x - view.time_to_x(2_750_000)).abs() < 1e-4);
+        let audio_active = fade_envelope(
+            &view,
+            &clip,
+            TrackKind::Audio,
+            Some((FadeKind::AudioOut, 0)),
+        );
+        assert!((audio_active.out_x - audio.clip_end_x).abs() < 1e-4);
+        assert!((audio_active.in_x - audio.in_x).abs() < 1e-4);
+
+        // Zoom/scroll changes the x mapping without changing the envelope timestamps.
+        let zoomed = TimelineViewport::new(1_200_000, 3_000_000, 800.0)?;
+        let zoomed_video = fade_envelope(&zoomed, &clip, TrackKind::OverlayText, None);
+        assert!((zoomed_video.in_x - zoomed.time_to_x(1_500_000)).abs() < 1e-4);
+        assert!((zoomed_video.out_x - zoomed.time_to_x(2_600_000)).abs() < 1e-4);
+        assert_ne!(zoomed_video.in_x, video.in_x);
+        Ok(())
     }
 }

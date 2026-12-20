@@ -171,3 +171,8 @@ pub fn split_animated<T: Animatable>(
         trim_animated_start(animated, cut_us),
     )
 }
+
+/// Trims an audio-volume animation to `new_duration_us` using the clip volume clamp `[0; 16]`.
+pub fn trim_audio_volume_end(volume: &Animated<f32>, new_duration_us: TimeUs) -> Animated<f32> {
+    trim_animated_end_with(volume, new_duration_us, |value| value.clamp(0.0, 16.0))
+}

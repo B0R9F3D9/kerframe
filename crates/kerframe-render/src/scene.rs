@@ -136,9 +136,17 @@ impl PreviewOverride {
         clip.enabled && (visible(source, self.source_start) || visible(target, self.timeline_start))
     }
 
-    /// Returns the primary placement followed by every group placement.
+    /// Returns the primary placement followed by every group placement in depth-first order.
+    ///
+    /// Group nesting is flattened once here so scene preparation, preview cache hashing and
+    /// `affects_preview` all observe the same placement list.
     pub fn placements(&self) -> impl Iterator<Item = &PreviewOverride> {
-        std::iter::once(self).chain(self.group.iter())
+        let mut stack = vec![self];
+        std::iter::from_fn(move || {
+            let next = stack.pop()?;
+            stack.extend(next.group.iter().rev());
+            Some(next)
+        })
     }
 
     /// During playback the worker can reach either interval before the next UI event.
@@ -1346,5 +1354,74 @@ mod tests {
         );
         assert_eq!(clip.video_fade_in_us, 0);
         assert_eq!(clip.video_fade_out_us, 0);
+    }
+
+    #[test]
+    fn preview_override_flattens_nested_groups_for_scene_visibility_and_siblings() {
+        let mut project = Project::new(kerframe_core::CanvasSettings::default());
+        for (track_id, clip_id) in [("t1", "p"), ("t2", "s"), ("t3", "n")] {
+            let mut track = Track::new(TrackId::from(track_id), TrackKind::OverlayText, track_id);
+            track.push_clip(Clip::new_text(
+                ClipId::from(clip_id),
+                kerframe_core::TextClipData::plain(clip_id),
+                0,
+                1_000_000,
+            ));
+            project.push_track(track);
+        }
+        let placement = |clip_id: &str, track_id: &str, start: TimeUs, group| PreviewOverride {
+            video_fade: None,
+            group,
+            trim: None,
+            clip_id: ClipId::from(clip_id),
+            source_start: 0,
+            target_track_id: TrackId::from(track_id),
+            timeline_start: start,
+        };
+        let nested = placement("n", "t3", 5_000_000, Vec::new());
+        let sibling = placement("s", "t2", 5_000_000, vec![nested]);
+        let root = placement("p", "t1", 5_000_000, vec![sibling]);
+        assert_eq!(
+            root.placements()
+                .map(|placement| placement.clip_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p", "s", "n"]
+        );
+        let mut provider = FailingProvider;
+        let scene = prepare_scene_with_override(
+            &project,
+            5_500_000,
+            &mut provider,
+            64,
+            36,
+            4096,
+            Some(&root),
+        );
+        assert_eq!(
+            scene.layers.len(),
+            3,
+            "primary, sibling and nested group placements all render"
+        );
+        assert!(root.affects_preview(&project, Some(5_500_000)));
+
+        // Only the nested placement intersects the paused frame; primary and sibling moved away.
+        let nested = placement("n", "t3", 5_000_000, Vec::new());
+        let sibling = placement("s", "t2", 20_000_000, vec![nested]);
+        let nested_only = placement("p", "t1", 20_000_000, vec![sibling]);
+        assert!(nested_only.affects_preview(&project, Some(5_500_000)));
+        let scene = prepare_scene_with_override(
+            &project,
+            5_500_000,
+            &mut provider,
+            64,
+            36,
+            4096,
+            Some(&nested_only),
+        );
+        assert_eq!(
+            scene.layers.len(),
+            1,
+            "nested placement renders even when primary and sibling are outside the frame"
+        );
     }
 }

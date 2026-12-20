@@ -884,6 +884,16 @@ impl Default for AudioParams {
 }
 
 impl AudioParams {
+    /// Trims the animated clip volume to `new_duration_us` using the `[0; 16]` clamp while
+    /// preserving explicit fades and all other audio settings.
+    #[must_use]
+    pub fn trimmed_end(&self, new_duration_us: TimeUs) -> Self {
+        Self {
+            volume: crate::animation::trim_audio_volume_end(&self.volume, new_duration_us),
+            ..self.clone()
+        }
+    }
+
     fn validate(&self, duration_us: TimeUs) -> Result<(), CoreError> {
         if self.effects.len() > crate::audio_dsp::MAX_AUDIO_EFFECTS {
             return Err(CoreError::validation("too many clip audio effects"));
