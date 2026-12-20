@@ -1032,10 +1032,11 @@ impl MediaEngine {
             let clock = self.next_clock();
             let mut stats = self.stats.get();
             let buffer_pool = &self.buffer_pool;
-            let (hw_name, attempt) = match self.sessions.get_mut(&key) {
+            let (hw_name, fallback_reason, attempt) = match self.sessions.get_mut(&key) {
                 Some(entry) => {
                     entry.last_used = clock;
                     let hw_name = entry.session.hw_name();
+                    let fallback_reason = entry.session.fallback_reason();
                     let result = entry.session.decode_at(
                         source_time_us,
                         &asset.metadata,
@@ -1043,20 +1044,30 @@ impl MediaEngine {
                         buffer_pool,
                         &mut stats,
                     );
-                    (hw_name, result)
+                    (hw_name, fallback_reason, result)
                 }
                 None => (
                     None,
+                    Some("video session unavailable"),
                     Err(MediaError::Decode(
                         "video session is unavailable".to_owned(),
                     )),
                 ),
             };
-            self.stats.set(stats);
             match attempt {
-                Ok(frame) => return Ok((frame, is_primary)),
+                Ok(frame) => {
+                    stats.video_decoder = hw_name.unwrap_or("cpu");
+                    stats.decoder_fallback_reason = if hw_name.is_some() {
+                        None
+                    } else {
+                        fallback_reason
+                    };
+                    self.stats.set(stats);
+                    return Ok((frame, is_primary));
+                }
                 Err(err) => {
                     let Some(hw_name) = hw_name else {
+                        self.stats.set(stats);
                         return Err(err);
                     };
                     tracing::warn!(
@@ -1065,6 +1076,9 @@ impl MediaEngine {
                         error = %err,
                         "hardware video decode failed; trying next hardware candidate before CPU fallback"
                     );
+                    stats.decoder_fallback_reason =
+                        Some("hardware decode failed; software fallback");
+                    self.stats.set(stats);
                     self.sessions.remove(&key);
                     if !excluded.contains(&hw_name) {
                         excluded.push(hw_name);
@@ -1357,6 +1371,7 @@ struct VideoSession {
     base_stream_ts: i64,
     seek_start_ts: i64,
     hw_name: Option<&'static str>,
+    fallback_reason: Option<&'static str>,
     lookahead: Option<(AVFrame, TimeUs)>,
     last_frame: Option<(AVFrame, TimeUs)>,
     cursor_pts_us: Option<TimeUs>,
@@ -1369,6 +1384,10 @@ struct VideoSession {
 impl VideoSession {
     fn hw_name(&self) -> Option<&'static str> {
         self.hw_name
+    }
+
+    fn fallback_reason(&self) -> Option<&'static str> {
+        self.fallback_reason
     }
 
     fn open(
@@ -1465,6 +1484,7 @@ impl VideoSession {
             base_stream_ts: base_ts,
             seek_start_ts,
             hw_name: opened.hw_name,
+            fallback_reason: opened.fallback_reason,
             lookahead: None,
             last_frame: None,
             cursor_pts_us: None,

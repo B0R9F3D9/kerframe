@@ -97,18 +97,28 @@ impl From<BenchEncoderSpeed> for EncoderSpeed {
 #[derive(Debug, Args)]
 pub struct BenchArgs {
     /// Preset resolution to benchmark (1080p, 4k, or both)
-    #[arg(long, value_enum, conflicts_with = "input", default_value_t = BenchResolution::Both)]
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = ["input", "project"],
+        default_value_t = BenchResolution::Both
+    )]
     pub resolution: BenchResolution,
-    #[arg(long, value_enum, default_value_t = Scene::Two, conflicts_with = "input")]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = Scene::Two,
+        conflicts_with_all = ["input", "project"]
+    )]
     pub scene: Scene,
     /// Refresh the full cache, or probe only the named --encoder without writing the cache.
     #[arg(long)]
     pub fresh_probe: bool,
-    /// Number of timed frames rendered per resolution / input mode
+    /// Number of timed frames rendered per resolution / real input mode (ignored with --range)
     #[arg(long, default_value_t = 180)]
     pub frames: u32,
-    /// Warmup frames rendered before measurement starts (synthetic mode)
-    #[arg(long, default_value_t = 16, conflicts_with = "input")]
+    /// Warmup frames rendered before measurement starts (all real and synthetic modes)
+    #[arg(long, default_value_t = 16)]
     pub warmup: u32,
     /// Output format to read back in the output stage (and encoder input in input mode)
     #[arg(long, value_enum, default_value_t = BenchFormatArg::Nv12)]
@@ -116,27 +126,39 @@ pub struct BenchArgs {
     /// Emit machine-readable JSON instead of the formatted summary table
     #[arg(long)]
     pub json: bool,
-    /// Run the synthetic sequential benchmark (default when --input is omitted)
-    #[arg(long, conflicts_with = "input")]
+    /// Run the synthetic sequential benchmark (default when --input/--project is omitted)
+    #[arg(long, conflicts_with_all = ["input", "project"])]
     pub synthetic: bool,
     /// Real media file for the pipelined decode → composite → encode benchmark
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "project")]
     pub input: Option<PathBuf>,
+    /// Real `.kerframe.json` project for the pipelined benchmark
+    #[arg(long, value_name = "PROJECT", conflicts_with = "input")]
+    pub project: Option<PathBuf>,
     /// Explicit encoder id (default: hardware-first auto selection, like export)
     #[arg(long, value_name = "ID")]
     pub encoder: Option<String>,
     /// Encoder speed profile for hardware split defaults
     #[arg(long, value_enum, default_value_t = BenchEncoderSpeed::Fast)]
     pub encoder_speed: BenchEncoderSpeed,
-    /// Run the real input through the export pipeline (implied by --input)
-    #[arg(long, requires = "input")]
+    /// Run the real input/project through the export pipeline (implied by --input/--project)
+    #[arg(long)]
     pub pipelined: bool,
-    /// Disable hardware video decoding in --input mode
-    #[arg(long, requires = "input")]
+    /// Disable hardware video decoding in --input/--project mode
+    #[arg(long)]
     pub no_hardware_decode: bool,
     /// Directory for temporary benchmark output files (default: system temp directory)
     #[arg(long, value_name = "DIR")]
     pub output_dir: Option<PathBuf>,
+    /// Start of the benchmark range in microseconds (real input/project mode)
+    #[arg(long, value_name = "US")]
+    pub in_us: Option<i64>,
+    /// End of the benchmark range in microseconds (real input/project mode)
+    #[arg(long, value_name = "US")]
+    pub out_us: Option<i64>,
+    /// Benchmark range `START:END` in microseconds (real input/project mode)
+    #[arg(long, value_name = "START:END", conflicts_with_all = ["in_us", "out_us"])]
+    pub range: Option<String>,
 }
 
 /// Percentile latencies (milliseconds) for one pipeline stage.
@@ -173,6 +195,9 @@ pub struct ResolutionBenchReport {
     pub upload_copies_per_frame: f64,
     pub readback_copies_per_frame: f64,
     pub pcie_copies_per_frame: f64,
+    pub upload_bytes_per_frame: f64,
+    pub readback_bytes_per_frame: f64,
+    pub pcie_bytes_per_frame: f64,
     pub render_total: StagePercentiles,
     pub render_fps: f64,
     pub pipelined_ceiling_fps: Option<f64>,
@@ -190,23 +215,41 @@ pub struct ResolutionBenchReport {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PipelinedBenchReport {
     pub input: String,
+    pub source_kind: &'static str,
     pub width: u32,
     pub height: u32,
     pub requested_frames: u32,
+    pub warmup_frames: u32,
     pub frames: u64,
     pub fps: f64,
+    pub measured_ms: f64,
     pub encoder: String,
     pub pixel_format: String,
     pub hardware_decode: bool,
+    pub hardware_decode_requested: bool,
+    pub decoder: String,
+    pub decoder_fallback_reason: Option<String>,
+    pub range_us: Option<[i64; 2]>,
+    pub timing_source: &'static str,
     pub total_ms: f64,
     pub decode_ms: f64,
     pub composite_ms: f64,
     pub encode_ms: f64,
     pub finalize_ms: f64,
+    pub decode: StagePercentiles,
+    pub composite: StagePercentiles,
+    pub gpu_composite: StagePercentiles,
+    pub gpu_output: StagePercentiles,
+    pub gpu_wait: StagePercentiles,
+    pub readback: StagePercentiles,
+    pub encode: StagePercentiles,
     pub frame_interval: StagePercentiles,
     pub upload_copies_per_frame: f64,
     pub readback_copies_per_frame: f64,
     pub pcie_copies_per_frame: f64,
+    pub upload_bytes_per_frame: f64,
+    pub readback_bytes_per_frame: f64,
+    pub pcie_bytes_per_frame: f64,
     pub seeks: u64,
     pub decoded_frames: u64,
     pub cache_hits: u64,
@@ -242,16 +285,44 @@ pub fn run_bench(args: &BenchArgs) -> Result<()> {
             .with_context(|| format!("failed to create output directory {}", dir.display()))?;
     }
     let format: BenchOutputFormat = args.format.into();
+    let requested_range = resolve_range_args(args.range.as_deref(), args.in_us, args.out_us)?;
+    let real_mode = args.input.is_some() || args.project.is_some();
+    if !real_mode {
+        if args.pipelined {
+            anyhow::bail!("--pipelined requires --input or --project");
+        }
+        if args.no_hardware_decode {
+            anyhow::bail!("--no-hardware-decode requires --input or --project");
+        }
+        if requested_range.is_some() {
+            anyhow::bail!("--range/--in-us/--out-us require --input or --project");
+        }
+    }
     let report = if let Some(input) = &args.input {
         execute_pipelined_bench(
-            input,
+            RealBenchSource::Input(input),
             args.frames,
+            args.warmup,
             format,
             args.encoder.as_deref(),
             args.encoder_speed.into(),
             args.no_hardware_decode,
             args.output_dir.as_deref(),
             args.fresh_probe,
+            requested_range,
+        )?
+    } else if let Some(project) = &args.project {
+        execute_pipelined_bench(
+            RealBenchSource::Project(project),
+            args.frames,
+            args.warmup,
+            format,
+            args.encoder.as_deref(),
+            args.encoder_speed.into(),
+            args.no_hardware_decode,
+            args.output_dir.as_deref(),
+            args.fresh_probe,
+            requested_range,
         )?
     } else {
         execute_bench_with_encoder(
@@ -266,7 +337,8 @@ pub fn run_bench(args: &BenchArgs) -> Result<()> {
             args.fresh_probe,
         )?
     };
-    if report.pipelined.as_ref().is_some_and(|p| p.frames < 60) || args.frames < 60 {
+    if report.pipelined.as_ref().is_some_and(|p| p.frames < 60) || (!real_mode && args.frames < 60)
+    {
         eprintln!("WARNING: fewer than 60 frames; startup and flush may dominate");
     }
     if args.json {
@@ -277,6 +349,40 @@ pub fn run_bench(args: &BenchArgs) -> Result<()> {
     }
     print!("{}", format_bench_report(&report));
     Ok(())
+}
+
+fn resolve_range_args(
+    range: Option<&str>,
+    in_us: Option<i64>,
+    out_us: Option<i64>,
+) -> Result<Option<(i64, i64)>> {
+    if let Some(range) = range {
+        let (start, end) = range
+            .split_once(':')
+            .or_else(|| range.split_once(".."))
+            .context("--range expects START:END microseconds")?;
+        let start = start
+            .trim()
+            .parse::<i64>()
+            .context("invalid --range start")?;
+        let end = end.trim().parse::<i64>().context("invalid --range end")?;
+        anyhow::ensure!(
+            start >= 0 && end > start,
+            "--range requires 0 <= START < END"
+        );
+        return Ok(Some((start, end)));
+    }
+    match (in_us, out_us) {
+        (Some(start), Some(end)) => {
+            anyhow::ensure!(
+                start >= 0 && end > start,
+                "--in-us/--out-us require 0 <= IN < OUT"
+            );
+            Ok(Some((start, end)))
+        }
+        (None, None) => Ok(None),
+        _ => anyhow::bail!("--in-us and --out-us must be provided together"),
+    }
 }
 
 /// Runs the synthetic benchmark with an optional explicit encoder and speed profile.
@@ -379,7 +485,7 @@ fn execute_bench_on_gpu(
                 ""
             },
             if scene == Scene::Fx {
-                " Raster ignores grade and blur."
+                " fx is a 5-layer raster blend/transform stress scene with rounded borders; the raster path does not render ColorGrade/DualKawaseBlur yet."
             } else {
                 ""
             }
@@ -689,6 +795,8 @@ fn benchmark_single_resolution(
     let mut frame_bytes = 0_usize;
     let mut upload_copies_total = 0_u64;
     let mut readback_copies_total = 0_u64;
+    let mut upload_bytes_total = 0_u64;
+    let mut readback_bytes_total = 0_u64;
     let mut timing_source = "cpu-wall";
     let mut paths = kerframe_render::FramePaths::default();
 
@@ -722,6 +830,8 @@ fn benchmark_single_resolution(
                 upload_copies_total.saturating_add(u64::from(measured.upload_copies));
             readback_copies_total =
                 readback_copies_total.saturating_add(u64::from(measured.readback_copies));
+            upload_bytes_total = upload_bytes_total.saturating_add(measured.upload_bytes);
+            readback_bytes_total = readback_bytes_total.saturating_add(measured.readback_bytes);
             let d = duration_ms(measured.decode);
             let u = duration_ms(measured.upload);
             let c = duration_ms(measured.composite);
@@ -765,6 +875,8 @@ fn benchmark_single_resolution(
         }
         upload_copies_total = 0;
         readback_copies_total = 0;
+        upload_bytes_total = 0;
+        readback_bytes_total = 0;
     };
     drop((project, provider));
     compositor.clear_layer_cache();
@@ -838,6 +950,8 @@ fn benchmark_single_resolution(
     let frame_count = f64::from(frames);
     let upload_copies_per_frame = upload_copies_total as f64 / frame_count;
     let readback_copies_per_frame = readback_copies_total as f64 / frame_count;
+    let upload_bytes_per_frame = upload_bytes_total as f64 / frame_count;
+    let readback_bytes_per_frame = readback_bytes_total as f64 / frame_count;
     Ok(ResolutionBenchReport {
         label: label.to_owned(),
         width,
@@ -861,6 +975,9 @@ fn benchmark_single_resolution(
         upload_copies_per_frame,
         readback_copies_per_frame,
         pcie_copies_per_frame: upload_copies_per_frame + readback_copies_per_frame,
+        upload_bytes_per_frame,
+        readback_bytes_per_frame,
+        pcie_bytes_per_frame: upload_bytes_per_frame + readback_bytes_per_frame,
         render_total: compute_percentiles(&compose_total_ms),
         render_fps,
         pipelined_ceiling_fps: encode_choice.as_ref().map(|_| render_fps.min(encode_fps)),
@@ -879,47 +996,140 @@ fn benchmark_single_resolution(
     })
 }
 
+enum RealBenchSource<'a> {
+    Input(&'a Path),
+    Project(&'a Path),
+}
+
 fn execute_pipelined_bench(
-    input: &Path,
+    source: RealBenchSource<'_>,
     frames: u32,
+    warmup: u32,
     format: BenchOutputFormat,
     explicit_encoder: Option<&str>,
     encoder_speed: EncoderSpeed,
     no_hardware_decode: bool,
     output_dir: Option<&Path>,
     fresh: bool,
+    requested_range: Option<(i64, i64)>,
 ) -> Result<BenchReport> {
     let _ = export_pixel_format(format)?;
-    let executable = std::env::current_exe().context("failed to resolve benchmark executable")?;
-    let probe = probe_file_isolated(&executable, input, Duration::from_secs(8))
-        .with_context(|| format!("failed to probe input {}", input.display()))?;
-    anyhow::ensure!(
-        probe.kind == AssetKind::Video,
-        "--input requires a video asset, got {:?}",
-        probe.kind
-    );
-    let (mut width, mut height) = (probe.metadata.width, probe.metadata.height);
-    if probe.metadata.rotation_deg.rem_euclid(180) == 90 {
-        std::mem::swap(&mut width, &mut height);
-    }
-    anyhow::ensure!(
-        width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2),
-        "input video dimensions {width}x{height} must be positive and even"
-    );
-    let fps = probe.metadata.fps.unwrap_or(Rational::new(30, 1));
-    anyhow::ensure!(fps.is_valid(), "input video has invalid fps");
     let requested_frames = frames.max(1);
-    let requested_frame_count = i64::from(requested_frames);
-    let mut clip_duration_us = fps.frame_to_us_round(requested_frame_count).max(1);
-    while fps.frames_ceil(clip_duration_us) > requested_frame_count && clip_duration_us > 1 {
-        clip_duration_us -= 1;
-    }
-    if probe.metadata.duration_us > 0 {
-        clip_duration_us = clip_duration_us.min(probe.metadata.duration_us);
-    }
-    anyhow::ensure!(clip_duration_us > 0, "input video has zero duration");
+    let warmup_frames = warmup;
+    let (source_label, source_kind, width, height, fps, project, project_dir, initial_range) =
+        match source {
+            RealBenchSource::Input(input) => {
+                let executable =
+                    std::env::current_exe().context("failed to resolve benchmark executable")?;
+                let probe = probe_file_isolated(&executable, input, Duration::from_secs(8))
+                    .with_context(|| format!("failed to probe input {}", input.display()))?;
+                anyhow::ensure!(
+                    probe.kind == AssetKind::Video,
+                    "--input requires a video asset, got {:?}",
+                    probe.kind
+                );
+                let (mut width, mut height) = (probe.metadata.width, probe.metadata.height);
+                if probe.metadata.rotation_deg.rem_euclid(180) == 90 {
+                    std::mem::swap(&mut width, &mut height);
+                }
+                anyhow::ensure!(
+                    width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2),
+                    "input video dimensions {width}x{height} must be positive and even"
+                );
+                let fps = probe.metadata.fps.unwrap_or(Rational::new(30, 1));
+                anyhow::ensure!(fps.is_valid(), "input video has invalid fps");
+                let project_dir = input
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                let source_duration = probe.metadata.duration_us;
+                let (clip_duration_us, range) = if let Some((start, end)) = requested_range {
+                    anyhow::ensure!(start >= 0 && end > start, "invalid benchmark range");
+                    if source_duration > 0 {
+                        anyhow::ensure!(
+                            end <= source_duration,
+                            "--out-us {end} exceeds input duration {source_duration}"
+                        );
+                    }
+                    let duration = if source_duration > 0 {
+                        source_duration.max(end)
+                    } else {
+                        end
+                    };
+                    (duration.max(1), (start, end))
+                } else {
+                    let target_total = i64::from(warmup_frames.saturating_add(requested_frames));
+                    let mut clip_duration = fps.frame_to_us_round(target_total).max(1);
+                    while fps.frames_ceil(clip_duration) > target_total && clip_duration > 1 {
+                        clip_duration -= 1;
+                    }
+                    if source_duration > 0 {
+                        clip_duration = clip_duration.min(source_duration);
+                    }
+                    anyhow::ensure!(clip_duration > 0, "input video has zero duration");
+                    (clip_duration, (0, clip_duration))
+                };
+                let asset =
+                    asset_from_probe(AssetId::from("bench-input"), input, &project_dir, &probe);
+                let asset_id = asset.id.clone();
+                let mut project = Project::new(CanvasSettings {
+                    width,
+                    height,
+                    fps,
+                    sample_rate: 48_000,
+                    color_space: ColorSpace::Bt709,
+                });
+                project.assets.insert(asset_id.clone(), Arc::new(asset));
+                let clip = Arc::new(Clip::new_media(
+                    ClipId::from("bench-clip"),
+                    asset_id,
+                    0,
+                    0,
+                    clip_duration_us,
+                ));
+                let mut track = Track::new(TrackId::from("bench-video"), TrackKind::Video, "Video");
+                track.clips.push(clip);
+                project.timeline.tracks = vec![Arc::new(track)];
+                (
+                    input.display().to_string(),
+                    "input",
+                    width,
+                    height,
+                    fps,
+                    project,
+                    project_dir,
+                    Some(range),
+                )
+            }
+            RealBenchSource::Project(project_path) => {
+                let project =
+                    kerframe_core::load_project_file(project_path).with_context(|| {
+                        format!("failed to load project {}", project_path.display())
+                    })?;
+                let project_dir = project_path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                let width = project.canvas.width;
+                let height = project.canvas.height;
+                let fps = project.canvas.fps;
+                (
+                    project_path.display().to_string(),
+                    "project",
+                    width,
+                    height,
+                    fps,
+                    project,
+                    project_dir,
+                    requested_range,
+                )
+            }
+        };
 
-    let gpu = RenderDevice::new_headless().context("failed to initialize headless wgpu device")?;
+    let gpu =
+        RenderDevice::new_benchmark().context("failed to initialize benchmark wgpu device")?;
     let compositor = Compositor::new(&gpu.device).context("failed to initialize compositor")?;
     let detected = detect_encoder_candidates(&gpu, explicit_encoder, fresh);
     let encode_choice = select_bench_encoder(
@@ -930,33 +1140,7 @@ fn execute_pipelined_bench(
         format,
         encoder_speed,
     )
-    .with_context(|| format!("failed to select encoder for input {width}x{height}"))?;
-
-    let mut project = Project::new(CanvasSettings {
-        width,
-        height,
-        fps,
-        sample_rate: 48_000,
-        color_space: ColorSpace::Bt709,
-    });
-    let project_dir = input
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let asset = asset_from_probe(AssetId::from("bench-input"), input, &project_dir, &probe);
-    let asset_id = asset.id.clone();
-    project.assets.insert(asset_id.clone(), Arc::new(asset));
-    let clip = Arc::new(Clip::new_media(
-        ClipId::from("bench-clip"),
-        asset_id,
-        0,
-        0,
-        clip_duration_us,
-    ));
-    let mut track = Track::new(TrackId::from("bench-video"), TrackKind::Video, "Video");
-    track.clips.push(clip);
-    project.timeline.tracks = vec![Arc::new(track)];
+    .with_context(|| format!("failed to select encoder for {source_label} {width}x{height}"))?;
 
     let temp_dir = std::env::temp_dir();
     let base_dir = output_dir.unwrap_or(temp_dir.as_path());
@@ -964,7 +1148,7 @@ fn execute_pipelined_bench(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
     let output_path = base_dir.join(format!(
-        "kerframe-bench-input-{}-{width}x{height}-{stamp}.mp4",
+        "kerframe-bench-{source_kind}-{}-{width}x{height}-{stamp}.mp4",
         std::process::id()
     ));
     let _guard = BenchOutputGuard(output_path.clone());
@@ -972,27 +1156,42 @@ fn execute_pipelined_bench(
         .to_str()
         .context("benchmark output path must be valid UTF-8")?
         .to_owned();
+    let mut config = bench_config(&detected, &encode_choice, width, height, fps, output_string)?;
+    config.range = initial_range;
+    if source_kind == "project" && initial_range.is_none() {
+        let base_plan = plan_export(&project, &config)?;
+        let target_total = i64::from(warmup_frames.saturating_add(requested_frames));
+        if base_plan.total_frames > u64::try_from(target_total).unwrap_or(u64::MAX) {
+            let start = base_plan.start_us;
+            let mut end = start
+                .saturating_add(fps.frame_to_us_round(target_total))
+                .max(start.saturating_add(1));
+            while fps.frames_ceil(end.saturating_sub(start)) > target_total && end > start + 1 {
+                end -= 1;
+            }
+            config.range = Some((start, end));
+        }
+    }
+    let plan = plan_export(&project, &config)?;
+    let total_planned = plan.total_frames;
+    anyhow::ensure!(
+        u64::from(warmup_frames) < total_planned,
+        "warmup ({warmup_frames} frames) leaves no measured frames (planned {total_planned})"
+    );
+    let requested_measured = total_planned - u64::from(warmup_frames);
+    let range_us = [
+        plan.start_us,
+        plan.start_us.saturating_add(plan.duration_us),
+    ];
+    let video_spec = native_video_spec(&plan, &config)?;
+    let output_pixel_format = video_spec.pixel_format.as_str().to_owned();
 
-    let hardware_decode = !no_hardware_decode;
-    let config = bench_config(&detected, &encode_choice, width, height, fps, output_string)?;
-    let spec = native_video_spec(&plan_export(&project, &config)?, &config)?;
-    let mut engine = MediaEngine::new()
-        .with_project_dir(project_dir.clone())
-        .with_hardware_decode(hardware_decode);
-    compositor.benchmark_frame_stages(
-        &gpu.device,
-        &gpu.queue,
-        &project,
-        0,
-        &mut engine,
-        width,
-        height,
-        bench_format(spec.pixel_format),
-        false,
-        Vec::new(),
-    )?;
-    drop(engine);
-    compositor.clear_layer_cache();
+    let hardware_decode_requested = !no_hardware_decode;
+    let options = ExportOptions {
+        collect_frame_samples: true,
+        gpu_timestamps: true,
+        ..ExportOptions::default()
+    };
     let report = export_video_prefetched(
         &gpu,
         &compositor,
@@ -1001,61 +1200,169 @@ fn execute_pipelined_bench(
         move || {
             MediaEngine::new()
                 .with_project_dir(project_dir)
-                .with_hardware_decode(hardware_decode)
+                .with_hardware_decode(hardware_decode_requested)
         },
         None,
-        &ExportOptions::default(),
+        &options,
         &mut |_status| {},
     )
     .context("pipelined benchmark export failed")?;
+
     let (cache, decode) = report.source_stats.unwrap_or_default();
-    let timings = report.timings;
-    let rendered = report.frames_rendered;
-    let frame_intervals_ms: Vec<f64> = report
-        .frame_intervals
-        .iter()
-        .map(|interval| duration_ms(*interval))
-        .collect();
-    let rendered_f64 = rendered as f64;
-    let upload_copies_per_frame = if rendered > 0 {
-        timings.upload_copies as f64 / rendered_f64
+    let total_rendered = report.frames_rendered;
+    let skip =
+        usize::try_from((warmup_frames as u64).min(total_rendered.saturating_sub(1))).unwrap_or(0);
+    let measured_frames = total_rendered.saturating_sub(skip as u64);
+    anyhow::ensure!(measured_frames > 0, "benchmark produced no measured frames");
+    let intervals = report.frame_intervals.get(skip..).unwrap_or(&[]);
+    let intervals_ms: Vec<f64> = intervals.iter().map(|d| duration_ms(*d)).collect();
+    let measured_ms: f64 = intervals_ms.iter().sum();
+    let fps = if measured_ms > 0.0 {
+        measured_frames as f64 * 1000.0 / measured_ms
     } else {
-        0.0
+        f64::from(report.average_fps())
     };
-    let readback_copies_per_frame = if rendered > 0 {
-        timings.readback_copies as f64 / rendered_f64
-    } else {
-        0.0
+    let samples = report.frame_samples.get(skip..).unwrap_or(&[]);
+    let stage_stats = |f: fn(&kerframe_render::export::ExportFrameSample) -> Duration| {
+        let values: Vec<f64> = samples.iter().map(|s| duration_ms(f(s))).collect();
+        compute_percentiles(&values)
     };
-    let encode_ms = if rendered > 0 {
-        duration_ms(timings.encode_total) / rendered_f64
+    let optional_stats =
+        |f: fn(&kerframe_render::export::ExportFrameSample) -> Option<Duration>| {
+            let values: Vec<f64> = samples
+                .iter()
+                .filter_map(|s| f(s).map(duration_ms))
+                .collect();
+            compute_percentiles(&values)
+        };
+    let timing_source = if !samples.is_empty()
+        && samples
+            .iter()
+            .all(|s| s.gpu_composite.is_some() && s.gpu_output.is_some())
+    {
+        "gpu-timestamps"
     } else {
-        0.0
+        "cpu-wall"
+    };
+    let decode_stats = if samples.is_empty() {
+        single_value_percentiles(duration_ms(report.timings.decode_average()))
+    } else {
+        stage_stats(|s| s.decode)
+    };
+    let composite_stats = if samples.is_empty() {
+        single_value_percentiles(duration_ms(report.timings.composite_average()))
+    } else {
+        stage_stats(|s| s.composite)
+    };
+    let encode_stats = if samples.is_empty() {
+        single_value_percentiles(duration_ms(report.timings.encode_average()))
+    } else {
+        stage_stats(|s| s.encode)
+    };
+    let readback_stats = stage_stats(|s| s.readback);
+    let gpu_wait_stats = stage_stats(|s| s.gpu_wait);
+    let gpu_composite_stats = optional_stats(|s| s.gpu_composite);
+    let gpu_output_stats = optional_stats(|s| s.gpu_output);
+    let sample_count = samples.len() as f64;
+    let upload_copies_per_frame = if sample_count > 0.0 {
+        samples
+            .iter()
+            .map(|s| u64::from(s.upload_copies))
+            .sum::<u64>() as f64
+            / sample_count
+    } else {
+        report.timings.upload_copies as f64 / total_rendered.max(1) as f64
+    };
+    let readback_copies_per_frame = if sample_count > 0.0 {
+        samples
+            .iter()
+            .map(|s| u64::from(s.readback_copies))
+            .sum::<u64>() as f64
+            / sample_count
+    } else {
+        report.timings.readback_copies as f64 / total_rendered.max(1) as f64
+    };
+    let upload_bytes_per_frame = if sample_count > 0.0 {
+        samples.iter().map(|s| s.upload_bytes).sum::<u64>() as f64 / sample_count
+    } else {
+        report.timings.upload_bytes as f64 / total_rendered.max(1) as f64
+    };
+    let readback_bytes_per_frame = if sample_count > 0.0 {
+        samples.iter().map(|s| s.readback_bytes).sum::<u64>() as f64 / sample_count
+    } else {
+        report.timings.readback_bytes as f64 / total_rendered.max(1) as f64
+    };
+    let decoder = if decode.video_decoder.is_empty() {
+        "none".to_owned()
+    } else {
+        decode.video_decoder.to_owned()
+    };
+    let hardware_decode = !matches!(decoder.as_str(), "cpu" | "none");
+    let bottleneck = if samples.is_empty() {
+        format!("{:?}", report.timings.bottleneck())
+    } else {
+        let sum_duration = |f: fn(&kerframe_render::export::ExportFrameSample) -> Duration| {
+            samples
+                .iter()
+                .map(f)
+                .fold(Duration::ZERO, Duration::saturating_add)
+        };
+        let measured_timings = kerframe_render::export::ExportTimings {
+            frames: measured_frames,
+            decode_total: sum_duration(|s| s.decode),
+            composite_total: sum_duration(|s| s.composite),
+            encode_total: sum_duration(|s| s.encode),
+            finalize_total: report.timings.finalize_total,
+            audio_total: Duration::ZERO,
+            upload_copies: samples.iter().map(|s| u64::from(s.upload_copies)).sum(),
+            readback_copies: samples.iter().map(|s| u64::from(s.readback_copies)).sum(),
+            upload_bytes: samples.iter().map(|s| s.upload_bytes).sum(),
+            readback_bytes: samples.iter().map(|s| s.readback_bytes).sum(),
+        };
+        format!("{:?}", measured_timings.bottleneck())
     };
     let pipelined = PipelinedBenchReport {
-        input: input.display().to_string(),
+        input: source_label,
+        source_kind,
         width: report.width,
         height: report.height,
-        requested_frames,
-        frames: rendered,
-        fps: f64::from(report.average_fps()),
+        requested_frames: u32::try_from(requested_measured).unwrap_or(u32::MAX),
+        warmup_frames,
+        frames: measured_frames,
+        fps,
+        measured_ms,
         encoder: report.encoder.clone(),
-        pixel_format: spec.pixel_format.as_str().to_owned(),
+        pixel_format: output_pixel_format,
         hardware_decode,
-        total_ms: report.elapsed.as_secs_f64() * 1000.0,
-        decode_ms: duration_ms(timings.decode_average()),
-        composite_ms: duration_ms(timings.composite_average()),
-        encode_ms,
-        finalize_ms: duration_ms(timings.finalize_total),
-        frame_interval: compute_percentiles(&frame_intervals_ms),
+        hardware_decode_requested: !no_hardware_decode,
+        decoder,
+        decoder_fallback_reason: decode.decoder_fallback_reason.map(str::to_owned),
+        range_us: Some(range_us),
+        timing_source,
+        total_ms: duration_ms(report.elapsed),
+        decode_ms: decode_stats.mean_ms,
+        composite_ms: composite_stats.mean_ms,
+        encode_ms: encode_stats.mean_ms,
+        finalize_ms: duration_ms(report.timings.finalize_total),
+        decode: decode_stats,
+        composite: composite_stats,
+        gpu_composite: gpu_composite_stats,
+        gpu_output: gpu_output_stats,
+        gpu_wait: gpu_wait_stats,
+        readback: readback_stats,
+        encode: encode_stats,
+        frame_interval: compute_percentiles(&intervals_ms),
         upload_copies_per_frame,
         readback_copies_per_frame,
         pcie_copies_per_frame: upload_copies_per_frame + readback_copies_per_frame,
+        upload_bytes_per_frame,
+        readback_bytes_per_frame,
+        pcie_bytes_per_frame: upload_bytes_per_frame + readback_bytes_per_frame,
         seeks: decode.seeks,
         decoded_frames: decode.frames_decoded,
         cache_hits: cache.hits,
         cache_misses: cache.misses,
-        bottleneck: format!("{:?}", timings.bottleneck()),
+        bottleneck,
     };
 
     Ok(BenchReport {
@@ -1067,11 +1374,20 @@ fn execute_pipelined_bench(
         adapter: gpu.info.name.clone(),
         backend: format!("{:?}", gpu.info.backend),
         format: pipelined.pixel_format.clone(),
-        mode: "input-pipelined".to_owned(),
-        note: "real-file export pipeline: decode worker → GPU composite/readback → native encoder/mux overlapped; encode_ms is per-frame submission latency, finalize_ms and wall-clock FPS include encoder finalize/flush".to_owned(),
+        mode: format!("{source_kind}-pipelined"),
+        note: "real export pipeline: decode worker → GPU composite/readback → native encoder/mux overlapped; warmup frames are rendered inside the pipeline and excluded from measured FPS/percentiles; finalize is included in total wall-clock".to_owned(),
         results: Vec::new(),
         pipelined: Some(pipelined),
     })
+}
+
+fn single_value_percentiles(ms: f64) -> StagePercentiles {
+    StagePercentiles {
+        p50_ms: ms,
+        p95_ms: ms,
+        p99_ms: ms,
+        mean_ms: ms,
+    }
 }
 
 fn export_pixel_format(format: BenchOutputFormat) -> Result<ExportPixelFormat> {
@@ -1292,35 +1608,67 @@ fn format_bench_report(report: &BenchReport) -> String {
             "  pcie copies/frame   {:.2} (upload {:.2}, readback {:.2})",
             r.pcie_copies_per_frame, r.upload_copies_per_frame, r.readback_copies_per_frame
         );
-    }
-    if let Some(p) = &report.pipelined {
         let _ = writeln!(
             out,
-            "\n[input {} | {}x{} | {}/{} frames (rendered/requested) | {:.1} FPS | encoder {} | {} | hw-decode {} | total {:.1}ms]",
+            "  pcie bytes/frame    {:.1} MiB (upload {:.1} MiB, readback {:.1} MiB)",
+            r.pcie_bytes_per_frame / (1024.0 * 1024.0),
+            r.upload_bytes_per_frame / (1024.0 * 1024.0),
+            r.readback_bytes_per_frame / (1024.0 * 1024.0)
+        );
+    }
+    if let Some(p) = &report.pipelined {
+        let range = p.range_us.map_or_else(
+            || "full".to_owned(),
+            |[start, end]| format!("{start}..{end} us"),
+        );
+        let fallback = p.decoder_fallback_reason.as_deref().unwrap_or("none");
+        let _ = writeln!(
+            out,
+            "\n[{} {} | {}x{} | warmup {} + {}/{} measured/requested frames | {:.1} FPS | measured {:.1}ms | total {:.1}ms | encoder {} | {} | decoder {} (hw={}, requested_hw={}, fallback={}) | range {} | timing {}]",
+            p.source_kind,
             p.input,
             p.width,
             p.height,
+            p.warmup_frames,
             p.frames,
             p.requested_frames,
             p.fps,
+            p.measured_ms,
+            p.total_ms,
             p.encoder,
             p.pixel_format,
+            p.decoder,
             p.hardware_decode,
-            p.total_ms
+            p.hardware_decode_requested,
+            fallback,
+            range,
+            p.timing_source
         );
         let _ = writeln!(
             out,
-            "  stages avg: decode={:.3}ms  composite={:.3}ms  encode-sub={:.3}ms  finalize={:.3}ms  bottleneck={}",
-            p.decode_ms, p.composite_ms, p.encode_ms, p.finalize_ms, p.bottleneck
+            "  finalize={:.3}ms  bottleneck={}  pcie bytes/frame={:.1} MiB (upload {:.1} MiB, readback {:.1} MiB)",
+            p.finalize_ms,
+            p.bottleneck,
+            p.pcie_bytes_per_frame / (1024.0 * 1024.0),
+            p.upload_bytes_per_frame / (1024.0 * 1024.0),
+            p.readback_bytes_per_frame / (1024.0 * 1024.0)
         );
-        let _ = writeln!(
-            out,
-            "  frame interval ms: p50={:.3}  p95={:.3}  p99={:.3}  mean={:.3}",
-            p.frame_interval.p50_ms,
-            p.frame_interval.p95_ms,
-            p.frame_interval.p99_ms,
-            p.frame_interval.mean_ms
-        );
+        for (name, stats) in [
+            ("decode", p.decode),
+            ("composite", p.composite),
+            ("gpu-composite", p.gpu_composite),
+            ("gpu-output", p.gpu_output),
+            ("gpu-wait", p.gpu_wait),
+            ("readback", p.readback),
+            ("encode-sub", p.encode),
+            ("frame-int", p.frame_interval),
+        ] {
+            let _ = writeln!(
+                out,
+                "  {name:<13} p50={:>7.3}ms  p95={:>7.3}ms  p99={:>7.3}ms  mean={:>7.3}ms",
+                stats.p50_ms, stats.p95_ms, stats.p99_ms, stats.mean_ms
+            );
+        }
         let _ = writeln!(
             out,
             "  pcie copies/frame: {:.2} (upload {:.2}, readback {:.2})",
@@ -1357,7 +1705,7 @@ impl FrameProvider for SyntheticBenchProvider {
                 &self.bg_template
                     [motion_phase(index.abs_diff(self.phase_origin), self.bg_template.len())]
             }
-            "fg" => &self.fg_template,
+            id if id.starts_with("fg") => &self.fg_template,
             _ => return Err(MediaError::AssetOffline(request.asset.id.clone())),
         };
         // Update PTS per requested timestamp so the VRAM cache exercises realistic per-frame churn.
@@ -1417,6 +1765,24 @@ fn build_synthetic_scene(
     )));
     project.assets.insert(bg_asset.id.clone(), bg_asset);
     project.assets.insert(fg_asset.id.clone(), fg_asset);
+    if scene == Scene::Fx {
+        for id in ["fg-multiply", "fg-screen", "fg-add"] {
+            let metadata = AssetMetadata {
+                width: fg_w,
+                height: fg_h,
+                duration_us,
+                ..AssetMetadata::default()
+            };
+            let asset = Arc::new(online_asset(Asset::new(
+                AssetId::from(id),
+                AssetKind::Video,
+                format!("synthetic_{id}.rgba"),
+                "",
+                metadata,
+            )));
+            project.assets.insert(asset.id.clone(), asset);
+        }
+    }
 
     let bg_clip = Arc::new(Clip::new_media(
         ClipId::from("bg-clip"),
@@ -1445,25 +1811,81 @@ fn build_synthetic_scene(
     bg_track.clips.push(bg_clip);
     let mut fg_track = Track::new(TrackId::from("t-fg"), TrackKind::Video, "FG");
     fg_track.clips.push(Arc::new(fg_clip));
-    if scene == Scene::Fx {
-        use kerframe_core::{Effect, EffectId, EffectKind};
-        let mut grade = EffectKind::color_grade();
-        if let EffectKind::ColorGrade { exposure, .. } = &mut grade {
-            *exposure = Animated::Static(0.5);
-        }
-        Arc::make_mut(&mut bg_track.clips[0]).effects =
-            vec![Effect::new(EffectId::from("grade"), grade)];
-        Arc::make_mut(&mut fg_track.clips[0]).effects = vec![Effect::new(
-            EffectId::from("blur"),
-            EffectKind::DualKawaseBlur {
-                radius: Animated::Static(8.),
-            },
-        )];
-    }
-    project.timeline.tracks = vec![Arc::new(bg_track)];
+    let mut tracks = vec![Arc::new(bg_track)];
     if scene != Scene::One {
-        project.timeline.tracks.push(Arc::new(fg_track));
+        tracks.push(Arc::new(fg_track));
     }
+    if scene == Scene::Fx {
+        let overlays = [
+            (
+                "fg-multiply",
+                "t-fx-multiply",
+                Vec2::new(-0.28, -0.18),
+                0.55,
+                -18.0,
+                0.85,
+                BlendMode::Multiply,
+                0.28,
+                0.04,
+            ),
+            (
+                "fg-screen",
+                "t-fx-screen",
+                Vec2::new(0.30, -0.22),
+                0.45,
+                24.0,
+                0.75,
+                BlendMode::Screen,
+                0.22,
+                0.03,
+            ),
+            (
+                "fg-add",
+                "t-fx-add",
+                Vec2::new(-0.10, 0.28),
+                0.40,
+                -35.0,
+                0.65,
+                BlendMode::Add,
+                0.35,
+                0.05,
+            ),
+        ];
+        for (
+            asset_id,
+            track_id,
+            position,
+            scale,
+            rotation,
+            opacity,
+            blend_mode,
+            corner_radius,
+            border_width,
+        ) in overlays
+        {
+            let mut clip = Clip::new_media(
+                ClipId::from(format!("{track_id}-clip")),
+                AssetId::from(asset_id),
+                0,
+                0,
+                duration_us,
+            );
+            clip.transform = Transform {
+                position: Animated::Static(position),
+                scale: Animated::Static(scale),
+                rotation: Animated::Static(rotation),
+                anchor: Vec2::new(0.5, 0.5),
+                opacity: Animated::Static(opacity),
+                blend_mode,
+            };
+            clip.layer_params.corner_radius = Animated::Static(corner_radius);
+            clip.layer_params.border_width = Animated::Static(border_width);
+            let mut track = Track::new(TrackId::from(track_id), TrackKind::Video, track_id);
+            track.clips.push(Arc::new(clip));
+            tracks.push(Arc::new(track));
+        }
+    }
+    project.timeline.tracks = tracks;
 
     let chroma_w = width.div_ceil(2);
     let chroma_h = height.div_ceil(2);

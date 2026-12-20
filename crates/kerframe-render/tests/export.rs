@@ -727,6 +727,7 @@ fn export_reports_missing_audio_cancel_and_invalid_codec_options() {
         let options = ExportOptions {
             job_id: "job-cancel".to_owned(),
             cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..ExportOptions::default()
         };
         let mut statuses = Vec::new();
         let result = export_video_with_options(

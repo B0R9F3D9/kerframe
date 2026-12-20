@@ -32,6 +32,7 @@ use crate::contract::MediaError;
 pub(crate) struct OpenedDecoder {
     pub context: AVCodecContext,
     pub hw_name: Option<&'static str>,
+    pub fallback_reason: Option<&'static str>,
 }
 
 /// Shared hardware device contexts cached per device type for one `MediaEngine`.
@@ -219,12 +220,23 @@ pub(crate) fn open_video_decoder(
     devices: &mut HwDeviceCache,
     excluded: &[&str],
 ) -> Result<OpenedDecoder, MediaError> {
+    let mut fallback_reason = if allow_hw {
+        None
+    } else {
+        Some("hardware decode disabled")
+    };
     if allow_hw {
         for candidate in HW_CANDIDATES {
-            if excluded.contains(&candidate.name)
-                || crate::codec_probe::decoder_was_rejected(candidate.name)
-                || !candidate_runtime_available(candidate.name)
-            {
+            if excluded.contains(&candidate.name) {
+                fallback_reason.get_or_insert("hardware decoder previously failed");
+                continue;
+            }
+            if crate::codec_probe::decoder_was_rejected(candidate.name) {
+                fallback_reason.get_or_insert("hardware decoder rejected by probe");
+                continue;
+            }
+            if !candidate_runtime_available(candidate.name) {
+                fallback_reason.get_or_insert("hardware decoder runtime unavailable");
                 continue;
             }
             // SAFETY: `device_name` is a valid static NUL-terminated C string.
@@ -235,6 +247,7 @@ pub(crate) fn open_video_decoder(
                     candidate = candidate.name,
                     "hardware device type is unavailable in this FFmpeg build; trying next candidate"
                 );
+                fallback_reason.get_or_insert("hardware device type unavailable");
                 continue;
             }
             if !codec_supports_candidate(codec, candidate, device_type) {
@@ -243,6 +256,7 @@ pub(crate) fn open_video_decoder(
                     codec = %codec.name().to_string_lossy(),
                     "codec has no matching hardware configuration; skipping candidate"
                 );
+                fallback_reason.get_or_insert("codec has no matching hardware configuration");
                 continue;
             }
             let device = match devices.device_for(device_type) {
@@ -253,6 +267,7 @@ pub(crate) fn open_video_decoder(
                         error = %err,
                         "hardware device creation failed; falling back to next candidate / CPU"
                     );
+                    fallback_reason.get_or_insert("hardware device creation failed");
                     continue;
                 }
             };
@@ -264,6 +279,7 @@ pub(crate) fn open_video_decoder(
                     return Ok(OpenedDecoder {
                         context,
                         hw_name: Some(candidate.name),
+                        fallback_reason: None,
                     });
                 }
                 Err(err) => {
@@ -272,6 +288,7 @@ pub(crate) fn open_video_decoder(
                         error = %err,
                         "hardware decoder open failed; falling back to next candidate / CPU"
                     );
+                    fallback_reason.get_or_insert("hardware decoder open failed");
                 }
             }
         }
@@ -283,6 +300,7 @@ pub(crate) fn open_video_decoder(
     Ok(OpenedDecoder {
         context,
         hw_name: None,
+        fallback_reason: fallback_reason.or(Some("no hardware decoder candidate available")),
     })
 }
 

@@ -760,6 +760,8 @@ fn bench_command_pipelined_input_reports_pipeline_metrics() -> TestResult {
                 "--pipelined",
                 "--frames",
                 "5",
+                "--warmup",
+                "0",
                 "--format",
                 "yuv420p",
                 "--json",
@@ -775,15 +777,115 @@ fn bench_command_pipelined_input_reports_pipeline_metrics() -> TestResult {
     if parsed["format"] != pipelined["pixel_format"]
         || pipelined["frames"].as_u64() != Some(5)
         || pipelined["requested_frames"].as_u64() != Some(5)
+        || pipelined["warmup_frames"].as_u64() != Some(0)
         || pipelined["fps"].as_f64().unwrap_or(0.0) <= 0.0
         || pipelined["encoder"].as_str() != Some(encoder.as_str())
         || pipelined["pcie_copies_per_frame"].as_f64().unwrap_or(0.0) <= 0.0
+        || pipelined["pcie_bytes_per_frame"].as_f64().unwrap_or(0.0) <= 0.0
+        || pipelined["decoder"].as_str().unwrap_or("").is_empty()
+        || pipelined["decode"]["p50_ms"].as_f64().unwrap_or(0.0) <= 0.0
+        || pipelined["composite"]["p50_ms"].as_f64().unwrap_or(0.0) <= 0.0
         || pipelined["frame_interval"]["p50_ms"]
             .as_f64()
             .unwrap_or(0.0)
             <= 0.0
     {
         return Err(format!("unexpected bench input payload: {parsed}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn bench_command_project_mode_honors_range_and_warmup() -> TestResult {
+    require_tool("ffmpeg")?;
+    let dir = TempDir::new("bench-project")?;
+    let diag_dir = dir.path().join("diag");
+    let input_path = dir.path().join("input.mkv");
+    let input_string = input_path.to_string_lossy().into_owned();
+    run_checked(
+        ffmpeg_command().args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=30:duration=0.5",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "2",
+            "-pix_fmt",
+            "yuvj420p",
+            &input_string,
+        ]),
+        "ffmpeg bench project fixture",
+    )?;
+    let probe = probe_file(&input_path)?;
+    let asset = asset_from_probe(
+        AssetId::from("bench-asset"),
+        &input_path,
+        dir.path(),
+        &probe,
+    );
+    let mut project = Project::new(CanvasSettings {
+        width: 160,
+        height: 90,
+        fps: Rational::new(30, 1),
+        sample_rate: 48_000,
+        color_space: ColorSpace::Bt709,
+    });
+    project.assets.insert(asset.id.clone(), Arc::new(asset));
+    let mut track = Track::new(TrackId::from("bench-track"), TrackKind::Video, "Video");
+    track.clips.push(Arc::new(Clip::new_media(
+        ClipId::from("bench-clip"),
+        AssetId::from("bench-asset"),
+        0,
+        0,
+        500_000,
+    )));
+    project.timeline.tracks = vec![Arc::new(track)];
+    let project_path = dir.path().join("bench.kerframe.json");
+    save_project_atomic(&project, &project_path)?;
+    let encoder = kerframe_media::detect_software_encoders()
+        .into_iter()
+        .find(|e| e.available && matches!(e.id.as_str(), "libopenh264" | "libx264"))
+        .ok_or("missing H.264 software encoder")?
+        .id;
+    let stdout = run_checked(
+        Command::new(env!("CARGO_BIN_EXE_kerframe"))
+            .args([
+                "bench",
+                "--project",
+                project_path.to_string_lossy().as_ref(),
+                "--encoder",
+                &encoder,
+                "--pipelined",
+                "--range",
+                "0:500000",
+                "--warmup",
+                "2",
+                "--format",
+                "yuv420p",
+                "--json",
+            ])
+            .env("KERFRAME_DIAGNOSTICS_DIR", &diag_dir),
+        "kerframe bench --project",
+    )?;
+    let parsed: serde_json::Value = serde_json::from_str(&stdout)?;
+    if parsed["mode"].as_str() != Some("project-pipelined") {
+        return Err(format!("unexpected bench project mode: {parsed}").into());
+    }
+    let pipelined = &parsed["pipelined"];
+    if pipelined["source_kind"].as_str() != Some("project")
+        || pipelined["warmup_frames"].as_u64() != Some(2)
+        || pipelined["frames"].as_u64() != Some(13)
+        || pipelined["requested_frames"].as_u64() != Some(13)
+        || pipelined["range_us"][0].as_i64() != Some(0)
+        || pipelined["range_us"][1].as_i64() != Some(500_000)
+        || pipelined["pcie_bytes_per_frame"].as_f64().unwrap_or(0.0) <= 0.0
+    {
+        return Err(format!("unexpected bench project payload: {parsed}").into());
     }
     Ok(())
 }

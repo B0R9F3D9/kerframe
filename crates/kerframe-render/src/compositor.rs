@@ -88,10 +88,10 @@
 //! ```
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
-use kerframe_core::{BlendMode, Project, TimeUs};
+use kerframe_core::{BlendMode, PixelFormat, Project, TimeUs};
 use kerframe_media::{FrameProvider, VideoFrame};
 
 use crate::convert::{LayerFrameCache, encode_input_convert, frame_alpha_is_opaque};
@@ -127,6 +127,20 @@ pub struct FrameTimings {
     pub upload_copies: u32,
     /// Device-to-host output readbacks performed for this frame.
     pub readback_copies: u32,
+    /// Host-to-device bytes uploaded for layer textures in this frame.
+    pub upload_bytes: u64,
+    /// Device-to-host dense bytes read back for this frame.
+    pub readback_bytes: u64,
+    /// GPU-only scene composite pass duration when timestamp queries are enabled.
+    pub gpu_composite: Option<Duration>,
+    /// GPU-only output pass duration when timestamp queries are enabled.
+    pub gpu_output: Option<Duration>,
+    /// Host copy time from the mapped staging buffer.
+    pub readback: Duration,
+    /// Wait through staging map completion, excluding the host copy.
+    pub gpu_wait: Duration,
+    /// Wall-clock or GPU-timestamp timing source.
+    pub timing_source: &'static str,
 }
 
 /// Output format selected for [`Compositor::benchmark_frame_stages`].
@@ -186,6 +200,10 @@ pub struct BenchFrameTimings {
     pub upload_copies: u32,
     /// Device-to-host output readbacks performed for this frame.
     pub readback_copies: u32,
+    /// Host-to-device bytes uploaded for layer textures in this frame.
+    pub upload_bytes: u64,
+    /// Device-to-host dense bytes read back for this frame.
+    pub readback_bytes: u64,
     /// Dense bytes read back for the frame (in the requested bench format).
     pub data: Vec<u8>,
     /// Stage clock.
@@ -216,6 +234,16 @@ pub(crate) struct PendingFrame {
     height: u32,
     format: OutputFormat,
     timings: FrameTimings,
+    gpu_timer: Option<PendingGpuTimer>,
+}
+
+struct PendingGpuTimer {
+    _queries: wgpu::QuerySet,
+    _resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    submission: wgpu::SubmissionIndex,
+    period: f32,
 }
 
 /// Reusable full-frame work texture, recreated when `(width, height)` changes; its stable view
@@ -727,7 +755,7 @@ impl Compositor {
                     label: Some("kerframe-bench-scene"),
                 });
             let queries = timer.as_ref().map(|(q, ..)| q);
-            let (work_view, _work_generation, upload_copies) = self.encode_scene(
+            let (work_view, _work_generation, upload_copies, upload_bytes) = self.encode_scene(
                 device,
                 queue,
                 &layers,
@@ -772,7 +800,7 @@ impl Compositor {
                 out_encoder.resolve_query_set(q, 0..4, resolve, 0);
                 out_encoder.copy_buffer_to_buffer(resolve, 0, read, 0, 32);
                 let submission = queue.submit([out_encoder.finish()]);
-                let (tx, rx) = std::sync::mpsc::channel();
+                let (tx, rx) = mpsc::channel();
                 read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
                     let _ = tx.send(r);
                 });
@@ -850,6 +878,8 @@ impl Compositor {
                 byte_len,
                 upload_copies,
                 readback_copies: 1,
+                upload_bytes,
+                readback_bytes: byte_len as u64,
                 data,
             })
         })
@@ -872,8 +902,25 @@ impl Compositor {
         height: u32,
         format: OutputFormat,
     ) -> Result<PendingFrame, RenderError> {
+        self.submit_output_timed_export(
+            device, queue, project, time_us, provider, width, height, format, false,
+        )
+    }
+
+    pub(crate) fn submit_output_timed_export(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+        format: OutputFormat,
+        gpu_timing: bool,
+    ) -> Result<PendingFrame, RenderError> {
         self.submit_output_timed_with_override(
-            device, queue, project, time_us, provider, width, height, format, None,
+            device, queue, project, time_us, provider, width, height, format, None, gpu_timing,
         )
     }
 
@@ -888,21 +935,31 @@ impl Compositor {
         height: u32,
         format: OutputFormat,
         preview_override: Option<&PreviewOverride>,
+        gpu_timing: bool,
     ) -> Result<PendingFrame, RenderError> {
-        self.submit_scene_timed(device, queue, project, width, height, format, |limit| {
-            prepare_scene_with_override(
-                project,
-                time_us,
-                provider,
-                width,
-                height,
-                limit,
-                preview_override,
-            )
-        })
+        self.submit_scene_timed(
+            device,
+            queue,
+            project,
+            width,
+            height,
+            format,
+            gpu_timing,
+            |limit| {
+                prepare_scene_with_override(
+                    project,
+                    time_us,
+                    provider,
+                    width,
+                    height,
+                    limit,
+                    preview_override,
+                )
+            },
+        )
     }
 
-    pub(crate) fn submit_prepared_timed(
+    pub(crate) fn submit_prepared_timed_export(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -911,8 +968,18 @@ impl Compositor {
         width: u32,
         height: u32,
         format: OutputFormat,
+        gpu_timing: bool,
     ) -> Result<PendingFrame, RenderError> {
-        self.submit_scene_timed(device, queue, project, width, height, format, |_| scene)
+        self.submit_scene_timed(
+            device,
+            queue,
+            project,
+            width,
+            height,
+            format,
+            gpu_timing,
+            |_| scene,
+        )
     }
 
     fn submit_scene_timed(
@@ -923,6 +990,7 @@ impl Compositor {
         width: u32,
         height: u32,
         format: OutputFormat,
+        gpu_timing: bool,
         build: impl FnOnce(u32) -> PreparedScene,
     ) -> Result<PendingFrame, RenderError> {
         self.gpu.ensure_device(device)?;
@@ -941,19 +1009,22 @@ impl Compositor {
                 layers,
                 decode_time,
             } = build(limits.max_texture_dimension_2d);
+            let timer = (gpu_timing && device.features().contains(wgpu::Features::TIMESTAMP_QUERY))
+                .then(|| create_stage_timer(device));
+            let queries = timer.as_ref().map(|(queries, ..)| queries);
             let composite_started = Instant::now();
             let mut keep = KeepAlive::default();
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-output-encoder"),
             });
-            let (work_view, _work_generation, upload_copies) = self.encode_scene(
+            let (work_view, _work_generation, upload_copies, upload_bytes) = self.encode_scene(
                 device,
                 queue,
                 &layers,
                 width,
                 height,
                 &mut encoder,
-                None,
+                queries,
                 &mut keep,
             )?;
             let mut pending = encode_output(
@@ -967,12 +1038,35 @@ impl Compositor {
                 height,
                 format,
                 OutputRange::Limited,
-                None,
+                queries,
                 &mut keep,
             )?;
-            let submission = queue.submit(Some(encoder.finish()));
-            pending.arm(submission);
+            let (submission, map_rx) = if let Some((queries, resolve, read)) = &timer {
+                encoder.resolve_query_set(queries, 0..4, resolve, 0);
+                encoder.copy_buffer_to_buffer(resolve, 0, read, 0, 32);
+                let submission = queue.submit([encoder.finish()]);
+                let (tx, rx) = mpsc::channel();
+                read.slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        let _ = tx.send(result);
+                    });
+                (submission, Some(rx))
+            } else {
+                (queue.submit(Some(encoder.finish())), None)
+            };
+            pending.arm(submission.clone());
             let composite_time = composite_started.elapsed();
+            let gpu_timer =
+                timer
+                    .zip(map_rx)
+                    .map(|((queries, resolve, read), rx)| PendingGpuTimer {
+                        _queries: queries,
+                        _resolve: resolve,
+                        read,
+                        rx,
+                        submission,
+                        period: queue.get_timestamp_period(),
+                    });
             Ok(PendingFrame {
                 pending,
                 width,
@@ -983,7 +1077,15 @@ impl Compositor {
                     composite: composite_time,
                     upload_copies,
                     readback_copies: 0,
+                    upload_bytes,
+                    readback_bytes: 0,
+                    gpu_composite: None,
+                    gpu_output: None,
+                    readback: Duration::ZERO,
+                    gpu_wait: Duration::ZERO,
+                    timing_source: "cpu-wall",
                 },
+                gpu_timer,
             })
         })
     }
@@ -1006,10 +1108,12 @@ impl Compositor {
             height,
             format,
             mut timings,
+            gpu_timer,
         } = frame;
         let expected = usize::try_from(format.byte_len(width, height)?).map_err(|_| {
             RenderError::InvalidConfig("output frame byte length exceeds usize".to_owned())
         })?;
+        let mut host_copy = Duration::ZERO;
         let readback_started = Instant::now();
         let value = pending.finish_with(
             device,
@@ -1022,11 +1126,52 @@ impl Compositor {
                         bytes.len()
                     )));
                 }
-                read(bytes)
+                let copy_started = Instant::now();
+                let result = read(bytes);
+                host_copy = copy_started.elapsed();
+                result
             },
         )?;
-        timings.composite = timings.composite.saturating_add(readback_started.elapsed());
+        let wait_total = readback_started.elapsed();
+        timings.composite = timings.composite.saturating_add(wait_total);
         timings.readback_copies = timings.readback_copies.saturating_add(1);
+        timings.readback_bytes = timings.readback_bytes.saturating_add(expected as u64);
+        timings.readback = host_copy;
+        timings.gpu_wait = wait_total.saturating_sub(host_copy);
+        if let Some(timer) = gpu_timer {
+            let mapped = match timer.rx.try_recv() {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    match timer.rx.try_recv() {
+                        Ok(result) => result,
+                        Err(_) => {
+                            check_poll_result(device.poll(wgpu::PollType::Wait {
+                                submission_index: Some(timer.submission),
+                                timeout: Some(Duration::from_secs(5)),
+                            }))?;
+                            timer
+                                .rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .map_err(|error| RenderError::Validation(error.to_string()))?
+                        }
+                    }
+                }
+            };
+            mapped.map_err(|error| RenderError::Validation(error.to_string()))?;
+            let bytes = timer.read.slice(..).get_mapped_range();
+            let ticks: &[u64] = bytemuck::cast_slice(&bytes);
+            if let (Some(composite), Some(output)) = (
+                gpu_elapsed(ticks[0], ticks[1], timer.period),
+                gpu_elapsed(ticks[2], ticks[3], timer.period),
+            ) {
+                timings.gpu_composite = Some(composite);
+                timings.gpu_output = Some(output);
+                timings.timing_source = "gpu-timestamps";
+            }
+            drop(bytes);
+            timer.read.unmap();
+        }
         Ok((value, timings))
     }
 
@@ -1190,7 +1335,7 @@ impl Compositor {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-preview-encoder"),
             });
-            let (work_view, work_generation, upload_copies) = self.encode_scene(
+            let (work_view, work_generation, upload_copies, upload_bytes) = self.encode_scene(
                 device,
                 queue,
                 layers,
@@ -1230,6 +1375,13 @@ impl Compositor {
                 composite: composite_started.elapsed(),
                 upload_copies,
                 readback_copies: 0,
+                upload_bytes,
+                readback_bytes: 0,
+                gpu_composite: None,
+                gpu_output: None,
+                readback: Duration::ZERO,
+                gpu_wait: Duration::ZERO,
+                timing_source: "cpu-wall",
             })
         })
     }
@@ -1279,6 +1431,7 @@ impl Compositor {
             height,
             OutputFormat::Rgba8,
             preview_override,
+            false,
         )?;
         let (output, timings) = self.finish_pending(device, pending)?;
         match output {
@@ -1458,7 +1611,7 @@ impl Compositor {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-surface-encoder"),
             });
-            let (work_view, _work_generation, _) = self.encode_scene(
+            let (work_view, _work_generation, _, _) = self.encode_scene(
                 device,
                 queue,
                 &layers,
@@ -1528,12 +1681,12 @@ impl Compositor {
         cache_key: Option<&LayerFrameKey>,
         mip_levels: u32,
         keep: &mut KeepAlive,
-    ) -> Result<(wgpu::TextureView, bool), RenderError> {
+    ) -> Result<(wgpu::TextureView, Option<u64>), RenderError> {
         if let Some(key) = cache_key {
             let cached = lock_layer_cache(&self.layer_cache).get(key, mip_levels);
             if let Some(view) = cached {
                 keep.retain_texture(view.texture().clone());
-                return Ok((view, false));
+                return Ok((view, None));
             }
         }
         let view =
@@ -1541,7 +1694,7 @@ impl Compositor {
         if let Some(key) = cache_key {
             lock_layer_cache(&self.layer_cache).insert(key.clone(), mip_levels, view.clone());
         }
-        Ok((view, true))
+        Ok((view, Some(frame_upload_bytes(frame))))
     }
 
     /// Returns the reusable full-frame work texture view for `(width, height)`, recreating the
@@ -1643,11 +1796,12 @@ impl Compositor {
         encoder: &mut wgpu::CommandEncoder,
         queries: Option<&wgpu::QuerySet>,
         keep: &mut KeepAlive,
-    ) -> Result<(wgpu::TextureView, u64, u32), RenderError> {
+    ) -> Result<(wgpu::TextureView, u64, u32, u64), RenderError> {
         let (work_view, work_generation) = self.acquire_work_texture(device, width, height, keep);
         let work_texture = work_view.texture().clone();
         keep.scene_start = queries.cloned();
         let mut uploaded_copies = 0_u32;
+        let mut uploaded_bytes = 0_u64;
 
         // Prepare layer textures, uniforms metadata and the Multiply/opaque-backdrop state
         // machine before recording draws so the single per-frame storage buffer can be uploaded
@@ -1704,7 +1858,7 @@ impl Compositor {
             let (layer_view, uploaded) = match &layer.content {
                 LayerContent::Frame(frame) => {
                     let mip_levels = required_mip_levels(layer, frame);
-                    let (view, uploaded) = self.acquire_layer_texture(
+                    let (view, uploaded_bytes) = self.acquire_layer_texture(
                         device,
                         queue,
                         encoder,
@@ -1713,11 +1867,14 @@ impl Compositor {
                         mip_levels,
                         keep,
                     )?;
-                    (Some(view), uploaded)
+                    (Some(view), uploaded_bytes)
                 }
-                LayerContent::Placeholder => (None, false),
+                LayerContent::Placeholder => (None, None),
             };
-            uploaded_copies = uploaded_copies.saturating_add(u32::from(uploaded));
+            if let Some(bytes) = uploaded {
+                uploaded_copies = uploaded_copies.saturating_add(1);
+                uploaded_bytes = uploaded_bytes.saturating_add(bytes);
+            }
             let placeholder = layer_placeholder(layer, layer_view.as_ref());
             let backdrop_origin = scratch_aabb.map(|aabb| [aabb.x, aabb.y]).unwrap_or([0, 0]);
             infos.push(DrawInfo {
@@ -1817,7 +1974,41 @@ impl Compositor {
                 }),
             );
         }
-        Ok((work_view, work_generation, uploaded_copies))
+        Ok((work_view, work_generation, uploaded_copies, uploaded_bytes))
+    }
+}
+
+fn create_stage_timer(device: &wgpu::Device) -> (wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer) {
+    let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("bench stages"),
+        ty: wgpu::QueryType::Timestamp,
+        count: 4,
+    });
+    let buffer = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bench timestamps"),
+            size: 32,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    (
+        queries,
+        buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+        buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+    )
+}
+
+fn frame_upload_bytes(frame: &VideoFrame) -> u64 {
+    let width = u64::from(frame.meta.width);
+    let height = u64::from(frame.meta.height);
+    let pixels = width.saturating_mul(height);
+    match frame.meta.format {
+        PixelFormat::Nv12 | PixelFormat::Yuv420p => pixels.saturating_mul(3) / 2,
+        PixelFormat::Yuva420p => pixels.saturating_mul(2),
+        PixelFormat::P010 => pixels.saturating_mul(3),
+        PixelFormat::Gray => pixels,
+        _ => pixels.saturating_mul(4),
     }
 }
 
@@ -1987,7 +2178,7 @@ impl SurfacePlaneCopy {
         device: &wgpu::Device,
         submission: wgpu::SubmissionIndex,
     ) -> Result<Vec<u8>, RenderError> {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         self.staging
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |res| {

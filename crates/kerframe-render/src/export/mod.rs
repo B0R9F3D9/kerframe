@@ -66,6 +66,37 @@ pub struct ExportTimings {
     pub upload_copies: u64,
     /// Total device-to-host output readbacks across rendered frames.
     pub readback_copies: u64,
+    /// Total host-to-device bytes uploaded across rendered frames.
+    pub upload_bytes: u64,
+    /// Total device-to-host dense bytes read back across rendered frames.
+    pub readback_bytes: u64,
+}
+
+/// Per-frame stage samples captured when [`ExportOptions::collect_frame_samples`] is enabled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportFrameSample {
+    /// Provider decode time.
+    pub decode: Duration,
+    /// Composite submission, GPU wait and readback wall time.
+    pub composite: Duration,
+    /// Host copy from the mapped staging buffer.
+    pub readback: Duration,
+    /// Wait through staging map completion, excluding the host copy.
+    pub gpu_wait: Duration,
+    /// GPU-only scene composite pass when timestamp queries are enabled.
+    pub gpu_composite: Option<Duration>,
+    /// GPU-only output pass when timestamp queries are enabled.
+    pub gpu_output: Option<Duration>,
+    /// Per-frame encoder submission time from the encode worker.
+    pub encode: Duration,
+    /// Host-to-device layer upload copies for this frame.
+    pub upload_copies: u32,
+    /// Device-to-host output readback copies for this frame.
+    pub readback_copies: u32,
+    /// Host-to-device layer upload bytes for this frame.
+    pub upload_bytes: u64,
+    /// Device-to-host output readback bytes for this frame.
+    pub readback_bytes: u64,
 }
 
 impl ExportTimings {
@@ -108,6 +139,8 @@ impl ExportTimings {
     ///     audio_total: Duration::ZERO,
     ///     upload_copies: 2,
     ///     readback_copies: 2,
+    ///     upload_bytes: 0,
+    ///     readback_bytes: 0,
     /// };
     /// assert_eq!(timings.bottleneck(), ExportBottleneck::Gpu);
     /// assert_eq!(timings.composite_average(), Duration::from_millis(5));
@@ -255,6 +288,8 @@ pub struct ExportReport {
     pub timings: ExportTimings,
     /// Wall-clock deltas between completed frames (first delta starts at export start).
     pub frame_intervals: Vec<Duration>,
+    /// Per-frame stage samples when requested by [`ExportOptions::collect_frame_samples`].
+    pub frame_samples: Vec<ExportFrameSample>,
     /// Optional decode/cache counters supplied by the owning provider.
     pub source_stats: Option<(CacheStats, DecodeStats)>,
 }
@@ -278,6 +313,10 @@ pub struct ExportOptions {
     pub job_id: String,
     /// Cooperative cancellation. Unpublished output and spool files are dropped.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Collect per-frame decode/composite/readback/encode samples into the report.
+    pub collect_frame_samples: bool,
+    /// Attach GPU timestamp queries to each submitted frame (requires TIMESTAMP_QUERY).
+    pub gpu_timestamps: bool,
 }
 
 /// Exports through the linked codecs and muxer, with cooperative status reporting.
@@ -484,7 +523,7 @@ fn run_export(
         options.clone(),
     )?;
     let mut timings = ExportTimings::default();
-    let (source_stats, frame_intervals) = if let Some((spec, decode)) = video {
+    let (source_stats, frame_intervals, mut frame_samples) = if let Some((spec, decode)) = video {
         render_frames(
             gpu,
             compositor,
@@ -499,7 +538,7 @@ fn run_export(
             on_status,
         )?
     } else {
-        (None, Vec::new())
+        (None, Vec::new(), Vec::new())
     };
     let rendered = timings.frames;
     timings.encode_total = encoder.encode_elapsed();
@@ -556,10 +595,16 @@ fn run_export(
         }
         std::thread::sleep(Duration::from_millis(6));
     }
+    let encode_samples = encoder.encode_samples();
     let encoded = encoder.join()?;
     timings.encode_total = encoded.encode_total;
     timings.finalize_total = encoded.finalize_total;
     timings.audio_total = encoded.audio_total;
+    if options.collect_frame_samples && encode_samples.len() == frame_samples.len() {
+        for (sample, encode) in frame_samples.iter_mut().zip(encode_samples) {
+            sample.encode = encode;
+        }
+    }
     let elapsed = started.elapsed();
 
     tracing::info!(
@@ -588,6 +633,7 @@ fn run_export(
         elapsed,
         timings,
         frame_intervals,
+        frame_samples,
         source_stats,
     })
 }
@@ -604,9 +650,14 @@ fn render_frames(
     timings: &mut ExportTimings,
     options: &ExportOptions,
     on_status: &mut dyn FnMut(ExportStatus),
-) -> Result<(Option<SourceStats>, Vec<Duration>), RenderError> {
+) -> Result<(Option<SourceStats>, Vec<Duration>, Vec<ExportFrameSample>), RenderError> {
     let total_frames = plan.total_frames;
     let mut frame_intervals = Vec::with_capacity(usize::try_from(total_frames).unwrap_or(0));
+    let mut frame_samples = if options.collect_frame_samples {
+        Vec::with_capacity(usize::try_from(total_frames).unwrap_or(0))
+    } else {
+        Vec::new()
+    };
     let mut slots = (0..EXPORT_PIPELINE_DEPTH)
         .map(|_| EncodeInputFrame::new(video))
         .collect::<Result<Vec<_>, _>>()?;
@@ -632,7 +683,7 @@ fn render_frames(
             }
 
             let pending = match &mut decode {
-                SceneDecode::Inline(provider) => compositor.submit_output_timed(
+                SceneDecode::Inline(provider) => compositor.submit_output_timed_export(
                     &gpu.device,
                     &gpu.queue,
                     project,
@@ -641,8 +692,9 @@ fn render_frames(
                     plan.width,
                     plan.height,
                     output_format,
+                    options.gpu_timestamps,
                 )?,
-                SceneDecode::Worker(worker) => compositor.submit_prepared_timed(
+                SceneDecode::Worker(worker) => compositor.submit_prepared_timed_export(
                     &gpu.device,
                     &gpu.queue,
                     project,
@@ -656,6 +708,7 @@ fn render_frames(
                     plan.width,
                     plan.height,
                     output_format,
+                    options.gpu_timestamps,
                 )?,
             };
             in_flight.push_back(pending);
@@ -681,6 +734,23 @@ fn render_frames(
         timings.readback_copies = timings
             .readback_copies
             .saturating_add(u64::from(stage.readback_copies));
+        timings.upload_bytes = timings.upload_bytes.saturating_add(stage.upload_bytes);
+        timings.readback_bytes = timings.readback_bytes.saturating_add(stage.readback_bytes);
+        if options.collect_frame_samples {
+            frame_samples.push(ExportFrameSample {
+                decode: stage.decode,
+                composite: stage.composite,
+                readback: stage.readback,
+                gpu_wait: stage.gpu_wait,
+                gpu_composite: stage.gpu_composite,
+                gpu_output: stage.gpu_output,
+                encode: Duration::ZERO,
+                upload_copies: stage.upload_copies,
+                readback_copies: stage.readback_copies,
+                upload_bytes: stage.upload_bytes,
+                readback_bytes: stage.readback_bytes,
+            });
+        }
         timings.encode_total = encoder.encode_elapsed();
         timings.audio_total = encoder.audio_elapsed();
         timings.frames += 1;
@@ -707,7 +777,7 @@ fn render_frames(
         });
     }
 
-    Ok((decode.finish()?, frame_intervals))
+    Ok((decode.finish()?, frame_intervals, frame_samples))
 }
 
 type ProviderFactory = Box<dyn FnOnce() -> Box<dyn FrameProvider> + Send>;
@@ -829,6 +899,7 @@ struct EncodeProgress {
     waiting: AtomicBool,
     encode_ns: AtomicU64,
     audio_ns: AtomicU64,
+    encode_samples: std::sync::Mutex<Vec<Duration>>,
 }
 
 impl EncodeProgress {
@@ -838,6 +909,20 @@ impl EncodeProgress {
 
     fn audio_elapsed(&self) -> Duration {
         Duration::from_nanos(self.audio_ns.load(Ordering::Relaxed))
+    }
+
+    fn push_encode_sample(&self, elapsed: Duration) {
+        self.encode_samples
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(elapsed);
+    }
+
+    fn encode_samples(&self) -> Vec<Duration> {
+        self.encode_samples
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -949,6 +1034,10 @@ impl EncodeWorker {
         self.progress.encode_elapsed()
     }
 
+    fn encode_samples(&self) -> Vec<Duration> {
+        self.progress.encode_samples()
+    }
+
     fn audio_elapsed(&self) -> Duration {
         self.progress.audio_elapsed()
     }
@@ -1011,6 +1100,9 @@ fn encode_loop(
         let encode_elapsed = begin.elapsed();
         timings.encode_total += encode_elapsed;
         add_progress_ns(&state.encode_ns, encode_elapsed);
+        if options.collect_frame_samples {
+            state.push_encode_sample(encode_elapsed);
+        }
         timings.frames += 1;
         reused
             .send(frame)
@@ -1188,6 +1280,8 @@ mod tests {
             audio_total: Duration::ZERO,
             upload_copies: 0,
             readback_copies: 0,
+            upload_bytes: 0,
+            readback_bytes: 0,
         };
         assert_eq!(encode_bound.bottleneck(), ExportBottleneck::Encode);
         assert_eq!(encode_bound.encode_average(), Duration::from_millis(5));
@@ -1201,6 +1295,8 @@ mod tests {
             audio_total: Duration::ZERO,
             upload_copies: 0,
             readback_copies: 0,
+            upload_bytes: 0,
+            readback_bytes: 0,
         };
         assert_eq!(decode_bound.bottleneck(), ExportBottleneck::Decode);
     }
@@ -1222,6 +1318,8 @@ mod tests {
             audio_total: progress.audio_elapsed(),
             upload_copies: 0,
             readback_copies: 0,
+            upload_bytes: 0,
+            readback_bytes: 0,
         };
         assert_eq!(timings.bottleneck(), ExportBottleneck::Encode);
     }
@@ -1312,6 +1410,7 @@ mod tests {
         let options = ExportOptions {
             job_id: "pre-cancel".to_owned(),
             cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..ExportOptions::default()
         };
         let mut provider = NoFrames;
         let mut statuses = Vec::new();

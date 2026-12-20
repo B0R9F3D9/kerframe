@@ -12,12 +12,27 @@ use rsmpeg::avutil::AVRational;
 use rsmpeg::ffi;
 
 /// Decode diagnostics for one `MediaEngine`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeStats {
     /// Number of AV seek calls issued by video and audio decoding.
     pub seeks: u64,
     /// Number of decoded video frames produced by FFmpeg decoders.
     pub frames_decoded: u64,
+    /// Actual video decoder path last used (`cuda`, `vulkan`, `vaapi`, `cpu`, or `none`).
+    pub video_decoder: &'static str,
+    /// Why the CPU decoder was used instead of a requested hardware decoder.
+    pub decoder_fallback_reason: Option<&'static str>,
+}
+
+impl Default for DecodeStats {
+    fn default() -> Self {
+        Self {
+            seeks: 0,
+            frames_decoded: 0,
+            video_decoder: "none",
+            decoder_fallback_reason: None,
+        }
+    }
 }
 
 /// Converts a stream timebase timestamp to microseconds with saturating semantics, rounding
