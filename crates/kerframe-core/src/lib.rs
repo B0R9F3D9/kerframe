@@ -72,8 +72,8 @@ pub use command::{
 };
 pub use effects::{Effect, EffectKind, EffectParam};
 pub use engine::{
-    ApplyOutcome, ChangedEntities, EngineNotification, MAX_UNDO_STEPS, ProjectEngine, ProjectEvent,
-    ProjectSnapshot,
+    ApplyOutcome, ChangedEntities, EngineNotification, HistoryEntry, HistoryState, MAX_UNDO_STEPS,
+    ProjectEngine, ProjectEvent, ProjectSnapshot,
 };
 pub use error::CoreError;
 pub use export::*;

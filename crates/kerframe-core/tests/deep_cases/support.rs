@@ -209,6 +209,7 @@ pub fn changed_of(outcome: &ApplyOutcome) -> &ChangedEntities {
         | ProjectEvent::Redone {
             changed_entities, ..
         } => changed_entities,
+        ProjectEvent::HistoryJumped { .. } => panic!("HistoryJumped has no changed entities"),
         ProjectEvent::ProjectLoaded { .. } => panic!("ProjectLoaded has no changed entities"),
     }
 }
