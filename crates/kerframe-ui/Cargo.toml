@@ -16,6 +16,8 @@ kerframe-media.workspace = true
 kerframe-render.workspace = true
 kerframe-audio.workspace = true
 arc-swap.workspace = true
+notify.workspace = true
+directories.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true
 iced.workspace = true
@@ -30,6 +32,9 @@ rfd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 pollster.workspace = true

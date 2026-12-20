@@ -2,6 +2,7 @@
 
 mod actions;
 mod attributes;
+mod browser;
 mod elided;
 mod headers;
 mod importing;
@@ -152,6 +153,8 @@ pub(super) struct ProjectSettingsDraft {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
+    Browser(browser::Event),
+    OpenAssetSource(AssetId),
     Action(Action),
     Menu(iced::Point, Option<ClipId>, Option<TrackId>, TimeUs),
     Edit(u64, u64, Box<EditCommand>),
@@ -288,6 +291,7 @@ pub enum Message {
     OpenRecentMenu,
     ResetLayout,
     FileDropped(PathBuf),
+    #[cfg(test)]
     ImportFinished {
         generation: u64,
         path: PathBuf,
@@ -426,6 +430,9 @@ struct TimelineKey {
 }
 
 pub struct App {
+    browser: browser::Browser,
+    cursor_tracker: Arc<Mutex<iced::Point>>,
+    player_viewport: Arc<Mutex<(u32, u32)>>,
     engine: ProjectEngine,
     snapshot: Arc<ProjectSnapshot>,
     tokens: ThemeTokens,
@@ -726,7 +733,7 @@ impl App {
         let saved_project = Some(snapshot.project().clone());
         let show_welcome = startup_project_path.is_none()
             || settings.general.startup == kerframe_core::StartupBehavior::Welcome;
-        Self {
+        let app = Self {
             engine,
             snapshot,
             tokens,
@@ -806,6 +813,9 @@ impl App {
             safe_zones: false,
             native_zoom: false,
             match_banner: None,
+            browser: Default::default(),
+            cursor_tracker: Arc::new(Mutex::new(iced::Point::ORIGIN)),
+            player_viewport: Arc::new(Mutex::new((0, 0))),
             asset_selection: None,
             bin_rename: None,
             media_menu: None,
@@ -816,7 +826,20 @@ impl App {
             toast_hover: false,
             toast_path: None,
             status_notice: None,
-        }
+        };
+        app.configure_browser_busy_probe();
+        app
+    }
+
+    fn configure_browser_busy_probe(&self) {
+        let transport = Arc::clone(&self.transport);
+        let preview = Arc::clone(&self.preview_controller);
+        let scrubbing = Arc::clone(&self.browser.source_scrubbing);
+        self.browser.cards.set_busy_probe(move || {
+            transport.is_playing()
+                || preview.is_interactive_scrub()
+                || scrubbing.load(Ordering::Acquire)
+        });
     }
 
     /// Builds the editor from CLI inputs without blocking on GPU or audio startup.
@@ -987,6 +1010,9 @@ impl App {
             safe_zones: false,
             native_zoom: false,
             match_banner: None,
+            browser: Default::default(),
+            cursor_tracker: Arc::new(Mutex::new(iced::Point::ORIGIN)),
+            player_viewport: Arc::new(Mutex::new((0, 0))),
             asset_selection: None,
             bin_rename: None,
             media_menu: None,
@@ -998,6 +1024,7 @@ impl App {
             toast_path: None,
             status_notice: None,
         };
+        app.configure_browser_busy_probe();
         Ok(app)
     }
 
@@ -1037,7 +1064,7 @@ impl App {
     }
 
     fn background_init_task(&mut self) -> Task<Message> {
-        let mut tasks = Vec::new();
+        let mut tasks = vec![self.browse_home()];
         if self.startup_project_path.is_some() {
             if let Some(path) = self.startup_project_path.take() {
                 tasks.push(self.begin_open_path(&path));
@@ -1459,6 +1486,10 @@ impl App {
                 return Err(error);
             }
         };
+        self.browser.drag.store(None);
+        self.browser.active = false;
+        self.browser.source = None;
+        self.browser.open += 1;
         self.project_generation = self.project_generation.wrapping_add(1).max(1);
         self.meter_generation
             .store(self.project_generation, Ordering::Release);
@@ -1615,16 +1646,25 @@ impl App {
                 snapshot.project(),
             );
         self.snapshot = Arc::clone(snapshot);
-        if audio_only {
+        if let Some(src) = self.browser.source.as_ref().filter(|_| self.browser.active) {
+            let source_snapshot = Arc::clone(&src.snapshot);
+            self.preview_controller.on_project_changed(source_snapshot);
+        } else if audio_only {
             self.preview_controller
                 .on_project_changed_audio_only(Arc::clone(&self.snapshot));
         } else {
             self.preview_controller
                 .on_project_changed(Arc::clone(&self.snapshot));
         }
-        self.transport
-            .update_end_us(transport_end_us(snapshot.project()));
-        self.transport.update_project(Arc::clone(&self.snapshot));
+        if self.browser.active && self.browser.source.is_some() {
+            if let Some(src) = &self.browser.source {
+                self.transport.update_project(Arc::clone(&src.snapshot));
+            }
+        } else {
+            self.transport
+                .update_end_us(transport_end_us(snapshot.project()));
+            self.transport.update_project(Arc::clone(&self.snapshot));
+        }
         self.normalize_timeline_view();
         if !audio_only {
             self.submit_preview_request();
@@ -1654,7 +1694,34 @@ impl App {
         );
     }
 
+    fn cursor_over_media_pool(&self) -> bool {
+        if self.layout.active_left_tab != LeftTab::Media {
+            return false;
+        }
+        let layout = self.effective_layout(self.viewport_size);
+        if layout.left_collapsed {
+            return false;
+        }
+        let Ok(point) = self.cursor_tracker.lock().map(|point| *point) else {
+            return false;
+        };
+        let scale = self.tokens.ui_scale;
+        let left = layout.left_width_px * scale;
+        let timeline_top = if layout.timeline_collapsed {
+            self.viewport_size.height
+        } else {
+            (self.viewport_size.height - layout.timeline_height_px * scale).max(0.0)
+        };
+        point.x >= 0.0 && point.x <= left && point.y >= 0.0 && point.y <= timeline_top
+    }
+
     fn submit_preview_request(&self) {
+        if let Ok(guard) = self.player_viewport.lock() {
+            let (width, height) = *guard;
+            if width > 0 && height > 0 {
+                self.preview_controller.set_viewport_size(width, height);
+            }
+        }
         self.preview_controller.submit_current();
     }
 
@@ -1785,7 +1852,22 @@ impl App {
             self.clear_rename_state();
         }
         match message {
+            Message::Browser(event) => self.browser_event(event),
             Message::Action(a) => {
+                if a == Action::Close {
+                    self.browser.drag.store(None);
+                }
+                if self.browser.active
+                    && matches!(a, Action::In | Action::Out)
+                    && let Some(src) = &mut self.browser.source
+                {
+                    src.pos = self
+                        .transport
+                        .playhead_us()
+                        .clamp(0, src.len().saturating_sub(1).max(0));
+                    src.mark(a);
+                    return Task::none();
+                }
                 if a == Action::ExportStill {
                     self.clear_rename_state();
                     return self.export_still_frame();
@@ -2003,6 +2085,15 @@ impl App {
             Message::TogglePlayback => {
                 self.reset_scrub();
                 self.preview_controller.toggle_playback();
+                if self.browser.active
+                    && !self.transport.is_playing()
+                    && let Some(src) = &mut self.browser.source
+                {
+                    src.pos = self
+                        .transport
+                        .playhead_us()
+                        .clamp(0, src.len().saturating_sub(1).max(0));
+                }
                 Task::none()
             }
             Message::DeviceLost(info) => {
@@ -2029,6 +2120,9 @@ impl App {
                 Task::none()
             }
             Message::StepFrame(delta) => {
+                if self.browser.active && self.browser.source.is_some() {
+                    return self.browser_event(browser::Event::StepSource(delta));
+                }
                 self.reset_scrub();
                 self.transport.pause();
                 let current_us = self.transport.playhead_us();
@@ -2329,11 +2423,17 @@ impl App {
                 Task::none()
             }
             Message::SetLeftTab(tab) => {
+                let mut refresh = Task::none();
                 if self.layout.active_left_tab != tab {
+                    self.browser.drag.store(None);
                     self.layout.active_left_tab = tab;
                     self.schedule_layout_save();
+                    if tab == LeftTab::Explorer && !self.browser.dir.as_os_str().is_empty() {
+                        let path = self.browser.dir.clone();
+                        refresh = self.browser_event(browser::Event::Refresh(path));
+                    }
                 }
-                Task::none()
+                refresh
             }
             Message::SetInspectorTab(tab) => {
                 if self.layout.active_inspector_tab != tab {
@@ -2407,11 +2507,17 @@ impl App {
                 Task::none()
             }
             Message::FileDropped(path) => self.handle_file_dropped(path),
+            #[cfg(test)]
             Message::ImportFinished {
                 generation,
                 path,
                 result,
-            } => self.handle_import_finished(generation, path, result),
+            } => self.handle_import_finished(
+                generation,
+                path,
+                result,
+                browser::Destination::Timeline(self.transport.playhead_us(), None),
+            ),
             Message::MatchFirstClip => self.accept_match_first_clip(),
             Message::DismissMatchBanner => self.dismiss_match_first_clip(),
             Message::SetMatchFirstClipPolicy(policy) => self.set_match_first_clip_policy(policy),
@@ -2454,7 +2560,21 @@ impl App {
                 self.asset_selection = Some(asset_id);
                 Task::none()
             }
-            Message::SelectBin(_) => Task::none(),
+            Message::OpenAssetSource(asset_id) => {
+                if let Some(asset) = self.snapshot.project().find_asset(&asset_id) {
+                    self.open_source(asset.clone());
+                }
+                self.asset_selection = Some(asset_id);
+                Task::none()
+            }
+            Message::SelectBin(bin_id) => {
+                if self.browser.selected_bin.as_ref() == Some(&bin_id) {
+                    self.browser.selected_bin = None;
+                } else {
+                    self.browser.selected_bin = Some(bin_id);
+                }
+                Task::none()
+            }
             Message::MediaMenu(point, target) => {
                 self.menu = None;
                 self.gap_menu = None;
@@ -2504,6 +2624,13 @@ impl App {
         let base = iced::widget::responsive(move |size| self.editor_view(size));
         let base = self.overlay(base.into());
         let editor = menu::arrows(self.shell_overlays(base));
+        let drag_guard = canvas(browser::list::DragOverlay { app: self })
+            .width(Fill)
+            .height(Fill);
+        let editor: Element<'_, Message> = iced::widget::stack![editor, drag_guard]
+            .width(Fill)
+            .height(Fill)
+            .into();
         self.toast(editor)
     }
 
@@ -2526,7 +2653,8 @@ impl App {
             .viewport_background(self.settings.lock_viewport_neutral)
             .to_iced();
         let preview_for_frame = self.preview.clone();
-        let empty_project = project_is_empty(self.snapshot.project());
+        let source = self.browser.source.as_ref().filter(|_| self.browser.active);
+        let empty_project = source.is_none() && project_is_empty(self.snapshot.project());
         let controller = Arc::clone(&self.preview_controller);
         let preview_fps = self.snapshot.project().canvas.fps;
         let frame_state = Arc::new(move |playhead_us: TimeUs| -> PlayerFrameState {
@@ -2621,6 +2749,31 @@ impl App {
                 .into()
             }));
         }
+        let viewport_tracker = Arc::clone(&self.player_viewport);
+        let viewport_controller = Arc::clone(&self.preview_controller);
+        let viewport_reporter = iced::widget::responsive(move |size| {
+            let width = size.width.max(1.0).round() as u32;
+            let height = size.height.max(1.0).round() as u32;
+            let changed = if let Ok(mut guard) = viewport_tracker.lock() {
+                if *guard != (width, height) {
+                    *guard = (width, height);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                viewport_controller.set_viewport_size(width, height);
+            }
+            space().into()
+        });
+        let player_widget: Element<'_, Message> =
+            iced::widget::stack![player_widget, viewport_reporter.width(Fill).height(Fill)]
+                .width(Fill)
+                .height(Fill)
+                .into();
         let meters_widget = canvas(meters).width(Fill).height(Fill);
         let playing = self.transport.is_playing();
         let transport_group = row![
@@ -2722,9 +2875,16 @@ impl App {
         });
         let program_bar = container(
             row![
-                text("Program")
-                    .size(style::FONT_CONTROL * scale)
-                    .color(self.tokens.ui.text_primary.to_iced()),
+                self.toolbar_toggle(
+                    "Source",
+                    self.browser.active,
+                    Message::Browser(browser::Event::Program(true))
+                ),
+                self.toolbar_toggle(
+                    "Program",
+                    !self.browser.active,
+                    Message::Browser(browser::Event::Program(false))
+                ),
                 space::horizontal(),
                 self.toolbar_toggle("Safe zones", self.safe_zones, Message::ToggleSafe),
                 self.toolbar_toggle(
@@ -2744,6 +2904,10 @@ impl App {
         .width(Fill)
         .clip(true)
         .style(|_| panel_container(&self.tokens));
+        let transport_panel: Element<'_, Message> = match source {
+            Some(src) => self.source_controls(src),
+            None => transport_panel.into(),
+        };
         let mut center_column = column![program_bar, player_widget, transport_panel];
         if let Some(canvas) = self.match_banner.as_ref() {
             let summary = importing::canvas_summary(canvas);
@@ -2843,13 +3007,19 @@ impl App {
                 iced::widget::scrollable(
                     row![
                         self.headers(),
-                        container(timeline_widget)
-                            .width(Fill)
-                            .height(Fill)
-                            .clip(true)
+                        container(iced::widget::stack![
+                            timeline_widget,
+                            canvas(browser::DropTarget(self, false))
+                                .width(Fill)
+                                .height(Fill)
+                        ])
+                        .width(Fill)
+                        .height(Fill)
+                        .clip(true)
                     ]
                     .height(Length::Fixed(tracks_height.max(size.height))),
                 )
+                .id("timeline-tracks")
                 .width(Fill)
                 .height(Fill),
             )
@@ -3384,6 +3554,14 @@ impl App {
         };
         let transport_events = transport_event_subscription(Arc::clone(&self.transport));
         let media_events = timeline_media_event_subscription(Arc::clone(&self.timeline_media));
+        let cards_events = if matches!(
+            self.layout.active_left_tab,
+            LeftTab::Explorer | LeftTab::Media
+        ) {
+            browser_cards_event_subscription(Arc::clone(&self.browser.cards))
+        } else {
+            Subscription::none()
+        };
         let system_fonts_scan = if self.system_fonts_scan_started {
             Subscription::none()
         } else {
@@ -3408,32 +3586,44 @@ impl App {
             Subscription::none()
         };
         Subscription::batch([
+            if self.layout.active_left_tab == LeftTab::Explorer {
+                self.browser.watcher()
+            } else {
+                Subscription::none()
+            },
             if self.toast_ticks > 0 && !self.toast_hover {
                 iced::time::every(Duration::from_millis(100)).map(|_| Message::ToastTick)
             } else {
                 Subscription::none()
             },
-            iced::event::listen_with(|e, status, _| {
-                if let iced::Event::Window(iced::window::Event::FileDropped(path)) = &e {
-                    return Some(Message::FileDropped(path.clone()));
-                }
-                if status == iced::event::Status::Ignored {
-                    actions::shortcut(e)
-                } else {
-                    None
-                }
-            }),
+            iced::event::listen_with(runtime_event_message),
             window_open,
             window_close,
             window_resize,
             color_space,
             transport_events,
             media_events,
+            cards_events,
             system_fonts_scan,
             system_fonts_events,
             device_lost,
             top_menu_cursor,
         ])
+    }
+}
+
+fn runtime_event_message(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    if let iced::Event::Window(iced::window::Event::FileDropped(path)) = &event {
+        return Some(Message::FileDropped(path.clone()));
+    }
+    if status == iced::event::Status::Ignored {
+        actions::shortcut(event)
+    } else {
+        None
     }
 }
 
@@ -3563,6 +3753,44 @@ fn timeline_media_event_subscription(service: Arc<TimelineMediaService>) -> Subs
         timeline_media_event_stream,
     )
     .map(|()| Message::TimelineMediaReady)
+}
+
+#[derive(Clone)]
+struct BrowserCardsSubscriptionKey(Arc<browser::BrowserCardsService>);
+
+impl std::hash::Hash for BrowserCardsSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+fn browser_cards_event_stream(key: &BrowserCardsSubscriptionKey) -> TimelineMediaEventStream {
+    let weak = Arc::downgrade(&key.0);
+    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
+        loop {
+            let service = weak.upgrade()?;
+            let notify = service.subscribe_notify();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if service.take_wake() {
+                drop(service);
+                return Some(((), weak));
+            }
+            drop(service);
+            notified.await;
+        }
+    }))
+}
+
+fn browser_cards_event_subscription(
+    service: Arc<browser::BrowserCardsService>,
+) -> Subscription<Message> {
+    Subscription::run_with(
+        BrowserCardsSubscriptionKey(service),
+        browser_cards_event_stream,
+    )
+    .map(|()| Message::Browser(browser::Event::CardsReady))
 }
 
 #[derive(Clone)]
@@ -3924,7 +4152,9 @@ mod tests {
         }
     }
 
-    fn test_app_with_project(project: Project) -> Result<App, Box<dyn std::error::Error>> {
+    pub(super) fn test_app_with_project(
+        project: Project,
+    ) -> Result<App, Box<dyn std::error::Error>> {
         App::try_from_editor_options(
             EditorOptions {
                 project,
@@ -8023,7 +8253,7 @@ mod tests {
         Ok(())
     }
 
-    fn ensure_test_fonts() {
+    pub(super) fn ensure_test_fonts() {
         use std::sync::OnceLock;
         static FONTS: OnceLock<()> = OnceLock::new();
         FONTS.get_or_init(|| {
@@ -8035,7 +8265,7 @@ mod tests {
         });
     }
 
-    fn test_renderer() -> Result<iced::Renderer, Box<dyn std::error::Error>> {
+    pub(super) fn test_renderer() -> Result<iced::Renderer, Box<dyn std::error::Error>> {
         use iced::advanced::renderer::Headless;
         pollster::block_on(iced::Renderer::new(
             crate::fonts::GEIST,
@@ -8062,13 +8292,13 @@ mod tests {
 
         fn scrollable(
             &mut self,
-            _id: Option<&iced::widget::Id>,
+            id: Option<&iced::widget::Id>,
             bounds: Rectangle,
             _content_bounds: Rectangle,
             translation: iced::Vector,
             state: &mut dyn iced::advanced::widget::operation::Scrollable,
         ) {
-            if bounds.height <= 28. * 1.5 {
+            if id != Some(&iced::widget::Id::new("timeline-tracks")) {
                 return;
             }
             self.translation = Some(translation);
@@ -12725,5 +12955,29 @@ mod tests {
             kerframe_audio::PlaybackCommand::StartArmed { token }
         );
         Ok(())
+    }
+    #[test]
+    fn runtime_event_message_ignores_captured_text_input_shortcuts() {
+        use iced::keyboard::key::{Code, Physical};
+        use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
+        let space = iced::Event::Keyboard(KeyEvent::KeyPressed {
+            key: Key::Named(iced::keyboard::key::Named::Space),
+            modified_key: Key::Named(iced::keyboard::key::Named::Space),
+            physical_key: Physical::Code(Code::Space),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some(" ".into()),
+            repeat: false,
+        });
+        let window = iced::window::Id::unique();
+        assert!(
+            super::runtime_event_message(space.clone(), iced::event::Status::Captured, window)
+                .is_none(),
+            "shortcuts must not fire while a text input captures the key"
+        );
+        assert_eq!(
+            super::runtime_event_message(space, iced::event::Status::Ignored, window),
+            Some(Message::TogglePlayback)
+        );
     }
 }

@@ -8,6 +8,14 @@ use iced::advanced::{Clipboard, Shell};
 use iced::widget::{column, mouse_area, opaque, pin, responsive, stack, text_input};
 use iced::{Background, Border, Point, Rectangle, Shadow, Size, mouse};
 
+fn media_asset_name(asset: &kerframe_core::Asset) -> String {
+    std::path::Path::new(&asset.relative_path)
+        .file_name()
+        .or_else(|| std::path::Path::new(&asset.fallback_absolute_path).file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| asset.id.to_string())
+}
+
 pub(super) const FPS: [(&str, u32, u32); 8] = [
     ("23.976", 24000, 1001),
     ("24", 24, 1),
@@ -503,24 +511,35 @@ impl App {
         ];
         let mut tab_row = row![].spacing(2.0 * s).align_y(Alignment::Center);
         for (label, tab) in tabs {
-            tab_row = tab_row.push(self.tab(
+            let button = self.tab(
                 label,
                 layout.active_left_tab == tab,
                 Message::SetLeftTab(tab),
-            ));
+            );
+            let button: Element<'a, Message> = if tab == LeftTab::Media {
+                iced::widget::stack![
+                    button,
+                    canvas(browser::DropTarget(self, true))
+                        .width(Fill)
+                        .height(Fill)
+                ]
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .into()
+            } else {
+                button
+            };
+            tab_row = tab_row.push(button);
         }
         let header = self.panel_header(PanelKind::Left, tab_row.into());
         let body: Element<'a, Message> = match layout.active_left_tab {
             LeftTab::Media => self.media_panel_body(),
             LeftTab::History => self.history_panel_body(),
-            LeftTab::Explorer | LeftTab::Effects => container(
-                text(if layout.active_left_tab == LeftTab::Explorer {
-                    "Drop media here"
-                } else {
-                    "No effects available"
-                })
-                .size(style::FONT_CONTROL * s)
-                .color(self.tokens.ui.text_muted.to_iced()),
+            LeftTab::Explorer => self.explorer(),
+            LeftTab::Effects => container(
+                text("No effects available")
+                    .size(style::FONT_CONTROL * s)
+                    .color(self.tokens.ui.text_muted.to_iced()),
             )
             .center(Fill)
             .into(),
@@ -618,16 +637,19 @@ impl App {
                 None
             };
             list = list.push(
-                container(row)
-                    .width(Fill)
-                    .height(Length::Fixed(22.0 * s))
-                    .style(move |_| container::Style {
-                        background: background.map(Into::into),
-                        ..Default::default()
-                    }),
+                mouse_area(
+                    container(row)
+                        .width(Fill)
+                        .height(Length::Fixed(22.0 * s))
+                        .style(move |_| container::Style {
+                            background: background.map(Into::into),
+                            ..Default::default()
+                        }),
+                )
+                .on_press(Message::Browser(browser::Event::Jump(entry.index))),
             );
         }
-        list.padding([4.0 * s, 4.0 * s]).into()
+        iced::widget::scrollable(list.padding([4.0 * s, 4.0 * s])).into()
     }
 
     pub(super) fn inspector_panel<'a>(&'a self, layout: &UiLayout) -> Element<'a, Message> {
@@ -670,6 +692,69 @@ impl App {
             .align_y(Alignment::Center)
         };
         let detail: Element<'a, Message> = match layout.active_inspector_tab {
+            InspectorTab::FileInfo
+                if self.layout.active_left_tab == LeftTab::Explorer
+                    && self.browser.info.is_some() =>
+            {
+                self.browser.info.as_ref().map_or_else(
+                    || space().into(),
+                    |m| {
+                        column![
+                            info("Resolution", format!("{}×{}", m.width, m.height)),
+                            info("Codec", m.video_codec.clone().unwrap_or_default()),
+                            info("Duration", format!("{:.3} s", m.duration_us as f64 / 1e6)),
+                            info(
+                                "Frame rate",
+                                m.fps.map(crate::format::fps).unwrap_or_default()
+                            ),
+                            info("VFR", m.is_vfr.to_string()),
+                            info("Audio", m.audio_streams.len().to_string()),
+                        ]
+                        .padding(8. * s)
+                        .spacing(3. * s)
+                        .width(Fill)
+                        .clip(true)
+                        .into()
+                    },
+                )
+            }
+            InspectorTab::FileInfo
+                if self.layout.active_left_tab == LeftTab::Media
+                    && self
+                        .asset_selection
+                        .as_ref()
+                        .and_then(|id| project.find_asset(id))
+                        .is_some() =>
+            {
+                let asset = self
+                    .asset_selection
+                    .as_ref()
+                    .and_then(|id| project.find_asset(id));
+                asset.map_or_else(
+                    || space().into(),
+                    |asset| {
+                        let m = &asset.metadata;
+                        column![
+                            info("Name", media_asset_name(asset)),
+                            info("Kind", format!("{:?}", asset.kind)),
+                            info("Resolution", format!("{}×{}", m.width, m.height)),
+                            info("Codec", m.video_codec.clone().unwrap_or_default()),
+                            info("Duration", format!("{:.3} s", m.duration_us as f64 / 1e6)),
+                            info(
+                                "Frame rate",
+                                m.fps.map(crate::format::fps).unwrap_or_default()
+                            ),
+                            info("VFR", m.is_vfr.to_string()),
+                            info("Audio", m.audio_streams.len().to_string()),
+                        ]
+                        .padding(8. * s)
+                        .spacing(3. * s)
+                        .width(Fill)
+                        .clip(true)
+                        .into()
+                    },
+                )
+            }
             InspectorTab::FileInfo => column![
                 info("Project", project.metadata.name.clone()),
                 info("Resolution", format!("{}×{}", c.width, c.height)),

@@ -52,7 +52,9 @@ pollster = "1.0"
 iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
 iced_runtime = "0.14"
 iced_wgpu = "0.14"
+notify = "8.2"
 objc = "0.2"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "tokio"] }
 
 # CLI / async / diagnostics

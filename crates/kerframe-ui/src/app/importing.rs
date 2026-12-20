@@ -1,5 +1,6 @@
 //! OS drag-and-drop import: background probe/parsing and one atomic import transaction.
 
+use super::browser::Destination;
 use std::path::{Path, PathBuf};
 
 use iced::Task;
@@ -11,7 +12,7 @@ use kerframe_media::{ProbeResult, probe_file};
 
 use super::{App, Message};
 
-const STILL_IMPORT_DURATION_US: TimeUs = 5_000_000;
+pub(super) const STILL_IMPORT_DURATION_US: TimeUs = 5_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubtitleCue {
@@ -363,6 +364,136 @@ fn project_has_visual_clip(project: &Project) -> bool {
 
 impl App {
     pub(super) fn handle_file_dropped(&mut self, path: PathBuf) -> Task<Message> {
+        let destination = if self.cursor_over_media_pool() {
+            Destination::Pool
+        } else {
+            Destination::Timeline(self.transport.playhead_us(), None)
+        };
+        self.drop_at(path, destination)
+    }
+
+    pub(super) fn drop_existing_asset(
+        &mut self,
+        asset_id: kerframe_core::AssetId,
+        at: Destination,
+    ) -> Task<Message> {
+        let destination = match at {
+            Destination::Pool => {
+                self.asset_selection = Some(asset_id);
+                return Task::none();
+            }
+            Destination::Timeline(at, target) => (at, target),
+        };
+        let Some(asset) = self.snapshot.project().find_asset(&asset_id).cloned() else {
+            self.record_action_error("Dropped asset is no longer in the media pool".to_owned());
+            return Task::none();
+        };
+        let project = self.snapshot.project();
+        let (playhead, target) = destination;
+        let kind = asset.kind;
+        let metadata = asset.metadata.clone();
+        let duration = match kind {
+            AssetKind::Image => STILL_IMPORT_DURATION_US,
+            _ => metadata.duration_us,
+        }
+        .max(1);
+        let start = playhead.max(0);
+        let end = start.saturating_add(duration);
+        let has_visual = kind.is_visual();
+        let audio_streams = if matches!(kind, AssetKind::Video | AssetKind::Audio) {
+            metadata.audio_streams
+        } else {
+            Vec::new()
+        };
+        let needs_link =
+            has_visual && !audio_streams.is_empty() || (!has_visual && audio_streams.len() > 1);
+        let link_group: Option<LinkGroupId> = needs_link.then(|| {
+            self.engine
+                .fresh_link_group_id(&format!("drop_{}", asset.id))
+        });
+        let mut commands: Vec<EditCommand> = Vec::new();
+        let mut used_track_ids: Vec<TrackId> = Vec::new();
+        if has_visual {
+            let existing_track = project
+                .timeline
+                .tracks
+                .iter()
+                .filter(|track| {
+                    track.kind == TrackKind::Video
+                        && !track.locked
+                        && !clip_overlaps(track, start, end)
+                })
+                .min_by_key(|track| Some(&track.id) != target.as_ref())
+                .map(|track| track.id.clone());
+            let track_id = if let Some(id) = existing_track {
+                id
+            } else {
+                let id = self.engine.fresh_track_id("track_video");
+                commands.push(EditCommand::AddTrack {
+                    track: Track::new(id.clone(), TrackKind::Video, "Video"),
+                });
+                id
+            };
+            used_track_ids.push(track_id.clone());
+            let clip_id = self.engine.fresh_clip_id("asset_video");
+            let mut clip = Clip::new_media(clip_id, asset.id.clone(), start, 0, duration);
+            clip.link_group = link_group.clone();
+            commands.push(EditCommand::AddClip {
+                track_id,
+                clip: Box::new(clip),
+            });
+        }
+        for stream in &audio_streams {
+            let existing_track = project
+                .timeline
+                .tracks
+                .iter()
+                .filter(|track| {
+                    track.kind == TrackKind::Audio
+                        && !track.locked
+                        && !used_track_ids.contains(&track.id)
+                        && !clip_overlaps(track, start, end)
+                })
+                .min_by_key(|track| Some(&track.id) != target.as_ref())
+                .map(|track| track.id.clone());
+            let track_id = if let Some(id) = existing_track {
+                id
+            } else {
+                let id = self.engine.fresh_track_id("track_audio");
+                commands.push(EditCommand::AddTrack {
+                    track: Track::new(id.clone(), TrackKind::Audio, "Audio"),
+                });
+                id
+            };
+            used_track_ids.push(track_id.clone());
+            let clip_id = self.engine.fresh_clip_id("asset_audio");
+            let mut clip = Clip::new_media(clip_id, asset.id.clone(), start, 0, duration);
+            clip.audio.stream_index = stream.stream_index;
+            clip.link_group = link_group.clone();
+            commands.push(EditCommand::AddClip {
+                track_id,
+                clip: Box::new(clip),
+            });
+        }
+        if commands.is_empty() {
+            self.record_action_error("Dropped asset has no compatible stream".to_owned());
+            return Task::none();
+        }
+        match self.apply_transaction(Transaction::new(
+            "Add media to timeline",
+            EditSource::Human,
+            commands,
+        )) {
+            Ok(_) => {
+                self.action_error = None;
+                self.notify(format!("Added {}", asset.id), None);
+            }
+            Err(error) => self.record_action_error(format!("Drop rejected: {error}")),
+        }
+        Task::none()
+    }
+
+    pub(super) fn drop_at(&mut self, path: PathBuf, at: Destination) -> Task<Message> {
         let generation = self.project_generation;
         let project_dir = self.project_dir.clone();
         Task::perform(
@@ -374,11 +505,12 @@ impl App {
                 .await
                 .map_err(|error| format!("import task failed: {error}"))
                 .and_then(|result| result);
-                Message::ImportFinished {
+                Message::Browser(super::browser::Event::Imported(
                     generation,
                     path,
-                    result,
-                }
+                    at,
+                    Box::new(result),
+                ))
             },
             |message| message,
         )
@@ -389,6 +521,7 @@ impl App {
         generation: u64,
         path: PathBuf,
         result: Result<PreparedImport, String>,
+        at: Destination,
     ) -> Task<Message> {
         if generation != self.project_generation {
             return Task::none();
@@ -400,7 +533,7 @@ impl App {
                 return Task::none();
             }
         };
-        match self.apply_prepared_import(&path, prepared) {
+        match self.apply_prepared_import(&path, prepared, at) {
             Ok(outcome) => {
                 self.action_error = None;
                 self.notify(outcome.message, None);
@@ -420,9 +553,14 @@ impl App {
         &mut self,
         path: &Path,
         prepared: PreparedImport,
+        destination: Destination,
     ) -> Result<ImportOutcome, kerframe_core::CoreError> {
         let project = self.snapshot.project();
-        let playhead = self.transport.playhead_us();
+
+        let (playhead, target) = match &destination {
+            Destination::Timeline(at, track) => (*at, track.as_ref()),
+            Destination::Pool => (0, None),
+        };
         let mut commands: Vec<EditCommand> = Vec::new();
         match prepared {
             PreparedImport::Lut {
@@ -467,6 +605,11 @@ impl App {
                 })
             }
             PreparedImport::Subtitles { cues, .. } => {
+                if matches!(destination, Destination::Pool) {
+                    return Err(kerframe_core::CoreError::validation(
+                        "drop subtitles on the timeline to import cues",
+                    ));
+                }
                 let existing_empty_track = project
                     .timeline
                     .tracks
@@ -544,6 +687,20 @@ impl App {
                     });
                     id
                 };
+                if destination == Destination::Pool {
+                    if !commands.is_empty() {
+                        self.apply_transaction(Transaction::new(
+                            "Import to Media",
+                            EditSource::Human,
+                            commands,
+                        ))?;
+                    }
+                    self.asset_selection = Some(asset_id);
+                    return Ok(ImportOutcome {
+                        message: "Media imported".to_owned(),
+                        match_canvas: None,
+                    });
+                }
                 let duration = match kind {
                     AssetKind::Image => STILL_IMPORT_DURATION_US,
                     _ => metadata.duration_us,
@@ -565,11 +722,12 @@ impl App {
                         .timeline
                         .tracks
                         .iter()
-                        .find(|track| {
+                        .filter(|track| {
                             track.kind == TrackKind::Video
                                 && !track.locked
                                 && !clip_overlaps(track, start, end)
                         })
+                        .min_by_key(|track| Some(&track.id) != target)
                         .map(|track| track.id.clone());
                     let track_id = if let Some(id) = existing_track {
                         id
@@ -596,12 +754,13 @@ impl App {
                         .timeline
                         .tracks
                         .iter()
-                        .find(|track| {
+                        .filter(|track| {
                             track.kind == TrackKind::Audio
                                 && !track.locked
                                 && !used_track_ids.contains(&track.id)
                                 && !clip_overlaps(track, start, end)
                         })
+                        .min_by_key(|track| Some(&track.id) != target)
                         .map(|track| track.id.clone());
                     let clip_id = self.engine.fresh_clip_id(&format!(
                         "{}_audio_{}",

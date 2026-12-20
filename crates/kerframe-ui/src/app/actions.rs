@@ -60,6 +60,8 @@ pub(super) fn shortcut(event: iced::Event) -> Option<Message> {
         modifiers
     };
     let msg = match (code, modifiers) {
+        (Code::Enter, NONE) => Message::Browser(browser::Event::OpenSelection),
+        (Code::Space, NONE) => Message::TogglePlayback,
         (Code::KeyC, NONE) => Message::SetTimelineTool(TimelineTool::Razor),
         (Code::KeyV, NONE) => Message::SetTimelineTool(TimelineTool::Move),
         (Code::KeyC, CMD) => Message::Action(Action::Copy),
