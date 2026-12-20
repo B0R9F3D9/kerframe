@@ -38,7 +38,7 @@ impl MarqueeDrag {
 /// covers whole track rows; the horizontal range is converted to timeline time.
 pub(super) fn clips_in_marquee(
     project: &Project,
-    viewport: TimelineViewport,
+    viewport: &TimelineViewport,
     ui_scale: f32,
     origin: Point,
     current: Point,
@@ -50,7 +50,7 @@ pub(super) fn clips_in_marquee(
     if x1 <= x0 || y1 <= y0 {
         return Vec::new();
     }
-    let geometry = TimelineGeometry::new(viewport, ui_scale);
+    let geometry = TimelineGeometry::new(&viewport, ui_scale);
     if y1 <= geometry.ruler_height {
         return Vec::new();
     }

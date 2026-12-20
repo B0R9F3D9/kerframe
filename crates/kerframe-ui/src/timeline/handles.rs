@@ -67,7 +67,7 @@ fn volume_db_label(value: f32) -> String {
 impl TimelineProgram<'_> {
     pub(super) fn handle_at(&self, bounds: Rectangle, p: Point) -> Option<Handle> {
         let view = self.viewport_for_bounds(bounds);
-        let g = TrackLayout::new(view, self.tokens.ui_scale);
+        let g = TrackLayout::new(&view, self.tokens.ui_scale);
         let project = self.snapshot.project();
         let r = 6. * g.scale;
         if p.y < g.ruler_height {
@@ -79,7 +79,7 @@ impl TimelineProgram<'_> {
         if self.tool == TimelineTool::Razor {
             return None;
         }
-        let i = move_drag::exact_track_index(p.y, g, project.timeline.tracks.len())?;
+        let i = move_drag::exact_track_index(p.y, &g, project.timeline.tracks.len())?;
         let t = &project.timeline.tracks[i];
         let (top, bottom) = g.clip_vertical_range(i);
         if t.locked || !(top..=bottom).contains(&p.y) {
@@ -307,14 +307,14 @@ impl TimelineProgram<'_> {
     fn draw_fade_handles(
         &self,
         frame: &mut canvas::Frame,
-        v: TimelineViewport,
+        v: &TimelineViewport,
         state: &TimelineState,
     ) {
         if self.mode == TimelineMode::RulerOnly {
             return;
         }
         let project = self.snapshot.project();
-        let g = TrackLayout::new(v, self.tokens.ui_scale);
+        let g = TrackLayout::new(&v, self.tokens.ui_scale);
         let n = &self.tokens.nle;
         let scale = g.scale;
         let size = 5. * scale;
@@ -393,10 +393,10 @@ impl TimelineProgram<'_> {
         v: TimelineViewport,
         state: &TimelineState,
     ) {
-        let g = TrackLayout::new(v, self.tokens.ui_scale);
+        let g = TrackLayout::new(&v, self.tokens.ui_scale);
         let n = &self.tokens.nle;
         let command = state.handle.as_ref().and_then(|d| d.command.as_ref());
-        self.draw_fade_handles(frame, v, state);
+        self.draw_fade_handles(frame, &v, state);
         let range = match command {
             Some(Cmd::SetWorkArea { range }) => *range,
             _ => self.snapshot.project().timeline.work_area,
@@ -503,7 +503,7 @@ impl TimelineProgram<'_> {
             return;
         }
         let project = self.snapshot.project();
-        let g = TrackLayout::new(v, self.tokens.ui_scale);
+        let g = TrackLayout::new(&v, self.tokens.ui_scale);
         let line = &self.tokens.nle.clip_volume_line;
         let active = state.handle.as_ref().and_then(|drag| match &drag.handle {
             Handle::Volume(id, top, bottom) if drag.command.is_some() => {

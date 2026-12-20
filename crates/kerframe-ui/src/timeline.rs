@@ -122,9 +122,32 @@ pub trait TimelineMessage: Sized {
 
 impl TimelineMessage for () {}
 
+pub trait ViewportArg {
+    fn viewport(&self) -> &TimelineViewport;
+}
+
+impl ViewportArg for TimelineViewport {
+    fn viewport(&self) -> &TimelineViewport {
+        self
+    }
+}
+
+impl ViewportArg for &TimelineViewport {
+    fn viewport(&self) -> &TimelineViewport {
+        self
+    }
+}
+
+impl ViewportArg for &&TimelineViewport {
+    fn viewport(&self) -> &TimelineViewport {
+        self
+    }
+}
+
 /// Maps a pointer x-coordinate inside `bounds_width` to a clamped timeline timestamp.
 #[must_use]
-pub fn scrub_time_us(viewport: TimelineViewport, bounds_width: f32, x: f32) -> TimeUs {
+pub fn scrub_time_us(viewport: impl ViewportArg, bounds_width: f32, x: f32) -> TimeUs {
+    let viewport = viewport.viewport();
     let width = bounds_width.max(1.0);
     viewport
         .with_width(width)
@@ -296,54 +319,51 @@ pub enum TimelineError {
     InvalidViewport,
 }
 
-/// Session-only per-track base heights copied inline so viewport/geometry stay `Copy`.
-pub const MAX_SESSION_TRACK_HEIGHTS: usize = 32;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SessionTrackHeights {
-    len: u8,
-    values: [f32; MAX_SESSION_TRACK_HEIGHTS],
-}
+/// Session-only per-track base heights (logical pixels) shared behind an `Arc` so arbitrary
+/// track counts are supported without a fixed inline ceiling.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionTrackHeights(Arc<[f32]>);
 
 impl Default for SessionTrackHeights {
     fn default() -> Self {
-        Self {
-            len: 0,
-            values: [0.0; MAX_SESSION_TRACK_HEIGHTS],
-        }
+        Self(Arc::from([]))
     }
 }
 
 impl SessionTrackHeights {
     #[must_use]
     pub fn from_vec(heights: Vec<f32>, fallback: f32) -> Self {
-        let mut result = Self::default();
-        let mut len = 0usize;
-        for (index, height) in heights
+        let values: Vec<f32> = heights
             .into_iter()
-            .take(MAX_SESSION_TRACK_HEIGHTS)
-            .enumerate()
-        {
-            result.values[index] = if height.is_finite() && height > 0.0 {
-                height
-            } else {
-                fallback
-            };
-            len = index + 1;
-        }
-        result.len = len as u8;
-        result
+            .map(|height| {
+                if height.is_finite() && height > 0.0 {
+                    height
+                } else {
+                    fallback
+                }
+            })
+            .collect();
+        Self(Arc::from(values))
     }
 
     #[must_use]
     pub fn get(&self, index: usize) -> Option<f32> {
-        let len = usize::from(self.len);
-        (index < len && index < MAX_SESSION_TRACK_HEIGHTS).then(|| self.values[index])
+        self.0.get(index).copied()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
 /// Horizontal time viewport in microseconds plus pixel geometry.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TimelineViewport {
     pub start_us: TimeUs,
     pub end_us: TimeUs,
@@ -372,70 +392,74 @@ impl TimelineViewport {
     /// Installs session-only per-track base heights (logical pixels). Non-finite/non-positive
     /// entries fall back to the default track height.
     #[must_use]
-    pub fn with_track_heights(mut self, heights: Vec<f32>) -> Self {
-        self.track_heights = SessionTrackHeights::from_vec(heights, self.track_height);
-        self
+    pub fn with_track_heights(&self, heights: Vec<f32>) -> Self {
+        Self {
+            track_heights: SessionTrackHeights::from_vec(heights, self.track_height),
+            ..self.clone()
+        }
     }
 
     /// Removes the ruler inset for a scrollable tracks-only surface.
     #[must_use]
-    pub fn without_ruler(mut self) -> Self {
-        self.ruler_height = 0.0;
-        self
+    pub fn without_ruler(&self) -> Self {
+        Self {
+            ruler_height: 0.0,
+            ..self.clone()
+        }
     }
 
     #[must_use]
-    pub fn span_us(self) -> TimeUs {
+    pub fn span_us(&self) -> TimeUs {
         self.end_us - self.start_us
     }
 
     #[must_use]
-    pub fn time_to_x(self, time_us: TimeUs) -> f32 {
+    pub fn time_to_x(&self, time_us: TimeUs) -> f32 {
         let fraction = time_us.saturating_sub(self.start_us) as f64 / self.span_us() as f64;
         (fraction * f64::from(self.width)) as f32
     }
 
     #[must_use]
-    pub fn x_to_time(self, x: f32) -> TimeUs {
+    pub fn x_to_time(&self, x: f32) -> TimeUs {
         let fraction = f64::from(x) / f64::from(self.width);
         self.start_us
             .saturating_add(round_time_f64(fraction * self.span_us() as f64))
     }
 
     #[must_use]
-    pub fn with_width(self, width: f32) -> Self {
+    pub fn with_width(&self, width: f32) -> Self {
         Self {
             width: if width.is_finite() && width > 0.0 {
                 width
             } else {
                 self.width
             },
-            ..self
+            ..self.clone()
         }
     }
 
-    fn view(self) -> TimelineView {
+    fn view(&self) -> TimelineView {
         TimelineView {
             start_us: self.start_us,
             span_us: self.span_us(),
         }
     }
 
-    fn with_view(self, view: TimelineView) -> Self {
+    fn with_view(&self, view: TimelineView) -> Self {
         Self {
             start_us: view.start_us,
             end_us: view.end_us(),
-            ..self
+            ..self.clone()
         }
     }
 
     #[must_use]
-    pub fn normalized(self, bound_end_us: TimeUs) -> Self {
+    pub fn normalized(&self, bound_end_us: TimeUs) -> Self {
         self.with_view(self.view().normalize(bound_end_us))
     }
 
     #[must_use]
-    pub fn zoom_at_bounded(self, anchor_x: f32, factor: f64, bound_end_us: TimeUs) -> Self {
+    pub fn zoom_at_bounded(&self, anchor_x: f32, factor: f64, bound_end_us: TimeUs) -> Self {
         self.with_view(
             self.view()
                 .zoom_at_x(anchor_x, self.width, factor, bound_end_us),
@@ -443,17 +467,17 @@ impl TimelineViewport {
     }
 
     #[must_use]
-    pub fn pan_bounded(self, delta_us: TimeUs, bound_end_us: TimeUs) -> Self {
+    pub fn pan_bounded(&self, delta_us: TimeUs, bound_end_us: TimeUs) -> Self {
         self.with_view(self.view().pan_time(delta_us, bound_end_us))
     }
 
     #[must_use]
-    pub fn zoom_at(self, anchor_x: f32, factor: f64) -> Self {
+    pub fn zoom_at(&self, anchor_x: f32, factor: f64) -> Self {
         self.zoom_at_bounded(anchor_x, factor, TimeUs::MAX)
     }
 
     #[must_use]
-    pub fn pan(self, delta_us: TimeUs) -> Self {
+    pub fn pan(&self, delta_us: TimeUs) -> Self {
         let span_us = self.span_us();
         let start_us = self
             .start_us
@@ -464,7 +488,7 @@ impl TimelineViewport {
 }
 
 /// UI scale-aware timeline geometry shared by drawing and hit testing.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TrackLayout {
     pub scale: f32,
     pub ruler_height: f32,
@@ -476,7 +500,8 @@ pub struct TrackLayout {
 pub type TimelineGeometry = TrackLayout;
 impl TrackLayout {
     #[must_use]
-    pub fn new(viewport: TimelineViewport, ui_scale: f32) -> Self {
+    pub fn new(viewport: impl ViewportArg, ui_scale: f32) -> Self {
+        let viewport = viewport.viewport();
         let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
             ui_scale
         } else {
@@ -497,32 +522,21 @@ impl TrackLayout {
             scale,
             ruler_height: ruler_height * scale,
             track_height: base_track_height * scale,
-            track_heights: {
-                let mut scaled = SessionTrackHeights::default();
-                let mut len = 0usize;
-                for (index, slot) in scaled.values.iter_mut().enumerate() {
-                    let Some(height) = viewport.track_heights.get(index) else {
-                        break;
-                    };
-                    *slot = height * scale;
-                    len += 1;
-                }
-                scaled.len = len as u8;
-                scaled
-            },
+            track_heights: viewport.track_heights.clone(),
             clip_inset: CLIP_VERTICAL_INSET * scale,
         }
     }
 
     #[must_use]
-    pub fn track_height_at(self, track_index: usize) -> f32 {
+    pub fn track_height_at(&self, track_index: usize) -> f32 {
         self.track_heights
             .get(track_index)
+            .map(|height| height * self.scale)
             .unwrap_or(self.track_height)
     }
 
     #[must_use]
-    pub fn track_top(self, track_index: usize) -> f32 {
+    pub fn track_top(&self, track_index: usize) -> f32 {
         let mut top = self.ruler_height;
         for index in 0..track_index {
             top += self.track_height_at(index);
@@ -531,40 +545,52 @@ impl TrackLayout {
     }
 
     #[must_use]
-    pub fn clip_vertical_range(self, track_index: usize) -> (f32, f32) {
+    pub fn clip_vertical_range(&self, track_index: usize) -> (f32, f32) {
         let top = self.track_top(track_index);
         let height = self.track_height_at(track_index);
         (top + self.clip_inset, top + height - self.clip_inset)
     }
 
     #[must_use]
-    pub fn track_index_at_y(self, y: f32) -> usize {
-        if y < self.ruler_height {
+    pub fn track_index_at_y(&self, y: f32) -> usize {
+        if !y.is_finite()
+            || y < self.ruler_height
+            || !self.track_height.is_finite()
+            || self.track_height <= 0.0
+        {
             return 0;
         }
         let mut top = self.ruler_height;
-        let mut index = 0usize;
-        loop {
+        let count = self.track_heights.len();
+        for index in 0..count {
             let height = self.track_height_at(index);
+            if !height.is_finite() || height <= 0.0 {
+                continue;
+            }
             if y < top + height {
                 return index;
             }
             top += height;
-            index += 1;
-            if index > 100_000 {
-                return index;
-            }
         }
+        let rest = y - top;
+        if rest <= 0.0 {
+            return count;
+        }
+        let height = self.track_height_at(count);
+        if !height.is_finite() || height <= 0.0 {
+            return count;
+        }
+        count + (rest / height).floor().max(0.0) as usize
     }
 
     #[must_use]
-    pub fn clip_header_height(self) -> f32 {
+    pub fn clip_header_height(&self) -> f32 {
         CLIP_HEADER_HEIGHT * self.scale
     }
 
     /// Vertical range available to waveform/filmstrip/volume line below the clip title plate.
     #[must_use]
-    pub fn clip_content_range(self, track_index: usize) -> (f32, f32) {
+    pub fn clip_content_range(&self, track_index: usize) -> (f32, f32) {
         let (top, bottom) = self.clip_vertical_range(track_index);
         (top + self.clip_header_height(), bottom)
     }
@@ -613,13 +639,14 @@ pub fn nearest_frame_boundary_us(fps: Rational, time_us: TimeUs) -> TimeUs {
 #[must_use]
 pub fn hit_test_timeline<'a>(
     project: &'a Project,
-    viewport: TimelineViewport,
+    viewport: impl ViewportArg,
     ui_scale: f32,
     x: f32,
     y: f32,
     bounds_height: f32,
     locked_tracks: &BTreeSet<TrackId>,
 ) -> TimelineHit<'a> {
+    let viewport = viewport.viewport();
     let width = viewport.width;
     if !width.is_finite()
         || width <= 0.0
@@ -634,7 +661,7 @@ pub fn hit_test_timeline<'a>(
     {
         return TimelineHit::Outside;
     }
-    let geometry = TimelineGeometry::new(viewport, ui_scale);
+    let geometry = TimelineGeometry::new(&viewport, ui_scale);
     if y < geometry.ruler_height {
         return TimelineHit::Ruler;
     }
@@ -839,7 +866,8 @@ pub fn format_timecode_us(time_us: TimeUs) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
 }
 
-fn ruler_step_us(viewport: TimelineViewport, scale: f32) -> TimeUs {
+fn ruler_step_us(viewport: impl ViewportArg, scale: f32) -> TimeUs {
+    let viewport = viewport.viewport();
     let min_spacing = 96.0 * scale.max(1.0);
     let minimum = (viewport.span_us() as f64 * f64::from(min_spacing) / f64::from(viewport.width))
         .ceil() as TimeUs;
@@ -940,11 +968,12 @@ impl<'a> TimelineProgram<'a> {
     pub fn new(
         snapshot: Arc<ProjectSnapshot>,
         tokens: ThemeTokens,
-        viewport: TimelineViewport,
+        viewport: impl ViewportArg,
         playhead: Arc<dyn Fn() -> TimeUs + Send + Sync>,
         is_playing: Arc<dyn Fn() -> bool + Send + Sync>,
         cache: &'a canvas::Cache,
     ) -> Self {
+        let viewport = viewport.viewport().clone();
         Self {
             locked_tracks: snapshot
                 .project()
@@ -1069,8 +1098,9 @@ impl<'a> TimelineProgram<'a> {
         &mut self,
         snapshot: Arc<ProjectSnapshot>,
         tokens: ThemeTokens,
-        viewport: TimelineViewport,
+        viewport: impl ViewportArg,
     ) {
+        let viewport = viewport.viewport().clone();
         let changed = self.snapshot.revision() != snapshot.revision()
             || self.snapshot.identity() != snapshot.identity()
             || self.tokens != tokens
@@ -1109,7 +1139,7 @@ impl<'a> TimelineProgram<'a> {
     ) -> canvas::Geometry {
         let viewport = self.viewport_for_bounds(bounds);
         self.cache.draw(renderer, bounds.size(), |frame| {
-            self.draw_static(frame, viewport)
+            self.draw_static(frame, &viewport)
         })
     }
 
@@ -1129,15 +1159,15 @@ impl<'a> TimelineProgram<'a> {
             draw_move_overlay(
                 &mut overlay,
                 bounds.size(),
-                viewport,
+                &viewport,
                 &self.tokens,
                 self.snapshot.project(),
                 drag,
                 candidate,
             );
         }
-        self.draw_volume_lines(&mut overlay, viewport, state);
-        self.draw_handles(&mut overlay, viewport, state);
+        self.draw_volume_lines(&mut overlay, viewport.clone(), state);
+        self.draw_handles(&mut overlay, viewport.clone(), state);
         if let Some(marquee) = state.marquee
             && marquee.exceeded_threshold(self.tokens.ui_scale)
         {
@@ -1180,11 +1210,11 @@ impl<'a> TimelineProgram<'a> {
         let viewport = self.viewport_for_bounds(bounds);
         if let Some(cache) = self.label_cache {
             cache.draw(renderer, bounds.size(), |frame| {
-                self.draw_clip_labels(frame, viewport)
+                self.draw_clip_labels(frame, &viewport)
             })
         } else {
             let mut frame = canvas::Frame::new(renderer, bounds.size());
-            self.draw_clip_labels(&mut frame, viewport);
+            self.draw_clip_labels(&mut frame, &viewport);
             frame.into_geometry()
         }
     }
@@ -1198,20 +1228,20 @@ impl<'a> TimelineProgram<'a> {
         Some(media.build_gpu_frame(
             &self.snapshot,
             &self.tokens,
-            viewport,
+            viewport.clone(),
             bounds.width,
             bounds.height,
         ))
     }
 
-    fn draw_clip_labels(&self, frame: &mut canvas::Frame, viewport: TimelineViewport) {
+    fn draw_clip_labels(&self, frame: &mut canvas::Frame, viewport: &TimelineViewport) {
         if self.mode == TimelineMode::RulerOnly {
             return;
         }
         let size = frame.size();
         let tokens = &self.tokens;
         let project = self.snapshot.project();
-        let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
+        let geometry = TimelineGeometry::new(&viewport, tokens.ui_scale);
         let scale = geometry.scale;
         for (track_index, track) in project.timeline.tracks.iter().enumerate() {
             let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
@@ -1269,14 +1299,14 @@ impl<'a> TimelineProgram<'a> {
         }
     }
 
-    fn draw_static(&self, frame: &mut canvas::Frame, viewport: TimelineViewport) {
+    fn draw_static(&self, frame: &mut canvas::Frame, viewport: &TimelineViewport) {
         let size = frame.size();
         let tokens = &self.tokens;
         let background = tokens.ui.bg_base.to_iced();
         frame.fill_rectangle(Point::ORIGIN, size, background);
 
         let project = self.snapshot.project();
-        let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
+        let geometry = TimelineGeometry::new(&viewport, tokens.ui_scale);
         let scale = geometry.scale;
         let ruler_height = geometry.ruler_height;
         let ruler_color = tokens.nle.ruler_tick.to_iced();
@@ -1483,11 +1513,11 @@ fn begin_scrub<Message: TimelineMessage>(
     program: &TimelineProgram<'_>,
     state: &mut TimelineState,
     bounds: Rectangle,
-    viewport: TimelineViewport,
+    viewport: &TimelineViewport,
     rel_x: f32,
     origin: Point,
 ) -> canvas::Action<Message> {
-    let time = scrub_time_us(viewport, bounds.width, rel_x);
+    let time = scrub_time_us(&viewport, bounds.width, rel_x);
     state.scrubbing = true;
     state.scrub_dragged = false;
     state.scrub_origin = Some(origin);
@@ -1510,13 +1540,13 @@ fn handle_razor_press<Message: TimelineMessage>(
     program: &TimelineProgram<'_>,
     state: &mut TimelineState,
     bounds: Rectangle,
-    viewport: TimelineViewport,
+    viewport: &TimelineViewport,
     rel_x: f32,
     rel_y: f32,
 ) -> canvas::Action<Message> {
     let hit = hit_test_timeline(
         program.snapshot.project(),
-        viewport,
+        &viewport,
         program.tokens.ui_scale,
         rel_x,
         rel_y,
@@ -1528,7 +1558,7 @@ fn handle_razor_press<Message: TimelineMessage>(
             program,
             state,
             bounds,
-            viewport,
+            &viewport,
             rel_x,
             Point::new(bounds.x + rel_x, bounds.y + rel_y),
         );
@@ -1545,7 +1575,7 @@ fn handle_move_press<Message: TimelineMessage>(
     program: &TimelineProgram<'_>,
     state: &mut TimelineState,
     bounds: Rectangle,
-    viewport: TimelineViewport,
+    viewport: &TimelineViewport,
     rel_x: f32,
     rel_y: f32,
 ) -> canvas::Action<Message> {
@@ -1558,7 +1588,7 @@ fn handle_move_press<Message: TimelineMessage>(
     };
     let hit = hit_test_timeline(
         project,
-        viewport,
+        &viewport,
         program.tokens.ui_scale,
         rel_x,
         rel_y,
@@ -1570,14 +1600,14 @@ fn handle_move_press<Message: TimelineMessage>(
             program,
             state,
             bounds,
-            viewport,
+            &viewport,
             rel_x,
             Point::new(bounds.x + rel_x, bounds.y + rel_y),
         ),
         TimelineHit::Clip { clip, time_us } => {
-            let geometry = TimelineGeometry::new(viewport, program.tokens.ui_scale);
+            let geometry = TimelineGeometry::new(&viewport, program.tokens.ui_scale);
             let Some(track_index) =
-                move_drag::exact_track_index(rel_y, geometry, project.timeline.tracks.len())
+                move_drag::exact_track_index(rel_y, &geometry, project.timeline.tracks.len())
             else {
                 return canvas::Action::capture();
             };
@@ -1656,7 +1686,7 @@ fn update_clip_drag_cursor(
     let viewport = program.viewport_for_bounds(bounds);
     let candidate = move_drag::compute_clip_move(
         project,
-        viewport,
+        &viewport,
         program.tokens.ui_scale,
         &program.locked_tracks,
         &program.markers,
@@ -1728,7 +1758,7 @@ fn process_pending_cursor(
         }
         state.scrub_dragged = true;
         let viewport = program.viewport_for_bounds(bounds);
-        let time = scrub_time_us(viewport, bounds.width, rel.x);
+        let time = scrub_time_us(&viewport, bounds.width, rel.x);
         if let (Some(controller), Some(token)) = (&program.preview_controller, state.scrub_edit) {
             controller.scrub_update(token, time);
         }
@@ -1785,7 +1815,7 @@ fn finish_clip_drag_release<Message: TimelineMessage>(
         };
         move_drag::compute_clip_move(
             project,
-            program.viewport_for_bounds(bounds),
+            &program.viewport_for_bounds(bounds),
             program.tokens.ui_scale,
             &program.locked_tracks,
             &program.markers,
@@ -1913,7 +1943,7 @@ fn handle_mouse<Message: TimelineMessage>(
             let rel_y = p.y - bounds.y;
             let hit = hit_test_timeline(
                 project,
-                v,
+                &v,
                 program.tokens.ui_scale,
                 rel_x,
                 rel_y,
@@ -1925,7 +1955,7 @@ fn handle_mouse<Message: TimelineMessage>(
                 return Message::menu(p - state.scroll_offset, Some(clip.id.clone()), time)
                     .map(|m| canvas::Action::publish(m).and_capture());
             }
-            let geometry = TimelineGeometry::new(v, program.tokens.ui_scale);
+            let geometry = TimelineGeometry::new(&v, program.tokens.ui_scale);
             let track = (rel_y >= geometry.ruler_height && rel_x >= 0.0 && rel_x < v.width)
                 .then(|| {
                     project
@@ -1970,7 +2000,7 @@ fn handle_mouse<Message: TimelineMessage>(
                 let project = program.snapshot.project();
                 let hit = hit_test_timeline(
                     project,
-                    viewport,
+                    &viewport,
                     program.tokens.ui_scale,
                     rel_x,
                     rel_y,
@@ -2005,7 +2035,7 @@ fn handle_mouse<Message: TimelineMessage>(
             }
             if state.alt && program.tool == TimelineTool::Scrub {
                 return Some(handle_move_press(
-                    program, state, bounds, viewport, rel_x, rel_y,
+                    program, state, bounds, &viewport, rel_x, rel_y,
                 ));
             }
             Some(match program.tool {
@@ -2013,7 +2043,7 @@ fn handle_mouse<Message: TimelineMessage>(
                     let project = program.snapshot.project();
                     let hit = hit_test_timeline(
                         project,
-                        viewport,
+                        &viewport,
                         program.tokens.ui_scale,
                         rel_x,
                         rel_y,
@@ -2023,7 +2053,7 @@ fn handle_mouse<Message: TimelineMessage>(
                     let hit = match hit {
                         TimelineHit::LockedTrack { .. } => hit_test_timeline(
                             project,
-                            viewport,
+                            &viewport,
                             program.tokens.ui_scale,
                             rel_x,
                             rel_y,
@@ -2034,7 +2064,7 @@ fn handle_mouse<Message: TimelineMessage>(
                     };
                     match hit {
                         TimelineHit::Ruler => {
-                            begin_scrub(program, state, bounds, viewport, rel_x, position)
+                            begin_scrub(program, state, bounds, &viewport, rel_x, position)
                         }
                         TimelineHit::Clip { clip, .. } => Message::select(Some(clip.id.clone()))
                             .map_or_else(canvas::Action::capture, |message| {
@@ -2049,7 +2079,7 @@ fn handle_mouse<Message: TimelineMessage>(
                                 });
                                 canvas::Action::request_redraw().and_capture()
                             } else {
-                                begin_scrub(program, state, bounds, viewport, rel_x, position)
+                                begin_scrub(program, state, bounds, &viewport, rel_x, position)
                             }
                         }
                         TimelineHit::LockedTrack { .. } | TimelineHit::Outside => {
@@ -2058,10 +2088,10 @@ fn handle_mouse<Message: TimelineMessage>(
                     }
                 }
                 TimelineTool::Razor => {
-                    handle_razor_press(program, state, bounds, viewport, rel_x, rel_y)
+                    handle_razor_press(program, state, bounds, &viewport, rel_x, rel_y)
                 }
                 TimelineTool::Move => {
-                    handle_move_press(program, state, bounds, viewport, rel_x, rel_y)
+                    handle_move_press(program, state, bounds, &viewport, rel_x, rel_y)
                 }
             })
         }
@@ -2126,7 +2156,7 @@ fn handle_mouse<Message: TimelineMessage>(
                     let viewport = program.viewport_for_bounds(bounds);
                     let ids = marquee::clips_in_marquee(
                         program.snapshot.project(),
-                        viewport,
+                        &viewport,
                         program.tokens.ui_scale,
                         marquee.origin,
                         marquee.current,
@@ -2151,7 +2181,7 @@ fn handle_mouse<Message: TimelineMessage>(
                 let final_time = raw.map(|position| {
                     let position = clamp_point_to_bounds(position, bounds);
                     let viewport = program.viewport_for_bounds(bounds);
-                    scrub_time_us(viewport, bounds.width, position.x - bounds.x)
+                    scrub_time_us(&viewport, bounds.width, position.x - bounds.x)
                 });
                 if let Some(token) = state.scrub_edit.take()
                     && let Some(controller) = &program.preview_controller
@@ -2185,13 +2215,13 @@ fn handle_mouse<Message: TimelineMessage>(
 fn draw_move_overlay(
     frame: &mut canvas::Frame,
     size: Size,
-    viewport: TimelineViewport,
+    viewport: &TimelineViewport,
     tokens: &ThemeTokens,
     project: &Project,
     drag: &ClipDrag,
     candidate: &ClipMoveCandidate,
 ) {
-    let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
+    let geometry = TimelineGeometry::new(&viewport, tokens.ui_scale);
     let scale = geometry.scale;
     let track_index = candidate
         .target_track_index
@@ -2445,7 +2475,7 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
                 let viewport = self.viewport_for_bounds(bounds);
                 match hit_test_timeline(
                     self.snapshot.project(),
-                    viewport,
+                    &viewport,
                     self.tokens.ui_scale,
                     position.x - bounds.x,
                     position.y - bounds.y,
@@ -2476,7 +2506,7 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
                 };
                 match hit_test_timeline(
                     self.snapshot.project(),
-                    viewport,
+                    &viewport,
                     self.tokens.ui_scale,
                     position.x - bounds.x,
                     position.y - bounds.y,
@@ -2503,7 +2533,7 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
     ) -> Vec<canvas::Geometry> {
         let viewport = self.viewport_for_bounds(bounds);
         let static_geometry = self.cache.draw(renderer, bounds.size(), |frame| {
-            self.draw_static(frame, viewport)
+            self.draw_static(frame, &viewport)
         });
         let label_geometry = self.label_geometry(renderer, bounds);
         let overlay = self.draw_overlay_geometry(state, renderer, bounds);
@@ -2903,7 +2933,7 @@ mod tests {
             (3_600_000_000, 800.0, 1.0, 600_000_000),
         ] {
             let viewport = TimelineViewport::new(125_000, 125_000 + span, width)?;
-            assert_eq!(super::ruler_step_us(viewport, scale), step);
+            assert_eq!(super::ruler_step_us(&viewport, scale), step);
             assert!(viewport.time_to_x(125_000 + step) >= 96.0 * scale);
         }
         Ok(())
@@ -3002,7 +3032,7 @@ mod tests {
         let mut program = TimelineProgram::new(
             Arc::new(kerframe_core::ProjectSnapshot::new(1, project)),
             tokens.clone(),
-            viewport,
+            &viewport,
             Arc::new(|| 0),
             Arc::new(|| false),
             &cache,
@@ -3015,7 +3045,7 @@ mod tests {
                 Project::new(CanvasSettings::default()),
             )),
             tokens,
-            viewport,
+            &viewport,
         );
         program.invalidate_cache();
         Ok(())
@@ -3029,9 +3059,9 @@ mod tests {
         assert_eq!(timeline_end_us(&project), 2_500_000);
         assert_eq!(timeline_end_us(&Project::new(CanvasSettings::default())), 0);
         let viewport = TimelineViewport::new(1_000_000, 3_000_000, 1_000.0)?;
-        assert_eq!(scrub_time_us(viewport, 1_000.0, 500.0), 2_000_000);
-        assert_eq!(scrub_time_us(viewport, 1_000.0, -50.0), 1_000_000);
-        assert_eq!(scrub_time_us(viewport, 1_000.0, 5_000.0), 3_000_000);
+        assert_eq!(scrub_time_us(&viewport, 1_000.0, 500.0), 2_000_000);
+        assert_eq!(scrub_time_us(&viewport, 1_000.0, -50.0), 1_000_000);
+        assert_eq!(scrub_time_us(&viewport, 1_000.0, 5_000.0), 3_000_000);
         Ok(())
     }
 
@@ -3057,7 +3087,7 @@ mod tests {
         let program = TimelineProgram::new(
             snapshot,
             tokens.clone(),
-            viewport,
+            &viewport,
             Arc::new(move || playhead_transport.playhead_us()),
             Arc::new(|| false),
             &cache,
@@ -3201,7 +3231,7 @@ mod tests {
         let program = TimelineProgram::new(
             snapshot,
             tokens,
-            viewport,
+            &viewport,
             Arc::new(move || playhead_transport.playhead_us()),
             Arc::new(move || playing_flag.load(std::sync::atomic::Ordering::Acquire)),
             &cache,
@@ -3517,7 +3547,7 @@ mod tests {
         assert_eq!(bounded_pan.start_us, 3_000_000);
         assert_eq!(
             viewport.track_height,
-            TimelineGeometry::new(viewport, 1.0).track_height
+            TimelineGeometry::new(&viewport, 1.0).track_height
         );
 
         assert_eq!(fitted.zoom_at_ratio(0.5, f64::NAN, bound), fitted);
@@ -3562,7 +3592,7 @@ mod tests {
         let viewport = TimelineViewport::new(0, 10_000_000, 1_000.0)?;
         let locked = BTreeSet::new();
         let hit = |x: f32, y: f32, scale: f32| {
-            hit_test_timeline(&project, viewport, scale, x, y, 300.0, &locked)
+            hit_test_timeline(&project, &viewport, scale, x, y, 300.0, &locked)
         };
         assert_eq!(
             hit(50.0, 50.0, 1.0),
@@ -3616,7 +3646,7 @@ mod tests {
         assert_eq!(hit(50.0, 300.0, 1.0), TimelineHit::Outside);
         assert_eq!(hit(50.0, 150.0, 1.0), TimelineHit::Empty, "no third track");
 
-        let scaled = TimelineGeometry::new(viewport, 2.0);
+        let scaled = TimelineGeometry::new(&viewport, 2.0);
         assert_eq!(scaled.ruler_height, 44.0);
         assert_eq!(scaled.track_height, 112.0);
         assert_eq!(scaled.clip_vertical_range(0), (52.0, 148.0));
@@ -3647,7 +3677,8 @@ mod tests {
         );
 
         let panned = TimelineViewport::new(2_000_000, 6_000_000, 400.0)?;
-        let panned_hit = |x: f32| hit_test_timeline(&project, panned, 1.0, x, 50.0, 300.0, &locked);
+        let panned_hit =
+            |x: f32| hit_test_timeline(&project, &panned, 1.0, x, 50.0, 300.0, &locked);
         assert_eq!(
             panned_hit(0.0),
             TimelineHit::Clip {
@@ -3683,17 +3714,17 @@ mod tests {
         let mut locked_tracks = BTreeSet::new();
         locked_tracks.insert(TrackId::from("t1"));
         assert_eq!(
-            hit_test_timeline(&project, viewport, 1.0, 50.0, 50.0, 300.0, &locked_tracks),
+            hit_test_timeline(&project, &viewport, 1.0, 50.0, 50.0, 300.0, &locked_tracks),
             TimelineHit::LockedTrack {
                 track_id: &TrackId::from("t1")
             }
         );
         assert_eq!(
-            hit_test_timeline(&project, viewport, 1.0, 50.0, 10.0, 300.0, &locked_tracks),
+            hit_test_timeline(&project, &viewport, 1.0, 50.0, 10.0, 300.0, &locked_tracks),
             TimelineHit::Ruler
         );
         assert_eq!(
-            hit_test_timeline(&project, viewport, 1.0, 50.0, 128.0, 300.0, &locked_tracks),
+            hit_test_timeline(&project, &viewport, 1.0, 50.0, 128.0, 300.0, &locked_tracks),
             TimelineHit::Clip {
                 clip: project
                     .find_clip(&ClipId::from("second"))
@@ -3708,7 +3739,7 @@ mod tests {
 
     fn razor_split_target(
         project: &Project,
-        viewport: TimelineViewport,
+        viewport: impl super::ViewportArg,
         scale: f32,
         x: f32,
         y: f32,
@@ -3734,7 +3765,7 @@ mod tests {
         let locked = BTreeSet::new();
         let target = |project: &Project, time_us: TimeUs, y: f32| {
             let x = viewport.time_to_x(time_us);
-            razor_split_target(project, viewport, 1.0, x, y, 300.0, &locked)
+            razor_split_target(project, &viewport, 1.0, x, y, 300.0, &locked)
         };
         assert_eq!(
             target(&project, 500_000, 50.0),
@@ -3772,7 +3803,7 @@ mod tests {
         assert_eq!(
             razor_split_target(
                 &seam_project,
-                viewport,
+                &viewport,
                 1.0,
                 exact_seam,
                 50.0,
@@ -3792,7 +3823,7 @@ mod tests {
         assert_eq!(
             razor_split_target(
                 &seam_project,
-                viewport,
+                &viewport,
                 1.0,
                 viewport.time_to_x(500_000),
                 50.0,
@@ -3889,7 +3920,7 @@ mod tests {
         let razor = TimelineProgram::new(
             Arc::clone(&snapshot),
             tokens.clone(),
-            viewport,
+            &viewport,
             Arc::new(move || playhead_transport.playhead_us()),
             Arc::new(|| false),
             &cache,
@@ -4027,7 +4058,7 @@ mod tests {
         let scrub = TimelineProgram::new(
             Arc::clone(&snapshot),
             tokens.clone(),
-            viewport,
+            &viewport,
             Arc::new(move || playhead_transport.playhead_us()),
             Arc::new(|| false),
             &cache,
@@ -4208,7 +4239,7 @@ mod tests {
     fn move_program<'a>(
         snapshot: Arc<kerframe_core::ProjectSnapshot>,
         tokens: &crate::theme::ThemeTokens,
-        viewport: TimelineViewport,
+        viewport: impl super::ViewportArg,
         cache: &'a canvas::Cache,
         locked: &BTreeSet<TrackId>,
         markers: Vec<TimelineMarker>,
@@ -4238,7 +4269,7 @@ mod tests {
     fn move_program_with_controller<'a>(
         snapshot: Arc<kerframe_core::ProjectSnapshot>,
         tokens: &crate::theme::ThemeTokens,
-        viewport: TimelineViewport,
+        viewport: impl super::ViewportArg,
         cache: &'a canvas::Cache,
         locked: &BTreeSet<TrackId>,
         markers: Vec<TimelineMarker>,
@@ -4379,7 +4410,7 @@ mod tests {
         let program = move_program(
             Arc::clone(&snapshot),
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             Vec::new(),
@@ -4480,7 +4511,7 @@ mod tests {
         let program = move_program(
             Arc::clone(&snapshot),
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             Vec::new(),
@@ -4573,7 +4604,7 @@ mod tests {
         let program = move_program(
             Arc::clone(&snapshot),
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             Vec::new(),
@@ -4780,7 +4811,7 @@ mod tests {
                 i128::from(proposed),
                 duration,
                 radius,
-                viewport,
+                &viewport,
                 scale,
             )
         };
@@ -4923,7 +4954,7 @@ mod tests {
         let program = move_program(
             Arc::clone(&snapshot),
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             vec![TimelineMarker {
@@ -4983,7 +5014,7 @@ mod tests {
         let program = move_program_with_controller(
             Arc::clone(&snapshot),
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &BTreeSet::new(),
             Vec::new(),
@@ -4993,7 +5024,7 @@ mod tests {
         let after = move_program_with_controller(
             snapshot,
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &BTreeSet::new(),
             Vec::new(),
@@ -5036,7 +5067,7 @@ mod tests {
         let program = move_program(
             snapshot,
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &BTreeSet::new(),
             Vec::new(),
@@ -5070,7 +5101,7 @@ mod tests {
         let program = move_program(
             Arc::clone(&snapshot),
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             Vec::new(),
@@ -5223,7 +5254,7 @@ mod tests {
         let stale_program = move_program_with_controller(
             switched,
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             Vec::new(),
@@ -5252,7 +5283,7 @@ mod tests {
         let final_program = move_program_with_controller(
             final_snapshot,
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             Vec::new(),
@@ -5286,7 +5317,7 @@ mod tests {
         let locked_source = move_program(
             Arc::clone(&snapshot),
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             Vec::new(),
@@ -5313,7 +5344,7 @@ mod tests {
         let locked_target = move_program(
             Arc::clone(&snapshot),
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             Vec::new(),
@@ -5382,7 +5413,7 @@ mod tests {
         let program = move_program(
             Arc::clone(&snapshot),
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             Vec::new(),
@@ -5632,7 +5663,7 @@ mod tests {
         let program = TimelineProgram::new(
             snapshot,
             tokens,
-            viewport,
+            &viewport,
             Arc::new(|| 0),
             Arc::new(|| false),
             &cache,
@@ -5718,7 +5749,7 @@ mod tests {
         let program = move_program(
             Arc::clone(&snapshot),
             &tokens,
-            viewport,
+            &viewport,
             &cache,
             &locked,
             Vec::new(),
@@ -5783,7 +5814,7 @@ mod tests {
         let program = TimelineProgram::new(
             Arc::clone(&snapshot),
             tokens.clone(),
-            viewport,
+            &viewport,
             Arc::new(|| 0),
             Arc::new(|| false),
             &cache,
@@ -5884,7 +5915,7 @@ mod tests {
         let ruler = TimelineProgram::new(
             Arc::clone(&snapshot),
             tokens.clone(),
-            root,
+            &root,
             Arc::new(|| 0),
             Arc::new(|| false),
             &cache,
@@ -5893,7 +5924,7 @@ mod tests {
         let tracks = TimelineProgram::new(
             snapshot,
             tokens,
-            root,
+            &root,
             Arc::new(|| 0),
             Arc::new(|| false),
             &cache,
@@ -5908,6 +5939,44 @@ mod tests {
         );
         assert!(ruler_view.ruler_height > 0.0);
         assert_eq!(tracks_view.ruler_height, 0.0);
+        Ok(())
+    }
+    #[test]
+    fn session_track_heights_support_more_than_32_tracks_and_guard_index_queries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let heights: Vec<f32> = (0..40)
+            .map(|index| 36.0 + (index % 5) as f32 * 12.0)
+            .collect();
+        let viewport =
+            TimelineViewport::new(0, 10_000_000, 800.0)?.with_track_heights(heights.clone());
+        assert_eq!(viewport.track_heights.len(), 40);
+        let geometry = super::TrackLayout::new(&viewport, 1.0);
+        assert_eq!(geometry.track_height_at(39), heights[39]);
+        let expected_top: f32 = 22.0 + heights[..39].iter().sum::<f32>();
+        assert!((geometry.track_top(39) - expected_top).abs() < 0.01);
+        let middle = expected_top + heights[39] * 0.5;
+        assert_eq!(geometry.track_index_at_y(middle), 39);
+        // Unaccounted space after the explicit heights uses arithmetic with the default height.
+        let tail_y = geometry.track_top(40) + 56.0 * 2.5;
+        assert_eq!(geometry.track_index_at_y(tail_y), 42);
+        // Invalid coordinates never loop or panic.
+        assert_eq!(geometry.track_index_at_y(f32::NAN), 0);
+        assert_eq!(geometry.track_index_at_y(f32::INFINITY), 0);
+        assert_eq!(geometry.track_index_at_y(f32::NEG_INFINITY), 0);
+        assert_eq!(geometry.track_index_at_y(-1.0), 0);
+        // Invalid and non-positive explicit dimensions fall back safely instead of looping.
+        let bad = TimelineViewport::new(0, 10_000_000, 800.0)?.with_track_heights(vec![
+            0.0,
+            f32::NAN,
+            f32::INFINITY,
+            -4.0,
+        ]);
+        let bad_geometry = super::TrackLayout::new(&bad, 1.0);
+        assert_eq!(bad_geometry.track_height_at(0), DEFAULT_TRACK_HEIGHT);
+        assert_eq!(bad_geometry.track_height_at(1), DEFAULT_TRACK_HEIGHT);
+        assert_eq!(bad_geometry.track_height_at(2), DEFAULT_TRACK_HEIGHT);
+        assert_eq!(bad_geometry.track_height_at(3), DEFAULT_TRACK_HEIGHT);
+        assert_eq!(bad_geometry.track_index_at_y(22.0 + 56.0 * 3.5), 3);
         Ok(())
     }
 }

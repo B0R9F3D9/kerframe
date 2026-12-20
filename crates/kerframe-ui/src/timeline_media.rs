@@ -25,7 +25,7 @@ use crate::gpu_primitives::{
     ThumbnailAtlas, TileKey, encode_filmstrip_slots, encode_peak_bars_i16,
 };
 use crate::theme::ThemeTokens;
-use crate::timeline::{TimelineGeometry, TimelineViewport, visible_clips};
+use crate::timeline::{TimelineGeometry, TimelineViewport, ViewportArg, visible_clips};
 
 /// Base `.peaks` resolution requested by the timeline.
 pub const TIMELINE_PEAK_STEP_MS: u32 = 10;
@@ -458,12 +458,13 @@ impl TimelineMediaService {
         session: u64,
         project: &Project,
         project_dir: Option<&Path>,
-        viewport: TimelineViewport,
+        viewport: impl ViewportArg,
         canvas_width: f32,
         canvas_height: f32,
         ui_scale: f32,
         border_width: f32,
     ) {
+        let viewport = viewport.viewport().clone();
         if !canvas_width.is_finite()
             || !canvas_height.is_finite()
             || canvas_width < 1.0
@@ -473,11 +474,11 @@ impl TimelineMediaService {
         }
         let show_thumbnails = self.inner.show_thumbnails.load(Ordering::Acquire);
         let viewport = viewport.with_width(canvas_width);
-        let geometry = TimelineGeometry::new(viewport, ui_scale);
+        let geometry = TimelineGeometry::new(&viewport, ui_scale);
         let visible = visible_timeline_clips(
             project,
-            viewport,
-            geometry,
+            &viewport,
+            &geometry,
             canvas_height,
             ui_scale,
             border_width,
@@ -642,7 +643,7 @@ impl TimelineMediaService {
                     item.clip,
                     item.clip_visible_start_us,
                     item.clip_visible_end_us,
-                    viewport,
+                    &viewport,
                     item.content_rect,
                     ui_scale,
                     asset.kind == kerframe_core::AssetKind::Image,
@@ -912,10 +913,11 @@ impl TimelineMediaService {
         &self,
         snapshot: &ProjectSnapshot,
         tokens: &ThemeTokens,
-        viewport: TimelineViewport,
+        viewport: impl ViewportArg,
         canvas_width: f32,
         canvas_height: f32,
     ) -> Arc<TimelineGpuFrame> {
+        let viewport = viewport.viewport().clone();
         if !canvas_width.is_finite()
             || !canvas_height.is_finite()
             || canvas_width < 1.0
@@ -954,11 +956,11 @@ impl TimelineMediaService {
         {
             return Arc::clone(frame);
         }
-        let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
+        let geometry = TimelineGeometry::new(&viewport, tokens.ui_scale);
         let visible = visible_timeline_clips(
             snapshot.project(),
-            viewport,
-            geometry,
+            &viewport,
+            &geometry,
             canvas_height,
             tokens.ui_scale,
             tokens.metrics.border_width,
@@ -1054,7 +1056,7 @@ impl TimelineMediaService {
                     item.clip,
                     item.clip_visible_start_us,
                     item.clip_visible_end_us,
-                    viewport,
+                    &viewport,
                     item.content_rect,
                     tokens.ui_scale,
                     item.asset_kind == kerframe_core::AssetKind::Image,
@@ -1657,8 +1659,8 @@ struct VisibleClip<'a> {
 
 fn visible_timeline_clips<'a>(
     project: &'a Project,
-    viewport: TimelineViewport,
-    geometry: TimelineGeometry,
+    viewport: &TimelineViewport,
+    geometry: &TimelineGeometry,
     canvas_height: f32,
     ui_scale: f32,
     border_width: f32,
@@ -1758,7 +1760,7 @@ fn filmstrip_slot_plans(
     clip: &Clip,
     visible_start_us: TimeUs,
     visible_end_us: TimeUs,
-    viewport: TimelineViewport,
+    viewport: &TimelineViewport,
     content_rect: Rectangle,
     ui_scale: f32,
     is_still_image: bool,
@@ -1974,7 +1976,7 @@ mod tests {
     fn pump_until(
         service: &TimelineMediaService,
         project: &Project,
-        viewport: TimelineViewport,
+        viewport: &TimelineViewport,
         deadline: Instant,
         mut ready: impl FnMut() -> bool,
     ) -> bool {
@@ -1982,7 +1984,7 @@ mod tests {
             if service.has_events() {
                 let _ = service.process_ready_events();
             }
-            service.sync_visible(1, project, None, viewport, 800.0, 300.0, 1.0, 1.0);
+            service.sync_visible(1, project, None, &viewport, 800.0, 300.0, 1.0, 1.0);
             if ready() {
                 return true;
             }
@@ -2055,8 +2057,8 @@ mod tests {
         let tokens = registry
             .resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())
             .expect("tokens");
-        let ready = pump_until(&service, &project, viewport, deadline, || {
-            let frame = service.build_gpu_frame(&snapshot, &tokens, viewport, 800.0, 300.0);
+        let ready = pump_until(&service, &project, &viewport, deadline, || {
+            let frame = service.build_gpu_frame(&snapshot, &tokens, &viewport, 800.0, 300.0);
             frame.peaks.as_ref().is_some_and(|peaks| peaks.count() > 0)
                 && frame
                     .filmstrip
@@ -2068,13 +2070,13 @@ mod tests {
         // be drawn immediately without cancelling/restarting thumbnail workers or rereading .tpack.
         let resized_viewport =
             TimelineViewport::new(0, 3_000_000, 801.0).expect("resized viewport");
-        service.sync_visible(1, &project, None, resized_viewport, 801.0, 300.0, 1.0, 1.0);
+        service.sync_visible(1, &project, None, &resized_viewport, 801.0, 300.0, 1.0, 1.0);
         assert_eq!(
             service.pending_counts().1,
             0,
             "resize within cached keyframes must not schedule new thumbnail batches"
         );
-        let resized = service.build_gpu_frame(&snapshot, &tokens, resized_viewport, 801.0, 300.0);
+        let resized = service.build_gpu_frame(&snapshot, &tokens, &resized_viewport, 801.0, 300.0);
         assert!(
             resized
                 .filmstrip
@@ -2100,8 +2102,8 @@ mod tests {
         let service_b = TimelineMediaService::with_cache_root(&cache_root, 2);
         service_b.reset_project(2);
         let deadline = Instant::now() + Duration::from_secs(30);
-        let ready_b = pump_until(&service_b, &project, viewport, deadline, || {
-            let frame = service_b.build_gpu_frame(&snapshot, &tokens, viewport, 800.0, 300.0);
+        let ready_b = pump_until(&service_b, &project, &viewport, deadline, || {
+            let frame = service_b.build_gpu_frame(&snapshot, &tokens, &viewport, 800.0, 300.0);
             frame
                 .filmstrip
                 .as_ref()
@@ -2140,9 +2142,9 @@ mod tests {
             .insert(replacement_asset.id.clone(), Arc::new(replacement_asset));
         let replaced_snapshot = kerframe_core::ProjectSnapshot::new(1, replaced.clone());
         let deadline = Instant::now() + Duration::from_secs(30);
-        let ready_replaced = pump_until(&service_b, &replaced, viewport, deadline, || {
+        let ready_replaced = pump_until(&service_b, &replaced, &viewport, deadline, || {
             let frame =
-                service_b.build_gpu_frame(&replaced_snapshot, &tokens, viewport, 800.0, 300.0);
+                service_b.build_gpu_frame(&replaced_snapshot, &tokens, &viewport, 800.0, 300.0);
             frame
                 .filmstrip
                 .as_ref()
@@ -2176,7 +2178,7 @@ mod tests {
             missing_assets.insert(id.clone(), Arc::new(asset));
         }
         missing.assets = missing_assets;
-        service_b.sync_visible(2, &missing, None, viewport, 800.0, 300.0, 1.0, 1.0);
+        service_b.sync_visible(2, &missing, None, &viewport, 800.0, 300.0, 1.0, 1.0);
         assert_eq!(service_b.pending_counts(), (0, 0));
     }
 
@@ -2209,7 +2211,7 @@ mod tests {
         project.push_track(track);
         let viewport = TimelineViewport::new(0, 3_000_000, 800.0).expect("viewport");
         let service = TimelineMediaService::with_cache_root(dir.path(), 9);
-        service.sync_visible(9, &project, None, viewport, 800.0, 300.0, 1.0, 1.0);
+        service.sync_visible(9, &project, None, &viewport, 800.0, 300.0, 1.0, 1.0);
         assert!(service.pending_counts().0 > 0);
         let wake = async {
             loop {
@@ -2257,7 +2259,7 @@ mod tests {
             &clip,
             1_250_000,
             1_750_000,
-            viewport,
+            &viewport,
             Rectangle {
                 x: 0.0,
                 y: 0.0,
@@ -2409,7 +2411,7 @@ mod tests {
         }
         // Zoom to the full 12s clip over 1200px: 1200 10ms bars per track, 10 tracks.
         let viewport = TimelineViewport::new(0, 12_000_000, 1200.0)?;
-        let frame = service.build_gpu_frame(&snapshot, &tokens, viewport, 1200.0, 600.0);
+        let frame = service.build_gpu_frame(&snapshot, &tokens, &viewport, 1200.0, 600.0);
         let peaks = frame.peaks.as_ref().ok_or("peaks primitive")?;
         assert_eq!(peaks.count(), 12_000);
         assert_eq!(peaks.bars().len(), 12_000);
@@ -2420,18 +2422,18 @@ mod tests {
                 && bar.rect[2] <= 1.001),
             "instanced bars stay inside clip/viewport bounds"
         );
-        let cached = service.build_gpu_frame(&snapshot, &tokens, viewport, 1200.0, 600.0);
+        let cached = service.build_gpu_frame(&snapshot, &tokens, &viewport, 1200.0, 600.0);
         assert!(
             Arc::ptr_eq(&frame, &cached),
             "unchanged zoom/viewport reuses the cached GPU frame without re-encoding"
         );
         let mut recolored = tokens.clone();
         recolored.nle.waveform_fill.a ^= 1;
-        let changed = service.build_gpu_frame(&snapshot, &recolored, viewport, 1200.0, 600.0);
+        let changed = service.build_gpu_frame(&snapshot, &recolored, &viewport, 1200.0, 600.0);
         assert!(!Arc::ptr_eq(&frame, &changed));
         // Zoomed in to 1s over 1200px: only 100 source bars per track are encoded (1000 total).
         let zoomed = TimelineViewport::new(0, 1_000_000, 1200.0)?;
-        let frame = service.build_gpu_frame(&snapshot, &tokens, zoomed, 1200.0, 600.0);
+        let frame = service.build_gpu_frame(&snapshot, &tokens, &zoomed, 1200.0, 600.0);
         assert_eq!(
             frame
                 .peaks
@@ -2656,7 +2658,7 @@ mod tests {
         project.push_track(track);
         let viewport = TimelineViewport::new(0, 3_000_000, 800.0).expect("viewport");
         let service = TimelineMediaService::with_cache_root(dir.path(), 1);
-        service.sync_visible(1, &project, None, viewport, 800.0, 300.0, 1.0, 1.0);
+        service.sync_visible(1, &project, None, &viewport, 800.0, 300.0, 1.0, 1.0);
         assert!(service.pending_counts().0 > 0);
         service.reset_project(2);
         assert_eq!(service.session(), 2);
@@ -2672,7 +2674,7 @@ mod tests {
         let tokens = registry
             .resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())
             .expect("tokens");
-        let frame = service.build_gpu_frame(&snapshot, &tokens, viewport, 800.0, 300.0);
+        let frame = service.build_gpu_frame(&snapshot, &tokens, &viewport, 800.0, 300.0);
         assert!(frame.peaks.is_none());
         assert_eq!(service.session(), 2);
     }
@@ -2703,7 +2705,7 @@ mod tests {
         project.push_track(track);
         let viewport = TimelineViewport::new(0, 2_000_000, 800.0).expect("viewport");
         let service = TimelineMediaService::with_cache_root(dir.path(), 1);
-        service.sync_visible(1, &project, None, viewport, 800.0, 300.0, 1.0, 1.0);
+        service.sync_visible(1, &project, None, &viewport, 800.0, 300.0, 1.0, 1.0);
         assert!(
             service.pending_counts().1 > 0,
             "thumbnails are requested by default"
@@ -2714,21 +2716,21 @@ mod tests {
             0,
             "hiding thumbnails cancels queued thumbnail batches"
         );
-        service.sync_visible(1, &project, None, viewport, 800.0, 300.0, 1.0, 1.0);
+        service.sync_visible(1, &project, None, &viewport, 800.0, 300.0, 1.0, 1.0);
         assert_eq!(service.pending_counts().1, 0);
         let snapshot = kerframe_core::ProjectSnapshot::new(0, project);
         let registry = crate::theme::ThemeRegistry::builtin();
         let tokens = registry
             .resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())
             .expect("tokens");
-        let frame = service.build_gpu_frame(&snapshot, &tokens, viewport, 800.0, 300.0);
+        let frame = service.build_gpu_frame(&snapshot, &tokens, &viewport, 800.0, 300.0);
         assert!(frame.filmstrip.is_none());
         service.set_show_thumbnails(true);
         service.sync_visible(
             1,
             &snapshot.project().clone(),
             None,
-            viewport,
+            &viewport,
             800.0,
             300.0,
             1.0,

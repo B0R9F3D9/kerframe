@@ -1812,7 +1812,7 @@ impl App {
         let ruler_program = TimelineProgram::new(
             Arc::clone(&self.snapshot),
             self.tokens.clone(),
-            viewport,
+            viewport.clone(),
             Arc::clone(&playhead),
             Arc::clone(&is_playing),
             &self.ruler_cache,
@@ -1998,7 +1998,7 @@ impl App {
             let timeline = TimelineProgram::new(
                 Arc::clone(&self.snapshot),
                 self.tokens.clone(),
-                viewport,
+                viewport.clone(),
                 Arc::clone(&playhead),
                 Arc::clone(&is_playing),
                 &self.timeline_cache,
@@ -5331,7 +5331,7 @@ mod tests {
                 messages.is_empty(),
                 "scrubbing must not publish App messages (group {group})"
             );
-            let expected_time = scrub_time_us(viewport, bounds.width, last_point.x - bounds.x);
+            let expected_time = scrub_time_us(&viewport, bounds.width, last_point.x - bounds.x);
             assert_eq!(app.transport().playhead_us(), expected_time);
             assert_eq!(
                 app.active_interactive_edit().map(|edit| edit.kind),
@@ -5431,7 +5431,7 @@ mod tests {
             assert!(moved.captured);
             assert!(messages.is_empty());
         }
-        let release_expect = scrub_time_us(viewport, bounds.width, release_point.x - bounds.x);
+        let release_expect = scrub_time_us(&viewport, bounds.width, release_point.x - bounds.x);
         let release = widget_event(
             &widget,
             &mut state,
@@ -8675,7 +8675,7 @@ mod tests {
         assert!(!app.can_undo());
         // Geometry places the second track below the resized first track.
         let viewport = app.timeline_viewport(800.0);
-        let geometry = crate::timeline::TrackLayout::new(viewport, 1.0);
+        let geometry = crate::timeline::TrackLayout::new(&viewport, 1.0);
         assert_eq!(geometry.track_height_at(0), 84.0);
         assert_eq!(geometry.track_top(1), geometry.ruler_height + 84.0);
         assert_eq!(geometry.track_index_at_y(geometry.ruler_height + 70.0), 0);
@@ -8970,6 +8970,84 @@ mod tests {
         assert_eq!(opacity(&app, "b"), Some(Animated::Static(0.6)));
         app.undo()?;
         assert_eq!(opacity(&app, "b"), Some(Animated::Static(0.8)));
+        Ok(())
+    }
+    #[test]
+    fn compact_36px_header_fits_and_headers_share_geometry_beyond_32_tracks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::advanced::layout;
+        use iced::advanced::widget::Tree;
+        ensure_test_fonts();
+        let renderer = test_renderer()?;
+        let mut project = Project::new(CanvasSettings::default());
+        for index in 0..40 {
+            let clip_id = format!("clip-{index}");
+            push_text_track(
+                &mut project,
+                &format!("track-{index}"),
+                &[(clip_id.as_str(), 0, 1_000_000)],
+            );
+        }
+        let mut app = test_app_with_project(project)?;
+        assert!(app.set_track_height(TrackId::from("track-0"), 36.0));
+        assert!(app.set_track_height(TrackId::from("track-39"), 84.0));
+        let viewport = app.timeline_viewport(800.0);
+        let geometry = crate::timeline::TrackLayout::new(&viewport, 1.0);
+        assert_eq!(geometry.track_height_at(0), 36.0);
+        assert_eq!(geometry.track_height_at(39), 84.0);
+        let expected_top = 22.0 + 36.0 + 38.0 * 56.0;
+        assert!((geometry.track_top(39) - expected_top).abs() < 0.01);
+
+        let mut element = app.headers();
+        let mut tree = Tree::new(&element);
+        let size = iced::Size::new(206.0, 3_000.0);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, size),
+        );
+        let mut probe = TextProbe::default();
+        element.as_widget_mut().operate(
+            &mut tree,
+            layout::Layout::new(&node),
+            &renderer,
+            &mut probe,
+        );
+        let labels: Vec<&str> = probe.texts.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(
+            labels.contains(&"T40"),
+            "40th track header not rendered: {labels:?}"
+        );
+        let row0_texts: Vec<_> = probe
+            .texts
+            .iter()
+            .filter(|(_, bounds)| bounds.y < 36.5)
+            .collect();
+        assert!(!row0_texts.is_empty());
+        for (text, bounds) in &probe.texts {
+            assert!(
+                bounds.y >= -0.5,
+                "header text {text} clipped above: {bounds:?}"
+            );
+        }
+        for (text, bounds) in row0_texts {
+            assert!(
+                bounds.y + bounds.height <= 36.5,
+                "compact 36px header text {text} clipped: {bounds:?}"
+            );
+        }
+        let header_last_top = expected_top - crate::timeline::RULER_HEIGHT;
+        let last_text = probe
+            .texts
+            .iter()
+            .find(|(text, _)| text == "T40")
+            .ok_or("T40 text")?;
+        assert!(
+            last_text.1.y >= header_last_top - 0.5,
+            "T40 at {:?} expected >= {header_last_top}",
+            last_text.1
+        );
+        assert!(last_text.1.y + last_text.1.height <= header_last_top + 84.5);
         Ok(())
     }
 }

@@ -103,7 +103,7 @@ impl ClipDrag {
     }
 }
 
-fn raw_track_index(rel_y: f32, geometry: TimelineGeometry) -> Option<usize> {
+fn raw_track_index(rel_y: f32, geometry: &TimelineGeometry) -> Option<usize> {
     if !rel_y.is_finite()
         || !geometry.ruler_height.is_finite()
         || !geometry.track_height.is_finite()
@@ -117,7 +117,7 @@ fn raw_track_index(rel_y: f32, geometry: TimelineGeometry) -> Option<usize> {
 
 pub(super) fn exact_track_index(
     rel_y: f32,
-    geometry: TimelineGeometry,
+    geometry: &TimelineGeometry,
     track_count: usize,
 ) -> Option<usize> {
     let index = raw_track_index(rel_y, geometry)?;
@@ -142,7 +142,7 @@ pub(super) fn locate_drag_clip<'a>(
 
 pub(super) fn compute_clip_move(
     project: &Project,
-    viewport: TimelineViewport,
+    viewport: &TimelineViewport,
     ui_scale: f32,
     locked_tracks: &BTreeSet<TrackId>,
     markers: &[TimelineMarker],
@@ -153,7 +153,7 @@ pub(super) fn compute_clip_move(
     pointer_x: f32,
     pointer_y: f32,
 ) -> ClipMoveCandidate {
-    let geometry = TimelineGeometry::new(viewport, ui_scale);
+    let geometry = TimelineGeometry::new(&viewport, ui_scale);
     let width = if viewport.width.is_finite() && viewport.width > 0.0 {
         viewport.width
     } else {
@@ -164,7 +164,7 @@ pub(super) fn compute_clip_move(
     let raw = i128::from(pointer_time) - i128::from(drag.grab_offset_us);
     let proposed = raw.clamp(0, i128::from(max_start)) as TimeUs;
     let tracks = &project.timeline.tracks;
-    let Some((target_track_index, target_track)) = raw_track_index(pointer_y, geometry)
+    let Some((target_track_index, target_track)) = raw_track_index(pointer_y, &geometry)
         .and_then(|index| tracks.get(index).map(|track| (index, track)))
     else {
         return ClipMoveCandidate {
@@ -451,7 +451,7 @@ fn overlaps_track(track: &Track, clip_id: &ClipId, start: TimeUs, duration: Time
     false
 }
 
-fn pixel_radius_us(viewport: TimelineViewport, radius_px: f32, ui_scale: f32) -> TimeUs {
+fn pixel_radius_us(viewport: &TimelineViewport, radius_px: f32, ui_scale: f32) -> TimeUs {
     let span = viewport.span_us();
     if span <= 0
         || !viewport.width.is_finite()
@@ -521,7 +521,7 @@ pub(super) fn snap_clip_move_start(
     proposed_start: i128,
     duration: TimeUs,
     radius_px: f32,
-    viewport: TimelineViewport,
+    viewport: &TimelineViewport,
     ui_scale: f32,
 ) -> (TimeUs, Option<ClipMoveSnap>) {
     let max_start = TimeUs::MAX - duration.max(0);
