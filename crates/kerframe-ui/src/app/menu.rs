@@ -301,25 +301,55 @@ impl App {
                 }
             } else if let Some((point, track, time)) = &self.gap_menu {
                 pos = *point;
-                let gap_track = track.as_ref().cloned().filter(|id| {
-                    self.snapshot
-                        .project()
-                        .find_track(id)
-                        .is_some_and(|(_, track)| !track.locked)
+                let gap_track = track.as_ref().and_then(|track_id| {
+                    let (_, track) = self.snapshot.project().find_track(track_id)?;
+                    if track.locked {
+                        return None;
+                    }
+                    let next_index = track
+                        .clips
+                        .partition_point(|clip| clip.timeline_start < *time);
+                    if next_index
+                        .checked_sub(1)
+                        .and_then(|index| track.clips.get(index))
+                        .is_some_and(|previous| previous.timeline_end() > *time)
+                    {
+                        return None;
+                    }
+                    let next = track.clips.get(next_index)?;
+                    let gap_start = if next_index > 0 {
+                        track.clips[next_index - 1].timeline_end().max(0)
+                    } else {
+                        0
+                    };
+                    let gap_end = next.timeline_start;
+                    (gap_start <= *time && *time < gap_end && gap_end > gap_start)
+                        .then(|| track_id.clone())
                 });
                 if let Some(track_id) = gap_track {
-                    items.push((
-                        "Ripple Delete Gap",
-                        Message::Edit(
-                            self.snapshot.identity(),
-                            self.snapshot.revision(),
-                            Box::new(EditCommand::RippleDeleteGap {
-                                track_id,
-                                start_us: *time,
-                                ripple_scope: kerframe_core::RippleScope::AllUnlockedTracks,
-                            }),
+                    for (label, ripple_scope) in [
+                        (
+                            "Ripple Delete Gap",
+                            kerframe_core::RippleScope::AllUnlockedTracks,
                         ),
-                    ));
+                        (
+                            "Ripple Delete Gap (Track Only)",
+                            kerframe_core::RippleScope::TrackOnly,
+                        ),
+                    ] {
+                        items.push((
+                            label,
+                            Message::Edit(
+                                self.snapshot.identity(),
+                                self.snapshot.revision(),
+                                Box::new(EditCommand::RippleDeleteGap {
+                                    track_id: track_id.clone(),
+                                    start_us: *time,
+                                    ripple_scope,
+                                }),
+                            ),
+                        ));
+                    }
                 }
                 items.extend([
                     ("Paste", Message::Action(Action::Paste)),

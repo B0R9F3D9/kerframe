@@ -1950,9 +1950,10 @@ fn handle_mouse<Message: TimelineMessage>(
                 bounds.height,
                 &BTreeSet::new(),
             );
-            let time = nearest_frame_boundary_us(project.canvas.fps, v.x_to_time(rel_x));
+            let raw_time = v.x_to_time(rel_x);
+            let clip_time = nearest_frame_boundary_us(project.canvas.fps, raw_time);
             if let TimelineHit::Clip { clip, .. } = hit {
-                return Message::menu(p - state.scroll_offset, Some(clip.id.clone()), time)
+                return Message::menu(p - state.scroll_offset, Some(clip.id.clone()), clip_time)
                     .map(|m| canvas::Action::publish(m).and_capture());
             }
             let geometry = TimelineGeometry::new(&v, program.tokens.ui_scale);
@@ -1966,11 +1967,11 @@ fn handle_mouse<Message: TimelineMessage>(
                 })
                 .flatten();
             if track.is_some()
-                && let Some(message) = Message::empty_menu(p - state.scroll_offset, track, time)
+                && let Some(message) = Message::empty_menu(p - state.scroll_offset, track, raw_time)
             {
                 return Some(canvas::Action::publish(message).and_capture());
             }
-            Message::menu(p - state.scroll_offset, None, time)
+            Message::menu(p - state.scroll_offset, None, clip_time)
                 .map(|m| canvas::Action::publish(m).and_capture())
         }
 
@@ -2071,16 +2072,7 @@ fn handle_mouse<Message: TimelineMessage>(
                                 canvas::Action::publish(message).and_capture()
                             }),
                         TimelineHit::Empty => {
-                            if state.ctrl || state.shift {
-                                state.marquee = Some(marquee::MarqueeDrag {
-                                    origin: p,
-                                    current: p,
-                                    additive: true,
-                                });
-                                canvas::Action::request_redraw().and_capture()
-                            } else {
-                                begin_scrub(program, state, bounds, &viewport, rel_x, position)
-                            }
+                            begin_scrub(program, state, bounds, &viewport, rel_x, position)
                         }
                         TimelineHit::LockedTrack { .. } | TimelineHit::Outside => {
                             canvas::Action::capture()

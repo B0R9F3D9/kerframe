@@ -352,6 +352,11 @@ fn ripple_delete_gap_scopes_locked_atomicity_and_errors() {
         },
         EditCommand::RippleDeleteGap {
             track_id: TrackId::from("t1"),
+            start_us: 3_000_000,
+            ripple_scope: RippleScope::AllUnlockedTracks,
+        },
+        EditCommand::RippleDeleteGap {
+            track_id: TrackId::from("t1"),
             start_us: -1,
             ripple_scope: RippleScope::AllUnlockedTracks,
         },
@@ -1092,5 +1097,116 @@ fn group_move_migrates_internal_transition_to_another_track_and_undoes() {
             .map(|c| c.id.clone())
             .collect::<Vec<_>>(),
         vec![ClipId::from("far")]
+    );
+}
+
+#[test]
+fn ripple_delete_gap_prechecks_all_unlocked_track_collisions_atomically() {
+    let build = |other_clips: Vec<Clip>| {
+        let mut project = Project::new(canvas());
+        let mut target = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
+        target.push_clip(text_clip("a", 0, 1_000_000));
+        target.push_clip(text_clip("b", 3_000_000, 1_000_000));
+        project.push_track(target);
+        let mut other = Track::new(TrackId::from("t2"), TrackKind::OverlayText, "T2");
+        for clip in other_clips {
+            other.push_clip(clip);
+        }
+        project.push_track(other);
+        project
+    };
+    let cases = vec![
+        // Different gap on another track: previous clip extends past the shifted start.
+        vec![
+            text_clip("x", 0, 2_000_000),
+            text_clip("y", 3_000_000, 1_000_000),
+        ],
+        // Short clip inside the target gap: shifting the following clip would reorder/overlap.
+        vec![
+            text_clip("x", 0, 500_000),
+            text_clip("s", 2_000_000, 500_000),
+            text_clip("y", 3_000_000, 1_000_000),
+        ],
+        // Music crossing the gap boundary extends past 3s; shifting y left collides with it.
+        vec![
+            text_clip("x", 0, 500_000),
+            text_clip("m", 2_500_000, 1_000_000),
+            text_clip("y", 4_000_000, 1_000_000),
+        ],
+    ];
+    for clips in cases {
+        let project = build(clips.clone());
+        let mut engine = ProjectEngine::new(project).unwrap();
+        let before = engine.project().clone();
+        let result = engine.apply(tx(
+            "colliding gap",
+            EditSource::Human,
+            vec![EditCommand::RippleDeleteGap {
+                track_id: TrackId::from("t1"),
+                start_us: 2_000_000,
+                ripple_scope: RippleScope::AllUnlockedTracks,
+            }],
+        ));
+        assert!(result.is_err(), "clips={clips:?}");
+        assert_eq!(engine.revision(), 0);
+        assert_eq!(engine.undo_depth(), 0);
+        assert_eq!(engine.project(), &before);
+    }
+    // A non-uniform but non-overlapping gap on another track succeeds atomically.
+    let project = build(vec![
+        text_clip("x", 0, 500_000),
+        text_clip("y", 5_000_000, 1_000_000),
+    ]);
+    let mut engine = ProjectEngine::new(project).unwrap();
+    engine
+        .apply(tx(
+            "non-uniform gaps",
+            EditSource::Human,
+            vec![EditCommand::RippleDeleteGap {
+                track_id: TrackId::from("t1"),
+                start_us: 2_000_000,
+                ripple_scope: RippleScope::AllUnlockedTracks,
+            }],
+        ))
+        .unwrap();
+    let starts = |track: &str| {
+        engine
+            .project()
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.id == TrackId::from(track))
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| (c.id.as_str().to_owned(), c.timeline_start))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starts("t1"), vec![("a".into(), 0), ("b".into(), 1_000_000)]);
+    assert_eq!(starts("t2"), vec![("x".into(), 0), ("y".into(), 3_000_000)]);
+    // TrackOnly leaves the other track alone even when its gaps differ.
+    let project = build(vec![
+        text_clip("x", 0, 2_000_000),
+        text_clip("y", 3_000_000, 1_000_000),
+    ]);
+    let mut engine = ProjectEngine::new(project).unwrap();
+    engine
+        .apply(tx(
+            "track only",
+            EditSource::Human,
+            vec![EditCommand::RippleDeleteGap {
+                track_id: TrackId::from("t1"),
+                start_us: 2_000_000,
+                ripple_scope: RippleScope::TrackOnly,
+            }],
+        ))
+        .unwrap();
+    assert_eq!(
+        engine.project().timeline.tracks[1]
+            .clips
+            .iter()
+            .map(|c| c.timeline_start)
+            .collect::<Vec<_>>(),
+        vec![0, 3_000_000]
     );
 }

@@ -1192,9 +1192,9 @@ pub(super) fn apply_ripple_delete_gap(
         0
     };
     let gap_end = next.timeline_start;
-    if start_us < gap_start || start_us > gap_end || gap_end <= gap_start {
+    if start_us < gap_start || start_us >= gap_end || gap_end <= gap_start {
         return Err(CoreError::validation(
-            "ripple delete gap requires a non-empty gap before a following clip",
+            "ripple delete gap requires 0 <= start < gap before a following clip",
         ));
     }
     let gap_len = gap_end - gap_start;
@@ -1236,73 +1236,67 @@ pub(super) fn apply_ripple_delete_gap(
     if !affected.contains(&track_index) {
         return Err(CoreError::validation(format!("track {track_id} is locked")));
     }
-    for index in &affected {
-        if *index == track_index {
-            continue;
-        }
-        let track = project
-            .timeline
-            .tracks
-            .get(*index)
-            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-        if ripple_scope == RippleScope::LinkedTracks {
-            // Linked mode shifts only linked participants and rejects a partial shift that
-            // would collide with an unshifted clip on the same track.
-            let mut shifted = Vec::new();
-            for (position, clip) in track.clips.iter().enumerate() {
-                if clip.timeline_start >= gap_end
-                    && clip
-                        .link_group
-                        .as_ref()
-                        .is_some_and(|group| linked_groups.contains(group))
-                {
-                    shifted.push(position);
-                }
-            }
-            if !shifted.is_empty() && shifted.windows(2).any(|pair| pair[1] != pair[0] + 1) {
-                return Err(CoreError::validation(
-                    "linked ripple delete gap would split a track segment",
-                ));
-            }
-            let first = shifted.first().copied().unwrap_or(track.clips.len());
-            let previous_end = first
-                .checked_sub(1)
-                .and_then(|i| track.clips.get(i))
-                .map_or(0, |clip| clip.timeline_end());
-            if let Some(clip) = track.clips.get(first)
-                && clip.timeline_start - gap_len < previous_end
-            {
-                return Err(CoreError::validation(
-                    "linked ripple delete gap would overlap an unlinked clip",
-                ));
-            }
-        }
-    }
-    for index in affected {
-        let track = project
+    let should_shift = |index: usize, clip: &Clip| {
+        clip.timeline_start >= gap_end
+            && (index == track_index
+                || ripple_scope != RippleScope::LinkedTracks
+                || clip
+                    .link_group
+                    .as_ref()
+                    .is_some_and(|group| linked_groups.contains(group)))
+    };
+    // Pre-validate every affected track before mutating anything: shifting the suffix by the
+    // target gap length can collide with a different gap, a clip spanning the boundary, or a
+    // short clip sitting inside the target gap on another track.
+    for &index in &affected {
+        let candidate = project
             .timeline
             .tracks
             .get(index)
             .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-        let shift = track
+        let mut previous_end: TimeUs = 0;
+        let mut previous_start: Option<TimeUs> = None;
+        for slot in &candidate.clips {
+            let new_start = if should_shift(index, slot) {
+                slot.timeline_start
+                    .checked_sub(gap_len)
+                    .ok_or_else(|| CoreError::validation("ripple shift underflows"))?
+            } else {
+                slot.timeline_start
+            };
+            if new_start < 0 || new_start < previous_end {
+                return Err(CoreError::validation(format!(
+                    "ripple delete gap would overlap or reorder clips on track {}",
+                    candidate.id
+                )));
+            }
+            if previous_start.is_some_and(|previous| new_start <= previous) {
+                return Err(CoreError::validation(format!(
+                    "ripple delete gap would overlap or reorder clips on track {}",
+                    candidate.id
+                )));
+            }
+            previous_start = Some(new_start);
+            previous_end = new_start.saturating_add(slot.duration);
+        }
+    }
+    for index in affected {
+        let shifts_any = project
+            .timeline
+            .tracks
+            .get(index)
+            .ok_or_else(|| CoreError::validation("track index out of bounds"))?
             .clips
             .iter()
-            .any(|clip| clip.timeline_start >= gap_end);
-        if !shift {
+            .any(|slot| should_shift(index, slot));
+        if !shifts_any {
             continue;
         }
         let track = project
             .track_mut(index)
             .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
         for slot in &mut track.clips {
-            let should_shift = slot.timeline_start >= gap_end
-                && (index == track_index
-                    || ripple_scope != RippleScope::LinkedTracks
-                    || slot
-                        .link_group
-                        .as_ref()
-                        .is_some_and(|group| linked_groups.contains(group)));
-            if should_shift {
+            if should_shift(index, slot) {
                 let clip = Arc::make_mut(slot);
                 clip.timeline_start = clip
                     .timeline_start

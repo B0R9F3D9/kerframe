@@ -1200,6 +1200,7 @@ impl App {
 
     fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
         self.menu = None;
+        self.gap_menu = None;
         self.selected_clips.retain(|id| {
             snapshot
                 .project()
@@ -8852,10 +8853,12 @@ mod tests {
             2_000_000,
         ));
         let gap_labels = labels(&app);
-        assert!(
-            gap_labels.iter().any(|text| text == "Ripple Delete Gap"),
-            "empty timeline menu must contain Ripple Delete Gap: {gap_labels:?}"
-        );
+        for expected in ["Ripple Delete Gap", "Ripple Delete Gap (Track Only)"] {
+            assert!(
+                gap_labels.iter().any(|text| text == expected),
+                "empty timeline menu must contain {expected}: {gap_labels:?}"
+            );
+        }
         let _ = app.update(Message::Action(Action::Close));
         assert!(app.gap_menu.is_none());
         Ok(())
@@ -9387,6 +9390,114 @@ mod tests {
         assert!(app.preview_override().is_none());
         assert!(app.active_interactive_edit().is_none());
         assert_eq!(app.snapshot().revision(), revision);
+        Ok(())
+    }
+    #[test]
+    fn gap_menu_offers_scopes_only_for_real_gap_and_clears_on_history_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::advanced::layout;
+        use iced::advanced::widget::Tree;
+        ensure_test_fonts();
+        let renderer = test_renderer()?;
+        let size = iced::Size::new(1100.0, 760.0);
+        let project = project_with_clips(
+            Rational::new(30, 1),
+            &[("a", 0, 1_000_000), ("b", 3_000_000, 1_000_000)],
+        );
+        let mut app = test_app_with_project(project)?;
+        let has_gap_action = |app: &App| -> bool {
+            let mut element = app.view();
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, size),
+            );
+            let mut probe = TextProbe::default();
+            element.as_widget_mut().operate(
+                &mut tree,
+                layout::Layout::new(&node),
+                &renderer,
+                &mut probe,
+            );
+            probe
+                .texts
+                .iter()
+                .any(|(text, _)| text == "Ripple Delete Gap")
+        };
+        let open_gap_menu = |app: &mut App, time: TimeUs| {
+            let _ = app.update(Message::GapMenu(
+                Point::new(60.0, 120.0),
+                Some(TrackId::from("t1")),
+                time,
+            ));
+        };
+        // Real gap between a and b: the action is shown.
+        open_gap_menu(&mut app, 1_500_000);
+        assert!(has_gap_action(&app));
+        let _ = app.update(Message::Action(Action::Close));
+        // Inside a clip.
+        open_gap_menu(&mut app, 500_000);
+        assert!(!has_gap_action(&app));
+        let _ = app.update(Message::Action(Action::Close));
+        // After the last clip.
+        open_gap_menu(&mut app, 5_000_000);
+        assert!(!has_gap_action(&app));
+        let _ = app.update(Message::Action(Action::Close));
+        // Locked track.
+        app.set_track_locked(TrackId::from("t1"), true);
+        open_gap_menu(&mut app, 1_500_000);
+        assert!(!has_gap_action(&app));
+        let _ = app.update(Message::Action(Action::Close));
+        app.set_track_locked(TrackId::from("t1"), false);
+
+        // Exact raw click time just before clip b is not rounded into the clip boundary.
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let program = timeline_program(&app, &cache);
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let mut state = TimelineState::default();
+        let raw_time = 2_990_000;
+        let point = Point::new(bounds.x + viewport.time_to_x(raw_time), bounds.y + 50.0);
+        seed_timeline_geometry(&program, &mut state, bounds, point);
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            bounds,
+            point,
+        )
+        .ok_or("right click gap")?;
+        let Some(Message::GapMenu(_, Some(track), time)) = message else {
+            panic!("expected gap menu, got {message:?}");
+        };
+        assert_eq!(track, TrackId::from("t1"));
+        assert!(
+            time < 3_000_000 && time >= 1_000_000,
+            "raw gap time {time} must not round into clip b"
+        );
+        let _ = app.update(Message::GapMenu(point, Some(track), time));
+        assert!(has_gap_action(&app));
+
+        // History transitions and project loads close the gap menu.
+        let _ = app.update(Message::Property(Box::new(
+            kerframe_core::PropertyChange::TransformScale {
+                clip_id: ClipId::from("a"),
+                value: 1.2,
+            },
+        )));
+        open_gap_menu(&mut app, 1_500_000);
+        app.undo()?;
+        assert!(app.gap_menu.is_none());
+        open_gap_menu(&mut app, 1_500_000);
+        app.redo()?;
+        assert!(app.gap_menu.is_none());
+        open_gap_menu(&mut app, 1_500_000);
+        app.load_project(project_with_clips(
+            Rational::new(30, 1),
+            &[("a", 0, 1_000_000), ("b", 3_000_000, 1_000_000)],
+        ))?;
+        assert!(app.gap_menu.is_none());
         Ok(())
     }
 }
