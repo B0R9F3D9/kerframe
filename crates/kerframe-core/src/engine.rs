@@ -333,6 +333,14 @@ impl ProjectEngine {
         self.revision
     }
 
+    /// Returns a project- and history-unique asset identifier derived from `base`.
+    #[must_use]
+    pub fn fresh_asset_id(&self, base: &str) -> AssetId {
+        fresh_id(base, |candidate| {
+            self.project.assets.contains_key(candidate) || self.retired.assets.contains(candidate)
+        })
+    }
+
     /// Returns a project- and history-unique clip identifier derived from `base`.
     #[must_use]
     pub fn fresh_clip_id(&self, base: &str) -> ClipId {
@@ -975,6 +983,17 @@ fn execute_commands(
         for command in commands {
             apply_command(&mut working, command, retired)?;
         }
+    }
+    if commands.iter().any(|command| {
+        matches!(
+            command,
+            EditCommand::RemoveClip { .. }
+                | EditCommand::RemoveTrack { .. }
+                | EditCommand::OverwriteClip { .. }
+                | EditCommand::RippleDeleteGap { .. }
+        )
+    }) {
+        crate::model::normalize_link_groups(&mut working);
     }
     working.validate()?;
     Ok(working)

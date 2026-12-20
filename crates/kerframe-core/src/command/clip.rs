@@ -1427,6 +1427,15 @@ pub(super) fn duplicate(
     if ids.is_empty() || ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
         return Err(CoreError::validation("expected distinct clips"));
     }
+    let mut source_groups = BTreeMap::new();
+    for id in ids {
+        let (_, _, original) = project
+            .find_clip(id)
+            .ok_or_else(|| CoreError::UnknownClip(id.clone()))?;
+        if let Some(group) = &original.link_group {
+            *source_groups.entry(group.clone()).or_insert(0usize) += 1;
+        }
+    }
     let mut groups = BTreeMap::new();
     for id in ids {
         let (source, _, original) = project
@@ -1446,8 +1455,8 @@ pub(super) fn duplicate(
             .ok_or_else(|| CoreError::validation("duplicate time overflow"))?;
         let fresh = generate_right_clip_id(project, original, copy.timeline_start, retired);
         assign_unique_split_effect_ids(project, retired, &mut copy, &fresh);
-        if let Some(group) = copy.link_group.take() {
-            copy.link_group = Some(
+        copy.link_group = copy.link_group.take().and_then(|group| {
+            (source_groups.get(&group).copied().unwrap_or(0) >= 2).then(|| {
                 groups
                     .entry(group)
                     .or_insert_with(|| {
@@ -1463,9 +1472,9 @@ pub(super) fn duplicate(
                         }
                         candidate
                     })
-                    .clone(),
-            );
-        }
+                    .clone()
+            })
+        });
         copy.id = fresh;
         copy.audio.crossfade_out = None;
         apply_add_clip(project, &target_id, &copy)?;

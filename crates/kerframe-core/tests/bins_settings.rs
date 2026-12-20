@@ -1,3 +1,4 @@
+#![expect(clippy::unwrap_used, reason = "test fixtures and assertions")]
 use std::sync::Arc;
 
 use kerframe_core::{
@@ -80,10 +81,9 @@ fn bins_commands_validate_move_remove_and_undo_redo() {
         .unwrap();
     assert_eq!(engine.project().bins[2].asset_ids, vec![AssetId::from("b")]);
     assert!(
-        engine.project().bins[0]
+        !engine.project().bins[0]
             .asset_ids
             .contains(&AssetId::from("b"))
-            == false
     );
 
     engine
@@ -271,7 +271,7 @@ fn bin_validation_rejects_cycles_duplicates_and_duplicate_membership() {
             parent_id: None,
         },
         EditCommand::CreateBin {
-            bin_id: MediaBinId::from("new").clone(),
+            bin_id: MediaBinId::from("new"),
             name: "   ".to_owned(),
             parent_id: None,
         },

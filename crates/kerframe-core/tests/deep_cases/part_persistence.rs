@@ -638,12 +638,19 @@ fn clip_exclusivity_text_track_and_audio_stream_invariants() {
     assert_eq!(engine.project(), &base);
     assert_eq!(engine.revision(), 1);
 
+    let error = apply_err(
+        &mut engine,
+        vec![add_clip(
+            "txt",
+            media_clip("v_on_txt", "mv", 2_000_000, 0, 1_000_000),
+        )],
+    );
+    assert!(matches!(error, CoreError::Validation(_)));
     apply(
         &mut engine,
         "valid clips",
         vec![
             add_clip("txt", plain_text_clip("text_ok", "hi", 0, 1_000_000)),
-            add_clip("txt", media_clip("v_on_txt", "mv", 2_000_000, 0, 1_000_000)),
             add_clip("a1", multi_audio_clip),
             add_clip("a1", multi_audio_clip2),
             add_clip("a1", audio_stream1),

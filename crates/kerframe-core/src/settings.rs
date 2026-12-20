@@ -774,6 +774,43 @@ impl AppSettings {
         }
     }
 
+    /// Returns the platform `settings.json` path (`~/.config/kerframe/settings.json` on
+    /// Unix/macOS, `%APPDATA%\kerframe\settings.json` on Windows).
+    #[must_use]
+    pub fn default_path() -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .map(|base| base.join("kerframe").join("settings.json"))
+        }
+        #[cfg(not(windows))]
+        {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .map(|home| home.join(".config"))
+                })?;
+            Some(base.join("kerframe").join("settings.json"))
+        }
+    }
+
+    /// Backwards-compatible loader using the platform config directory.
+    #[must_use]
+    pub fn load_or_default() -> Self {
+        match Self::default_path() {
+            Some(path) => Self::load_or_default_from(&path),
+            None => Self::default(),
+        }
+    }
+
+    /// Records a recent project path (alias for [`Self::record_recent_project`]).
+    pub fn add_recent_project(&mut self, path: PathBuf, opened_at_unix_s: u64) {
+        self.record_recent_project(path, opened_at_unix_s);
+    }
+
     /// Writes atomically through a unique sibling temporary file, syncing data before persist.
     pub fn save_to(&self, path: &Path) -> Result<(), SettingsError> {
         self.validate()?;
@@ -1012,31 +1049,73 @@ mod tests {
         assert_eq!(settings.recent_projects[0].opened_at_unix_s, 99);
         assert!(settings.validate().is_ok());
 
-        let mut too_many = AppSettings::default();
-        too_many.recent_projects = (0..11)
-            .map(|index| super::RecentProject {
-                path: std::path::PathBuf::from(format!("/tmp/{index}")),
-                opened_at_unix_s: 0,
-            })
-            .collect();
+        let too_many = AppSettings {
+            recent_projects: (0..11)
+                .map(|index| super::RecentProject {
+                    path: std::path::PathBuf::from(format!("/tmp/{index}")),
+                    opened_at_unix_s: 0,
+                })
+                .collect(),
+            ..AppSettings::default()
+        };
         assert!(too_many.validate().is_err());
-        let mut duplicate = AppSettings::default();
-        duplicate.recent_projects = vec![
-            super::RecentProject {
-                path: std::path::PathBuf::from("/tmp/a"),
-                opened_at_unix_s: 0,
-            },
-            super::RecentProject {
-                path: std::path::PathBuf::from("/tmp/a"),
-                opened_at_unix_s: 1,
-            },
-        ];
+        let duplicate = AppSettings {
+            recent_projects: vec![
+                super::RecentProject {
+                    path: std::path::PathBuf::from("/tmp/a"),
+                    opened_at_unix_s: 0,
+                },
+                super::RecentProject {
+                    path: std::path::PathBuf::from("/tmp/a"),
+                    opened_at_unix_s: 1,
+                },
+            ],
+            ..AppSettings::default()
+        };
         assert!(duplicate.validate().is_err());
 
-        let mut dups = AppSettings::default();
-        dups.keymap_overrides = BTreeMap::from([("x".to_owned(), "Ctrl+X".to_owned())]);
-        dups.appearance.effect_favorites = vec!["blur".to_owned()];
+        let dups = AppSettings {
+            keymap_overrides: BTreeMap::from([("x".to_owned(), "Ctrl+X".to_owned())]),
+            appearance: super::AppearanceSettings {
+                effect_favorites: vec!["blur".to_owned()],
+                ..super::AppearanceSettings::default()
+            },
+            ..AppSettings::default()
+        };
         assert!(dups.validate().is_ok());
+    }
+
+    #[test]
+    fn configured_hardware_section_roundtrips_legacy_aliases() {
+        let configured = r#"{
+            "schema_version": 1,
+            "theme": "shadcn-zinc",
+            "hardware": {
+                "hw_decode": {"backend": "cuda"},
+                "hw_decode_sessions": {"limit": 3},
+                "cpu_decode_threads": {"manual": 4},
+                "cpu_export_threads": {"manual": 6},
+                "l1_vram_limit": {"mib": 512},
+                "l2_ram_limit": {"mib": 1024},
+                "l3_total_limit": {"mib": 0},
+                "auto_proxy_policy": "heavy_long_gop",
+                "proxy_codec": "h264_all_intra",
+                "proxy_scale": "quarter"
+            }
+        }"#;
+        let parsed = AppSettings::parse(configured).unwrap();
+        assert_eq!(parsed.hardware.hw_decode_sessions, SessionLimit::Limit(3));
+        assert_eq!(parsed.hardware.cpu_decode_threads, ThreadLimit::Manual(4));
+        assert_eq!(parsed.hardware.cpu_export_threads, ThreadLimit::Manual(6));
+        assert_eq!(parsed.hardware.l1_vram_limit, MemoryLimit::MiB(512));
+        assert_eq!(parsed.hardware.l2_ram_limit, MemoryLimit::MiB(1024));
+        assert_eq!(parsed.hardware.l3_total_limit.mib(), Some(0));
+        assert_eq!(
+            parsed.hardware.auto_proxy_policy,
+            AutoProxyPolicy::HeavyLongGop
+        );
+        assert_eq!(parsed.hardware.proxy_codec, ProxyCodec::H264AllIntra);
+        assert_eq!(parsed.hardware.proxy_scale, ProxyScale::Quarter);
     }
 
     #[test]
@@ -1062,9 +1141,14 @@ mod tests {
             AppSettings::default()
         );
 
-        let mut settings = AppSettings::default();
-        settings.theme = "tokyo-night".to_owned();
-        settings.general.match_first_clip = MatchFirstClipPolicy::Never;
+        let mut settings = AppSettings {
+            theme: "tokyo-night".to_owned(),
+            general: super::GeneralSettings {
+                match_first_clip: MatchFirstClipPolicy::Never,
+                ..super::GeneralSettings::default()
+            },
+            ..AppSettings::default()
+        };
         settings.record_recent_project(std::path::PathBuf::from("/tmp/a.kerframe.json"), 1);
         let nested = dir.path().join("nested").join("settings.json");
         settings.save_to(&nested).unwrap();
