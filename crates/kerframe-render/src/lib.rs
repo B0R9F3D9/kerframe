@@ -142,6 +142,7 @@ mod present;
 mod preview;
 pub mod scene;
 pub mod shaders;
+pub mod still;
 
 pub use audio::AudioSampleSource;
 pub use compositor::{BenchFrameTimings, BenchOutputFormat, Compositor, FramePaths, FrameTimings};
@@ -160,4 +161,7 @@ pub use preview::{
     PreviewRendererConfig, PreviewRequest, PreviewScale,
 };
 pub use scene::PreviewOverride;
+pub use still::{
+    StillFormat, StillFrameResult, encode_still, export_still_frame, resolve_still_format,
+};
 pub use wgpu;

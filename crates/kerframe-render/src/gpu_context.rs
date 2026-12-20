@@ -498,6 +498,45 @@ impl GpuContext {
         })
     }
 
+    /// Renders a full-resolution still frame at `time_us` through the shared compositor and
+    /// atomically writes PNG/JPEG. Runs as a paced background job so foreground preview work
+    /// keeps priority; call from a blocking worker, never directly on the UI thread.
+    pub fn export_still_frame(
+        &self,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        path: &std::path::Path,
+        format: Option<crate::still::StillFormat>,
+    ) -> Result<crate::still::StillFrameResult, RenderError> {
+        if self.is_lost() {
+            return Err(RenderError::DeviceLost(
+                "GPU device was lost before still frame export".to_owned(),
+            ));
+        }
+        let job = || {
+            let compositor = self
+                .compositor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            crate::still::export_still_frame(
+                &self.device,
+                &self.queue,
+                &compositor,
+                project,
+                time_us,
+                provider,
+                path,
+                format,
+            )
+        };
+        self.run_background_job(job).unwrap_or_else(|| {
+            Err(RenderError::DeviceLost(
+                "render context closed before still frame export".to_owned(),
+            ))
+        })
+    }
+
     /// Renders one CPU-visible RGBA8 preview/export frame through the shared compositor.
     pub fn render_rgba8(
         &self,

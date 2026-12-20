@@ -28,7 +28,7 @@ arc-swap = "1.9"
 
 # Media (all FFmpeg/rsmpeg FFI stays in kerframe-media)
 rsmpeg = { version = "0.18.0", features = ["link_system_ffmpeg"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 blake3 = "1"
 directories = "6"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
@@ -40,7 +40,7 @@ rtrb = "0.4.1"
 audio-stretch = "0.1.0"
 ebur128 = "0.1.11"
 rayon = "1.12"
-tempfile = "3.22"
+tempfile = "3.27"
 
 # Render — wgpu version is locked to iced_wgpu 0.14 (wgpu ^27.0).
 wgpu = { version = "27.0", default-features = false, features = ["std", "dx12", "metal", "gles", "vulkan", "wgsl"] }
