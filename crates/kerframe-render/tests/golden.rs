@@ -14,17 +14,18 @@ use std::sync::Arc;
 use common::{
     CANVAS_H, CANVAS_W, MockProvider, assert_frame_close, assert_pixel_close, canvas, clip_mut,
     color_meta, hlg_decode, hlg_decode_rgb, linear_premul, linear_rgb_to_nv12_codes,
-    linear_to_srgb8, media_asset, media_clip, nv12_to_yuv420p, pixel_rgba, pq_decode,
-    quadrant_rgba, reorder_rgba_frame, solid_gray, solid_nv12, solid_p010, solid_rgba,
+    linear_to_srgb8, max_channel_diff, media_asset, media_clip, nv12_to_yuv420p, pixel_rgba,
+    pq_decode, quadrant_rgba, reorder_rgba_frame, solid_gray, solid_nv12, solid_p010, solid_rgba,
     solid_yuv420p, solid_yuva420p, srgb_decode, srgb_encode, srgb8_to_linear, track,
 };
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, BlendMode, Clip, ClipId, ColorMatrix,
-    ColorMetadata, ColorRange, Crop, LayerParams, PixelFormat, Project, Rgba, TimeRemap, Track,
-    TrackKind, TransferFunction, Transform, Vec2,
+    ColorMetadata, ColorRange, Crop, EditCommand, EditSource, LayerParams, PixelFormat, Project,
+    ProjectEngine, PropertyChange, Rgba, TimeRemap, Track, TrackId, TrackKind, Transaction,
+    TransferFunction, Transform, TrimEdge, Vec2,
 };
 use kerframe_media::{Plane, VideoFrame};
-use kerframe_render::{Compositor, RenderDevice, RenderError};
+use kerframe_render::{Compositor, PreviewOverride, RenderDevice, RenderError};
 
 fn setup() -> (RenderDevice, Compositor) {
     let gpu = match RenderDevice::new_headless() {
@@ -1934,4 +1935,277 @@ fn tier1_storage_surface_outputs_match_tier3_when_supported() {
             }
         }
     }
+}
+
+#[test]
+fn preview_video_fade_override_matches_committed_fade_and_does_not_mutate_project() {
+    let (gpu, compositor) = setup();
+    const W: u32 = 64;
+    const H: u32 = 36;
+    let mut project = Project::new(canvas(W, H));
+    project.assets.insert(
+        AssetId::from("bg"),
+        media_asset("bg", AssetKind::Image, W, H, 0),
+    );
+    project.assets.insert(
+        AssetId::from("fg"),
+        media_asset("fg", AssetKind::Image, W, H, 0),
+    );
+    let fg = Clip {
+        transform: Transform {
+            opacity: Animated::Static(0.8),
+            ..Transform::default()
+        },
+        ..media_clip("fg-clip", "fg", 0, 1_000_000)
+    };
+    project.timeline.tracks = vec![
+        track(
+            "v1",
+            TrackKind::Video,
+            vec![media_clip("bg-clip", "bg", 0, 1_000_000)],
+        ),
+        track("v2", TrackKind::Video, vec![fg]),
+    ];
+    project.validate().expect("valid fade project");
+    let before = project.clone();
+    let mut provider = MockProvider::new()
+        .with("bg", solid_rgba(W, H, [20, 40, 220, 255]))
+        .with("fg", solid_rgba(W, H, [230, 50, 30, 255]));
+    let base = compositor
+        .render_rgba8_frame(
+            &gpu.device,
+            &gpu.queue,
+            &project,
+            500_000,
+            &mut provider,
+            W,
+            H,
+        )
+        .expect("base render");
+    let override_preview = PreviewOverride {
+        trim: None,
+        clip_id: ClipId::from("fg-clip"),
+        source_start: 0,
+        target_track_id: TrackId::from("v2"),
+        timeline_start: 0,
+        video_fade: Some((TrimEdge::Start, 1_000_000)),
+        group: Vec::new(),
+    };
+    let transient = compositor
+        .render_rgba8_frame_with_override(
+            &gpu.device,
+            &gpu.queue,
+            &project,
+            500_000,
+            &mut provider,
+            W,
+            H,
+            Some(&override_preview),
+        )
+        .expect("transient fade render");
+    let mut engine = ProjectEngine::new(project.clone()).expect("engine");
+    let outcome = engine
+        .apply(Transaction::new(
+            "commit fade",
+            EditSource::Human,
+            vec![EditCommand::SetProperty {
+                change: PropertyChange::VideoFade {
+                    clip_id: ClipId::from("fg-clip"),
+                    edge: TrimEdge::Start,
+                    duration_us: 1_000_000,
+                },
+            }],
+        ))
+        .expect("fade transaction");
+    let committed = compositor
+        .render_rgba8_frame(
+            &gpu.device,
+            &gpu.queue,
+            outcome.snapshot.project(),
+            500_000,
+            &mut provider,
+            W,
+            H,
+        )
+        .expect("committed fade render");
+    assert!(
+        max_channel_diff(&transient.data, &base.data) >= 20,
+        "midpoint fade override must visibly differ from the unfaded base frame"
+    );
+    assert!(
+        max_channel_diff(&committed.data, &base.data) >= 20,
+        "committed midpoint fade must visibly differ from the unfaded base frame"
+    );
+    assert_frame_close(
+        &transient.data,
+        &committed.data,
+        2,
+        45.0,
+        "transient video fade override vs committed ProjectEngine frame",
+    );
+    assert_eq!(
+        project, before,
+        "rendering a transient override must not mutate the caller project"
+    );
+    assert!(project.validate().is_ok());
+}
+
+#[test]
+fn preview_group_move_matches_committed_group_move_with_second_participant_visible() {
+    let (gpu, compositor) = setup();
+    const W: u32 = 64;
+    const H: u32 = 36;
+    let mut project = Project::new(canvas(W, H));
+    project.assets.insert(
+        AssetId::from("blue"),
+        media_asset("blue", AssetKind::Image, W, H, 0),
+    );
+    project.assets.insert(
+        AssetId::from("red"),
+        media_asset("red", AssetKind::Image, W, H, 0),
+    );
+    let top = Clip {
+        transform: Transform {
+            opacity: Animated::Static(0.5),
+            ..Transform::default()
+        },
+        ..media_clip("second", "red", 0, 1_000_000)
+    };
+    project.timeline.tracks = vec![
+        track(
+            "t1",
+            TrackKind::Video,
+            vec![media_clip("first", "blue", 0, 1_000_000)],
+        ),
+        track("t2", TrackKind::Video, vec![top]),
+    ];
+    project.validate().expect("valid group move project");
+    let before = project.clone();
+    let mut provider = MockProvider::new()
+        .with("blue", solid_rgba(W, H, [10, 30, 220, 255]))
+        .with("red", solid_rgba(W, H, [230, 40, 30, 255]));
+    let base_late = compositor
+        .render_rgba8_frame(
+            &gpu.device,
+            &gpu.queue,
+            &project,
+            2_500_000,
+            &mut provider,
+            W,
+            H,
+        )
+        .expect("base late render");
+    let primary = PreviewOverride {
+        trim: None,
+        clip_id: ClipId::from("first"),
+        source_start: 0,
+        target_track_id: TrackId::from("t1"),
+        timeline_start: 2_000_000,
+        video_fade: None,
+        group: vec![PreviewOverride {
+            trim: None,
+            clip_id: ClipId::from("second"),
+            source_start: 0,
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 2_000_000,
+            video_fade: None,
+            group: Vec::new(),
+        }],
+    };
+    let transient_late = compositor
+        .render_rgba8_frame_with_override(
+            &gpu.device,
+            &gpu.queue,
+            &project,
+            2_500_000,
+            &mut provider,
+            W,
+            H,
+            Some(&primary),
+        )
+        .expect("transient group move render");
+    let transient_old = compositor
+        .render_rgba8_frame_with_override(
+            &gpu.device,
+            &gpu.queue,
+            &project,
+            500_000,
+            &mut provider,
+            W,
+            H,
+            Some(&primary),
+        )
+        .expect("transient old position render");
+    let mut engine = ProjectEngine::new(project.clone()).expect("engine");
+    let outcome = engine
+        .apply(Transaction::new(
+            "move group",
+            EditSource::Human,
+            vec![
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("first"),
+                    target_track_id: TrackId::from("t1"),
+                    timeline_start: 2_000_000,
+                },
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("second"),
+                    target_track_id: TrackId::from("t2"),
+                    timeline_start: 2_000_000,
+                },
+            ],
+        ))
+        .expect("group move transaction");
+    let committed_late = compositor
+        .render_rgba8_frame(
+            &gpu.device,
+            &gpu.queue,
+            outcome.snapshot.project(),
+            2_500_000,
+            &mut provider,
+            W,
+            H,
+        )
+        .expect("committed group move render");
+    let committed_old = compositor
+        .render_rgba8_frame(
+            &gpu.device,
+            &gpu.queue,
+            outcome.snapshot.project(),
+            500_000,
+            &mut provider,
+            W,
+            H,
+        )
+        .expect("committed old position render");
+    let mixed = pixel_rgba(&transient_late.data, W, W / 2, H / 2);
+    assert!(
+        mixed[0] >= 80 && mixed[2] >= 80,
+        "both moved group participants must contribute to the frame: {mixed:?}"
+    );
+    assert_eq!(
+        pixel_rgba(&transient_old.data, W, W / 2, H / 2),
+        [0, 0, 0, 0],
+        "old position must be empty during transient group move"
+    );
+    assert_eq!(
+        pixel_rgba(&committed_old.data, W, W / 2, H / 2),
+        [0, 0, 0, 0],
+        "old position must be empty after committed group move"
+    );
+    assert!(
+        max_channel_diff(&transient_late.data, &base_late.data) >= 80,
+        "group move preview must differ from the empty late base frame"
+    );
+    assert_frame_close(
+        &transient_late.data,
+        &committed_late.data,
+        2,
+        45.0,
+        "transient group move override vs committed ProjectEngine group move frame",
+    );
+    assert_eq!(
+        project, before,
+        "group preview rendering must not mutate the caller project"
+    );
+    assert!(project.validate().is_ok());
 }

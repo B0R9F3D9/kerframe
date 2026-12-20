@@ -544,8 +544,9 @@ pub fn prepare_scene(
     )
 }
 
-/// Prepares visible layers like [`prepare_scene`], optionally rendering a single transient clip
-/// move without mutating the project. Invalid source, target or time bounds leave the base scene intact.
+/// Prepares visible layers like [`prepare_scene`], optionally applying a transient
+/// [`PreviewOverride`] (clip move/group placements, trim or video fade) without mutating the
+/// project. Invalid placements are ignored and leave the base scene intact.
 pub fn prepare_scene_with_override(
     project: &Project,
     time_us: TimeUs,

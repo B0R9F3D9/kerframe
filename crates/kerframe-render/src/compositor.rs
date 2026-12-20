@@ -423,8 +423,9 @@ impl Compositor {
         )
     }
 
-    /// Renders straight-alpha sRGB RGBA8 while applying an optional transient clip move override
-    /// to scene preparation only. The caller's project is never mutated.
+    /// Renders straight-alpha sRGB RGBA8 while applying an optional transient
+    /// [`PreviewOverride`] (clip/group move, trim or video fade) to scene preparation only.
+    /// The caller's project is never mutated.
     pub fn render_rgba8_frame_with_override(
         &self,
         device: &wgpu::Device,
