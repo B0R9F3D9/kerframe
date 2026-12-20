@@ -703,6 +703,8 @@ mod tests {
         let second =
             controller.begin_interactive_edit(InteractiveEditKind::MoveClip, identity, revision);
         let placement = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: None,
             clip_id: "a".into(),
             source_start: 0,

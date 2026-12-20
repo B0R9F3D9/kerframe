@@ -1003,12 +1003,81 @@ pub(super) fn apply_move_clips_group(
     project: &mut Project,
     moves: &[(ClipId, TrackId, TimeUs)],
 ) -> Result<(), CoreError> {
+    let moved_ids: BTreeSet<&ClipId> = moves.iter().map(|(clip_id, _, _)| clip_id).collect();
+    // Transitions live on tracks, so a pair moved together to another track would be dropped by
+    // the source-track repair. Detach transitions touching moved clips first and reattach them
+    // to whichever track holds both adjacent clips after the final move.
+    let mut detached = Vec::new();
+    for track_index in 0..project.timeline.tracks.len() {
+        let has_moved_reference =
+            project.timeline.tracks[track_index]
+                .transitions
+                .iter()
+                .any(|transition| {
+                    moved_ids.contains(&transition.left_clip_id)
+                        || moved_ids.contains(&transition.right_clip_id)
+                });
+        if !has_moved_reference {
+            continue;
+        }
+        let track = project
+            .track_mut(track_index)
+            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+        let mut kept = Vec::with_capacity(track.transitions.len());
+        for transition in track.transitions.drain(..) {
+            if moved_ids.contains(&transition.left_clip_id)
+                || moved_ids.contains(&transition.right_clip_id)
+            {
+                detached.push(transition);
+            } else {
+                kept.push(transition);
+            }
+        }
+        track.transitions = kept;
+    }
     let mut affected = BTreeSet::new();
     for (clip_id, target_track_id, timeline_start) in moves {
         let (source_track_index, target_track_index) =
             apply_move_clip_inner(project, clip_id, target_track_id, *timeline_start)?;
         affected.insert(source_track_index);
         affected.insert(target_track_index);
+    }
+    for transition in detached {
+        let target_track_index = project
+            .timeline
+            .tracks
+            .iter()
+            .position(|track| {
+                track.kind != TrackKind::Audio
+                    && track
+                        .clips
+                        .iter()
+                        .position(|clip| clip.id == transition.left_clip_id)
+                        .and_then(|left_index| {
+                            track
+                                .clips
+                                .get(left_index + 1)
+                                .filter(|right| right.id == transition.right_clip_id)
+                                .map(|right| {
+                                    (track.clips[left_index].timeline_end(), right.timeline_start)
+                                })
+                        })
+                        .is_some_and(|(left_end, right_start)| left_end == right_start)
+            })
+            .filter(|target_index| {
+                let track = &project.timeline.tracks[*target_index];
+                !track.transitions.iter().any(|existing| {
+                    existing.left_clip_id == transition.left_clip_id
+                        && existing.right_clip_id == transition.right_clip_id
+                })
+            });
+        if let Some(target_track_index) = target_track_index {
+            let track = project
+                .track_mut(target_track_index)
+                .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+            track.transitions.push(transition);
+            affected.insert(target_track_index);
+        }
     }
     for track_index in affected {
         repair_track_crossfades(project, track_index);

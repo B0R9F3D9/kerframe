@@ -1,7 +1,9 @@
 //! Marquee (box) selection state and hit computation for the timeline canvas.
 
+use std::collections::BTreeSet;
+
 use iced::Point;
-use kerframe_core::{ClipId, Project, TimeUs};
+use kerframe_core::{ClipId, Project, TimeUs, TrackId};
 
 use crate::timeline::{TimelineGeometry, TimelineViewport};
 
@@ -40,6 +42,7 @@ pub(super) fn clips_in_marquee(
     project: &Project,
     viewport: &TimelineViewport,
     ui_scale: f32,
+    locked_tracks: &BTreeSet<TrackId>,
     origin: Point,
     current: Point,
 ) -> Vec<ClipId> {
@@ -62,6 +65,9 @@ pub(super) fn clips_in_marquee(
     }
     let mut selected = Vec::new();
     for (track_index, track) in project.timeline.tracks.iter().enumerate() {
+        if track.locked || locked_tracks.contains(&track.id) {
+            continue;
+        }
         let top = geometry.track_top(track_index);
         let height = geometry.track_height_at(track_index);
         let bottom = top + height;

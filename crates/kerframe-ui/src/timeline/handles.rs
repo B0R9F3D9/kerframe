@@ -214,6 +214,8 @@ impl TimelineProgram<'_> {
                                     return None;
                                 }
                                 preview = Some(PreviewOverride {
+                                    video_fade: None,
+                                    group: Vec::new(),
                                     clip_id: id.clone(),
                                     source_start: c.timeline_start,
                                     target_track_id: t.id.clone(),

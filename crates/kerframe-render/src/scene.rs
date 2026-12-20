@@ -78,6 +78,10 @@ pub struct PreviewOverride {
     pub source_start: TimeUs,
     pub target_track_id: TrackId,
     pub timeline_start: TimeUs,
+    /// Transient video fade edge override for live fade-handle previews.
+    pub video_fade: Option<(kerframe_core::TrimEdge, TimeUs)>,
+    /// Additional selected clips moved together with the primary placement.
+    pub group: Vec<PreviewOverride>,
 }
 
 impl PreviewOverride {
@@ -120,10 +124,7 @@ impl PreviewOverride {
         })
     }
 
-    /// During playback the worker can reach either interval before the next UI event.
-    /// A paused preview only needs the override for its quantized frame time.
-    #[must_use]
-    pub fn affects_preview(&self, project: &Project, paused_frame_us: Option<TimeUs>) -> bool {
+    fn affects_preview_single(&self, project: &Project, paused_frame_us: Option<TimeUs>) -> bool {
         let Some((clip, source, target)) = self.resolve(project) else {
             return false;
         };
@@ -134,23 +135,49 @@ impl PreviewOverride {
         };
         clip.enabled && (visible(source, self.source_start) || visible(target, self.timeline_start))
     }
+
+    /// Returns the primary placement followed by every group placement.
+    pub fn placements(&self) -> impl Iterator<Item = &PreviewOverride> {
+        std::iter::once(self).chain(self.group.iter())
+    }
+
+    /// During playback the worker can reach either interval before the next UI event.
+    /// A paused preview only needs the override for its quantized frame time.
+    #[must_use]
+    pub fn affects_preview(&self, project: &Project, paused_frame_us: Option<TimeUs>) -> bool {
+        self.placements()
+            .any(|placement| placement.affects_preview_single(project, paused_frame_us))
+    }
 }
 
 fn video_fade_factor(clip: &Clip, local_time: TimeUs) -> f32 {
+    video_fade_factor_with_override(clip, local_time, None)
+}
+
+fn video_fade_factor_with_override(
+    clip: &Clip,
+    local_time: TimeUs,
+    fade_override: Option<(kerframe_core::TrimEdge, TimeUs)>,
+) -> f32 {
+    let (fade_in_us, fade_out_us) = match fade_override {
+        Some((kerframe_core::TrimEdge::Start, duration)) => {
+            (duration.max(0), clip.video_fade_out_us)
+        }
+        Some((kerframe_core::TrimEdge::End, duration)) => (clip.video_fade_in_us, duration.max(0)),
+        None => (clip.video_fade_in_us, clip.video_fade_out_us),
+    };
     let mut factor = 1.0_f32;
-    if clip.video_fade_in_us > 0 {
-        let progress =
-            (local_time.max(0) as f64 / clip.video_fade_in_us as f64).clamp(0.0, 1.0) as f32;
+    if fade_in_us > 0 {
+        let progress = (local_time.max(0) as f64 / fade_in_us as f64).clamp(0.0, 1.0) as f32;
         factor *= progress;
     }
-    if clip.video_fade_out_us > 0 {
-        let remaining = (clip.duration - local_time).max(0);
-        let progress = (remaining as f64 / clip.video_fade_out_us as f64).clamp(0.0, 1.0) as f32;
+    if fade_out_us > 0 {
+        let remaining = clip.duration.saturating_sub(local_time).max(0);
+        let progress = (remaining as f64 / fade_out_us as f64).clamp(0.0, 1.0) as f32;
         factor *= progress;
     }
     factor
 }
-
 /// CPU-computed clip-space affine and fragment parameters of one layer quad.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerGeometry {
@@ -527,10 +554,17 @@ pub fn prepare_scene_with_override(
     max_texture_dimension_2d: u32,
     preview_override: Option<&PreviewOverride>,
 ) -> PreparedScene {
-    let trimmed = preview_override.and_then(|p| {
-        let (edge, t) = p.trim?;
-        project.preview_trim(&p.clip_id, edge, t).ok()
-    });
+    let placements: Vec<(&PreviewOverride, &Clip, Option<std::sync::Arc<Clip>>)> = preview_override
+        .into_iter()
+        .flat_map(PreviewOverride::placements)
+        .filter_map(|placement| {
+            let (clip, _, _) = placement.resolve(project)?;
+            let trimmed = placement
+                .trim
+                .and_then(|(edge, t)| project.preview_trim(&placement.clip_id, edge, t).ok());
+            Some((placement, clip, trimmed))
+        })
+        .collect();
     let mut layers = Vec::new();
     let mut decode_time = Duration::ZERO;
     let logical_w = if project.canvas.width > 0 {
@@ -548,14 +582,6 @@ pub fn prepare_scene_with_override(
     let output_scale = (scale_x * scale_y).sqrt();
     let canvas_wf = logical_w as f32;
     let canvas_hf = logical_h as f32;
-    // Validated tracks are sorted and non-overlapping. Search the original positions
-    // and inject the moved clip separately so a move never invalidates the search order.
-    let moved = preview_override.and_then(|placement| {
-        placement
-            .resolve(project)
-            .map(|(clip, _, _)| (clip, placement))
-    });
-
     for track in &project.timeline.tracks {
         if track.hidden || track.kind == TrackKind::Audio {
             continue;
@@ -566,15 +592,24 @@ pub fn prepare_scene_with_override(
         let original = track.clips[first..]
             .iter()
             .take_while(|clip| clip.timeline_start <= time_us)
-            .filter(|clip| moved.is_none_or(|(source, _)| source.id != clip.id))
-            .map(|clip| (clip.as_ref(), clip.timeline_start));
-        let inserted = moved
-            .filter(|(_, placement)| placement.target_track_id == track.id)
-            .map(|(clip, placement)| {
-                (trimmed.as_deref().unwrap_or(clip), placement.timeline_start)
+            .filter(|clip| {
+                !placements.iter().any(|(_, source, _)| {
+                    source.id == clip.id && source.timeline_start == clip.timeline_start
+                })
+            })
+            .map(|clip| (clip.as_ref(), clip.timeline_start, None::<&PreviewOverride>));
+        let inserted = placements
+            .iter()
+            .filter(|(placement, _, _)| placement.target_track_id == track.id)
+            .map(|(placement, source, trimmed)| {
+                (
+                    trimmed.as_deref().unwrap_or(source),
+                    placement.timeline_start,
+                    Some(*placement),
+                )
             });
         let mut active_slot: u8 = 0;
-        for (clip, timeline_start) in original.chain(inserted) {
+        for (clip, timeline_start, fade_override) in original.chain(inserted) {
             if !clip.enabled {
                 continue;
             }
@@ -586,7 +621,11 @@ pub fn prepare_scene_with_override(
             active_slot = active_slot.saturating_add(1);
             let local_time = time_us.saturating_sub(timeline_start);
             let sampled = clip.transform.sample(local_time);
-            let fade = video_fade_factor(clip, local_time);
+            let fade = video_fade_factor_with_override(
+                clip,
+                local_time,
+                fade_override.and_then(|placement| placement.video_fade),
+            );
             let opacity = (sampled.opacity.clamp(0.0, 1.0) * fade).clamp(0.0, 1.0);
             if opacity <= 0.0 || !opacity.is_finite() {
                 continue;
@@ -1053,6 +1092,8 @@ mod tests {
         }
         project.push_track(track);
         let placement = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: None,
             clip_id: ClipId::from("a"),
             source_start: 0,
@@ -1101,6 +1142,8 @@ mod tests {
         project.timeline.tracks.push(Arc::new(track));
         let mut provider = FailingProvider;
         let trim_start = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: Some((kerframe_core::TrimEdge::Start, 2_000_000)),
             clip_id: ClipId::from("c1"),
             source_start: 1_000_000,
@@ -1139,6 +1182,8 @@ mod tests {
             1
         );
         let trim_end = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: Some((kerframe_core::TrimEdge::End, 2_500_000)),
             clip_id: ClipId::from("c1"),
             source_start: 1_000_000,
@@ -1210,6 +1255,8 @@ mod tests {
         assert!(base_late.layers.is_empty());
 
         let moved = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: None,
             clip_id: ClipId::from("c1"),
             source_start: 0,
@@ -1239,6 +1286,8 @@ mod tests {
         assert!(project.validate().is_ok());
         for invalid_start in [-1_000_000, TimeUs::MAX] {
             let invalid = PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
                 timeline_start: invalid_start,
                 ..moved.clone()
             };
@@ -1255,6 +1304,8 @@ mod tests {
             assert!(!invalid.affects_preview(&project, None));
         }
         let unknown = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: None,
             clip_id: ClipId::from("missing"),
             source_start: 0,

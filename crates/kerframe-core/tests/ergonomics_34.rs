@@ -1036,3 +1036,61 @@ fn group_move_preserves_internal_audio_crossfade_and_removes_broken_one() {
     let clip = engine.project().find_clip(&ClipId::from("a")).unwrap().2;
     assert!(clip.audio.crossfade_out.is_some());
 }
+
+#[test]
+fn group_move_migrates_internal_transition_to_another_track_and_undoes() {
+    let mut project = visual_transition_project();
+    let mut target = Track::new(TrackId::from("t3"), TrackKind::OverlayText, "T3");
+    target.push_clip(text_clip("far", 0, 1_000_000));
+    project.push_track(target);
+    let mut engine = ProjectEngine::new(project).unwrap();
+    engine
+        .apply(tx(
+            "move pair to another track",
+            EditSource::Human,
+            vec![
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("a"),
+                    target_track_id: TrackId::from("t3"),
+                    timeline_start: 2_000_000,
+                },
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("b"),
+                    target_track_id: TrackId::from("t3"),
+                    timeline_start: 3_000_000,
+                },
+            ],
+        ))
+        .unwrap();
+    let tracks = &engine.project().timeline.tracks;
+    assert!(tracks[0].clips.is_empty());
+    assert!(tracks[0].transitions.is_empty());
+    let target = tracks.iter().find(|t| t.id == TrackId::from("t3")).unwrap();
+    assert_eq!(
+        target
+            .clips
+            .iter()
+            .map(|c| (c.id.clone(), c.timeline_start))
+            .collect::<Vec<_>>(),
+        vec![
+            (ClipId::from("far"), 0),
+            (ClipId::from("a"), 2_000_000),
+            (ClipId::from("b"), 3_000_000),
+        ]
+    );
+    assert_eq!(target.transitions.len(), 1);
+    assert_eq!(target.transitions[0].id, TransitionId::from("tr"));
+    engine.undo().unwrap();
+    let tracks = &engine.project().timeline.tracks;
+    assert_eq!(tracks[0].transitions.len(), 1);
+    let target = tracks.iter().find(|t| t.id == TrackId::from("t3")).unwrap();
+    assert!(target.transitions.is_empty());
+    assert_eq!(
+        target
+            .clips
+            .iter()
+            .map(|c| c.id.clone())
+            .collect::<Vec<_>>(),
+        vec![ClipId::from("far")]
+    );
+}

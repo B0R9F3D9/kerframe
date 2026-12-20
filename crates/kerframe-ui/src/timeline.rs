@@ -1164,6 +1164,7 @@ impl<'a> TimelineProgram<'a> {
                 self.snapshot.project(),
                 drag,
                 candidate,
+                &self.selected,
             );
         }
         self.draw_volume_lines(&mut overlay, viewport.clone(), state);
@@ -1706,10 +1707,9 @@ fn update_clip_drag_cursor(
         && let (Some(controller), Some(token), Some(drag)) =
             (&program.preview_controller, edit, state.clip_drag.as_ref())
     {
-        let preview = drag
-            .candidate
-            .as_ref()
-            .and_then(|candidate| move_drag::preview_override_for(drag, candidate));
+        let preview = drag.candidate.as_ref().and_then(|candidate| {
+            move_drag::preview_override_for(drag, candidate, project, &program.selected)
+        });
         controller.move_preview(token, preview);
     }
 }
@@ -2158,6 +2158,7 @@ fn handle_mouse<Message: TimelineMessage>(
                         program.snapshot.project(),
                         &viewport,
                         program.tokens.ui_scale,
+                        &program.locked_tracks,
                         marquee.origin,
                         marquee.current,
                     );
@@ -2220,25 +2221,74 @@ fn draw_move_overlay(
     project: &Project,
     drag: &ClipDrag,
     candidate: &ClipMoveCandidate,
+    selected: &BTreeSet<ClipId>,
 ) {
-    let geometry = TimelineGeometry::new(&viewport, tokens.ui_scale);
+    let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
     let scale = geometry.scale;
-    let track_index = candidate
+    let target_index = candidate
         .target_track_index
         .unwrap_or(drag.source_track_index);
-    let track_kind = project
-        .timeline
-        .tracks
-        .get(track_index)
-        .map_or(drag.source_track_kind, |track| track.kind);
-    let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
-    let start_us = candidate.timeline_start.max(0);
-    let end_us = start_us.saturating_add(drag.duration);
-    let x0 = viewport.time_to_x(start_us);
-    let x1 = viewport.time_to_x(end_us);
-    let visible_x0 = x0.max(0.0);
-    let visible_x1 = x1.min(size.width);
-    if visible_x1 > visible_x0 {
+    let offset = target_index as i64 - drag.source_track_index as i64;
+    let delta = candidate.timeline_start.saturating_sub(drag.source_start);
+    let mut placements = Vec::new();
+    if selected.contains(&drag.clip_id) && selected.len() > 1 {
+        for id in selected {
+            let Some((source_track, _, clip)) = project.find_clip(id) else {
+                continue;
+            };
+            let Some(source_index) = project
+                .timeline
+                .tracks
+                .iter()
+                .position(|track| track.id == source_track.id)
+            else {
+                continue;
+            };
+            let Ok(lane_index) = usize::try_from(source_index as i64 + offset) else {
+                continue;
+            };
+            let Some(lane) = project.timeline.tracks.get(lane_index) else {
+                continue;
+            };
+            let Some(start_us) = clip.timeline_start.checked_add(delta) else {
+                continue;
+            };
+            placements.push((
+                clip.id.clone(),
+                clip.is_text(),
+                clip.duration,
+                lane.kind,
+                lane_index,
+                start_us,
+            ));
+        }
+    }
+    if placements.is_empty() {
+        let track_kind = project
+            .timeline
+            .tracks
+            .get(target_index)
+            .map_or(drag.source_track_kind, |track| track.kind);
+        placements.push((
+            drag.clip_id.clone(),
+            drag.clip_is_text,
+            drag.duration,
+            track_kind,
+            target_index,
+            candidate.timeline_start,
+        ));
+    }
+    for (clip_id, clip_is_text, duration, track_kind, lane_index, start_us) in placements {
+        let (clip_top, clip_bottom) = geometry.clip_vertical_range(lane_index);
+        let start_us = start_us.max(0);
+        let end_us = start_us.saturating_add(duration);
+        let x0 = viewport.time_to_x(start_us);
+        let x1 = viewport.time_to_x(end_us);
+        let visible_x0 = x0.max(0.0);
+        let visible_x1 = x1.min(size.width);
+        if visible_x1 <= visible_x0 {
+            continue;
+        }
         let rect = Rectangle {
             x: visible_x0,
             y: clip_top,
@@ -2246,7 +2296,7 @@ fn draw_move_overlay(
             height: (clip_bottom - clip_top).max(0.0),
         };
         let (fill, border) =
-            move_drag::ghost_colors(tokens, drag.clip_is_text, track_kind, candidate.is_valid());
+            move_drag::ghost_colors(tokens, clip_is_text, track_kind, candidate.is_valid());
         frame.fill_rectangle(rect.position(), rect.size(), fill);
         frame.stroke_rectangle(
             rect.position(),
@@ -2255,7 +2305,7 @@ fn draw_move_overlay(
                 .with_color(border)
                 .with_width(2.0 * tokens.metrics.border_width),
         );
-        if let Some(label) = timeline_label(drag.clip_id.as_str(), rect.width, scale) {
+        if let Some(label) = timeline_label(clip_id.as_str(), rect.width, scale) {
             let mut text = canvas::Text::from(label);
             text.position = Point::new(rect.x + 4.0 * scale, rect.y + 4.0 * scale);
             text.color = tokens.ui.text_primary.to_iced();
@@ -4559,6 +4609,8 @@ mod tests {
         assert_move_preview(
             &program,
             &PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
                 trim: None,
                 clip_id: ClipId::from("a"),
                 source_start: 1_000_000,
@@ -4644,6 +4696,8 @@ mod tests {
         assert_move_preview(
             &program,
             &PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
                 trim: None,
                 clip_id: ClipId::from("a"),
                 source_start: 1_000_000,
@@ -4973,6 +5027,8 @@ mod tests {
         assert_move_preview(
             &program,
             &PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
                 trim: None,
                 clip_id: ClipId::from("a"),
                 source_start: 1_000_000,

@@ -181,8 +181,13 @@ pub(super) fn compute_clip_move(
     } else {
         &drag.clip_id
     };
+    let source_locked = project
+        .find_track(&drag.source_track_id)
+        .is_some_and(|(_, track)| track.locked);
     let mut validity = if locked_tracks.contains(&target_track.id)
-        || (!drag.is_duplicate() && locked_tracks.contains(&drag.source_track_id))
+        || target_track.locked
+        || (!drag.is_duplicate()
+            && (locked_tracks.contains(&drag.source_track_id) || source_locked))
     {
         ClipMoveValidity::Locked
     } else if (drag.is_duplicate() && target_track.kind != drag.source_track_kind)
@@ -393,7 +398,7 @@ fn validate_group_move(
         let Some(target_track) = project.timeline.tracks.get(target_index) else {
             return ClipMoveValidity::Incompatible;
         };
-        if locked_tracks.contains(&target_track.id) {
+        if locked_tracks.contains(&target_track.id) || target_track.locked {
             return ClipMoveValidity::Locked;
         }
         if !clip_compatible_with_track(project, clip, target_track.kind) {
@@ -748,19 +753,68 @@ fn visit_effect_keyframes(
 pub(super) fn preview_override_for(
     drag: &ClipDrag,
     candidate: &ClipMoveCandidate,
+    project: &Project,
+    selected: &BTreeSet<ClipId>,
 ) -> Option<PreviewOverride> {
     if drag.is_duplicate() || !candidate.is_valid() {
         return None;
     }
     let target_track_id = candidate.target_track_id.as_ref()?;
-    let changed =
+    let target_track_index = candidate.target_track_index?;
+    let offset = target_track_index as i64 - drag.source_track_index as i64;
+    let delta = candidate.timeline_start.saturating_sub(drag.source_start);
+    let mut group = Vec::new();
+    let group_active = selected.contains(&drag.clip_id) && selected.len() > 1;
+    let mut group_changed = false;
+    if group_active {
+        for id in selected {
+            if id == &drag.clip_id {
+                continue;
+            }
+            let Some((source_track, _, clip)) = project.find_clip(id) else {
+                continue;
+            };
+            let Some(source_index) = project
+                .timeline
+                .tracks
+                .iter()
+                .position(|track| track.id == source_track.id)
+            else {
+                continue;
+            };
+            let Ok(target_index) = usize::try_from(source_index as i64 + offset) else {
+                continue;
+            };
+            let Some(lane) = project.timeline.tracks.get(target_index) else {
+                continue;
+            };
+            let Some(timeline_start) = clip.timeline_start.checked_add(delta) else {
+                continue;
+            };
+            if lane.id != source_track.id || timeline_start != clip.timeline_start {
+                group_changed = true;
+            }
+            group.push(PreviewOverride {
+                trim: None,
+                clip_id: id.clone(),
+                source_start: clip.timeline_start,
+                target_track_id: lane.id.clone(),
+                timeline_start,
+                video_fade: None,
+                group: Vec::new(),
+            });
+        }
+    }
+    let primary_changed =
         target_track_id != &drag.source_track_id || candidate.timeline_start != drag.source_start;
-    changed.then(|| PreviewOverride {
+    (primary_changed || group_changed).then(|| PreviewOverride {
         trim: None,
         clip_id: drag.clip_id.clone(),
         source_start: drag.source_start,
         target_track_id: target_track_id.clone(),
         timeline_start: candidate.timeline_start,
+        video_fade: None,
+        group,
     })
 }
 

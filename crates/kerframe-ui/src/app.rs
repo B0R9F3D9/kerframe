@@ -964,7 +964,15 @@ impl App {
     }
 
     fn select_clip_range(&mut self, id: ClipId) {
-        let ordered = Self::ordered_clip_ids(self.snapshot.project());
+        let ordered: Vec<ClipId> = self
+            .snapshot
+            .project()
+            .timeline
+            .tracks
+            .iter()
+            .filter(|track| !track.locked)
+            .flat_map(|track| track.clips.iter().map(|clip| clip.id.clone()))
+            .collect();
         let Some(target_index) = ordered.iter().position(|candidate| candidate == &id) else {
             return;
         };
@@ -1192,8 +1200,12 @@ impl App {
 
     fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
         self.menu = None;
-        self.selected_clips
-            .retain(|id| snapshot.project().find_clip(id).is_some());
+        self.selected_clips.retain(|id| {
+            snapshot
+                .project()
+                .find_clip(id)
+                .is_some_and(|(track, _, _)| !track.locked)
+        });
         if self
             .selection_anchor
             .as_ref()
@@ -1417,11 +1429,16 @@ impl App {
                     && revision == self.snapshot.revision()
                     && !commands.is_empty()
                 {
-                    let _ = self.apply_gesture_transaction(Transaction::new(
-                        "Move clips",
-                        EditSource::Human,
-                        commands,
-                    ));
+                    if self
+                        .apply_gesture_transaction(Transaction::new(
+                            "Move clips",
+                            EditSource::Human,
+                            commands,
+                        ))
+                        .is_err()
+                    {
+                        self.preview_controller.cancel_interactions(true);
+                    }
                 }
                 Task::none()
             }
@@ -3425,6 +3442,8 @@ mod tests {
         let _ = app.update(Message::PreviewInitialized);
         app.timeline_tool = TimelineTool::Move;
         let placement = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: None,
             clip_id: ClipId::from("a"),
             source_start: 1_000_000,
@@ -4572,6 +4591,8 @@ mod tests {
             app.set_timeline_tool(TimelineTool::Move);
             let snapshot_id = app.snapshot.identity();
             let placement = PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
                 trim: None,
                 clip_id: ClipId::from("a"),
                 source_start: 1_000_000,
@@ -4632,6 +4653,8 @@ mod tests {
             app.snapshot().revision(),
         );
         let movement = |start| PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: None,
             clip_id: ClipId::from("a"),
             source_start: 1_000_000,
@@ -4639,6 +4662,8 @@ mod tests {
             timeline_start: start,
         };
         let audio_override = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: None,
             clip_id: ClipId::from("sound-clip"),
             source_start: 0,
@@ -4735,6 +4760,8 @@ mod tests {
         assert_eq!(message, None);
         assert_eq!(status, iced::event::Status::Ignored);
         let preview_override = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: None,
             clip_id: ClipId::from("a"),
             source_start: 1_000_000,
@@ -4850,6 +4877,8 @@ mod tests {
         let mut app = test_app_with_project(project)?;
         app.set_timeline_tool(TimelineTool::Move);
         let preview = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: None,
             clip_id: ClipId::from("a"),
             source_start: 1_000_000,
@@ -9048,6 +9077,316 @@ mod tests {
             last_text.1
         );
         assert!(last_text.1.y + last_text.1.height <= header_last_top + 84.5);
+        Ok(())
+    }
+    fn drive_group_drag(
+        app: &mut App,
+        cache: &canvas::Cache,
+        bounds: Rectangle,
+        press: Point,
+        end: Point,
+        check_group_preview: Option<(ClipId, ClipId)>,
+    ) -> Result<Option<Message>, Box<dyn std::error::Error>> {
+        let program = timeline_program(app, cache);
+        let mut state = TimelineState::default();
+        seed_timeline_geometry(&program, &mut state, bounds, press);
+        let (message, status) =
+            timeline_press(&program, &mut state, bounds, press).ok_or("group press")?;
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
+        let (message, status) =
+            timeline_mouse_update(&program, &mut state, &move_drag_event(end), bounds, end)
+                .ok_or("group motion")?;
+        assert_eq!(message, None);
+        assert_eq!(status, iced::event::Status::Captured);
+        let _ = timeline_redraw(&program, &mut state, bounds, end);
+        if let Some((primary, other)) = check_group_preview {
+            let preview = app.preview_override().ok_or("group preview override")?;
+            assert_eq!(preview.clip_id, primary);
+            assert!(
+                preview
+                    .group
+                    .iter()
+                    .any(|placement| placement.clip_id == other),
+                "selected group placement missing from preview: {preview:?}"
+            );
+        }
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            end,
+        )
+        .ok_or("group release")?;
+        drop(program);
+        if let Some(message) = message {
+            let _ = app.update(message.clone());
+            Ok(Some(message))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn ui_group_move_adjacent_clips_reverse_ids_across_tracks_and_undo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        push_text_track(
+            &mut project,
+            "t1",
+            &[("z", 1_000_000, 1_000_000), ("a", 2_000_000, 1_000_000)],
+        );
+        push_text_track(&mut project, "t2", &[]);
+        push_text_track(&mut project, "t3", &[]);
+        let mut app = test_app_with_project(project)?;
+        app.selected_clips = BTreeSet::from([ClipId::from("a"), ClipId::from("z")]);
+        app.selection_anchor = Some(ClipId::from("z"));
+        app.set_timeline_tool(TimelineTool::Move);
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let viewport = app.timeline_view().viewport(bounds.width);
+        let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
+        let y_track = |index: usize| bounds.y + 22.0 + 50.0 + index as f32 * 56.0;
+        let track_starts = |app: &App, track: &str| -> Vec<(String, TimeUs)> {
+            let snapshot = app.snapshot();
+            snapshot
+                .project()
+                .find_track(&TrackId::from(track))
+                .map(|(_, t)| {
+                    t.clips
+                        .iter()
+                        .map(|c| (c.id.as_str().to_owned(), c.timeline_start))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // Move +0.5s with reverse timeline ID order in the selection (a sorts before z).
+        let message = drive_group_drag(
+            &mut app,
+            &cache,
+            bounds,
+            Point::new(x_at(1_200_000), y_track(0)),
+            Point::new(x_at(1_700_000), y_track(0)),
+            Some((ClipId::from("z"), ClipId::from("a"))),
+        )?
+        .ok_or("move right commit")?;
+        assert!(matches!(message, Message::MoveClips(_, _, ref commands) if commands.len() == 2));
+        assert!(app.action_error().is_none());
+        assert_eq!(
+            track_starts(&app, "t1"),
+            vec![("z".into(), 1_500_000), ("a".into(), 2_500_000),]
+        );
+        assert_eq!(app.engine.undo_depth(), 1);
+        // Move back left by 0.5s.
+        let message = drive_group_drag(
+            &mut app,
+            &cache,
+            bounds,
+            Point::new(x_at(1_700_000), y_track(0)),
+            Point::new(x_at(1_200_000), y_track(0)),
+            Some((ClipId::from("z"), ClipId::from("a"))),
+        )?
+        .ok_or("move left commit")?;
+        assert!(matches!(message, Message::MoveClips(..)));
+        assert!(app.action_error().is_none());
+        assert_eq!(
+            track_starts(&app, "t1"),
+            vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
+        );
+        assert_eq!(app.engine.undo_depth(), 2);
+        app.undo()?;
+        assert_eq!(
+            track_starts(&app, "t1"),
+            vec![("z".into(), 1_500_000), ("a".into(), 2_500_000)]
+        );
+        app.redo()?;
+        assert_eq!(
+            track_starts(&app, "t1"),
+            vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
+        );
+
+        // V1 -> V2.
+        drive_group_drag(
+            &mut app,
+            &cache,
+            bounds,
+            Point::new(x_at(1_200_000), y_track(0)),
+            Point::new(x_at(1_200_000), y_track(1)),
+            Some((ClipId::from("z"), ClipId::from("a"))),
+        )?
+        .ok_or("V1->V2 commit")?;
+        assert!(app.action_error().is_none(), "{:?}", app.action_error());
+        assert!(track_starts(&app, "t1").is_empty());
+        assert_eq!(
+            track_starts(&app, "t2"),
+            vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
+        );
+        // V2 -> V3.
+        drive_group_drag(
+            &mut app,
+            &cache,
+            bounds,
+            Point::new(x_at(1_200_000), y_track(1)),
+            Point::new(x_at(1_200_000), y_track(2)),
+            Some((ClipId::from("z"), ClipId::from("a"))),
+        )?
+        .ok_or("V2->V3 commit")?;
+        assert!(app.action_error().is_none());
+        assert!(track_starts(&app, "t2").is_empty());
+        assert_eq!(
+            track_starts(&app, "t3"),
+            vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
+        );
+        // V3 -> V2 back.
+        drive_group_drag(
+            &mut app,
+            &cache,
+            bounds,
+            Point::new(x_at(1_200_000), y_track(2)),
+            Point::new(x_at(1_200_000), y_track(1)),
+            Some((ClipId::from("z"), ClipId::from("a"))),
+        )?
+        .ok_or("V3->V2 commit")?;
+        assert!(track_starts(&app, "t3").is_empty());
+        assert_eq!(
+            track_starts(&app, "t2"),
+            vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
+        );
+        // Undo all three track moves back to V1.
+        app.undo()?;
+        assert!(track_starts(&app, "t2").is_empty());
+        assert_eq!(
+            track_starts(&app, "t3"),
+            vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
+        );
+        app.undo()?;
+        assert!(track_starts(&app, "t3").is_empty());
+        assert_eq!(
+            track_starts(&app, "t2"),
+            vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
+        );
+        app.undo()?;
+        assert!(track_starts(&app, "t2").is_empty());
+        assert_eq!(
+            track_starts(&app, "t1"),
+            vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn locked_tracks_are_excluded_from_range_marquee_and_pruned_from_stale_selection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        push_text_track(&mut project, "t1", &[("a", 1_000_000, 1_000_000)]);
+        push_text_track(&mut project, "t2", &[("b", 1_000_000, 1_000_000)]);
+        push_text_track(&mut project, "t3", &[("c", 1_000_000, 1_000_000)]);
+        Arc::make_mut(&mut project.timeline.tracks[1]).locked = true;
+        let mut app = test_app_with_project(project)?;
+        // Shift-range from a to c skips the locked track b.
+        let _ = app.update(Message::Select(Some(ClipId::from("a"))));
+        let _ = app.update(Message::SelectRange(ClipId::from("c")));
+        assert_eq!(
+            app.selected_clips,
+            BTreeSet::from([ClipId::from("a"), ClipId::from("c")])
+        );
+        // Marquee skips locked tracks too.
+        app.set_timeline_tool(TimelineTool::Move);
+        let _ = app.update(Message::Select(None));
+        let cache = canvas::Cache::new();
+        let bounds = widget_bounds();
+        let program = timeline_program(&app, &cache);
+        let mut state = TimelineState::default();
+        let start = Point::new(bounds.x + 40.0, bounds.y + 30.0);
+        let end = Point::new(bounds.x + 400.0, bounds.y + 220.0);
+        seed_timeline_geometry(&program, &mut state, bounds, start);
+        let _ = timeline_press(&program, &mut state, bounds, start).ok_or("marquee press")?;
+        let _ = timeline_mouse_update(&program, &mut state, &move_drag_event(end), bounds, end)
+            .ok_or("marquee move")?;
+        let _ = timeline_redraw(&program, &mut state, bounds, end);
+        let (message, _) = timeline_mouse_update(
+            &program,
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            end,
+        )
+        .ok_or("marquee release")?;
+        let Some(Message::SelectMany(ids, false)) = message else {
+            panic!("expected box select, got {message:?}");
+        };
+        assert_eq!(
+            ids.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([ClipId::from("a"), ClipId::from("c")])
+        );
+        // Locking a track prunes stale selection and updates the anchor.
+        app.selected_clips =
+            BTreeSet::from([ClipId::from("a"), ClipId::from("b"), ClipId::from("c")]);
+        app.selection_anchor = Some(ClipId::from("a"));
+        let _ = app.update(Message::Property(Box::new(
+            kerframe_core::PropertyChange::TrackLocked {
+                track_id: TrackId::from("t1"),
+                locked: true,
+            },
+        )));
+        assert_eq!(app.selected_clips, BTreeSet::from([ClipId::from("c")]));
+        assert_eq!(app.selection_anchor, Some(ClipId::from("c")));
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_move_clips_cancels_transient_preview_override()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            width: 64,
+            height: 36,
+            fps: Rational::new(30, 1),
+            sample_rate: 48_000,
+            color_space: kerframe_core::ColorSpace::Bt709,
+        });
+        push_text_track(&mut project, "t1", &[("a", 1_000_000, 1_000_000)]);
+        push_text_track(&mut project, "t2", &[("b", 3_000_000, 1_000_000)]);
+        Arc::make_mut(&mut project.timeline.tracks[1]).locked = true;
+        let mut app = test_app_with_project(project)?;
+        let placement = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
+            trim: None,
+            clip_id: ClipId::from("a"),
+            source_start: 1_000_000,
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 5_000_000,
+        };
+        let _ = begin_move_preview(&app, placement);
+        assert!(app.preview_override().is_some());
+        let identity = app.snapshot().identity();
+        let revision = app.snapshot().revision();
+        let _ = app.update(Message::MoveClips(
+            identity,
+            revision,
+            vec![EditCommand::MoveClip {
+                clip_id: ClipId::from("a"),
+                target_track_id: TrackId::from("t2"),
+                timeline_start: 5_000_000,
+            }],
+        ));
+        assert!(app.action_error().is_some());
+        assert!(app.preview_override().is_none());
+        assert!(app.active_interactive_edit().is_none());
+        assert_eq!(app.snapshot().revision(), revision);
         Ok(())
     }
 }

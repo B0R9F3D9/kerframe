@@ -183,12 +183,7 @@ pub struct PreviewRequest {
     pub interactive_scrub: bool,
 }
 
-fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&PreviewOverride>) {
-    let Some(preview_override) = preview_override else {
-        hasher.update(&[0]);
-        return;
-    };
-    hasher.update(&[1]);
+fn hash_preview_override_single(hasher: &mut blake3::Hasher, preview_override: &PreviewOverride) {
     for value in [
         preview_override.clip_id.as_str(),
         preview_override.target_track_id.as_str(),
@@ -200,8 +195,25 @@ fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&
         hasher.update(&[edge as u8]);
         hasher.update(&t.to_le_bytes());
     }
+    if let Some((edge, t)) = preview_override.video_fade {
+        hasher.update(&[edge as u8 ^ 0x80]);
+        hasher.update(&t.to_le_bytes());
+    }
     hasher.update(&preview_override.source_start.to_le_bytes());
     hasher.update(&preview_override.timeline_start.to_le_bytes());
+    hasher.update(&(preview_override.group.len() as u64).to_le_bytes());
+    for placement in &preview_override.group {
+        hash_preview_override_single(hasher, placement);
+    }
+}
+
+fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&PreviewOverride>) {
+    let Some(preview_override) = preview_override else {
+        hasher.update(&[0]);
+        return;
+    };
+    hasher.update(&[1]);
+    hash_preview_override_single(hasher, preview_override);
 }
 
 impl PreviewRequest {
@@ -1488,6 +1500,8 @@ mod tests {
         let snapshot = snapshot(project_with_canvas(16, 16));
         let base = request(&snapshot, 0, PreviewScale::Full);
         let moved_override = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             trim: None,
             clip_id: ClipId::from("c1"),
             source_start: 0,
@@ -1498,6 +1512,8 @@ mod tests {
         moved.preview_override = Some(moved_override.clone());
         let mut moved_further = base.clone();
         moved_further.preview_override = Some(PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
             timeline_start: 200_000,
             ..moved_override.clone()
         });
@@ -1566,6 +1582,8 @@ mod tests {
         let moved = PreviewRequest {
             snapshot: Arc::clone(&snapshot),
             preview_override: Some(PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
                 trim: None,
                 clip_id: ClipId::from("title"),
                 source_start: 0,
@@ -2724,6 +2742,8 @@ mod tests {
         let moved = PreviewRequest {
             snapshot: Arc::clone(&snapshot),
             preview_override: Some(PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
                 trim: None,
                 clip_id: ClipId::from("title"),
                 source_start: 0,
