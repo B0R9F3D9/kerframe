@@ -217,8 +217,38 @@ struct ActiveIds {
 struct MergeKey {
     source: EditSource,
     entity: MergeEntity,
-    property: String,
+    property: MergeProperty,
     operation: MergeOperation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MergeProperty {
+    TransformPosition,
+    TransformScale,
+    TransformRotation,
+    TransformAnchor,
+    Opacity,
+    VideoFade,
+    Crop,
+    LayerParam(crate::geometry::LayerParam),
+    LayerBorderColor,
+    EffectParam {
+        effect_id: EffectId,
+        param: crate::effects::EffectParam,
+    },
+    EffectColorParam {
+        effect_id: EffectId,
+        param: crate::effects::EffectParam,
+    },
+    EffectKeyColor(EffectId),
+    AudioVolume,
+    AudioPan,
+    AudioFade,
+    AudioMicroFade,
+    TextClip,
+    TrackGain,
+    TrackName,
+    ProjectMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +266,7 @@ enum MergeOperation {
     AudioFadeIn,
     AudioFadeOut,
     AudioFadeBoth,
+    AudioFadeNoop,
 }
 
 #[derive(Debug)]
@@ -380,7 +411,28 @@ impl ProjectEngine {
         let working = execute_commands(&self.project, &transaction.commands, &self.retired)?;
         ensure_no_retired_ids_introduced(&self.retired, &self.project, &working)?;
         let changed_entities = diff_entities(&self.project, &working);
-        let merge_key = derive_merge_key(&transaction, &self.project, &working);
+        let mut merge_key = derive_merge_key(&transaction, &self.project, &working);
+        if let Some(key) = &mut merge_key
+            && key.property == MergeProperty::AudioFade
+            && key.operation == MergeOperation::AudioFadeNoop
+        {
+            let inherited = self.merge_series.as_ref().and_then(|series| {
+                (now.saturating_duration_since(series.last_at) < UNDO_COALESCE_IDLE_WINDOW
+                    && series.key.source == key.source
+                    && series.key.entity == key.entity
+                    && series.key.property == MergeProperty::AudioFade
+                    && matches!(
+                        series.key.operation,
+                        MergeOperation::AudioFadeIn
+                            | MergeOperation::AudioFadeOut
+                            | MergeOperation::AudioFadeBoth
+                    ))
+                .then(|| series.key.operation.clone())
+            });
+            if let Some(operation) = inherited {
+                key.operation = operation;
+            }
+        }
         update_retired(&mut self.retired, &self.project, &working);
         let previous = std::mem::replace(&mut self.project, working);
         self.revision = self.revision.saturating_add(1);
@@ -673,32 +725,32 @@ fn derive_merge_key(
     let (entity, property, operation) = match change {
         PropertyChange::TransformPosition { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "transform_position".to_owned(),
+            MergeProperty::TransformPosition,
             MergeOperation::Set,
         ),
         PropertyChange::TransformScale { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "transform_scale".to_owned(),
+            MergeProperty::TransformScale,
             MergeOperation::Set,
         ),
         PropertyChange::TransformRotation { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "transform_rotation".to_owned(),
+            MergeProperty::TransformRotation,
             MergeOperation::Set,
         ),
         PropertyChange::TransformAnchor { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "transform_anchor".to_owned(),
+            MergeProperty::TransformAnchor,
             MergeOperation::Set,
         ),
         PropertyChange::Opacity { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "opacity".to_owned(),
+            MergeProperty::Opacity,
             MergeOperation::Set,
         ),
         PropertyChange::VideoFade { clip_id, edge, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "video_fade".to_owned(),
+            MergeProperty::VideoFade,
             match edge {
                 crate::command::TrimEdge::Start => MergeOperation::VideoFadeStart,
                 crate::command::TrimEdge::End => MergeOperation::VideoFadeEnd,
@@ -706,17 +758,17 @@ fn derive_merge_key(
         ),
         PropertyChange::Crop { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "crop".to_owned(),
+            MergeProperty::Crop,
             MergeOperation::Set,
         ),
         PropertyChange::LayerParam { clip_id, param, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            format!("layer_param:{param:?}"),
+            MergeProperty::LayerParam(*param),
             MergeOperation::Set,
         ),
         PropertyChange::LayerBorderColor { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "layer_border_color".to_owned(),
+            MergeProperty::LayerBorderColor,
             MergeOperation::Set,
         ),
         PropertyChange::EffectParam {
@@ -726,7 +778,10 @@ fn derive_merge_key(
             ..
         } => (
             MergeEntity::Clip(clip_id.clone()),
-            format!("effect_param:{}:{param:?}", effect_id.as_str()),
+            MergeProperty::EffectParam {
+                effect_id: effect_id.clone(),
+                param: *param,
+            },
             MergeOperation::Set,
         ),
         PropertyChange::EffectColorParam {
@@ -736,24 +791,27 @@ fn derive_merge_key(
             ..
         } => (
             MergeEntity::Clip(clip_id.clone()),
-            format!("effect_color_param:{}:{param:?}", effect_id.as_str()),
+            MergeProperty::EffectColorParam {
+                effect_id: effect_id.clone(),
+                param: *param,
+            },
             MergeOperation::Set,
         ),
         PropertyChange::EffectKeyColor {
             clip_id, effect_id, ..
         } => (
             MergeEntity::Clip(clip_id.clone()),
-            format!("effect_key_color:{}", effect_id.as_str()),
+            MergeProperty::EffectKeyColor(effect_id.clone()),
             MergeOperation::Set,
         ),
         PropertyChange::AudioVolume { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "audio_volume".to_owned(),
+            MergeProperty::AudioVolume,
             MergeOperation::Set,
         ),
         PropertyChange::AudioPan { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "audio_pan".to_owned(),
+            MergeProperty::AudioPan,
             MergeOperation::Set,
         ),
         PropertyChange::AudioFade { clip_id, .. } => {
@@ -768,40 +826,41 @@ fn derive_merge_key(
                     match (old_in != new_in, old_out != new_out) {
                         (true, false) => MergeOperation::AudioFadeIn,
                         (false, true) => MergeOperation::AudioFadeOut,
-                        _ => MergeOperation::AudioFadeBoth,
+                        (true, true) => MergeOperation::AudioFadeBoth,
+                        (false, false) => MergeOperation::AudioFadeNoop,
                     }
                 }
                 _ => MergeOperation::AudioFadeBoth,
             };
             (
                 MergeEntity::Clip(clip_id.clone()),
-                "audio_fade".to_owned(),
+                MergeProperty::AudioFade,
                 operation,
             )
         }
         PropertyChange::AudioMicroFade { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "audio_micro_fade".to_owned(),
+            MergeProperty::AudioMicroFade,
             MergeOperation::Set,
         ),
         PropertyChange::TextClip { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
-            "text_clip".to_owned(),
+            MergeProperty::TextClip,
             MergeOperation::Set,
         ),
         PropertyChange::TrackGain { track_id, .. } => (
             MergeEntity::Track(track_id.clone()),
-            "track_gain".to_owned(),
+            MergeProperty::TrackGain,
             MergeOperation::Set,
         ),
         PropertyChange::TrackName { track_id, .. } => (
             MergeEntity::Track(track_id.clone()),
-            "track_name".to_owned(),
+            MergeProperty::TrackName,
             MergeOperation::Set,
         ),
         PropertyChange::ProjectMetadata { .. } => (
             MergeEntity::ProjectMetadata,
-            "project_metadata".to_owned(),
+            MergeProperty::ProjectMetadata,
             MergeOperation::Set,
         ),
         _ => return None,

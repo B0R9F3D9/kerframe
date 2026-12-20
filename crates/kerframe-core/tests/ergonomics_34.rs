@@ -692,7 +692,7 @@ fn long_series_is_one_step_does_not_evict_and_failed_apply_is_atomic() {
                     EditSource::Human,
                     vec![opacity("a", 1.0 - (index % 100) as f32 / 100.0)],
                 ),
-                t0 + Duration::from_millis(index as u64 % 100),
+                t0 + Duration::from_millis(index as u64 * 100),
             )
             .unwrap();
     }
@@ -708,7 +708,7 @@ fn long_series_is_one_step_does_not_evict_and_failed_apply_is_atomic() {
         engine
             .apply_at(
                 tx("bad opacity", EditSource::Human, vec![opacity("a", 2.0)],),
-                t0 + Duration::from_millis(320),
+                t0 + Duration::from_millis(30_000),
             )
             .is_err()
     );
@@ -718,7 +718,7 @@ fn long_series_is_one_step_does_not_evict_and_failed_apply_is_atomic() {
     engine
         .apply_at(
             tx("opacity", EditSource::Human, vec![opacity("a", 0.33)]),
-            t0 + Duration::from_millis(330),
+            t0 + Duration::from_millis(30_100),
         )
         .unwrap();
     assert_eq!(engine.undo_depth(), 2, "failed apply leaves series active");
@@ -1209,4 +1209,83 @@ fn ripple_delete_gap_prechecks_all_unlocked_track_collisions_atomically() {
             .collect::<Vec<_>>(),
         vec![0, 3_000_000]
     );
+}
+
+#[test]
+fn audio_fade_clamp_noop_stays_inside_active_series_without_empty_undo() {
+    let mut engine = ProjectEngine::new(fx_project()).unwrap();
+    let t0 = Instant::now();
+    let subscriber = engine.subscribe();
+    engine
+        .apply_at(
+            tx(
+                "fade in",
+                EditSource::Human,
+                vec![set(PropertyChange::AudioFade {
+                    clip_id: ClipId::from("a"),
+                    fade_in_us: 100_000,
+                    fade_out_us: 0,
+                })],
+            ),
+            t0,
+        )
+        .unwrap();
+    engine
+        .apply_at(
+            tx(
+                "fade clamp",
+                EditSource::Human,
+                vec![set(PropertyChange::AudioFade {
+                    clip_id: ClipId::from("a"),
+                    fade_in_us: 0,
+                    fade_out_us: 0,
+                })],
+            ),
+            t0 + Duration::from_millis(10),
+        )
+        .unwrap();
+    // Repeated clamp step at zero is a state no-op but must not break the fade series or add
+    // an empty undo step; apply still increments revision and publishes its own event.
+    let clamped = engine
+        .apply_at(
+            tx(
+                "fade clamp repeat",
+                EditSource::Human,
+                vec![set(PropertyChange::AudioFade {
+                    clip_id: ClipId::from("a"),
+                    fade_in_us: 0,
+                    fade_out_us: 0,
+                })],
+            ),
+            t0 + Duration::from_millis(20),
+        )
+        .unwrap();
+    assert_eq!(clamped.revision, 3);
+    assert_eq!(engine.undo_depth(), 1);
+    engine
+        .apply_at(
+            tx(
+                "fade up",
+                EditSource::Human,
+                vec![set(PropertyChange::AudioFade {
+                    clip_id: ClipId::from("a"),
+                    fade_in_us: 50_000,
+                    fade_out_us: 0,
+                })],
+            ),
+            t0 + Duration::from_millis(30),
+        )
+        .unwrap();
+    assert_eq!(engine.undo_depth(), 1);
+    assert_eq!(engine.revision(), 4);
+    for expected in 1..=4 {
+        let notice = subscriber.try_recv().unwrap();
+        assert_eq!(notice.event.revision(), expected);
+    }
+    let clip = engine.project().find_clip(&ClipId::from("a")).unwrap().2;
+    assert_eq!((clip.audio.fade_in_us, clip.audio.fade_out_us), (50_000, 0));
+    engine.undo().unwrap();
+    let clip = engine.project().find_clip(&ClipId::from("a")).unwrap().2;
+    assert_eq!((clip.audio.fade_in_us, clip.audio.fade_out_us), (0, 0));
+    assert!(!engine.can_undo());
 }
