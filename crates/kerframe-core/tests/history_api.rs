@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use kerframe_core::{
-    ApplyOutcome, Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, ChangedEntities,
-    ColorSpace, CoreError, EditCommand, EditSource, HistoryEntry, HistoryState, MAX_UNDO_STEPS,
-    Project, ProjectEngine, ProjectEvent, PropertyChange, Rational, Track, TrackId, TrackKind,
-    Transaction,
+    ApplyOutcome, Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, ChangedEntities, Clip,
+    ClipId, ColorSpace, CoreError, EditCommand, EditSource, Effect, EffectId, EffectKind,
+    HistoryEntry, HistoryState, MAX_UNDO_STEPS, Project, ProjectEngine, ProjectEvent,
+    PropertyChange, Rational, Track, TrackId, TrackKind, Transaction,
 };
 
 fn canvas() -> CanvasSettings {
@@ -57,6 +57,31 @@ fn add_asset(id: &str) -> EditCommand {
                 ..AssetMetadata::default()
             },
         ),
+    }
+}
+
+fn media_clip(id: &str, asset_id: &str, timeline_start: i64, duration: i64) -> Clip {
+    Clip::new_media(
+        ClipId::from(id),
+        AssetId::from(asset_id),
+        timeline_start,
+        0,
+        duration,
+    )
+}
+
+fn add_clip(track_id: &str, clip: Clip) -> EditCommand {
+    EditCommand::AddClip {
+        track_id: TrackId::from(track_id),
+        clip: Box::new(clip),
+    }
+}
+
+fn add_effect(clip_id: &str, effect_id: &str) -> EditCommand {
+    EditCommand::AddEffect {
+        clip_id: ClipId::from(clip_id),
+        effect: Effect::new(EffectId::from(effect_id), EffectKind::color_grade()),
+        index: None,
     }
 }
 
@@ -358,23 +383,18 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
     assert!(events.try_recv().is_ok());
     assert!(events.try_recv().is_err());
 
-    // Jumping to the current step is still a successful jump: one revision, one event.
+    // Jumping to the current step is a no-op: no revision, snapshot, event or stack change.
     let entries_before = engine.history_entries();
+    let revision_before = engine.revision();
+    let snapshot_before = engine.snapshot();
     let revision = engine.jump_to_history(2).unwrap();
-    assert_eq!(revision, 9);
+    assert_eq!(revision, revision_before);
+    assert_eq!(engine.revision(), revision_before);
     assert_eq!(engine.project(), &s3);
+    assert_eq!(engine.undo_depth(), 3);
+    assert_eq!(engine.redo_depth(), 0);
     assert_eq!(engine.history_entries(), entries_before);
-    let notification = events.try_recv().unwrap();
-    assert_eq!(
-        notification.event,
-        ProjectEvent::HistoryJumped {
-            revision: 9,
-            from_index: Some(2),
-            to_index: 2,
-            label: "step three".to_owned(),
-            source: EditSource::Human,
-        }
-    );
+    assert!(Arc::ptr_eq(&snapshot_before, &engine.snapshot()));
     assert!(events.try_recv().is_err());
 
     // The initial snapshot is not a history entry; jumping from the undone baseline forward works.
@@ -425,7 +445,7 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
 }
 
 #[test]
-fn jump_from_fully_undone_history_and_from_current_zero_publish_distinct_events() {
+fn jump_from_fully_undone_history_publishes_while_current_index_is_noop() {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
     let s0 = engine.project().clone();
     apply(
@@ -456,6 +476,7 @@ fn jump_from_fully_undone_history_and_from_current_zero_publish_distinct_events(
     assert_eq!(engine.project(), &s1);
     assert_eq!(engine.undo_depth(), 1);
     assert_eq!(engine.redo_depth(), 1);
+    assert_eq!(engine.redo_label(), Some("step two"));
     let first = events.try_recv().unwrap();
     assert_eq!(
         first.event,
@@ -472,26 +493,19 @@ fn jump_from_fully_undone_history_and_from_current_zero_publish_distinct_events(
     assert_eq!(first.snapshot.project(), &s1);
     assert!(events.try_recv().is_err());
 
-    let revision_from_zero = engine.jump_to_history(0).unwrap();
-    assert_eq!(revision_from_zero, revision_from_none + 1);
+    // Repeating the jump at the current index is a no-op distinct from None -> 0.
+    let entries_before = engine.history_entries();
+    let snapshot_before = engine.snapshot();
+    let revision_from_current = engine.jump_to_history(0).unwrap();
+    assert_eq!(revision_from_current, revision_from_none);
+    assert_eq!(revision_from_current, engine.revision());
+    assert_ne!(revision_from_current, revision_before);
     assert_eq!(engine.project(), &s1);
     assert_eq!(engine.undo_depth(), 1);
     assert_eq!(engine.redo_depth(), 1);
-    let second = events.try_recv().unwrap();
-    assert_eq!(
-        second.event,
-        ProjectEvent::HistoryJumped {
-            revision: revision_from_zero,
-            from_index: Some(0),
-            to_index: 0,
-            label: "step one".to_owned(),
-            source: EditSource::Human,
-        }
-    );
-    assert_ne!(first.event, second.event);
-    assert_eq!(second.event.revision(), revision_from_zero);
-    assert_eq!(second.snapshot.revision(), revision_from_zero);
-    assert_eq!(second.snapshot.project(), &s1);
+    assert_eq!(engine.redo_label(), Some("step two"));
+    assert_eq!(engine.history_entries(), entries_before);
+    assert!(Arc::ptr_eq(&snapshot_before, &engine.snapshot()));
     assert!(events.try_recv().is_err());
 }
 
@@ -644,6 +658,7 @@ fn undo_redo_and_new_transactions_work_after_jump() {
 #[test]
 fn history_limit_truncation_and_jump_boundaries_hold() {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    // Alternating sources keeps every step separate under the coalescing contract (4.2).
     for step in 0..205_u32 {
         apply(
             &mut engine,
@@ -704,7 +719,7 @@ fn history_limit_truncation_and_jump_boundaries_hold() {
 }
 
 #[test]
-fn repeated_property_edits_preserve_history_entries_for_coalescing_contract() {
+fn human_agent_human_alternation_metadata_and_jumps_between_independent_steps() {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
     apply(
         &mut engine,
@@ -712,29 +727,43 @@ fn repeated_property_edits_preserve_history_entries_for_coalescing_contract() {
         EditSource::Human,
         vec![add_track("t1")],
     );
-    let base = engine.project().clone();
-    for (value, source, label) in [
-        (true, EditSource::Human, "mute 1"),
-        (false, EditSource::Human, "unmute 2"),
-        (true, EditSource::Agent, "agent mute 3"),
-    ] {
-        apply(
-            &mut engine,
-            label,
-            source,
-            vec![EditCommand::SetProperty {
-                change: PropertyChange::TrackMute {
-                    track_id: TrackId::from("t1"),
-                    mute: value,
-                },
-            }],
-        );
-    }
+    let s0 = engine.project().clone();
+    apply(
+        &mut engine,
+        "human mute",
+        EditSource::Human,
+        vec![EditCommand::SetProperty {
+            change: PropertyChange::TrackMute {
+                track_id: TrackId::from("t1"),
+                mute: true,
+            },
+        }],
+    );
+    let s1 = engine.project().clone();
+    apply(
+        &mut engine,
+        "agent hide",
+        EditSource::Agent,
+        vec![EditCommand::SetProperty {
+            change: PropertyChange::TrackHidden {
+                track_id: TrackId::from("t1"),
+                hidden: true,
+            },
+        }],
+    );
+    let s2 = engine.project().clone();
+    apply(
+        &mut engine,
+        "human work area",
+        EditSource::Human,
+        vec![set_work_area(0, 1_000_000)],
+    );
+    let s3 = engine.project().clone();
 
     let entries = engine.history_entries();
     assert_eq!(
         labels(&entries),
-        ["setup track", "mute 1", "unmute 2", "agent mute 3"]
+        ["setup track", "human mute", "agent hide", "human work area"]
     );
     assert_eq!(
         states(&entries),
@@ -745,29 +774,202 @@ fn repeated_property_edits_preserve_history_entries_for_coalescing_contract() {
             HistoryState::Current,
         ]
     );
-    assert_eq!(entries[1].source, EditSource::Human);
-    assert_eq!(entries[2].source, EditSource::Human);
-    assert_eq!(entries[3].source, EditSource::Agent);
-    assert_eq!(entries[1].changed_entities.tracks, [TrackId::from("t1")]);
-    assert_eq!(entries[2].changed_entities.tracks, [TrackId::from("t1")]);
-    assert_eq!(entries[3].changed_entities.tracks, [TrackId::from("t1")]);
-    assert_eq!(entries[1].revision, 2);
-    assert_eq!(entries[2].revision, 3);
-    assert_eq!(entries[3].revision, 4);
+    assert_eq!(
+        entries.iter().map(|entry| entry.source).collect::<Vec<_>>(),
+        [
+            EditSource::Human,
+            EditSource::Human,
+            EditSource::Agent,
+            EditSource::Human,
+        ]
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.revision)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    for (position, entry) in entries.iter().enumerate() {
+        assert_eq!(entry.index, position);
+    }
+    assert_tracks(&entries[1].changed_entities, &["t1"]);
+    assert!(!entries[1].changed_entities.work_area_changed);
+    assert_tracks(&entries[2].changed_entities, &["t1"]);
+    assert!(!entries[2].changed_entities.work_area_changed);
+    assert!(entries[3].changed_entities.work_area_changed);
+    assert!(entries[3].changed_entities.tracks.is_empty());
 
-    // Jump across repeated edits on the same entity/property rebases correctly both ways.
-    engine.jump_to_history(1).unwrap();
+    // Jumps across independent steps transfer snapshots without coalescing or rewriting metadata.
+    assert_eq!(engine.jump_to_history(1).unwrap(), 5);
+    assert_eq!(engine.project(), &s1);
     assert!(engine.project().timeline.tracks[0].mute);
-    assert_eq!(engine.undo_depth(), 2);
-    assert_eq!(engine.redo_depth(), 2);
-    engine.jump_to_history(3).unwrap();
+    assert!(!engine.project().timeline.tracks[0].hidden);
+    assert_eq!(engine.project().timeline.work_area, None);
+    assert_eq!(
+        states(&engine.history_entries()),
+        [
+            HistoryState::Applied,
+            HistoryState::Current,
+            HistoryState::Redoable,
+            HistoryState::Redoable,
+        ]
+    );
+    assert_eq!(
+        labels(&engine.history_entries()),
+        ["setup track", "human mute", "agent hide", "human work area"]
+    );
+
+    assert_eq!(engine.jump_to_history(3).unwrap(), 6);
+    assert_eq!(engine.project(), &s3);
     assert!(engine.project().timeline.tracks[0].mute);
-    assert_eq!(engine.undo_depth(), 4);
-    assert_eq!(engine.redo_depth(), 0);
-    engine.jump_to_history(2).unwrap();
-    assert!(!engine.project().timeline.tracks[0].mute);
+    assert!(engine.project().timeline.tracks[0].hidden);
+    assert_eq!(engine.project().timeline.work_area, Some((0, 1_000_000)));
+
+    assert_eq!(engine.jump_to_history(2).unwrap(), 7);
+    assert_eq!(engine.project(), &s2);
+    assert!(engine.project().timeline.tracks[0].mute);
+    assert!(engine.project().timeline.tracks[0].hidden);
+    assert_eq!(engine.project().timeline.work_area, None);
     assert_eq!(engine.undo_depth(), 3);
     assert_eq!(engine.redo_depth(), 1);
-    engine.jump_to_history(0).unwrap();
-    assert_eq!(engine.project(), &base);
+
+    assert_eq!(engine.jump_to_history(0).unwrap(), 8);
+    assert_eq!(engine.project(), &s0);
+    assert!(!engine.project().timeline.tracks[0].mute);
+    assert!(!engine.project().timeline.tracks[0].hidden);
+    assert_eq!(engine.project().timeline.work_area, None);
+    let entries = engine.history_entries();
+    assert_eq!(entries[2].source, EditSource::Agent);
+    assert_eq!(entries[2].revision, 3);
+    assert_tracks(&entries[2].changed_entities, &["t1"]);
+}
+
+#[test]
+fn forward_jump_preserves_retired_ids_and_rejects_reuse() {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    apply(
+        &mut engine,
+        "setup",
+        EditSource::Human,
+        vec![
+            add_asset("v1"),
+            add_track("t1"),
+            add_clip("t1", media_clip("c1", "v1", 0, 1_000_000)),
+            add_effect("c1", "fx1"),
+        ],
+    );
+    let setup_state = engine.project().clone();
+    apply(
+        &mut engine,
+        "remove effect",
+        EditSource::Human,
+        vec![EditCommand::RemoveEffect {
+            clip_id: ClipId::from("c1"),
+            effect_id: EffectId::from("fx1"),
+        }],
+    );
+    apply(
+        &mut engine,
+        "remove clip",
+        EditSource::Human,
+        vec![EditCommand::RemoveClip {
+            clip_id: ClipId::from("c1"),
+        }],
+    );
+    apply(
+        &mut engine,
+        "remove asset",
+        EditSource::Human,
+        vec![EditCommand::RemoveAsset {
+            asset_id: AssetId::from("v1"),
+        }],
+    );
+    apply(
+        &mut engine,
+        "remove track",
+        EditSource::Human,
+        vec![EditCommand::RemoveTrack {
+            track_id: TrackId::from("t1"),
+        }],
+    );
+    for _ in 0..4 {
+        engine.undo().unwrap();
+    }
+    let events = engine.subscribe();
+    assert_eq!(engine.project(), &setup_state);
+    assert_eq!(engine.undo_depth(), 1);
+    assert_eq!(engine.redo_depth(), 4);
+    assert_eq!(
+        labels(&engine.history_entries()),
+        [
+            "setup",
+            "remove effect",
+            "remove clip",
+            "remove asset",
+            "remove track",
+        ]
+    );
+
+    // Jump forward across all four removal steps transfers snapshots atomically.
+    assert_eq!(engine.jump_to_history(4).unwrap(), 10);
+    assert!(engine.project().timeline.tracks.is_empty());
+    assert!(engine.project().assets.is_empty());
+    assert_eq!(engine.undo_depth(), 5);
+    assert_eq!(engine.redo_depth(), 0);
+    let notification = events.try_recv().unwrap();
+    assert_eq!(
+        notification.event,
+        ProjectEvent::HistoryJumped {
+            revision: 10,
+            from_index: Some(0),
+            to_index: 4,
+            label: "remove track".to_owned(),
+            source: EditSource::Human,
+        }
+    );
+    assert_eq!(notification.snapshot.project(), engine.project());
+    assert!(events.try_recv().is_err());
+
+    assert_eq!(engine.fresh_track_id("t1").as_str(), "t1_2");
+    assert_eq!(engine.fresh_clip_id("c1").as_str(), "c1_2");
+    assert_eq!(engine.fresh_effect_id("fx1").as_str(), "fx1_2");
+
+    // Seed active entities while the IDs removed by the forward jump stay retired.
+    apply(
+        &mut engine,
+        "seed",
+        EditSource::Human,
+        vec![
+            add_asset("v2"),
+            add_track("t2"),
+            add_clip("t2", media_clip("c2", "v2", 0, 1_000_000)),
+        ],
+    );
+    assert!(events.try_recv().is_ok());
+    let before_reuse = engine.project().clone();
+    let revision_before = engine.revision();
+    let undo_depth_before = engine.undo_depth();
+    for (label, command, kind) in [
+        ("reuse track", add_track("t1"), "track"),
+        ("reuse asset", add_asset("v1"), "asset"),
+        (
+            "reuse clip",
+            add_clip("t2", media_clip("c1", "v2", 2_000_000, 1_000_000)),
+            "clip",
+        ),
+        ("reuse effect", add_effect("c2", "fx1"), "effect"),
+    ] {
+        let error = engine
+            .apply(tx(label, EditSource::Human, vec![command]))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CoreError::DuplicateId { kind: actual, .. } if actual == kind
+        ));
+        assert_eq!(engine.project(), &before_reuse);
+        assert_eq!(engine.revision(), revision_before);
+        assert_eq!(engine.undo_depth(), undo_depth_before);
+        assert!(events.try_recv().is_err());
+    }
 }

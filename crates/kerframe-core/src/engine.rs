@@ -469,6 +469,10 @@ impl ProjectEngine {
         if index >= total {
             return Err(CoreError::HistoryIndexOutOfBounds { index, len: total });
         }
+        let from_index = undo_len.checked_sub(1);
+        if from_index == Some(index) {
+            return Ok(self.revision);
+        }
         let (label, source) = if index < undo_len {
             let record = &self.undo_stack[index];
             (record.label.clone(), record.source)
@@ -477,7 +481,6 @@ impl ProjectEngine {
             let record = &self.redo_stack[redo_position];
             (record.label.clone(), record.source)
         };
-        let from_index = undo_len.checked_sub(1);
 
         if index < undo_len {
             while self.undo_stack.len() > index + 1 {
@@ -509,7 +512,6 @@ impl ProjectEngine {
                 let Some(record) = self.redo_stack.pop_back() else {
                     break;
                 };
-                update_retired(&mut self.retired, &self.project, &record.snapshot);
                 let before_snapshot = std::mem::replace(&mut self.project, record.snapshot);
                 self.undo_stack.push_back(HistoryRecord {
                     snapshot: before_snapshot,
@@ -519,10 +521,12 @@ impl ProjectEngine {
                     changed_entities: record.changed_entities,
                 });
             }
-            while self.undo_stack.len() > MAX_UNDO_STEPS {
-                self.undo_stack.pop_front();
-            }
+            self.retired = retired;
         }
+        debug_assert!(
+            self.undo_stack.len() + self.redo_stack.len() <= MAX_UNDO_STEPS,
+            "history jump must preserve the total undo/redo limit"
+        );
 
         self.revision = self.revision.saturating_add(1);
         let event = ProjectEvent::HistoryJumped {
