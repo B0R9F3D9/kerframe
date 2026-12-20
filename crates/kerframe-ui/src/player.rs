@@ -1184,7 +1184,7 @@ mod tests {
             gpu.queue(),
             wgpu::TextureFormat::Rgba8UnormSrgb,
         );
-        let _filmstrip = crate::gpu_primitives::FilmstripPipeline::new(
+        let _filmstrip = crate::gpu_primitives::FilmstripPipeline::<0>::new(
             gpu.device(),
             gpu.queue(),
             wgpu::TextureFormat::Rgba8UnormSrgb,

@@ -1,6 +1,6 @@
 //! Pure `iced` style functions driven exclusively by [`ThemeTokens`].
 
-use iced::widget::{button, container, pick_list, text, text_input};
+use iced::widget::{button, container, pick_list, slider, text, text_input};
 use iced::{Alignment, Background, Border, Element, Fill, Shadow};
 
 use crate::theme::{ThemeTokens, UiTokens};
@@ -332,6 +332,35 @@ pub fn input_text(tokens: &ThemeTokens, focused: bool) -> text_input::Style {
 #[must_use]
 pub fn input_numeric(tokens: &ThemeTokens, focused: bool) -> text_input::Style {
     input_text(tokens, focused)
+}
+
+#[must_use]
+pub fn slider_style(
+    tokens: &ThemeTokens,
+    _theme: &iced::Theme,
+    status: slider::Status,
+) -> slider::Style {
+    let ui = &tokens.ui;
+    let active = match status {
+        slider::Status::Active => ui.accent.to_iced(),
+        slider::Status::Hovered => ui.accent.to_iced(),
+        slider::Status::Dragged => ui.accent.to_iced(),
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (active.into(), ui.bg_hover.to_iced().into()),
+            width: tokens.metrics.border_width.max(2.0),
+            border: border(tokens, ui.border_subtle.to_iced()),
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle {
+                radius: tokens.metrics.radius_sm.max(4.0),
+            },
+            background: active.into(),
+            border_width: tokens.metrics.border_width,
+            border_color: ui.accent_foreground.to_iced(),
+        },
+    }
 }
 
 #[must_use]

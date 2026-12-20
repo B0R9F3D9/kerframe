@@ -564,7 +564,15 @@ impl ThumbnailAtlas {
     pub fn new() -> Self {
         let columns = ATLAS_SIZE / ATLAS_TILE_WIDTH;
         let rows = ATLAS_SIZE / ATLAS_TILE_HEIGHT;
-        let capacity = (columns * rows) as usize;
+        Self::with_capacity((columns * rows) as usize)
+    }
+
+    /// Creates an atlas that uses only the first `capacity` slots of the shared 2048×2048 texture.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let max_capacity =
+            ((ATLAS_SIZE / ATLAS_TILE_WIDTH) * (ATLAS_SIZE / ATLAS_TILE_HEIGHT)) as usize;
+        let capacity = capacity.clamp(1, max_capacity.max(1));
         Self {
             slots: (0..capacity)
                 .map(|_| Slot {
@@ -778,7 +786,7 @@ impl FilmstripInstance {
 
 pub(crate) const FILMSTRIP_WGSL: &str = include_str!("../../../shaders/filmstrip.wgsl");
 
-pub struct FilmstripPipeline {
+pub struct FilmstripPipeline<const ATLAS: u8 = 0> {
     pipeline: wgpu::RenderPipeline,
     slots: SlotBuffers,
     atlas_texture: wgpu::Texture,
@@ -786,7 +794,7 @@ pub struct FilmstripPipeline {
     bind_group: wgpu::BindGroup,
 }
 
-impl std::fmt::Debug for FilmstripPipeline {
+impl<const ATLAS: u8> std::fmt::Debug for FilmstripPipeline<ATLAS> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("FilmstripPipeline")
@@ -796,7 +804,7 @@ impl std::fmt::Debug for FilmstripPipeline {
     }
 }
 
-impl Pipeline for FilmstripPipeline {
+impl<const ATLAS: u8> Pipeline for FilmstripPipeline<ATLAS> {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kerframe-filmstrip-shader"),
@@ -966,70 +974,169 @@ impl FilmstripPrimitive {
 }
 
 impl Primitive for FilmstripPrimitive {
-    type Pipeline = FilmstripPipeline;
+    type Pipeline = FilmstripPipeline<0>;
 
     fn prepare(
         &self,
         pipeline: &mut Self::Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _bounds: &Rectangle,
-        _viewport: &Viewport,
+        bounds: &Rectangle,
+        viewport: &Viewport,
     ) {
-        if let Some(atlas) = &self.atlas
-            && atlas.should_publish_to(pipeline.atlas_generation)
-        {
-            for tile in atlas.tiles_after(pipeline.atlas_generation) {
-                if !tile.is_valid()
-                    || tile.x > ATLAS_SIZE - ATLAS_TILE_WIDTH
-                    || tile.y > ATLAS_SIZE - ATLAS_TILE_HEIGHT
-                {
-                    continue;
-                }
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &pipeline.atlas_texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: tile.x,
-                            y: tile.y,
-                            z: 0,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &tile.rgba,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(ATLAS_TILE_WIDTH * 4),
-                        rows_per_image: Some(ATLAS_TILE_HEIGHT),
-                    },
-                    wgpu::Extent3d {
-                        width: ATLAS_TILE_WIDTH,
-                        height: ATLAS_TILE_HEIGHT,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            pipeline.atlas_generation = atlas.generation;
-            if let Some(ack) = &atlas.upload_ack {
-                ack.store(atlas.generation, Ordering::Release);
-            }
-        }
-        pipeline
-            .slots
-            .write(device, queue, self.id, &self.tiles[..self.count as usize]);
+        prepare_filmstrip(
+            &self.atlas,
+            &self.tiles,
+            self.count,
+            self.id,
+            pipeline,
+            device,
+            queue,
+            bounds,
+            viewport,
+        );
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
-        let Some((buffer, count)) = pipeline.slots.allocation(self.id) else {
-            return true;
-        };
-        render_pass.set_pipeline(&pipeline.pipeline);
-        render_pass.set_bind_group(0, &pipeline.bind_group, &[]);
-        render_pass.set_vertex_buffer(0, buffer.slice(..));
-        render_pass.draw(0..6, 0..count);
-        true
+        draw_filmstrip(self.id, pipeline, render_pass)
     }
+}
+
+/// Browser-owned filmstrip primitive backed by its own GPU atlas texture and instance buffers.
+#[derive(Debug)]
+pub struct BrowserFilmstripPrimitive {
+    tiles: Arc<[FilmstripInstance]>,
+    atlas: Option<FilmstripAtlas>,
+    count: u32,
+    id: u64,
+}
+
+impl Clone for BrowserFilmstripPrimitive {
+    fn clone(&self) -> Self {
+        Self {
+            tiles: Arc::clone(&self.tiles),
+            atlas: self.atlas.clone(),
+            count: self.count,
+            id: self.id,
+        }
+    }
+}
+
+impl BrowserFilmstripPrimitive {
+    #[must_use]
+    pub fn new(tiles: Vec<FilmstripInstance>, atlas: Option<FilmstripAtlas>) -> Self {
+        let count = u32::try_from(tiles.len()).unwrap_or(u32::MAX);
+        Self {
+            tiles: tiles.into(),
+            atlas,
+            count,
+            id: next_primitive_id(),
+        }
+    }
+
+    #[must_use]
+    pub fn tiles(&self) -> &[FilmstripInstance] {
+        &self.tiles
+    }
+}
+
+impl Primitive for BrowserFilmstripPrimitive {
+    type Pipeline = FilmstripPipeline<1>;
+
+    fn prepare(
+        &self,
+        pipeline: &mut Self::Pipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bounds: &Rectangle,
+        viewport: &Viewport,
+    ) {
+        prepare_filmstrip(
+            &self.atlas,
+            &self.tiles,
+            self.count,
+            self.id,
+            pipeline,
+            device,
+            queue,
+            bounds,
+            viewport,
+        );
+    }
+
+    fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
+        draw_filmstrip(self.id, pipeline, render_pass)
+    }
+}
+
+fn prepare_filmstrip<const ATLAS: u8>(
+    atlas: &Option<FilmstripAtlas>,
+    tiles: &Arc<[FilmstripInstance]>,
+    count: u32,
+    id: u64,
+    pipeline: &mut FilmstripPipeline<ATLAS>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    _bounds: &Rectangle,
+    _viewport: &Viewport,
+) {
+    if let Some(atlas) = atlas
+        && atlas.should_publish_to(pipeline.atlas_generation)
+    {
+        for tile in atlas.tiles_after(pipeline.atlas_generation) {
+            if !tile.is_valid()
+                || tile.x > ATLAS_SIZE - ATLAS_TILE_WIDTH
+                || tile.y > ATLAS_SIZE - ATLAS_TILE_HEIGHT
+            {
+                continue;
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &pipeline.atlas_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: tile.x,
+                        y: tile.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &tile.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ATLAS_TILE_WIDTH * 4),
+                    rows_per_image: Some(ATLAS_TILE_HEIGHT),
+                },
+                wgpu::Extent3d {
+                    width: ATLAS_TILE_WIDTH,
+                    height: ATLAS_TILE_HEIGHT,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        pipeline.atlas_generation = atlas.generation;
+        if let Some(ack) = &atlas.upload_ack {
+            ack.store(atlas.generation, Ordering::Release);
+        }
+    }
+    pipeline
+        .slots
+        .write(device, queue, id, &tiles[..count as usize]);
+}
+
+fn draw_filmstrip<const ATLAS: u8>(
+    id: u64,
+    pipeline: &FilmstripPipeline<ATLAS>,
+    render_pass: &mut wgpu::RenderPass<'_>,
+) -> bool {
+    let Some((buffer, count)) = pipeline.slots.allocation(id) else {
+        return true;
+    };
+    render_pass.set_pipeline(&pipeline.pipeline);
+    render_pass.set_bind_group(0, &pipeline.bind_group, &[]);
+    render_pass.set_vertex_buffer(0, buffer.slice(..));
+    render_pass.draw(0..6, 0..count);
+    true
 }
 
 /// Encodes visible atlas tiles as GPU instances clipped to the viewport.
@@ -2104,5 +2211,90 @@ mod tests {
             }
         }
         Ok(())
+    }
+    #[test]
+    fn timeline_and_browser_filmstrip_atlases_are_independent() {
+        let Ok(gpu) = kerframe_render::GpuContext::new() else {
+            return;
+        };
+        use super::{
+            BrowserFilmstripPrimitive, FilmstripInstance, FilmstripPipeline, FilmstripPrimitive,
+            FilmstripTileUpdate,
+        };
+        use iced::Size;
+        use iced::widget::shader::{Pipeline, Primitive, Viewport};
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 160.0,
+            height: 90.0,
+        };
+        let viewport = Viewport::with_physical_size(Size::new(160, 90), 1.0);
+        let rgba: std::sync::Arc<[u8]> = vec![120u8; ATLAS_TILE_BYTES].into_boxed_slice().into();
+        let mut timeline_pipeline = FilmstripPipeline::<0>::new(gpu.device(), gpu.queue(), format);
+        let mut browser_pipeline = FilmstripPipeline::<1>::new(gpu.device(), gpu.queue(), format);
+        let timeline = FilmstripPrimitive::new(
+            vec![FilmstripInstance::new(
+                -0.5,
+                0.5,
+                0.5,
+                -0.5,
+                [0.0, 0.0, 0.3, 0.3],
+            )],
+            Some(FilmstripAtlas::new(
+                5,
+                vec![FilmstripTileUpdate::new(
+                    0,
+                    0,
+                    5,
+                    std::sync::Arc::clone(&rgba),
+                )],
+            )),
+        );
+        let browser = BrowserFilmstripPrimitive::new(
+            vec![FilmstripInstance::new(
+                -0.5,
+                0.5,
+                0.5,
+                -0.5,
+                [0.0, 0.0, 0.3, 0.3],
+            )],
+            Some(FilmstripAtlas::new(
+                2,
+                vec![FilmstripTileUpdate::new(0, 0, 2, rgba)],
+            )),
+        );
+        timeline.prepare(
+            &mut timeline_pipeline,
+            gpu.device(),
+            gpu.queue(),
+            &bounds,
+            &viewport,
+        );
+        browser.prepare(
+            &mut browser_pipeline,
+            gpu.device(),
+            gpu.queue(),
+            &bounds,
+            &viewport,
+        );
+        assert_eq!(timeline_pipeline.atlas_generation, 5);
+        assert_eq!(browser_pipeline.atlas_generation, 2);
+        assert_eq!(timeline_pipeline.slots.buffers.len(), 1);
+        assert_eq!(browser_pipeline.slots.buffers.len(), 1);
+        let stale_browser = BrowserFilmstripPrimitive::new(
+            browser.tiles().to_vec(),
+            Some(FilmstripAtlas::new(1, Vec::new())),
+        );
+        stale_browser.prepare(
+            &mut browser_pipeline,
+            gpu.device(),
+            gpu.queue(),
+            &bounds,
+            &viewport,
+        );
+        assert_eq!(browser_pipeline.atlas_generation, 2);
+        assert_eq!(timeline_pipeline.atlas_generation, 5);
     }
 }

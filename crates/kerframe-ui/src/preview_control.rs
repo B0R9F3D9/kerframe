@@ -62,6 +62,8 @@ struct PrerollWait {
 struct ControlState {
     snapshot: Arc<ProjectSnapshot>,
     preview_scale: PreviewScale,
+    viewport_width: u32,
+    viewport_height: u32,
     backend: Option<Arc<dyn PreviewBackend>>,
     active_edit: Option<ActiveInteractiveEdit>,
     next_generation: u64,
@@ -143,8 +145,16 @@ impl ControllerInner {
             snapshot: Arc::clone(&state.snapshot),
             playhead_us,
             preview_scale: state.preview_scale,
-            viewport_width: project.canvas.width,
-            viewport_height: project.canvas.height,
+            viewport_width: if state.viewport_width > 0 {
+                state.viewport_width
+            } else {
+                project.canvas.width
+            },
+            viewport_height: if state.viewport_height > 0 {
+                state.viewport_height
+            } else {
+                project.canvas.height
+            },
             preview_override: None,
             interactive_scrub: state.interactive_scrub,
         }
@@ -262,6 +272,8 @@ impl PreviewController {
             state: Mutex::new(ControlState {
                 snapshot,
                 preview_scale,
+                viewport_width: 0,
+                viewport_height: 0,
                 backend: None,
                 active_edit: None,
                 next_generation: 0,
@@ -298,6 +310,31 @@ impl PreviewController {
 
     pub(crate) fn set_preview_scale(&self, scale: PreviewScale) {
         self.inner.lock_state().preview_scale = scale;
+    }
+
+    pub(crate) fn set_viewport_size(&self, width: u32, height: u32) {
+        let mut state = self.inner.lock_state();
+        state.viewport_width = width.max(1);
+        state.viewport_height = height.max(1);
+    }
+
+    /// Finishes a rapid programmatic seek series at the exact final frame.
+    pub(crate) fn finish_scrub_exact(&self) {
+        let mut state = self.inner.lock_state();
+        state.preroll = None;
+        state.clear_scrub_timer();
+        self.inner.wake.notify_all();
+        self.inner.submit_locked(&mut state);
+    }
+
+    /// Seeks the shared transport immediately and submits the exact frame (frame stepping).
+    pub(crate) fn seek_exact(&self, time_us: TimeUs) {
+        let mut state = self.inner.lock_state();
+        state.preroll = None;
+        self.inner.transport.seek(time_us);
+        state.clear_scrub_timer();
+        self.inner.wake.notify_all();
+        self.inner.submit_locked(&mut state);
     }
 
     /// Live track-gain drag update written straight into the lock-free audio override.

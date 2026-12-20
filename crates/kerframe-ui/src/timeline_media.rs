@@ -1548,16 +1548,7 @@ fn apply_thumbnail_event(
                 }
             }
             if atlas_changed {
-                prune_acked_tile_updates(state);
-                let ack = state.tile_upload_ack.load(Ordering::Acquire);
-                let tiles: Vec<FilmstripTileUpdate> = state
-                    .tile_updates_by_slot
-                    .values()
-                    .filter(|update| update.generation > ack)
-                    .cloned()
-                    .collect();
-                state.atlas_snapshot = FilmstripAtlas::new(state.tile_generation_high, tiles)
-                    .with_ack(Arc::clone(&state.tile_upload_ack));
+                publish_atlas(state);
             }
             if atlas_changed || resolved_changed {
                 state.bump_media();
@@ -1600,6 +1591,19 @@ fn resolve_keyframe_pts(keyframes: &[TimeUs], target: TimeUs) -> Option<TimeUs> 
     } else {
         keyframes[index - 1]
     })
+}
+
+fn publish_atlas(state: &mut TimelineMediaState) {
+    prune_acked_tile_updates(state);
+    let ack = state.tile_upload_ack.load(Ordering::Acquire);
+    let tiles: Vec<FilmstripTileUpdate> = state
+        .tile_updates_by_slot
+        .values()
+        .filter(|update| update.generation > ack)
+        .cloned()
+        .collect();
+    state.atlas_snapshot = FilmstripAtlas::new(state.tile_generation_high, tiles)
+        .with_ack(Arc::clone(&state.tile_upload_ack));
 }
 
 fn prune_acked_tile_updates(state: &mut TimelineMediaState) {
