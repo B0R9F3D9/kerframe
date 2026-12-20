@@ -1064,8 +1064,14 @@ impl MediaEngine {
                         existing if existing == decoder || existing == "mixed" => existing,
                         _ => "mixed",
                     };
-                    if hw_name.is_none() && stats.decoder_fallback_reason.is_none() {
-                        stats.decoder_fallback_reason = runtime_failure_reason.or(fallback_reason);
+                    if hw_name.is_none()
+                        && let Some(candidate) = runtime_failure_reason.or(fallback_reason)
+                    {
+                        stats.decoder_fallback_reason =
+                            Some(crate::hwaccel::merge_fallback_reason(
+                                stats.decoder_fallback_reason,
+                                candidate,
+                            ));
                     }
                     self.stats.set(stats);
                     return Ok((frame, is_primary));

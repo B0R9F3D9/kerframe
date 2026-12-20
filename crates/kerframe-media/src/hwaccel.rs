@@ -221,10 +221,18 @@ fn fallback_priority(reason: &'static str) -> u8 {
     }
 }
 
-fn record_fallback(slot: &mut Option<&'static str>, reason: &'static str) {
-    if slot.is_none_or(|existing| fallback_priority(reason) > fallback_priority(existing)) {
-        *slot = Some(reason);
+pub(crate) fn merge_fallback_reason(
+    current: Option<&'static str>,
+    candidate: &'static str,
+) -> &'static str {
+    match current {
+        Some(existing) if fallback_priority(existing) >= fallback_priority(candidate) => existing,
+        _ => candidate,
     }
+}
+
+fn record_fallback(slot: &mut Option<&'static str>, reason: &'static str) {
+    *slot = Some(merge_fallback_reason(*slot, reason));
 }
 
 /// Opens a video decoder, trying platform hardware acceleration first when `allow_hw` is set.

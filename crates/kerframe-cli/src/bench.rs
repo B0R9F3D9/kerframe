@@ -1689,11 +1689,7 @@ fn format_bench_report(report: &BenchReport) -> String {
                     stats.p50_ms, stats.p95_ms, stats.p99_ms, stats.mean_ms
                 );
             } else {
-                let _ = writeln!(
-                    out,
-                    "  {name:<13} n/a (TIMESTAMP_QUERY unavailable; timing source {})",
-                    p.timing_source
-                );
+                let _ = writeln!(out, "  {name:<13} n/a (timing source {})", p.timing_source);
             }
         }
         let _ = writeln!(
