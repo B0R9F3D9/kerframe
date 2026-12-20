@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{
     EditCommand, EditSource, PropertyChange, RetiredIds, Transaction, apply_command,
+    apply_move_clips_group,
 };
 use crate::error::CoreError;
 use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, TrackId};
@@ -873,8 +874,27 @@ fn execute_commands(
     retired: &RetiredIds,
 ) -> Result<Project, CoreError> {
     let mut working = base.clone();
-    for command in commands {
-        apply_command(&mut working, command, retired)?;
+    if commands.len() > 1
+        && commands
+            .iter()
+            .all(|command| matches!(command, EditCommand::MoveClip { .. }))
+    {
+        let moves: Vec<_> = commands
+            .iter()
+            .filter_map(|command| match command {
+                EditCommand::MoveClip {
+                    clip_id,
+                    target_track_id,
+                    timeline_start,
+                } => Some((clip_id.clone(), target_track_id.clone(), *timeline_start)),
+                _ => None,
+            })
+            .collect();
+        apply_move_clips_group(&mut working, &moves)?;
+    } else {
+        for command in commands {
+            apply_command(&mut working, command, retired)?;
+        }
     }
     working.validate()?;
     Ok(working)

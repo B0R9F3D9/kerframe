@@ -952,12 +952,12 @@ fn validate_preview_source_bounds(project: &Project, clip: &Clip) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn apply_move_clip(
+fn apply_move_clip_inner(
     project: &mut Project,
     clip_id: &ClipId,
     target_track_id: &TrackId,
     timeline_start: TimeUs,
-) -> Result<(), CoreError> {
+) -> Result<(usize, usize), CoreError> {
     if timeline_start < 0 {
         return Err(CoreError::validation(
             "clip timeline_start must be non-negative",
@@ -977,11 +977,42 @@ pub(super) fn apply_move_clip(
         .track_mut(target_track_index)
         .ok_or_else(|| CoreError::UnknownTrack(target_track_id.clone()))?;
     insert_clip_sorted(target_track, clip);
+    Ok((source_track_index, target_track_index))
+}
+
+pub(super) fn apply_move_clip(
+    project: &mut Project,
+    clip_id: &ClipId,
+    target_track_id: &TrackId,
+    timeline_start: TimeUs,
+) -> Result<(), CoreError> {
+    let (source_track_index, target_track_index) =
+        apply_move_clip_inner(project, clip_id, target_track_id, timeline_start)?;
     repair_track_crossfades(project, source_track_index);
     project.repair_track_transitions(source_track_index);
     if target_track_index != source_track_index {
         repair_track_crossfades(project, target_track_index);
         project.repair_track_transitions(target_track_index);
+    }
+    Ok(())
+}
+
+/// Applies a group of `MoveClip` commands atomically and repairs crossfades/transitions only on
+/// the final state so internal links between clips moved together survive.
+pub(super) fn apply_move_clips_group(
+    project: &mut Project,
+    moves: &[(ClipId, TrackId, TimeUs)],
+) -> Result<(), CoreError> {
+    let mut affected = BTreeSet::new();
+    for (clip_id, target_track_id, timeline_start) in moves {
+        let (source_track_index, target_track_index) =
+            apply_move_clip_inner(project, clip_id, target_track_id, *timeline_start)?;
+        affected.insert(source_track_index);
+        affected.insert(target_track_index);
+    }
+    for track_index in affected {
+        repair_track_crossfades(project, track_index);
+        project.repair_track_transitions(track_index);
     }
     Ok(())
 }

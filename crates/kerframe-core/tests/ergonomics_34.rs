@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kerframe_core::{
-    Animated, Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, Clip, ClipId, ColorSpace,
-    EditCommand, EditSource, Keyframe, Project, ProjectEngine, ProjectEvent, PropertyChange,
-    Rational, RippleScope, TextClipData, TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge,
-    UNDO_COALESCE_IDLE_WINDOW,
+    Animated, Asset, AssetId, AssetKind, AssetMetadata, AudioCrossfade, AudioStreamInfo,
+    CanvasSettings, Clip, ClipId, ColorSpace, CrossfadeCurve, EditCommand, EditSource, Keyframe,
+    Project, ProjectEngine, ProjectEvent, PropertyChange, Rational, RippleScope, TextClipData,
+    TimeUs, Track, TrackId, TrackKind, Transaction, Transition, TransitionAlignment, TransitionId,
+    TransitionKind, TransitionParams, TrimEdge, UNDO_COALESCE_IDLE_WINDOW,
 };
 
 fn canvas() -> CanvasSettings {
@@ -804,4 +805,234 @@ fn structural_transactions_never_coalesce_and_break_the_series() {
         .apply_at(batch(0.7), t0 + Duration::from_millis(60))
         .unwrap();
     assert_eq!(engine.undo_depth(), 6);
+}
+
+fn visual_transition_project() -> Project {
+    let mut project = Project::new(canvas());
+    let mut track = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
+    track.push_clip(text_clip("a", 0, 1_000_000));
+    track.push_clip(text_clip("b", 1_000_000, 1_000_000));
+    track.transitions.push(Transition {
+        id: TransitionId::from("tr"),
+        left_clip_id: ClipId::from("a"),
+        right_clip_id: ClipId::from("b"),
+        kind: TransitionKind::CrossDissolve,
+        duration_us: 100_000,
+        alignment: TransitionAlignment::Center,
+        params: TransitionParams::CrossDissolve,
+    });
+    project.push_track(track);
+    let mut other = Track::new(TrackId::from("t2"), TrackKind::OverlayText, "T2");
+    other.push_clip(text_clip("c", 0, 1_000_000));
+    project.push_track(other);
+    project
+}
+
+fn audio_crossfade_project() -> Project {
+    let mut project = Project::new(canvas());
+    project.insert_asset(Asset::new(
+        AssetId::from("sound"),
+        AssetKind::Audio,
+        "sound.wav",
+        "/media/sound.wav",
+        AssetMetadata {
+            duration_us: 10_000_000,
+            audio_streams: vec![AudioStreamInfo {
+                stream_index: 0,
+                codec: "pcm".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                language: None,
+            }],
+            ..AssetMetadata::default()
+        },
+    ));
+    let mut track = Track::new(TrackId::from("audio"), TrackKind::Audio, "Audio");
+    let mut left = Clip::new_media(
+        ClipId::from("a"),
+        AssetId::from("sound"),
+        1_000_000,
+        1_000_000,
+        1_000_000,
+    );
+    left.audio.crossfade_out = Some(AudioCrossfade {
+        next_clip_id: ClipId::from("b"),
+        duration_us: 100_000,
+        curve: CrossfadeCurve::Linear,
+    });
+    track.push_clip(left);
+    track.push_clip(Clip::new_media(
+        ClipId::from("b"),
+        AssetId::from("sound"),
+        2_000_000,
+        1_000_000,
+        1_000_000,
+    ));
+    project.push_track(track);
+    let mut other = Track::new(TrackId::from("t2"), TrackKind::OverlayText, "T2");
+    other.push_clip(text_clip("c", 0, 1_000_000));
+    project.push_track(other);
+    project
+}
+
+#[test]
+fn group_move_preserves_internal_transition_and_removes_broken_one() {
+    let mut engine = ProjectEngine::new(visual_transition_project()).unwrap();
+    engine
+        .apply(tx(
+            "move touching pair",
+            EditSource::Human,
+            vec![
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("a"),
+                    target_track_id: TrackId::from("t1"),
+                    timeline_start: 2_000_000,
+                },
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("b"),
+                    target_track_id: TrackId::from("t1"),
+                    timeline_start: 3_000_000,
+                },
+            ],
+        ))
+        .unwrap();
+    let track = &engine.project().timeline.tracks[0];
+    assert_eq!(
+        track
+            .clips
+            .iter()
+            .map(|clip| clip.timeline_start)
+            .collect::<Vec<_>>(),
+        vec![2_000_000, 3_000_000]
+    );
+    assert_eq!(track.transitions.len(), 1);
+    assert_eq!(track.transitions[0].id, TransitionId::from("tr"));
+    engine.undo().unwrap();
+    let track = &engine.project().timeline.tracks[0];
+    assert_eq!(
+        track
+            .clips
+            .iter()
+            .map(|clip| clip.timeline_start)
+            .collect::<Vec<_>>(),
+        vec![0, 1_000_000]
+    );
+    assert_eq!(track.transitions.len(), 1);
+    engine.redo().unwrap();
+    assert_eq!(engine.project().timeline.tracks[0].transitions.len(), 1);
+
+    // Moving one clip of the pair away in a multi-MoveClip transaction breaks the adjacency and
+    // the transition must be removed on the final state instead of failing validation.
+    let mut engine = ProjectEngine::new(visual_transition_project()).unwrap();
+    engine
+        .apply(tx(
+            "break transition",
+            EditSource::Human,
+            vec![
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("a"),
+                    target_track_id: TrackId::from("t1"),
+                    timeline_start: 2_000_000,
+                },
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("c"),
+                    target_track_id: TrackId::from("t2"),
+                    timeline_start: 2_000_000,
+                },
+            ],
+        ))
+        .unwrap();
+    let track = &engine.project().timeline.tracks[0];
+    assert_eq!(
+        track
+            .clips
+            .iter()
+            .map(|clip| clip.id.clone())
+            .collect::<Vec<_>>(),
+        vec![ClipId::from("b"), ClipId::from("a")]
+    );
+    assert!(track.transitions.is_empty());
+    engine.undo().unwrap();
+    let track = &engine.project().timeline.tracks[0];
+    assert_eq!(track.transitions.len(), 1);
+    assert_eq!(
+        track
+            .clips
+            .iter()
+            .map(|clip| clip.timeline_start)
+            .collect::<Vec<_>>(),
+        vec![0, 1_000_000]
+    );
+}
+
+#[test]
+fn group_move_preserves_internal_audio_crossfade_and_removes_broken_one() {
+    let mut engine = ProjectEngine::new(audio_crossfade_project()).unwrap();
+    engine
+        .apply(tx(
+            "move crossfaded pair",
+            EditSource::Human,
+            vec![
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("a"),
+                    target_track_id: TrackId::from("audio"),
+                    timeline_start: 2_000_000,
+                },
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("b"),
+                    target_track_id: TrackId::from("audio"),
+                    timeline_start: 3_000_000,
+                },
+            ],
+        ))
+        .unwrap();
+    let clip = engine.project().find_clip(&ClipId::from("a")).unwrap().2;
+    assert_eq!(clip.timeline_start, 2_000_000);
+    let fade = clip
+        .audio
+        .crossfade_out
+        .as_ref()
+        .expect("internal crossfade kept");
+    assert_eq!(fade.next_clip_id, ClipId::from("b"));
+    assert_eq!(fade.duration_us, 100_000);
+    engine.undo().unwrap();
+    let clip = engine.project().find_clip(&ClipId::from("a")).unwrap().2;
+    assert_eq!(clip.timeline_start, 1_000_000);
+    assert!(clip.audio.crossfade_out.is_some());
+    engine.redo().unwrap();
+    assert!(
+        engine
+            .project()
+            .find_clip(&ClipId::from("a"))
+            .unwrap()
+            .2
+            .audio
+            .crossfade_out
+            .is_some()
+    );
+
+    let mut engine = ProjectEngine::new(audio_crossfade_project()).unwrap();
+    engine
+        .apply(tx(
+            "break crossfade",
+            EditSource::Human,
+            vec![
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("a"),
+                    target_track_id: TrackId::from("audio"),
+                    timeline_start: 3_000_000,
+                },
+                EditCommand::MoveClip {
+                    clip_id: ClipId::from("c"),
+                    target_track_id: TrackId::from("t2"),
+                    timeline_start: 2_000_000,
+                },
+            ],
+        ))
+        .unwrap();
+    let clip = engine.project().find_clip(&ClipId::from("a")).unwrap().2;
+    assert!(clip.audio.crossfade_out.is_none());
+    engine.undo().unwrap();
+    let clip = engine.project().find_clip(&ClipId::from("a")).unwrap().2;
+    assert!(clip.audio.crossfade_out.is_some());
 }

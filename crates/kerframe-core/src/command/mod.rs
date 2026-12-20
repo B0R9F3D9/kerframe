@@ -406,6 +406,13 @@ impl RetiredIds {
     }
 }
 
+pub(crate) fn apply_move_clips_group(
+    project: &mut crate::model::Project,
+    moves: &[(ClipId, TrackId, TimeUs)],
+) -> Result<(), CoreError> {
+    clip::apply_move_clips_group(project, moves)
+}
+
 pub(crate) fn apply_command(
     project: &mut crate::model::Project,
     command: &EditCommand,

@@ -1049,15 +1049,11 @@ impl App {
         if commands.is_empty() {
             return false;
         }
-        self.apply_transaction(Transaction::new(
+        self.apply_gesture_transaction(Transaction::new(
             "Paste attributes",
             EditSource::Human,
             commands,
         ))
-        .map(|outcome| {
-            self.engine.end_undo_coalescing_series();
-            let _ = outcome;
-        })
         .is_ok()
     }
 
@@ -1116,6 +1112,20 @@ impl App {
         Ok(outcome)
     }
 
+    /// Applies an independent pointer/inspector gesture. The series is ended on both sides so a
+    /// single-command gesture never joins a keyboard series before or after it.
+    fn apply_gesture_transaction(
+        &mut self,
+        transaction: Transaction,
+    ) -> Result<ApplyOutcome, CoreError> {
+        self.engine.end_undo_coalescing_series();
+        let result = self.apply_transaction(transaction);
+        if result.is_ok() {
+            self.engine.end_undo_coalescing_series();
+        }
+        result
+    }
+
     fn commit_clip_move(
         &mut self,
         clip_id: ClipId,
@@ -1147,8 +1157,7 @@ impl App {
         );
         // A pointer gesture is an independent editing unit; never merge it with adjacent
         // keyboard/inspector series.
-        self.engine.end_undo_coalescing_series();
-        if self.apply_transaction(transaction).is_err() {
+        if self.apply_gesture_transaction(transaction).is_err() {
             self.preview_controller.cancel_interactions(true);
         }
     }
@@ -1395,8 +1404,7 @@ impl App {
             }
             Message::Edit(i, r, c) => {
                 if self.snapshot.identity() == i && self.snapshot.revision() == r {
-                    self.engine.end_undo_coalescing_series();
-                    let _ = self.apply_transaction(Transaction::new(
+                    let _ = self.apply_gesture_transaction(Transaction::new(
                         "Timeline edit",
                         EditSource::Human,
                         vec![*c],
@@ -1409,8 +1417,7 @@ impl App {
                     && revision == self.snapshot.revision()
                     && !commands.is_empty()
                 {
-                    self.engine.end_undo_coalescing_series();
-                    let _ = self.apply_transaction(Transaction::new(
+                    let _ = self.apply_gesture_transaction(Transaction::new(
                         "Move clips",
                         EditSource::Human,
                         commands,
@@ -1461,8 +1468,7 @@ impl App {
                 ])
             }
             Message::CommitTrackGain { track_id, gain_db } => {
-                self.engine.end_undo_coalescing_series();
-                let result = self.apply_transaction(Transaction::new(
+                let result = self.apply_gesture_transaction(Transaction::new(
                     "Track gain",
                     EditSource::Human,
                     vec![EditCommand::SetProperty {
@@ -8823,6 +8829,147 @@ mod tests {
         );
         let _ = app.update(Message::Action(Action::Close));
         assert!(app.gap_menu.is_none());
+        Ok(())
+    }
+    #[test]
+    fn gesture_transactions_are_isolated_from_adjacent_same_key_property_series()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_core::Animated;
+        let project = project_with_clips(Rational::new(30, 1), &[("a", 1_000_000, 2_000_000)]);
+        let mut app = test_app_with_project(project)?;
+        let gesture = |app: &mut App, value: f32| {
+            let _ = app.update(Message::Edit(
+                app.snapshot().identity(),
+                app.snapshot().revision(),
+                Box::new(EditCommand::SetProperty {
+                    change: kerframe_core::PropertyChange::Opacity {
+                        clip_id: ClipId::from("a"),
+                        value,
+                    },
+                }),
+            ));
+        };
+        let property = |app: &mut App, value: f32| {
+            let _ = app.update(Message::Property(Box::new(
+                kerframe_core::PropertyChange::Opacity {
+                    clip_id: ClipId::from("a"),
+                    value,
+                },
+            )));
+        };
+        let opacity = |app: &App| {
+            app.snapshot()
+                .project()
+                .find_clip(&ClipId::from("a"))
+                .map(|(_, _, clip)| clip.transform.opacity.clone())
+        };
+        // Gesture followed by a same-key property edit: not merged; one undo returns to the
+        // gesture result, not to the pre-gesture state.
+        gesture(&mut app, 0.8);
+        property(&mut app, 0.6);
+        assert_eq!(app.engine.undo_depth(), 2);
+        app.undo()?;
+        assert_eq!(opacity(&app), Some(Animated::Static(0.8)));
+        app.undo()?;
+        assert_eq!(opacity(&app), Some(Animated::Static(1.0)));
+        // Property series followed by a same-key gesture: the gesture breaks the series first.
+        property(&mut app, 0.7);
+        gesture(&mut app, 0.5);
+        assert_eq!(app.engine.undo_depth(), 2);
+        app.undo()?;
+        assert_eq!(opacity(&app), Some(Animated::Static(0.7)));
+        app.undo()?;
+        assert_eq!(opacity(&app), Some(Animated::Static(1.0)));
+
+        // Fader gesture commits (CommitTrackGain) are isolated the same way.
+        let mut app = test_app_with_project(audio_move_project())?;
+        let track_gain = |app: &App| {
+            app.snapshot()
+                .project()
+                .find_track(&TrackId::from("audio"))
+                .map(|(_, track)| track.gain_db)
+        };
+        let _ = app.update(Message::CommitTrackGain {
+            track_id: TrackId::from("audio"),
+            gain_db: -6.0,
+        });
+        let _ = app.update(Message::Property(Box::new(
+            kerframe_core::PropertyChange::TrackGain {
+                track_id: TrackId::from("audio"),
+                gain_db: -3.0,
+            },
+        )));
+        assert_eq!(app.engine.undo_depth(), 2);
+        app.undo()?;
+        assert_eq!(track_gain(&app), Some(-6.0));
+        app.undo()?;
+        assert_eq!(track_gain(&app), Some(0.0));
+        let _ = app.update(Message::Property(Box::new(
+            kerframe_core::PropertyChange::TrackGain {
+                track_id: TrackId::from("audio"),
+                gain_db: -9.0,
+            },
+        )));
+        let _ = app.update(Message::CommitTrackGain {
+            track_id: TrackId::from("audio"),
+            gain_db: -4.0,
+        });
+        assert_eq!(app.engine.undo_depth(), 2);
+        app.undo()?;
+        assert_eq!(track_gain(&app), Some(-9.0));
+        app.undo()?;
+        assert_eq!(track_gain(&app), Some(0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn single_command_paste_attributes_breaks_series_on_both_sides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_core::{Animated, PropertyChange};
+        let mut project = project_with_clips(
+            Rational::new(30, 1),
+            &[("a", 0, 2_000_000), ("b", 3_000_000, 2_000_000)],
+        );
+        {
+            let track = Arc::make_mut(&mut project.timeline.tracks[0]);
+            Arc::make_mut(&mut track.clips[0]).transform.opacity = Animated::Static(0.4);
+            Arc::make_mut(&mut track.clips[1]).transform.opacity = Animated::Static(0.8);
+        }
+        let mut app = test_app_with_project(project)?;
+        let opacity = |app: &App, id: &str| {
+            app.snapshot()
+                .project()
+                .find_clip(&ClipId::from(id))
+                .map(|(_, _, clip)| clip.transform.opacity.clone())
+        };
+        // Start a keyboard/inspector series on the paste target.
+        let _ = app.update(Message::Property(Box::new(PropertyChange::Opacity {
+            clip_id: ClipId::from("b"),
+            value: 0.6,
+        })));
+        assert_eq!(app.engine.undo_depth(), 1);
+        app.selected_clips = BTreeSet::from([ClipId::from("a")]);
+        app.selection_anchor = Some(ClipId::from("a"));
+        assert!(app.copy_clip_attributes());
+        app.selected_clips = BTreeSet::from([ClipId::from("b")]);
+        app.selection_anchor = Some(ClipId::from("b"));
+        // Only opacity differs between a and b, so Paste Attributes is a single SetProperty.
+        assert!(app.paste_clip_attributes());
+        assert_eq!(app.engine.undo_depth(), 2);
+        assert_eq!(app.engine.undo_label(), Some("Paste attributes"));
+        assert_eq!(opacity(&app, "b"), Some(Animated::Static(0.4)));
+        // A following property edit must not merge into the paste gesture either.
+        let _ = app.update(Message::Property(Box::new(PropertyChange::Opacity {
+            clip_id: ClipId::from("b"),
+            value: 0.2,
+        })));
+        assert_eq!(app.engine.undo_depth(), 3);
+        app.undo()?;
+        assert_eq!(opacity(&app, "b"), Some(Animated::Static(0.4)));
+        app.undo()?;
+        assert_eq!(opacity(&app, "b"), Some(Animated::Static(0.6)));
+        app.undo()?;
+        assert_eq!(opacity(&app, "b"), Some(Animated::Static(0.8)));
         Ok(())
     }
 }
