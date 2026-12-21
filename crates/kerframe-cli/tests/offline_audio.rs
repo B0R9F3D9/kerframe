@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kerframe_audio::OfflineMixer;
 use kerframe_cli::MediaAudioSource;
@@ -10,6 +10,16 @@ use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AudioStreamInfo, CanvasSettings, Clip, ClipId,
     Project, Track, TrackId, TrackKind, online_asset,
 };
+
+static NEXT_WAV: AtomicU64 = AtomicU64::new(0);
+
+fn temp_wav_path(prefix: &str) -> PathBuf {
+    let token = NEXT_WAV.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "kerframe-{prefix}-{}-{token}.wav",
+        std::process::id()
+    ))
+}
 
 struct TestWav(PathBuf);
 
@@ -22,10 +32,13 @@ impl Drop for TestWav {
 #[test]
 fn real_44khz_wav_is_decoded_and_resampled_to_planar_48khz()
 -> Result<(), Box<dyn std::error::Error>> {
-    let token = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let name = format!("kerframe-test-mix-{}-{token}.wav", std::process::id());
+    let path = temp_wav_path("test-mix");
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or("wav file name")?
+        .to_owned();
     let directory = std::env::temp_dir();
-    let path = directory.join(&name);
     let mut file = fs::File::create_new(&path)?;
     let _fixture = TestWav(path);
     let frames = 441u32;
@@ -111,10 +124,13 @@ fn real_44khz_wav_is_decoded_and_resampled_to_planar_48khz()
 #[test]
 fn surround_wav_keeps_center_dialogue_in_both_stereo_planes()
 -> Result<(), Box<dyn std::error::Error>> {
-    let token = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let name = format!("kerframe-surround-{}-{token}.wav", std::process::id());
+    let path = temp_wav_path("surround");
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or("wav file name")?
+        .to_owned();
     let directory = std::env::temp_dir();
-    let path = directory.join(&name);
     let mut file = fs::File::create_new(&path)?;
     let _fixture = TestWav(path);
     let frames = 480u32;

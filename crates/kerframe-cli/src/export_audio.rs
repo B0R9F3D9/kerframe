@@ -270,8 +270,9 @@ pub fn start_export_audio(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::time::Duration;
 
     use kerframe_core::{CanvasSettings, ExportConfig, Project};
 
@@ -301,11 +302,14 @@ mod tests {
             Some(Arc::clone(&cancel)),
         )?
         .ok_or("audio source expected")?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let pair = (Mutex::new(()), Condvar::new());
+        let mut attempts = 2000usize;
         let first = loop {
             match source.is_ready() {
-                Ok(false) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                Ok(false) if attempts > 0 => {
+                    attempts -= 1;
+                    let guard = pair.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    drop(pair.1.wait_timeout(guard, Duration::from_millis(1)));
                 }
                 other => break other,
             }
