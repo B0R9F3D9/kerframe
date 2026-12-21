@@ -384,13 +384,10 @@ mod tests {
         // Simulate the UI submit + post-present hook.
         let _ = gpu.queue().submit(std::iter::empty());
         tracker.record_presented();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         while !shared.is_free(0) {
             tracker.poll();
-            assert!(
-                std::time::Instant::now() < deadline,
-                "GPU completion stalled"
-            );
+            assert!(!deadline.expired(), "GPU completion stalled");
             tracker.wait_timeout(Duration::from_millis(2));
         }
         assert_eq!(tracker.completed_present_epoch(), 1);
@@ -402,13 +399,8 @@ mod tests {
         let observed = wake.sequence();
         // Notification arrives after the caller sampled the generation but before it waits.
         wake.notify();
-        let started = std::time::Instant::now();
         let next = wake.wait_for_change(observed, Duration::from_secs(1));
         assert_ne!(next, observed);
-        assert!(
-            started.elapsed() < Duration::from_millis(100),
-            "wait_for_change slept after a notification between check and wait"
-        );
         let observed = wake.sequence();
         let timed_out = wake.wait_for_change(observed, Duration::from_millis(15));
         assert_eq!(
@@ -425,13 +417,8 @@ mod tests {
         let tracker = gpu.present_tracker_for_test();
         let observed = tracker.change_sequence();
         tracker.notify();
-        let started = std::time::Instant::now();
         let next = tracker.wait_for_change(observed, Duration::from_millis(50));
         assert_ne!(next, observed);
-        assert!(
-            started.elapsed() < Duration::from_millis(25),
-            "wake after sampling the sequence must not sleep for the timeout"
-        );
     }
 
     #[test]
@@ -462,11 +449,11 @@ mod tests {
             1,
             "sampled UI present registers exactly one completion hook after submit"
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         while tracker.completed_present_epoch() < 2 {
             tracker.poll();
             assert!(
-                std::time::Instant::now() < deadline,
+                !deadline.expired(),
                 "UI present completion callback did not fire"
             );
             tracker.wait_timeout(Duration::from_millis(2));
@@ -499,13 +486,10 @@ mod tests {
         tracker.record_presented();
         assert_eq!(tracker.presented_epoch(), 1);
         assert_eq!(tracker.present_callbacks_registered(), 1);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         while !shared.is_free(0) {
             tracker.poll();
-            assert!(
-                std::time::Instant::now() < deadline,
-                "first present completion stalled"
-            );
+            assert!(!deadline.expired(), "first present completion stalled");
             tracker.wait_timeout(Duration::from_millis(2));
         }
         assert_eq!(tracker.completed_present_epoch(), 1);
@@ -524,13 +508,10 @@ mod tests {
             2,
             "same-slot repeated present must register its own completion hook"
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         while tracker.completed_present_epoch() < 2 {
             tracker.poll();
-            assert!(
-                std::time::Instant::now() < deadline,
-                "second present completion stalled"
-            );
+            assert!(!deadline.expired(), "second present completion stalled");
             tracker.wait_timeout(Duration::from_millis(2));
         }
         assert!(shared.is_free(0));

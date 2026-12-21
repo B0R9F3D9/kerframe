@@ -87,6 +87,10 @@
 //! }
 //! ```
 
+mod bench;
+mod encode;
+mod readback;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
@@ -94,24 +98,30 @@ use std::time::{Duration, Instant};
 use kerframe_core::{BlendMode, Project, TimeUs};
 use kerframe_media::{FrameProvider, VideoFrame};
 
-use crate::convert::{LayerFrameCache, encode_input_convert, frame_alpha_is_opaque};
-use crate::device::RenderDevice;
 use crate::error::RenderError;
 use crate::frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
-use crate::gpu::{GpuResources, KeepAlive, create_texture, with_device_validation_scope};
-use crate::layer_pass::{
-    build_layer_uniforms, compute_layer_aabb, encode_clear_work, encode_layer_direct,
-    encode_multiply_backdrop, layer_placeholder, layer_uniforms_buffer, required_mip_levels,
-};
-use crate::output_pass::{
-    OutputFormat, OutputPassCache, OutputRange, PendingReadback, PreviewOutputCache,
-    SurfaceOutputFormat, align_up_4, check_poll_result, encode_output, encode_output_to_surface,
-    encode_preview_output, unpack_p010le, unpack_planar10_le,
-};
 use crate::scene::{
     LayerContent, LayerFrameKey, PreparedLayer, PreparedScene, PreviewOverride, prepare_scene,
     prepare_scene_with_override,
 };
+use std::sync::Arc;
+
+use crate::pipeline::common::{
+    DeviceValidation, KeepAlive, create_texture, device_validation_for,
+    with_device_validation_scope,
+};
+use crate::pipeline::convert::{InputConvertPipelines, LayerFrameCache, frame_alpha_is_opaque};
+use crate::pipeline::layer_pass::{
+    LayerPassPipelines, build_layer_uniforms, compute_layer_aabb, encode_clear_work,
+    layer_placeholder, layer_uniforms_buffer, required_mip_levels,
+};
+use crate::pipeline::mipgen::MipgenPipeline;
+use crate::pipeline::output_pass::{
+    OutputFormat, OutputPassCache, OutputPassPipelines, OutputRange, PendingReadback,
+    PreviewOutputCache, SurfaceOutputFormat, align_up_4, check_poll_result, unpack_p010le,
+    unpack_planar10_le,
+};
+use crate::pipeline::staging::StagingPool;
 
 /// Reusable GPU timestamp timers retained by the compositor for pipelined captures.
 const STAGE_TIMER_POOL_CAP: usize = 8;
@@ -275,7 +285,12 @@ struct ReusableScratch {
 ///
 /// Construct once per `wgpu::Device` and reuse across frames. All render methods take `&self`.
 pub struct Compositor {
-    gpu: GpuResources,
+    validation: Arc<DeviceValidation>,
+    convert: InputConvertPipelines,
+    mipgen: MipgenPipeline,
+    layer: LayerPassPipelines,
+    output: OutputPassPipelines,
+    staging_pool: StagingPool,
     layer_cache: Mutex<LayerFrameCache>,
     work_texture: Mutex<Option<ReusableTexture>>,
     next_work_generation: AtomicU64,
@@ -294,9 +309,23 @@ impl Compositor {
     /// validation error (captured via an error scope instead of panicking); deferred pipeline
     /// compilation returns the same error from the render call that first requests the pipeline.
     pub fn new(device: &wgpu::Device) -> Result<Self, RenderError> {
-        let gpu = with_device_validation_scope(device, GpuResources::new)?;
+        let (validation, convert, mipgen, layer, output) =
+            with_device_validation_scope(device, |device| {
+                Ok((
+                    device_validation_for(device)?,
+                    InputConvertPipelines::new(device)?,
+                    MipgenPipeline::new(device)?,
+                    LayerPassPipelines::new(device)?,
+                    OutputPassPipelines::new(device)?,
+                ))
+            })?;
         Ok(Self {
-            gpu,
+            validation,
+            convert,
+            mipgen,
+            layer,
+            output,
+            staging_pool: StagingPool::new(),
             layer_cache: Mutex::new(LayerFrameCache::default()),
             work_texture: Mutex::new(None),
             next_work_generation: AtomicU64::new(0),
@@ -315,7 +344,7 @@ impl Compositor {
     pub fn clear_output_buffer_pool(&self) {
         self.output_cache.clear_idle();
         self.preview_output_cache.clear();
-        self.gpu.staging_pool.clear_idle();
+        self.staging_pool.clear_idle();
         self.work_texture
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -362,7 +391,7 @@ impl Compositor {
     /// The first call compiles the Tier-1 compute pipeline; use it before direct surface output
     /// (or export tests), not in startup diagnostics.
     pub fn supports_nv12_surface(&self) -> bool {
-        self.gpu.output_surface_nv12().is_some()
+        self.output.supports_nv12_surface()
     }
 
     /// Whether the active GPU adapter supports direct `texture_storage_2d` P010 plane writes.
@@ -370,7 +399,7 @@ impl Compositor {
     /// The first call compiles the Tier-1 compute pipeline; use it before direct surface output
     /// (or export tests), not in startup diagnostics.
     pub fn supports_p010_surface(&self) -> bool {
-        self.gpu.output_surface_p010().is_some()
+        self.output.supports_p010_surface()
     }
 
     /// Discards converted frames while preserving compiled pipelines and output resources.
@@ -523,378 +552,6 @@ impl Compositor {
         Ok(frame)
     }
 
-    /// Convenience wrapper for [`Compositor::render_rgba8`] using a [`RenderDevice`].
-    pub fn render_rgba8_on(
-        &self,
-        gpu: &RenderDevice,
-        project: &Project,
-        time_us: TimeUs,
-        provider: &mut dyn FrameProvider,
-        width: u32,
-        height: u32,
-    ) -> Result<RgbaFrame, RenderError> {
-        self.render_rgba8_frame(
-            &gpu.device,
-            &gpu.queue,
-            project,
-            time_us,
-            provider,
-            width,
-            height,
-        )
-    }
-
-    /// Convenience wrapper for [`Compositor::render_nv12`] using a [`RenderDevice`].
-    pub fn render_nv12_on(
-        &self,
-        gpu: &RenderDevice,
-        project: &Project,
-        time_us: TimeUs,
-        provider: &mut dyn FrameProvider,
-        width: u32,
-        height: u32,
-    ) -> Result<Nv12Frame, RenderError> {
-        self.render_nv12(
-            &gpu.device,
-            &gpu.queue,
-            project,
-            time_us,
-            provider,
-            width,
-            height,
-        )
-    }
-
-    /// Convenience wrapper for [`Compositor::render_yuv420p`] using a [`RenderDevice`].
-    pub fn render_yuv420p_on(
-        &self,
-        gpu: &RenderDevice,
-        project: &Project,
-        time_us: TimeUs,
-        provider: &mut dyn FrameProvider,
-        width: u32,
-        height: u32,
-    ) -> Result<Yuv420pFrame, RenderError> {
-        self.render_yuv420p(
-            &gpu.device,
-            &gpu.queue,
-            project,
-            time_us,
-            provider,
-            width,
-            height,
-        )
-    }
-
-    /// Convenience wrapper for [`Compositor::render_p010le`] using a [`RenderDevice`].
-    pub fn render_p010le_on(
-        &self,
-        gpu: &RenderDevice,
-        project: &Project,
-        time_us: TimeUs,
-        provider: &mut dyn FrameProvider,
-        width: u32,
-        height: u32,
-    ) -> Result<P010Frame, RenderError> {
-        self.render_p010le(
-            &gpu.device,
-            &gpu.queue,
-            project,
-            time_us,
-            provider,
-            width,
-            height,
-        )
-    }
-
-    /// Convenience wrapper for [`Compositor::render_yuv420p10`] using a [`RenderDevice`].
-    pub fn render_yuv420p10_on(
-        &self,
-        gpu: &RenderDevice,
-        project: &Project,
-        time_us: TimeUs,
-        provider: &mut dyn FrameProvider,
-        width: u32,
-        height: u32,
-    ) -> Result<Yuv420p10Frame, RenderError> {
-        self.render_yuv420p10(
-            &gpu.device,
-            &gpu.queue,
-            project,
-            time_us,
-            provider,
-            width,
-            height,
-        )
-    }
-
-    /// Renders directly into Tier-1 NV12 GPU storage plane textures (`R8Unorm` + `Rg8Unorm`) and
-    /// reads them back to validate hardware surface output against [`Compositor::render_nv12_on`].
-    pub fn render_nv12_surface_on(
-        &self,
-        gpu: &RenderDevice,
-        project: &Project,
-        time_us: TimeUs,
-        provider: &mut dyn FrameProvider,
-        width: u32,
-        height: u32,
-    ) -> Result<Nv12Frame, RenderError> {
-        let [y, uv] = self.render_surface_planes(
-            &gpu.device,
-            &gpu.queue,
-            project,
-            time_us,
-            provider,
-            width,
-            height,
-            SurfaceOutputFormat::Nv12,
-        )?;
-        Ok(Nv12Frame {
-            width,
-            height,
-            y,
-            uv,
-        })
-    }
-
-    /// Renders directly into Tier-1 P010 GPU storage plane textures (`R16Unorm` + `Rg16Unorm`) and
-    /// reads them back to validate hardware surface output against [`Compositor::render_p010le_on`].
-    pub fn render_p010_surface_on(
-        &self,
-        gpu: &RenderDevice,
-        project: &Project,
-        time_us: TimeUs,
-        provider: &mut dyn FrameProvider,
-        width: u32,
-        height: u32,
-    ) -> Result<P010Frame, RenderError> {
-        let [y_bytes, uv_bytes] = self.render_surface_planes(
-            &gpu.device,
-            &gpu.queue,
-            project,
-            time_us,
-            provider,
-            width,
-            height,
-            SurfaceOutputFormat::P010,
-        )?;
-        Ok(P010Frame {
-            width,
-            height,
-            y: le_bytes_to_u16(&y_bytes),
-            uv: le_bytes_to_u16(&uv_bytes),
-        })
-    }
-
-    /// Renders the frame for MCP/CLI with the canvas aspect ratio limited to `max_width`.
-    ///
-    /// `max_width = None` or `Some(0)` renders at the full project canvas resolution. Otherwise
-    /// the width is clamped to `max_width` (never upscaled) and the height is rounded from the
-    /// canvas aspect ratio (at least 1 pixel). RGBA8 output does not require even dimensions.
-    pub fn render_frame_rgba8(
-        &self,
-        gpu: &RenderDevice,
-        project: &Project,
-        time_us: TimeUs,
-        provider: &mut dyn FrameProvider,
-        max_width: Option<u32>,
-    ) -> Result<RgbaFrame, RenderError> {
-        let (width, height) = scaled_dimensions(project, max_width)?;
-        self.render_rgba8_frame(
-            &gpu.device,
-            &gpu.queue,
-            project,
-            time_us,
-            provider,
-            width,
-            height,
-        )
-    }
-
-    /// Renders one frame while separating GPU scene compositing from output conversion + readback
-    /// so benchmarks (`kerframe bench`) can report exact per-stage percentiles.
-    pub fn benchmark_frame_stages(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        project: &Project,
-        time_us: TimeUs,
-        provider: &mut dyn FrameProvider,
-        width: u32,
-        height: u32,
-        bench_format: BenchOutputFormat,
-        gpu_timing: bool,
-        mut data: Vec<u8>,
-    ) -> Result<BenchFrameTimings, RenderError> {
-        self.gpu.ensure_device(device)?;
-        let format = match bench_format {
-            BenchOutputFormat::Rgba8 => OutputFormat::Rgba8,
-            BenchOutputFormat::Nv12 => OutputFormat::Nv12,
-            BenchOutputFormat::P010le => OutputFormat::P010le,
-            BenchOutputFormat::Yuv420p => OutputFormat::Yuv420p,
-            BenchOutputFormat::Yuv420p10le => OutputFormat::Planar10,
-        };
-        match format {
-            OutputFormat::Rgba8 => validate_dimensions(width, height)?,
-            OutputFormat::Nv12
-            | OutputFormat::P010le
-            | OutputFormat::Yuv420p
-            | OutputFormat::Planar10 => validate_even_dimensions(width, height)?,
-        }
-        let limits = device.limits();
-        validate_project_canvas(project, &limits)?;
-        validate_output_resources(device, width, height, format)?;
-
-        self.gpu.with_validation_scope(|device| {
-            let PreparedScene {
-                layers,
-                decode_time,
-            } = prepare_scene(
-                project,
-                time_us,
-                provider,
-                width,
-                height,
-                limits.max_texture_dimension_2d,
-            );
-
-            let timer = (gpu_timing && device.features().contains(wgpu::Features::TIMESTAMP_QUERY))
-                .then(|| self.acquire_stage_timer(device));
-            let upload_started = Instant::now();
-            let mut keep_scene = KeepAlive::default();
-            let mut scene_encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("kerframe-bench-scene"),
-                });
-            let queries = timer.as_ref().map(|t| &t.queries);
-            let (work_view, _work_generation, upload_copies, upload_bytes) = self.encode_scene(
-                device,
-                queue,
-                &layers,
-                width,
-                height,
-                &mut scene_encoder,
-                queries,
-                &mut keep_scene,
-            )?;
-            let upload = upload_started.elapsed();
-            let composite_started = Instant::now();
-            let mut out_encoder = if timer.is_some() {
-                scene_encoder
-            } else {
-                let scene_sub = queue.submit(Some(scene_encoder.finish()));
-                check_poll_result(device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(scene_sub),
-                    timeout: Some(Duration::from_secs(30)),
-                }))?;
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("kerframe-bench-output"),
-                })
-            };
-            let mut composite = composite_started.elapsed();
-            let output_started = Instant::now();
-            let mut keep_out = KeepAlive::default();
-            let mut pending = encode_output(
-                device,
-                queue,
-                &mut out_encoder,
-                &self.gpu,
-                &self.output_cache,
-                &work_view,
-                width,
-                height,
-                format,
-                OutputRange::Limited,
-                queries,
-                &mut keep_out,
-            )?;
-            let (out_sub, mapped) = if let Some(timer) = &timer {
-                out_encoder.resolve_query_set(&timer.queries, 0..4, &timer.resolve, 0);
-                out_encoder.copy_buffer_to_buffer(&timer.resolve, 0, &timer.read, 0, 32);
-                let submission = queue.submit([out_encoder.finish()]);
-                let (tx, rx) = mpsc::channel();
-                timer
-                    .read
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |r| {
-                        let _ = tx.send(r);
-                    });
-                (submission, Some(rx))
-            } else {
-                (queue.submit(Some(out_encoder.finish())), None)
-            };
-            pending.arm(out_sub.clone());
-            let wait_started = Instant::now();
-            let (mut output, gpu_wait, readback) = pending.finish_with(
-                device,
-                &self.gpu.staging_pool,
-                &self.output_cache,
-                |bytes| {
-                    let mapped_at = Instant::now();
-                    data.clear();
-                    data.extend_from_slice(bytes);
-                    Ok((
-                        mapped_at.duration_since(output_started),
-                        mapped_at.duration_since(wait_started),
-                        mapped_at.elapsed(),
-                    ))
-                },
-            )?;
-            let byte_len = data.len();
-
-            let mut invalid_gpu_sample = false;
-            let timing_source = if let (Some(timer), Some(rx)) = (timer, mapped) {
-                let mapped = match rx.try_recv() {
-                    Ok(result) => result,
-                    Err(_) => {
-                        check_poll_result(device.poll(wgpu::PollType::Wait {
-                            submission_index: Some(out_sub),
-                            timeout: Some(Duration::from_secs(5)),
-                        }))?;
-                        rx.recv_timeout(Duration::from_secs(5))
-                            .map_err(|e| RenderError::Validation(e.to_string()))?
-                    }
-                };
-                mapped.map_err(|e| RenderError::Validation(e.to_string()))?;
-                let bytes = timer.read.slice(..).get_mapped_range();
-                let ticks: &[u64] = bytemuck::cast_slice(&bytes);
-                let period = queue.get_timestamp_period();
-                if let [t0, t1, t2, t3] = *ticks
-                    && let (Some(c), Some(o)) =
-                        (gpu_elapsed(t0, t1, period), gpu_elapsed(t2, t3, period))
-                {
-                    composite = c;
-                    output = o;
-                } else {
-                    invalid_gpu_sample = true;
-                }
-                drop(bytes);
-                timer.read.unmap();
-                self.recycle_stage_timer(timer);
-                "gpu-timestamps (upload CPU)"
-            } else {
-                "cpu-wall"
-            };
-            Ok(BenchFrameTimings {
-                paths: FramePaths::default(),
-                timing_source,
-                gpu_wait,
-                readback,
-                invalid_gpu_sample,
-                decode: decode_time,
-                upload,
-                composite,
-                output,
-                byte_len,
-                upload_copies,
-                readback_copies: 1,
-                upload_bytes,
-                readback_bytes: byte_len as u64,
-                data,
-            })
-        })
-    }
-
     /// Submits one frame's scene and output compute pass without waiting for readback.
     ///
     /// Validation runs exactly like the synchronous render methods. The returned
@@ -1003,7 +660,7 @@ impl Compositor {
         gpu_timing: bool,
         build: impl FnOnce(u32) -> PreparedScene,
     ) -> Result<PendingFrame, RenderError> {
-        self.gpu.ensure_device(device)?;
+        self.validation.ensure_device(device)?;
         match format {
             OutputFormat::Rgba8 => validate_dimensions(width, height)?,
             OutputFormat::Nv12
@@ -1014,7 +671,7 @@ impl Compositor {
         let limits = device.limits();
         validate_project_canvas(project, &limits)?;
         validate_output_resources(device, width, height, format)?;
-        self.gpu.with_validation_scope(|device| {
+        self.validation.with_validation_scope(|device| {
             let PreparedScene {
                 layers,
                 decode_time,
@@ -1037,12 +694,12 @@ impl Compositor {
                 queries,
                 &mut keep,
             )?;
-            let mut pending = encode_output(
+            let mut pending = self.output.encode_output(
                 device,
                 queue,
                 &mut encoder,
-                &self.gpu,
                 &self.output_cache,
+                &self.staging_pool,
                 &work_view,
                 width,
                 height,
@@ -1095,184 +752,6 @@ impl Compositor {
                 gpu_timer,
             })
         })
-    }
-
-    /// Completes a pending frame readback and passes the dense rawvideo bytes straight to `read`
-    /// while the staging buffer stays mapped, avoiding a duplicate host allocation.
-    pub(crate) fn finish_pending_with<R, F>(
-        &self,
-        device: &wgpu::Device,
-        frame: PendingFrame,
-        read: F,
-    ) -> Result<(R, FrameTimings), RenderError>
-    where
-        F: FnOnce(&[u8]) -> Result<R, RenderError>,
-    {
-        self.gpu.ensure_device(device)?;
-        let PendingFrame {
-            pending,
-            width,
-            height,
-            format,
-            mut timings,
-            gpu_timer,
-        } = frame;
-        let expected = usize::try_from(format.byte_len(width, height)?).map_err(|_| {
-            RenderError::InvalidConfig("output frame byte length exceeds usize".to_owned())
-        })?;
-        let mut host_copy = Duration::ZERO;
-        let readback_started = Instant::now();
-        let value = pending.finish_with(
-            device,
-            &self.gpu.staging_pool,
-            &self.output_cache,
-            |bytes| {
-                if bytes.len() != expected {
-                    return Err(RenderError::Readback(format!(
-                        "dense output readback returned {} bytes, expected {expected}",
-                        bytes.len()
-                    )));
-                }
-                let copy_started = Instant::now();
-                let result = read(bytes);
-                host_copy = copy_started.elapsed();
-                result
-            },
-        )?;
-        let wait_total = readback_started.elapsed();
-        timings.composite = timings.composite.saturating_add(wait_total);
-        timings.readback_copies = timings.readback_copies.saturating_add(1);
-        timings.readback_bytes = timings.readback_bytes.saturating_add(expected as u64);
-        timings.readback = host_copy;
-        timings.gpu_wait = wait_total.saturating_sub(host_copy);
-        if let Some(state) = gpu_timer {
-            let mapped = match state.rx.try_recv() {
-                Ok(result) => result,
-                Err(_) => {
-                    let _ = device.poll(wgpu::PollType::Poll);
-                    match state.rx.try_recv() {
-                        Ok(result) => result,
-                        Err(_) => {
-                            check_poll_result(device.poll(wgpu::PollType::Wait {
-                                submission_index: Some(state.submission),
-                                timeout: Some(Duration::from_secs(5)),
-                            }))?;
-                            state
-                                .rx
-                                .recv_timeout(Duration::from_secs(5))
-                                .map_err(|error| RenderError::Validation(error.to_string()))?
-                        }
-                    }
-                }
-            };
-            mapped.map_err(|error| RenderError::Validation(error.to_string()))?;
-            let bytes = state.timer.read.slice(..).get_mapped_range();
-            let ticks: &[u64] = bytemuck::cast_slice(&bytes);
-            if let [t0, t1, t2, t3] = *ticks
-                && let (Some(composite), Some(output)) = (
-                    gpu_elapsed(t0, t1, state.period),
-                    gpu_elapsed(t2, t3, state.period),
-                )
-            {
-                timings.gpu_composite = Some(composite);
-                timings.gpu_output = Some(output);
-                timings.timing_source = "gpu-timestamps";
-            }
-            drop(bytes);
-            state.timer.read.unmap();
-            self.recycle_stage_timer(state.timer);
-        }
-        Ok((value, timings))
-    }
-
-    /// Completes a pending frame readback and converts it into its public frame container.
-    pub(crate) fn finish_pending(
-        &self,
-        device: &wgpu::Device,
-        frame: PendingFrame,
-    ) -> Result<(FinishedOutput, FrameTimings), RenderError> {
-        let width = frame.width;
-        let height = frame.height;
-        let format = frame.format;
-        let (bytes, timings) =
-            self.finish_pending_with(device, frame, |mapped| Ok(mapped.to_vec()))?;
-        let pixels = pixel_count(width, height)?;
-        match format {
-            OutputFormat::Rgba8 => Ok((
-                FinishedOutput::Rgba8(RgbaFrame {
-                    width,
-                    height,
-                    data: bytes,
-                }),
-                timings,
-            )),
-            OutputFormat::Nv12 => {
-                let mut y = bytes;
-                if y.len() != pixels + pixels / 2 {
-                    return Err(RenderError::Readback(format!(
-                        "NV12 readback length {} does not match {width}x{height}",
-                        y.len()
-                    )));
-                }
-                let uv = y.split_off(pixels);
-                Ok((
-                    FinishedOutput::Nv12(Nv12Frame {
-                        width,
-                        height,
-                        y,
-                        uv,
-                    }),
-                    timings,
-                ))
-            }
-            OutputFormat::P010le => {
-                let (y, uv) = unpack_p010le(&bytes, pixels)?;
-                Ok((
-                    FinishedOutput::P010le(P010Frame {
-                        width,
-                        height,
-                        y,
-                        uv,
-                    }),
-                    timings,
-                ))
-            }
-            OutputFormat::Yuv420p => {
-                let chroma_pixels = pixels / 4;
-                if bytes.len() != pixels + chroma_pixels * 2 {
-                    return Err(RenderError::Readback(format!(
-                        "YUV420P readback length {} does not match {width}x{height}",
-                        bytes.len()
-                    )));
-                }
-                let mut y = bytes;
-                let mut u = y.split_off(pixels);
-                let v = u.split_off(chroma_pixels);
-                Ok((
-                    FinishedOutput::Yuv420p(Yuv420pFrame {
-                        width,
-                        height,
-                        y,
-                        u,
-                        v,
-                    }),
-                    timings,
-                ))
-            }
-            OutputFormat::Planar10 => {
-                let (y, u, v) = unpack_planar10_le(&bytes, pixels)?;
-                Ok((
-                    FinishedOutput::Planar10(Yuv420p10Frame {
-                        width,
-                        height,
-                        y,
-                        u,
-                        v,
-                    }),
-                    timings,
-                ))
-            }
-        }
     }
 
     /// Validates the preview render request, project canvas and sRGB target before any decode
@@ -1330,7 +809,7 @@ impl Compositor {
         decode_time: Duration,
         target_view: &wgpu::TextureView,
     ) -> Result<FrameTimings, RenderError> {
-        self.gpu.ensure_device(device)?;
+        self.validation.ensure_device(device)?;
         let target = target_view.texture();
         if target.width() != width || target.height() != height {
             return Err(RenderError::InvalidConfig(format!(
@@ -1339,7 +818,7 @@ impl Compositor {
                 target.height()
             )));
         }
-        self.gpu.with_validation_scope(|device| {
+        self.validation.with_validation_scope(|device| {
             let composite_started = Instant::now();
             let mut keep = KeepAlive::default();
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1369,10 +848,9 @@ impl Compositor {
                     target.height()
                 )));
             }
-            encode_preview_output(
+            self.output.encode_preview_output(
                 device,
                 &mut encoder,
-                &self.gpu,
                 &work_view,
                 work_generation,
                 &self.preview_output_cache,
@@ -1572,7 +1050,7 @@ impl Compositor {
         }
     }
 
-    fn render_surface_planes(
+    pub(crate) fn render_surface_planes(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1583,7 +1061,7 @@ impl Compositor {
         height: u32,
         surface_format: SurfaceOutputFormat,
     ) -> Result<[Vec<u8>; 2], RenderError> {
-        self.gpu.ensure_device(device)?;
+        self.validation.ensure_device(device)?;
         validate_even_dimensions(width, height)?;
         let limits = device.limits();
         validate_project_canvas(project, &limits)?;
@@ -1608,7 +1086,7 @@ impl Compositor {
         let chroma_w = width / 2;
         let chroma_h = height / 2;
 
-        self.gpu.with_validation_scope(|device| {
+        self.validation.with_validation_scope(|device| {
             let PreparedScene { layers, .. } = prepare_scene(
                 project,
                 time_us,
@@ -1645,11 +1123,10 @@ impl Compositor {
             let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-            encode_output_to_surface(
+            self.output.encode_output_to_surface(
                 device,
                 queue,
                 &mut encoder,
-                &self.gpu,
                 &work_view,
                 &y_view,
                 &uv_view,
@@ -1678,313 +1155,6 @@ impl Compositor {
                 uv_copy.finish(device, submission)?,
             ])
         })
-    }
-
-    /// Returns the layer texture view for a decoded frame, reusing the VRAM cache when the same
-    /// [`LayerFrameKey`] and mip-chain length were converted before.
-    fn acquire_layer_texture(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        frame: &VideoFrame,
-        cache_key: Option<&LayerFrameKey>,
-        mip_levels: u32,
-        keep: &mut KeepAlive,
-    ) -> Result<(wgpu::TextureView, Option<u64>), RenderError> {
-        if let Some(key) = cache_key {
-            let cached = lock_layer_cache(&self.layer_cache).get(key, mip_levels);
-            if let Some(view) = cached {
-                keep.retain_texture(view.texture().clone());
-                return Ok((view, None));
-            }
-        }
-        let (view, upload_bytes) =
-            encode_input_convert(device, queue, encoder, &self.gpu, frame, mip_levels, keep)?;
-        if let Some(key) = cache_key {
-            lock_layer_cache(&self.layer_cache).insert(key.clone(), mip_levels, view.clone());
-        }
-        Ok((view, Some(upload_bytes)))
-    }
-
-    /// Returns the reusable full-frame work texture view for `(width, height)`, recreating the
-    /// texture and its stable view only when the canvas size changes, and retains a handle until
-    /// submission.
-    fn acquire_work_texture(
-        &self,
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-        keep: &mut KeepAlive,
-    ) -> (wgpu::TextureView, u64) {
-        let mut slot = self
-            .work_texture
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (view, generation) = if let Some(cached) = slot
-            .as_ref()
-            .filter(|cached| cached.width == width && cached.height == height)
-        {
-            (cached.view.clone(), cached.generation)
-        } else {
-            let texture = create_texture(
-                device,
-                "kerframe-work",
-                width,
-                height,
-                wgpu::TextureFormat::Rgba16Float,
-                wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-            );
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let generation = self
-                .next_work_generation
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1)
-                .max(1);
-            self.preview_output_cache.clear();
-            *slot = Some(ReusableTexture {
-                width,
-                height,
-                generation,
-                view: view.clone(),
-            });
-            (view, generation)
-        };
-        keep.retain_texture(view.texture().clone());
-        (view, generation)
-    }
-
-    /// Returns the reusable Multiply backdrop scratch texture with capacity at least
-    /// `width x height`, growing (never shrinking) only when a larger AABB appears.
-    fn acquire_multiply_scratch(
-        &self,
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-        keep: &mut KeepAlive,
-    ) -> wgpu::Texture {
-        let mut slot = self
-            .multiply_scratch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let texture = if let Some(cached) = slot
-            .as_ref()
-            .filter(|cached| cached.width >= width && cached.height >= height)
-        {
-            cached.texture.clone()
-        } else {
-            let texture = create_texture(
-                device,
-                "kerframe-multiply-backdrop",
-                width,
-                height,
-                wgpu::TextureFormat::Rgba16Float,
-                wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            );
-            *slot = Some(ReusableScratch {
-                width,
-                height,
-                texture: texture.clone(),
-            });
-            texture
-        };
-        keep.retain_texture(texture.clone());
-        texture
-    }
-
-    /// Encodes input conversion + layer draws into `encoder`, returning the single reusable work
-    /// texture view (no ping-pong or full-resolution Multiply staging exists).
-    fn encode_scene(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layers: &[PreparedLayer],
-        width: u32,
-        height: u32,
-        encoder: &mut wgpu::CommandEncoder,
-        queries: Option<&wgpu::QuerySet>,
-        keep: &mut KeepAlive,
-    ) -> Result<(wgpu::TextureView, u64, u32, u64), RenderError> {
-        let (work_view, work_generation) = self.acquire_work_texture(device, width, height, keep);
-        let work_texture = work_view.texture().clone();
-        keep.scene_start = queries.cloned();
-        let mut uploaded_copies = 0_u32;
-        let mut uploaded_bytes = 0_u64;
-
-        // Prepare layer textures, uniforms metadata and the Multiply/opaque-backdrop state
-        // machine before recording draws so the single per-frame storage buffer can be uploaded
-        // once with the correct placeholder flags and backdrop AABB origins.
-        struct DrawInfo {
-            layer_index: u32,
-            layer_view: Option<wgpu::TextureView>,
-            placeholder: bool,
-            scratch_aabb: Option<crate::layer_pass::LayerAabb>,
-            backdrop_origin: [u32; 2],
-            first_layer: bool,
-            backdrop_opaque: bool,
-            skipped: bool,
-        }
-
-        let mut work_initialized = false;
-        let mut backdrop_opaque = false;
-        // Skip opaque-backdrop certification work (including the RGBA alpha scan) on frames
-        // without any Multiply layer.
-        let track_backdrop_opacity = layers
-            .iter()
-            .any(|layer| layer.blend_mode == BlendMode::Multiply);
-        let mut infos: Vec<DrawInfo> = Vec::with_capacity(layers.len());
-
-        for (index, layer) in layers.iter().enumerate() {
-            let layer_index = u32::try_from(index).map_err(|_| {
-                RenderError::InvalidConfig("layer count exceeds storage instance limit".to_owned())
-            })?;
-            // Multiply over a non-opaque, already-drawn backdrop: copy only the layer AABB into
-            // a scratch texture and evaluate the W3C formula directly in the layer shader.
-            let scratch_aabb = if layer.blend_mode == BlendMode::Multiply
-                && !backdrop_opaque
-                && work_initialized
-            {
-                match compute_layer_aabb(layer, width, height) {
-                    Some(aabb) => Some(aabb),
-                    None => {
-                        infos.push(DrawInfo {
-                            layer_index,
-                            layer_view: None,
-                            placeholder: layer_placeholder(layer, None),
-                            scratch_aabb: None,
-                            backdrop_origin: [0, 0],
-                            first_layer: false,
-                            backdrop_opaque,
-                            skipped: true,
-                        });
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-            let (layer_view, uploaded) = match &layer.content {
-                LayerContent::Frame(frame) => {
-                    let mip_levels = required_mip_levels(layer, frame);
-                    let (view, uploaded_bytes) = self.acquire_layer_texture(
-                        device,
-                        queue,
-                        encoder,
-                        frame,
-                        layer.cache_key.as_ref(),
-                        mip_levels,
-                        keep,
-                    )?;
-                    (Some(view), uploaded_bytes)
-                }
-                LayerContent::Placeholder => (None, None),
-            };
-            if let Some(bytes) = uploaded {
-                uploaded_copies = uploaded_copies.saturating_add(1);
-                uploaded_bytes = uploaded_bytes.saturating_add(bytes);
-            }
-            let placeholder = layer_placeholder(layer, layer_view.as_ref());
-            let backdrop_origin = scratch_aabb.map(|aabb| [aabb.x, aabb.y]).unwrap_or([0, 0]);
-            infos.push(DrawInfo {
-                layer_index,
-                layer_view,
-                placeholder,
-                scratch_aabb,
-                backdrop_origin,
-                first_layer: !work_initialized,
-                backdrop_opaque,
-                skipped: false,
-            });
-            work_initialized = true;
-            if track_backdrop_opacity && layer_makes_backdrop_opaque(layer) {
-                backdrop_opaque = true;
-            }
-        }
-
-        let uniforms: Vec<_> = layers
-            .iter()
-            .zip(&infos)
-            .map(|(layer, info)| {
-                build_layer_uniforms(layer, width, height, info.placeholder, info.backdrop_origin)
-            })
-            .collect();
-        let uniform_buffer = layer_uniforms_buffer(device, queue, &uniforms);
-        keep.store_buffer(uniform_buffer.clone());
-
-        let last = queries.and_then(|_| infos.iter().rfind(|i| !i.skipped).map(|i| i.layer_index));
-        for (layer, info) in layers.iter().zip(&infos) {
-            if info.skipped {
-                // Offscreen Multiply layer skipped during preparation.
-                continue;
-            }
-            let start = keep.take_scene_start().is_some();
-            let timestamps = queries
-                .filter(|_| start || last == Some(info.layer_index))
-                .map(|query_set| wgpu::RenderPassTimestampWrites {
-                    query_set,
-                    beginning_of_pass_write_index: start.then_some(0),
-                    end_of_pass_write_index: (last == Some(info.layer_index)).then_some(1),
-                });
-            if let Some(aabb) = info.scratch_aabb {
-                let scratch = self.acquire_multiply_scratch(device, aabb.width, aabb.height, keep);
-                encode_multiply_backdrop(
-                    device,
-                    encoder,
-                    &self.gpu,
-                    layer,
-                    info.layer_index,
-                    info.layer_view.as_ref(),
-                    &uniform_buffer,
-                    &work_texture,
-                    &work_view,
-                    &scratch,
-                    aabb,
-                    timestamps,
-                    keep,
-                )?;
-            } else {
-                // Fold the transparent clear into the first draw. Over D = 0 every blend mode
-                // (including W3C Multiply) equals the premultiplied source S, so the first layer
-                // uses the blend-free `replace` pipeline.
-                let load_op = if info.first_layer {
-                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                } else {
-                    wgpu::LoadOp::Load
-                };
-                encode_layer_direct(
-                    device,
-                    encoder,
-                    &self.gpu,
-                    layer,
-                    info.layer_index,
-                    info.layer_view.as_ref(),
-                    &uniform_buffer,
-                    &work_view,
-                    load_op,
-                    info.first_layer,
-                    info.backdrop_opaque,
-                    timestamps,
-                    keep,
-                )?;
-            }
-        }
-        if !work_initialized {
-            // Empty timeline or every layer skipped: the canvas must still be cleared to
-            // transparent black.
-            let start = keep.take_scene_start().is_some();
-            encode_clear_work(
-                encoder,
-                &work_view,
-                queries.map(|query_set| wgpu::RenderPassTimestampWrites {
-                    query_set,
-                    beginning_of_pass_write_index: start.then_some(0),
-                    end_of_pass_write_index: Some(1),
-                }),
-            );
-        }
-        Ok((work_view, work_generation, uploaded_copies, uploaded_bytes))
     }
 }
 
@@ -2211,7 +1381,7 @@ impl SurfacePlaneCopy {
     }
 }
 
-fn le_bytes_to_u16(bytes: &[u8]) -> Vec<u16> {
+pub(crate) fn le_bytes_to_u16(bytes: &[u8]) -> Vec<u16> {
     let (chunks, _) = bytes.as_chunks::<2>();
     chunks
         .iter()
@@ -2219,7 +1389,10 @@ fn le_bytes_to_u16(bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-fn scaled_dimensions(project: &Project, max_width: Option<u32>) -> Result<(u32, u32), RenderError> {
+pub(crate) fn scaled_dimensions(
+    project: &Project,
+    max_width: Option<u32>,
+) -> Result<(u32, u32), RenderError> {
     let canvas = &project.canvas;
     if canvas.width == 0 || canvas.height == 0 {
         return Err(RenderError::InvalidConfig(format!(
@@ -2243,6 +1416,7 @@ fn scaled_dimensions(project: &Project, max_width: Option<u32>) -> Result<(u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RenderDevice;
     use kerframe_core::{CanvasSettings, ColorSpace, Rational};
 
     fn project_with_canvas(width: u32, height: u32) -> Project {
@@ -2296,7 +1470,7 @@ mod tests {
         let cloned = device.device.clone();
         let first = Compositor::new(&device.device).expect("first compositor");
         let second = Compositor::new(&cloned).expect("second compositor on clone");
-        assert!(first.gpu.shares_validation_scope_with(&second.gpu));
+        assert!(Arc::ptr_eq(&first.validation, &second.validation));
     }
 
     struct PanicProvider;
@@ -2317,10 +1491,10 @@ mod tests {
             return;
         };
         let compositor = Compositor::new(&device.device).expect("compositor");
-        assert!(compositor.gpu.ensure_device(&device.device).is_ok());
+        assert!(compositor.validation.ensure_device(&device.device).is_ok());
         assert!(
             matches!(
-                compositor.gpu.ensure_device(&other.device),
+                compositor.validation.ensure_device(&other.device),
                 Err(RenderError::InvalidConfig(_))
             ),
             "foreign devices must be rejected even when wgpu DeviceIds collide"

@@ -38,7 +38,7 @@ use crate::audio::AudioSampleSource;
 use crate::compositor::{Compositor, PendingFrame};
 use crate::device::RenderDevice;
 use crate::error::RenderError;
-use crate::output_pass::OutputFormat;
+use crate::pipeline::output_pass::OutputFormat;
 use crate::scene::{PreparedScene, prepare_scene};
 
 pub use self::args::{
@@ -1107,7 +1107,7 @@ fn encode_loop(
             .map_err(|_| RenderError::ExportCancelled)?;
 
         if let Some(feed) = &mut audio {
-            if !audio_started && feed.source.is_ready()? {
+            if !audio_started && feed.is_ready()? {
                 audio_started = true;
                 if normalize {
                     state.audio_pass.store(2, Ordering::Release);
@@ -1146,7 +1146,7 @@ fn encode_loop(
     if let Some(feed) = &mut audio {
         if !audio_started {
             let began = Instant::now();
-            while !feed.source.is_ready()? {
+            while !feed.is_ready()? {
                 if cancel_encode(options, &state.stop) {
                     return Err(RenderError::ExportCancelled);
                 }
@@ -1216,6 +1216,10 @@ impl AudioFeed {
             next: 0,
             total,
         })
+    }
+
+    fn is_ready(&mut self) -> Result<bool, RenderError> {
+        self.source.is_ready()
     }
 
     fn feed_until(

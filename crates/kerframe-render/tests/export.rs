@@ -1104,7 +1104,7 @@ fn cancel_during_prefetched_export_keeps_existing_destination_intact() {
 }
 
 struct SlowAudio {
-    ready_at: Option<std::time::Instant>,
+    polls_remaining: Option<u32>,
 }
 
 impl AudioSampleSource for SlowAudio {
@@ -1117,10 +1117,17 @@ impl AudioSampleSource for SlowAudio {
     }
 
     fn is_ready(&mut self) -> Result<bool, RenderError> {
-        let ready_at = *self
-            .ready_at
-            .get_or_insert_with(|| std::time::Instant::now() + Duration::from_millis(150));
-        Ok(std::time::Instant::now() >= ready_at)
+        match self.polls_remaining {
+            None => Ok(true),
+            Some(0) => {
+                self.polls_remaining = Some(0);
+                Ok(true)
+            }
+            Some(remaining) => {
+                self.polls_remaining = Some(remaining - 1);
+                Ok(false)
+            }
+        }
     }
 
     fn next_samples(&mut self, frames: usize) -> Result<Vec<f32>, RenderError> {
@@ -1207,7 +1214,9 @@ fn slow_audio_pass_spools_video_reports_audio_mix_and_muxes_audio() {
             ..ExportConfig::default()
         };
         let mut provider = export_provider(160, 90);
-        let source = SlowAudio { ready_at: None };
+        let source = SlowAudio {
+            polls_remaining: Some(30),
+        };
         let mut statuses: Vec<ExportStatus> = Vec::new();
         let report = export_video(
             &gpu,
@@ -1290,10 +1299,6 @@ fn audio_source_errors_and_cancel_clean_temp_files() {
     let config = base_config("cancelled.mp4");
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
-    let trigger = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(40));
-        flag.store(true, std::sync::atomic::Ordering::Release);
-    });
     let options = ExportOptions {
         cancel: Some(cancel),
         ..ExportOptions::default()
@@ -1307,9 +1312,12 @@ fn audio_source_errors_and_cancel_clean_temp_files() {
         &mut provider,
         Some(Box::new(NeverReadyAudio)),
         &options,
-        &mut |_| {},
+        &mut |status| {
+            if status.stage == ExportStage::Rendering && status.frames_rendered >= 1 {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        },
     );
-    trigger.join().expect("cancel trigger");
     assert!(
         matches!(result, Err(RenderError::ExportCancelled)),
         "{result:?}"

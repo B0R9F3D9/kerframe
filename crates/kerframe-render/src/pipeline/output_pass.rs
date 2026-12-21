@@ -32,8 +32,18 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::RenderError;
-use crate::gpu::{GpuResources, KeepAlive, OutputPipelineKind, StagingPool};
-use crate::shaders::OutputParams;
+use std::sync::Arc;
+
+use crate::pipeline::common::{
+    DeviceValidation, KeepAlive, Lazy, SurfaceOutputPipeline, device_validation_for, storage_entry,
+    texture_entry, try_build_surface_pipeline, uniform_entry,
+};
+use crate::pipeline::shaders::OutputParams;
+use crate::pipeline::shaders::{
+    OUTPUT_ATOMIC_WGSL, OUTPUT_PREVIEW_WGSL, OUTPUT_SURFACE_NV12_WGSL, OUTPUT_SURFACE_P010_WGSL,
+    OUTPUT_WGSL,
+};
+use crate::pipeline::staging::StagingPool;
 
 /// Maximum idle dense output buffers retained for reuse and cached bind groups.
 const MAX_IDLE_OUTPUT_BUFFERS: usize = 4;
@@ -57,6 +67,440 @@ struct PooledOutputSlot {
 struct OutputPassCacheInner {
     slots: Vec<PooledOutputSlot>,
     last_work_view: Option<wgpu::TextureView>,
+}
+
+/// Specializations of the unified dense output compute shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputPipelineKind {
+    Rgba8,
+    Nv12,
+    P010le,
+    Yuv420p,
+    Planar10,
+    Nv12Atomic,
+    P010leAtomic,
+    Yuv420pAtomic,
+    Planar10Atomic,
+}
+
+impl OutputPipelineKind {
+    const COUNT: usize = 9;
+
+    fn index(self) -> usize {
+        match self {
+            Self::Rgba8 => 0,
+            Self::Nv12 => 1,
+            Self::P010le => 2,
+            Self::Yuv420p => 3,
+            Self::Planar10 => 4,
+            Self::Nv12Atomic => 5,
+            Self::P010leAtomic => 6,
+            Self::Yuv420pAtomic => 7,
+            Self::Planar10Atomic => 8,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "kerframe-output-rgba8",
+            Self::Nv12 => "kerframe-output-nv12",
+            Self::P010le => "kerframe-output-p010le",
+            Self::Yuv420p => "kerframe-output-yuv420p",
+            Self::Planar10 => "kerframe-output-planar10",
+            Self::Nv12Atomic => "kerframe-output-nv12-atomic",
+            Self::P010leAtomic => "kerframe-output-p010le-atomic",
+            Self::Yuv420pAtomic => "kerframe-output-yuv420p-atomic",
+            Self::Planar10Atomic => "kerframe-output-planar10-atomic",
+        }
+    }
+
+    fn entry_point(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "cs_rgba8",
+            Self::Nv12 | Self::Nv12Atomic => "cs_nv12",
+            Self::P010le | Self::P010leAtomic => "cs_p010le",
+            Self::Yuv420p | Self::Yuv420pAtomic => "cs_yuv420p",
+            Self::Planar10 | Self::Planar10Atomic => "cs_yuv420p10",
+        }
+    }
+
+    fn is_atomic(self) -> bool {
+        matches!(
+            self,
+            Self::Nv12Atomic | Self::P010leAtomic | Self::Yuv420pAtomic | Self::Planar10Atomic
+        )
+    }
+}
+
+pub(crate) struct OutputPassPipelines {
+    validation: Arc<DeviceValidation>,
+    output_layout: wgpu::BindGroupLayout,
+    output_shader: Lazy<wgpu::ShaderModule>,
+    output_atomic_shader: Lazy<wgpu::ShaderModule>,
+    output_pipelines: [Lazy<wgpu::ComputePipeline>; OutputPipelineKind::COUNT],
+    preview_output_layout: wgpu::BindGroupLayout,
+    output_preview_shader: Lazy<wgpu::ShaderModule>,
+    preview_output_pipeline: Lazy<wgpu::RenderPipeline>,
+    output_surface_nv12: Lazy<Option<SurfaceOutputPipeline>>,
+    output_surface_p010: Lazy<Option<SurfaceOutputPipeline>>,
+}
+
+impl OutputPassPipelines {
+    pub(crate) fn new(device: &wgpu::Device) -> Result<Self, RenderError> {
+        let validation = device_validation_for(device)?;
+        let output_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kerframe-output-layout"),
+            entries: &[
+                texture_entry(0, wgpu::ShaderStages::COMPUTE, true),
+                uniform_entry(1, wgpu::ShaderStages::COMPUTE),
+                storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
+            ],
+        });
+        let preview_output_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("kerframe-preview-output-layout"),
+                entries: &[texture_entry(0, wgpu::ShaderStages::FRAGMENT, true)],
+            });
+        Ok(Self {
+            validation,
+            output_layout,
+            output_shader: Lazy::new(),
+            output_atomic_shader: Lazy::new(),
+            output_pipelines: std::array::from_fn(|_| Lazy::new()),
+            preview_output_layout,
+            output_preview_shader: Lazy::new(),
+            preview_output_pipeline: Lazy::new(),
+            output_surface_nv12: Lazy::new(),
+            output_surface_p010: Lazy::new(),
+        })
+    }
+
+    pub(crate) fn output_pipeline(
+        &self,
+        kind: OutputPipelineKind,
+    ) -> Result<&wgpu::ComputePipeline, RenderError> {
+        if let Some(cached) = self.output_pipelines[kind.index()].get_cached() {
+            return cached;
+        }
+        let shader = if kind.is_atomic() {
+            self.validation.lazy_shader(
+                &self.output_atomic_shader,
+                "kerframe-output-atomic",
+                OUTPUT_ATOMIC_WGSL,
+            )?
+        } else {
+            self.validation
+                .lazy_shader(&self.output_shader, "kerframe-output", OUTPUT_WGSL)?
+        };
+        let label = kind.label();
+        self.output_pipelines[kind.index()].get(&self.validation, label, || {
+            self.validation.build_compute_pipeline(
+                label,
+                &self.output_layout,
+                shader,
+                kind.entry_point(),
+            )
+        })
+    }
+
+    pub(crate) fn preview_output_pipeline(&self) -> Result<&wgpu::RenderPipeline, RenderError> {
+        if let Some(cached) = self.preview_output_pipeline.get_cached() {
+            return cached;
+        }
+        let label = "kerframe-preview-output";
+        let shader =
+            self.validation
+                .lazy_shader(&self.output_preview_shader, label, OUTPUT_PREVIEW_WGSL)?;
+        self.preview_output_pipeline
+            .get(&self.validation, label, || {
+                self.validation.build_render_pipeline(
+                    label,
+                    &self.preview_output_layout,
+                    shader,
+                    ("vs_main", "fs_main"),
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleList,
+                    &[],
+                )
+            })
+    }
+
+    pub(crate) fn supports_nv12_surface(&self) -> bool {
+        self.output_surface_nv12().is_some()
+    }
+
+    pub(crate) fn supports_p010_surface(&self) -> bool {
+        self.output_surface_p010().is_some()
+    }
+
+    pub(crate) fn output_surface_nv12(&self) -> Option<&SurfaceOutputPipeline> {
+        self.output_surface_pipeline(
+            &self.output_surface_nv12,
+            "kerframe-output-surface-nv12",
+            wgpu::TextureFormat::R8Unorm,
+            wgpu::TextureFormat::Rg8Unorm,
+            OUTPUT_SURFACE_NV12_WGSL,
+            "cs_nv12_storage",
+        )
+    }
+
+    pub(crate) fn output_surface_p010(&self) -> Option<&SurfaceOutputPipeline> {
+        if !self
+            .validation
+            .has_feature(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            return None;
+        }
+        self.output_surface_pipeline(
+            &self.output_surface_p010,
+            "kerframe-output-surface-p010",
+            wgpu::TextureFormat::R16Unorm,
+            wgpu::TextureFormat::Rg16Unorm,
+            OUTPUT_SURFACE_P010_WGSL,
+            "cs_p010_storage",
+        )
+    }
+
+    fn output_surface_pipeline<'a>(
+        &'a self,
+        slot: &'a Lazy<Option<SurfaceOutputPipeline>>,
+        label: &str,
+        y_format: wgpu::TextureFormat,
+        uv_format: wgpu::TextureFormat,
+        source: &'static str,
+        entry_point: &str,
+    ) -> Option<&'a SurfaceOutputPipeline> {
+        slot.get_optional(&self.validation, label, || {
+            try_build_surface_pipeline(
+                &self.validation,
+                label,
+                y_format,
+                uv_format,
+                source,
+                entry_point,
+            )
+        })
+    }
+
+    pub(crate) fn encode_output_to_surface(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        work_view: &wgpu::TextureView,
+        plane_y: &wgpu::TextureView,
+        plane_uv: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        surface_format: SurfaceOutputFormat,
+        range: OutputRange,
+        keep: &mut KeepAlive,
+    ) -> Result<(), RenderError> {
+        let (output_format, pipeline_pair) = match surface_format {
+            SurfaceOutputFormat::Nv12 => (OutputFormat::Nv12, self.output_surface_nv12()),
+            SurfaceOutputFormat::P010 => (OutputFormat::P010le, self.output_surface_p010()),
+        };
+        let Some(surface_gpu) = pipeline_pair else {
+            return Err(RenderError::InvalidConfig(format!(
+                "{surface_format:?} Tier-1 texture_storage_2d is unsupported by this GPU adapter"
+            )));
+        };
+        output_format.validate_dimensions(width, height)?;
+        let params = build_output_params(width, height, output_format, range, 0, 0);
+        let params_buf = crate::pipeline::common::uniform_buffer(
+            device,
+            queue,
+            "kerframe-output-surface-params",
+            &params,
+        );
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerframe-output-surface-bind-group"),
+            layout: &surface_gpu.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(work_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(plane_y),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(plane_uv),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kerframe-output-surface-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&surface_gpu.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                (width / 2).div_ceil(YUV_WORKGROUP_X),
+                (height / 2).div_ceil(YUV_WORKGROUP_Y),
+                1,
+            );
+        }
+        keep.store_buffer(params_buf);
+        keep.store_bind_group(bind_group);
+        Ok(())
+    }
+
+    pub(crate) fn encode_preview_output(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        work_view: &wgpu::TextureView,
+        work_generation: u64,
+        preview_cache: &PreviewOutputCache,
+        target_view: &wgpu::TextureView,
+        keep: &mut KeepAlive,
+    ) -> Result<(), RenderError> {
+        let bind_group = preview_cache.bind_group(
+            device,
+            &self.preview_output_layout,
+            work_view,
+            work_generation,
+        );
+        let pipeline = self.preview_output_pipeline()?;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kerframe-preview-output-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        keep.store_bind_group(bind_group);
+        Ok(())
+    }
+
+    pub(crate) fn encode_output(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        cache: &OutputPassCache,
+        staging_pool: &StagingPool,
+        work_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        format: OutputFormat,
+        range: OutputRange,
+        queries: Option<&wgpu::QuerySet>,
+        keep: &mut KeepAlive,
+    ) -> Result<PendingReadback, RenderError> {
+        let exact_bytes = format.byte_len(width, height)?;
+        let aligned_bytes = align_up_4(exact_bytes)?;
+        if exact_bytes > u64::from(u32::MAX) {
+            return Err(RenderError::InvalidConfig(format!(
+                "frame byte size {exact_bytes} exceeds the dense output indexing limit"
+            )));
+        }
+        let buffer_bytes = aligned_bytes.max(4);
+        let limits = device.limits();
+        if buffer_bytes > limits.max_buffer_size {
+            return Err(RenderError::InvalidConfig(format!(
+                "dense output buffer requires {buffer_bytes} bytes, exceeding device max_buffer_size {}",
+                limits.max_buffer_size
+            )));
+        }
+        if buffer_bytes > u64::from(limits.max_storage_buffer_binding_size) {
+            return Err(RenderError::InvalidConfig(format!(
+                "dense output buffer requires {buffer_bytes} bytes, exceeding device max_storage_buffer_binding_size {}",
+                limits.max_storage_buffer_binding_size
+            )));
+        }
+        let pipeline = format.pipeline(self, width)?;
+
+        let atomic_fallback = format.uses_atomic_fallback(width);
+        let pixels = u64::from(width) * u64::from(height);
+        let word_index = |value: u64| -> Result<u32, RenderError> {
+            u32::try_from(value).map_err(|_| {
+                RenderError::InvalidConfig(
+                    "output word addressing exceeds the 32-bit storage index range".to_owned(),
+                )
+            })
+        };
+        let (plane1_base_words, plane2_base_words) = match format {
+            OutputFormat::Rgba8 => (0, 0),
+            _ if atomic_fallback => (0, 0),
+            OutputFormat::Nv12 => (word_index(pixels / 4)?, 0),
+            OutputFormat::P010le => (word_index(pixels / 2)?, 0),
+            OutputFormat::Yuv420p => (
+                word_index(pixels / 4)?,
+                word_index((pixels + pixels / 4) / 4)?,
+            ),
+            OutputFormat::Planar10 => (
+                word_index((2 * pixels) / 4)?,
+                word_index((2 * pixels + pixels / 2) / 4)?,
+            ),
+        };
+        let params = build_output_params(
+            width,
+            height,
+            format,
+            range,
+            plane1_base_words,
+            plane2_base_words,
+        );
+        let (staging_buffer, staging_capacity) =
+            staging_pool.acquire(device, aligned_bytes, "kerframe-readback-staging")?;
+        let mut slot = cache.acquire_slot(device, work_view, buffer_bytes);
+
+        OutputPassCache::write_params(queue, &mut slot, &params);
+        let bind_group =
+            OutputPassCache::bind_group(device, &self.output_layout, &mut slot, work_view);
+
+        if atomic_fallback {
+            encoder.clear_buffer(&slot.output_buffer, 0, Some(aligned_bytes));
+        }
+        {
+            let (groups_x, groups_y) = format.workgroups(width, height);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kerframe-output-compute-pass"),
+                timestamp_writes: queries.map(|query_set| wgpu::ComputePassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(2),
+                    end_of_pass_write_index: Some(3),
+                }),
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
+        }
+        encoder.copy_buffer_to_buffer(&slot.output_buffer, 0, &staging_buffer, 0, aligned_bytes);
+
+        keep.store_buffer(slot.output_buffer.clone());
+        keep.store_buffer(slot.params_buffer.clone());
+        keep.store_bind_group(bind_group);
+        Ok(PendingReadback::new(
+            staging_buffer,
+            staging_capacity,
+            exact_bytes as usize,
+            slot,
+        ))
+    }
 }
 
 /// Reusable per-device output-pass resources. Each checked-out slot owns its parameter buffer
@@ -271,7 +715,7 @@ impl OutputFormat {
 
     fn pipeline(
         self,
-        gpu: &GpuResources,
+        pipelines: &OutputPassPipelines,
         width: u32,
     ) -> Result<&wgpu::ComputePipeline, RenderError> {
         let kind = match (self, self.uses_atomic_fallback(width)) {
@@ -285,7 +729,7 @@ impl OutputFormat {
             (Self::Yuv420p, true) => OutputPipelineKind::Yuv420pAtomic,
             (Self::Planar10, true) => OutputPipelineKind::Planar10Atomic,
         };
-        gpu.output_pipeline(kind)
+        pipelines.output_pipeline(kind)
     }
 
     fn validate_dimensions(self, width: u32, height: u32) -> Result<(), RenderError> {
@@ -592,74 +1036,6 @@ pub(crate) enum SurfaceOutputFormat {
     P010,
 }
 
-/// Encodes a Tier-1 direct HW storage-texture pass (`R8Unorm+Rg8Unorm` or `R16Unorm+Rg16Unorm`).
-pub(crate) fn encode_output_to_surface(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    encoder: &mut wgpu::CommandEncoder,
-    gpu: &GpuResources,
-    work_view: &wgpu::TextureView,
-    plane_y: &wgpu::TextureView,
-    plane_uv: &wgpu::TextureView,
-    width: u32,
-    height: u32,
-    surface_format: SurfaceOutputFormat,
-    range: OutputRange,
-    keep: &mut KeepAlive,
-) -> Result<(), RenderError> {
-    let (output_format, pipeline_pair) = match surface_format {
-        SurfaceOutputFormat::Nv12 => (OutputFormat::Nv12, gpu.output_surface_nv12()),
-        SurfaceOutputFormat::P010 => (OutputFormat::P010le, gpu.output_surface_p010()),
-    };
-    let Some(surface_gpu) = pipeline_pair else {
-        return Err(RenderError::InvalidConfig(format!(
-            "{surface_format:?} Tier-1 texture_storage_2d is unsupported by this GPU adapter"
-        )));
-    };
-    output_format.validate_dimensions(width, height)?;
-    let params = build_output_params(width, height, output_format, range, 0, 0);
-    let params_buf =
-        crate::gpu::uniform_buffer(device, queue, "kerframe-output-surface-params", &params);
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("kerframe-output-surface-bind-group"),
-        layout: &surface_gpu.layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(work_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: params_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(plane_y),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(plane_uv),
-            },
-        ],
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("kerframe-output-surface-pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&surface_gpu.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(
-            (width / 2).div_ceil(YUV_WORKGROUP_X),
-            (height / 2).div_ceil(YUV_WORKGROUP_Y),
-            1,
-        );
-    }
-    keep.store_buffer(params_buf);
-    keep.store_bind_group(bind_group);
-    Ok(())
-}
-
 struct PreviewOutputCacheEntry {
     work_generation: u64,
     bind_group: wgpu::BindGroup,
@@ -737,157 +1113,6 @@ impl PreviewOutputCache {
             .unwrap_or_else(PoisonError::into_inner)
             .creations
     }
-}
-
-/// Encodes the preview render pass into an sRGB render target (`Rgba8UnormSrgb`). The fragment
-/// shader returns linear premultiplied color for hardware sRGB OETF on store; sampling the
-/// resulting sRGB view decodes and filters in linear premultiplied space.
-pub(crate) fn encode_preview_output(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    gpu: &GpuResources,
-    work_view: &wgpu::TextureView,
-    work_generation: u64,
-    preview_cache: &PreviewOutputCache,
-    target_view: &wgpu::TextureView,
-    keep: &mut KeepAlive,
-) -> Result<(), RenderError> {
-    let bind_group = preview_cache.bind_group(
-        device,
-        &gpu.preview_output_layout,
-        work_view,
-        work_generation,
-    );
-    let pipeline = gpu.preview_output_pipeline()?;
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("kerframe-preview-output-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
-    }
-    keep.store_bind_group(bind_group);
-    Ok(())
-}
-
-/// Encodes the unified Tier-3 dense output compute pass for `format` into `encoder`.
-pub(crate) fn encode_output(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    encoder: &mut wgpu::CommandEncoder,
-    gpu: &GpuResources,
-    cache: &OutputPassCache,
-    work_view: &wgpu::TextureView,
-    width: u32,
-    height: u32,
-    format: OutputFormat,
-    range: OutputRange,
-    queries: Option<&wgpu::QuerySet>,
-    keep: &mut KeepAlive,
-) -> Result<PendingReadback, RenderError> {
-    let exact_bytes = format.byte_len(width, height)?;
-    let aligned_bytes = align_up_4(exact_bytes)?;
-    if exact_bytes > u64::from(u32::MAX) {
-        return Err(RenderError::InvalidConfig(format!(
-            "frame byte size {exact_bytes} exceeds the dense output indexing limit"
-        )));
-    }
-    let buffer_bytes = aligned_bytes.max(4);
-    let limits = device.limits();
-    if buffer_bytes > limits.max_buffer_size {
-        return Err(RenderError::InvalidConfig(format!(
-            "dense output buffer requires {buffer_bytes} bytes, exceeding device max_buffer_size {}",
-            limits.max_buffer_size
-        )));
-    }
-    if buffer_bytes > u64::from(limits.max_storage_buffer_binding_size) {
-        return Err(RenderError::InvalidConfig(format!(
-            "dense output buffer requires {buffer_bytes} bytes, exceeding device max_storage_buffer_binding_size {}",
-            limits.max_storage_buffer_binding_size
-        )));
-    }
-    let pipeline = format.pipeline(gpu, width)?;
-
-    let atomic_fallback = format.uses_atomic_fallback(width);
-    let pixels = u64::from(width) * u64::from(height);
-    let word_index = |value: u64| -> Result<u32, RenderError> {
-        u32::try_from(value).map_err(|_| {
-            RenderError::InvalidConfig(
-                "output word addressing exceeds the 32-bit storage index range".to_owned(),
-            )
-        })
-    };
-    let (plane1_base_words, plane2_base_words) = match format {
-        OutputFormat::Rgba8 => (0, 0),
-        _ if atomic_fallback => (0, 0),
-        OutputFormat::Nv12 => (word_index(pixels / 4)?, 0),
-        OutputFormat::P010le => (word_index(pixels / 2)?, 0),
-        OutputFormat::Yuv420p => (
-            word_index(pixels / 4)?,
-            word_index((pixels + pixels / 4) / 4)?,
-        ),
-        OutputFormat::Planar10 => (
-            word_index((2 * pixels) / 4)?,
-            word_index((2 * pixels + pixels / 2) / 4)?,
-        ),
-    };
-    let params = build_output_params(
-        width,
-        height,
-        format,
-        range,
-        plane1_base_words,
-        plane2_base_words,
-    );
-    let (staging_buffer, staging_capacity) =
-        gpu.staging_pool
-            .acquire(device, aligned_bytes, "kerframe-readback-staging")?;
-    let mut slot = cache.acquire_slot(device, work_view, buffer_bytes);
-
-    OutputPassCache::write_params(queue, &mut slot, &params);
-    let bind_group = OutputPassCache::bind_group(device, &gpu.output_layout, &mut slot, work_view);
-
-    if atomic_fallback {
-        encoder.clear_buffer(&slot.output_buffer, 0, Some(aligned_bytes));
-    }
-    {
-        let (groups_x, groups_y) = format.workgroups(width, height);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("kerframe-output-compute-pass"),
-            timestamp_writes: queries.map(|query_set| wgpu::ComputePassTimestampWrites {
-                query_set,
-                beginning_of_pass_write_index: Some(2),
-                end_of_pass_write_index: Some(3),
-            }),
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(groups_x, groups_y, 1);
-    }
-    encoder.copy_buffer_to_buffer(&slot.output_buffer, 0, &staging_buffer, 0, aligned_bytes);
-
-    keep.store_buffer(slot.output_buffer.clone());
-    keep.store_buffer(slot.params_buffer.clone());
-    keep.store_bind_group(bind_group);
-    Ok(PendingReadback::new(
-        staging_buffer,
-        staging_capacity,
-        exact_bytes as usize,
-        slot,
-    ))
 }
 
 /// Splits dense `yuv420p10le` little-endian bytes into `u16` planar samples in `0..=1023`.

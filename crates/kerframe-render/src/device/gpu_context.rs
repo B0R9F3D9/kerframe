@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::device::DeviceLostHandler;
-use crate::present::PreviewPresentTracker;
+use crate::device::present::PreviewPresentTracker;
 use crate::scene::{PreparedScene, prepare_scene_with_override};
 use crate::{Compositor, FrameTimings, PreviewOverride, RenderDevice, RenderError, RgbaFrame};
 use kerframe_core::{Project, TimeUs};
@@ -217,6 +217,30 @@ impl GpuContext {
     #[must_use]
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    /// Allocates one preview ring target texture with render-attachment and texture-binding usage.
+    pub(crate) fn allocate_preview_target(&self, width: u32, height: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kerframe-preview-slot"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: {
+                let usage =
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+                #[cfg(test)]
+                let usage = usage | wgpu::TextureUsages::COPY_SRC;
+                usage
+            },
+            view_formats: &[],
+        })
     }
 
     #[must_use]
@@ -693,7 +717,7 @@ mod tests {
                 worker_ran.fetch_add(1, Ordering::Relaxed);
             })
         });
-        std::thread::sleep(Duration::from_millis(20));
+        crate::test_support::pause(Duration::from_millis(20));
         assert_eq!(ran.load(Ordering::Relaxed), 1);
         context.foreground_frame_completed();
         assert_eq!(handle.join().map_err(|_| "worker panicked")?, Some(()));
@@ -753,7 +777,7 @@ mod tests {
         assert_eq!(context.run_background_job(|| 1), Some(1));
         let worker_context = Arc::clone(&context);
         let handle = std::thread::spawn(move || worker_context.run_background_job(|| 2));
-        std::thread::sleep(Duration::from_millis(20));
+        crate::test_support::pause(Duration::from_millis(20));
         context.close();
         assert_eq!(handle.join().map_err(|_| "worker panicked")?, None);
 
@@ -1458,12 +1482,12 @@ mod tests {
             interactive_scrub: false,
         };
         renderer.request(bad_req);
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = crate::test_support::deadline(Duration::from_secs(3));
         while renderer.current_error().is_none() {
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired() {
                 return Err("invalid preview request did not fail".into());
             }
-            std::thread::sleep(Duration::from_millis(2));
+            crate::test_support::pause(Duration::from_millis(2));
         }
         let (tx, rx) = mpsc::channel();
         let job_context = Arc::clone(&context);
@@ -1640,19 +1664,19 @@ mod tests {
             blocked_job.join().map_err(|_| "blocked job panicked")?,
             Some(())
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         while renderer.current_error().is_none() {
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired() {
                 return Err("invalid preview request did not surface an error".into());
             }
-            std::thread::sleep(Duration::from_millis(2));
+            crate::test_support::pause(Duration::from_millis(2));
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         while context.background_pacing_state_for_test().0 {
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired() {
                 return Err("worker error did not release foreground activity".into());
             }
-            std::thread::sleep(Duration::from_millis(1));
+            crate::test_support::pause(Duration::from_millis(1));
         }
         let (active, credit) = context.background_pacing_state_for_test();
         assert!(!active, "worker error must release foreground activity");

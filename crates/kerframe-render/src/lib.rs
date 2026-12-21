@@ -129,32 +129,29 @@
 pub mod audio;
 pub mod color;
 mod compositor;
-mod convert;
 pub mod device;
 pub mod error;
 pub mod export;
 pub mod frames;
-mod gpu;
-mod gpu_context;
-mod layer_pass;
-mod output_pass;
-mod present;
+mod pipeline;
 mod preview;
 pub mod scene;
-pub mod shaders;
+pub use pipeline::shaders;
 pub mod still;
+#[cfg(test)]
+mod test_support;
 
 pub use audio::AudioSampleSource;
 pub use compositor::{BenchFrameTimings, BenchOutputFormat, Compositor, FramePaths, FrameTimings};
 pub use device::RenderDevice;
+pub use device::gpu_context::GpuContext;
+pub use device::present::{PreviewPresentTracker, PreviewSlotLease};
 pub use error::RenderError;
 pub use export::{
     ExportOptions, ExportPlan, ExportReport, ExportTimings, RawVideoFormat, export_video,
     export_video_prefetched, export_video_with_options, plan_export,
 };
 pub use frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
-pub use gpu_context::GpuContext;
-pub use present::{PreviewPresentTracker, PreviewSlotLease};
 pub use preview::{
     ClockSample, DEFAULT_VSYNC_INTERVAL, GpuPreviewImage, MasterClock, PREVIEW_QUEUE_DEPTH,
     PREVIEW_RING_SLOTS, PreviewBackend, PreviewFrame, PreviewImage, PreviewRenderer,
