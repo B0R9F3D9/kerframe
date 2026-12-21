@@ -5,10 +5,10 @@
 //! `SetProperty` and `AddKeyframe`/`RemoveKeyframe`.
 use serde::{Deserialize, Serialize};
 
+use crate::animation::{Animated, Keyframe};
 use crate::error::CoreError;
-use crate::geometry::{Animated, Keyframe, Rgba, finite_in_range};
+use crate::geometry::{Mask, Rgba, finite_in_range};
 use crate::ids::{AssetId, EffectId};
-use crate::model::Mask;
 use crate::time::TimeUs;
 
 /// Parameters that can be changed on an existing effect.

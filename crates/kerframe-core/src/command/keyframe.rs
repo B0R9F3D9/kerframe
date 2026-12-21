@@ -3,10 +3,11 @@
 //!
 //! Keyframes are stored sorted by timestamp with unique times; removing the last keyframe
 //! collapses the property back to `Animated::Static` with the removed value.
-use super::{AnimatedProperty, locate_clip};
+use super::AnimatedProperty;
+use crate::animation::{Animated, Keyframe};
 use crate::effects::EffectParam;
 use crate::error::CoreError;
-use crate::geometry::{Animated, AnimatedValue, Keyframe, LayerParam, Vec2};
+use crate::geometry::{AnimatedValue, LayerParam, Vec2};
 use crate::ids::ClipId;
 use crate::model::{Clip, Project};
 use crate::time::TimeUs;
@@ -17,7 +18,7 @@ pub(super) fn apply_add_keyframe(
     property: &AnimatedProperty,
     keyframe: &Keyframe<AnimatedValue>,
 ) -> Result<(), CoreError> {
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let clip = project
         .track_mut(track_index)
         .and_then(|track| track.clip_mut(clip_index))
@@ -61,7 +62,7 @@ pub(super) fn apply_remove_keyframe(
     property: &AnimatedProperty,
     time_us: TimeUs,
 ) -> Result<(), CoreError> {
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let clip = project
         .track_mut(track_index)
         .and_then(|track| track.clip_mut(clip_index))

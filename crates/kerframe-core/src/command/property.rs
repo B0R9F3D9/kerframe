@@ -1,9 +1,9 @@
 //! Handler for `SetProperty`: validates and applies typed `PropertyChange` values to clips,
 //! tracks and project metadata using copy-on-write on touched `Track`/`Clip` `Arc`s.
-use super::{PropertyChange, locate_clip, locate_track};
+use super::{PropertyChange, locate_track};
+use crate::animation::Animated;
 use crate::effects::EffectKind;
 use crate::error::CoreError;
-use crate::geometry::Animated;
 use crate::model::{Clip, Project};
 
 pub(super) fn apply_set_property(
@@ -99,7 +99,7 @@ fn apply_clip_property(project: &mut Project, change: &PropertyChange) -> Result
         }
         _ => {}
     }
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let track = project
         .track_mut(track_index)
         .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
@@ -114,7 +114,7 @@ fn validate_audio_stream(
     clip_id: &crate::ids::ClipId,
     stream_index: Option<u32>,
 ) -> Result<(), CoreError> {
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let clip = project
         .timeline
         .tracks

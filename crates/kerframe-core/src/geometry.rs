@@ -1,24 +1,21 @@
-//! Normalized 2D geometry, transforms, crops, layer parameters, colors and keyframe
-//! interpolation (`Animated<T>`, `Keyframe<T>`, `Interpolation`, `Animatable`).
+//! Normalized 2D geometry, transforms, crops, layer parameters, colors, masks and finite-range
+//! validation helpers.
 //!
 //! Positions are normalized to the visible canvas `[-1; 1]` but are intentionally unclamped;
-//! anchors and crop fractions live in `[0; 1]`. Cubic Bezier easing permits `y1`/`y2` outside
-//! `[0; 1]` for overshoot/bounce curves while `x1`/`x2` stay within `[0; 1]`.
+//! anchors and crop fractions live in `[0; 1]`.
 //!
 //! ```
-//! use kerframe_core::{Animated, Interpolation, Keyframe};
-//!
-//! let spring = Interpolation::CubicBezier { x1: 0.1, y1: 1.5, x2: 0.2, y2: 1.0 };
-//! assert!(spring.apply(0.2375) > 1.0);
+//! use kerframe_core::{Animated, Interpolation, Keyframe, Vec2};
 //!
 //! let position = Animated::Keyframed(vec![
-//!     Keyframe::new(0, kerframe_core::Vec2::new(0.0, 0.0), Interpolation::Linear),
-//!     Keyframe::new(1_000_000, kerframe_core::Vec2::new(2.0, -3.0), Interpolation::Linear),
+//!     Keyframe::new(0, Vec2::new(0.0, 0.0), Interpolation::Linear),
+//!     Keyframe::new(1_000_000, Vec2::new(2.0, -3.0), Interpolation::Linear),
 //! ]);
-//! assert_eq!(position.sample(500_000), kerframe_core::Vec2::new(1.0, -1.5));
+//! assert_eq!(position.sample(500_000), Vec2::new(1.0, -1.5));
 //! ```
 use serde::{Deserialize, Serialize};
 
+use crate::animation::{Animatable, Animated, trim_animated_end_with, trim_animated_start_with};
 use crate::error::CoreError;
 use crate::time::TimeUs;
 
@@ -91,116 +88,6 @@ impl Default for Rgba {
     }
 }
 
-/// Easing applied between a keyframe and the next one.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Interpolation {
-    #[default]
-    Linear,
-    EaseIn,
-    EaseOut,
-    EaseInOut,
-    CubicBezier {
-        x1: f32,
-        y1: f32,
-        x2: f32,
-        y2: f32,
-    },
-}
-
-impl Interpolation {
-    pub fn validate(&self) -> Result<(), CoreError> {
-        match self {
-            Self::CubicBezier { x1, y1, x2, y2 } => {
-                let values = [*x1, *y1, *x2, *y2];
-                if values.iter().any(|value| !value.is_finite()) {
-                    return Err(CoreError::validation(
-                        "cubic bezier interpolation coordinates must be finite",
-                    ));
-                }
-                if !(0.0..=1.0).contains(x1) || !(0.0..=1.0).contains(x2) {
-                    return Err(CoreError::validation(
-                        "cubic bezier x1 and x2 must be within [0.0; 1.0]",
-                    ));
-                }
-                Ok(())
-            }
-            Self::Linear | Self::EaseIn | Self::EaseOut | Self::EaseInOut => Ok(()),
-        }
-    }
-
-    pub fn apply(&self, progress: f32) -> f32 {
-        let t = progress.clamp(0.0, 1.0);
-        match self {
-            Self::Linear => t,
-            Self::EaseIn => t * t,
-            Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
-            Self::EaseInOut => {
-                if t < 0.5 {
-                    2.0 * t * t
-                } else {
-                    1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
-                }
-            }
-            Self::CubicBezier { x1, y1, x2, y2 } => cubic_bezier(*x1, *y1, *x2, *y2, t),
-        }
-    }
-}
-
-fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, progress: f32) -> f32 {
-    let bezier = |t: f32, p1: f32, p2: f32| {
-        let u = 1.0 - t;
-        3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t
-    };
-    let derivative = |t: f32, p1: f32, p2: f32| {
-        let u = 1.0 - t;
-        3.0 * u * u * p1 + 6.0 * u * t * (p2 - p1) + 3.0 * t * t * (1.0 - p2)
-    };
-
-    let target = progress.clamp(0.0, 1.0);
-    let mut t = target;
-    for _ in 0..8 {
-        let error = bezier(t, x1, x2) - target;
-        if error.abs() < 1e-6 {
-            return bezier(t, y1, y2);
-        }
-        let slope = derivative(t, x1, x2);
-        if slope.abs() < 1e-6 {
-            break;
-        }
-        t = (t - error / slope).clamp(0.0, 1.0);
-    }
-
-    let mut low = 0.0_f32;
-    let mut high = 1.0_f32;
-    for _ in 0..32 {
-        t = (low + high) * 0.5;
-        let x = bezier(t, x1, x2);
-        if x < target {
-            low = t;
-        } else {
-            high = t;
-        }
-    }
-    bezier(t, y1, y2)
-}
-
-/// Values that can be interpolated between keyframes.
-pub trait Animatable: Copy {
-    fn lerp(from: Self, to: Self, t: f32) -> Self;
-    fn zero() -> Self;
-}
-
-impl Animatable for f32 {
-    fn lerp(from: Self, to: Self, t: f32) -> Self {
-        from + (to - from) * t
-    }
-
-    fn zero() -> Self {
-        0.0
-    }
-}
-
 impl Animatable for Vec2 {
     fn lerp(from: Self, to: Self, t: f32) -> Self {
         Self {
@@ -212,148 +99,6 @@ impl Animatable for Vec2 {
     fn zero() -> Self {
         Self::ZERO
     }
-}
-
-impl Animatable for [f32; 3] {
-    fn lerp(from: Self, to: Self, t: f32) -> Self {
-        [
-            f32::lerp(from[0], to[0], t),
-            f32::lerp(from[1], to[1], t),
-            f32::lerp(from[2], to[2], t),
-        ]
-    }
-
-    fn zero() -> Self {
-        [0.0; 3]
-    }
-}
-
-/// A single keyframe bound to clip-local time (`0 <= time_us <= clip.duration`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Keyframe<T> {
-    pub time_us: TimeUs,
-    pub value: T,
-    #[serde(default)]
-    pub interpolation: Interpolation,
-}
-
-impl<T> Keyframe<T> {
-    pub fn new(time_us: TimeUs, value: T, interpolation: Interpolation) -> Self {
-        Self {
-            time_us,
-            value,
-            interpolation,
-        }
-    }
-}
-
-impl<T: Animatable> Keyframe<T> {
-    /// Evaluates this segment at clip-local time using its outgoing interpolation.
-    /// The caller supplies the next keyframe; valid segments have increasing times.
-    pub fn sample_to(&self, next: &Self, time_us: TimeUs) -> T {
-        if time_us <= self.time_us {
-            return self.value;
-        }
-        if time_us >= next.time_us {
-            return next.value;
-        }
-        let span = (next.time_us - self.time_us) as f64;
-        let progress = ((time_us - self.time_us) as f64 / span) as f32;
-        T::lerp(self.value, next.value, self.interpolation.apply(progress))
-    }
-}
-
-/// Either a constant value or a sorted list of keyframes.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "mode", content = "value", rename_all = "snake_case")]
-pub enum Animated<T> {
-    Static(T),
-    Keyframed(Vec<Keyframe<T>>),
-}
-
-impl<T> Animated<T> {
-    pub fn static_value(value: T) -> Self {
-        Self::Static(value)
-    }
-
-    pub fn is_keyframed(&self) -> bool {
-        matches!(self, Self::Keyframed(_))
-    }
-
-    pub fn validate_with(
-        &self,
-        duration_us: TimeUs,
-        mut validate_value: impl FnMut(&T) -> Result<(), CoreError>,
-    ) -> Result<(), CoreError> {
-        match self {
-            Self::Static(value) => validate_value(value),
-            Self::Keyframed(keyframes) => {
-                if keyframes.is_empty() {
-                    return Err(CoreError::validation(
-                        "keyframed property must contain at least one keyframe",
-                    ));
-                }
-                let mut previous_time: Option<TimeUs> = None;
-                for keyframe in keyframes {
-                    if keyframe.time_us < 0 || keyframe.time_us > duration_us {
-                        return Err(CoreError::validation(format!(
-                            "keyframe at {} us is outside clip range [0; {duration_us}]",
-                            keyframe.time_us
-                        )));
-                    }
-                    if let Some(previous) = previous_time
-                        && keyframe.time_us <= previous
-                    {
-                        return Err(CoreError::validation(
-                            "keyframes must be strictly ordered with unique timestamps",
-                        ));
-                    }
-                    keyframe.interpolation.validate()?;
-                    validate_value(&keyframe.value)?;
-                    previous_time = Some(keyframe.time_us);
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-impl<T: Animatable> Animated<T> {
-    /// Samples the property at clip-local time. Values clamp outside the first/last keyframe.
-    pub fn sample(&self, local_time_us: TimeUs) -> T {
-        match self {
-            Self::Static(value) => *value,
-            Self::Keyframed(keyframes) => sample_keyframes(keyframes, local_time_us),
-        }
-    }
-}
-
-/// Samples a sorted keyframe slice; empty slices (invalid states) yield zero.
-pub fn sample_keyframes<T: Animatable>(keyframes: &[Keyframe<T>], local_time_us: TimeUs) -> T {
-    let Some(first) = keyframes.first() else {
-        return T::zero();
-    };
-    if local_time_us <= first.time_us {
-        return first.value;
-    }
-    let Some(last) = keyframes.last() else {
-        return T::zero();
-    };
-    if local_time_us >= last.time_us {
-        return last.value;
-    }
-    for pair in keyframes.windows(2) {
-        let Some(left) = pair.first() else {
-            continue;
-        };
-        let Some(right) = pair.get(1) else {
-            continue;
-        };
-        if local_time_us >= left.time_us && local_time_us < right.time_us {
-            return left.sample_to(right, local_time_us);
-        }
-    }
-    last.value
 }
 
 /// Typed animated value used by the generic `AddKeyframe` command.
@@ -481,7 +226,6 @@ impl LayerParams {
     /// the `[0; 0.5]` clamp for corner radius / border width.
     #[must_use]
     pub fn trimmed_end(&self, new_duration_us: TimeUs) -> Self {
-        use crate::animation::trim_animated_end_with;
         Self {
             corner_radius: trim_animated_end_with(&self.corner_radius, new_duration_us, |value| {
                 value.clamp(0.0, 0.5)
@@ -588,7 +332,6 @@ impl Transform {
     /// rules and clamps (`scale >= 0`, `opacity in [0; 1]`).
     #[must_use]
     pub fn trimmed_end(&self, new_duration_us: TimeUs) -> Self {
-        use crate::animation::trim_animated_end_with;
         Self {
             position: trim_animated_end_with(&self.position, new_duration_us, |value| value),
             scale: trim_animated_end_with(&self.scale, new_duration_us, |value| value.max(0.0)),
@@ -650,5 +393,134 @@ pub(crate) fn finite_in_range(value: f32, min: f32, max: f32, name: &str) -> Res
         Err(CoreError::validation(format!(
             "{name} must be finite and within [{min}; {max}]"
         )))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskKind {
+    #[default]
+    Rect,
+    Ellipse,
+}
+
+fn default_mask_size() -> Animated<Vec2> {
+    Animated::Static(Vec2::new(1.0, 1.0))
+}
+
+fn default_mask_center() -> Animated<Vec2> {
+    Animated::Static(Vec2::ZERO)
+}
+
+fn default_mask_rotation() -> Animated<f32> {
+    Animated::Static(0.0)
+}
+
+fn default_mask_feather() -> Animated<f32> {
+    Animated::Static(0.0)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mask {
+    #[serde(default)]
+    pub kind: MaskKind,
+    #[serde(default = "default_mask_center")]
+    pub center: Animated<Vec2>,
+    #[serde(default = "default_mask_size")]
+    pub size: Animated<Vec2>,
+    #[serde(default = "default_mask_rotation")]
+    pub rotation_deg: Animated<f32>,
+    #[serde(default = "default_mask_feather")]
+    pub feather: Animated<f32>,
+    #[serde(default)]
+    pub invert: bool,
+}
+
+impl Default for Mask {
+    fn default() -> Self {
+        Self {
+            kind: MaskKind::Rect,
+            center: Animated::Static(Vec2::ZERO),
+            size: default_mask_size(),
+            rotation_deg: Animated::Static(0.0),
+            feather: Animated::Static(0.0),
+            invert: false,
+        }
+    }
+}
+
+impl Mask {
+    pub fn validate(&self, duration_us: TimeUs) -> Result<(), CoreError> {
+        self.center.validate_with(duration_us, |value| {
+            if value.is_finite() {
+                Ok(())
+            } else {
+                Err(CoreError::validation("mask center must be finite"))
+            }
+        })?;
+        self.size.validate_with(duration_us, |value| {
+            if value.x.is_finite()
+                && value.y.is_finite()
+                && value.x > 0.0
+                && value.x <= 1.0
+                && value.y > 0.0
+                && value.y <= 1.0
+            {
+                Ok(())
+            } else {
+                Err(CoreError::validation(
+                    "mask size must be within (0.0; 1.0] on both axes",
+                ))
+            }
+        })?;
+        self.rotation_deg.validate_with(duration_us, |value| {
+            if value.is_finite() {
+                Ok(())
+            } else {
+                Err(CoreError::validation("mask rotation_deg must be finite"))
+            }
+        })?;
+        self.feather.validate_with(duration_us, |value| {
+            finite_in_range(*value, 0.0, 1.0, "mask feather")
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn trim_animations_start(&mut self, delta_us: TimeUs) {
+        fn clamp_size(value: Vec2) -> Vec2 {
+            let clamp_axis = |axis: f32| {
+                if axis.is_finite() && axis > 0.0 {
+                    axis.min(1.0)
+                } else {
+                    f32::EPSILON
+                }
+            };
+            Vec2::new(clamp_axis(value.x), clamp_axis(value.y))
+        }
+        self.center = trim_animated_start_with(&self.center, delta_us, |value| value);
+        self.size = trim_animated_start_with(&self.size, delta_us, clamp_size);
+        self.rotation_deg = trim_animated_start_with(&self.rotation_deg, delta_us, |value| value);
+        self.feather =
+            trim_animated_start_with(&self.feather, delta_us, |value| value.clamp(0.0, 1.0));
+    }
+
+    pub(crate) fn trim_animations_end(&mut self, new_duration_us: TimeUs) {
+        fn clamp_size(value: Vec2) -> Vec2 {
+            let clamp_axis = |axis: f32| {
+                if axis.is_finite() && axis > 0.0 {
+                    axis.min(1.0)
+                } else {
+                    f32::EPSILON
+                }
+            };
+            Vec2::new(clamp_axis(value.x), clamp_axis(value.y))
+        }
+        self.center = trim_animated_end_with(&self.center, new_duration_us, |value| value);
+        self.size = trim_animated_end_with(&self.size, new_duration_us, clamp_size);
+        self.rotation_deg =
+            trim_animated_end_with(&self.rotation_deg, new_duration_us, |value| value);
+        self.feather = trim_animated_end_with(&self.feather, new_duration_us, |value| {
+            value.clamp(0.0, 1.0)
+        });
     }
 }

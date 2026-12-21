@@ -8,16 +8,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::{
-    RetiredIds, TrimEdge, ensure_clip_id_unique, ensure_effect_id_unique, locate_clip,
-    locate_effect, writable_track,
+    RetiredIds, TrimEdge, ensure_clip_id_unique, ensure_effect_id_unique, locate_effect,
+    writable_track,
 };
-use crate::animation::trim_animated_start_with;
 use crate::effects::Effect;
 use crate::error::CoreError;
 use crate::ids::{AssetId, ClipId, CompoundId, EffectId, TrackId};
+use crate::model::trim::{
+    rebuild_text_from_words, split_speed_curve, split_words_left, split_words_right,
+    trim_clip_animations_end, trim_clip_animations_start,
+};
 use crate::model::{
-    Asset, AudioCrossfade, Clip, ClipContent, Mask, Project, SpeedCurve, SpeedPoint, TextClipData,
-    TimeRemap, Timeline, Track, TrackKind, WordTiming,
+    Asset, AudioCrossfade, Clip, ClipContent, Project, TimeRemap, Timeline, Track, TrackKind,
 };
 use crate::time::{TimeUs, scale_time_us};
 
@@ -36,7 +38,7 @@ pub(super) fn apply_add_clip(
 }
 
 pub(super) fn apply_remove_clip(project: &mut Project, clip_id: &ClipId) -> Result<(), CoreError> {
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let (track_index, clip_index) = project.locate_clip(clip_id)?;
     {
         let track = project
             .track_mut(track_index)
@@ -251,140 +253,6 @@ fn insert_clip_sorted(track: &mut Track, clip: Arc<Clip>) {
     track.clips.insert(position, clip);
 }
 
-fn clip_is_time_dependent(project: &Project, clip: &Clip) -> bool {
-    if matches!(clip.time_remap, TimeRemap::FreezeFrame { .. }) {
-        return false;
-    }
-    match &clip.content {
-        ClipContent::Media { asset_id } => project
-            .assets
-            .get(asset_id)
-            .is_some_and(|asset| !asset.kind.is_static()),
-        ClipContent::Compound { .. } => true,
-        ClipContent::Text(_) | ClipContent::Adjustment => false,
-    }
-}
-
-fn trim_mask_animations_start(mask: &mut Mask, delta_us: TimeUs) {
-    mask.trim_animations_start(delta_us);
-}
-
-fn trim_mask_animations_end(mask: &mut Mask, new_duration_us: TimeUs) {
-    mask.trim_animations_end(new_duration_us);
-}
-
-fn trim_effect_animations_start(effect: &mut Effect, delta_us: TimeUs) {
-    effect.kind.map_f32_params(&mut |animated| {
-        *animated = trim_animated_start_with(animated, delta_us, |value| value);
-    });
-    effect.kind.map_color_params(&mut |animated| {
-        *animated = trim_animated_start_with(animated, delta_us, |value| value);
-    });
-    effect.kind.clamp_animated_params();
-    if let Some(mask) = &mut effect.mask {
-        trim_mask_animations_start(mask, delta_us);
-    }
-}
-
-fn trim_effect_animations_end(effect: &mut Effect, new_duration_us: TimeUs) {
-    *effect = effect.trimmed_to_duration(new_duration_us);
-}
-
-fn trim_clip_animations_start(clip: &mut Clip, delta_us: TimeUs) {
-    clip.transform.position =
-        trim_animated_start_with(&clip.transform.position, delta_us, |value| value);
-    clip.transform.scale =
-        trim_animated_start_with(&clip.transform.scale, delta_us, |value| value.max(0.0));
-    clip.transform.rotation =
-        trim_animated_start_with(&clip.transform.rotation, delta_us, |value| value);
-    clip.transform.opacity = trim_animated_start_with(&clip.transform.opacity, delta_us, |value| {
-        value.clamp(0.0, 1.0)
-    });
-    clip.layer_params.corner_radius =
-        trim_animated_start_with(&clip.layer_params.corner_radius, delta_us, |value| {
-            value.clamp(0.0, 0.5)
-        });
-    clip.layer_params.border_width =
-        trim_animated_start_with(&clip.layer_params.border_width, delta_us, |value| {
-            value.clamp(0.0, 0.5)
-        });
-    clip.audio.volume =
-        trim_animated_start_with(&clip.audio.volume, delta_us, |value| value.clamp(0.0, 16.0));
-    if let Some(mask) = &mut clip.mask {
-        trim_mask_animations_start(mask, delta_us);
-    }
-    for effect in &mut clip.effects {
-        trim_effect_animations_start(effect, delta_us);
-    }
-}
-
-fn trim_clip_animations_end(clip: &mut Clip, new_duration_us: TimeUs) {
-    clip.transform = clip.transform.trimmed_end(new_duration_us);
-    clip.layer_params = clip.layer_params.trimmed_end(new_duration_us);
-    clip.audio = clip.audio.trimmed_end(new_duration_us);
-    if let Some(mask) = &mut clip.mask {
-        trim_mask_animations_end(mask, new_duration_us);
-    }
-    for effect in &mut clip.effects {
-        trim_effect_animations_end(effect, new_duration_us);
-    }
-}
-
-fn rebuild_text_from_words(text: &mut TextClipData, had_words: bool) {
-    if !had_words {
-        return;
-    }
-    text.text = text
-        .words
-        .iter()
-        .map(|word| word.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-}
-
-fn split_words_left(words: &[WordTiming], cut: TimeUs) -> Vec<WordTiming> {
-    words
-        .iter()
-        .filter_map(|word| {
-            if word.start_us >= cut {
-                return None;
-            }
-            let end_us = word.end_us.min(cut);
-            (end_us > word.start_us).then(|| WordTiming {
-                text: word.text.clone(),
-                start_us: word.start_us,
-                end_us,
-            })
-        })
-        .collect()
-}
-
-fn split_words_right(words: &[WordTiming], cut: TimeUs) -> Result<Vec<WordTiming>, CoreError> {
-    let mut result = Vec::new();
-    for word in words {
-        if word.end_us <= cut {
-            continue;
-        }
-        let start_us = word
-            .start_us
-            .max(cut)
-            .checked_sub(cut)
-            .ok_or_else(|| CoreError::validation("word timing overflows"))?;
-        let end_us = word
-            .end_us
-            .checked_sub(cut)
-            .ok_or_else(|| CoreError::validation("word timing overflows"))?;
-        if end_us > start_us {
-            result.push(WordTiming {
-                text: word.text.clone(),
-                start_us,
-                end_us,
-            });
-        }
-    }
-    Ok(result)
-}
-
 fn generate_right_clip_id(
     project: &Project,
     original: &Clip,
@@ -463,7 +331,7 @@ fn split_clip(
     at_us: TimeUs,
     retired: &RetiredIds,
 ) -> Result<ClipId, CoreError> {
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let track = project
         .timeline
         .tracks
@@ -486,7 +354,7 @@ fn split_clip(
         )));
     }
     let right_id = generate_right_clip_id(project, &original, at_us, retired);
-    let time_dependent = clip_is_time_dependent(project, &original);
+    let time_dependent = project.clip_is_time_dependent(&original);
     let right_duration = original
         .duration
         .checked_sub(cut)
@@ -590,227 +458,13 @@ fn split_clip(
     Ok(right_id)
 }
 
-pub(super) fn trim_clip_preview(
-    project: &Project,
-    original: &Clip,
-    edge: TrimEdge,
-    new_boundary: TimeUs,
-) -> Result<Clip, CoreError> {
-    let time_dependent = clip_is_time_dependent(project, original);
-    let mut trimmed = original.clone();
-    match edge {
-        TrimEdge::Start => {
-            let delta = new_boundary
-                .checked_sub(original.timeline_start)
-                .ok_or_else(|| CoreError::validation("trim range overflows"))?;
-            let new_duration = original
-                .duration
-                .checked_sub(delta)
-                .ok_or_else(|| CoreError::validation("trim duration overflows"))?;
-            if new_boundary < 0 {
-                return Err(CoreError::validation(
-                    "trimmed timeline_start must be non-negative",
-                ));
-            }
-            if new_duration <= 0 {
-                return Err(CoreError::validation(
-                    "trimmed clip duration must be positive",
-                ));
-            }
-            trimmed.timeline_start = new_boundary;
-            trimmed.duration = new_duration;
-            match &original.time_remap {
-                TimeRemap::FreezeFrame { .. } => {}
-                TimeRemap::Constant { speed, reverse } => {
-                    if time_dependent {
-                        if *reverse {
-                            trimmed.source_in = original.source_in;
-                        } else {
-                            let consumed = scale_time_us(delta, *speed).ok_or_else(|| {
-                                CoreError::validation("trim source range overflows")
-                            })?;
-                            let shifted =
-                                original.source_in.checked_add(consumed).ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?;
-                            if shifted < 0 {
-                                return Err(CoreError::validation(
-                                    "trim would move source_in below zero",
-                                ));
-                            }
-                            trimmed.source_in = shifted;
-                        }
-                    } else {
-                        trimmed.source_in = 0;
-                    }
-                }
-                TimeRemap::SpeedCurve { curve, reverse } => {
-                    let consumed = curve
-                        .integral_us(delta)
-                        .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
-                    trimmed.time_remap = TimeRemap::SpeedCurve {
-                        curve: rebase_speed_curve(curve, delta),
-                        reverse: *reverse,
-                    };
-                    if time_dependent {
-                        if *reverse {
-                            trimmed.source_in = original.source_in;
-                        } else {
-                            let shifted =
-                                original.source_in.checked_add(consumed).ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?;
-                            if shifted < 0 {
-                                return Err(CoreError::validation(
-                                    "trim would move source_in below zero",
-                                ));
-                            }
-                            trimmed.source_in = shifted;
-                        }
-                    } else {
-                        trimmed.source_in = 0;
-                    }
-                }
-            }
-            trim_clip_animations_start(&mut trimmed, delta);
-            if let Some(text) = trimmed.text_mut() {
-                let had_words = !text.words.is_empty();
-                text.words = split_words_right(&text.words, delta)?;
-                rebuild_text_from_words(text, had_words);
-            }
-        }
-        TrimEdge::End => {
-            let new_duration = new_boundary
-                .checked_sub(original.timeline_start)
-                .ok_or_else(|| CoreError::validation("trim range overflows"))?;
-            if new_duration <= 0 {
-                return Err(CoreError::validation(
-                    "trimmed clip duration must be positive",
-                ));
-            }
-            let mut final_duration = new_duration;
-            match &original.time_remap {
-                TimeRemap::FreezeFrame { .. } => {}
-                TimeRemap::Constant { speed, reverse } => {
-                    if !time_dependent {
-                        trimmed.source_in = 0;
-                    } else if *reverse {
-                        let original_total = scale_time_us(original.duration, *speed)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
-                        let old_source_end = original
-                            .source_in
-                            .checked_add(original_total)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
-                        let wanted_total = scale_time_us(new_duration, *speed)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
-                        if wanted_total > old_source_end {
-                            let max_duration = if *speed > 0.0 {
-                                ((old_source_end as f64) / *speed).floor() as TimeUs
-                            } else {
-                                0
-                            };
-                            final_duration = new_duration.min(max_duration);
-                            if final_duration <= 0 {
-                                return Err(CoreError::validation(
-                                    "trimmed clip duration must be positive",
-                                ));
-                            }
-                        }
-                        let total = scale_time_us(final_duration, *speed)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
-                        trimmed.source_in = old_source_end
-                            .checked_sub(total)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?
-                            .max(0);
-                    }
-                }
-                TimeRemap::SpeedCurve { curve, reverse } => {
-                    if !time_dependent {
-                        trimmed.source_in = 0;
-                        trimmed.time_remap = TimeRemap::SpeedCurve {
-                            curve: truncate_speed_curve(curve, new_duration),
-                            reverse: *reverse,
-                        };
-                    } else if *reverse {
-                        let original_total = curve
-                            .integral_us(original.duration)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
-                        let old_source_end = original
-                            .source_in
-                            .checked_add(original_total)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
-                        let wanted_total = curve
-                            .integral_us(new_duration)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
-                        if wanted_total > old_source_end {
-                            let max_duration =
-                                curve.inverse_integral_us(old_source_end).ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?;
-                            final_duration = new_duration.min(max_duration);
-                            if final_duration <= 0 {
-                                return Err(CoreError::validation(
-                                    "trimmed clip duration must be positive",
-                                ));
-                            }
-                        }
-                        let total = curve
-                            .integral_us(final_duration)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
-                        trimmed.source_in = old_source_end
-                            .checked_sub(total)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?
-                            .max(0);
-                        trimmed.time_remap = TimeRemap::SpeedCurve {
-                            curve: truncate_speed_curve(curve, final_duration),
-                            reverse: *reverse,
-                        };
-                    } else {
-                        if let Some(available) = project_media_source_duration(project, original)
-                            && let Some(max_source) = available.checked_sub(original.source_in)
-                        {
-                            let wanted = curve.integral_us(new_duration).ok_or_else(|| {
-                                CoreError::validation("trim source range overflows")
-                            })?;
-                            if wanted > max_source {
-                                let max_duration =
-                                    curve.inverse_integral_us(max_source).ok_or_else(|| {
-                                        CoreError::validation("trim source range overflows")
-                                    })?;
-                                final_duration = new_duration.min(max_duration);
-                                if final_duration <= 0 {
-                                    return Err(CoreError::validation(
-                                        "trimmed clip duration must be positive",
-                                    ));
-                                }
-                            }
-                        }
-                        trimmed.time_remap = TimeRemap::SpeedCurve {
-                            curve: truncate_speed_curve(curve, final_duration),
-                            reverse: *reverse,
-                        };
-                    }
-                }
-            }
-            trimmed.duration = final_duration;
-            trim_clip_animations_end(&mut trimmed, final_duration);
-            if let Some(text) = trimmed.text_mut() {
-                let had_words = !text.words.is_empty();
-                text.words = split_words_left(&text.words, final_duration);
-                rebuild_text_from_words(text, had_words);
-            }
-        }
-    }
-    Ok(trimmed)
-}
-
 pub(super) fn apply_trim_clip(
     project: &mut Project,
     clip_id: &ClipId,
     edge: TrimEdge,
     new_boundary: TimeUs,
 ) -> Result<(), CoreError> {
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let original = project
         .timeline
         .tracks
@@ -818,7 +472,7 @@ pub(super) fn apply_trim_clip(
         .and_then(|track| track.clips.get(clip_index))
         .cloned()
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
-    let trimmed = trim_clip_preview(project, &original, edge, new_boundary)?;
+    let trimmed = project.trim_clip_preview(&original, edge, new_boundary)?;
     let track = project
         .track_mut(track_index)
         .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
@@ -829,87 +483,6 @@ pub(super) fn apply_trim_clip(
     insert_clip_sorted(track, Arc::new(trimmed));
     repair_track_crossfades(project, track_index);
     project.repair_track_transitions(track_index);
-    Ok(())
-}
-
-pub(super) fn preview_trim(
-    project: &Project,
-    clip_id: &ClipId,
-    edge: TrimEdge,
-    new_boundary: TimeUs,
-) -> Result<Arc<Clip>, CoreError> {
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
-    let track = project
-        .timeline
-        .tracks
-        .get(track_index)
-        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-    let original = track
-        .clips
-        .get(clip_index)
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
-    let trimmed = trim_clip_preview(project, original, edge, new_boundary)?;
-    let new_start = trimmed.timeline_start;
-    let new_end = trimmed
-        .timeline_start
-        .checked_add(trimmed.duration)
-        .ok_or_else(|| CoreError::validation("trimmed clip timeline range overflows"))?;
-    if new_start < 0 || trimmed.duration <= 0 {
-        return Err(CoreError::validation("invalid trimmed clip bounds"));
-    }
-    if clip_index > 0 && track.clips[clip_index - 1].timeline_end() > new_start {
-        return Err(CoreError::validation("trim overlaps previous clip"));
-    }
-    if let Some(next) = track.clips.get(clip_index + 1)
-        && next.timeline_start < new_end
-    {
-        return Err(CoreError::validation("trim overlaps next clip"));
-    }
-    validate_preview_source_bounds(project, &trimmed)?;
-    Ok(Arc::new(trimmed))
-}
-
-fn validate_preview_source_bounds(project: &Project, clip: &Clip) -> Result<(), CoreError> {
-    match &clip.content {
-        ClipContent::Media { asset_id } => {
-            let asset = project
-                .assets
-                .get(asset_id)
-                .ok_or_else(|| CoreError::UnknownAsset(asset_id.clone()))?;
-            if asset.kind.is_static() {
-                if clip.source_in != 0 {
-                    return Err(CoreError::validation(
-                        "static clip must keep source_in at 0",
-                    ));
-                }
-                return Ok(());
-            }
-            if clip.source_in < 0 {
-                return Err(CoreError::validation("clip has negative source_in"));
-            }
-            let source_end = clip
-                .source_end()
-                .ok_or_else(|| CoreError::validation("clip source range overflows"))?;
-            if source_end > asset.metadata.duration_us {
-                return Err(CoreError::validation(
-                    "clip source range exceeds asset duration",
-                ));
-            }
-        }
-        ClipContent::Compound { .. } => {
-            let source_end = clip
-                .source_end()
-                .ok_or_else(|| CoreError::validation("clip source range overflows"))?;
-            let limit = project_media_source_duration(project, clip)
-                .ok_or_else(|| CoreError::validation("unknown compound clip"))?;
-            if source_end > limit {
-                return Err(CoreError::validation(
-                    "clip source range exceeds compound duration",
-                ));
-            }
-        }
-        ClipContent::Text(_) | ClipContent::Adjustment => {}
-    }
     Ok(())
 }
 
@@ -924,7 +497,7 @@ fn apply_move_clip_inner(
             "clip timeline_start must be non-negative",
         ));
     }
-    let (source_track_index, clip_index) = locate_clip(project, clip_id)?;
+    let (source_track_index, clip_index) = project.locate_clip(clip_id)?;
     let target_track_index = writable_track(project, target_track_id)?;
     let source_track = project
         .track_mut(source_track_index)
@@ -1054,7 +627,7 @@ pub(super) fn apply_add_effect(
     index: Option<usize>,
 ) -> Result<(), CoreError> {
     ensure_effect_id_unique(project, &effect.id)?;
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let clip = project
         .timeline
         .tracks
@@ -1317,113 +890,6 @@ pub(super) fn apply_import_subtitles(
         insert_clip_sorted(track, Arc::new(clip.clone()));
     }
     Ok(())
-}
-
-fn split_speed_curve(curve: &SpeedCurve, cut: TimeUs) -> (SpeedCurve, SpeedCurve) {
-    let cut = cut.max(0);
-    let value = curve.speed_at(cut);
-    let mut left: Vec<SpeedPoint> = curve
-        .points
-        .iter()
-        .filter(|point| point.time_us < cut)
-        .copied()
-        .collect();
-    left.push(SpeedPoint {
-        time_us: cut,
-        speed: value,
-    });
-    let mut right = vec![SpeedPoint {
-        time_us: 0,
-        speed: value,
-    }];
-    right.extend(
-        curve
-            .points
-            .iter()
-            .filter(|point| point.time_us > cut)
-            .map(|point| SpeedPoint {
-                time_us: point.time_us - cut,
-                speed: point.speed,
-            }),
-    );
-    (SpeedCurve { points: left }, SpeedCurve { points: right })
-}
-
-fn rebase_speed_curve(curve: &SpeedCurve, delta: TimeUs) -> SpeedCurve {
-    if delta == 0 {
-        return curve.clone();
-    }
-    let value = curve.speed_at(delta);
-    let mut points = vec![SpeedPoint {
-        time_us: 0,
-        speed: value,
-    }];
-    if delta > 0 {
-        points.extend(
-            curve
-                .points
-                .iter()
-                .filter(|point| point.time_us > delta)
-                .map(|point| SpeedPoint {
-                    time_us: point.time_us - delta,
-                    speed: point.speed,
-                }),
-        );
-    } else {
-        points.extend(curve.points.iter().map(|point| SpeedPoint {
-            time_us: point.time_us.saturating_sub(delta),
-            speed: point.speed,
-        }));
-    }
-    SpeedCurve { points }
-}
-
-fn truncate_speed_curve(curve: &SpeedCurve, duration_us: TimeUs) -> SpeedCurve {
-    let has_after = curve.points.iter().any(|point| point.time_us > duration_us);
-    let has_exact = curve
-        .points
-        .iter()
-        .any(|point| point.time_us == duration_us);
-    let mut points: Vec<SpeedPoint> = curve
-        .points
-        .iter()
-        .filter(|point| point.time_us <= duration_us)
-        .copied()
-        .collect();
-    if has_after && !has_exact {
-        points.push(SpeedPoint {
-            time_us: duration_us,
-            speed: curve.speed_at(duration_us),
-        });
-    }
-    if points.is_empty() {
-        points.push(SpeedPoint {
-            time_us: 0,
-            speed: curve.speed_at(0),
-        });
-    }
-    SpeedCurve { points }
-}
-
-fn project_media_source_duration(project: &Project, clip: &Clip) -> Option<TimeUs> {
-    match &clip.content {
-        ClipContent::Media { asset_id } => project
-            .assets
-            .get(asset_id)
-            .map(|asset| asset.metadata.duration_us),
-        ClipContent::Compound { compound_id } => {
-            project.compounds.get(compound_id).map(|timeline| {
-                timeline
-                    .tracks
-                    .iter()
-                    .flat_map(|track| track.clips.iter())
-                    .map(|clip| clip.timeline_end())
-                    .max()
-                    .unwrap_or(0)
-            })
-        }
-        ClipContent::Text(_) | ClipContent::Adjustment => None,
-    }
 }
 
 pub(super) fn duplicate(

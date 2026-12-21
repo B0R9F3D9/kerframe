@@ -12,6 +12,7 @@ use crate::effects::{Effect, EffectParam};
 use crate::error::CoreError;
 use crate::geometry::{BlendMode, Crop, LayerParam, Rgba, Vec2};
 use crate::ids::{AssetId, ClipId, EffectId, MediaBinId, TrackId};
+pub use crate::model::TrimEdge;
 use crate::model::{
     Asset, AssetMetadata, AudioChannelMode, AudioCrossfade, CanvasSettings, Clip, ProjectMetadata,
     TextClipData, TimeRemap,
@@ -50,14 +51,6 @@ impl Transaction {
             commands,
         }
     }
-}
-
-/// Which edge of a clip `TrimClip` changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrimEdge {
-    Start,
-    End,
 }
 
 /// Typed identifier of an animatable clip property.
@@ -384,7 +377,7 @@ pub enum EditCommand {
     AddKeyframe {
         clip_id: ClipId,
         property: AnimatedProperty,
-        keyframe: crate::geometry::Keyframe<crate::geometry::AnimatedValue>,
+        keyframe: crate::animation::Keyframe<crate::geometry::AnimatedValue>,
     },
     RemoveKeyframe {
         clip_id: ClipId,
@@ -602,30 +595,12 @@ fn writable_track(project: &crate::model::Project, id: &TrackId) -> Result<usize
     Ok(i)
 }
 
-pub(super) fn locate_clip(
-    project: &crate::model::Project,
-    clip_id: &ClipId,
-) -> Result<(usize, usize), CoreError> {
-    for (track_index, track) in project.timeline.tracks.iter().enumerate() {
-        if let Some(clip_index) = track.clips.iter().position(|clip| &clip.id == clip_id) {
-            if track.locked {
-                return Err(CoreError::validation(format!(
-                    "track {} is locked",
-                    track.id
-                )));
-            }
-            return Ok((track_index, clip_index));
-        }
-    }
-    Err(CoreError::UnknownClip(clip_id.clone()))
-}
-
 pub(super) fn locate_effect(
     project: &crate::model::Project,
     clip_id: &ClipId,
     effect_id: &EffectId,
 ) -> Result<(usize, usize, usize), CoreError> {
-    let (track_index, clip_index) = locate_clip(project, clip_id)?;
+    let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let clip = project
         .timeline
         .tracks
@@ -667,91 +642,4 @@ pub(super) fn ensure_effect_id_unique(
         });
     }
     Ok(())
-}
-
-impl crate::Project {
-    pub fn preview_trim(
-        &self,
-        id: &ClipId,
-        edge: TrimEdge,
-        boundary: TimeUs,
-    ) -> Result<std::sync::Arc<Clip>, CoreError> {
-        clip::preview_trim(self, id, edge, boundary)
-    }
-
-    /// Clamps `desired` to the nearest boundary that produces a valid local trim preview.
-    pub fn clamp_trim_boundary(
-        &self,
-        id: &ClipId,
-        edge: TrimEdge,
-        desired: TimeUs,
-    ) -> Result<(TimeUs, std::sync::Arc<Clip>), CoreError> {
-        let (track_index, clip_index) = locate_clip(self, id)?;
-        let track = &self.timeline.tracks[track_index];
-        let clip = track
-            .clips
-            .get(clip_index)
-            .ok_or_else(|| CoreError::UnknownClip(id.clone()))?;
-        let original_boundary = match edge {
-            TrimEdge::Start => clip.timeline_start,
-            TrimEdge::End => clip.timeline_end(),
-        };
-        let clamped = match edge {
-            TrimEdge::Start => {
-                let min = if clip_index > 0 {
-                    track.clips[clip_index - 1].timeline_end()
-                } else {
-                    0
-                };
-                let max = clip.timeline_end().saturating_sub(1).max(min);
-                desired.clamp(min, max)
-            }
-            TrimEdge::End => {
-                let min = clip.timeline_start.saturating_add(1);
-                let max = track
-                    .clips
-                    .get(clip_index + 1)
-                    .map_or(TimeUs::MAX, |next| next.timeline_start)
-                    .max(min);
-                desired.clamp(min, max)
-            }
-        };
-        if clamped == original_boundary {
-            return Ok((clamped, std::sync::Arc::clone(clip)));
-        }
-        if let Ok(trimmed) = self.preview_trim(id, edge, clamped) {
-            return Ok((clamped, trimmed));
-        }
-        let (mut lo, mut hi) = if clamped < original_boundary {
-            (clamped, original_boundary)
-        } else {
-            (original_boundary, clamped)
-        };
-        if clamped < original_boundary {
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if self.preview_trim(id, edge, mid).is_ok() {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-        } else {
-            while lo < hi {
-                let span = hi - lo;
-                let mid = lo + span / 2 + span % 2;
-                if self.preview_trim(id, edge, mid).is_ok() {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-        }
-        let trimmed = if lo == original_boundary {
-            std::sync::Arc::clone(clip)
-        } else {
-            self.preview_trim(id, edge, lo)?
-        };
-        Ok((lo, trimmed))
-    }
 }

@@ -275,11 +275,12 @@ enum MergeOperation {
 #[derive(Debug)]
 struct MergeSeries {
     key: MergeKey,
-    last_at: Instant,
+    last_at: Duration,
 }
 
 #[derive(Debug)]
 pub struct ProjectEngine {
+    epoch: Instant,
     project: Project,
     revision: u64,
     undo_stack: VecDeque<HistoryRecord>,
@@ -307,6 +308,7 @@ impl ProjectEngine {
         let snapshot = Arc::new(ProjectSnapshot::new(0, project.clone()));
         recovery_snapshot.store(Some(Arc::clone(&snapshot)));
         Ok(Self {
+            epoch: Instant::now(),
             project,
             revision: 0,
             undo_stack: VecDeque::new(),
@@ -416,16 +418,17 @@ impl ProjectEngine {
 
     /// Atomically validates and applies a transaction using the engine monotonic clock.
     pub fn apply(&mut self, transaction: Transaction) -> Result<ApplyOutcome, CoreError> {
-        self.apply_at(transaction, Instant::now())
+        let elapsed = self.epoch.elapsed();
+        self.apply_at_elapsed(transaction, elapsed)
     }
 
     /// Deterministic clock seam for the coalescing window (`CORE_SCHEMA.md` 4.2-4.3).
-    /// Production callers use [`Self::apply`]; tests can supply monotonic timestamps without
+    /// Production callers use [`Self::apply`]; tests can supply elapsed monotonic time without
     /// sleeping.
-    pub fn apply_at(
+    pub fn apply_at_elapsed(
         &mut self,
         transaction: Transaction,
-        now: Instant,
+        elapsed: Duration,
     ) -> Result<ApplyOutcome, CoreError> {
         validate_transaction(&transaction)?;
         let working = execute_commands(&self.project, &transaction.commands, &self.retired)?;
@@ -437,7 +440,7 @@ impl ProjectEngine {
             && key.operation == MergeOperation::AudioFadeNoop
         {
             let inherited = self.merge_series.as_ref().and_then(|series| {
-                (now.saturating_duration_since(series.last_at) < UNDO_COALESCE_IDLE_WINDOW
+                (elapsed.saturating_sub(series.last_at) < UNDO_COALESCE_IDLE_WINDOW
                     && series.key.source == key.source
                     && series.key.entity == key.entity
                     && series.key.property == MergeProperty::AudioFade
@@ -459,7 +462,7 @@ impl ProjectEngine {
         let merge = merge_key.as_ref().is_some_and(|key| {
             self.merge_series.as_ref().is_some_and(|series| {
                 &series.key == key
-                    && now.saturating_duration_since(series.last_at) < UNDO_COALESCE_IDLE_WINDOW
+                    && elapsed.saturating_sub(series.last_at) < UNDO_COALESCE_IDLE_WINDOW
             })
         }) && !self.undo_stack.is_empty();
         if merge {
@@ -482,7 +485,10 @@ impl ProjectEngine {
             }
         }
         self.redo_stack.clear();
-        self.merge_series = merge_key.map(|key| MergeSeries { key, last_at: now });
+        self.merge_series = merge_key.map(|key| MergeSeries {
+            key,
+            last_at: elapsed,
+        });
         let event = ProjectEvent::TransactionApplied {
             revision: self.revision,
             label: transaction.label,

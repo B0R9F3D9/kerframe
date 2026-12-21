@@ -65,10 +65,11 @@ pub mod settings;
 pub mod time;
 
 pub use animation::{
-    split_animated, trim_animated_end, trim_animated_start, trim_audio_volume_end,
+    Animatable, Animated, Interpolation, Keyframe, split_animated, trim_animated_end,
+    trim_animated_start, trim_audio_volume_end,
 };
 pub use arc_swap::ArcSwapOption;
-pub use audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking, audio_dsp_levels};
+pub use audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking};
 pub use command::{
     AnimatedProperty, EditCommand, EditSource, PropertyChange, Transaction, TrimEdge,
 };
@@ -80,8 +81,8 @@ pub use engine::{
 pub use error::CoreError;
 pub use export::*;
 pub use geometry::{
-    Animatable, Animated, AnimatedValue, BlendMode, Crop, Interpolation, Keyframe, LayerParam,
-    LayerParams, Rgba, SampledLayerParams, SampledTransform, Transform, Vec2,
+    AnimatedValue, BlendMode, Crop, LayerParam, LayerParams, Mask, MaskKind, Rgba,
+    SampledLayerParams, SampledTransform, Transform, Vec2,
 };
 pub use ids::{
     AssetId, ClipId, CompoundId, EffectId, LinkGroupId, MediaBinId, TrackId, TransitionId,
@@ -90,11 +91,11 @@ pub use media::*;
 pub use model::{
     Asset, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode, AudioCrossfade, AudioParams,
     AudioStreamInfo, CanvasSettings, Clip, ClipContent, ColorMatrix, ColorMetadata, ColorPrimaries,
-    ColorRange, ColorSpace, CrossfadeCurve, MAX_CLIP_SPEED, Mask, MaskKind, MediaBin, PixelFormat,
-    Project, ProjectAudioUpdateKind, ProjectMetadata, RippleScope, SCHEMA_VERSION, SlideDirection,
+    ColorRange, ColorSpace, CrossfadeCurve, MAX_CLIP_SPEED, MediaBin, PixelFormat, Project,
+    ProjectAudioUpdateKind, ProjectMetadata, RippleScope, SCHEMA_VERSION, SlideDirection,
     SpeedCurve, SpeedPoint, TextAlign, TextClipData, TextStyle, TimeRemap, Timeline, Track,
     TrackColor, TrackKind, TransferFunction, Transition, TransitionAlignment, TransitionKind,
-    TransitionParams, WordTiming, audio_project_change_touches_window,
+    TransitionParams, WordTiming, audio_dsp_levels, audio_project_change_touches_window,
     classify_project_audio_update, online_asset, projects_equivalent_for_audio,
     projects_equivalent_for_audio_ignoring_mix_params,
     projects_equivalent_ignoring_audio_mix_params, vec2,
