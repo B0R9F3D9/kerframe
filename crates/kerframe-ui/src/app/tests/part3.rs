@@ -61,7 +61,7 @@ async fn paused_timeline_media_results_wake_app_and_render_gpu_frame_without_tic
             let frame = app.timeline_media.build_gpu_frame(
                 &app.snapshot,
                 &app.tokens,
-                app.timeline_view.viewport(800.0),
+                &app.timeline_view.viewport(800.0),
                 800.0,
                 300.0,
             );
@@ -102,7 +102,7 @@ async fn paused_timeline_media_results_wake_app_and_render_gpu_frame_without_tic
     let frame = app.timeline_media.build_gpu_frame(
         &app.snapshot,
         &app.tokens,
-        app.timeline_view.viewport(800.0),
+        &app.timeline_view.viewport(800.0),
         800.0,
         300.0,
     );

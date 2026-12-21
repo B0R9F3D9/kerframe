@@ -108,7 +108,7 @@ pub const PREVIEW_RING_SLOTS: usize = 4;
 /// Maximum number of completed CPU/headless preview frames retained for the UI queue.
 pub const PREVIEW_QUEUE_DEPTH: usize = 3;
 /// Maximum number of completed GPU preview frames retained ready in the ring queue.
-pub const PREVIEW_GPU_QUEUE_DEPTH: usize = 2;
+pub(crate) const PREVIEW_GPU_QUEUE_DEPTH: usize = 2;
 /// Default display refresh interval used for look-ahead scheduling.
 pub const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 /// Larger clock jumps invalidate queued playback frames as a seek/discontinuity.
@@ -1030,18 +1030,17 @@ impl PreviewRenderer<GpuPreviewImage> {
     /// the [`PREVIEW_RING_SLOTS`]-slot ring's `Rgba8UnormSrgb` (premultiplied linear encoded on
     /// store) textures and exposed as ordinary `wgpu::TextureView`s.
     pub fn spawn_gpu(
-        gpu: Arc<GpuContext>,
+        gpu: &Arc<GpuContext>,
         project_dir: Option<PathBuf>,
         config: PreviewRendererConfig,
     ) -> Result<Self, RenderError> {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let mut worker =
-            GpuPreviewWorker::new(Arc::clone(&gpu), project_dir, Arc::clone(&shutdown));
-        let activity_gpu = Arc::clone(&gpu);
+        let mut worker = GpuPreviewWorker::new(Arc::clone(gpu), project_dir, Arc::clone(&shutdown));
+        let activity_gpu = Arc::clone(gpu);
         let activity: ActivityHook = Arc::new(move |active| {
             activity_gpu.set_preview_activity(active);
         });
-        let wake_gpu = Arc::clone(&gpu);
+        let wake_gpu = Arc::clone(gpu);
         let shutdown_wake: ShutdownWake = Arc::new(move || {
             wake_gpu.present_tracker().notify();
         });
@@ -1162,7 +1161,7 @@ fn render_and_publish<I, F>(
     render: &mut F,
     shared: &(Mutex<SharedState<I>>, Condvar),
     shutdown: &AtomicBool,
-    request: PreviewRequest,
+    request: &PreviewRequest,
     view_key: [u8; 32],
     epoch: u64,
     hash: [u8; 32],
@@ -1186,7 +1185,7 @@ where
             return RenderOutcome::Failed;
         }
     }
-    let outcome = render(&request);
+    let outcome = render(request);
     match outcome {
         Ok(image) => {
             let preferred = image.preferred_slot();
@@ -1304,7 +1303,7 @@ fn run_worker<I, F>(
                 render,
                 shared,
                 shutdown,
-                request,
+                &request,
                 active.view_key,
                 active.epoch,
                 key,

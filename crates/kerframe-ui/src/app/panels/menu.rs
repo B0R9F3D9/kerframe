@@ -1,7 +1,19 @@
 //! Context-menu styling and menu entry widgets.
 
-use super::*;
+use crate::app::Action;
+use crate::app::App;
+use crate::app::Message;
+use crate::app::widgets::menu::MenuWidth;
+use crate::fonts;
+use crate::style;
+use crate::style::button_ghost;
 use iced::widget::column;
+use iced::widget::{
+    button, container, mouse_area, opaque, pin, responsive, row, space, stack, text,
+};
+use iced::{Alignment, Element, Fill, Length, Point, Shadow, Vector};
+use kerframe_core::PropertyChange as P;
+use kerframe_core::{EditCommand, TrackKind};
 
 impl App {
     pub(crate) fn menu_style(&self) -> container::Style {
@@ -27,7 +39,7 @@ impl App {
         label: String,
         msg: Message,
         checked: Option<bool>,
-        hint_override: Option<String>,
+        hint_override: Option<&str>,
     ) -> Element<'_, Message> {
         self.menu_entry_stated_highlighted(label, msg, checked, hint_override, false)
     }
@@ -37,11 +49,11 @@ impl App {
         label: String,
         msg: Message,
         checked: Option<bool>,
-        hint_override: Option<String>,
+        hint_override: Option<&str>,
         highlighted: bool,
     ) -> Element<'_, Message> {
         let s = self.tokens.ui_scale;
-        let hint = Self::menu_hint(&label, hint_override.as_deref());
+        let hint = Self::menu_hint(&label, hint_override);
         let enabled = match label.as_str() {
             "Paste" => !self.clipboard.clips.is_empty(),
             "Paste Attributes" => {

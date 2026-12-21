@@ -113,6 +113,10 @@ where
     run_command_with_timeout_cancellable(program, args, timeout, None)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "audited self-spawn helper for isolated codec and import probes"
+)]
 pub(crate) fn run_command_with_timeout_cancellable<I, S>(
     program: &Path,
     args: I,

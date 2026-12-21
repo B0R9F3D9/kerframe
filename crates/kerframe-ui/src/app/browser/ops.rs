@@ -1,7 +1,60 @@
 //! Browser event handling and source-monitor placement operations.
 
-use super::*;
+use crate::LeftTab;
+use crate::app::App;
+use crate::app::Message;
+use crate::app::browser::DragPayload;
+use crate::app::browser::Event;
+use crate::app::browser::ProgramTransition;
 use crate::app::import_contract;
+use crate::app::importing;
+use crate::app::transport_end_us;
+use iced::Task;
+use kerframe_core::{
+    Asset, AssetId, AssetKind, AssetStatus, Clip, EditCommand, EditSource, LinkGroupId, Project,
+    RippleScope, TimeUs, Track, TrackId, TrackKind, Transaction,
+};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn collect_media_stats(
+    project: &Project,
+    dir: Option<&std::path::Path>,
+) -> std::collections::BTreeMap<AssetId, (u64, i64)> {
+    project
+        .assets
+        .values()
+        .filter_map(|asset| {
+            let path = super::list::asset_path(asset, dir);
+            let metadata = std::fs::metadata(path).ok()?;
+            let mtime = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_secs() as i64);
+            Some((asset.id.clone(), (metadata.len(), mtime)))
+        })
+        .collect()
+}
+
+impl App {
+    pub(super) fn media_stats_task(&mut self) -> Task<Message> {
+        let generation = self.browser.reset_media_stats_generation();
+        let snapshot = Arc::clone(&self.snapshot);
+        let dir = self.project_dir.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    collect_media_stats(snapshot.project(), dir.as_deref())
+                })
+                .await
+                .ok()
+            },
+            move |stats| Message::Browser(Event::MediaStats(generation, stats.unwrap_or_default())),
+        )
+    }
+}
 
 fn prepared_asset(p: import_contract::PreparedImport, id: AssetId) -> Option<Asset> {
     if let import_contract::PreparedImport::Media {
@@ -201,9 +254,6 @@ impl App {
             }
             Scope => self.browser.cycle_source_scope(),
             Place(insert) => self.place_source(insert),
-            Imported(generation, path, at, result) => {
-                return self.handle_import_finished(generation, path, *result, at);
-            }
             Drop(payload, destination) => match payload {
                 DragPayload::Path(path) => return self.drop_at(path, destination),
                 DragPayload::Asset(asset_id) => {

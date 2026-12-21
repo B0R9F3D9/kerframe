@@ -26,8 +26,8 @@ mod widget;
 pub(crate) use crate::timeline_geometry::display_order;
 pub use crate::timeline_geometry::{
     DEFAULT_TRACK_HEIGHT, MIN_VIEW_SPAN_US, RULER_HEIGHT, SessionTrackHeights, TimelineError,
-    TimelineGeometry, TimelineHit, TimelineView, TimelineViewport, TrackLayout, ViewportArg,
-    hit_test_timeline, nearest_frame_boundary_us, scrub_time_us, visible_clips,
+    TimelineGeometry, TimelineHit, TimelineView, TimelineViewport, TrackLayout, hit_test_timeline,
+    nearest_frame_boundary_us, scrub_time_us, visible_clips,
 };
 use draw::{draw_move_overlay, timeline_label};
 pub use widget::{TimecodeProgram, TimecodeState, TimelineWidget};
@@ -279,8 +279,7 @@ pub fn format_timecode_us(time_us: TimeUs) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
 }
 
-fn ruler_step_us(viewport: impl ViewportArg, scale: f32) -> TimeUs {
-    let viewport = viewport.viewport();
+fn ruler_step_us(viewport: &TimelineViewport, scale: f32) -> TimeUs {
     let min_spacing = 96.0 * scale.max(1.0);
     let minimum = (viewport.span_us() as f64 * f64::from(min_spacing) / f64::from(viewport.width))
         .ceil() as TimeUs;
@@ -370,12 +369,12 @@ impl<'a> TimelineProgram<'a> {
     pub fn new(
         snapshot: Arc<ProjectSnapshot>,
         tokens: ThemeTokens,
-        viewport: impl ViewportArg,
+        viewport: &TimelineViewport,
         playhead: Arc<dyn Fn() -> TimeUs + Send + Sync>,
         is_playing: Arc<dyn Fn() -> bool + Send + Sync>,
         cache: &'a canvas::Cache,
     ) -> Self {
-        let viewport = viewport.viewport().clone();
+        let viewport = viewport.clone();
         Self {
             locked_tracks: snapshot
                 .project()
@@ -500,9 +499,9 @@ impl<'a> TimelineProgram<'a> {
         &mut self,
         snapshot: Arc<ProjectSnapshot>,
         tokens: ThemeTokens,
-        viewport: impl ViewportArg,
+        viewport: &TimelineViewport,
     ) {
-        let viewport = viewport.viewport().clone();
+        let viewport = viewport.clone();
         let changed = self.snapshot.revision() != snapshot.revision()
             || self.snapshot.identity() != snapshot.identity()
             || self.tokens != tokens
@@ -569,8 +568,8 @@ impl<'a> TimelineProgram<'a> {
                 &self.selected,
             );
         }
-        self.draw_volume_lines(&mut overlay, viewport.clone(), state);
-        self.draw_handles(&mut overlay, viewport.clone(), state);
+        self.draw_volume_lines(&mut overlay, &viewport, state);
+        self.draw_handles(&mut overlay, &viewport, state);
         if let Some(marquee) = state.marquee
             && marquee.exceeded_threshold(self.tokens.ui_scale)
         {
@@ -631,7 +630,7 @@ impl<'a> TimelineProgram<'a> {
         Some(media.build_gpu_frame(
             &self.snapshot,
             &self.tokens,
-            viewport,
+            &viewport,
             bounds.width,
             bounds.height,
         ))

@@ -3,6 +3,11 @@
 //!
 //! Every test creates its own headless `wgpu` device and computes expectations analytically.
 
+#![expect(
+    clippy::panic,
+    reason = "integration test helpers report failures directly"
+)]
+
 mod common;
 
 use std::sync::Arc;

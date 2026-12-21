@@ -1,6 +1,6 @@
 //! Top-level ISO BMFF boxes in encoded test outputs.
 
-pub fn top_level_boxes(
+pub(crate) fn top_level_boxes(
     bytes: &[u8],
 ) -> Result<Vec<(&[u8], usize, usize)>, Box<dyn std::error::Error>> {
     let mut boxes = Vec::new();

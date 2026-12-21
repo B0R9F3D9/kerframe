@@ -587,7 +587,7 @@ fn appearance_toggles_are_wired_to_timeline_media_and_badges()
     let program = TimelineProgram::new(
         snapshot,
         app.tokens().clone(),
-        app.timeline_view().viewport(800.0),
+        &app.timeline_view().viewport(800.0),
         Arc::new(|| 0),
         Arc::new(|| false),
         &cache,

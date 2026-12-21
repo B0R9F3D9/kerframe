@@ -1,10 +1,12 @@
 //! Tests for the parent module.
 
 use super::*;
+use crate::app::browser::directory;
 use crate::app::tests::{test_app_with_project, test_renderer};
 use iced::advanced::layout;
 use iced::advanced::widget::Tree;
 use kerframe_core::{CanvasSettings, Project};
+use std::path::Path;
 
 #[test]
 fn inspection_formats_size_date_and_usage() {
@@ -31,11 +33,7 @@ fn options_keep_scroll_and_widget_state() -> Result<(), Box<dyn std::error::Erro
     for i in 0..50 {
         std::fs::write(dir.path().join(i.to_string()), [])?;
     }
-    let snapshot = directory::scan_arc(
-        dir.path().to_owned(),
-        Arc::clone(&app.browser.generation),
-        0,
-    )?;
+    let snapshot = directory::scan_arc(dir.path(), &app.browser.generation, 0)?;
     app.browser
         .apply_snapshot(dir.path().to_owned(), snapshot, false);
     let mut tree = Tree::new(app.explorer());
@@ -145,7 +143,7 @@ fn cached_tooltip_zone_change_keeps_row_debounces_exact_and_overlay_is_read_only
     let path = dir.path().join("missing.mp4");
     let service = Arc::new(BrowserCardsService::new());
     service.seed_test_details(
-        path.clone(),
+        &path,
         kerframe_core::AssetMetadata {
             duration_us: 1_000_000,
             ..Default::default()
@@ -184,7 +182,17 @@ fn cached_tooltip_zone_change_keeps_row_debounces_exact_and_overlay_is_read_only
     let base = Instant::now();
     {
         let state = tree.state.downcast_mut::<ListState>();
+        let bounds = node.bounds();
+        state.epoch = 1;
         state.content_revision = 1;
+        state.render.borrow_mut().visual_key = Some(VisualKey {
+            revision: 1,
+            cards_version: 0,
+            hover: None,
+            scroll_bits: 0.0_f32.to_bits(),
+            width_bits: bounds.width.to_bits(),
+            height_bits: bounds.height.to_bits(),
+        });
         state.visible_dirty = false;
         state.visible_due = None;
         state.tooltip = Some(Tooltip {
@@ -266,7 +274,7 @@ fn overlay_does_not_wake_cards_service() -> Result<(), Box<dyn std::error::Error
     let path = dir.path().join("missing.mp4");
     let service = Arc::new(BrowserCardsService::new());
     service.seed_test_details(
-        path.clone(),
+        &path,
         kerframe_core::AssetMetadata {
             duration_us: 1_000_000,
             ..Default::default()
@@ -628,7 +636,11 @@ fn drag_overlay_only_redraws_on_cursor_moves_and_outside_cursor_stays_idle()
     app.browser
         .drag
         .store(Some(Arc::new(DragPayload::Asset(AssetId::from("asset")))));
-    let overlay = DragOverlay { app: &app };
+    let overlay = DragOverlay {
+        cursor_tracker: Arc::clone(&app.cursor_tracker),
+        drag: app.browser.drag_handle(),
+        tokens: &app.tokens,
+    };
     let bounds = Rectangle {
         x: 0.0,
         y: 0.0,

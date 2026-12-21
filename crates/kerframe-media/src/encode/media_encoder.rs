@@ -145,17 +145,15 @@ impl EncodeInputFrame {
             frames
                 .get_buffer(&mut surface)
                 .map_err(|error| encoding_error("allocate hardware encode frame", error))?;
-            // SAFETY: both frames are live; copy the limited Bt.709 properties
-            // prepared by EncodeInputFrame onto the hardware surface.
-            unsafe {
-                let source = self.frame.as_ptr();
-                let target = surface.as_mut_ptr();
-                (*target).color_range = (*source).color_range;
-                (*target).colorspace = (*source).colorspace;
-                (*target).color_primaries = (*source).color_primaries;
-                (*target).color_trc = (*source).color_trc;
-                (*target).chroma_location = (*source).chroma_location;
-            }
+            // SAFETY: `self.frame` stays alive for the copy and is not mutated concurrently.
+            let source = unsafe { &*self.frame.as_ptr() };
+            // SAFETY: `surface` is a freshly allocated hardware frame owned by this call.
+            let target = unsafe { &mut *surface.as_mut_ptr() };
+            target.color_range = source.color_range;
+            target.colorspace = source.colorspace;
+            target.color_primaries = source.color_primaries;
+            target.color_trc = source.color_trc;
+            target.chroma_location = source.chroma_location;
             surface
                 .hwframe_transfer_data(&self.frame)
                 .map_err(|error| encoding_error("upload hardware encode frame", error))?;
@@ -1065,11 +1063,11 @@ fn copy_video_rows(
         }
         let (input, rest) = bytes.split_at(row_bytes * rows);
         for (row, source) in input.chunks(row_bytes).enumerate() {
-            // SAFETY: frame's make_writable used AVFrame-owned buffers of these
-            // dimensions and format. The checked row length is no larger than
-            // the stride; source is a distinct mapped GPU staging allocation.
+            // SAFETY: `base` is an AVFrame-owned plane and the checked row stays within its stride.
+            let destination = unsafe { base.add(row * stride) };
+            // SAFETY: source and destination are distinct and both span `row_bytes`.
             unsafe {
-                std::ptr::copy_nonoverlapping(source.as_ptr(), base.add(row * stride), row_bytes);
+                std::ptr::copy_nonoverlapping(source.as_ptr(), destination, row_bytes);
             }
         }
         bytes = rest;

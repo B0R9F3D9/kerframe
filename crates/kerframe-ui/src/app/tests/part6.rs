@@ -180,7 +180,7 @@ fn drag_overwrite_splits_underlying_clip_and_is_one_undo_step()
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry = crate::timeline::TrackLayout::new(app.timeline_viewport(bounds.width), 1.);
+    let geometry = crate::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let y_track = bounds.y + geometry.track_top(0) + 30.0;
     let message = drive_group_drag(
         &mut app,
@@ -265,7 +265,7 @@ fn dragging_beyond_top_video_or_bottom_audio_track_creates_track_atomically()
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry = crate::timeline::TrackLayout::new(app.timeline_viewport(bounds.width), 1.);
+    let geometry = crate::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let y_track = bounds.y + geometry.track_top(0) + 30.0;
     let message = drive_group_drag(
         &mut app,
@@ -313,7 +313,7 @@ fn dragging_audio_clip_below_bottom_track_creates_audio_track()
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry = crate::timeline::TrackLayout::new(app.timeline_viewport(bounds.width), 1.);
+    let geometry = crate::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let audio_track_index = app
         .snapshot()
         .project()

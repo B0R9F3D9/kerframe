@@ -302,7 +302,7 @@ impl PreviewController {
         let weak = Arc::downgrade(&controller.inner);
         let handle = thread::Builder::new()
             .name("kerframe-scrub-debounce".to_owned())
-            .spawn(move || scrub_timer_loop(weak))
+            .spawn(move || scrub_timer_loop(&weak))
             .map_err(
                 |error| tracing::warn!(%error,"scrub timer unavailable, using full resolution"),
             )
@@ -743,7 +743,7 @@ fn project_is_empty(project: &Project) -> bool {
         .all(|track| track.clips.is_empty())
 }
 
-fn scrub_timer_loop(weak: Weak<ControllerInner>) {
+fn scrub_timer_loop(weak: &Weak<ControllerInner>) {
     let Some(inner) = weak.upgrade() else {
         return;
     };

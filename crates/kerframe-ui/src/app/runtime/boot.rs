@@ -1,6 +1,41 @@
 //! Application boot, constructor and deferred preview/playback initialization.
 
-use super::*;
+use crate::UiLayout;
+use crate::app::App;
+use crate::app::EditorOptions;
+use crate::app::Message;
+use crate::app::PlaybackFactory;
+use crate::app::TimelineClipboard;
+use crate::app::blank_engine;
+use crate::app::current_unix_s;
+use crate::app::resolve_theme;
+use crate::app::transport_end_us;
+use crate::fonts;
+use crate::gpu_runtime::DeviceLostHandler;
+use crate::gpu_runtime::DeviceLostMonitor;
+use crate::gpu_runtime::GpuContextSlot;
+use crate::preview_control::PreviewController;
+use crate::settings::Settings;
+use crate::theme::ThemeRegistry;
+use crate::timeline::TimelineTool;
+use crate::timeline::timeline_bound_us;
+use crate::timeline_geometry::TimelineView;
+use crate::timeline_media::TimelineMediaService;
+use crate::transport::Transport;
+use iced::Task;
+use iced::widget::canvas;
+use kerframe_core::{
+    ArcSwapOption, CanvasSettings, CoreError, Project, ProjectEngine, ProjectSnapshot,
+};
+use kerframe_render::PreviewScale;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 impl App {
     /// Boots state from `settings.json`, user themes and a blank project canvas.

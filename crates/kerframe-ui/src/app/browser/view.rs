@@ -1,7 +1,28 @@
 //! Explorer, Media Pool and source-monitor widget rendering.
 
-use super::*;
+#[cfg(test)]
+use super::{SourceButtonsTag, SourceScrubberTag, SourceTimecodeTag, Tagged};
+use crate::app::Action;
+use crate::app::App;
+use crate::app::ElidedText;
+use crate::app::Message;
+use crate::app::ViewMode;
+use crate::app::browser::CardListWidget;
+use crate::app::browser::Event;
+use crate::app::browser::ExplorerListModel;
+use crate::app::browser::Source;
+use crate::app::browser::list;
+use crate::app::browser::monitor;
+use crate::fonts;
+use crate::style;
+use crate::style::button_ghost;
+use crate::style::panel_container;
 use iced::widget::column;
+use iced::widget::{button, canvas, container, row, space, text};
+use iced::{Alignment, Element, Fill, Length};
+use kerframe_core::RippleScope;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 impl App {
     pub(crate) fn source_controls<'a>(&'a self, src: &'a Source) -> Element<'a, Message> {
@@ -73,8 +94,18 @@ impl App {
             .into();
         }
         let tokens = self.tokens.clone();
-        let scrubber = Element::new(monitor::SourceScrubber(self, src));
-        let timecode = Element::new(monitor::SourceTimecode(self, src));
+        let scrubber = Element::new(monitor::SourceScrubber::new(
+            src,
+            &self.tokens,
+            &self.transport,
+            self.project_dir.as_deref(),
+            self.browser.cards_handle(),
+        ));
+        let timecode = Element::new(monitor::SourceTimecode::new(
+            src,
+            &self.tokens,
+            &self.transport,
+        ));
         #[cfg(test)]
         let scrubber: Element<'a, Message> =
             Element::new(Tagged::<SourceScrubberTag>::new(scrubber));
@@ -541,5 +572,55 @@ impl App {
                     .align_right(Fill),
             )
             .into()
+    }
+}
+
+impl App {
+    pub(in crate::app) fn audio_view<'a>(
+        &'a self,
+        src: &'a Source,
+    ) -> Option<Element<'a, Message>> {
+        let asset = &src.asset;
+        if asset.kind.is_visual() {
+            return None;
+        }
+        let name = Path::new(&asset.relative_path)
+            .file_name()
+            .or_else(|| Path::new(&asset.fallback_absolute_path).file_name())
+            .unwrap_or_default()
+            .to_string_lossy();
+        let info = asset
+            .metadata
+            .audio_streams
+            .first()
+            .map(|stream| {
+                format!(
+                    "{} • {} Hz • {} ch",
+                    stream.codec, stream.sample_rate, stream.channels
+                )
+            })
+            .unwrap_or_else(|| "Audio".into());
+        let scale = self.tokens.ui_scale;
+        Some(
+            container(
+                iced::widget::column![
+                    canvas(monitor::Wave::new(src, &self.tokens, &self.timeline_media))
+                        .width(280.0 * scale)
+                        .height(96.0 * scale),
+                    text(name)
+                        .size(style::FONT_CONTROL * scale)
+                        .color(self.tokens.ui.text_primary.to_iced()),
+                    text(format!("{info} • {:.3} s", src.len as f64 / 1e6))
+                        .size(style::FONT_HUD * scale)
+                        .font(fonts::GEIST_MONO)
+                        .color(self.tokens.ui.text_secondary.to_iced())
+                ]
+                .spacing(6.0 * scale)
+                .align_x(Alignment::Center),
+            )
+            .center(Fill)
+            .style(|_| panel_container(&self.tokens))
+            .into(),
+        )
     }
 }

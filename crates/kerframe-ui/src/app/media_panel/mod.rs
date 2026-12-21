@@ -1,6 +1,6 @@
 //! Media Pool bins UI, virtualized asset list, cached usage counts and batch Relink.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use iced::widget::{button, column, container, row, stack, text, text_input};
@@ -29,49 +29,6 @@ pub(super) const MEDIA_TABLE_COLUMNS: [(f32, &str); 5] = [
     (0.18, "Duration"),
     (0.14, "Used"),
 ];
-
-pub(super) fn collect_media_stats(
-    project: &Project,
-    dir: Option<&Path>,
-) -> BTreeMap<AssetId, (u64, i64)> {
-    project
-        .assets
-        .values()
-        .filter_map(|asset| {
-            let path = super::browser::list::asset_path(asset, dir);
-            let metadata = std::fs::metadata(path).ok()?;
-            let mtime = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |time| time.as_secs() as i64);
-            Some((asset.id.clone(), (metadata.len(), mtime)))
-        })
-        .collect()
-}
-
-impl App {
-    pub(super) fn media_stats_task(&mut self) -> Task<Message> {
-        let generation = self.browser.reset_media_stats_generation();
-        let snapshot = std::sync::Arc::clone(&self.snapshot);
-        let dir = self.project_dir.clone();
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    collect_media_stats(snapshot.project(), dir.as_deref())
-                })
-                .await
-                .ok()
-            },
-            move |stats| {
-                Message::Browser(super::browser::Event::MediaStats(
-                    generation,
-                    stats.unwrap_or_default(),
-                ))
-            },
-        )
-    }
-}
 
 impl App {
     pub(super) fn create_bin_action(&mut self, parent: Option<MediaBinId>) -> Task<Message> {
@@ -235,37 +192,6 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn owned_compact_button<'a>(
-        &'a self,
-        label: String,
-        active: bool,
-        msg: Message,
-    ) -> Element<'a, Message> {
-        let s = self.tokens.ui_scale;
-        button(
-            container(
-                text(label)
-                    .wrapping(text::Wrapping::None)
-                    .size(style::FONT_CONTROL * s)
-                    .color(self.tokens.ui.text_primary.to_iced()),
-            )
-            .clip(true)
-            .height(Fill)
-            .align_y(Alignment::Center),
-        )
-        .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-        .padding([0.0, 5.0 * s])
-        .on_press(msg)
-        .style(move |_, status| {
-            if active {
-                style::selected(&self.tokens, status)
-            } else {
-                super::button_ghost(&self.tokens, status)
-            }
-        })
-        .into()
-    }
-
     fn media_table_header(&self) -> Element<'_, Message> {
         let scale = self.tokens.ui_scale;
         let (active, reverse) = self.browser.media_sort_state();
@@ -387,7 +313,7 @@ impl App {
             .into();
         stack![
             content,
-            iced::widget::canvas(DropTarget(self, true))
+            iced::widget::canvas(DropTarget::pool(self.browser.drag_handle(), &self.tokens))
                 .width(Fill)
                 .height(Fill)
         ]
@@ -1165,7 +1091,7 @@ mod tests {
         let stats = std::fs::metadata(path).map(|m| (m.len(), 1)).ok();
         app.browser
             .cards
-            .seed_test_details(path.to_path_buf(), seeded_metadata, stats);
+            .seed_test_details(path, seeded_metadata, stats);
         Ok(())
     }
 

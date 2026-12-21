@@ -23,7 +23,7 @@ struct PooledStaging {
 const MAX_IDLE_STAGING: usize = 4;
 
 impl StagingPool {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             idle: Mutex::new(Vec::new()),
         }
@@ -31,7 +31,7 @@ impl StagingPool {
 
     /// Checks out a `MAP_READ` staging buffer with at least `size` bytes, reusing the smallest
     /// idle buffer that fits or allocating a new one.
-    pub fn acquire(
+    pub(crate) fn acquire(
         &self,
         device: &wgpu::Device,
         size: u64,
@@ -70,7 +70,7 @@ impl StagingPool {
     }
 
     /// Returns an unmapped staging buffer to the idle pool (or drops it when the pool is full).
-    pub fn release(&self, buffer: wgpu::Buffer, capacity: u64) {
+    pub(crate) fn release(&self, buffer: wgpu::Buffer, capacity: u64) {
         if let Ok(mut idle) = self.idle.lock()
             && idle.len() < MAX_IDLE_STAGING
         {
@@ -79,7 +79,7 @@ impl StagingPool {
     }
 
     /// Releases all idle staging buffers that are not currently checked out for a readback.
-    pub fn clear_idle(&self) {
+    pub(crate) fn clear_idle(&self) {
         if let Ok(mut idle) = self.idle.lock() {
             idle.clear();
         }

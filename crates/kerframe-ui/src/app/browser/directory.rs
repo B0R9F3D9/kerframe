@@ -1,8 +1,15 @@
-use super::*;
+use crate::app::Message;
+use crate::app::browser::Event;
 use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::sync::{Arc as StdArc, Mutex, PoisonError};
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+use std::time::Instant;
 
 const FLAG_SEQUENCE_CONTINUATION: u8 = 1;
 
@@ -591,8 +598,8 @@ fn scratch_pool() -> &'static Mutex<Vec<ScanScratch>> {
 }
 
 pub(super) fn scan_arc(
-    dir: PathBuf,
-    generation: StdArc<AtomicU64>,
+    dir: &Path,
+    generation: &AtomicU64,
     n: u64,
 ) -> Result<Arc<DirSnapshot>, String> {
     let mut scratch = scratch_pool()
@@ -600,7 +607,7 @@ pub(super) fn scan_arc(
         .unwrap_or_else(PoisonError::into_inner)
         .pop()
         .unwrap_or_default();
-    let result = list_with_scratch(&dir, &generation, n, &mut scratch);
+    let result = list_with_scratch(dir, generation, n, &mut scratch);
     scratch.seq.clear();
     scratch.order.clear();
     let mut pool = scratch_pool()
@@ -612,7 +619,7 @@ pub(super) fn scan_arc(
     result
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bench"))]
 pub(super) fn list(dir: &Path, generation: &AtomicU64, n: u64) -> Result<Arc<DirSnapshot>, String> {
     let mut scratch = ScanScratch::default();
     list_with_scratch(dir, generation, n, &mut scratch)

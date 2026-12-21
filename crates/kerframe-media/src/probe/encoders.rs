@@ -327,7 +327,7 @@ pub fn detect_software_encoders() -> Vec<EncoderInfo> {
             } else {
                 unavailable(
                     candidate,
-                    "isolated codec probe worker not available".to_owned(),
+                    "isolated codec probe worker not available",
                     Some(0.0),
                 )
             }
@@ -377,7 +377,7 @@ fn native(candidate: Candidate, vaapi_device: Option<&Path>) -> EncoderInfo {
             measured_ms: elapsed,
             capabilities: candidate.capabilities(),
         },
-        Err(reason) => unavailable(candidate, reason, elapsed),
+        Err(reason) => unavailable(candidate, &reason, elapsed),
     }
 }
 
@@ -428,10 +428,10 @@ fn isolated_worker(
         Ok(mut values) if values.len() == 1 && values[0].id == candidate.id => values.remove(0),
         Ok(_) => unavailable(
             candidate,
-            "codec worker returned an unexpected candidate".to_owned(),
+            "codec worker returned an unexpected candidate",
             elapsed,
         ),
-        Err(reason) => unavailable(candidate, reason, elapsed),
+        Err(reason) => unavailable(candidate, &reason, elapsed),
     }
 }
 
@@ -468,7 +468,7 @@ fn isolated_vaapi_with_nodes(
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return unavailable(
                 candidate,
-                "codec worker cancelled".to_owned(),
+                "codec worker cancelled",
                 start.map(|start| start.elapsed().as_secs_f32() * 1000.0),
             );
         }
@@ -507,7 +507,7 @@ fn isolated_vaapi_with_nodes(
     }
     unavailable(
         candidate,
-        last_reason,
+        &last_reason,
         start.map(|start| start.elapsed().as_secs_f32() * 1000.0),
     )
 }
@@ -568,6 +568,7 @@ fn probe_encoders_with_timeout_cancellable(
         &nvenc_lock,
         cancel.as_deref(),
     );
+    drop(cancel);
     drop(results);
     for worker in handles {
         if worker.join().is_err() {
@@ -584,11 +585,7 @@ fn probe_encoders_with_timeout_cancellable(
         .zip(ordered)
         .map(|(candidate, info)| {
             info.unwrap_or_else(|| {
-                unavailable(
-                    candidate,
-                    "encoder probe worker did not report".to_owned(),
-                    None,
-                )
+                unavailable(candidate, "encoder probe worker did not report", None)
             })
         })
         .collect()
@@ -618,16 +615,13 @@ fn probe_worker(
     }
 }
 
-fn unavailable(candidate: Candidate, reason: String, measured_ms: Option<f32>) -> EncoderInfo {
+fn unavailable(candidate: Candidate, reason: &str, measured_ms: Option<f32>) -> EncoderInfo {
     EncoderInfo {
         id: candidate.id.to_owned(),
         codec: candidate.codec.to_owned(),
         kind: candidate.kind,
         available: false,
-        reason: Some(crate::util::summarize_stderr(
-            &reason,
-            "encoder unavailable",
-        )),
+        reason: Some(crate::util::summarize_stderr(reason, "encoder unavailable")),
         measured_ms,
         capabilities: candidate.capabilities(),
     }
@@ -683,16 +677,16 @@ fn read_license_string() -> String {
     reason = "reading static FFmpeg library version integers requires FFI isolated in kerframe-media"
 )]
 pub fn ffmpeg_runtime_info() -> FfmpegRuntimeInfo {
-    // SAFETY: Parameterless pure version accessors in FFmpeg return packed `u32` versions.
-    let (avcodec, avformat, avutil, swscale, swresample) = unsafe {
-        (
-            format_ffmpeg_version(ffi::avcodec_version()),
-            format_ffmpeg_version(ffi::avformat_version()),
-            format_ffmpeg_version(ffi::avutil_version()),
-            format_ffmpeg_version(ffi::swscale_version()),
-            format_ffmpeg_version(ffi::swresample_version()),
-        )
-    };
+    // SAFETY: FFmpeg version accessors are parameterless pure reads.
+    let avcodec = format_ffmpeg_version(unsafe { ffi::avcodec_version() });
+    // SAFETY: FFmpeg version accessors are parameterless pure reads.
+    let avformat = format_ffmpeg_version(unsafe { ffi::avformat_version() });
+    // SAFETY: FFmpeg version accessors are parameterless pure reads.
+    let avutil = format_ffmpeg_version(unsafe { ffi::avutil_version() });
+    // SAFETY: FFmpeg version accessors are parameterless pure reads.
+    let swscale = format_ffmpeg_version(unsafe { ffi::swscale_version() });
+    // SAFETY: FFmpeg version accessors are parameterless pure reads.
+    let swresample = format_ffmpeg_version(unsafe { ffi::swresample_version() });
     let license = read_license_string();
     let lower = license.to_ascii_lowercase();
     let build_type = if lower.contains("gpl") && !lower.contains("lgpl") {

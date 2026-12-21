@@ -33,6 +33,10 @@ fn emit_ffmpeg_rpath(has_bin_targets: bool) {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "build script queries FFmpeg 8 pkg-config libdir during compilation"
+)]
 fn ffmpeg_libdir() -> Option<String> {
     let output = std::process::Command::new("../../scripts/pkg-config-ffmpeg8.sh")
         .args(["--variable=libdir", "libavcodec"])

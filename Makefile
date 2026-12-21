@@ -54,8 +54,10 @@ RGP_FRAME ?= 1200
 
 ##@ Verify
 
-.PHONY: verify verify-full fmt fmt-check check check-all-features check-release check-ffmpeg \
+.PHONY: verify verify-full gate fmt fmt-check check check-all-features check-release check-ffmpeg \
 	check-dag check-wgpu lint lint-default lint-release lint-release-all-features lint-fix deny lint-deps deslop
+
+gate: fmt-check lint-default test check-dag deslop deny lint-deps ## Full quality gate (fmt, clippy, tests, DAG, deslop, deny, lint-deps)
 
 verify: fmt-check check-ffmpeg check-dag check-wgpu lint-default lint test deny lint-deps deslop ## Full verification gate (soft-runs deny/machete/deslop if installed)
 

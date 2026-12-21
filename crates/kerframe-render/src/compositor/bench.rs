@@ -1,6 +1,20 @@
 //! Stage-isolated frame benchmark for `kerframe bench`.
 
-use super::*;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use kerframe_core::{Project, TimeUs};
+use kerframe_media::FrameProvider;
+
+use crate::error::RenderError;
+use crate::pipeline::common::KeepAlive;
+use crate::pipeline::output_pass::{OutputFormat, OutputRange, check_poll_result};
+use crate::scene::{PreparedScene, prepare_scene};
+
+use super::{
+    BenchFrameTimings, BenchOutputFormat, Compositor, FramePaths, gpu_elapsed, validate_dimensions,
+    validate_even_dimensions, validate_output_resources, validate_project_canvas,
+};
 
 impl Compositor {
     /// Renders one frame while separating GPU scene compositing from output conversion + readback

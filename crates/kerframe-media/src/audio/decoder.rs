@@ -1083,7 +1083,9 @@ fn validate_audio_planes(
         for channel in 0..channel_count {
             // SAFETY: `extended` is FFmpeg's valid extended_data pointer array for an audio
             // frame with `channels` channels, and `channel < channels`.
-            let plane = unsafe { *extended.add(channel) };
+            let plane_ptr = unsafe { extended.add(channel) };
+            // SAFETY: `extended` is FFmpeg's valid channel pointer array and `channel < channels`.
+            let plane = unsafe { *plane_ptr };
             if plane.is_null() {
                 return Err(MediaError::Decode(format!(
                     "audio frame plane {channel} pointer is null"

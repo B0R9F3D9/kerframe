@@ -39,6 +39,14 @@ wildcards = "allow"
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
+# FFmpeg access is centralized through rsmpeg/rusty_ffmpeg inside kerframe-media.
+deny = [
+    "ffmpeg-next",
+    "ffmpeg-sys-next",
+    "ffmpeg-sys",
+    "ffmpeg4-rs",
+    "ffmpeg4-rs-sys",
+]
 
 [sources]
 unknown-registry = "deny"

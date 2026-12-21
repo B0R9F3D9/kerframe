@@ -1,11 +1,28 @@
 use super::item_draw;
-use super::*;
+use crate::app::Message;
+use crate::app::browser::BrowserCardsService as CardsService;
+use crate::app::browser::Event;
+use crate::app::browser::Source;
+use crate::app::browser::cards;
+use crate::app::elided;
+use crate::fonts;
+use crate::style;
+use crate::theme::ThemeTokens;
+use crate::timeline_media::TimelineMediaService;
+use crate::transport::Transport;
+#[cfg(test)]
+use iced::Element;
 use iced::advanced::graphics::geometry::Renderer as GeometryRenderer;
 use iced::advanced::{
     Clipboard, Layout, Overlay, Renderer as _, Shell, layout, overlay,
     widget::{Tree, Widget, tree},
 };
+use iced::{Fill, Length, Theme};
 use iced::{Point, Rectangle, Size, mouse, widget::canvas};
+use kerframe_core::{AssetKind, TimeUs};
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HOVER_OPEN_DELAY: Duration = Duration::from_millis(120);
@@ -17,7 +34,31 @@ const FADE_DURATION: Duration = Duration::from_millis(100);
 const FRAME_STEP: Duration = Duration::from_millis(16);
 const FAST_BUCKET_US: TimeUs = 100_000;
 
-pub(super) struct SourceScrubber<'a>(pub &'a App, pub &'a Source);
+pub(super) struct SourceScrubber<'a> {
+    source: &'a Source,
+    tokens: &'a ThemeTokens,
+    transport: &'a Transport,
+    project_dir: Option<&'a Path>,
+    cards: Arc<CardsService>,
+}
+
+impl<'a> SourceScrubber<'a> {
+    pub(super) fn new(
+        source: &'a Source,
+        tokens: &'a ThemeTokens,
+        transport: &'a Transport,
+        project_dir: Option<&'a Path>,
+        cards: Arc<CardsService>,
+    ) -> Self {
+        Self {
+            source,
+            tokens,
+            transport,
+            project_dir,
+            cards,
+        }
+    }
+}
 
 impl canvas::Program<Message> for SourceScrubber<'_> {
     type State = bool;
@@ -43,7 +84,7 @@ impl canvas::Program<Message> for SourceScrubber<'_> {
                 );
             }
             iced::Event::Window(iced::window::Event::RedrawRequested(_))
-                if self.0.transport.is_playing() =>
+                if self.transport.is_playing() =>
             {
                 return Some(canvas::Action::request_redraw());
             }
@@ -52,7 +93,7 @@ impl canvas::Program<Message> for SourceScrubber<'_> {
         let ratio = ((cursor.position()?.x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0);
         Some(
             canvas::Action::publish(Message::Browser(Event::Seek(
-                (ratio as f64 * self.1.len as f64).round() as i64,
+                (ratio as f64 * self.source.len as f64).round() as i64,
             )))
             .and_capture(),
         )
@@ -67,10 +108,10 @@ impl canvas::Program<Message> for SourceScrubber<'_> {
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let source = self.1;
-        let scale = self.0.tokens.ui_scale;
-        let ui = &self.0.tokens.ui;
-        let position = self.0.transport.playhead_us().clamp(0, source.len);
+        let source = self.source;
+        let scale = self.tokens.ui_scale;
+        let ui = &self.tokens.ui;
+        let position = self.transport.playhead_us().clamp(0, source.len);
         let x = |time: i64| bounds.width * time as f32 / source.len.max(1) as f32;
         let center = bounds.height * 0.5;
         let trimmed = source.start > 0 || source.end < source.len;
@@ -102,7 +143,7 @@ impl canvas::Program<Message> for SourceScrubber<'_> {
                 marker_x,
                 marker_x + 2.0 * scale,
                 12.0,
-                self.0.tokens.nle.playhead,
+                self.tokens.nle.playhead,
             ),
         ] {
             frame.fill_rectangle(
@@ -136,7 +177,25 @@ pub(super) fn source_timecode_label(position: TimeUs, start: TimeUs, end: TimeUs
     )
 }
 
-pub(super) struct SourceTimecode<'a>(pub &'a App, pub &'a Source);
+pub(super) struct SourceTimecode<'a> {
+    source: &'a Source,
+    tokens: &'a ThemeTokens,
+    transport: &'a Transport,
+}
+
+impl<'a> SourceTimecode<'a> {
+    pub(super) fn new(
+        source: &'a Source,
+        tokens: &'a ThemeTokens,
+        transport: &'a Transport,
+    ) -> Self {
+        Self {
+            source,
+            tokens,
+            transport,
+        }
+    }
+}
 
 #[derive(Default)]
 struct TimecodeState;
@@ -151,7 +210,7 @@ impl Widget<Message, Theme, iced::Renderer> for SourceTimecode<'_> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Fill, Length::Fixed(16.0 * self.0.tokens.ui_scale))
+        Size::new(Fill, Length::Fixed(16.0 * self.tokens.ui_scale))
     }
 
     fn layout(
@@ -177,7 +236,7 @@ impl Widget<Message, Theme, iced::Renderer> for SourceTimecode<'_> {
         if matches!(
             event,
             iced::Event::Window(iced::window::Event::RedrawRequested(_))
-        ) && self.0.transport.is_playing()
+        ) && self.transport.is_playing()
         {
             shell.request_redraw();
         }
@@ -194,16 +253,16 @@ impl Widget<Message, Theme, iced::Renderer> for SourceTimecode<'_> {
         _: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let scale = self.0.tokens.ui_scale;
-        let position = self.0.transport.playhead_us().clamp(0, self.1.len);
-        let label = source_timecode_label(position, self.1.start, self.1.end);
+        let scale = self.tokens.ui_scale;
+        let position = self.transport.playhead_us().clamp(0, self.source.len);
+        let label = source_timecode_label(position, self.source.start, self.source.end);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         frame.fill_text(canvas::Text {
             content: label,
             position: Point::new(0.0, 2.0 * scale),
             font: fonts::GEIST_MONO,
             size: (style::FONT_HUD * scale).into(),
-            color: self.0.tokens.ui.text_secondary.to_iced(),
+            color: self.tokens.ui.text_secondary.to_iced(),
             ..Default::default()
         });
         renderer.with_layer(bounds, |renderer| {
@@ -214,7 +273,25 @@ impl Widget<Message, Theme, iced::Renderer> for SourceTimecode<'_> {
     }
 }
 
-struct Wave<'a>(&'a App, &'a Source);
+pub(super) struct Wave<'a> {
+    source: &'a Source,
+    tokens: &'a ThemeTokens,
+    timeline_media: &'a TimelineMediaService,
+}
+
+impl<'a> Wave<'a> {
+    pub(super) fn new(
+        source: &'a Source,
+        tokens: &'a ThemeTokens,
+        timeline_media: &'a TimelineMediaService,
+    ) -> Self {
+        Self {
+            source,
+            tokens,
+            timeline_media,
+        }
+    }
+}
 
 impl canvas::Program<Message> for Wave<'_> {
     type State = ();
@@ -228,8 +305,8 @@ impl canvas::Program<Message> for Wave<'_> {
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let scale = self.0.tokens.ui_scale;
-        let color = self.0.tokens.ui.accent.to_iced();
+        let scale = self.tokens.ui_scale;
+        let color = self.tokens.ui.accent.to_iced();
         let icon = canvas::Path::new(|builder| {
             let x = bounds.width / 2.0;
             builder.move_to(Point::new(x - 18.0 * scale, 15.0 * scale));
@@ -262,10 +339,9 @@ impl canvas::Program<Message> for Wave<'_> {
             );
         }
         let target_blocks = (280.0 * scale).round().max(1.0) as usize;
-        if let Some(level) = self.1.peaks.load_full().or_else(|| {
-            self.0
-                .timeline_media
-                .cached_waveform(&self.1.asset.id, target_blocks)
+        if let Some(level) = self.source.peaks.load_full().or_else(|| {
+            self.timeline_media
+                .cached_waveform(&self.source.asset.id, target_blocks)
         }) {
             let width = bounds.width.max(1.0);
             let block_count = level.blocks.len();
@@ -292,56 +368,6 @@ impl canvas::Program<Message> for Wave<'_> {
             }
         }
         vec![frame.into_geometry()]
-    }
-}
-
-impl App {
-    pub(in crate::app) fn audio_view<'a>(
-        &'a self,
-        src: &'a Source,
-    ) -> Option<Element<'a, Message>> {
-        let asset = &src.asset;
-        if asset.kind.is_visual() {
-            return None;
-        }
-        let name = Path::new(&asset.relative_path)
-            .file_name()
-            .or_else(|| Path::new(&asset.fallback_absolute_path).file_name())
-            .unwrap_or_default()
-            .to_string_lossy();
-        let info = asset
-            .metadata
-            .audio_streams
-            .first()
-            .map(|stream| {
-                format!(
-                    "{} • {} Hz • {} ch",
-                    stream.codec, stream.sample_rate, stream.channels
-                )
-            })
-            .unwrap_or_else(|| "Audio".into());
-        let scale = self.tokens.ui_scale;
-        Some(
-            container(
-                iced::widget::column![
-                    canvas(Wave(self, src))
-                        .width(280.0 * scale)
-                        .height(96.0 * scale),
-                    text(name)
-                        .size(style::FONT_CONTROL * scale)
-                        .color(self.tokens.ui.text_primary.to_iced()),
-                    text(format!("{info} • {:.3} s", src.len as f64 / 1e6))
-                        .size(style::FONT_HUD * scale)
-                        .font(fonts::GEIST_MONO)
-                        .color(self.tokens.ui.text_secondary.to_iced())
-                ]
-                .spacing(6.0 * scale)
-                .align_x(Alignment::Center),
-            )
-            .center(Fill)
-            .style(|_| panel_container(&self.tokens))
-            .into(),
-        )
     }
 }
 
@@ -627,7 +653,7 @@ impl Widget<Message, Theme, iced::Renderer> for SourceScrubber<'_> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Fill, Length::Fixed(18.0 * self.0.tokens.ui_scale))
+        Size::new(Fill, Length::Fixed(18.0 * self.tokens.ui_scale))
     }
 
     fn layout(
@@ -652,7 +678,7 @@ impl Widget<Message, Theme, iced::Renderer> for SourceScrubber<'_> {
     ) {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<ScrubState>();
-        let source = self.1.snapshot.identity();
+        let source = self.source.snapshot.identity();
         state.sync_source(source);
         if let Some(action) = canvas::Program::update(self, &mut state.drag, event, bounds, cursor)
         {
@@ -669,16 +695,16 @@ impl Widget<Message, Theme, iced::Renderer> for SourceScrubber<'_> {
             iced::Event::Mouse(mouse::Event::CursorMoved { position })
                 if !state.drag
                     && cursor.is_over(bounds)
-                    && self.1.asset.kind == AssetKind::Video =>
+                    && self.source.asset.kind == AssetKind::Video =>
             {
                 let time = (((position.x - bounds.x) / bounds.width.max(1.0)) as f64
-                    * self.1.len as f64)
+                    * self.source.len as f64)
                     .round() as i64;
                 let hover = ScrubHover::moved(
                     state.hover,
                     source,
                     *position,
-                    time.clamp(0, self.1.len.saturating_sub(1).max(0)),
+                    time.clamp(0, self.source.len.saturating_sub(1).max(0)),
                     Instant::now(),
                 );
                 state.hover = Some(hover);
@@ -720,12 +746,11 @@ impl Widget<Message, Theme, iced::Renderer> for SourceScrubber<'_> {
                     shell.request_redraw_at(hover.prefetch_due);
                     return;
                 }
-                if self.1.asset.kind != AssetKind::Video {
+                if self.source.asset.kind != AssetKind::Video {
                     return;
                 }
-                let service = self.0.browser.cards_handle();
-                let path = item_draw::asset_path(&self.1.asset, self.0.project_dir.as_deref());
-                if let Some(next) = state.schedule(&service, path, hover, *now) {
+                let path = item_draw::asset_path(&self.source.asset, self.project_dir);
+                if let Some(next) = state.schedule(&self.cards, path, hover, *now) {
                     shell.request_redraw_at(next);
                 }
             }
@@ -765,14 +790,14 @@ impl Widget<Message, Theme, iced::Renderer> for SourceScrubber<'_> {
         let state = tree.state.downcast_ref::<ScrubState>();
         let hover = state.hover?;
         let now = Instant::now();
-        if state.drag || !hover.visible(self.1.snapshot.identity(), now) {
+        if state.drag || !hover.visible(self.source.snapshot.identity(), now) {
             return None;
         }
-        let service = self.0.browser.cards_handle();
-        let (exact, fast) = source_preview_keys(self.1, self.0.project_dir.as_deref(), hover.time);
-        let picture = service
+        let (exact, fast) = source_preview_keys(self.source, self.project_dir, hover.time);
+        let picture = self
+            .cards
             .full_preview_for(&exact)
-            .or_else(|| service.full_preview_for(&fast))
+            .or_else(|| self.cards.full_preview_for(&fast))
             .or_else(|| {
                 state
                     .displayed_picture
@@ -784,7 +809,7 @@ impl Widget<Message, Theme, iced::Renderer> for SourceScrubber<'_> {
             time: hover.time,
             picture,
             opacity: hover.opacity(now).clamp(0.0, 1.0),
-            tokens: &self.0.tokens,
+            tokens: self.tokens,
         })))
     }
 }

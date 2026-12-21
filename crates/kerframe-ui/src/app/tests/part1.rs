@@ -205,7 +205,7 @@ fn timeline_program_borrows_shared_cache_and_updates_view() -> Result<(), Box<dy
     let mut program = TimelineProgram::new(
         snapshot,
         tokens,
-        viewport,
+        &viewport,
         Arc::new(|| 0),
         Arc::new(|| false),
         &cache,

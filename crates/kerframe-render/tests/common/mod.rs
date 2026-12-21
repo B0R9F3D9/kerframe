@@ -11,6 +11,8 @@
 
 #![expect(
     dead_code,
+    clippy::panic,
+    clippy::disallowed_methods,
     reason = "shared test helpers are consumed selectively by multiple integration test binaries"
 )]
 
@@ -29,17 +31,17 @@ use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError, Plane, V
 use kerframe_render::{Compositor, Nv12Frame, RenderDevice};
 
 /// Standard small test canvas width.
-pub const CANVAS_W: u32 = 320;
+pub(crate) const CANVAS_W: u32 = 320;
 /// Standard small test canvas height.
-pub const CANVAS_H: u32 = 180;
+pub(crate) const CANVAS_H: u32 = 180;
 
 /// 30 fps rational used by synthetic projects.
-pub fn fps30() -> Rational {
+pub(crate) fn fps30() -> Rational {
     Rational::new(30, 1)
 }
 
 /// Builds a 30 fps BT.709 canvas with 48 kHz audio.
-pub fn canvas(width: u32, height: u32) -> CanvasSettings {
+pub(crate) fn canvas(width: u32, height: u32) -> CanvasSettings {
     CanvasSettings {
         width,
         height,
@@ -50,7 +52,7 @@ pub fn canvas(width: u32, height: u32) -> CanvasSettings {
 }
 
 /// Builds an online visual asset with the given logical metadata dimensions.
-pub fn media_asset(
+pub(crate) fn media_asset(
     id: &str,
     kind: AssetKind,
     width: u32,
@@ -72,19 +74,19 @@ pub fn media_asset(
 }
 
 /// Builds a visual track from clips.
-pub fn track(id: &str, kind: TrackKind, clips: Vec<Clip>) -> Arc<Track> {
+pub(crate) fn track(id: &str, kind: TrackKind, clips: Vec<Clip>) -> Arc<Track> {
     let mut track = Track::new(TrackId::from(id), kind, id);
     track.clips = clips.into_iter().map(Arc::new).collect();
     Arc::new(track)
 }
 
 /// Returns a mutable reference to `project.timeline.tracks[track_idx].clips[clip_idx]` via CoW.
-pub fn clip_mut(project: &mut Project, track_idx: usize, clip_idx: usize) -> &mut Clip {
+pub(crate) fn clip_mut(project: &mut Project, track_idx: usize, clip_idx: usize) -> &mut Clip {
     Arc::make_mut(&mut Arc::make_mut(&mut project.timeline.tracks[track_idx]).clips[clip_idx])
 }
 
 /// Builds a media clip starting at `timeline_start` for `duration` microseconds.
-pub fn media_clip(id: &str, asset_id: &str, timeline_start: i64, duration: i64) -> Clip {
+pub(crate) fn media_clip(id: &str, asset_id: &str, timeline_start: i64, duration: i64) -> Clip {
     Clip::new_media(
         ClipId::from(id),
         AssetId::from(asset_id),
@@ -95,16 +97,16 @@ pub fn media_clip(id: &str, asset_id: &str, timeline_start: i64, duration: i64) 
 }
 
 /// Mock provider returning cloned frames keyed by asset id and recording every request.
-pub struct MockProvider {
+pub(crate) struct MockProvider {
     frames: BTreeMap<String, VideoFrame>,
     fail_all: bool,
     /// Recorded `(asset_id, target_pts_us)` pairs in call order.
-    pub calls: Vec<(String, i64)>,
+    pub(crate) calls: Vec<(String, i64)>,
 }
 
 impl MockProvider {
     /// Empty provider that fails every request with `AssetOffline`.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             frames: BTreeMap::new(),
             fail_all: false,
@@ -113,7 +115,7 @@ impl MockProvider {
     }
 
     /// Provider that fails every request with a decode error.
-    pub fn failing() -> Self {
+    pub(crate) fn failing() -> Self {
         Self {
             frames: BTreeMap::new(),
             fail_all: true,
@@ -122,7 +124,7 @@ impl MockProvider {
     }
 
     /// Registers a synthetic frame for `asset_id`.
-    pub fn with(mut self, asset_id: &str, frame: VideoFrame) -> Self {
+    pub(crate) fn with(mut self, asset_id: &str, frame: VideoFrame) -> Self {
         self.frames.insert(asset_id.to_owned(), frame);
         self
     }
@@ -143,7 +145,7 @@ impl FrameProvider for MockProvider {
 }
 
 /// Color metadata with explicit matrix and range.
-pub fn color_meta(matrix: ColorMatrix, range: ColorRange) -> ColorMetadata {
+pub(crate) fn color_meta(matrix: ColorMatrix, range: ColorRange) -> ColorMetadata {
     ColorMetadata {
         matrix,
         range,
@@ -152,7 +154,7 @@ pub fn color_meta(matrix: ColorMatrix, range: ColorRange) -> ColorMetadata {
 }
 
 /// Solid straight-alpha RGBA8 frame.
-pub fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> VideoFrame {
+pub(crate) fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> VideoFrame {
     let mut data = Vec::with_capacity((width * height * 4) as usize);
     for _ in 0..(width * height) {
         data.extend_from_slice(&rgba);
@@ -161,7 +163,7 @@ pub fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> VideoFrame {
 }
 
 /// RGBA8 frame split into four quadrants: top-left, top-right, bottom-left, bottom-right.
-pub fn quadrant_rgba(width: u32, height: u32, colors: [[u8; 4]; 4]) -> VideoFrame {
+pub(crate) fn quadrant_rgba(width: u32, height: u32, colors: [[u8; 4]; 4]) -> VideoFrame {
     let mut data = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
@@ -173,7 +175,12 @@ pub fn quadrant_rgba(width: u32, height: u32, colors: [[u8; 4]; 4]) -> VideoFram
 }
 
 /// Reorders straight RGBA8 bytes into BGRA / ARGB / ABGR memory order.
-pub fn reorder_rgba_frame(rgba: &[u8], width: u32, height: u32, format: PixelFormat) -> VideoFrame {
+pub(crate) fn reorder_rgba_frame(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> VideoFrame {
     let mut data = Vec::with_capacity(rgba.len());
     let (pixels, _remainder) = rgba.as_chunks::<4>();
     for px in pixels {
@@ -197,7 +204,7 @@ pub fn reorder_rgba_frame(rgba: &[u8], width: u32, height: u32, format: PixelFor
 }
 
 /// Solid NV12 frame with the given luma and chroma code values.
-pub fn solid_nv12(
+pub(crate) fn solid_nv12(
     width: u32,
     height: u32,
     y: u8,
@@ -227,7 +234,7 @@ pub fn solid_nv12(
 }
 
 /// Planar YUV420P frame with solid planes.
-pub fn solid_yuv420p(
+pub(crate) fn solid_yuv420p(
     width: u32,
     height: u32,
     y: u8,
@@ -252,7 +259,7 @@ pub fn solid_yuv420p(
 }
 
 /// YUVA420P frame with a solid full-resolution alpha plane.
-pub fn solid_yuva420p(
+pub(crate) fn solid_yuva420p(
     width: u32,
     height: u32,
     y: u8,
@@ -281,7 +288,7 @@ pub fn solid_yuva420p(
 /// P010 10-bit semi-planar frame: the hand-off contract carries FFmpeg's raw MSB-aligned
 /// little-endian words `code << 6` (low 6 bits padding/0). Arguments `y`, `u`, `v` are the
 /// 10-bit code values (`0..=1023`).
-pub fn solid_p010(
+pub(crate) fn solid_p010(
     width: u32,
     height: u32,
     y: u16,
@@ -317,7 +324,7 @@ pub fn solid_p010(
 }
 
 /// Gray8 frame with a solid sample value.
-pub fn solid_gray(width: u32, height: u32, value: u8) -> VideoFrame {
+pub(crate) fn solid_gray(width: u32, height: u32, value: u8) -> VideoFrame {
     VideoFrame::new(
         width,
         height,
@@ -336,7 +343,7 @@ pub fn solid_gray(width: u32, height: u32, value: u8) -> VideoFrame {
 // ---------------------------------------------------------------------------
 
 /// Exact sRGB EOTF: encoded [0, 1] -> linear light.
-pub fn srgb_decode(v: f64) -> f64 {
+pub(crate) fn srgb_decode(v: f64) -> f64 {
     let c = v.clamp(0.0, 1.0);
     if c <= 0.04045 {
         c / 12.92
@@ -346,7 +353,7 @@ pub fn srgb_decode(v: f64) -> f64 {
 }
 
 /// Exact sRGB OETF: linear light -> encoded [0, 1].
-pub fn srgb_encode(linear: f64) -> f64 {
+pub(crate) fn srgb_encode(linear: f64) -> f64 {
     let l = linear.clamp(0.0, 1.0);
     if l <= 0.003_130_8 {
         l * 12.92
@@ -361,13 +368,13 @@ pub fn srgb_encode(linear: f64) -> f64 {
 /// beta = 0.0180539685, 4.5*beta = 0.0812428583) so there is no discontinuity at the
 /// threshold. SDR input conversion no longer uses a BT.709 OETF inverse: every SDR input is
 /// linearized with the exact sRGB EOTF above and RGBA8 preview output re-encodes with sRGB.
-pub const BT709_ALPHA: f64 = 1.099_296_826_8;
+pub(crate) const BT709_ALPHA: f64 = 1.099_296_826_8;
 /// Linear-region slope breakpoint beta.
-pub const BT709_BETA: f64 = 0.018_053_968_5;
+pub(crate) const BT709_BETA: f64 = 0.018_053_968_5;
 /// Continuous power-region breakpoint `4.5 * beta`.
-pub const BT709_BETA_LINEAR: f64 = 4.5 * BT709_BETA;
+pub(crate) const BT709_BETA_LINEAR: f64 = 4.5 * BT709_BETA;
 
-pub fn bt709_oetf(linear: f64) -> f64 {
+pub(crate) fn bt709_oetf(linear: f64) -> f64 {
     let l = linear.clamp(0.0, 1.0);
     if l < BT709_BETA {
         4.5 * l
@@ -378,7 +385,7 @@ pub fn bt709_oetf(linear: f64) -> f64 {
 
 /// SMPTE ST.2084 PQ EOTF reference (f64): encoded [0, 1] -> SDR-white-linear
 /// (`100 cd/m^2 = 1.0`).
-pub fn pq_decode(encoded: f64) -> f64 {
+pub(crate) fn pq_decode(encoded: f64) -> f64 {
     let n = encoded.clamp(0.0, 1.0);
     let m1 = 2610.0 / 16384.0;
     let m2 = 2523.0 / 4096.0 * 128.0;
@@ -408,7 +415,7 @@ fn hlg_inverse_oetf(encoded: f64) -> f64 {
 /// BT.2100 HLG inverse OETF + luminance-based reference OOTF (`Y_S^0.2` scalar gain, gamma
 /// 1.2, BT.2100 luma weights) -> SDR-white-linear (nominal 1000 cd/m^2 peak = 10.0,
 /// 100 cd/m^2 = 1.0).
-pub fn hlg_decode_rgb(display_rgb: [f64; 3]) -> [f64; 3] {
+pub(crate) fn hlg_decode_rgb(display_rgb: [f64; 3]) -> [f64; 3] {
     let scene = [
         hlg_inverse_oetf(display_rgb[0]),
         hlg_inverse_oetf(display_rgb[1]),
@@ -424,26 +431,26 @@ pub fn hlg_decode_rgb(display_rgb: [f64; 3]) -> [f64; 3] {
 }
 
 /// Achromatic convenience wrapper around [`hlg_decode_rgb`].
-pub fn hlg_decode(encoded: f64) -> f64 {
+pub(crate) fn hlg_decode(encoded: f64) -> f64 {
     hlg_decode_rgb([encoded; 3])[0]
 }
 
 /// Converts an sRGB 8-bit channel to linear light.
-pub fn srgb8_to_linear(channel: u8) -> f64 {
+pub(crate) fn srgb8_to_linear(channel: u8) -> f64 {
     srgb_decode(f64::from(channel) / 255.0)
 }
 
 /// Converts linear light to an sRGB 8-bit channel using `floor(0.5 + 255 * x)` (round-half-up).
 /// WGSL `pack4x8unorm` rounding can vary between round-to-even and round-half-up across
 /// backends, so RGBA8 assertions keep a ±1 channel tolerance for exact half-way values.
-pub fn linear_to_srgb8(linear: f64) -> u8 {
+pub(crate) fn linear_to_srgb8(linear: f64) -> u8 {
     (srgb_encode(linear) * 255.0 + 0.5)
         .floor()
         .clamp(0.0, 255.0) as u8
 }
 
 /// Converts an sRGB 8-bit straight RGBA color to linear premultiplied RGBA.
-pub fn linear_premul(rgba: [u8; 4]) -> [f64; 4] {
+pub(crate) fn linear_premul(rgba: [u8; 4]) -> [f64; 4] {
     let a = f64::from(rgba[3]) / 255.0;
     [
         srgb8_to_linear(rgba[0]) * a,
@@ -454,7 +461,7 @@ pub fn linear_premul(rgba: [u8; 4]) -> [f64; 4] {
 }
 
 /// Converts linear premultiplied RGBA over opaque content to sRGB8 straight bytes.
-pub fn linear_to_straight_srgb8(premul: [f64; 4]) -> [u8; 4] {
+pub(crate) fn linear_to_straight_srgb8(premul: [f64; 4]) -> [u8; 4] {
     let a = premul[3].clamp(0.0, 1.0);
     if a <= 0.0 {
         [0, 0, 0, 0]
@@ -471,7 +478,7 @@ pub fn linear_to_straight_srgb8(premul: [f64; 4]) -> [u8; 4] {
 /// Encodes linear-light RGB into limited-range BT.709-matrix 8-bit Y, U, V codes (f64
 /// reference). The SDR output contract is display-referred sRGB: R'G'B' = sRGB_OETF(linear)
 /// before applying the BT.709 luma matrix and limited-range code scaling.
-pub fn linear_rgb_to_nv12_codes(rgb_linear: [f64; 3]) -> (f64, f64, f64) {
+pub(crate) fn linear_rgb_to_nv12_codes(rgb_linear: [f64; 3]) -> (f64, f64, f64) {
     let r = srgb_encode(rgb_linear[0]);
     let g = srgb_encode(rgb_linear[1]);
     let b = srgb_encode(rgb_linear[2]);
@@ -486,7 +493,7 @@ pub fn linear_rgb_to_nv12_codes(rgb_linear: [f64; 3]) -> (f64, f64, f64) {
 // ---------------------------------------------------------------------------
 
 /// Reads a straight RGBA8 pixel from tightly packed frame bytes.
-pub fn pixel_rgba(data: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+pub(crate) fn pixel_rgba(data: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     let offset = ((y * width + x) * 4) as usize;
     [
         data[offset],
@@ -497,7 +504,7 @@ pub fn pixel_rgba(data: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 }
 
 /// Peak signal-to-noise ratio over all bytes (in dB; infinite for identical buffers).
-pub fn psnr(actual: &[u8], expected: &[u8]) -> f64 {
+pub(crate) fn psnr(actual: &[u8], expected: &[u8]) -> f64 {
     assert_eq!(
         actual.len(),
         expected.len(),
@@ -520,7 +527,7 @@ pub fn psnr(actual: &[u8], expected: &[u8]) -> f64 {
 }
 
 /// Maximum absolute per-channel difference between two equal-length buffers.
-pub fn max_channel_diff(actual: &[u8], expected: &[u8]) -> u8 {
+pub(crate) fn max_channel_diff(actual: &[u8], expected: &[u8]) -> u8 {
     actual
         .iter()
         .zip(expected.iter())
@@ -530,7 +537,7 @@ pub fn max_channel_diff(actual: &[u8], expected: &[u8]) -> u8 {
 }
 
 /// Asserts that every byte is within `tolerance` and the overall PSNR meets `min_psnr`.
-pub fn assert_frame_close(
+pub(crate) fn assert_frame_close(
     actual: &[u8],
     expected: &[u8],
     tolerance: u8,
@@ -551,7 +558,7 @@ pub fn assert_frame_close(
 }
 
 /// Asserts that one RGBA pixel is within `tolerance` of `expected` on every channel.
-pub fn assert_pixel_close(
+pub(crate) fn assert_pixel_close(
     data: &[u8],
     width: u32,
     x: u32,
@@ -620,11 +627,11 @@ fn resolve_tool(tool: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-pub fn ffmpeg_bin() -> PathBuf {
+pub(crate) fn ffmpeg_bin() -> PathBuf {
     configured_tool("KERFRAME_FFMPEG").unwrap_or_else(|| resolve_tool("ffmpeg"))
 }
 
-pub fn ffprobe_bin() -> PathBuf {
+pub(crate) fn ffprobe_bin() -> PathBuf {
     if let Some(path) = configured_tool("KERFRAME_FFPROBE") {
         return path;
     }
@@ -687,13 +694,13 @@ fn tool_command(program: &Path) -> Command {
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// RAII temporary directory removed recursively on drop (including during panics).
-pub struct TempDir {
+pub(crate) struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
     /// Creates a unique temporary directory for one test.
-    pub fn new(prefix: &str) -> Self {
+    pub(crate) fn new(prefix: &str) -> Self {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut path = std::env::temp_dir();
         path.push(format!(
@@ -708,17 +715,17 @@ impl TempDir {
     }
 
     /// Absolute path of the temporary directory.
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
     /// Joins a file name inside the temporary directory.
-    pub fn join(&self, name: &str) -> PathBuf {
+    pub(crate) fn join(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
 
     /// Joins a file name inside the temporary directory and returns it as a string.
-    pub fn join_string(&self, name: &str) -> String {
+    pub(crate) fn join_string(&self, name: &str) -> String {
         self.join(name).to_string_lossy().into_owned()
     }
 }
@@ -730,7 +737,7 @@ impl Drop for TempDir {
 }
 
 /// Panics with a clear diagnostic if the `ffmpeg` CLI is not available.
-pub fn require_ffmpeg() {
+pub(crate) fn require_ffmpeg() {
     let program = ffmpeg_bin();
     let output = tool_command(&program)
         .arg("-version")
@@ -752,7 +759,7 @@ pub fn require_ffmpeg() {
 }
 
 /// Panics with a clear diagnostic if the `ffprobe` CLI is not available.
-pub fn require_ffprobe() {
+pub(crate) fn require_ffprobe() {
     let program = ffprobe_bin();
     let output = tool_command(&program)
         .arg("-version")
@@ -774,7 +781,7 @@ pub fn require_ffprobe() {
 }
 
 /// Runs `ffmpeg` with `args` and optional stdin bytes; panics on non-zero exit with stderr.
-pub fn run_ffmpeg(args: &[&str], stdin_bytes: Option<&[u8]>) -> Vec<u8> {
+pub(crate) fn run_ffmpeg(args: &[&str], stdin_bytes: Option<&[u8]>) -> Vec<u8> {
     let program = ffmpeg_bin();
     let mut command = tool_command(&program);
     command
@@ -814,7 +821,7 @@ pub fn run_ffmpeg(args: &[&str], stdin_bytes: Option<&[u8]>) -> Vec<u8> {
 }
 
 /// Probes the first video stream with `ffprobe`; returns an error string on any failure.
-pub fn probe_video(path: &Path) -> Result<BTreeMap<String, String>, String> {
+pub(crate) fn probe_video(path: &Path) -> Result<BTreeMap<String, String>, String> {
     let program = ffprobe_bin();
     let output = tool_command(&program)
         .args([
@@ -850,7 +857,7 @@ pub fn probe_video(path: &Path) -> Result<BTreeMap<String, String>, String> {
 }
 
 /// Decodes one frame index from a video file to raw planar YUV (`yuv420p` or `yuv420p10le`).
-pub fn decode_video_frame_raw(path: &Path, frame_index: u32, pixel_format: &str) -> Vec<u8> {
+pub(crate) fn decode_video_frame_raw(path: &Path, frame_index: u32, pixel_format: &str) -> Vec<u8> {
     let filter = format!("select=eq(n\\,{frame_index})");
     let path_string = path.to_string_lossy();
     run_ffmpeg(
@@ -875,7 +882,7 @@ pub fn decode_video_frame_raw(path: &Path, frame_index: u32, pixel_format: &str)
 
 /// Converts [`Nv12Frame`] bytes into planar `yuv420p` layout (Y, then U, then V) for decoded
 /// rawvideo comparisons without any color conversion.
-pub fn nv12_to_yuv420p(frame: &Nv12Frame) -> Vec<u8> {
+pub(crate) fn nv12_to_yuv420p(frame: &Nv12Frame) -> Vec<u8> {
     let mut out = Vec::with_capacity(frame.y.len() + frame.uv.len());
     out.extend_from_slice(&frame.y);
     let (pairs, _remainder) = frame.uv.as_chunks::<2>();
@@ -889,7 +896,7 @@ pub fn nv12_to_yuv420p(frame: &Nv12Frame) -> Vec<u8> {
 }
 
 /// Creates a headless GPU device paired with a compiled [`Compositor`].
-pub fn setup() -> (RenderDevice, Compositor) {
+pub(crate) fn setup() -> (RenderDevice, Compositor) {
     let gpu = match RenderDevice::new_headless() {
         Ok(gpu) => gpu,
         Err(error) => panic!("headless wgpu device unavailable: {error}"),
@@ -902,14 +909,14 @@ pub fn setup() -> (RenderDevice, Compositor) {
 }
 
 /// Builds a [`Project`] with an empty asset table and explicit track list.
-pub fn project_with_tracks(width: u32, height: u32, tracks: Vec<Arc<Track>>) -> Project {
+pub(crate) fn project_with_tracks(width: u32, height: u32, tracks: Vec<Arc<Track>>) -> Project {
     let mut project = Project::new(canvas(width, height));
     project.timeline.tracks = tracks;
     project
 }
 
 /// Builds a single-track, single-clip [`Project`] referencing synthetic asset `"src"`.
-pub fn single_layer_project(size: u32) -> Project {
+pub(crate) fn single_layer_project(size: u32) -> Project {
     let mut project = Project::new(canvas(size, size));
     project.assets.insert(
         AssetId::from("src"),
@@ -924,7 +931,7 @@ pub fn single_layer_project(size: u32) -> Project {
 }
 
 /// Renders one synthetic [`VideoFrame`] through [`Compositor::render_rgba8`].
-pub fn render_single_frame(
+pub(crate) fn render_single_frame(
     gpu: &RenderDevice,
     compositor: &Compositor,
     width: u32,
@@ -960,7 +967,7 @@ pub fn render_single_frame(
 }
 
 /// Computes the analytical reference sRGB output byte triple for a YUV code tuple.
-pub fn expected_yuv_display(
+pub(crate) fn expected_yuv_display(
     y_code: f64,
     u_code: f64,
     v_code: f64,
@@ -1001,7 +1008,7 @@ pub fn expected_yuv_display(
 }
 
 /// Computes the analytical W3C premultiplied `Multiply` composite result in straight sRGB8.
-pub fn w3c_multiply_expected(bg: Option<[u8; 4]>, fg: [u8; 4], opacity: f32) -> [u8; 4] {
+pub(crate) fn w3c_multiply_expected(bg: Option<[u8; 4]>, fg: [u8; 4], opacity: f32) -> [u8; 4] {
     let base = linear_premul(fg);
     let op = f64::from(opacity);
     let s = [base[0] * op, base[1] * op, base[2] * op, base[3] * op];

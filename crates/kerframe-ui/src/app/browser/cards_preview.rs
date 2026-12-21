@@ -1,5 +1,15 @@
-use super::*;
+use crate::app::browser::BrowserCardsService;
+use crate::app::browser::cards::CardSource;
+use crate::app::browser::cards::Job;
+use crate::app::browser::cards::WorkerPool;
 use iced::advanced::image::{Handle, Image, Renderer};
+use kerframe_core::TimeUs;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 const FAST_CACHE_ENTRIES: usize = 64;
 const EXACT_CACHE_ENTRIES: usize = 10;
@@ -222,15 +232,7 @@ impl BrowserCardsService {
                 inner.wake();
             }),
         };
-        let (lock, cv) = &*WorkerPool::get().preview;
-        if let Some(old) = lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(job)
-        {
-            cancel_job(old);
-        }
-        cv.notify_one();
+        WorkerPool::get().replace_preview(job);
         ticket
     }
 }
@@ -238,6 +240,7 @@ impl BrowserCardsService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn key(path: &str, time: TimeUs, fast: bool) -> PreviewKey {
         PreviewKey {

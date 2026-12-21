@@ -1,6 +1,12 @@
 //! Command-line entrypoint for the `kerframe` NLE binary (`render`, `probe`, `encoders`,
 //! `doctor`, `bench` and isolated `--internal-*` self-spawn probe workers).
 
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the CLI binary intentionally writes machine-readable and human reports to stdout/stderr"
+)]
+
 mod bench;
 mod diagnostics;
 
@@ -490,6 +496,10 @@ fn record_ui_device_lost(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "spawns the kerframe executable to restart the editor after UI device loss"
+)]
 fn restart_editor_command(
     executable: &Path,
     project_path: &Path,

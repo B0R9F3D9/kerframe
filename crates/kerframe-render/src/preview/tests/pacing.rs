@@ -833,7 +833,7 @@ fn dropping_gpu_preview_renderer_wakes_slot_waiter_and_exits()
     project.push_track(track);
     let snapshot = Arc::new(ProjectSnapshot::new(1, project));
     let renderer = PreviewRenderer::spawn_gpu(
-        Arc::clone(&gpu),
+        &gpu,
         None,
         PreviewRendererConfig {
             clock: None,

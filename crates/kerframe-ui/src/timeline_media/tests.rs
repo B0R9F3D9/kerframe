@@ -1,5 +1,7 @@
 //! Tests for the parent module.
 
+#![expect(clippy::disallowed_methods, reason = "test fixture invokes ffmpeg CLI")]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -160,7 +162,7 @@ fn pump_until(
     service: &TimelineMediaService,
     project: &Project,
     viewport: &TimelineViewport,
-    deadline: crate::test_support::Deadline,
+    deadline: &crate::test_support::Deadline,
     mut ready: impl FnMut() -> bool,
 ) -> bool {
     while !deadline.expired() {
@@ -239,7 +241,7 @@ fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
     let tokens = registry
         .resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())
         .expect("tokens");
-    let ready = pump_until(&service, &project, &viewport, deadline, || {
+    let ready = pump_until(&service, &project, &viewport, &deadline, || {
         let frame = service.build_gpu_frame(&snapshot, &tokens, &viewport, 800.0, 300.0);
         frame.peaks.as_ref().is_some_and(|peaks| peaks.count() > 0)
             && frame
@@ -281,7 +283,7 @@ fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
     let service_b = TimelineMediaService::with_cache_root(&cache_root, 2);
     service_b.reset_project(2);
     let deadline = crate::test_support::deadline(Duration::from_secs(30));
-    let ready_b = pump_until(&service_b, &project, &viewport, deadline, || {
+    let ready_b = pump_until(&service_b, &project, &viewport, &deadline, || {
         let frame = service_b.build_gpu_frame(&snapshot, &tokens, &viewport, 800.0, 300.0);
         frame
             .filmstrip
@@ -321,7 +323,7 @@ fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
         .insert(replacement_asset.id.clone(), Arc::new(replacement_asset));
     let replaced_snapshot = kerframe_core::ProjectSnapshot::new(1, replaced.clone());
     let deadline = crate::test_support::deadline(Duration::from_secs(30));
-    let ready_replaced = pump_until(&service_b, &replaced, &viewport, deadline, || {
+    let ready_replaced = pump_until(&service_b, &replaced, &viewport, &deadline, || {
         let frame = service_b.build_gpu_frame(&replaced_snapshot, &tokens, &viewport, 800.0, 300.0);
         frame
             .filmstrip

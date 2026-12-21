@@ -38,26 +38,28 @@ mod imp {
         let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
             return false;
         };
-        let ns_view = appkit.ns_view.as_ptr().cast::<objc::runtime::Object>();
-        // SAFETY: `ns_view` comes from a valid AppKit window handle supplied by Iced,
-        // and all Objective-C messages below run on the UI thread.
-        unsafe {
-            use objc::runtime::{Object, YES};
-            use objc::{msg_send, sel, sel_impl};
+        use objc::runtime::{Object, YES};
+        use objc::{msg_send, sel, sel_impl};
 
-            let _: () = msg_send![ns_view, setWantsLayer: YES];
-            let layer: *mut Object = msg_send![ns_view, layer];
-            if layer.is_null() {
-                return false;
-            }
-            let space = cg::create_srgb();
-            if space.is_null() {
-                return false;
-            }
-            let applied = apply_colorspace(layer, space, 0);
-            cg::release(space);
-            applied
+        let ns_view = appkit.ns_view.as_ptr().cast::<Object>();
+        // SAFETY: `ns_view` comes from a valid AppKit window handle supplied by Iced,
+        // and the message runs on the UI thread.
+        let _: () = unsafe { msg_send![ns_view, setWantsLayer: YES] };
+        // SAFETY: `ns_view` is a live AppKit view on the UI thread; `layer` is its optional backing layer.
+        let layer: *mut Object = unsafe { msg_send![ns_view, layer] };
+        if layer.is_null() {
+            return false;
         }
+        // SAFETY: CoreGraphics returns a +1 retained sRGB color-space reference or null.
+        let space = unsafe { cg::create_srgb() };
+        if space.is_null() {
+            return false;
+        }
+        // SAFETY: `layer` and `space` are live on the UI thread for the duration of the call.
+        let applied = unsafe { apply_colorspace(layer, space, 0) };
+        // SAFETY: `space` was created by `cg::create_srgb` and has not been released yet.
+        unsafe { cg::release(space) };
+        applied
     }
 
     unsafe fn apply_colorspace(
@@ -107,13 +109,13 @@ mod imp {
             fn CGColorSpaceRelease(space: *mut c_void);
         }
 
-        pub unsafe fn create_srgb() -> *mut c_void {
+        pub(super) unsafe fn create_srgb() -> *mut c_void {
             // SAFETY: CoreGraphics exports the immutable `kCGColorSpaceSRGB` CFString
             // symbol and returns a +1 retained color-space reference.
             unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) }
         }
 
-        pub unsafe fn release(space: *mut c_void) {
+        pub(super) unsafe fn release(space: *mut c_void) {
             if !space.is_null() {
                 // SAFETY: `space` is an owned CGColorSpaceRef returned by `create_srgb`.
                 unsafe { CGColorSpaceRelease(space) };

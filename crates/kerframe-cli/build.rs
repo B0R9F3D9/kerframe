@@ -26,6 +26,10 @@ fn repository_root() -> Option<std::path::PathBuf> {
     Some(manifest_dir.join("../.."))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "build script reads the repository commit for release diagnostics"
+)]
 fn git_commit() -> Option<String> {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")?;
     let output = std::process::Command::new("git")

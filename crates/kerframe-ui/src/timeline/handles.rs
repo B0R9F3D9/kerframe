@@ -1,5 +1,19 @@
-use super::*;
+use crate::ActiveInteractiveEdit;
+use crate::InteractiveEditKind;
+use crate::fonts;
+use crate::timeline::TimelineMode;
+use crate::timeline::TimelineProgram;
+use crate::timeline::TimelineState;
+use crate::timeline::TimelineTool;
+use crate::timeline::move_drag;
+use crate::timeline::snap_time_us_with_context;
+use crate::timeline_geometry::TimelineViewport;
+use crate::timeline_geometry::TrackLayout;
+use crate::timeline_geometry::visible_clips;
+use iced::widget::canvas;
+use iced::{Point, Rectangle, Size};
 use kerframe_core::{Animated, EditCommand as Cmd, PropertyChange, TrimEdge};
+use kerframe_core::{Clip, ClipId, TimeUs, TrackKind};
 use kerframe_render::PreviewOverride;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -575,13 +589,13 @@ impl TimelineProgram<'_> {
     pub(super) fn draw_handles(
         &self,
         frame: &mut canvas::Frame,
-        v: TimelineViewport,
+        v: &TimelineViewport,
         state: &TimelineState,
     ) {
-        let g = TrackLayout::new(&v, self.tokens.ui_scale);
+        let g = TrackLayout::new(v, self.tokens.ui_scale);
         let n = &self.tokens.nle;
         let command = state.handle.as_ref().and_then(|d| d.command.as_ref());
-        self.draw_fade_handles(frame, &v, state);
+        self.draw_fade_handles(frame, v, state);
         let range = match command {
             Some(Cmd::SetWorkArea { range }) => *range,
             _ => self.snapshot.project().timeline.work_area,
@@ -685,14 +699,14 @@ impl TimelineProgram<'_> {
     pub(super) fn draw_volume_lines(
         &self,
         frame: &mut canvas::Frame,
-        v: TimelineViewport,
+        v: &TimelineViewport,
         state: &TimelineState,
     ) {
         if self.mode == TimelineMode::RulerOnly {
             return;
         }
         let project = self.snapshot.project();
-        let g = TrackLayout::new(&v, self.tokens.ui_scale);
+        let g = TrackLayout::new(v, self.tokens.ui_scale);
         let line = &self.tokens.nle.clip_volume_line;
         let active = state.handle.as_ref().and_then(|drag| match &drag.handle {
             Handle::Volume(id, top, bottom) if drag.command.is_some() => {

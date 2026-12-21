@@ -12,6 +12,10 @@ mod still_frame;
 mod top_menu;
 mod widgets;
 
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench_support;
+
 pub use model::Action;
 pub use model::view_mode::ViewMode;
 pub use runtime::subscriptions::{
@@ -24,21 +28,20 @@ use top_menu::{MenuItemId, SafeTriangle, SubmenuId};
 use widgets::elided::ElidedText;
 pub(super) use widgets::{controls, elided, menu};
 type MenuTarget = (iced::Point, Option<ClipId>, Option<TrackId>, TimeUs);
-use kerframe_core::{PropertyChange, Track, TrackKind};
+use kerframe_core::{PropertyChange, TrackKind};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use iced::widget::{button, canvas, container, row, shader, space, text};
-use iced::{Alignment, Element, Fill, Length, Subscription, Task, Theme};
+use iced::Theme;
+use iced::widget::canvas;
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
-    ApplyOutcome, ArcSwapOption, AssetId, CanvasSettings, ClipId, CoreError, EditCommand,
-    EditSource, GpuAdapterPolicy, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs,
-    TrackId, Transaction,
+    ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, MediaBinId,
+    Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId, Transaction,
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
@@ -46,25 +49,21 @@ use kerframe_render::{
 };
 
 use crate::fonts;
-use crate::gpu_runtime::{
-    DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot, install_gpu_hooks,
-};
-use crate::macos;
+use crate::gpu_runtime::{DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot};
 use crate::persist::LatestFileWriter;
-use crate::player::{MetersProgram, PlayerFrameState, PlayerProgram};
 use crate::preview_control::{ActiveInteractiveEdit, PreviewController};
 use crate::settings::Settings;
 use crate::style;
-use crate::style::{button_ghost, button_primary, panel_container};
+use crate::style::button_ghost;
 use crate::theme::{
-    DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc, iced_theme,
+    DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc,
 };
 use crate::timeline::{
-    TimecodeProgram, TimelineMessage, TimelineMode, TimelineProgram, TimelineTool, TimelineView,
-    TimelineViewport, TimelineWidget, ZOOM_BUTTON_FACTOR, timeline_bound_us, timeline_end_us,
+    TimelineMessage, TimelineTool, TimelineView, TimelineViewport, timeline_bound_us,
+    timeline_end_us,
 };
 use crate::timeline_media::TimelineMediaService;
-use crate::transport::{Transport, TransportPlaybackEvent, transport_monotonic_ns};
+use crate::transport::{Transport, TransportPlaybackEvent};
 use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
 
 #[derive(Default, Clone)]
@@ -336,6 +335,12 @@ pub enum Message {
     OpenRecentMenu,
     ResetLayout,
     FileDropped(PathBuf),
+    ImportCompleted {
+        generation: u64,
+        path: PathBuf,
+        destination: import_contract::Destination,
+        result: Box<Result<import_contract::PreparedImport, String>>,
+    },
     #[cfg(test)]
     ImportFinished {
         generation: u64,
@@ -675,7 +680,7 @@ fn project_is_empty(project: &Project) -> bool {
 }
 
 fn build_preview_renderer(
-    gpu: Arc<GpuContext>,
+    gpu: &Arc<GpuContext>,
     project_dir: Option<PathBuf>,
     transport: Arc<Transport>,
 ) -> Result<Arc<dyn PreviewBackend>, String> {
@@ -769,27 +774,16 @@ impl App {
 
     #[must_use]
     pub fn timeline_viewport(&self, width: f32) -> TimelineViewport {
-        self.with_track_heights(self.timeline_view.viewport(width))
+        self.with_track_heights(&self.timeline_view.viewport(width))
     }
 
-    fn with_track_heights(&self, viewport: TimelineViewport) -> TimelineViewport {
-        let heights = self
-            .snapshot
-            .project()
-            .timeline
-            .tracks
-            .iter()
-            .map(|track| {
-                self.track_heights
-                    .get(&track.id)
-                    .copied()
-                    .unwrap_or(crate::timeline::DEFAULT_TRACK_HEIGHT)
-            })
-            .collect();
-        let mut view = viewport.with_track_heights(heights);
-        view.track_heights
-            .arrange(self.snapshot.project(), self.snap_enabled);
-        view
+    fn with_track_heights(&self, viewport: &TimelineViewport) -> TimelineViewport {
+        crate::timeline_geometry::apply_track_heights(
+            viewport,
+            self.snapshot.project(),
+            &self.track_heights,
+            self.snap_enabled,
+        )
     }
 
     /// Session-only track height in logical pixels; never touches `Project`, `Undo/Redo` or
@@ -1279,13 +1273,13 @@ impl App {
             return;
         }
         let viewport = self
-            .with_track_heights(self.timeline_view.viewport(width))
+            .with_track_heights(&self.timeline_view.viewport(width))
             .without_ruler();
         self.timeline_media.sync_visible(
             self.project_generation,
             self.snapshot.project(),
             self.project_dir.as_deref(),
-            viewport,
+            &viewport,
             width,
             height,
             self.tokens.ui_scale,

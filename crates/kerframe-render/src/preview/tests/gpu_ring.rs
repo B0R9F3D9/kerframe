@@ -19,7 +19,7 @@ fn real_gpu_preview_applies_override_without_mutating_snapshot()
     project.timeline.tracks.push(Arc::new(track));
     let snapshot = Arc::new(ProjectSnapshot::new(1, project));
     let renderer = PreviewRenderer::spawn_gpu(
-        gpu,
+        &gpu,
         None,
         PreviewRendererConfig {
             clock: None,
@@ -138,7 +138,7 @@ fn gpu_preview_ring_reuses_slots_only_after_lease_release_and_resizes()
     project.canvas.fps = Rational::new(30, 1);
     let project = snapshot(project);
     let renderer = PreviewRenderer::spawn_gpu(
-        Arc::clone(&gpu),
+        &gpu,
         None,
         PreviewRendererConfig {
             clock: None,
@@ -208,7 +208,7 @@ fn gpu_preview_slot_stays_reserved_while_ui_bind_group_lease_is_held()
     project.canvas.fps = Rational::new(30, 1);
     let project = snapshot(project);
     let renderer = PreviewRenderer::spawn_gpu(
-        Arc::clone(&gpu),
+        &gpu,
         None,
         PreviewRendererConfig {
             clock: None,
@@ -275,7 +275,7 @@ fn gpu_preview_progresses_during_playback_while_ui_holds_one_slot_and_present_ep
     let clock = Arc::new(TestClock::new(0, true));
     let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
     let renderer = PreviewRenderer::spawn_gpu(
-        Arc::clone(&gpu),
+        &gpu,
         None,
         PreviewRendererConfig {
             clock: Some(clock_trait),
@@ -347,7 +347,7 @@ fn gpu_preview_texture_matches_reference_render_colors_on_metal()
     project.timeline.tracks.push(Arc::new(track));
     let snapshot = snapshot(project);
     let renderer = PreviewRenderer::spawn_gpu(
-        Arc::clone(&gpu),
+        &gpu,
         None,
         PreviewRendererConfig {
             clock: None,
@@ -453,7 +453,7 @@ fn real_gpu_compositor_preview_connects_when_device_is_available()
     project.timeline.tracks.push(Arc::new(track));
     let snapshot = snapshot(project);
     let renderer = PreviewRenderer::spawn_gpu(
-        gpu,
+        &gpu,
         None,
         PreviewRendererConfig {
             clock: None,
@@ -593,7 +593,7 @@ fn real_gpu_preview_renders_all_scales_and_scrub_sizes_including_odd_rgba()
         project.push_track(track);
         let snapshot = Arc::new(ProjectSnapshot::new(1, project));
         let renderer = PreviewRenderer::spawn_gpu(
-            Arc::clone(&gpu),
+            &gpu,
             None,
             PreviewRendererConfig {
                 clock: None,

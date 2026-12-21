@@ -3,15 +3,16 @@
 pub(crate) use super::*;
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::timeline::TimelineMode;
 use iced::mouse;
-use iced::widget::canvas;
-use iced::{Point, Rectangle};
+use iced::widget::{canvas, text};
+use iced::{Element, Point, Rectangle};
 use kerframe_core::{
-    CanvasSettings, Clip, ClipId, EditCommand, EditSource, Project, Rational, TextClipData, TimeUs,
-    Track, TrackId, TrackKind, Transaction,
+    ArcSwapOption, CanvasSettings, Clip, ClipId, EditCommand, EditSource, Project, Rational,
+    TextClipData, TimeUs, Track, TrackId, TrackKind, Transaction,
 };
 
 use super::{Action, App, EditorOptions, Message, scale_label};
@@ -30,6 +31,12 @@ use crate::timeline::{
 };
 use crate::transport::Transport;
 use kerframe_render::{PreviewOverride, PreviewScale};
+
+/// Synthetic redraw timestamp for tests that only need a well-formed iced event payload.
+pub(crate) fn test_redraw_instant() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
 
 struct TestPreviewBackend {
     renderer: Arc<PreviewRenderer<kerframe_render::RgbaFrame>>,
@@ -139,7 +146,7 @@ fn timeline_program<'a>(app: &App, cache: &'a canvas::Cache) -> TimelineProgram<
     TimelineProgram::new(
         Arc::clone(&app.snapshot),
         app.tokens.clone(),
-        viewport,
+        &viewport,
         Arc::new(move || transport_playhead.playhead_us()),
         Arc::new(move || transport_playing.is_playing()),
         cache,

@@ -15,11 +15,20 @@ pub(crate) use super::item_draw::{
 };
 use super::item_draw::{Inspection, InspectionInfo, clock, icon, inspect_lines};
 use super::monitor::{Pace, ScrubPacer};
-use super::*;
+use crate::app::Message;
+use crate::app::ViewMode;
+use crate::app::browser::EntryKind;
+use crate::app::browser::Event;
+use crate::app::browser::cards;
 use crate::app::browser::directory::DirSnapshot;
+use crate::app::elided;
+use crate::app::import_contract::Destination;
+use crate::fonts;
 use crate::gpu_primitives::BrowserFilmstripPrimitive;
 use crate::style;
 use crate::theme::ThemeTokens;
+use crate::timeline_geometry::{TimelineView, TimelineViewport};
+use iced::Fill;
 use iced::advanced::graphics::geometry::Renderer as GeometryRenderer;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, Widget, tree};
@@ -27,7 +36,11 @@ use iced::advanced::{Clipboard, Renderer as _, Shell};
 use iced::widget::canvas;
 use iced::{Element, Length, Point, Rectangle, Size, Theme, Vector};
 use iced_wgpu::primitive::Renderer as PrimitiveRenderer;
-use std::sync::Arc;
+use kerframe_core::{ArcSwapOption, AssetId, AssetKind, Project, ProjectSnapshot, TimeUs};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DRAG_THRESHOLD: f32 = 6.0;
@@ -1643,7 +1656,13 @@ impl CardListModel for ExplorerListModel<'_> {
     }
 }
 
-fn snap_drop_time(app: &App, viewport: &TimelineViewport, width: f32, raw_time: TimeUs) -> TimeUs {
+fn snap_drop_time(
+    project: &Project,
+    playhead_us: TimeUs,
+    viewport: &TimelineViewport,
+    width: f32,
+    raw_time: TimeUs,
+) -> TimeUs {
     if width <= 0.0 {
         return raw_time;
     }
@@ -1657,8 +1676,8 @@ fn snap_drop_time(app: &App, viewport: &TimelineViewport, width: f32, raw_time: 
             best = candidate.max(0);
         }
     };
-    consider(app.transport.playhead_us());
-    for track in &app.snapshot.project().timeline.tracks {
+    consider(playhead_us);
+    for track in &project.timeline.tracks {
         for clip in &track.clips {
             consider(clip.timeline_start);
             consider(clip.timeline_end());
@@ -1667,8 +1686,60 @@ fn snap_drop_time(app: &App, viewport: &TimelineViewport, width: f32, raw_time: 
     best.max(0)
 }
 
+/// Data required to resolve a timeline drop without borrowing the application shell.
+pub(crate) struct TimelineDropTarget<'a> {
+    pub view: TimelineView,
+    pub project: &'a Project,
+    pub track_heights: &'a BTreeMap<kerframe_core::TrackId, f32>,
+    pub snap_enabled: bool,
+    pub playhead_us: TimeUs,
+}
+
+impl TimelineDropTarget<'_> {
+    fn viewport(&self, width: f32) -> TimelineViewport {
+        crate::timeline_geometry::apply_track_heights(
+            &self.view.viewport(width),
+            self.project,
+            self.track_heights,
+            self.snap_enabled,
+        )
+        .without_ruler()
+    }
+}
+
+enum DropTargetKind<'a> {
+    Pool,
+    Timeline(TimelineDropTarget<'a>),
+}
+
 /// Masks the pointer during internal drag and paints a theme-driven drop highlight.
-pub(crate) struct DropTarget<'a>(pub &'a App, pub bool);
+pub(crate) struct DropTarget<'a> {
+    drag: DragSlot,
+    tokens: &'a ThemeTokens,
+    target: DropTargetKind<'a>,
+}
+
+impl<'a> DropTarget<'a> {
+    pub(crate) fn pool(drag: DragSlot, tokens: &'a ThemeTokens) -> Self {
+        Self {
+            drag,
+            tokens,
+            target: DropTargetKind::Pool,
+        }
+    }
+
+    pub(crate) fn timeline(
+        drag: DragSlot,
+        tokens: &'a ThemeTokens,
+        target: TimelineDropTarget<'a>,
+    ) -> Self {
+        Self {
+            drag,
+            tokens,
+            target: DropTargetKind::Timeline(target),
+        }
+    }
+}
 
 impl canvas::Program<Message> for DropTarget<'_> {
     type State = ();
@@ -1680,8 +1751,7 @@ impl canvas::Program<Message> for DropTarget<'_> {
         bounds: Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        let drag = self.0.browser.drag_handle();
-        if drag.load().is_none() {
+        if self.drag.load().is_none() {
             return None;
         }
         if matches!(
@@ -1700,24 +1770,30 @@ impl canvas::Program<Message> for DropTarget<'_> {
             ))
         ) {
             let pos = cursor.position_in(bounds)?;
-            let payload = drag.swap(None)?;
-            let destination = if self.1 {
-                Destination::Pool
-            } else {
-                let viewport = self.0.timeline_viewport(bounds.width).without_ruler();
-                let geometry = crate::timeline::TrackLayout::new(&viewport, self.0.tokens.ui_scale);
-                let track = self
-                    .0
-                    .snapshot
-                    .project()
-                    .timeline
-                    .tracks
-                    .get(geometry.track_index_at_y(pos.y));
-                let raw_time = viewport.x_to_time(pos.x).max(0);
-                Destination::Timeline(
-                    snap_drop_time(self.0, &viewport, bounds.width, raw_time),
-                    track.map(|t| t.id.clone()),
-                )
+            let payload = self.drag.swap(None)?;
+            let destination = match &self.target {
+                DropTargetKind::Pool => Destination::Pool,
+                DropTargetKind::Timeline(target) => {
+                    let viewport = target.viewport(bounds.width);
+                    let geometry =
+                        crate::timeline::TrackLayout::new(&viewport, self.tokens.ui_scale);
+                    let track = target
+                        .project
+                        .timeline
+                        .tracks
+                        .get(geometry.track_index_at_y(pos.y));
+                    let raw_time = viewport.x_to_time(pos.x).max(0);
+                    Destination::Timeline(
+                        snap_drop_time(
+                            target.project,
+                            target.playhead_us,
+                            &viewport,
+                            bounds.width,
+                            raw_time,
+                        ),
+                        track.map(|track| track.id.clone()),
+                    )
+                }
             };
             return Some(
                 canvas::Action::publish(Message::Browser(Event::Drop(
@@ -1738,62 +1814,66 @@ impl canvas::Program<Message> for DropTarget<'_> {
         bounds: Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let Some(payload) = self.0.browser.drag_handle().load_full() else {
+        let Some(payload) = self.drag.load_full() else {
             return Vec::new();
         };
         let Some(pos) = cursor.position_in(bounds) else {
             return Vec::new();
         };
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let tokens = &self.0.tokens;
+        let tokens = self.tokens;
         let color = tokens.nle.selection_ring.to_iced();
-        if self.1 {
-            frame.fill_rectangle(
-                Point::ORIGIN,
-                bounds.size(),
-                tokens.nle.work_area_fill.to_iced(),
-            );
-            frame.stroke_rectangle(
-                Point::ORIGIN,
-                bounds.size(),
-                canvas::Stroke::default()
-                    .with_color(color)
-                    .with_width(tokens.metrics.border_width.max(1.0)),
-            );
-        } else {
-            let viewport = self.0.timeline_viewport(bounds.width).without_ruler();
-            let layout = crate::timeline::TrackLayout::new(&viewport, tokens.ui_scale);
-            let index = layout.track_index_at_y(pos.y);
-            frame.fill_rectangle(
-                Point::new(0.0, layout.track_top(index)),
-                Size::new(bounds.width, layout.track_height_at(index)),
-                tokens.nle.work_area_fill.to_iced(),
-            );
-            let snapped = snap_drop_time(
-                self.0,
-                &viewport,
-                bounds.width,
-                viewport.x_to_time(pos.x).max(0),
-            );
-            let guide_x = viewport.time_to_x(snapped).clamp(0.0, bounds.width);
-            frame.fill_rectangle(
-                Point::new(guide_x, 0.0),
-                Size::new(tokens.metrics.border_width, bounds.height),
-                color,
-            );
-            let label = match &*payload {
-                DragPayload::Path(path) => path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                DragPayload::Asset(id) => id.to_string(),
-            };
-            let mut text = canvas::Text::from(label);
-            text.position = Point::new(pos.x + 8.0, pos.y);
-            text.color = tokens.ui.text_primary.to_iced();
-            text.size = (style::FONT_CONTROL * tokens.ui_scale).into();
-            text.font = fonts::GEIST_MONO;
-            frame.fill_text(text);
+        match &self.target {
+            DropTargetKind::Pool => {
+                frame.fill_rectangle(
+                    Point::ORIGIN,
+                    bounds.size(),
+                    tokens.nle.work_area_fill.to_iced(),
+                );
+                frame.stroke_rectangle(
+                    Point::ORIGIN,
+                    bounds.size(),
+                    canvas::Stroke::default()
+                        .with_color(color)
+                        .with_width(tokens.metrics.border_width.max(1.0)),
+                );
+            }
+            DropTargetKind::Timeline(target) => {
+                let viewport = target.viewport(bounds.width);
+                let layout = crate::timeline::TrackLayout::new(&viewport, tokens.ui_scale);
+                let index = layout.track_index_at_y(pos.y);
+                frame.fill_rectangle(
+                    Point::new(0.0, layout.track_top(index)),
+                    Size::new(bounds.width, layout.track_height_at(index)),
+                    tokens.nle.work_area_fill.to_iced(),
+                );
+                let snapped = snap_drop_time(
+                    target.project,
+                    target.playhead_us,
+                    &viewport,
+                    bounds.width,
+                    viewport.x_to_time(pos.x).max(0),
+                );
+                let guide_x = viewport.time_to_x(snapped).clamp(0.0, bounds.width);
+                frame.fill_rectangle(
+                    Point::new(guide_x, 0.0),
+                    Size::new(tokens.metrics.border_width, bounds.height),
+                    color,
+                );
+                let label = match &*payload {
+                    DragPayload::Path(path) => path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    DragPayload::Asset(id) => id.to_string(),
+                };
+                let mut text = canvas::Text::from(label);
+                text.position = Point::new(pos.x + 8.0, pos.y);
+                text.color = tokens.ui.text_primary.to_iced();
+                text.size = (style::FONT_CONTROL * tokens.ui_scale).into();
+                text.font = fonts::GEIST_MONO;
+                frame.fill_text(text);
+            }
         }
         vec![frame.into_geometry()]
     }
@@ -1804,7 +1884,9 @@ impl canvas::Program<Message> for DropTarget<'_> {
 /// When no internal drag is active it only records the last cursor position and never captures
 /// events, so ordinary clicks produce no `App::Message` traffic.
 pub(crate) struct DragOverlay<'a> {
-    pub app: &'a App,
+    pub cursor_tracker: Arc<Mutex<Point>>,
+    pub drag: DragSlot,
+    pub tokens: &'a ThemeTokens,
 }
 
 impl canvas::Program<Message> for DragOverlay<'_> {
@@ -1818,11 +1900,11 @@ impl canvas::Program<Message> for DragOverlay<'_> {
         cursor: iced::mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
         if let iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) = event
-            && let Ok(mut tracker) = self.app.cursor_tracker.lock()
+            && let Ok(mut tracker) = self.cursor_tracker.lock()
         {
             *tracker = *position;
         }
-        if !self.app.browser.has_drag() {
+        if self.drag.load().is_none() {
             return None;
         }
         let cancel = matches!(
@@ -1861,13 +1943,13 @@ impl canvas::Program<Message> for DragOverlay<'_> {
         bounds: Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let Some(payload) = self.app.browser.drag_handle().load_full() else {
+        let Some(payload) = self.drag.load_full() else {
             return Vec::new();
         };
         let Some(pos) = cursor.position_in(bounds) else {
             return Vec::new();
         };
-        let tokens = &self.app.tokens;
+        let tokens = self.tokens;
         let label = match &*payload {
             DragPayload::Path(path) => path
                 .file_name()

@@ -7,25 +7,30 @@
 //! the assertions are robust across GPU backends while still enforcing tight per-channel
 //! tolerances and PSNR thresholds.
 
-pub use std::sync::Arc;
+#![expect(
+    clippy::panic,
+    reason = "golden test helpers report setup failures directly"
+)]
 
-pub use crate::common::{
+pub(crate) use std::sync::Arc;
+
+pub(crate) use crate::common::{
     CANVAS_H, CANVAS_W, MockProvider, assert_frame_close, assert_pixel_close, canvas, clip_mut,
     color_meta, hlg_decode, hlg_decode_rgb, linear_premul, linear_rgb_to_nv12_codes,
     linear_to_srgb8, max_channel_diff, media_asset, media_clip, nv12_to_yuv420p, pixel_rgba,
     pq_decode, quadrant_rgba, reorder_rgba_frame, solid_gray, solid_nv12, solid_p010, solid_rgba,
     solid_yuv420p, solid_yuva420p, srgb_decode, srgb_encode, srgb8_to_linear, track,
 };
-pub use kerframe_core::{
+pub(crate) use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, BlendMode, Clip, ClipId, ColorMatrix,
     ColorMetadata, ColorRange, Crop, EditCommand, EditSource, LayerParams, PixelFormat, Project,
     ProjectEngine, PropertyChange, Rgba, TimeRemap, Track, TrackId, TrackKind, Transaction,
     TransferFunction, Transform, TrimEdge, Vec2,
 };
-pub use kerframe_media::{Plane, VideoFrame};
-pub use kerframe_render::{Compositor, PreviewOverride, RenderDevice, RenderError};
+pub(crate) use kerframe_media::{Plane, VideoFrame};
+pub(crate) use kerframe_render::{Compositor, PreviewOverride, RenderDevice, RenderError};
 
-pub fn setup() -> (RenderDevice, Compositor) {
+pub(crate) fn setup() -> (RenderDevice, Compositor) {
     let gpu = match RenderDevice::new_headless() {
         Ok(gpu) => gpu,
         Err(error) => panic!("headless wgpu device unavailable: {error}"),
@@ -37,18 +42,18 @@ pub fn setup() -> (RenderDevice, Compositor) {
     (gpu, compositor)
 }
 
-pub fn project_with_tracks(width: u32, height: u32, tracks: Vec<Arc<Track>>) -> Project {
+pub(crate) fn project_with_tracks(width: u32, height: u32, tracks: Vec<Arc<Track>>) -> Project {
     let mut project = Project::new(canvas(width, height));
     project.timeline.tracks = tracks;
     project
 }
 
-pub fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+pub(crate) fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-pub fn reference_two_layer_scene(width: u32, height: u32) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn reference_two_layer_scene(width: u32, height: u32) -> (Vec<u8>, Vec<u8>) {
     let bg_left = [30_u8, 60, 200, 255];
     let bg_right = [200_u8, 90, 40, 255];
     let fg = [220_u8, 180, 60, 160];
@@ -129,7 +134,7 @@ pub fn reference_two_layer_scene(width: u32, height: u32) -> (Vec<u8>, Vec<u8>) 
     (expected, vec![fg[0], fg[1], fg[2], fg[3]])
 }
 
-pub fn two_layer_project() -> Project {
+pub(crate) fn two_layer_project() -> Project {
     let mut project = project_with_tracks(
         CANVAS_W,
         CANVAS_H,
@@ -181,7 +186,7 @@ pub fn two_layer_project() -> Project {
     project
 }
 
-pub fn two_layer_provider() -> MockProvider {
+pub(crate) fn two_layer_provider() -> MockProvider {
     let bg = quadrant_rgba(
         CANVAS_W,
         CANVAS_H,
@@ -196,7 +201,7 @@ pub fn two_layer_provider() -> MockProvider {
     MockProvider::new().with("bg", bg).with("fg", fg)
 }
 
-pub fn expected_yuv_display(
+pub(crate) fn expected_yuv_display(
     y_code: f64,
     u_code: f64,
     v_code: f64,
@@ -237,7 +242,7 @@ pub fn expected_yuv_display(
     ]
 }
 
-pub fn render_single_frame(
+pub(crate) fn render_single_frame(
     gpu: &RenderDevice,
     compositor: &Compositor,
     width: u32,
@@ -272,7 +277,7 @@ pub fn render_single_frame(
     }
 }
 
-pub fn pattern_project(width: u32, height: u32) -> Project {
+pub(crate) fn pattern_project(width: u32, height: u32) -> Project {
     let mut project = project_with_tracks(
         width,
         height,
@@ -289,7 +294,7 @@ pub fn pattern_project(width: u32, height: u32) -> Project {
     project
 }
 
-pub fn gradient_provider(width: u32, height: u32) -> MockProvider {
+pub(crate) fn gradient_provider(width: u32, height: u32) -> MockProvider {
     let mut data = Vec::with_capacity((width * height * 4) as usize);
     let max_x = width.saturating_sub(1).max(1);
     for y in 0..height {
@@ -305,7 +310,7 @@ pub fn gradient_provider(width: u32, height: u32) -> MockProvider {
     MockProvider::new().with("pat", frame)
 }
 
-pub fn checkerboard_provider(width: u32, height: u32) -> MockProvider {
+pub(crate) fn checkerboard_provider(width: u32, height: u32) -> MockProvider {
     let mut data = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
@@ -322,7 +327,7 @@ pub fn checkerboard_provider(width: u32, height: u32) -> MockProvider {
     MockProvider::new().with("pat", frame)
 }
 
-pub const YUV_PARITY_DIMENSIONS: [(u32, u32); 7] = [
+pub(crate) const YUV_PARITY_DIMENSIONS: [(u32, u32); 7] = [
     (160, 90),
     (164, 90),
     (162, 90),

@@ -25,7 +25,7 @@ use crate::gpu_primitives::{
     ThumbnailAtlas, TileKey, encode_filmstrip_slots, encode_peak_bars_i16,
 };
 use crate::theme::ThemeTokens;
-use crate::timeline_geometry::{TimelineGeometry, TimelineViewport, ViewportArg, visible_clips};
+use crate::timeline_geometry::{TimelineGeometry, TimelineViewport, visible_clips};
 
 /// Base `.peaks` resolution requested by the timeline.
 pub const TIMELINE_PEAK_STEP_MS: u32 = 10;
@@ -269,10 +269,10 @@ impl TimelineMediaState {
             .cloned()
     }
 
-    fn forget_event(&mut self, event: MediaEvent) {
+    fn forget_event(&mut self, event: &MediaEvent) {
         match event {
             MediaEvent::Peaks { batch_id, .. } => {
-                if let Some(pending) = self.pending_peaks.remove(&batch_id) {
+                if let Some(pending) = self.pending_peaks.remove(batch_id) {
                     self.pending_peak_keys.remove(&(
                         pending.asset_id,
                         pending.generation,
@@ -283,7 +283,7 @@ impl TimelineMediaState {
                 }
             }
             MediaEvent::Thumbnails { batch_id, .. } => {
-                if let Some(pending) = self.pending_thumbnails.remove(&batch_id) {
+                if let Some(pending) = self.pending_thumbnails.remove(batch_id) {
                     if let Some(cancel) = pending.cancel {
                         cancel.cancel();
                     }
@@ -308,9 +308,9 @@ impl TimelineMediaState {
         self.gpu_frame = None;
     }
 
-    fn peak_job_not_started(&mut self, batch_id: u64, pending_key: (AssetId, u64, u32, u32, u16)) {
+    fn peak_job_not_started(&mut self, batch_id: u64, pending_key: &(AssetId, u64, u32, u32, u16)) {
         self.pending_peaks.remove(&batch_id);
-        self.pending_peak_keys.remove(&pending_key);
+        self.pending_peak_keys.remove(pending_key);
     }
 
     fn attach_thumbnail_handle(
@@ -363,13 +363,13 @@ impl TimelineMediaInner {
             dropped
         };
         if let Some(dropped) = dropped {
-            self.forget_dropped_event(dropped);
+            self.forget_dropped_event(&dropped);
         }
         self.wake_pending.store(true, Ordering::Release);
         self.notify.notify_one();
     }
 
-    fn forget_dropped_event(&self, event: MediaEvent) {
+    fn forget_dropped_event(&self, event: &MediaEvent) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.forget_event(event);
     }
@@ -524,13 +524,13 @@ impl TimelineMediaService {
         session: u64,
         project: &Project,
         project_dir: Option<&Path>,
-        viewport: impl ViewportArg,
+        viewport: &TimelineViewport,
         canvas_width: f32,
         canvas_height: f32,
         ui_scale: f32,
         border_width: f32,
     ) {
-        let viewport = viewport.viewport().clone();
+        let viewport = viewport.clone();
         if !canvas_width.is_finite()
             || !canvas_height.is_finite()
             || canvas_width < 1.0
@@ -578,7 +578,7 @@ impl TimelineMediaService {
                     .state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                state.peak_job_not_started(job.batch_id, job.pending_key);
+                state.peak_job_not_started(job.batch_id, &job.pending_key);
             }
         }
         for job in thumb_jobs {
@@ -640,11 +640,11 @@ impl TimelineMediaService {
         &self,
         snapshot: &ProjectSnapshot,
         tokens: &ThemeTokens,
-        viewport: impl ViewportArg,
+        viewport: &TimelineViewport,
         canvas_width: f32,
         canvas_height: f32,
     ) -> Arc<TimelineGpuFrame> {
-        let viewport = viewport.viewport().clone();
+        let viewport = viewport.clone();
         if !canvas_width.is_finite()
             || !canvas_height.is_finite()
             || canvas_width < 1.0

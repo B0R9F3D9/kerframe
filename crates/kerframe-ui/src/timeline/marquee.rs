@@ -15,7 +15,7 @@ pub(super) struct MarqueeDrag {
 }
 
 impl MarqueeDrag {
-    pub fn rect_bounds(self) -> (f32, f32, f32, f32) {
+    pub(super) fn rect_bounds(self) -> (f32, f32, f32, f32) {
         (
             self.origin.x.min(self.current.x),
             self.origin.y.min(self.current.y),
@@ -24,7 +24,7 @@ impl MarqueeDrag {
         )
     }
 
-    pub fn exceeded_threshold(self, ui_scale: f32) -> bool {
+    pub(super) fn exceeded_threshold(self, ui_scale: f32) -> bool {
         let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
             ui_scale
         } else {

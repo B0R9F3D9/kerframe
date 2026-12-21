@@ -3,11 +3,14 @@
 use std::time::Duration;
 
 use iced::widget::{button, container, text};
-use iced::{Element, Length};
+use iced::{Alignment, Element, Fill, Length};
 
-use super::*;
+use crate::app::App;
+use crate::app::Message;
 use crate::fonts;
 use crate::style;
+use crate::style::button_ghost;
+use crate::style::button_primary;
 
 pub(crate) const FOOTER_HEIGHT: f32 = style::COMPACT_HEIGHT + 8.0;
 
@@ -135,5 +138,36 @@ impl App {
                 ..style::card_surface(&self.tokens)
             })
             .into()
+    }
+
+    pub(crate) fn owned_compact_button<'a>(
+        &'a self,
+        label: String,
+        active: bool,
+        msg: Message,
+    ) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        button(
+            container(
+                text(label)
+                    .wrapping(text::Wrapping::None)
+                    .size(style::FONT_CONTROL * s)
+                    .color(self.tokens.ui.text_primary.to_iced()),
+            )
+            .clip(true)
+            .height(Fill)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(style::COMPACT_HEIGHT * s))
+        .padding([0.0, 5.0 * s])
+        .on_press(msg)
+        .style(move |_, status| {
+            if active {
+                style::selected(&self.tokens, status)
+            } else {
+                button_ghost(&self.tokens, status)
+            }
+        })
+        .into()
     }
 }

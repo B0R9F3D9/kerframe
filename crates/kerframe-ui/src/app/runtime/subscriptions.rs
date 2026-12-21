@@ -1,6 +1,31 @@
 //! Iced subscription streams and window/application entry points.
 
-use super::*;
+use crate::LeftTab;
+use crate::app::App;
+use crate::app::EditorOptions;
+use crate::app::MAX_COLOR_SPACE_ATTEMPTS;
+use crate::app::Message;
+use crate::app::PlaybackFactory;
+use crate::app::browser;
+use crate::app::runtime::update;
+use crate::fonts;
+use crate::gpu_runtime::DeviceLostHandler;
+use crate::gpu_runtime::DeviceLostInfo;
+use crate::gpu_runtime::DeviceLostMonitor;
+use crate::gpu_runtime::GpuContextSlot;
+use crate::gpu_runtime::install_gpu_hooks;
+use crate::settings::Settings;
+use crate::theme::ThemeRegistry;
+use crate::timeline_media::TimelineMediaService;
+use crate::transport::Transport;
+use crate::transport::TransportPlaybackEvent;
+use crate::transport::transport_monotonic_ns;
+use iced::Subscription;
+use kerframe_core::{ArcSwapOption, GpuAdapterPolicy, ProjectSnapshot};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::time::Duration;
 
 pub(crate) fn runtime_event_message(
     event: iced::Event,
@@ -282,17 +307,14 @@ pub(crate) fn finish_application_run(
 pub(crate) fn run_application(
     boot: impl Fn(Arc<GpuContextSlot>, Arc<DeviceLostMonitor>, Option<DeviceLostHandler>) -> App
     + 'static,
-    adapter_policy: GpuAdapterPolicy,
-    device_lost_handler: Option<DeviceLostHandler>,
+    adapter_policy: &GpuAdapterPolicy,
+    device_lost_handler: Option<&DeviceLostHandler>,
 ) -> iced::Result {
     let gpu_slot = Arc::new(GpuContextSlot::new());
     let device_lost_monitor = Arc::new(DeviceLostMonitor::new());
-    let hooks_guard = install_gpu_hooks(
-        &adapter_policy,
-        Arc::clone(&gpu_slot),
-        Arc::clone(&device_lost_monitor),
-    );
-    let handler_for_boot = device_lost_handler.clone();
+    let hooks_guard =
+        install_gpu_hooks(adapter_policy, Arc::clone(&gpu_slot), &device_lost_monitor);
+    let handler_for_boot = device_lost_handler.cloned();
     let boot_gpu_slot = Arc::clone(&gpu_slot);
     let boot_monitor = Arc::clone(&device_lost_monitor);
     let mut application = iced::application(
@@ -322,11 +344,7 @@ pub(crate) fn run_application(
         application = application.font(bytes);
     }
     let result = application.run();
-    finish_application_run(
-        &gpu_slot,
-        &device_lost_monitor,
-        device_lost_handler.as_ref(),
-    );
+    finish_application_run(&gpu_slot, &device_lost_monitor, device_lost_handler);
     drop(hooks_guard);
     result
 }
@@ -359,7 +377,7 @@ pub fn run() -> iced::Result {
             };
             App::from_settings_with_runtime(settings, registry, gpu_slot, monitor, handler)
         },
-        policy,
+        &policy,
         None,
     )
 }
@@ -419,6 +437,10 @@ pub(crate) fn boot_editor_or_fallback(
 }
 
 /// Runs the editor with an optional composition-root handler invoked on UI `DeviceLost`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner entry point accepts an owned optional device-lost handler for CLI callers"
+)]
 pub fn run_editor_with_init_and_handler(
     options: EditorOptions,
     playback_factory: Option<PlaybackFactory>,
@@ -458,8 +480,8 @@ pub fn run_editor_with_init_and_handler(
                 handler,
             )
         },
-        policy,
-        device_lost_handler,
+        &policy,
+        device_lost_handler.as_ref(),
     )
 }
 

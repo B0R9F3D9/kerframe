@@ -1,6 +1,5 @@
 //! OS drag-and-drop import: background probe/parsing and one atomic import transaction.
 
-use super::browser::Destination;
 use std::path::{Path, PathBuf};
 
 use iced::Task;
@@ -12,7 +11,9 @@ use kerframe_media::{ProbeResult, probe_file};
 
 use super::{App, Message};
 
-pub use super::import_contract::{PreparedImport, STILL_IMPORT_DURATION_US, SubtitleCue};
+pub(super) use super::import_contract::{
+    Destination, PreparedImport, STILL_IMPORT_DURATION_US, SubtitleCue,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 struct ImportOutcome {
@@ -478,12 +479,12 @@ impl App {
                 .await
                 .map_err(|error| format!("import task failed: {error}"))
                 .and_then(|result| result);
-                Message::Browser(super::browser::Event::Imported(
+                Message::ImportCompleted {
                     generation,
                     path,
-                    at,
-                    Box::new(result),
-                ))
+                    destination: at,
+                    result: Box::new(result),
+                }
             },
             |message| message,
         )
@@ -492,9 +493,9 @@ impl App {
     pub(super) fn handle_import_finished(
         &mut self,
         generation: u64,
-        path: PathBuf,
+        path: &Path,
         result: Result<PreparedImport, String>,
-        at: Destination,
+        at: &Destination,
     ) -> Task<Message> {
         if generation != self.project_generation {
             return Task::none();
@@ -506,7 +507,7 @@ impl App {
                 return Task::none();
             }
         };
-        match self.apply_prepared_import(&path, prepared, at) {
+        match self.apply_prepared_import(path, prepared, at) {
             Ok(outcome) => {
                 self.action_error = None;
                 self.notify(outcome.message, None);
@@ -526,11 +527,11 @@ impl App {
         &mut self,
         path: &Path,
         prepared: PreparedImport,
-        destination: Destination,
+        destination: &Destination,
     ) -> Result<ImportOutcome, kerframe_core::CoreError> {
         let project = self.snapshot.project();
 
-        let (playhead, target) = match &destination {
+        let (playhead, target) = match destination {
             Destination::Timeline(at, track) => (*at, track.as_ref()),
             Destination::Pool => (0, None),
         };
@@ -660,7 +661,7 @@ impl App {
                     });
                     id
                 };
-                if destination == Destination::Pool {
+                if *destination == Destination::Pool {
                     if !commands.is_empty() {
                         self.apply_transaction(Transaction::new(
                             "Import to Media",

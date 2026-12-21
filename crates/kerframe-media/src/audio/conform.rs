@@ -459,7 +459,7 @@ impl AudioConformCache {
                         frames,
                     )?;
                     let (guard, file) = temporary_file(&path, header, true)?;
-                    commit_file(guard, file, &path, &source, key, stream)?;
+                    commit_file(&guard, file, &path, &source, key, stream)?;
                     decoded = Some(frame);
                     open_file(&path, key, stream)?
                         .ok_or_else(|| invalid("Conform Cache changed before reopening"))?
@@ -727,7 +727,7 @@ impl ShortWrite {
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(&self.header.encode())?;
         self.file.set_len(self.header.layout()?)?;
-        commit_file(self.guard, self.file, path, source, key, stream)
+        commit_file(&self.guard, self.file, path, source, key, stream)
     }
 }
 
@@ -858,7 +858,7 @@ fn temporary_file(
 }
 
 fn commit_file(
-    guard: PendingFile,
+    guard: &PendingFile,
     file: File,
     path: &Path,
     source: &Path,

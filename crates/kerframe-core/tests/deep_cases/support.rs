@@ -3,21 +3,26 @@
 //! Every helper builds valid project state or wraps engine calls so individual test modules stay
 //! focused on behavior assertions rather than setup boilerplate.
 
+#![expect(
+    clippy::panic,
+    reason = "test fixture assertions report harness failures"
+)]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use std::collections::BTreeSet;
-pub use std::sync::Arc;
+pub(crate) use std::collections::BTreeSet;
+pub(crate) use std::sync::Arc;
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// RAII temporary directory: unique per process/counter and removed on drop, even on panic.
-pub struct TempDir {
+pub(crate) struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
-    pub fn new(tag: &str) -> Self {
+    pub(crate) fn new(tag: &str) -> Self {
         let unique = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "kerframe-core-{tag}-{}-{unique}",
@@ -30,7 +35,7 @@ impl TempDir {
         Self { path }
     }
 
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -49,7 +54,7 @@ impl Drop for TempDir {
     }
 }
 
-pub use kerframe_core::{
+pub(crate) use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, ApplyOutcome, Asset, AssetId, AssetKind,
     AssetMetadata, AssetStatus, AudioStreamInfo, BlendMode, CanvasSettings, ChangedEntities, Clip,
     ClipContent, ClipId, ColorSpace, CompoundId, CoreError, Crop, EditCommand, EditSource, Effect,
@@ -59,7 +64,7 @@ pub use kerframe_core::{
     online_asset,
 };
 
-pub fn canvas() -> CanvasSettings {
+pub(crate) fn canvas() -> CanvasSettings {
     CanvasSettings {
         width: 640,
         height: 360,
@@ -69,7 +74,7 @@ pub fn canvas() -> CanvasSettings {
     }
 }
 
-pub fn video_metadata(duration_us: i64) -> AssetMetadata {
+pub(crate) fn video_metadata(duration_us: i64) -> AssetMetadata {
     AssetMetadata {
         duration_us,
         width: 640,
@@ -81,7 +86,7 @@ pub fn video_metadata(duration_us: i64) -> AssetMetadata {
     }
 }
 
-pub fn audio_stream(stream_index: u32) -> AudioStreamInfo {
+pub(crate) fn audio_stream(stream_index: u32) -> AudioStreamInfo {
     AudioStreamInfo {
         stream_index,
         codec: "aac".to_owned(),
@@ -91,7 +96,7 @@ pub fn audio_stream(stream_index: u32) -> AudioStreamInfo {
     }
 }
 
-pub fn video_asset(id: &str, duration_us: i64) -> Asset {
+pub(crate) fn video_asset(id: &str, duration_us: i64) -> Asset {
     Asset::new(
         AssetId::from(id),
         AssetKind::Video,
@@ -101,7 +106,7 @@ pub fn video_asset(id: &str, duration_us: i64) -> Asset {
     )
 }
 
-pub fn audio_asset(id: &str, duration_us: i64, stream_index: u32) -> Asset {
+pub(crate) fn audio_asset(id: &str, duration_us: i64, stream_index: u32) -> Asset {
     Asset::new(
         AssetId::from(id),
         AssetKind::Audio,
@@ -115,7 +120,11 @@ pub fn audio_asset(id: &str, duration_us: i64, stream_index: u32) -> Asset {
     )
 }
 
-pub fn multi_stream_video_asset(id: &str, duration_us: i64, stream_indices: &[u32]) -> Asset {
+pub(crate) fn multi_stream_video_asset(
+    id: &str,
+    duration_us: i64,
+    stream_indices: &[u32],
+) -> Asset {
     Asset::new(
         AssetId::from(id),
         AssetKind::Video,
@@ -137,7 +146,7 @@ pub fn multi_stream_video_asset(id: &str, duration_us: i64, stream_indices: &[u3
     )
 }
 
-pub fn image_asset(id: &str) -> Asset {
+pub(crate) fn image_asset(id: &str) -> Asset {
     Asset::new(
         AssetId::from(id),
         AssetKind::Image,
@@ -153,7 +162,7 @@ pub fn image_asset(id: &str) -> Asset {
     )
 }
 
-pub fn image_sequence_asset(id: &str, duration_us: i64) -> Asset {
+pub(crate) fn image_sequence_asset(id: &str, duration_us: i64) -> Asset {
     Asset::new(
         AssetId::from(id),
         AssetKind::ImageSequence,
@@ -170,11 +179,11 @@ pub fn image_sequence_asset(id: &str, duration_us: i64) -> Asset {
     )
 }
 
-pub fn track(id: &str, kind: TrackKind) -> Track {
+pub(crate) fn track(id: &str, kind: TrackKind) -> Track {
     Track::new(TrackId::from(id), kind, id)
 }
 
-pub fn tx(label: &str, commands: Vec<EditCommand>) -> Transaction {
+pub(crate) fn tx(label: &str, commands: Vec<EditCommand>) -> Transaction {
     Transaction::new(label, EditSource::Human, commands)
 }
 
@@ -182,7 +191,7 @@ pub fn tx(label: &str, commands: Vec<EditCommand>) -> Transaction {
     clippy::unwrap_used,
     reason = "test helper is only called from #[test] functions"
 )]
-pub fn engine_with(commands: Vec<EditCommand>) -> ProjectEngine {
+pub(crate) fn engine_with(commands: Vec<EditCommand>) -> ProjectEngine {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
     if !commands.is_empty() {
         engine.apply(tx("setup", commands)).unwrap();
@@ -194,11 +203,15 @@ pub fn engine_with(commands: Vec<EditCommand>) -> ProjectEngine {
     clippy::unwrap_used,
     reason = "test helper is only called from #[test] functions"
 )]
-pub fn apply(engine: &mut ProjectEngine, label: &str, commands: Vec<EditCommand>) -> ApplyOutcome {
+pub(crate) fn apply(
+    engine: &mut ProjectEngine,
+    label: &str,
+    commands: Vec<EditCommand>,
+) -> ApplyOutcome {
     engine.apply(tx(label, commands)).unwrap()
 }
 
-pub fn changed_of(outcome: &ApplyOutcome) -> &ChangedEntities {
+pub(crate) fn changed_of(outcome: &ApplyOutcome) -> &ChangedEntities {
     match &outcome.event {
         ProjectEvent::TransactionApplied {
             changed_entities, ..
@@ -214,25 +227,25 @@ pub fn changed_of(outcome: &ApplyOutcome) -> &ChangedEntities {
     }
 }
 
-pub fn expect_err(result: Result<ApplyOutcome, CoreError>) -> CoreError {
+pub(crate) fn expect_err(result: Result<ApplyOutcome, CoreError>) -> CoreError {
     match result {
         Ok(_) => panic!("expected transaction to be rejected"),
         Err(error) => error,
     }
 }
 
-pub fn apply_err(engine: &mut ProjectEngine, commands: Vec<EditCommand>) -> CoreError {
+pub(crate) fn apply_err(engine: &mut ProjectEngine, commands: Vec<EditCommand>) -> CoreError {
     expect_err(engine.apply(tx("expected failure", commands)))
 }
 
-pub fn clip_ref<'a>(engine: &'a ProjectEngine, clip_id: &str) -> &'a Clip {
+pub(crate) fn clip_ref<'a>(engine: &'a ProjectEngine, clip_id: &str) -> &'a Clip {
     match engine.project().find_clip(&ClipId::from(clip_id)) {
         Some((_, _, clip)) => clip,
         None => panic!("clip {clip_id} missing"),
     }
 }
 
-pub fn track_ids(engine: &ProjectEngine) -> Vec<TrackId> {
+pub(crate) fn track_ids(engine: &ProjectEngine) -> Vec<TrackId> {
     engine
         .project()
         .timeline
@@ -242,7 +255,7 @@ pub fn track_ids(engine: &ProjectEngine) -> Vec<TrackId> {
         .collect()
 }
 
-pub fn effect_ids(engine: &ProjectEngine, clip_id: &str) -> Vec<EffectId> {
+pub(crate) fn effect_ids(engine: &ProjectEngine, clip_id: &str) -> Vec<EffectId> {
     clip_ref(engine, clip_id)
         .effects
         .iter()
@@ -250,7 +263,7 @@ pub fn effect_ids(engine: &ProjectEngine, clip_id: &str) -> Vec<EffectId> {
         .collect()
 }
 
-pub fn effect_param(clip: &Clip, effect_id: &str, param: EffectParam) -> Animated<f32> {
+pub(crate) fn effect_param(clip: &Clip, effect_id: &str, param: EffectParam) -> Animated<f32> {
     for effect in &clip.effects {
         if effect.id == EffectId::from(effect_id)
             && let Ok(value) = effect.kind.param(param)
@@ -261,7 +274,7 @@ pub fn effect_param(clip: &Clip, effect_id: &str, param: EffectParam) -> Animate
     panic!("effect {effect_id} param {param:?} missing");
 }
 
-pub fn media_clip(
+pub(crate) fn media_clip(
     id: &str,
     asset_id: &str,
     timeline_start: i64,
@@ -277,7 +290,7 @@ pub fn media_clip(
     )
 }
 
-pub fn plain_text_clip(id: &str, text: &str, timeline_start: i64, duration: i64) -> Clip {
+pub(crate) fn plain_text_clip(id: &str, text: &str, timeline_start: i64, duration: i64) -> Clip {
     Clip::new_text(
         ClipId::from(id),
         TextClipData::plain(text),
@@ -286,7 +299,7 @@ pub fn plain_text_clip(id: &str, text: &str, timeline_start: i64, duration: i64)
     )
 }
 
-pub fn word_text_clip(
+pub(crate) fn word_text_clip(
     id: &str,
     timeline_start: i64,
     duration: i64,
@@ -317,24 +330,24 @@ pub fn word_text_clip(
     )
 }
 
-pub fn add_clip(track_id: &str, clip: Clip) -> EditCommand {
+pub(crate) fn add_clip(track_id: &str, clip: Clip) -> EditCommand {
     EditCommand::AddClip {
         track_id: TrackId::from(track_id),
         clip: Box::new(clip),
     }
 }
 
-pub fn remove_clip(clip_id: &str) -> EditCommand {
+pub(crate) fn remove_clip(clip_id: &str) -> EditCommand {
     EditCommand::RemoveClip {
         clip_id: ClipId::from(clip_id),
     }
 }
 
-pub fn set_prop(change: PropertyChange) -> EditCommand {
+pub(crate) fn set_prop(change: PropertyChange) -> EditCommand {
     EditCommand::SetProperty { change }
 }
 
-pub fn add_kf(
+pub(crate) fn add_kf(
     clip_id: &str,
     property: AnimatedProperty,
     time_us: i64,
@@ -347,7 +360,7 @@ pub fn add_kf(
     }
 }
 
-pub fn float_kf(
+pub(crate) fn float_kf(
     clip_id: &str,
     property: AnimatedProperty,
     time_us: i64,
@@ -356,7 +369,7 @@ pub fn float_kf(
     add_kf(clip_id, property, time_us, AnimatedValue::Float(value))
 }
 
-pub fn add_vec2_kf(
+pub(crate) fn add_vec2_kf(
     clip_id: &str,
     property: AnimatedProperty,
     time_us: i64,
@@ -365,7 +378,7 @@ pub fn add_vec2_kf(
     add_kf(clip_id, property, time_us, AnimatedValue::Vec2(value))
 }
 
-pub fn trim(clip_id: &str, edge: TrimEdge, new_boundary: i64) -> EditCommand {
+pub(crate) fn trim(clip_id: &str, edge: TrimEdge, new_boundary: i64) -> EditCommand {
     EditCommand::TrimClip {
         clip_id: ClipId::from(clip_id),
         edge,
@@ -373,7 +386,7 @@ pub fn trim(clip_id: &str, edge: TrimEdge, new_boundary: i64) -> EditCommand {
     }
 }
 
-pub fn blur_effect(id: &str) -> Effect {
+pub(crate) fn blur_effect(id: &str) -> Effect {
     Effect::new(
         EffectId::from(id),
         EffectKind::DualKawaseBlur {
@@ -382,7 +395,7 @@ pub fn blur_effect(id: &str) -> Effect {
     )
 }
 
-pub fn shadow_effect(id: &str) -> Effect {
+pub(crate) fn shadow_effect(id: &str) -> Effect {
     Effect::new(
         EffectId::from(id),
         EffectKind::DropShadow {
@@ -394,11 +407,11 @@ pub fn shadow_effect(id: &str) -> Effect {
     )
 }
 
-pub fn color_grade_effect(id: &str) -> Effect {
+pub(crate) fn color_grade_effect(id: &str) -> Effect {
     Effect::new(EffectId::from(id), EffectKind::color_grade())
 }
 
-pub fn lut_asset(id: &str) -> Asset {
+pub(crate) fn lut_asset(id: &str) -> Asset {
     Asset::new(
         AssetId::from(id),
         AssetKind::Lut,
@@ -408,7 +421,7 @@ pub fn lut_asset(id: &str) -> Asset {
     )
 }
 
-pub fn chroma_key_effect(id: &str) -> Effect {
+pub(crate) fn chroma_key_effect(id: &str) -> Effect {
     Effect::new(
         EffectId::from(id),
         EffectKind::ChromaKey {
@@ -420,7 +433,7 @@ pub fn chroma_key_effect(id: &str) -> Effect {
     )
 }
 
-pub fn assert_close(actual: f32, expected: f32, epsilon: f32) {
+pub(crate) fn assert_close(actual: f32, expected: f32, epsilon: f32) {
     assert!(
         (actual - expected).abs() <= epsilon,
         "expected {expected}, got {actual}"

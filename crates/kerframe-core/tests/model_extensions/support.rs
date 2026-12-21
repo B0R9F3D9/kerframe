@@ -1,9 +1,9 @@
 //! Regression coverage for the updated core schema: clip content variants, time remapping,
 //! compounds, transitions, masks, color-grade triples and shared export DTO extensions.
 
-pub use std::sync::Arc;
+pub(crate) use std::sync::Arc;
 
-pub use kerframe_core::{
+pub(crate) use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, Asset, AssetId, AssetKind, AssetMetadata,
     AudioCrossfade, AudioStreamInfo, AudioTimeStretch, CanvasSettings, Clip, ClipId, CompoundId,
     CoreError, EditCommand, EditSource, Effect, EffectId, EffectKind, EffectParam, ExportConfig,
@@ -14,7 +14,7 @@ pub use kerframe_core::{
     from_json_str, online_asset, to_json_string,
 };
 
-pub fn video_asset(id: &str, duration_us: i64) -> Asset {
+pub(crate) fn video_asset(id: &str, duration_us: i64) -> Asset {
     online_asset(Asset::new(
         AssetId::from(id),
         AssetKind::Video,
@@ -29,7 +29,7 @@ pub fn video_asset(id: &str, duration_us: i64) -> Asset {
     ))
 }
 
-pub fn audio_asset(id: &str, duration_us: i64) -> Asset {
+pub(crate) fn audio_asset(id: &str, duration_us: i64) -> Asset {
     online_asset(Asset::new(
         AssetId::from(id),
         AssetKind::Audio,
@@ -49,7 +49,7 @@ pub fn audio_asset(id: &str, duration_us: i64) -> Asset {
     ))
 }
 
-pub fn image_asset(id: &str) -> Asset {
+pub(crate) fn image_asset(id: &str) -> Asset {
     online_asset(Asset::new(
         AssetId::from(id),
         AssetKind::Image,
@@ -63,20 +63,20 @@ pub fn image_asset(id: &str) -> Asset {
     ))
 }
 
-pub fn track_with(id: &str, kind: TrackKind, clips: Vec<Clip>) -> Track {
+pub(crate) fn track_with(id: &str, kind: TrackKind, clips: Vec<Clip>) -> Track {
     let mut track = Track::new(TrackId::from(id), kind, id);
     track.clips = clips.into_iter().map(Arc::new).collect();
     track
 }
 
-pub fn timeline_with(track_id: &str, clips: Vec<Clip>) -> Timeline {
+pub(crate) fn timeline_with(track_id: &str, clips: Vec<Clip>) -> Timeline {
     Timeline {
         work_area: None,
         tracks: vec![Arc::new(track_with(track_id, TrackKind::Video, clips))],
     }
 }
 
-pub fn project_with_tracks(
+pub(crate) fn project_with_tracks(
     assets: Vec<Asset>,
     tracks: Vec<Track>,
     compounds: impl IntoIterator<Item = (CompoundId, Timeline)>,
@@ -90,7 +90,7 @@ pub fn project_with_tracks(
     project
 }
 
-pub fn text_clip(id: &str, timeline_start: i64, duration: i64) -> Clip {
+pub(crate) fn text_clip(id: &str, timeline_start: i64, duration: i64) -> Clip {
     Clip::new_text(
         ClipId::from(id),
         TextClipData::plain("hello"),
@@ -99,7 +99,7 @@ pub fn text_clip(id: &str, timeline_start: i64, duration: i64) -> Clip {
     )
 }
 
-pub fn media_clip(
+pub(crate) fn media_clip(
     id: &str,
     asset_id: &str,
     timeline_start: i64,
@@ -115,11 +115,11 @@ pub fn media_clip(
     )
 }
 
-pub fn simple_project(clip: Clip, track_kind: TrackKind, assets: Vec<Asset>) -> Project {
+pub(crate) fn simple_project(clip: Clip, track_kind: TrackKind, assets: Vec<Asset>) -> Project {
     project_with_tracks(assets, vec![track_with("t1", track_kind, vec![clip])], [])
 }
 
-pub fn assert_curve_invalid(curve: &SpeedCurve) {
+pub(crate) fn assert_curve_invalid(curve: &SpeedCurve) {
     assert!(curve.validate().is_err());
     let mut clip = media_clip("c", "v1", 0, 0, 1_000_000);
     clip.time_remap = TimeRemap::SpeedCurve {
@@ -133,7 +133,7 @@ pub fn assert_curve_invalid(curve: &SpeedCurve) {
     );
 }
 
-pub fn chain_project(assets: Vec<Asset>, depth: usize) -> Project {
+pub(crate) fn chain_project(assets: Vec<Asset>, depth: usize) -> Project {
     let mut compounds = Vec::new();
     for index in 1..=depth {
         let clip = if index == depth {
@@ -160,7 +160,7 @@ pub fn chain_project(assets: Vec<Asset>, depth: usize) -> Project {
     )
 }
 
-pub fn transition(
+pub(crate) fn transition(
     id: &str,
     left: &str,
     right: &str,
@@ -180,7 +180,7 @@ pub fn transition(
     }
 }
 
-pub fn transition_project(
+pub(crate) fn transition_project(
     clips: Vec<Clip>,
     transitions: Vec<Transition>,
     assets: Vec<Asset>,

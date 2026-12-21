@@ -1,10 +1,22 @@
 pub(super) use super::controls::FOOTER_HEIGHT;
-use super::*;
+use crate::ActiveInteractiveEdit;
+use crate::app::App;
+use crate::app::Message;
+use crate::app::menu;
+use crate::fonts;
 use crate::preview_control::InteractiveEditKind;
+use crate::preview_control::PreviewController;
 use crate::style;
+use crate::style::button_ghost;
+use crate::style::panel_container;
+use crate::theme::ThemeTokens;
+use iced::widget::{button, canvas, container, row, space, text};
 use iced::widget::{column, text_input};
+use iced::{Alignment, Element, Fill, Length, Theme};
 use iced::{Point, Rectangle, Size, mouse};
-use kerframe_core::{PropertyChange as P, TrackColor as C, TrackKind as K};
+use kerframe_core::TrackId;
+use kerframe_core::{PropertyChange as P, TrackColor as C, TrackKind, TrackKind as K};
+use std::sync::Arc;
 
 pub(super) const HEADERS_WIDTH: f32 = 206.0;
 const GAIN_SLIDER_WIDTH: f32 = 112.0;
@@ -603,11 +615,10 @@ impl App {
     }
 
     pub(super) fn headers(&self) -> Element<'_, Message> {
-        let layout = crate::timeline::TrackLayout::new(
-            self.with_track_heights(self.timeline_view.viewport(1.0))
-                .without_ruler(),
-            self.tokens.ui_scale,
-        );
+        let viewport = self
+            .with_track_heights(&self.timeline_view.viewport(1.0))
+            .without_ruler();
+        let layout = crate::timeline::TrackLayout::new(&viewport, self.tokens.ui_scale);
         let s = layout.scale;
         let mut rows = column![];
         let mut counts = [0; 3];
@@ -663,7 +674,7 @@ impl App {
                 }))
                 .style(|_, status| {
                     let focused = matches!(status, text_input::Status::Focused { .. });
-                    let mut appearance = crate::style::input_text(&self.tokens, focused);
+                    let mut appearance = style::input_text(&self.tokens, focused);
                     if matches!(status, text_input::Status::Active) {
                         appearance.background = self.tokens.ui.bg_panel.to_iced().into();
                         appearance.border = iced::Border::default();
@@ -886,7 +897,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry};
+    use crate::transport::Transport;
+    use kerframe_core::{CanvasSettings, Project, ProjectSnapshot};
+    use kerframe_render::PreviewScale;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, PoisonError};
 
     #[test]
     fn height_handle_ignores_outside_press_keeps_two_handles_independent_and_releases_without_cursor()
@@ -1140,7 +1156,9 @@ mod tests {
         let move_event = canvas::Event::Mouse(mouse::Event::CursorMoved {
             position: Point::new(bounds.x + 50.6, bounds.y + 9.0),
         });
-        let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+        let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
+            crate::app::tests::test_redraw_instant(),
+        ));
         let release = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
         let mut state = GainSliderState::default();
         let action = <GainSliderProgram as canvas::Program<Message>>::update(

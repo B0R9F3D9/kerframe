@@ -1,6 +1,6 @@
 //! Background full-resolution still-frame export on the shared GPU context.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iced::Task;
@@ -103,7 +103,7 @@ impl App {
 
     pub(super) fn handle_still_finished(
         &mut self,
-        path: PathBuf,
+        path: &Path,
         result: Result<StillFrameResult, String>,
     ) -> Task<Message> {
         match result {

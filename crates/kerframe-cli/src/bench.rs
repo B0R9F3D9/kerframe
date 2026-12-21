@@ -26,7 +26,7 @@ use serde::Serialize;
 
 /// Resolution presets supported by `kerframe bench`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum BenchResolution {
+pub(crate) enum BenchResolution {
     #[value(name = "1080p")]
     P1080,
     #[value(name = "4k")]
@@ -35,7 +35,7 @@ pub enum BenchResolution {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq, Serialize)]
-pub enum Scene {
+pub(crate) enum Scene {
     #[value(name = "1layer")]
     #[serde(rename = "1layer")]
     One,
@@ -95,7 +95,7 @@ impl From<BenchEncoderSpeed> for EncoderSpeed {
 
 /// CLI arguments for `kerframe bench`.
 #[derive(Debug, Args)]
-pub struct BenchArgs {
+pub(crate) struct BenchArgs {
     /// Preset resolution to benchmark (1080p, 4k, or both)
     #[arg(
         long,
@@ -163,7 +163,7 @@ pub struct BenchArgs {
 
 /// Percentile latencies (milliseconds) for one pipeline stage.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct StagePercentiles {
+pub(crate) struct StagePercentiles {
     pub p50_ms: f64,
     pub p95_ms: f64,
     pub p99_ms: f64,
@@ -172,7 +172,7 @@ pub struct StagePercentiles {
 
 /// Benchmark metrics for one resolution profile.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ResolutionBenchReport {
+pub(crate) struct ResolutionBenchReport {
     pub label: String,
     pub width: u32,
     pub height: u32,
@@ -213,7 +213,7 @@ pub struct ResolutionBenchReport {
 
 /// Real-file pipelined benchmark result (overlapped decode, GPU composite and encode/mux).
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PipelinedBenchReport {
+pub(crate) struct PipelinedBenchReport {
     pub input: String,
     pub source_kind: &'static str,
     pub width: u32,
@@ -259,7 +259,7 @@ pub struct PipelinedBenchReport {
 
 /// Complete `kerframe bench` report across selected resolutions or one input file.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct BenchReport {
+pub(crate) struct BenchReport {
     pub render_path: &'static str,
     pub zero_copy_path: &'static str,
     pub fallback_reason: &'static str,
@@ -276,7 +276,7 @@ pub struct BenchReport {
 }
 
 /// Executes `kerframe bench` using `args` and prints either JSON or a formatted table.
-pub fn run_bench(args: &BenchArgs) -> Result<()> {
+pub(crate) fn run_bench(args: &BenchArgs) -> Result<()> {
     if cfg!(debug_assertions) {
         eprintln!("WARNING: debug build — timings are not representative of release builds");
     }
@@ -996,6 +996,7 @@ fn benchmark_single_resolution(
     })
 }
 
+#[derive(Clone, Copy)]
 enum RealBenchSource<'a> {
     Input(&'a Path),
     Project(&'a Path),
@@ -1493,7 +1494,7 @@ fn duration_ms(duration: Duration) -> f64 {
 }
 
 /// Computes `p50`, `p95`, `p99` and `mean` in milliseconds via linear interpolation.
-pub fn compute_percentiles(samples_ms: &[f64]) -> StagePercentiles {
+pub(crate) fn compute_percentiles(samples_ms: &[f64]) -> StagePercentiles {
     if samples_ms.is_empty() {
         return StagePercentiles {
             p50_ms: 0.0,

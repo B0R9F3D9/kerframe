@@ -27,13 +27,13 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 /// Maximum number of session log files retained in [`DiagnosticPaths::logs_dir`].
-pub const MAX_RETAINED_LOGS: usize = 10;
+pub(crate) const MAX_RETAINED_LOGS: usize = 10;
 /// Maximum number of most recent log files included inside a Diagnostic Bundle `.zip`.
-pub const BUNDLE_RECENT_LOGS: usize = 2;
+pub(crate) const BUNDLE_RECENT_LOGS: usize = 2;
 
 /// Filesystem directories for session logs and crash recovery artifacts.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiagnosticPaths {
+pub(crate) struct DiagnosticPaths {
     pub logs_dir: PathBuf,
     pub crash_dir: PathBuf,
 }
@@ -41,7 +41,7 @@ pub struct DiagnosticPaths {
 impl DiagnosticPaths {
     /// Resolves OS-standard application directories via `ProjectDirs` (or `KERFRAME_DIAGNOSTICS_DIR`),
     /// falling back to `temp_dir`.
-    pub fn system() -> Self {
+    pub(crate) fn system() -> Self {
         if let Some(custom) = std::env::var_os("KERFRAME_DIAGNOSTICS_DIR")
             && !custom.is_empty()
         {
@@ -54,7 +54,7 @@ impl DiagnosticPaths {
     }
 
     /// Creates isolated log/crash directories beneath `base_dir` (used by tests and sandboxes).
-    pub fn from_base_dir(base_dir: &Path) -> Self {
+    pub(crate) fn from_base_dir(base_dir: &Path) -> Self {
         Self {
             logs_dir: base_dir.join("logs"),
             crash_dir: base_dir.join("crash"),
@@ -77,14 +77,14 @@ pub(crate) fn codec_cache_path() -> PathBuf {
 }
 
 /// Active tracing file logging session; keep alive until process exit so buffered logs flush.
-pub struct LogSession {
+pub(crate) struct LogSession {
     pub path: PathBuf,
     _guard: WorkerGuard,
 }
 
 /// Hardware/OS/FFmpeg environment summary recorded at startup and inside Diagnostic Bundles.
 #[derive(Debug, Clone, Serialize)]
-pub struct StartupBanner {
+pub(crate) struct StartupBanner {
     pub kerframe_version: &'static str,
     pub git_commit: &'static str,
     pub os: &'static str,
@@ -100,14 +100,14 @@ pub struct StartupBanner {
 /// GPU adapter status recorded for startup diagnostics.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub enum GpuDiagnosticStatus {
+pub(crate) enum GpuDiagnosticStatus {
     Available(Box<GpuDiagnosticDetails>),
     Unavailable { reason: String },
 }
 
 /// Detailed `wgpu` adapter properties and required limits.
 #[derive(Debug, Clone, Serialize)]
-pub struct GpuDiagnosticDetails {
+pub(crate) struct GpuDiagnosticDetails {
     pub name: String,
     pub vendor: u32,
     pub device: u32,
@@ -124,7 +124,7 @@ pub struct GpuDiagnosticDetails {
 }
 
 /// Optional artifacts included when exporting a Diagnostic Bundle `.zip`.
-pub struct DoctorBundleOptions<'a> {
+pub(crate) struct DoctorBundleOptions<'a> {
     pub project: Option<&'a Project>,
     pub export_config: Option<&'a ExportConfig>,
     pub run_encoder_probe: bool,
@@ -132,7 +132,7 @@ pub struct DoctorBundleOptions<'a> {
 
 /// Summary of the generated Diagnostic Bundle archive.
 #[derive(Debug, Clone, Serialize)]
-pub struct DiagnosticBundleReport {
+pub(crate) struct DiagnosticBundleReport {
     pub output_zip: PathBuf,
     pub banner: StartupBanner,
     pub logs_included: Vec<String>,
@@ -194,7 +194,7 @@ fn stderr_log_filter_spec(rust_log: Option<&str>) -> String {
 
 /// Initializes session logging (`DEBUG` minimum in rotating log files, `INFO/WARN` on stderr) and
 /// keeps at most [`MAX_RETAINED_LOGS`] recent session log files.
-pub fn init_session_logging(paths: &DiagnosticPaths) -> Result<LogSession> {
+pub(crate) fn init_session_logging(paths: &DiagnosticPaths) -> Result<LogSession> {
     fs::create_dir_all(&paths.logs_dir).with_context(|| {
         format!(
             "failed to create log directory {}",
@@ -234,7 +234,7 @@ pub fn init_session_logging(paths: &DiagnosticPaths) -> Result<LogSession> {
 }
 
 /// Deletes the oldest `kerframe-*.log` files in `logs_dir` until at most `max_keep` remain.
-pub fn rotate_logs(logs_dir: &Path, max_keep: usize) -> Result<usize> {
+pub(crate) fn rotate_logs(logs_dir: &Path, max_keep: usize) -> Result<usize> {
     let mut entries = list_matching_files(logs_dir, "kerframe-", ".log")?;
     if entries.len() <= max_keep {
         return Ok(0);
@@ -252,7 +252,7 @@ pub fn rotate_logs(logs_dir: &Path, max_keep: usize) -> Result<usize> {
 /// Collects hardware, OS, GPU and FFmpeg diagnostics for the startup banner and `kerframe doctor`.
 ///
 /// Reuses `existing_device` when provided so cold startup avoids initializing a duplicate GPU device.
-pub fn collect_startup_banner(
+pub(crate) fn collect_startup_banner(
     run_encoder_probe: bool,
     existing_device: Option<&RenderDevice>,
 ) -> StartupBanner {
@@ -308,7 +308,7 @@ fn collect_gpu_details(render_device: &RenderDevice) -> GpuDiagnosticDetails {
 }
 
 /// Logs the collected startup banner through `tracing::info!`.
-pub fn log_startup_banner(banner: &StartupBanner) {
+pub(crate) fn log_startup_banner(banner: &StartupBanner) {
     let gpu_summary = match &banner.gpu {
         GpuDiagnosticStatus::Available(details) => format!(
             "{} ({}, nv12_storage={}, p010_storage={}, 16bit_norm={})",
@@ -340,7 +340,7 @@ pub fn log_startup_banner(banner: &StartupBanner) {
 }
 
 /// Installs a global panic hook that writes a crash report and saves a lock-free recovery snapshot.
-pub fn install_panic_hook(
+pub(crate) fn install_panic_hook(
     paths: DiagnosticPaths,
     recovery_snapshot: Arc<ArcSwapOption<ProjectSnapshot>>,
 ) {
@@ -373,7 +373,7 @@ fn panic_payload_message(info: &std::panic::PanicHookInfo<'_>) -> String {
 }
 
 /// Writes a crash text file and lock-free recovery project copy from `recovery_snapshot`.
-pub fn write_crash_report(
+pub(crate) fn write_crash_report(
     paths: &DiagnosticPaths,
     recovery_snapshot: &ArcSwapOption<ProjectSnapshot>,
     message: &str,
@@ -416,7 +416,7 @@ pub fn write_crash_report(
 }
 
 /// Strips user names, local paths, and project titles/authors before bundling for issue reports.
-pub fn sanitize_project_for_bundle(project: &Project) -> Project {
+pub(crate) fn sanitize_project_for_bundle(project: &Project) -> Project {
     let mut sanitized = project.clone();
     sanitized.metadata.name = "<redacted>".to_owned();
     sanitized.metadata.author = None;
@@ -436,7 +436,7 @@ pub fn sanitize_project_for_bundle(project: &Project) -> Project {
 }
 
 /// Strips filesystem paths from an [`ExportConfig`] before bundling into diagnostics.
-pub fn sanitize_export_config(config: &ExportConfig) -> ExportConfig {
+pub(crate) fn sanitize_export_config(config: &ExportConfig) -> ExportConfig {
     let mut sanitized = config.clone();
     let ext = Path::new(&config.output_path)
         .extension()
@@ -450,7 +450,11 @@ pub fn sanitize_export_config(config: &ExportConfig) -> ExportConfig {
 
 /// Redacts OS user names and home directory paths case-insensitively from bundle text without
 /// matching short bare tokens such as JSON keys (`"id": ...`).
-pub fn sanitize_text(input: &str, home_dir: Option<&Path>, username: Option<&str>) -> String {
+pub(crate) fn sanitize_text(
+    input: &str,
+    home_dir: Option<&Path>,
+    username: Option<&str>,
+) -> String {
     let mut text = input.to_owned();
     if let Some(home) = home_dir {
         let home_str = home.to_string_lossy();
@@ -570,7 +574,7 @@ impl Drop for TempZipGuard {
 
 /// Builds a compressed Diagnostic Bundle `.zip` (banner, latest 2 logs, latest crash dump,
 /// active export config and sanitized project without media files or personal paths).
-pub fn build_diagnostic_bundle(
+pub(crate) fn build_diagnostic_bundle(
     output_zip: &Path,
     paths: &DiagnosticPaths,
     options: &DoctorBundleOptions<'_>,
@@ -705,7 +709,7 @@ fn write_zip_text(
 }
 
 /// Formats a concise human-readable diagnostic summary for terminal output and bundle txt.
-pub fn format_doctor_summary(banner: &StartupBanner) -> String {
+pub(crate) fn format_doctor_summary(banner: &StartupBanner) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -809,6 +813,10 @@ fn unix_millis_stamp() -> String {
     format!("{millis:016x}{sequence:04x}")
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "queries the platform sysctl utility for total RAM in diagnostics"
+)]
 fn query_total_ram_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {

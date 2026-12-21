@@ -188,11 +188,13 @@ fn black_frame(format: ffi::AVPixelFormat) -> Result<AVFrame, RsmpegError> {
     let raw = frame.as_mut_ptr();
     // SAFETY: `frame` is freshly allocated and exclusively owned here.
     let lines = unsafe { (*raw).linesize.map(|line| line as isize) };
+    // SAFETY: `raw` is the live frame just allocated above.
+    let data_ptr = unsafe { (*raw).data.as_ptr() };
     // SAFETY: av_frame_get_buffer allocated the planes for this exact size and
-    // pixel format; both of the arrays passed in have all 8 FFmpeg entries.
+    // pixel format; all arrays passed in have the required 8 FFmpeg entries.
     let result = unsafe {
         ffi::av_image_fill_black(
-            (*raw).data.as_ptr(),
+            data_ptr,
             lines.as_ptr(),
             format,
             ffi::AVCOL_RANGE_MPEG,
@@ -275,15 +277,17 @@ mod tests {
         assert_eq!(params.width, 256);
         assert_eq!(params.height, 256);
         // SAFETY: parameters own extradata allocated with AV_INPUT_BUFFER_PADDING_SIZE zeros.
-        unsafe {
-            let raw = params.as_ptr();
-            let size = (*raw).extradata_size as usize;
-            assert_eq!(size, 35);
-            let extradata = (*raw).extradata;
-            assert!(!extradata.is_null());
-            for offset in size..size + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize {
-                assert_eq!(*extradata.add(offset), 0, "padding byte {offset}");
-            }
+        let raw = unsafe { &*params.as_ptr() };
+        let size = raw.extradata_size as usize;
+        assert_eq!(size, 35);
+        let extradata = raw.extradata;
+        assert!(!extradata.is_null());
+        for offset in size..size + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize {
+            // SAFETY: `offset` lies inside the allocated extradata plus padding region.
+            let byte_ptr = unsafe { extradata.add(offset) };
+            // SAFETY: `byte_ptr` points at the checked offset in the owned extradata buffer.
+            let byte = unsafe { *byte_ptr };
+            assert_eq!(byte, 0, "padding byte {offset}");
         }
         let codec = AVCodec::find_decoder(ffi::AV_CODEC_ID_H264)
             .ok_or_else(|| std::io::Error::other("no H.264 decoder"))?;

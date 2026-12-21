@@ -127,7 +127,7 @@ impl RenderDevice {
             } else {
                 wgpu::Features::empty()
             },
-            ui_limits,
+            &ui_limits,
             "kerframe-render-headless",
             None,
         )?;
@@ -159,7 +159,7 @@ impl RenderDevice {
     pub fn from_adapter(
         adapter: &wgpu::Adapter,
         ui_features: wgpu::Features,
-        ui_limits: wgpu::Limits,
+        ui_limits: &wgpu::Limits,
         label: &str,
         on_device_lost: Option<DeviceLostHandler>,
     ) -> Result<Self, RenderError> {
@@ -550,7 +550,7 @@ mod tests {
         let render_device = RenderDevice::from_adapter(
             &adapter,
             wgpu::Features::empty(),
-            limits,
+            &limits,
             "hal-test",
             Some(handler),
         )?;
@@ -617,7 +617,7 @@ mod tests {
         let render_device = RenderDevice::from_adapter(
             &adapter,
             wgpu::Features::empty(),
-            limits,
+            &limits,
             "export-test",
             None,
         )?;
@@ -731,7 +731,7 @@ mod tests {
         let render_device = RenderDevice::from_adapter(
             &adapter,
             wgpu::Features::empty(),
-            limits,
+            &limits,
             "teardown-test",
             Some(handler),
         )?;
@@ -790,7 +790,7 @@ mod tests {
         let rejected = RenderDevice::from_adapter(
             &adapter,
             wgpu::Features::EXPERIMENTAL_RAY_QUERY,
-            limits,
+            &limits,
             "feature-test",
             None,
         );

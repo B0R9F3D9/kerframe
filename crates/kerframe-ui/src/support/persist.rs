@@ -90,7 +90,7 @@ impl<T: Clone + Send + 'static> LatestFileWriter<T> {
             let inner = Arc::clone(&self.inner);
             let _ = std::thread::Builder::new()
                 .name("kerframe-config-writer".to_owned())
-                .spawn(move || writer_loop(inner));
+                .spawn(move || writer_loop(&inner));
         }
         seq
     }
@@ -206,7 +206,7 @@ impl<T: Clone + Send + 'static> WriterInner<T> {
     }
 }
 
-fn writer_loop<T: Clone + Send + 'static>(inner: Arc<WriterInner<T>>) {
+fn writer_loop<T: Clone + Send + 'static>(inner: &Arc<WriterInner<T>>) {
     loop {
         let next = {
             let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);

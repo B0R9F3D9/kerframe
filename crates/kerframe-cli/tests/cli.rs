@@ -3,6 +3,11 @@
 //! alpha, crop and transform through the GPU compositor into a valid H.264 MP4 with stage timings
 //! in the diagnostic log).
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "CLI integration tests invoke the built kerframe binary"
+)]
+
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};

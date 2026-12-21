@@ -3,145 +3,20 @@
 use super::*;
 use crate::app::browser::Event::*;
 use crate::app::browser::directory::list;
+use crate::app::runtime;
 use crate::app::tests::test_app_with_project;
-use kerframe_core::AssetMetadata;
+use crate::app::{App, EditorOptions, MediaMenuTarget, TopMenu, transport_end_us};
+use crate::settings::Settings;
+use crate::theme::ThemeRegistry;
+use kerframe_core::{AssetMetadata, ClipId, LinkGroupId, TrackId};
 
+#[cfg(feature = "bench")]
 #[test]
-#[ignore = "local filesystem layout benchmark"]
+#[ignore = "local filesystem layout benchmark; run cargo bench --features bench --bench explorer_large_directory"]
 fn explorer_large_directory() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::app::tests::{ensure_test_fonts, test_renderer};
-    use iced::advanced::Shell;
-    use iced::advanced::layout::{Layout, Limits};
-    use iced::advanced::widget::Tree;
-    ensure_test_fonts();
-    let mut renderer = test_renderer()?;
-    let temp = tempfile::tempdir()?;
-    for i in 0..5000 {
-        std::fs::write(temp.path().join(format!("OBS Recording {i}.mkv")), [])?;
-    }
-    let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
-    let start = Instant::now();
-    let snapshot = list(temp.path(), &app.browser.generation, 0)?;
-    app.browser
-        .apply_snapshot(temp.path().to_path_buf(), snapshot, false);
-    let listing = start.elapsed();
-    assert_eq!(app.browser.indices.len(), 5000);
-    for row in 0..24usize {
-        let index = app.browser.indices[row] as usize;
-        app.browser.cards.seed_test_cover(&CardRef::File {
-            path: app.browser.dir_snapshot.path(index),
-            visual: true,
-        });
-    }
-    let mut element = app.explorer();
-    let mut tree = Tree::new(&element);
-    let limits = Limits::new(iced::Size::ZERO, iced::Size::new(320., 720.));
-    let start = Instant::now();
-    let node = element
-        .as_widget_mut()
-        .layout(&mut tree, &renderer, &limits);
-    let layout_time = start.elapsed();
-    let bounds = node.bounds();
-    let style = iced::advanced::renderer::Style::default();
-    let mut clipboard = iced::advanced::clipboard::Null;
-    let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 140.0));
-    let mut times = Vec::new();
-    for row in 0..101 {
-        let start = Instant::now();
-        let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
-                delta: iced::mouse::ScrollDelta::Lines {
-                    x: 0.0,
-                    y: if row % 2 == 0 { -1.0 } else { 1.0 },
-                },
-            }),
-            Layout::new(&node),
-            cursor,
-            &renderer,
-            &mut clipboard,
-            &mut shell,
-            &bounds,
-        );
-        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &redraw,
-            Layout::new(&node),
-            cursor,
-            &renderer,
-            &mut clipboard,
-            &mut shell,
-            &bounds,
-        );
-        element.as_widget().draw(
-            &tree,
-            &mut renderer,
-            &Theme::Dark,
-            &style,
-            Layout::new(&node),
-            cursor,
-            &bounds,
-        );
-        assert!(messages.is_empty());
-        times.push(start.elapsed());
-    }
-    times.sort();
-    // Settle the visible-card debounce, then measure static 360 Hz playback frames.
-    let mut messages = Vec::new();
-    for _ in 0..2 {
-        messages.clear();
-        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
-            Instant::now() + Duration::from_secs(1),
-        ));
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &redraw,
-            Layout::new(&node),
-            cursor,
-            &renderer,
-            &mut clipboard,
-            &mut shell,
-            &bounds,
-        );
-    }
-    let mut static_times = Vec::new();
-    for _ in 0..360 {
-        let start = Instant::now();
-        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
-        let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &redraw,
-            Layout::new(&node),
-            cursor,
-            &renderer,
-            &mut clipboard,
-            &mut shell,
-            &bounds,
-        );
-        element.as_widget().draw(
-            &tree,
-            &mut renderer,
-            &Theme::Dark,
-            &style,
-            Layout::new(&node),
-            cursor,
-            &bounds,
-        );
-        assert!(messages.is_empty());
-        static_times.push(start.elapsed());
-    }
-    static_times.sort();
-    eprintln!(
-        "5000 entries {listing:?}, layout {layout_time:?}, scroll+redraw+draw median {:?}, p95 {:?}; static redraw+draw median {:?}, p95 {:?}",
-        times[50], times[95], static_times[180], static_times[342]
-    );
+    let report = crate::app::bench_support::run_explorer_large_directory()
+        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+    eprintln!("{report}");
     Ok(())
 }
 

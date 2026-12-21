@@ -101,18 +101,6 @@ impl App {
         self.schedule_settings_save();
     }
 
-    pub(super) fn schedule_settings_save(&self) {
-        if let Some(writer) = &self.settings_writer {
-            writer.submit(self.settings.clone());
-        }
-    }
-
-    pub(super) fn schedule_layout_save(&self) {
-        if let Some(writer) = &self.layout_writer {
-            writer.submit(self.layout.clone());
-        }
-    }
-
     /// Flushes pending layout and settings writes synchronously (window close / shutdown).
     pub fn flush_persistence(&self) {
         if let Some(writer) = &self.layout_writer
@@ -636,7 +624,7 @@ impl App {
             async move {
                 let result = match gpu_slot.wait().await {
                     Ok(gpu) => tokio::task::spawn_blocking(move || {
-                        super::build_preview_renderer(gpu, project_dir, transport)
+                        super::build_preview_renderer(&gpu, project_dir, transport)
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("Preview init task failed: {error}"))),

@@ -1137,7 +1137,7 @@ fn timeline_program_razor_ruler_cursor_and_wheel_use_actual_bounds()
     let panned = TimelineProgram::new(
         Arc::clone(&snapshot),
         tokens,
-        panned_viewport,
+        &panned_viewport,
         Arc::new(|| 0),
         Arc::new(|| false),
         &cache,
@@ -1179,7 +1179,7 @@ fn timeline_program_razor_ruler_cursor_and_wheel_use_actual_bounds()
     let locked_program = TimelineProgram::new(
         Arc::clone(&snapshot),
         tokens_for_timeline()?,
-        locked_viewport,
+        &locked_viewport,
         Arc::new(|| 0),
         Arc::new(|| false),
         &cache,
@@ -1486,7 +1486,7 @@ fn move_snap_keeps_zero_with_playhead_and_end_marker_nearby()
     let program = move_program(
         Arc::new(ProjectSnapshot::new(1, move_project())),
         &tokens,
-        TimelineViewport::new(0, 10_000_000, bounds.width)?,
+        &TimelineViewport::new(0, 10_000_000, bounds.width)?,
         &cache,
         &BTreeSet::new(),
         vec![TimelineMarker {

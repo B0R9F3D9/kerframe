@@ -48,7 +48,7 @@ fn send(
     tree: &mut Tree,
     node: &layout::Node,
     renderer: &iced::Renderer,
-    event: Event,
+    event: &Event,
     cursor: mouse::Cursor,
 ) -> (iced::event::Status, Vec<Message>) {
     let mut messages = Vec::new();
@@ -57,7 +57,7 @@ fn send(
     let mut shell = iced::advanced::Shell::new(&mut messages);
     element.as_widget_mut().update(
         tree,
-        &event,
+        event,
         Layout::new(node),
         cursor,
         renderer,
@@ -92,7 +92,7 @@ fn vertical_splitter_checks_press_bounds_and_release_outside_window() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(Point::new(40.0, 20.0)),
     );
     assert_eq!(status, iced::event::Status::Ignored);
@@ -102,7 +102,7 @@ fn vertical_splitter_checks_press_bounds_and_release_outside_window() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         mouse::Cursor::Available(Point::new(60.0, 20.0)),
     );
     assert_eq!(status, iced::event::Status::Ignored);
@@ -115,7 +115,7 @@ fn vertical_splitter_checks_press_bounds_and_release_outside_window() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(Point::new(2.0, 20.0)),
     );
     assert_eq!(status, iced::event::Status::Captured);
@@ -124,7 +124,7 @@ fn vertical_splitter_checks_press_bounds_and_release_outside_window() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::CursorMoved {
+        &Event::Mouse(mouse::Event::CursorMoved {
             position: Point::new(70.0, 20.0),
         }),
         mouse::Cursor::Available(Point::new(70.0, 20.0)),
@@ -135,7 +135,7 @@ fn vertical_splitter_checks_press_bounds_and_release_outside_window() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         mouse::Cursor::Unavailable,
     );
     assert_eq!(status, iced::event::Status::Captured);
@@ -145,7 +145,7 @@ fn vertical_splitter_checks_press_bounds_and_release_outside_window() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         mouse::Cursor::Available(Point::new(500.0, 20.0)),
     );
     assert_eq!(commits.borrow().as_slice(), &[368.0]);
@@ -156,7 +156,7 @@ fn vertical_splitter_checks_press_bounds_and_release_outside_window() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(Point::new(2.0, 20.0)),
     );
     let _ = send(
@@ -164,7 +164,7 @@ fn vertical_splitter_checks_press_bounds_and_release_outside_window() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::CursorMoved {
+        &Event::Mouse(mouse::Event::CursorMoved {
             position: Point::new(900.0, 20.0),
         }),
         mouse::Cursor::Available(Point::new(900.0, 20.0)),
@@ -174,7 +174,7 @@ fn vertical_splitter_checks_press_bounds_and_release_outside_window() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         mouse::Cursor::Available(Point::new(900.0, 20.0)),
     );
     assert_eq!(commits.borrow().last().copied(), Some(500.0));
@@ -202,7 +202,7 @@ fn horizontal_timeline_splitter_drags_up_to_increase_height() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(Point::new(30.0, 2.0)),
     );
     let _ = send(
@@ -210,7 +210,7 @@ fn horizontal_timeline_splitter_drags_up_to_increase_height() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::CursorMoved {
+        &Event::Mouse(mouse::Event::CursorMoved {
             position: Point::new(30.0, -38.0),
         }),
         mouse::Cursor::Available(Point::new(30.0, -38.0)),
@@ -220,7 +220,7 @@ fn horizontal_timeline_splitter_drags_up_to_increase_height() {
         &mut tree,
         &node,
         &renderer,
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         mouse::Cursor::Unavailable,
     );
     assert_eq!(commits.borrow().as_slice(), &[280.0]);

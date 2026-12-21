@@ -2,9 +2,16 @@
 
 use std::path::PathBuf;
 
-use kerframe_core::{AssetKind, AssetMetadata, TimeUs};
+use kerframe_core::{AssetKind, AssetMetadata, TimeUs, TrackId};
 
-pub const STILL_IMPORT_DURATION_US: TimeUs = 5_000_000;
+pub(crate) const STILL_IMPORT_DURATION_US: TimeUs = 5_000_000;
+
+/// Timeline placement target for dropped or opened media imports.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Destination {
+    Timeline(TimeUs, Option<TrackId>),
+    Pool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubtitleCue {

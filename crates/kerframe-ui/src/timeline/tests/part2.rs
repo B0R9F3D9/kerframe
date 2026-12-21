@@ -25,7 +25,7 @@ fn move_snap_prefers_free_side_of_neighbor_for_short_clips()
         let program = move_program(
             Arc::new(ProjectSnapshot::new(1, project)),
             &tokens,
-            TimelineViewport::new(0, 10_000_000, bounds.width)?,
+            &TimelineViewport::new(0, 10_000_000, bounds.width)?,
             &cache,
             &BTreeSet::new(),
             vec![],
@@ -1260,7 +1260,7 @@ fn tracks_only_mode_and_scrolled_viewport_clip_hit_testing()
         width: 1000.0,
         height: 180.0,
     };
-    let layout = TimelineGeometry::new(program.viewport_for_bounds(bounds), tokens.ui_scale);
+    let layout = TimelineGeometry::new(&program.viewport_for_bounds(bounds), tokens.ui_scale);
     assert_eq!(layout.ruler_height, 0.0);
     assert_eq!(layout.track_top(0), 0.0);
     assert_eq!(

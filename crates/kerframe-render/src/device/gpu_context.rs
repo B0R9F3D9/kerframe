@@ -174,7 +174,7 @@ impl GpuContext {
     pub fn from_adapter(
         adapter: &wgpu::Adapter,
         ui_features: wgpu::Features,
-        ui_limits: wgpu::Limits,
+        ui_limits: &wgpu::Limits,
         device_lost_handler: Option<DeviceLostHandler>,
     ) -> Result<Self, RenderError> {
         let device = RenderDevice::from_adapter(
@@ -1431,7 +1431,7 @@ mod tests {
         project.push_track(track);
         let snapshot = Arc::new(kerframe_core::ProjectSnapshot::new(1, project));
         let renderer = crate::PreviewRenderer::spawn_gpu(
-            Arc::clone(&context),
+            &context,
             None,
             crate::PreviewRendererConfig {
                 clock: None,
@@ -1591,7 +1591,7 @@ mod tests {
         let clock = Arc::new(ManualPreviewClock::new(0, true));
         let clock_trait: Arc<dyn crate::MasterClock> = Arc::<ManualPreviewClock>::clone(&clock);
         let renderer = crate::PreviewRenderer::spawn_gpu(
-            Arc::clone(&context),
+            &context,
             None,
             crate::PreviewRendererConfig {
                 clock: Some(clock_trait),

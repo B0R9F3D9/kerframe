@@ -28,7 +28,7 @@ pub(crate) struct ClipAttributes {
 }
 
 impl ClipAttributes {
-    pub fn from_clip(clip: &kerframe_core::Clip, track_kind: TrackKind) -> Self {
+    pub(crate) fn from_clip(clip: &kerframe_core::Clip, track_kind: TrackKind) -> Self {
         let source_has_visual = track_kind != TrackKind::Audio;
         let source_has_audio = track_kind == TrackKind::Audio;
         Self {
@@ -55,7 +55,7 @@ impl ClipAttributes {
 fn replace_f32(
     commands: &mut Vec<EditCommand>,
     clip_id: &ClipId,
-    property: AnimatedProperty,
+    property: &AnimatedProperty,
     target: &Animated<f32>,
     source: &Animated<f32>,
     static_change: impl FnOnce(f32) -> PropertyChange,
@@ -95,7 +95,7 @@ fn replace_f32(
 fn replace_vec2(
     commands: &mut Vec<EditCommand>,
     clip_id: &ClipId,
-    property: AnimatedProperty,
+    property: &AnimatedProperty,
     target: &Animated<kerframe_core::Vec2>,
     source: &Animated<kerframe_core::Vec2>,
     static_change: impl FnOnce(kerframe_core::Vec2) -> PropertyChange,
@@ -156,7 +156,7 @@ pub(crate) fn paste_attribute_commands(
         replace_vec2(
             &mut commands,
             clip_id,
-            property,
+            &property,
             &target.transform.position,
             &transform.position,
             |value| PropertyChange::TransformPosition {
@@ -167,7 +167,7 @@ pub(crate) fn paste_attribute_commands(
         replace_f32(
             &mut commands,
             clip_id,
-            AnimatedProperty::TransformScale,
+            &AnimatedProperty::TransformScale,
             &target.transform.scale,
             &transform.scale,
             |value| PropertyChange::TransformScale {
@@ -178,7 +178,7 @@ pub(crate) fn paste_attribute_commands(
         replace_f32(
             &mut commands,
             clip_id,
-            AnimatedProperty::TransformRotation,
+            &AnimatedProperty::TransformRotation,
             &target.transform.rotation,
             &transform.rotation,
             |value| PropertyChange::TransformRotation {
@@ -189,7 +189,7 @@ pub(crate) fn paste_attribute_commands(
         replace_f32(
             &mut commands,
             clip_id,
-            AnimatedProperty::Opacity,
+            &AnimatedProperty::Opacity,
             &target.transform.opacity,
             &transform.opacity,
             |value| PropertyChange::Opacity {
@@ -225,7 +225,7 @@ pub(crate) fn paste_attribute_commands(
         replace_f32(
             &mut commands,
             clip_id,
-            AnimatedProperty::LayerParam {
+            &AnimatedProperty::LayerParam {
                 param: LayerParam::CornerRadius,
             },
             &target.layer_params.corner_radius,
@@ -239,7 +239,7 @@ pub(crate) fn paste_attribute_commands(
         replace_f32(
             &mut commands,
             clip_id,
-            AnimatedProperty::LayerParam {
+            &AnimatedProperty::LayerParam {
                 param: LayerParam::BorderWidth,
             },
             &target.layer_params.border_width,
@@ -325,7 +325,7 @@ pub(crate) fn paste_attribute_commands(
     replace_f32(
         &mut commands,
         clip_id,
-        AnimatedProperty::AudioVolume,
+        &AnimatedProperty::AudioVolume,
         &target.audio.volume,
         &audio_volume,
         |value| PropertyChange::AudioVolume {

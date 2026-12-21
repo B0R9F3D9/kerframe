@@ -1,6 +1,6 @@
 //! Timeline viewports, track geometry and hit testing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use kerframe_core::{
@@ -14,32 +14,9 @@ pub const MIN_VIEW_SPAN_US: TimeUs = 100_000;
 const CLIP_VERTICAL_INSET: f32 = 4.0;
 const CLIP_HEADER_HEIGHT: f32 = 14.0;
 
-pub trait ViewportArg {
-    fn viewport(&self) -> &TimelineViewport;
-}
-
-impl ViewportArg for TimelineViewport {
-    fn viewport(&self) -> &TimelineViewport {
-        self
-    }
-}
-
-impl ViewportArg for &TimelineViewport {
-    fn viewport(&self) -> &TimelineViewport {
-        self
-    }
-}
-
-impl ViewportArg for &&TimelineViewport {
-    fn viewport(&self) -> &TimelineViewport {
-        self
-    }
-}
-
 /// Maps a pointer x-coordinate inside `bounds_width` to a clamped timeline timestamp.
 #[must_use]
-pub fn scrub_time_us(viewport: impl ViewportArg, bounds_width: f32, x: f32) -> TimeUs {
-    let viewport = viewport.viewport();
+pub fn scrub_time_us(viewport: &TimelineViewport, bounds_width: f32, x: f32) -> TimeUs {
     let width = bounds_width.max(1.0);
     viewport
         .with_width(width)
@@ -319,6 +296,29 @@ pub struct TimelineViewport {
     pub ruler_height: f32,
 }
 
+/// Applies per-track session heights and display ordering to a base horizontal viewport.
+pub(crate) fn apply_track_heights(
+    viewport: &TimelineViewport,
+    project: &Project,
+    track_heights: &BTreeMap<TrackId, f32>,
+    snap_enabled: bool,
+) -> TimelineViewport {
+    let heights = project
+        .timeline
+        .tracks
+        .iter()
+        .map(|track| {
+            track_heights
+                .get(&track.id)
+                .copied()
+                .unwrap_or(DEFAULT_TRACK_HEIGHT)
+        })
+        .collect();
+    let mut view = viewport.with_track_heights(heights);
+    view.track_heights.arrange(project, snap_enabled);
+    view
+}
+
 impl TimelineViewport {
     pub fn new(start_us: TimeUs, end_us: TimeUs, width: f32) -> Result<Self, TimelineError> {
         if start_us < 0 || start_us >= end_us || !width.is_finite() || width <= 0.0 {
@@ -445,8 +445,7 @@ pub struct TrackLayout {
 pub type TimelineGeometry = TrackLayout;
 impl TrackLayout {
     #[must_use]
-    pub fn new(viewport: impl ViewportArg, ui_scale: f32) -> Self {
-        let viewport = viewport.viewport();
+    pub fn new(viewport: &TimelineViewport, ui_scale: f32) -> Self {
         let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
             ui_scale
         } else {
@@ -593,14 +592,13 @@ pub fn nearest_frame_boundary_us(fps: Rational, time_us: TimeUs) -> TimeUs {
 #[must_use]
 pub fn hit_test_timeline<'a>(
     project: &'a Project,
-    viewport: impl ViewportArg,
+    viewport: &TimelineViewport,
     ui_scale: f32,
     x: f32,
     y: f32,
     bounds_height: f32,
     locked_tracks: &BTreeSet<TrackId>,
 ) -> TimelineHit<'a> {
-    let viewport = viewport.viewport();
     let width = viewport.width;
     if !width.is_finite()
         || width <= 0.0

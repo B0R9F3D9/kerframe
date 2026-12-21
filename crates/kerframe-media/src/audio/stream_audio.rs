@@ -173,7 +173,7 @@ impl AudioStreamHub {
         let handle = thread::Builder::new()
             .name("kerframe-audio-io".to_owned())
             .spawn(move || {
-                run(sessions, cache, project_dir, &shutdown);
+                run(&sessions, cache, project_dir, &shutdown);
             })?;
         let worker_thread = handle.thread().clone();
         Ok(Self {
@@ -336,7 +336,7 @@ struct WindowReader {
 }
 
 fn run(
-    registrations: Receiver<Slot>,
+    registrations: &Receiver<Slot>,
     cache: Option<AudioConformCache>,
     project_dir: Option<PathBuf>,
     shutdown: &AtomicBool,

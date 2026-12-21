@@ -91,17 +91,17 @@ mod bench;
 mod encode;
 mod readback;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use kerframe_core::{BlendMode, Project, TimeUs};
-use kerframe_media::{FrameProvider, VideoFrame};
+use kerframe_media::FrameProvider;
 
 use crate::error::RenderError;
 use crate::frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
 use crate::scene::{
-    LayerContent, LayerFrameKey, PreparedLayer, PreparedScene, PreviewOverride, prepare_scene,
+    LayerContent, PreparedLayer, PreparedScene, PreviewOverride, prepare_scene,
     prepare_scene_with_override,
 };
 use std::sync::Arc;
@@ -111,15 +111,11 @@ use crate::pipeline::common::{
     with_device_validation_scope,
 };
 use crate::pipeline::convert::{InputConvertPipelines, LayerFrameCache, frame_alpha_is_opaque};
-use crate::pipeline::layer_pass::{
-    LayerPassPipelines, build_layer_uniforms, compute_layer_aabb, encode_clear_work,
-    layer_placeholder, layer_uniforms_buffer, required_mip_levels,
-};
+use crate::pipeline::layer_pass::LayerPassPipelines;
 use crate::pipeline::mipgen::MipgenPipeline;
 use crate::pipeline::output_pass::{
     OutputFormat, OutputPassCache, OutputPassPipelines, OutputRange, PendingReadback,
-    PreviewOutputCache, SurfaceOutputFormat, align_up_4, check_poll_result, unpack_p010le,
-    unpack_planar10_le,
+    PreviewOutputCache, SurfaceOutputFormat, align_up_4, check_poll_result,
 };
 use crate::pipeline::staging::StagingPool;
 

@@ -361,39 +361,40 @@ fn native_stream(stream: &AVStreamRef<'_>) -> Option<Value> {
             }
         }
     }
-    // SAFETY: These library lookups accept any enum values supplied by the
-    // AVCodecParameters and return either null or a static NUL-terminated name.
-    let [codec, pixel, matrix, primaries, transfer, range] = unsafe {
-        [
-            ffi::avcodec_get_name(params.codec_id),
-            if is_video {
-                ffi::av_get_pix_fmt_name(params.format)
-            } else {
-                std::ptr::null()
-            },
-            if is_video {
-                ffi::av_color_space_name(params.color_space)
-            } else {
-                std::ptr::null()
-            },
-            if is_video {
-                ffi::av_color_primaries_name(params.color_primaries)
-            } else {
-                std::ptr::null()
-            },
-            if is_video {
-                ffi::av_color_transfer_name(params.color_trc)
-            } else {
-                std::ptr::null()
-            },
-            if is_video {
-                ffi::av_color_range_name(params.color_range)
-            } else {
-                std::ptr::null()
-            },
-        ]
-        .map(ffmpeg_name)
+    // SAFETY: `avcodec_get_name` is a pure static-name lookup for any codec id.
+    let codec = unsafe { ffi::avcodec_get_name(params.codec_id) };
+    let pixel = if is_video {
+        // SAFETY: `av_get_pix_fmt_name` is a pure static-name lookup for any pixel format.
+        unsafe { ffi::av_get_pix_fmt_name(params.format) }
+    } else {
+        std::ptr::null()
     };
+    let matrix = if is_video {
+        // SAFETY: `av_color_space_name` is a pure static-name lookup for any enum value.
+        unsafe { ffi::av_color_space_name(params.color_space) }
+    } else {
+        std::ptr::null()
+    };
+    let primaries = if is_video {
+        // SAFETY: `av_color_primaries_name` is a pure static-name lookup for any enum value.
+        unsafe { ffi::av_color_primaries_name(params.color_primaries) }
+    } else {
+        std::ptr::null()
+    };
+    let transfer = if is_video {
+        // SAFETY: `av_color_transfer_name` is a pure static-name lookup for any enum value.
+        unsafe { ffi::av_color_transfer_name(params.color_trc) }
+    } else {
+        std::ptr::null()
+    };
+    let range = if is_video {
+        // SAFETY: `av_color_range_name` is a pure static-name lookup for any enum value.
+        unsafe { ffi::av_color_range_name(params.color_range) }
+    } else {
+        std::ptr::null()
+    };
+    let [codec, pixel, matrix, primaries, transfer, range] =
+        [codec, pixel, matrix, primaries, transfer, range].map(ffmpeg_name);
     let bits_per_sample = if is_video {
         None
     } else {
@@ -463,14 +464,15 @@ fn native_display_rotation(params: &AVCodecParameters) -> Option<i64> {
         return None;
     }
     // SAFETY: params remains borrowed and owns nb_coded_side_data entries.
-    let side = unsafe {
+    let side_ptr = unsafe {
         ffi::av_packet_side_data_get(
             params.coded_side_data,
             params.nb_coded_side_data,
             ffi::AV_PKT_DATA_DISPLAYMATRIX,
         )
-        .as_ref()
-    }?;
+    };
+    // SAFETY: `av_packet_side_data_get` returns either null or a live entry owned by `params`.
+    let side = unsafe { side_ptr.as_ref() }?;
     if side.data.is_null() || side.size < size_of::<[i32; 9]>() {
         return None;
     }

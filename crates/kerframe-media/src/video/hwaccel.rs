@@ -472,9 +472,11 @@ unsafe fn pick_format(
     }
     let mut first_software = ffi::AV_PIX_FMT_NONE;
     for index in 0..64isize {
-        // SAFETY: `formats` is a NUL-terminated array; the loop stops at the terminator or after
-        // 64 entries, whichever comes first, so the offset stays within the list.
-        let candidate = unsafe { *formats.offset(index) };
+        // SAFETY: `formats` is a NUL-terminated array and index is bounded by 64 entries; the loop
+        // stops at the terminator or after 64 entries, whichever comes first.
+        let candidate_ptr = unsafe { formats.offset(index) };
+        // SAFETY: `candidate_ptr` points at the current entry of the valid formats array.
+        let candidate = unsafe { *candidate_ptr };
         if candidate == ffi::AV_PIX_FMT_NONE {
             break;
         }
@@ -547,13 +549,11 @@ mod tests {
         };
         let mut params = AVCodecParameters::new();
         // SAFETY: freshly allocated, exclusively owned codec parameter set.
-        unsafe {
-            let raw = params.as_mut_ptr();
-            (*raw).codec_type = ffi::AVMEDIA_TYPE_VIDEO;
-            (*raw).codec_id = ffi::AV_CODEC_ID_H264;
-            (*raw).width = 16_385;
-            (*raw).height = 1;
-        }
+        let raw = unsafe { &mut *params.as_mut_ptr() };
+        raw.codec_type = ffi::AVMEDIA_TYPE_VIDEO;
+        raw.codec_id = ffi::AV_CODEC_ID_H264;
+        raw.width = 16_385;
+        raw.height = 1;
         let result = base_context(&codec, &params, AVRational { num: 1, den: 30 });
         assert!(result.is_err());
     }
@@ -586,45 +586,50 @@ pub(crate) fn h264_reference() -> Result<(AVCodecParameters, AVPacket, AVRationa
     let packet_data = HW_H264_REFERENCE;
     let mut params = AVCodecParameters::new();
     // SAFETY: `params` is a freshly allocated, exclusively owned codec parameter set.
+    let raw = unsafe { &mut *params.as_mut_ptr() };
+    raw.codec_type = ffi::AVMEDIA_TYPE_VIDEO;
+    raw.codec_id = ffi::AV_CODEC_ID_H264;
+    raw.width = 256;
+    raw.height = 256;
+    raw.format = ffi::AV_PIX_FMT_YUV420P;
+    raw.profile = ffi::AV_PROFILE_H264_CONSTRAINED_BASELINE as i32;
+    raw.level = 13;
+    raw.field_order = ffi::AV_FIELD_PROGRESSIVE;
+    raw.chroma_location = ffi::AVCHROMA_LOC_LEFT;
+    raw.sample_aspect_ratio = AVRational { num: 1, den: 1 };
+    raw.framerate = AVRational { num: 30, den: 1 };
+    let padded = extradata.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+    // SAFETY: `av_mallocz` allocates `padded` zeroed bytes and returns null on failure.
+    let buffer = unsafe { ffi::av_mallocz(padded) };
+    if buffer.is_null() {
+        return Err("H.264 reference extradata allocation failed".to_owned());
+    }
+    // SAFETY: `buffer` has `extradata.len()` writable bytes and does not overlap extradata.
     unsafe {
-        let raw = params.as_mut_ptr();
-        (*raw).codec_type = ffi::AVMEDIA_TYPE_VIDEO;
-        (*raw).codec_id = ffi::AV_CODEC_ID_H264;
-        (*raw).width = 256;
-        (*raw).height = 256;
-        (*raw).format = ffi::AV_PIX_FMT_YUV420P;
-        (*raw).profile = ffi::AV_PROFILE_H264_CONSTRAINED_BASELINE as i32;
-        (*raw).level = 13;
-        (*raw).field_order = ffi::AV_FIELD_PROGRESSIVE;
-        (*raw).chroma_location = ffi::AVCHROMA_LOC_LEFT;
-        (*raw).sample_aspect_ratio = AVRational { num: 1, den: 1 };
-        (*raw).framerate = AVRational { num: 30, den: 1 };
-        let padded = extradata.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
-        let buffer = ffi::av_mallocz(padded);
-        if buffer.is_null() {
-            return Err("H.264 reference extradata allocation failed".to_owned());
-        }
         std::ptr::copy_nonoverlapping(extradata.as_ptr(), buffer.cast::<u8>(), extradata.len());
-        (*raw).extradata = buffer.cast::<u8>();
-        (*raw).extradata_size = extradata.len() as i32;
     }
+    raw.extradata = buffer.cast::<u8>();
+    raw.extradata_size = extradata.len() as i32;
     let mut packet = AVPacket::new();
-    // SAFETY: `packet` is exclusively owned; `av_new_packet` allocates a writable
-    // buffer of exactly `packet_data.len()` bytes before the copy.
-    unsafe {
-        let raw = packet.as_mut_ptr();
-        let result = ffi::av_new_packet(raw, packet_data.len() as i32);
-        if result < 0 {
-            return Err(format!(
-                "H.264 reference packet allocation failed: {result}"
-            ));
-        }
-        std::ptr::copy_nonoverlapping(packet_data.as_ptr(), (*raw).data, packet_data.len());
-        (*raw).pts = 0;
-        (*raw).dts = 0;
-        (*raw).duration = 1;
-        (*raw).flags |= ffi::AV_PKT_FLAG_KEY as i32;
+    let packet_ptr = packet.as_mut_ptr();
+    // SAFETY: `packet` is unconsumed and `av_new_packet` allocates a writable buffer of
+    // exactly `packet_data.len()` bytes.
+    let result = unsafe { ffi::av_new_packet(packet_ptr, packet_data.len() as i32) };
+    if result < 0 {
+        return Err(format!(
+            "H.264 reference packet allocation failed: {result}"
+        ));
     }
+    // SAFETY: `av_new_packet` succeeded, so `packet_ptr` is a valid initialized packet.
+    let packet_raw = unsafe { &mut *packet_ptr };
+    // SAFETY: `packet_raw.data` has `packet_data.len()` writable bytes and is disjoint from input.
+    unsafe {
+        std::ptr::copy_nonoverlapping(packet_data.as_ptr(), packet_raw.data, packet_data.len());
+    }
+    packet_raw.pts = 0;
+    packet_raw.dts = 0;
+    packet_raw.duration = 1;
+    packet_raw.flags |= ffi::AV_PKT_FLAG_KEY as i32;
     Ok((params, packet, AVRational { num: 1, den: 30 }))
 }
 

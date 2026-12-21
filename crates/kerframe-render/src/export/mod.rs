@@ -973,7 +973,7 @@ impl EncodeWorker {
                 }
                 started.send(()).map_err(|_| RenderError::ExportCancelled)?;
                 encode_loop(
-                    encoder, frames, reuse, audio, video, normalize, &options, &state,
+                    encoder, &frames, &reuse, audio, video, normalize, &options, &state,
                 )
             })?;
         let mut worker = Self {
@@ -1066,8 +1066,8 @@ fn cancel_encode(options: &ExportOptions, stop: &AtomicBool) -> bool {
 
 fn encode_loop(
     mut encoder: MediaEncoder,
-    frames: Receiver<EncodeInputFrame>,
-    reused: SyncSender<EncodeInputFrame>,
+    frames: &Receiver<EncodeInputFrame>,
+    reused: &SyncSender<EncodeInputFrame>,
     mut audio: Option<AudioFeed>,
     video: Option<VideoEncodeSpec>,
     normalize: bool,

@@ -1,12 +1,12 @@
-pub use std::collections::BTreeMap;
-pub use std::sync::{Arc, Mutex};
+pub(crate) use std::collections::BTreeMap;
+pub(crate) use std::sync::{Arc, Mutex};
 
-pub use kerframe_audio::{
+pub(crate) use kerframe_audio::{
     AudioChunk, AudioError, AudioSourceProvider, LiveAudioOverride, LoudnessMeter,
     NormalizationOptions, NormalizedAudio, OfflineMixer, PlaybackSource, ProjectPcmSource,
     ProjectUpdate,
 };
-pub use kerframe_core::{
+pub(crate) use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode,
     AudioCrossfade, AudioEffect, AudioStreamInfo, AudioTimeStretch, CanvasSettings, Clip, ClipId,
     CrossfadeCurve, Ducking, EditCommand, EditSource, Interpolation, Keyframe, Project,
@@ -14,14 +14,14 @@ pub use kerframe_core::{
     TrimEdge, online_asset, round_i128, us_to_sample,
 };
 
-pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-pub const STREAM: u32 = 7;
+pub(crate) const STREAM: u32 = 7;
 
-pub const BLOCKS: &[usize] = &[1, 17, 128, 513, 1_024, 137, 512];
+pub(crate) const BLOCKS: &[usize] = &[1, 17, 128, 513, 1_024, 137, 512];
 
 #[derive(Clone, Default)]
-pub struct MemorySources {
+pub(crate) struct MemorySources {
     pub assets: BTreeMap<(AssetId, u32), AudioChunk>,
 }
 
@@ -64,14 +64,14 @@ impl AudioSourceProvider for MemorySources {
     }
 }
 
-pub fn project_at(rate: u32) -> Project {
+pub(crate) fn project_at(rate: u32) -> Project {
     Project::new(CanvasSettings {
         sample_rate: rate,
         ..CanvasSettings::default()
     })
 }
 
-pub fn register(
+pub(crate) fn register(
     project: &mut Project,
     sources: &mut MemorySources,
     id: &str,
@@ -120,7 +120,7 @@ pub fn register(
     Ok(id)
 }
 
-pub fn new_clip(
+pub(crate) fn new_clip(
     id: &str,
     asset_id: &AssetId,
     start: TimeUs,
@@ -138,7 +138,7 @@ pub fn new_clip(
     clip
 }
 
-pub fn track(id: &str, clips: impl IntoIterator<Item = Clip>) -> Track {
+pub(crate) fn track(id: &str, clips: impl IntoIterator<Item = Clip>) -> Track {
     let mut track = Track::new(TrackId::from(id), TrackKind::Audio, id);
     for clip in clips {
         track.push_clip(clip);
@@ -146,7 +146,7 @@ pub fn track(id: &str, clips: impl IntoIterator<Item = Clip>) -> Track {
     track
 }
 
-pub fn read_pcm(
+pub(crate) fn read_pcm(
     project: &Project,
     sources: &MemorySources,
     block_sizes: &[usize],
@@ -170,7 +170,7 @@ pub fn read_pcm(
     Ok(planes)
 }
 
-pub fn assert_block_invariant(
+pub(crate) fn assert_block_invariant(
     project: &Project,
     sources: &MemorySources,
 ) -> TestResult<[Vec<f32>; 2]> {
@@ -186,7 +186,7 @@ pub fn assert_block_invariant(
 }
 
 #[derive(Clone, Default)]
-pub struct GeneratedSources {
+pub(crate) struct GeneratedSources {
     pub requests: Arc<Mutex<Vec<(TimeUs, TimeUs)>>>,
 }
 
@@ -221,7 +221,7 @@ impl AudioSourceProvider for GeneratedSources {
     }
 }
 
-pub fn seek_parity_project(pitch_preserved: bool) -> TestResult<(Project, MemorySources)> {
+pub(crate) fn seek_parity_project(pitch_preserved: bool) -> TestResult<(Project, MemorySources)> {
     let mut project = project_at(48_000);
     let mut sources = MemorySources::default();
     let voice = register(
@@ -333,9 +333,10 @@ pub fn seek_parity_project(pitch_preserved: bool) -> TestResult<(Project, Memory
     Ok((project, sources))
 }
 
-pub const SEEK_RANGES: [(usize, usize); 3] = [(29_771, 12_000), (67_123, 15_000), (120_007, 9_000)];
+pub(crate) const SEEK_RANGES: [(usize, usize); 3] =
+    [(29_771, 12_000), (67_123, 15_000), (120_007, 9_000)];
 
-pub fn read_seek_range(
+pub(crate) fn read_seek_range(
     project: &Project,
     sources: &MemorySources,
     start_frame: usize,
@@ -367,7 +368,7 @@ pub fn read_seek_range(
     Ok((left, right))
 }
 
-pub fn tone_magnitude(project: &Project, channel: &[f32], hz: f64) -> f64 {
+pub(crate) fn tone_magnitude(project: &Project, channel: &[f32], hz: f64) -> f64 {
     let w = std::f64::consts::TAU * hz / f64::from(project.canvas.sample_rate);
     let (mut re, mut im) = (0.0, 0.0);
     for (i, &sample) in channel.iter().enumerate() {
@@ -378,12 +379,12 @@ pub fn tone_magnitude(project: &Project, channel: &[f32], hz: f64) -> f64 {
     (re * re + im * im).sqrt() / channel.len() as f64
 }
 
-pub const PASS1_RATE: u32 = 48_000;
+pub(crate) const PASS1_RATE: u32 = 48_000;
 
-pub const PASS1_TEN_MINUTES_FRAMES: usize = 600 * PASS1_RATE as usize;
+pub(crate) const PASS1_TEN_MINUTES_FRAMES: usize = 600 * PASS1_RATE as usize;
 
 #[derive(Default)]
-pub struct ToneSource;
+pub(crate) struct ToneSource;
 
 impl AudioSourceProvider for ToneSource {
     fn decode(

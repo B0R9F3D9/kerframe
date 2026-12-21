@@ -276,12 +276,18 @@ impl Default for NormalizationOptions {
 
 enum WriteStore {
     Memory(Vec<[f32; 2]>),
-    Disk(BufWriter<File>),
+    Disk {
+        writer: BufWriter<File>,
+        scratch: Vec<u8>,
+    },
 }
 
 enum ReadStore {
     Memory(std::vec::IntoIter<[f32; 2]>),
-    Disk(BufReader<File>),
+    Disk {
+        reader: BufReader<File>,
+        scratch: Vec<u8>,
+    },
 }
 
 impl WriteStore {
@@ -296,9 +302,10 @@ impl WriteStore {
             frames_store.try_reserve_exact(frames)?;
             Ok(Self::Memory(frames_store))
         } else {
-            Ok(Self::Disk(BufWriter::new(tempfile::tempfile_in(
-                &options.temp_dir,
-            )?)))
+            Ok(Self::Disk {
+                writer: BufWriter::new(tempfile::tempfile_in(&options.temp_dir)?),
+                scratch: vec![0u8; BLOCK * BYTES_PER_FRAME],
+            })
         }
     }
 
@@ -308,11 +315,10 @@ impl WriteStore {
         }
         match self {
             Self::Memory(data) => data.extend(left.iter().zip(right).map(|(&l, &r)| [l, r])),
-            Self::Disk(writer) => {
-                let mut bytes = [0; BLOCK * BYTES_PER_FRAME];
+            Self::Disk { writer, scratch } => {
                 for (l_chunk, r_chunk) in left.chunks(BLOCK).zip(right.chunks(BLOCK)) {
                     let frames = l_chunk.len().min(r_chunk.len());
-                    for (chunk, (&l, &r)) in bytes
+                    for (chunk, (&l, &r)) in scratch
                         .as_chunks_mut::<BYTES_PER_FRAME>()
                         .0
                         .iter_mut()
@@ -321,7 +327,7 @@ impl WriteStore {
                         chunk[..4].copy_from_slice(&l.to_le_bytes());
                         chunk[4..].copy_from_slice(&r.to_le_bytes());
                     }
-                    writer.write_all(&bytes[..frames * BYTES_PER_FRAME])?;
+                    writer.write_all(&scratch[..frames * BYTES_PER_FRAME])?;
                 }
             }
         }
@@ -331,12 +337,15 @@ impl WriteStore {
     fn rewind(self) -> Result<ReadStore, AudioError> {
         Ok(match self {
             Self::Memory(data) => ReadStore::Memory(data.into_iter()),
-            Self::Disk(file) => {
-                let mut file = file
+            Self::Disk { writer, scratch } => {
+                let mut file = writer
                     .into_inner()
                     .map_err(std::io::IntoInnerError::into_error)?;
                 file.rewind()?;
-                ReadStore::Disk(BufReader::new(file))
+                ReadStore::Disk {
+                    reader: BufReader::new(file),
+                    scratch,
+                }
             }
         })
     }
@@ -352,11 +361,10 @@ impl ReadStore {
                         .ok_or(AudioError::InvalidPcm("truncated premaster PCM"))?;
                 }
             }
-            Self::Disk(file) => {
-                let mut bytes = [0; BLOCK * BYTES_PER_FRAME];
+            Self::Disk { reader, scratch } => {
                 for chunk in buffer.chunks_mut(BLOCK) {
-                    file.read_exact(&mut bytes[..chunk.len() * BYTES_PER_FRAME])?;
-                    for (raw, out) in bytes.as_chunks::<BYTES_PER_FRAME>().0.iter().zip(chunk) {
+                    reader.read_exact(&mut scratch[..chunk.len() * BYTES_PER_FRAME])?;
+                    for (raw, out) in scratch.as_chunks::<BYTES_PER_FRAME>().0.iter().zip(chunk) {
                         let [a, b, c, d, e, f, g, h] = *raw;
                         *out = [
                             f32::from_le_bytes([a, b, c, d]),
@@ -383,6 +391,7 @@ pub struct NormalizedAudio {
     gain_db: f32,
     gain: f32,
     measured: LoudnessReading,
+    scratch: Vec<[f32; 2]>,
     failed: bool,
 }
 
@@ -451,6 +460,7 @@ impl NormalizedAudio {
             gain_db,
             gain: db_gain(gain_db),
             measured,
+            scratch: vec![[0.0; 2]; BLOCK],
             failed: false,
         })
     }
@@ -467,7 +477,7 @@ impl NormalizedAudio {
 
     #[must_use]
     pub const fn is_spilled(&self) -> bool {
-        matches!(self.source, ReadStore::Disk(_))
+        matches!(self.source, ReadStore::Disk { .. })
     }
 
     #[must_use]
@@ -497,16 +507,15 @@ impl NormalizedAudio {
     }
 
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<(), AudioError> {
-        let mut buffer = [[0.0; 2]; BLOCK];
         let mut produced = 0;
         while produced < left.len() {
             let count = self.skip.saturating_add(left.len() - produced).min(BLOCK);
             let available =
                 count.min(usize::try_from(self.frames - self.consumed).unwrap_or(usize::MAX));
-            self.source.read(&mut buffer[..available])?;
+            self.source.read(&mut self.scratch[..available])?;
             self.consumed += available as i64;
-            buffer[available..count].fill([0.0; 2]);
-            for &input in &buffer[..count] {
+            self.scratch[available..count].fill([0.0; 2]);
+            for &input in &self.scratch[..count] {
                 let [l, r] = self
                     .limiter
                     .process(input.map(|x| (x * self.gain).clamp(-f32::MAX, f32::MAX)));

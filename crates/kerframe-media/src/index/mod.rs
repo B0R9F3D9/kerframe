@@ -1,6 +1,6 @@
 //! Container indexing: MP4 sample tables and exact video presentation timestamps.
 
-pub mod mp4_index;
+pub(crate) mod mp4_index;
 mod pool;
 mod table;
 

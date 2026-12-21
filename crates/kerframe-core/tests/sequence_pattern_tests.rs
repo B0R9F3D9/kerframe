@@ -3,6 +3,8 @@
 //! garbage-neighbour filtering, literal `%` handling, fallback paths, `load_project_file`,
 //! and non-sequence asset kinds.
 
+#![expect(clippy::panic, reason = "test fixture setup reports failures")]
+
 use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};

@@ -1,13 +1,38 @@
 //! Shell panels, splitters, context menus, Welcome and project modal dialogs.
 
-use super::*;
+use crate::InspectorTab;
+use crate::LeftTab;
+use crate::UiLayout;
+use crate::app::Action;
+use crate::app::App;
+use crate::app::AspectPreset;
+use crate::app::DestructiveIntent;
+use crate::app::ElidedText;
+use crate::app::MediaMenuTarget;
+use crate::app::Message;
+use crate::app::PanelKind;
+use crate::app::ProjectSettingsField;
+use crate::app::SplitterKind;
+use crate::app::SubmenuId;
+use crate::app::TopMenu;
+use crate::app::UnsavedDecision;
+use crate::app::browser;
+use crate::app::editor_layout_metrics;
+use crate::app::headers;
+use crate::app::top_menu;
+use crate::fonts;
 use crate::style;
+use crate::style::button_ghost;
+use crate::style::panel_container;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell};
+use iced::widget::{button, canvas, container, row, space, text};
 use iced::widget::{column, mouse_area, opaque, pin, responsive, stack, text_input};
+use iced::{Alignment, Element, Fill, Length, Theme};
 use iced::{Background, Border, Point, Rectangle, Shadow, Size, Vector, mouse};
-use kerframe_core::PropertyChange as P;
+use kerframe_core::EditSource;
+use kerframe_render::PreviewScale;
 #[path = "menu.rs"]
 mod menu_entries;
 use super::menu::{self, MenuWidth};
@@ -523,9 +548,12 @@ impl App {
             let button: Element<'a, Message> = if tab == LeftTab::Media {
                 iced::widget::stack![
                     button,
-                    canvas(browser::DropTarget(self, true))
-                        .width(Fill)
-                        .height(Fill)
+                    canvas(browser::DropTarget::pool(
+                        self.browser.drag_handle(),
+                        &self.tokens
+                    ))
+                    .width(Fill)
+                    .height(Fill)
                 ]
                 .width(Length::Shrink)
                 .height(Length::Shrink)
@@ -1076,7 +1104,7 @@ impl App {
                         title.to_owned(),
                         msg,
                         checked,
-                        hint,
+                        hint.as_deref(),
                         highlighted,
                     ));
                 }
@@ -1751,6 +1779,10 @@ fn stacked<'a>(base: Element<'a, Message>, layer: Element<'a, Message>) -> Eleme
     stack![base, layer].width(Fill).height(Fill).into()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reveals a file in the platform file manager"
+)]
 pub(super) fn reveal(path: &std::path::Path) -> std::io::Result<()> {
     use std::process::Command;
     #[cfg(target_os = "macos")]

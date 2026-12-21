@@ -471,7 +471,7 @@ pub(crate) struct SourceFingerprint {
 
 impl SourceFingerprint {
     /// Compares file metadata, ignoring the path spelling (used for `.peaks` cache validation).
-    pub fn same_content_identity(&self, other: &Self) -> bool {
+    pub(crate) fn same_content_identity(&self, other: &Self) -> bool {
         self.size == other.size
             && self.mtime_ns == other.mtime_ns
             && self.dev == other.dev

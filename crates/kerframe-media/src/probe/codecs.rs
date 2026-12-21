@@ -176,6 +176,7 @@ fn probe_decoders_with_timeout(
         }
     }
     decoder_probe_worker(&jobs, &results, executable, timeout, cancel.as_deref());
+    drop(cancel);
     drop(results);
     for handle in handles {
         if handle.join().is_err() {

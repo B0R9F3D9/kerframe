@@ -82,46 +82,60 @@ kerframe-mcp = { path = "crates/kerframe-mcp" }
 unused_workspace_dependencies = "allow"
 
 [workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "deny"
 unused_must_use = "deny"
 non_ascii_idents = "deny"
-unsafe_op_in_unsafe_fn = "deny"
-unsafe_code = "warn"
 unused_qualifications = "warn"
 unused_lifetimes = "warn"
 unused_import_braces = "warn"
-unused_macro_rules = "warn"
+unused_macro_rules = "deny"
+redundant_lifetimes = "deny"
 trivial_casts = "warn"
 trivial_numeric_casts = "warn"
 
 [workspace.lints.clippy]
-correctness = { level = "deny", priority = -1 }
-suspicious = { level = "deny", priority = -1 }
-complexity = { level = "deny", priority = -1 }
-perf = { level = "deny", priority = -1 }
-style = { level = "warn", priority = -1 }
+all = { level = "deny", priority = -1 }
 
+# Panics and debug output are denied in production code; tests are allowed via clippy.toml.
 unwrap_used = "deny"
 expect_used = "deny"
-format_push_string = "deny"
-str_to_string = "deny"
-implicit_clone = "deny"
-trivially_copy_pass_by_ref = "deny"
-redundant_closure_for_method_calls = "deny"
-dbg_macro = "deny"
+panic = "deny"
 todo = "deny"
 unimplemented = "deny"
-fn_params_excessive_bools = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+exit = "deny"
+
+# Require explained #[expect] attributes instead of silent #[allow] suppressions.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# Keep unsafe blocks documented and focused.
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+# Performance, allocation and concurrency discipline.
+await_holding_lock = "deny"
+mutex_atomic = "deny"
+rc_mutex = "deny"
 redundant_clone = "deny"
 cloned_instead_of_copied = "deny"
 inefficient_to_string = "deny"
-allow_attributes = "deny"
-allow_attributes_without_reason = "deny"
-undocumented_unsafe_blocks = "deny"
+implicit_clone = "deny"
+mem_forget = "deny"
+wildcard_imports = "deny"
+format_push_string = "deny"
+str_to_string = "deny"
+trivially_copy_pass_by_ref = "deny"
+redundant_closure_for_method_calls = "deny"
+fn_params_excessive_bools = "deny"
 clone_on_ref_ptr = "deny"
 rest_pat_in_fully_bound_structs = "deny"
 lossy_float_literal = "deny"
 empty_drop = "deny"
-rc_mutex = "deny"
 debug_assert_with_mut_call = "deny"
 collection_is_never_read = "deny"
 needless_collect = "deny"
@@ -129,13 +143,15 @@ clear_with_drain = "deny"
 iter_on_empty_collections = "deny"
 
 large_enum_variant = "warn"
+large_futures = "warn"
+large_stack_arrays = "warn"
 manual_assert = "warn"
 manual_let_else = "warn"
+needless_pass_by_value = "warn"
 unused_self = "warn"
 
 type_complexity = "allow"
 too_many_arguments = "allow"
-needless_pass_by_value = "allow"
 match_same_arms = "allow"
 match_wildcard_for_single_variants = "allow"
 

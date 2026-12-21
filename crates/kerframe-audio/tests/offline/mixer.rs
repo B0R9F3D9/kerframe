@@ -803,7 +803,7 @@ fn project_pcm_source_reads_across_windows_and_zero_fills_beyond_tail() -> TestR
         [new_clip("clip", &asset, 0, 0, 600_000)],
     )));
     let whole = read_pcm(&project, &sources, BLOCKS)?;
-    let mut source = ProjectPcmSource::new(Arc::new(project), sources)?;
+    let mut source = ProjectPcmSource::new(&project, sources)?;
     let total = source.total_frames();
     assert_eq!(total, 28_800);
 
@@ -1170,7 +1170,7 @@ fn project_playback_source_applies_live_snapshot_without_recreation() -> TestRes
         .push(Arc::new(track("live-track", [second_clip])));
     let expected_second = read_pcm(&second, &sources, &[512])?;
 
-    let mut source = ProjectPcmSource::new(Arc::new(first), sources)?;
+    let mut source = ProjectPcmSource::new(&first, sources)?;
     let mut left = vec![0.0; 4_096];
     let mut right = vec![0.0; 4_096];
     let read = source.read_frames(0, &mut left, &mut right)?;
@@ -1210,7 +1210,7 @@ fn live_audio_override_smooths_gain_and_audio_only_update_keeps_playback_stream(
         .tracks
         .push(Arc::new(track("live-track", [clip])));
 
-    let mut source = ProjectPcmSource::new(Arc::new(project.clone()), sources)?;
+    let mut source = ProjectPcmSource::new(&project, sources)?;
     let live = LiveAudioOverride::new();
     source.install_live_audio_override(live.clone());
     let mut left = vec![0.0; 512];
@@ -1221,7 +1221,7 @@ fn live_audio_override_smooths_gain_and_audio_only_update_keeps_playback_stream(
     let gain = 10_f32.powf(6.0 / 20.0);
 
     // +6 dB target ramps over 8 ms instead of stepping at a block boundary.
-    live.set_track_gain_db(TrackId::from("live-track"), 6.0, 0);
+    live.set_track_gain_db(&TrackId::from("live-track"), 6.0, 0);
     let mut tail = vec![0.0; 1_024];
     let mut tail_right = vec![0.0; 1_024];
     assert_eq!(source.read_frames(512, &mut tail, &mut tail_right)?, 1_024);
@@ -1239,7 +1239,7 @@ fn live_audio_override_smooths_gain_and_audio_only_update_keeps_playback_stream(
 
     // Clip-volume live override uses the same per-sample smoother.
     let previous = tail[1_023];
-    live.set_clip_volume(ClipId::from("smooth"), 0.5, 0);
+    live.set_clip_volume(&ClipId::from("smooth"), 0.5, 0);
     assert_eq!(
         source.read_frames(1_536, &mut tail, &mut tail_right)?,
         1_024
@@ -1310,7 +1310,7 @@ fn visual_only_and_out_of_window_audio_updates_skip_reanchor_and_lufs_reset() ->
         .tracks
         .push(Arc::new(track("audio", [early, late])));
 
-    let mut source = ProjectPcmSource::new(Arc::new(project.clone()), sources)?;
+    let mut source = ProjectPcmSource::new(&project, sources)?;
     let mut left = vec![0.0; 512];
     let mut right = vec![0.0; 512];
     assert_eq!(source.read_frames(0, &mut left, &mut right)?, 512);
@@ -1383,7 +1383,7 @@ fn in_window_structural_audio_update_crossfades_at_window_boundary() -> TestResu
         .tracks
         .push(Arc::new(track("audio", [clip])));
 
-    let mut source = ProjectPcmSource::new(Arc::new(project.clone()), sources)?;
+    let mut source = ProjectPcmSource::new(&project, sources)?;
     let mut left = vec![0.0; 512];
     let mut right = vec![0.0; 512];
     assert_eq!(source.read_frames(0, &mut left, &mut right)?, 512);

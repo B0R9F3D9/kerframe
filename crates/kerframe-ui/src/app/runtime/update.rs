@@ -1,11 +1,30 @@
 //! Central message coordinator for the application.
 
-use super::*;
+use crate::LeftTab;
+use crate::app::Action;
+use crate::app::App;
+use crate::app::DestructiveIntent;
+use crate::app::MAX_COLOR_SPACE_ATTEMPTS;
+use crate::app::Message;
+use crate::app::PanelKind;
+use crate::app::TimelineClipboard;
+use crate::app::browser;
+use crate::app::headers;
+use crate::app::panels;
+use crate::macos;
+use crate::timeline::TimelineTool;
+use crate::timeline::ZOOM_BUTTON_FACTOR;
+use crate::timeline::timeline_bound_us;
+use crate::timeline::timeline_end_us;
+use iced::Task;
 use iced::keyboard::{
     Event, Key, Modifiers,
     key::{Code, Named, Physical},
 };
+use kerframe_core::{EditCommand, EditSource, PropertyChange, Track, TrackKind, Transaction};
+use kerframe_render::PreviewScale;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
     const NONE: Modifiers = Modifiers::empty();
@@ -1018,6 +1037,12 @@ impl App {
                 Task::none()
             }
             Message::FileDropped(path) => self.handle_file_dropped(path),
+            Message::ImportCompleted {
+                generation,
+                path,
+                destination,
+                result,
+            } => self.handle_import_finished(generation, &path, *result, &destination),
             #[cfg(test)]
             Message::ImportFinished {
                 generation,
@@ -1025,9 +1050,12 @@ impl App {
                 result,
             } => self.handle_import_finished(
                 generation,
-                path,
+                &path,
                 result,
-                browser::Destination::Timeline(self.transport.playhead_us(), None),
+                &crate::app::import_contract::Destination::Timeline(
+                    self.transport.playhead_us(),
+                    None,
+                ),
             ),
             Message::MatchFirstClip => self.accept_match_first_clip(),
             Message::DismissMatchBanner => self.dismiss_match_first_clip(),
@@ -1100,7 +1128,7 @@ impl App {
             }
             Message::StillPickFinished { token, path } => self.handle_still_pick(token, path),
             Message::StillExportFinished { path, result } => {
-                self.handle_still_finished(path, result)
+                self.handle_still_finished(&path, result)
             }
         }
     }

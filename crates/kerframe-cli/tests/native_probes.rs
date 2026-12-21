@@ -1,5 +1,10 @@
 //! End-to-end native self-spawn through the actual Kerframe binary.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "native probe tests self-spawn the built kerframe binary"
+)]
+
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};

@@ -96,7 +96,11 @@ struct CachedLayerEntry {
 impl LayerFrameCache {
     /// Looks up `(key, mip_levels)`, promotes a hit to most-recently-used and returns a cloned
     /// texture view.
-    pub fn get(&mut self, key: &LayerFrameKey, mip_levels: u32) -> Option<wgpu::TextureView> {
+    pub(crate) fn get(
+        &mut self,
+        key: &LayerFrameKey,
+        mip_levels: u32,
+    ) -> Option<wgpu::TextureView> {
         let position = self
             .entries
             .iter()
@@ -109,7 +113,7 @@ impl LayerFrameCache {
 
     /// Inserts a converted layer texture, evicting least-recently-used entries past the entry or
     /// byte budget (a single entry larger than the byte budget is still kept).
-    pub fn insert(&mut self, key: LayerFrameKey, mip_levels: u32, view: wgpu::TextureView) {
+    pub(crate) fn insert(&mut self, key: LayerFrameKey, mip_levels: u32, view: wgpu::TextureView) {
         let bytes = cached_texture_bytes(&view);
         if let Some(position) = self
             .entries
@@ -141,12 +145,12 @@ impl LayerFrameCache {
     }
 
     /// Number of textures currently cached.
-    pub fn entry_count(&self) -> usize {
+    pub(crate) fn entry_count(&self) -> usize {
         self.entries.len()
     }
 
     /// Estimated byte footprint of the cached textures.
-    pub fn total_bytes(&self) -> usize {
+    pub(crate) fn total_bytes(&self) -> usize {
         self.total_bytes
     }
 }
@@ -163,6 +167,7 @@ fn cached_texture_bytes(view: &wgpu::TextureView) -> usize {
 }
 
 /// Description of one source plane to upload into a 2D texture.
+#[derive(Clone, Copy)]
 struct UploadSpec<'a> {
     label: &'static str,
     width: u32,
@@ -181,7 +186,7 @@ fn upload_plane(
     upload_plane_with_usage(
         device,
         queue,
-        spec,
+        &spec,
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
     )
 }
@@ -190,7 +195,7 @@ fn upload_plane(
 fn upload_plane_with_usage(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    spec: UploadSpec<'_>,
+    spec: &UploadSpec<'_>,
     usage: wgpu::TextureUsages,
 ) -> Result<(wgpu::Texture, u64), RenderError> {
     let rows = usize::try_from(spec.height)

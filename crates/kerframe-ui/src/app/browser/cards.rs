@@ -4,7 +4,11 @@
 //! keeps per-card keyframe/tile caches outside widget state, and owns a separate GPU atlas so
 //! Explorer scrolling never evicts the timeline filmstrip atlas.
 
-use super::*;
+use crate::app::browser::directory;
+use kerframe_core::{AssetKind, ProjectSnapshot};
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Instant;
 #[path = "cards_preview.rs"]
 mod preview;
 use crate::gpu_primitives::{
@@ -116,6 +120,21 @@ struct CardEntry {
 }
 
 impl CardEntry {
+    #[cfg(feature = "bench")]
+    fn seed_cover(&mut self) {
+        self.fingerprint = Some(1);
+        self.duration_us = Some(1_000_000);
+        self.keyframes = Some(vec![0].into());
+        self.cover = Some(Arc::new(ThumbnailTile {
+            asset_fingerprint: kerframe_media::AssetFingerprint(1),
+            stream_index: 0,
+            pts_us: 0,
+            rgba: vec![96u8; ATLAS_TILE_WIDTH as usize * ATLAS_TILE_HEIGHT as usize * 4]
+                .into_boxed_slice()
+                .into(),
+        }));
+    }
+
     fn clear_tiles(&mut self) {
         self.fingerprint = None;
         self.cover = None;
@@ -302,6 +321,12 @@ struct CardsState {
 }
 
 impl CardsState {
+    #[cfg(feature = "bench")]
+    fn seed_cover(&mut self, card: &CardRef) {
+        let source = card.source();
+        self.entries.entry(source).or_default().seed_cover();
+    }
+
     fn new() -> Self {
         let tile_upload_ack = Arc::new(AtomicU64::new(0));
         let atlas_snapshot =
@@ -798,6 +823,15 @@ impl WorkerPool {
         *slot = Some(job);
         cv.notify_one();
     }
+
+    fn replace_preview(&self, job: Job) {
+        let (lock, cv) = &*self.preview;
+        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(old) = slot.replace(job) {
+            cancel_job(old);
+        }
+        cv.notify_one();
+    }
 }
 
 fn run_off_thread(job: Job) {
@@ -1166,37 +1200,28 @@ fn decode_request(inner: &BrowserCardsInner, request: &Request) -> Result<Decode
 impl BrowserCardsService {
     pub(crate) fn seed_test_details(
         &self,
-        path: PathBuf,
+        path: &Path,
         metadata: kerframe_core::AssetMetadata,
         stats: Option<(u64, i64)>,
     ) {
-        self.inner.save_details(&path, |details| {
+        self.inner.save_details(path, |details| {
             details.kind = Some(AssetKind::Video);
             details.metadata = Some(Arc::new(metadata));
             details.stats = stats;
             details.requested_probe = true;
         });
     }
+}
 
+#[cfg(feature = "bench")]
+impl BrowserCardsService {
     pub(crate) fn seed_test_cover(&self, card: &CardRef) {
-        let source = card.source();
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let entry = state.entries.entry(source).or_default();
-        entry.fingerprint = Some(1);
-        entry.duration_us = Some(1_000_000);
-        entry.keyframes = Some(vec![0].into());
-        entry.cover = Some(Arc::new(ThumbnailTile {
-            asset_fingerprint: kerframe_media::AssetFingerprint(1),
-            stream_index: 0,
-            pts_us: 0,
-            rgba: vec![96u8; ATLAS_TILE_WIDTH as usize * ATLAS_TILE_HEIGHT as usize * 4]
-                .into_boxed_slice()
-                .into(),
-        }));
+        state.seed_cover(card);
     }
 }
 

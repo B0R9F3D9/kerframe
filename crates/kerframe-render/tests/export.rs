@@ -4,6 +4,11 @@
 //! supplies Homebrew `ffmpeg@8`) and fail clearly instead of skipping when the tools or the
 //! required encoders are missing. Temporary files are managed by an RAII [`TempDir`].
 
+#![expect(
+    clippy::panic,
+    reason = "integration test helpers report setup failures directly"
+)]
+
 mod common;
 #[path = "../../../tests/support/mp4.rs"]
 mod mp4;

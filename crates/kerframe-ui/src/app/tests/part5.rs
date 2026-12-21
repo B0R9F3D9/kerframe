@@ -152,7 +152,7 @@ fn ui_group_move_adjacent_clips_reverse_ids_across_tracks_and_undo()
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry = crate::timeline::TrackLayout::new(app.timeline_viewport(bounds.width), 1.);
+    let geometry = crate::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let y_track = |index: usize| bounds.y + geometry.track_top(index) + 50.;
     let track_starts = |app: &App, track: &str| -> Vec<(String, TimeUs)> {
         let snapshot = app.snapshot();

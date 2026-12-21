@@ -1,6 +1,21 @@
 //! Scene encoding: texture acquisition, input conversion and layer draw submission.
 
-use super::*;
+use std::sync::atomic::Ordering;
+
+use kerframe_core::BlendMode;
+use kerframe_media::VideoFrame;
+
+use crate::error::RenderError;
+use crate::pipeline::common::{KeepAlive, create_texture};
+use crate::pipeline::layer_pass::{
+    build_layer_uniforms, compute_layer_aabb, encode_clear_work, layer_placeholder,
+    layer_uniforms_buffer, required_mip_levels,
+};
+use crate::scene::{LayerContent, LayerFrameKey, PreparedLayer};
+
+use super::{
+    Compositor, ReusableScratch, ReusableTexture, layer_makes_backdrop_opaque, lock_layer_cache,
+};
 
 impl Compositor {
     /// Returns the layer texture view for a decoded frame, reusing the VRAM cache when the same

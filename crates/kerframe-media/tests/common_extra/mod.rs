@@ -12,7 +12,7 @@ use crate::common::{path_str, run_ffmpeg, strs};
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub fn recv_peaks(
+pub(crate) fn recv_peaks(
     receiver: &Receiver<Result<AudioPeaks, MediaError>>,
 ) -> Result<AudioPeaks, MediaError> {
     receiver
@@ -41,7 +41,10 @@ fn vaapi_render_node() -> Result<String, Box<dyn Error>> {
 }
 
 /// Runs a real one-frame encode with an encoder selected from `detect_encoders`.
-pub fn encode_one_frame(encoder_id: &str, output: &std::path::Path) -> Result<(), Box<dyn Error>> {
+pub(crate) fn encode_one_frame(
+    encoder_id: &str,
+    output: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
     let mut args = strs(&[
         "-f",
         "lavfi",

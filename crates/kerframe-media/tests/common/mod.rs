@@ -1,5 +1,10 @@
 //! Shared fixture helpers for `kerframe-media` integration tests: RAII temporary directories,
 //! FFmpeg process helpers and first-pixel inspection.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test helpers invoke ffmpeg subprocesses"
+)]
+
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
@@ -10,12 +15,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Temporary directory removed on drop (including during panic unwinding).
-pub struct TestDir {
+pub(crate) struct TestDir {
     path: PathBuf,
 }
 
 impl TestDir {
-    pub fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn new(label: &str) -> Result<Self, Box<dyn Error>> {
         let sequence = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "kerframe-media-{label}-{}-{sequence}",
@@ -25,11 +30,11 @@ impl TestDir {
         Ok(Self { path })
     }
 
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn join(&self, name: impl AsRef<Path>) -> PathBuf {
+    pub(crate) fn join(&self, name: impl AsRef<Path>) -> PathBuf {
         self.path.join(name)
     }
 }
@@ -40,7 +45,7 @@ impl Drop for TestDir {
     }
 }
 
-pub fn path_str(path: &Path) -> Result<&str, Box<dyn Error>> {
+pub(crate) fn path_str(path: &Path) -> Result<&str, Box<dyn Error>> {
     path.to_str()
         .ok_or_else(|| std::io::Error::other("test path is not valid UTF-8").into())
 }
@@ -92,11 +97,11 @@ fn resolve_tool(tool: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-pub fn ffmpeg_bin() -> PathBuf {
+pub(crate) fn ffmpeg_bin() -> PathBuf {
     configured_tool("KERFRAME_FFMPEG").unwrap_or_else(|| resolve_tool("ffmpeg"))
 }
 
-pub fn ffprobe_bin() -> PathBuf {
+pub(crate) fn ffprobe_bin() -> PathBuf {
     if let Some(path) = configured_tool("KERFRAME_FFPROBE") {
         return path;
     }
@@ -156,15 +161,15 @@ fn tool_command(program: &Path) -> Command {
     }
 }
 
-pub fn ffmpeg_command() -> Command {
+pub(crate) fn ffmpeg_command() -> Command {
     tool_command(&ffmpeg_bin())
 }
 
-pub fn ffprobe_command() -> Command {
+pub(crate) fn ffprobe_command() -> Command {
     tool_command(&ffprobe_bin())
 }
 
-pub fn run_ffmpeg<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Box<dyn Error>> {
+pub(crate) fn run_ffmpeg<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Box<dyn Error>> {
     let output = ffmpeg_command()
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(args)
@@ -180,12 +185,12 @@ pub fn run_ffmpeg<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub fn strs(args: &[&str]) -> Vec<String> {
+pub(crate) fn strs(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
 /// Extracts the first RGBA pixel from a decoded frame (for PNG/sequence assertions).
-pub fn first_rgba(frame: &kerframe_media::VideoFrame) -> Result<[u8; 4], Box<dyn Error>> {
+pub(crate) fn first_rgba(frame: &kerframe_media::VideoFrame) -> Result<[u8; 4], Box<dyn Error>> {
     let data = frame
         .plane(0)
         .ok_or_else(|| std::io::Error::other("missing plane"))?
@@ -196,7 +201,11 @@ pub fn first_rgba(frame: &kerframe_media::VideoFrame) -> Result<[u8; 4], Box<dyn
 }
 
 /// Copies active rows `[0..row_bytes)` from a strided [`kerframe_media::PlaneRef`].
-pub fn pack_plane(plane: kerframe_media::PlaneRef<'_>, row_bytes: usize, rows: usize) -> Vec<u8> {
+pub(crate) fn pack_plane(
+    plane: kerframe_media::PlaneRef<'_>,
+    row_bytes: usize,
+    rows: usize,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(row_bytes * rows);
     for row in 0..rows {
         let start = row * plane.stride;

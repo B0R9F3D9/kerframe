@@ -64,22 +64,27 @@ impl LogCapture {
         if let Ok(mut logs) = LOGS.lock() {
             logs.clear();
         }
-        // SAFETY: this integration test binary contains only one test; the callback is
-        // thread-safe through the global mutex and restores FFmpeg's logger on drop.
+        // SAFETY: FFmpeg's log level is process-global and restored on drop.
         unsafe {
             ffi::av_log_set_level(
                 c_int::try_from(ffi::AV_LOG_VERBOSE).unwrap_or(ffi::AV_LOG_INFO as c_int),
             );
-            // SAFETY: C passes va_list by pointer decay on supported targets; the shim
-            // callback forwards the same opaque pointer to av_log_format_line2.
-            #[expect(
-                clippy::missing_transmute_annotations,
-                reason = "bindgen names the va_list callback argument differently per target"
-            )]
-            let callback = std::mem::transmute::<
+        }
+        #[expect(
+            clippy::missing_transmute_annotations,
+            reason = "bindgen names the va_list callback argument differently per target"
+        )]
+        // SAFETY: C passes va_list by pointer decay on supported targets; the shim
+        // callback forwards the same opaque pointer to av_log_format_line2.
+        let callback = unsafe {
+            std::mem::transmute::<
                 unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *mut c_void),
                 _,
-            >(capture_ffmpeg_log);
+            >(capture_ffmpeg_log)
+        };
+        // SAFETY: this integration test binary contains only one test; the callback is
+        // thread-safe through the global mutex and restores FFmpeg's logger on drop.
+        unsafe {
             ffi::av_log_set_callback(Some(callback));
         }
         Self { previous_level }
@@ -92,9 +97,12 @@ impl LogCapture {
 
 impl Drop for LogCapture {
     fn drop(&mut self) {
-        // SAFETY: restores FFmpeg's default process-global logger and the previous level.
+        // SAFETY: restores FFmpeg's default process-global logger.
         unsafe {
             ffi::av_log_set_callback(Some(ffi::av_log_default_callback));
+        }
+        // SAFETY: restores FFmpeg's process-global log level.
+        unsafe {
             ffi::av_log_set_level(self.previous_level);
         }
     }

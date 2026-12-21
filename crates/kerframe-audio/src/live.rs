@@ -71,7 +71,7 @@ impl LiveAudioOverride {
         });
     }
 
-    pub fn set_track_gain_db(&self, track_id: TrackId, gain_db: f32, base_revision: u64) {
+    pub fn set_track_gain_db(&self, track_id: &TrackId, gain_db: f32, base_revision: u64) {
         let value = sanitize_gain_db(gain_db);
         self.update(|state| {
             state.track_gain_db.insert(
@@ -84,7 +84,7 @@ impl LiveAudioOverride {
         });
     }
 
-    pub fn set_clip_volume(&self, clip_id: ClipId, volume: f32, base_revision: u64) {
+    pub fn set_clip_volume(&self, clip_id: &ClipId, volume: f32, base_revision: u64) {
         let value = sanitize_volume(volume);
         self.update(|state| {
             state.clip_volume.insert(
@@ -259,8 +259,8 @@ mod tests {
         let live = LiveAudioOverride::new();
         let track = TrackId::from("a1");
         let clip = ClipId::from("c1");
-        live.set_track_gain_db(track.clone(), 6.0, 3);
-        live.set_clip_volume(clip.clone(), 0.5, 3);
+        live.set_track_gain_db(&track, 6.0, 3);
+        live.set_clip_volume(&clip, 0.5, 3);
         let state = live.snapshot();
         assert_eq!(state.track_gain_db(&track, 3), Some(6.0));
         assert_eq!(state.track_gain_db(&track, 4), None);
@@ -272,10 +272,10 @@ mod tests {
         assert!(state.track_gain_db.is_empty());
         assert!(state.clip_volume.is_empty());
 
-        live.set_track_gain_db(track.clone(), 3.0, 5);
+        live.set_track_gain_db(&track, 3.0, 5);
         live.retain_base_revision(6);
         assert_eq!(live.track_gain_db(&track, 5), None);
-        live.set_track_gain_db(track.clone(), 3.0, 6);
+        live.set_track_gain_db(&track, 3.0, 6);
         live.retain_base_revision(6);
         assert_eq!(live.track_gain_db(&track, 6), Some(3.0));
     }

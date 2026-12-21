@@ -847,7 +847,9 @@ fn copy_plane_into(
             // SAFETY: `data` points at a valid FFmpeg frame plane, `linesize` is non-zero and
             // `row_offset` was computed with checked arithmetic within the plane's `rows` rows
             // (positive linesize walks forward, negative linesize walks backward from the start).
-            let src_row = unsafe { std::slice::from_raw_parts(data.offset(row_offset), row_bytes) };
+            let row_ptr = unsafe { data.offset(row_offset) };
+            // SAFETY: `row_ptr` addresses `row_bytes` readable initialized bytes of the plane.
+            let src_row = unsafe { std::slice::from_raw_parts(row_ptr, row_bytes) };
             dst.extend_from_slice(src_row);
         }
         Ok::<(), MediaError>(())

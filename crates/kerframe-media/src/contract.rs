@@ -1222,15 +1222,15 @@ impl Drop for PooledBuffer {
 
 /// One planar buffer paired with its row stride in bytes, backed by [`ByteBufferPool`].
 #[derive(Debug, PartialEq, Eq)]
-pub struct PooledPlane {
-    pub data: PooledBuffer,
-    pub stride: usize,
+pub(crate) struct PooledPlane {
+    pub(crate) data: PooledBuffer,
+    pub(crate) stride: usize,
 }
 
 impl PooledPlane {
     /// Creates a pooled plane view from checked-out bytes and row stride.
     #[must_use]
-    pub fn new(data: PooledBuffer, stride: usize) -> Self {
+    pub(crate) fn new(data: PooledBuffer, stride: usize) -> Self {
         Self { data, stride }
     }
 }
@@ -1579,11 +1579,11 @@ mod frame_owner_tests {
         let mut neg = AVFrame::new();
         let mut scratch = [0u8; 64];
         // SAFETY: Setting synthetic negative linesize in unit test to verify `validate_av_frame_planes`.
-        unsafe {
-            let ptr = neg.as_mut_ptr();
-            (*ptr).data[0] = scratch.as_mut_ptr().add(32);
-            (*ptr).linesize[0] = -16;
-        }
+        let neg_raw = unsafe { &mut *neg.as_mut_ptr() };
+        // SAFETY: `scratch` is 64 bytes, so offset 32 remains inside the test array.
+        let scratch_data = unsafe { scratch.as_mut_ptr().add(32) };
+        neg_raw.data[0] = scratch_data;
+        neg_raw.linesize[0] = -16;
         assert!(matches!(
             OwnedAvFrame::try_from_av_frame(&neg, &[(16, 2, 1)]),
             Ok(None)
@@ -1593,11 +1593,9 @@ mod frame_owner_tests {
         // Positive linesize without AVBufferRef (`buf[0] == null`) also triggers fallback (`Ok(None)`).
         let mut unbacked = AVFrame::new();
         // SAFETY: Non-null data[0] + positive linesize with null `buf[0]` simulates unmanaged FFmpeg buffers.
-        unsafe {
-            let ptr = unbacked.as_mut_ptr();
-            (*ptr).data[0] = scratch.as_mut_ptr();
-            (*ptr).linesize[0] = 16;
-        }
+        let unbacked_raw = unsafe { &mut *unbacked.as_mut_ptr() };
+        unbacked_raw.data[0] = scratch.as_mut_ptr();
+        unbacked_raw.linesize[0] = 16;
         assert!(matches!(
             OwnedAvFrame::try_from_av_frame(&unbacked, &[(16, 2, 1)]),
             Ok(None)

@@ -1,3 +1,6 @@
+#[cfg(feature = "bench")]
+pub(super) mod bench_support;
+
 pub(super) mod cards;
 mod directory;
 pub(crate) mod item_draw;
@@ -6,32 +9,40 @@ mod monitor;
 mod ops;
 mod view;
 use super::media_model;
-use super::*;
+use crate::app::Action;
+use crate::app::Message;
+use crate::app::import_contract;
 use cards::BrowserCardsService as CardsService;
 pub(super) use cards::{BrowserCardsService, CardRef};
 use directory::{DirSnapshot, EntryKind};
+use iced::{Subscription, Task};
 use kerframe_core::{
-    Asset, AssetKind, AssetStatus, Clip, EditCommand, LinkGroupId, RippleScope, Track, TrackId,
-    TrackKind, Transaction,
+    ArcSwapOption, AssetId, CanvasSettings, CoreError, EditSource, MediaBinId, Project,
+    ProjectEngine, ProjectSnapshot, TimeUs,
+};
+use kerframe_core::{
+    Asset, AssetKind, Clip, EditCommand, RippleScope, Track, TrackKind, Transaction,
 };
 use list::{CardListWidget, DragSlot, ExplorerListModel};
-pub(super) use list::{DragPayload, DropTarget};
+pub(super) use list::{DragPayload, DropTarget, TimelineDropTarget};
 #[cfg(test)]
 pub(crate) use monitor::{
     PlayerTag, SourceButtonsTag, SourceControlsTag, SourceScrubberTag, SourceTimecodeTag, Tagged,
     TimelineAreaTag,
 };
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Destination {
-    Timeline(TimeUs, Option<TrackId>),
-    Pool,
-}
+use crate::app::import_contract::Destination;
 
-pub use super::view_mode::ViewMode;
+pub(super) use super::view_mode::ViewMode;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -68,12 +79,6 @@ pub enum Event {
     StepSource(i64),
     Place(bool),
     Scope,
-    Imported(
-        u64,
-        PathBuf,
-        Destination,
-        Box<Result<import_contract::PreparedImport, String>>,
-    ),
     Drop(DragPayload, Destination),
     CardsReady,
     DragEnded,
@@ -213,7 +218,7 @@ impl Browser {
         }
     }
 
-    pub fn watcher(&self) -> Subscription<Message> {
+    pub(super) fn watcher(&self) -> Subscription<Message> {
         if self.dir.as_os_str().is_empty() {
             Subscription::none()
         } else {
@@ -343,7 +348,7 @@ impl Browser {
                 let spawned = std::thread::Builder::new()
                     .name("kerframe-explorer-scan".to_owned())
                     .spawn(move || {
-                        let result = directory::scan_arc(path, scan_generation, n);
+                        let result = directory::scan_arc(&path, &scan_generation, n);
                         let _ = tx.send(result);
                     });
                 if spawned.is_err() {
@@ -967,10 +972,6 @@ impl Browser {
         self.cards.set_busy_probe(probe);
     }
 
-    pub(super) fn has_drag(&self) -> bool {
-        self.drag.load().is_some()
-    }
-
     pub(super) fn selected_media_info(&self) -> Option<kerframe_core::AssetMetadata> {
         self.info.clone()
     }
@@ -1105,7 +1106,7 @@ impl Source {
             scope: RippleScope::TrackOnly,
         })
     }
-    pub fn mark(&mut self, a: Action) {
+    pub(crate) fn mark(&mut self, a: Action) {
         let pos = self.pos.clamp(0, self.len);
         if a == Action::In {
             self.start = pos;

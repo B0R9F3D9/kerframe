@@ -18,7 +18,7 @@ pub fn project_playback(
 ) -> Result<kerframe_audio::DevicePlayback, kerframe_audio::PlaybackError> {
     kerframe_audio::DevicePlayback::spawn(move || {
         kerframe_audio::ProjectPcmSource::new(
-            project,
+            &project,
             stream_source::StreamingMediaSource::new(project_dir)?,
         )
     })

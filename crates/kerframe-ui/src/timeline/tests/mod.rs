@@ -80,7 +80,7 @@ fn hit_project(fps: Rational) -> Project {
 
 fn razor_split_target(
     project: &Project,
-    viewport: impl ViewportArg,
+    viewport: &TimelineViewport,
     scale: f32,
     x: f32,
     y: f32,
@@ -192,7 +192,7 @@ fn move_project() -> Project {
 fn move_program<'a>(
     snapshot: Arc<ProjectSnapshot>,
     tokens: &ThemeTokens,
-    viewport: impl ViewportArg,
+    viewport: &TimelineViewport,
     cache: &'a canvas::Cache,
     locked: &BTreeSet<TrackId>,
     markers: Vec<TimelineMarker>,
@@ -222,7 +222,7 @@ fn move_program<'a>(
 fn move_program_with_controller<'a>(
     snapshot: Arc<ProjectSnapshot>,
     tokens: &ThemeTokens,
-    viewport: impl ViewportArg,
+    viewport: &TimelineViewport,
     cache: &'a canvas::Cache,
     locked: &BTreeSet<TrackId>,
     markers: Vec<TimelineMarker>,

@@ -495,7 +495,7 @@ impl ProjectEngine {
             source: transaction.source,
             changed_entities,
         };
-        let snapshot = self.publish(event.clone());
+        let snapshot = self.publish(&event);
         Ok(ApplyOutcome {
             revision: self.revision,
             event,
@@ -532,7 +532,7 @@ impl ProjectEngine {
             revision: entry.revision,
             changed_entities: entry.changed_entities,
         });
-        let snapshot = self.publish(event.clone());
+        let snapshot = self.publish(&event);
         Ok(ApplyOutcome {
             revision: self.revision,
             event,
@@ -572,7 +572,7 @@ impl ProjectEngine {
         while self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.pop_front();
         }
-        let snapshot = self.publish(event.clone());
+        let snapshot = self.publish(&event);
         Ok(ApplyOutcome {
             revision: self.revision,
             event,
@@ -691,7 +691,7 @@ impl ProjectEngine {
             label,
             source,
         };
-        self.publish(event);
+        self.publish(&event);
         Ok(self.revision)
     }
 
@@ -707,10 +707,10 @@ impl ProjectEngine {
         let event = ProjectEvent::ProjectLoaded {
             revision: self.revision,
         };
-        Ok(self.publish(event))
+        Ok(self.publish(&event))
     }
 
-    fn publish(&mut self, event: ProjectEvent) -> Arc<ProjectSnapshot> {
+    fn publish(&mut self, event: &ProjectEvent) -> Arc<ProjectSnapshot> {
         self.snapshot = Arc::new(ProjectSnapshot::new(self.revision, self.project.clone()));
         let snapshot = Arc::clone(&self.snapshot);
         self.recovery_snapshot.store(Some(Arc::clone(&snapshot)));

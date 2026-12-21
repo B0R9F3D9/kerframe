@@ -197,11 +197,11 @@ pub fn map_adapter_policy(policy: &GpuAdapterPolicy) -> iced_wgpu::hooks::Adapte
 pub fn install_gpu_hooks(
     policy: &GpuAdapterPolicy,
     slot: Arc<GpuContextSlot>,
-    monitor: Arc<DeviceLostMonitor>,
+    monitor: &Arc<DeviceLostMonitor>,
 ) -> iced_wgpu::HooksGuard {
     let adapter_policy = map_adapter_policy(policy);
     let factory_slot = Arc::clone(&slot);
-    let factory_monitor = Arc::clone(&monitor);
+    let factory_monitor = Arc::clone(monitor);
     let factory: iced_wgpu::DeviceFactory =
         Arc::new(move |instance, adapter, ui_features, ui_limits| {
             let info = adapter.get_info();
@@ -219,7 +219,7 @@ pub fn install_gpu_hooks(
                 Arc::new(move |reason, message| {
                     lost_monitor.report(format!("{reason:?}"), message);
                 });
-            let result = GpuContext::from_adapter(adapter, ui_features, ui_limits, Some(on_lost));
+            let result = GpuContext::from_adapter(adapter, ui_features, &ui_limits, Some(on_lost));
             match result {
                 Ok(context) => {
                     let context = Arc::new(context);
@@ -364,7 +364,7 @@ mod tests {
         let guard = install_gpu_hooks(
             &GpuAdapterPolicy::AutoHighPerformance,
             Arc::clone(&slot),
-            Arc::clone(&monitor),
+            &monitor,
         );
         let hooks = iced_wgpu::hooks::current_hooks();
         let factory = hooks.device_factory.ok_or("factory hook installed")?;

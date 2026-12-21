@@ -649,24 +649,24 @@ pub(crate) struct KeepAlive {
 
 impl KeepAlive {
     /// Stores a texture and returns a default 2D view for it.
-    pub fn store_texture(&mut self, texture: wgpu::Texture) -> wgpu::TextureView {
+    pub(crate) fn store_texture(&mut self, texture: wgpu::Texture) -> wgpu::TextureView {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.textures.push(texture);
         view
     }
 
     /// Retains a texture handle (for example a cached layer texture) until after submission.
-    pub fn retain_texture(&mut self, texture: wgpu::Texture) {
+    pub(crate) fn retain_texture(&mut self, texture: wgpu::Texture) {
         self.textures.push(texture);
     }
 
     /// Retains a uniform/storage buffer.
-    pub fn store_buffer(&mut self, buffer: wgpu::Buffer) {
+    pub(crate) fn store_buffer(&mut self, buffer: wgpu::Buffer) {
         self.buffers.push(buffer);
     }
 
     /// Retains a bind group.
-    pub fn store_bind_group(&mut self, bind_group: wgpu::BindGroup) {
+    pub(crate) fn store_bind_group(&mut self, bind_group: wgpu::BindGroup) {
         self.bind_groups.push(bind_group);
     }
 }

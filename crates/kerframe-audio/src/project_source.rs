@@ -111,8 +111,8 @@ impl PendingFade {
 }
 
 impl<P: AudioSourceProvider> ProjectPcmSource<P> {
-    pub fn new(project: Arc<Project>, provider: P) -> Result<Self, AudioError> {
-        let snapshot = Arc::new(ProjectSnapshot::new(0, (*project).clone()));
+    pub fn new(project: &Project, provider: P) -> Result<Self, AudioError> {
+        let snapshot = Arc::new(ProjectSnapshot::new(0, project.clone()));
         Self::from_snapshot(snapshot, provider)
     }
 

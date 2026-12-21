@@ -1,7 +1,42 @@
 //! View composition and toolbar rendering.
 
-use super::*;
+use crate::app::Action;
+use crate::app::App;
+use crate::app::ElidedText;
+use crate::app::Message;
+use crate::app::PREVIEW_SCALES;
+use crate::app::PanelKind;
+use crate::app::PreviewErrorIcon;
+use crate::app::SplitterKind;
+use crate::app::TimelineKey;
+use crate::app::TopMenu;
+use crate::app::browser;
+use crate::app::editor_layout_metrics;
+use crate::app::elided;
+use crate::app::importing;
+use crate::app::menu;
+use crate::app::panels;
+use crate::app::project_is_empty;
+use crate::app::scale_label;
+use crate::fonts;
+use crate::player::MetersProgram;
+use crate::player::PlayerFrameState;
+use crate::player::PlayerProgram;
+use crate::style;
+use crate::style::button_ghost;
+use crate::style::panel_container;
+use crate::theme::iced_theme;
+use crate::timeline::TimecodeProgram;
+use crate::timeline::TimelineMode;
+use crate::timeline::TimelineProgram;
+use crate::timeline::TimelineTool;
+use crate::timeline::TimelineWidget;
 use iced::widget::column;
+use iced::widget::{button, canvas, container, row, shader, space, text};
+use iced::{Alignment, Element, Fill, Length, Theme};
+use kerframe_core::TimeUs;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 impl App {
     pub(crate) fn view<'a>(&'a self) -> Element<'a, Message> {
@@ -30,9 +65,13 @@ impl App {
         let base = iced::widget::responsive(move |size| self.editor_view(size));
         let base = self.overlay(base.into());
         let editor = menu::arrows(self.shell_overlays(base));
-        let drag_guard = canvas(browser::list::DragOverlay { app: self })
-            .width(Fill)
-            .height(Fill);
+        let drag_guard = canvas(browser::list::DragOverlay {
+            cursor_tracker: Arc::clone(&self.cursor_tracker),
+            drag: self.browser.drag_handle(),
+            tokens: &self.tokens,
+        })
+        .width(Fill)
+        .height(Fill);
         let editor: Element<'_, Message> = iced::widget::stack![editor, drag_guard]
             .width(Fill)
             .height(Fill)
@@ -42,7 +81,7 @@ impl App {
 
     pub(crate) fn editor_view<'a>(&'a self, size: iced::Size) -> Element<'a, Message> {
         let viewport =
-            self.with_track_heights(self.timeline_view.viewport(self.timeline_bounds.0.max(1.0)));
+            self.with_track_heights(&self.timeline_view.viewport(self.timeline_bounds.0.max(1.0)));
         let scale = self.tokens.ui_scale;
         let metrics = editor_layout_metrics(size, scale, self.tokens.metrics.panel_gap);
         let layout = self.effective_layout(size);
@@ -118,7 +157,7 @@ impl App {
         let ruler_program = TimelineProgram::new(
             Arc::clone(&self.snapshot),
             self.tokens.clone(),
-            viewport.clone(),
+            &viewport,
             Arc::clone(&playhead),
             Arc::clone(&is_playing),
             &self.ruler_cache,
@@ -454,7 +493,7 @@ impl App {
             let timeline = TimelineProgram::new(
                 Arc::clone(&self.snapshot),
                 self.tokens.clone(),
-                viewport.clone(),
+                &viewport,
                 Arc::clone(&playhead),
                 Arc::clone(&is_playing),
                 &self.timeline_cache,
@@ -478,9 +517,19 @@ impl App {
                         self.headers(),
                         container(iced::widget::stack![
                             timeline_widget,
-                            canvas(browser::DropTarget(self, false))
-                                .width(Fill)
-                                .height(Fill)
+                            canvas(browser::DropTarget::timeline(
+                                self.browser.drag_handle(),
+                                &self.tokens,
+                                browser::TimelineDropTarget {
+                                    view: self.timeline_view,
+                                    project: self.snapshot.project(),
+                                    track_heights: &self.track_heights,
+                                    snap_enabled: self.snap_enabled,
+                                    playhead_us: self.transport.playhead_us(),
+                                },
+                            ))
+                            .width(Fill)
+                            .height(Fill)
                         ])
                         .width(Fill)
                         .height(Fill)

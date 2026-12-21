@@ -947,7 +947,7 @@ impl Transport {
     /// re-anchoring the audio worker.
     pub fn preview_track_gain(&self, track_id: &TrackId, gain_db: f32) {
         let live = self.live_audio.load_full();
-        live.set_track_gain_db(track_id.clone(), gain_db, self.base_revision());
+        live.set_track_gain_db(track_id, gain_db, self.base_revision());
     }
 
     /// Clears a transient track-gain drag (cancel or rejected commit).
@@ -959,7 +959,7 @@ impl Transport {
     /// Applies a transient clip volume value without creating a transaction or snapshot.
     pub fn preview_clip_volume(&self, clip_id: &ClipId, volume: f32) {
         let live = self.live_audio.load_full();
-        live.set_clip_volume(clip_id.clone(), volume, self.base_revision());
+        live.set_clip_volume(clip_id, volume, self.base_revision());
     }
 
     /// Clears a transient clip-volume drag (cancel or rejected commit).

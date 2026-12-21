@@ -119,6 +119,10 @@ fn add_keyframe_command(
     clippy::expect_used,
     reason = "test helper is only called from #[test] functions"
 )]
+#[expect(
+    clippy::panic,
+    reason = "test helper rejects an unexpected event shape"
+)]
 fn effect_event_entities(engine: &mut ProjectEngine, transaction: Transaction) -> Vec<EffectId> {
     let outcome = engine.apply(transaction).expect("transaction must apply");
     match outcome.event {

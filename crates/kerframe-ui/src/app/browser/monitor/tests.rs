@@ -1,6 +1,7 @@
 //! Tests for the parent module.
 
 use super::*;
+use kerframe_core::{Asset, CanvasSettings};
 
 fn preview_key(path: &str, time: TimeUs, fast: bool) -> cards::PreviewKey {
     cards::PreviewKey {

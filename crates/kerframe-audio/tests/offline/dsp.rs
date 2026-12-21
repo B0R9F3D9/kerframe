@@ -360,7 +360,7 @@ fn pitch_preserved_retains_tone_and_continuous_preview_matches_offline() -> Test
     let hz = upcrossings as f32 * 48_000.0 / middle.len() as f32;
     assert!((hz - 440.0).abs() < 10.0, "fundamental: {hz} Hz");
     assert!(middle.iter().any(|&v| v.abs() > 0.15));
-    let mut preview = ProjectPcmSource::new(Arc::new(project), sources)?;
+    let mut preview = ProjectPcmSource::new(&project, sources)?;
     let mut left = vec![0.0; 33_600];
     let mut right = left.clone();
     for start in (0..left.len()).step_by(733) {

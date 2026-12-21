@@ -5,6 +5,11 @@
 //! Requires FFmpeg 8 (`ffmpeg`/`ffprobe`) on PATH; selects available H.264 encoders so
 //! tests run on both GPL (`libx264`) and LGPL (`libopenh264`/hardware) FFmpeg builds.
 
+#![expect(
+    clippy::panic,
+    reason = "integration test helpers report failures directly"
+)]
+
 mod common;
 
 use std::collections::BTreeMap;
