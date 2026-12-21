@@ -46,11 +46,9 @@ use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 use rsmpeg::swresample::SwrContext;
 
-use crate::contract::MediaError;
+use crate::contract::{DecodeStats, MediaError};
 use crate::paths::{ensure_online, open_media_input, resolve_asset_file_in};
-use crate::timeline::{
-    DecodeStats, base_stream_ts, container_base_us, seek_target_ts, stream_start_us,
-};
+use crate::util::{base_stream_ts, container_base_us, seek_target_ts, stream_start_us};
 
 pub use kerframe_core::AudioChunk;
 
@@ -584,7 +582,7 @@ impl AudioFile {
         if self.reader.is_none() || !seek {
             let mut reader = OpenedAudio::open(&self.path, self.stream_index)?;
             if self.buffer_packets {
-                reader.packets = Some(PacketRing::default());
+                reader.enable_packet_buffer();
             }
             self.reader = Some(reader);
         }
@@ -778,6 +776,10 @@ impl OpenedAudio {
         })
     }
 
+    fn enable_packet_buffer(&mut self) {
+        self.packets = Some(PacketRing::default());
+    }
+
     fn attempt(
         &mut self,
         start_us: TimeUs,
@@ -956,7 +958,7 @@ impl PacketRing {
         {
             match input.read_packet() {
                 Ok(Some(packet)) if packet.stream_index == stream => {
-                    let packet_us = crate::timeline::stream_ts_to_us(packet.duration, time_base);
+                    let packet_us = crate::util::stream_ts_to_us(packet.duration, time_base);
                     duration =
                         duration.saturating_add(if packet_us > 0 { packet_us } else { 10_000 });
                     bytes = bytes.saturating_add(usize::try_from(packet.size).unwrap_or(0));

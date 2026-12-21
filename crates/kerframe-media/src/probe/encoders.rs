@@ -12,7 +12,7 @@ use kerframe_core::{
 use rsmpeg::ffi;
 use serde::{Deserialize, Serialize};
 
-use crate::native_codec;
+use crate::probe::native_codec;
 use crate::util::isolated_reply_cancellable;
 
 /// Bounded runtime for one candidate encode probe.

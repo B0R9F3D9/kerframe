@@ -18,7 +18,7 @@ use kerframe_core::{
 use crate::audio::{PcmFrame, decode_audio_chunk_in};
 use crate::contract::MediaError;
 use crate::paths::{SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_file_in};
-use crate::peaks::{
+use crate::audio::peaks::{
     compute_peaks_from_file_observed, load_or_compute_peaks_in_cache_dir,
     peaks_cache_path_in_cache_dir, peaks_path_hash, submit_audio_job, write_binary_peaks_file,
 };
@@ -640,7 +640,7 @@ pub fn spawn_audio_prepare(
             Ok(result) => result,
             Err(payload) => Err(MediaError::Other(format!(
                 "audio preparation worker panicked: {}",
-                crate::peaks::panic_message(payload.as_ref())
+                crate::util::panic_message(payload.as_ref())
             ))),
         };
         let _ = send.send(result);

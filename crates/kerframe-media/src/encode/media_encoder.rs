@@ -20,8 +20,8 @@ use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 
 use crate::MediaError;
-use crate::frame_limits::within_frame_budget;
-use crate::packet_spool::{DEFAULT_PACKET_MEMORY, PacketReader, PacketSpool};
+use crate::util::within_frame_budget;
+use crate::audio::packet_spool::{DEFAULT_PACKET_MEMORY, PacketReader, PacketSpool};
 use crate::paths::media_file_url;
 
 #[derive(Debug, Clone)]
@@ -122,6 +122,49 @@ impl EncodeInputFrame {
             .make_writable()
             .map_err(|error| encoding_error("get writable video frame", error))?;
         copy_video_rows(&mut self.frame, packed, &self.plane_dims)
+    }
+
+    pub(crate) fn matches_encoding_surface(
+        &self,
+        width: i32,
+        height: i32,
+        format: ffi::AVPixelFormat,
+    ) -> bool {
+        self.frame.width == width && self.frame.height == height && self.frame.format == format
+    }
+
+    pub(crate) fn send_to_codec(
+        &mut self,
+        context: &mut AVCodecContext,
+        hardware: Option<&mut AVHWFramesContext>,
+        pts: i64,
+    ) -> Result<(), MediaError> {
+        self.frame.set_pts(pts);
+        if let Some(frames) = hardware {
+            let mut surface = AVFrame::new();
+            frames
+                .get_buffer(&mut surface)
+                .map_err(|error| encoding_error("allocate hardware encode frame", error))?;
+            // SAFETY: both frames are live; copy the limited Bt.709 properties
+            // prepared by EncodeInputFrame onto the hardware surface.
+            unsafe {
+                let source = self.frame.as_ptr();
+                let target = surface.as_mut_ptr();
+                (*target).color_range = (*source).color_range;
+                (*target).colorspace = (*source).colorspace;
+                (*target).color_primaries = (*source).color_primaries;
+                (*target).color_trc = (*source).color_trc;
+                (*target).chroma_location = (*source).chroma_location;
+            }
+            surface
+                .hwframe_transfer_data(&self.frame)
+                .map_err(|error| encoding_error("upload hardware encode frame", error))?;
+            surface.set_pts(pts);
+            context.send_frame(Some(&surface))
+        } else {
+            context.send_frame(Some(&self.frame))
+        }
+        .map_err(|error| encoding_error("send video frame", error))
     }
 }
 
@@ -315,42 +358,14 @@ impl MediaEncoder {
             .video
             .as_mut()
             .ok_or_else(|| MediaError::InvalidData("output has no video stream".to_owned()))?;
-        let slot = &mut input.frame;
-        if slot.width != context.width
-            || slot.height != context.height
-            || slot.format != *software_format
-        {
+        if !input.matches_encoding_surface(context.width, context.height, *software_format) {
             return Err(MediaError::InvalidData(
                 "readback frame geometry does not match the video encoder".to_owned(),
             ));
         }
-        slot.set_pts(*next_pts);
-        if let Some(frames) = hardware {
-            let mut surface = AVFrame::new();
-            frames
-                .get_buffer(&mut surface)
-                .map_err(|error| encoding_error("allocate hardware encode frame", error))?;
-            // SAFETY: both frames are live; copy the limited Bt.709 properties
-            // prepared by EncodeInputFrame onto the hardware surface.
-            unsafe {
-                let source = slot.as_ptr();
-                let target = surface.as_mut_ptr();
-                (*target).color_range = (*source).color_range;
-                (*target).colorspace = (*source).colorspace;
-                (*target).color_primaries = (*source).color_primaries;
-                (*target).color_trc = (*source).color_trc;
-                (*target).chroma_location = (*source).chroma_location;
-            }
-            surface
-                .hwframe_transfer_data(slot)
-                .map_err(|error| encoding_error("upload hardware encode frame", error))?;
-            surface.set_pts(*next_pts);
-            context.send_frame(Some(&surface))
-        } else {
-            context.send_frame(Some(slot))
-        }
-        .map_err(|error| encoding_error("send video frame", error))?;
-        *next_pts = next_pts
+        let pts = *next_pts;
+        input.send_to_codec(context, hardware.as_mut(), pts)?;
+        *next_pts = pts
             .checked_add(1)
             .ok_or_else(|| MediaError::InvalidData("video timestamp overflow".to_owned()))?;
         drain(context, *stream, true, |packet| {
@@ -528,7 +543,7 @@ impl NativeVideo {
                 (context, None)
             }
             Some(HardwareTarget::Vaapi) => {
-                let nodes = crate::native_codec::vaapi_nodes();
+                let nodes = crate::probe::native_codec::vaapi_nodes();
                 if nodes.is_empty() {
                     return Err(MediaError::Unsupported(
                         "no VAAPI render device is available".to_owned(),
@@ -1201,7 +1216,7 @@ mod tests {
     }
 
     fn software_h264() -> Option<String> {
-        let detected = crate::encoders::detect_software_encoders();
+        let detected = crate::probe::encoders::detect_software_encoders();
         for preferred in ["libx264", "libopenh264"] {
             if detected
                 .iter()
@@ -1279,7 +1294,7 @@ mod tests {
 
     #[test]
     fn libsvtav1_encodes_10bit_frames() -> Result<(), Box<dyn std::error::Error>> {
-        let available = crate::encoders::detect_software_encoders()
+        let available = crate::probe::encoders::detect_software_encoders()
             .into_iter()
             .any(|info| info.available && info.id == "libsvtav1");
         if !available {

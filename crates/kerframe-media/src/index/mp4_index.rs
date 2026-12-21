@@ -8,7 +8,7 @@ use std::path::Path;
 use kerframe_core::TimeUs;
 use rsmpeg::avutil::AVRational;
 
-use crate::timeline::{normalized_pts_us, stream_ts_to_us, tick_us};
+use crate::util::{normalized_pts_us, stream_ts_to_us, tick_us};
 
 pub(crate) const MAX_INDEX_FRAMES: usize = 2_000_000;
 const MAX_MOOV_BYTES: usize = 96 * 1024 * 1024;

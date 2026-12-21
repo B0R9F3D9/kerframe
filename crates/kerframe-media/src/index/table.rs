@@ -1,12 +1,10 @@
 //! Exact presentation-time lookup for one video stream. MP4/MOV sample tables
 //! are preferred; other/fragmented containers use only demuxed packet headers.
 
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kerframe_core::TimeUs;
 use rsmpeg::avformat::{AVFormatContextInput, AVStreamRef};
@@ -15,9 +13,9 @@ use rsmpeg::ffi;
 use serde::{Deserialize, Serialize};
 
 use crate::MediaError;
-use crate::mp4_index::{self, MAX_INDEX_FRAMES};
+use crate::index::mp4_index::{self, MAX_INDEX_FRAMES};
 use crate::paths::{SourceFingerprint, fingerprint_file, open_media_input};
-use crate::timeline::{
+use crate::util::{
     container_base_us, is_vfr_pts, normalized_pts_us, stream_start_us, stream_ts_to_us, tick_us,
 };
 
@@ -25,178 +23,6 @@ const CACHE_MAGIC: &[u8; 8] = b"KFPSIX01";
 const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_HEADER: usize = 64 * 1024;
 const SEEK_PENALTY_FRAMES: usize = 14;
-const MAX_PTS_INDEX_WORKERS: usize = 4;
-static NEXT_INDEX_JOB_ID: AtomicU64 = AtomicU64::new(1);
-
-struct IndexJobShared {
-    cancel: AtomicBool,
-    done: Mutex<bool>,
-    done_cv: Condvar,
-}
-
-impl IndexJobShared {
-    fn new() -> Self {
-        Self {
-            cancel: AtomicBool::new(false),
-            done: Mutex::new(false),
-            done_cv: Condvar::new(),
-        }
-    }
-
-    fn mark_done(&self) {
-        let mut done = lock_mutex(&self.done);
-        *done = true;
-        self.done_cv.notify_all();
-    }
-
-    fn wait_done(&self) {
-        let mut done = lock_mutex(&self.done);
-        while !*done {
-            done = self
-                .done_cv
-                .wait(done)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-}
-
-struct PendingIndexJob {
-    id: u64,
-    shared: Arc<IndexJobShared>,
-    sender: crossbeam_channel::Sender<Result<FramePtsIndex, MediaError>>,
-    path: PathBuf,
-    fingerprint: SourceFingerprint,
-    stream: IndexStream,
-    cache_dir: Option<PathBuf>,
-}
-
-struct PtsIndexPool {
-    queue: Mutex<VecDeque<PendingIndexJob>>,
-    wake: Condvar,
-    workers: AtomicUsize,
-}
-
-/// Background packet-index job handle. Dropping it cancels and waits for the worker to stop.
-pub(crate) struct PtsIndexJob {
-    receiver: crossbeam_channel::Receiver<Result<FramePtsIndex, MediaError>>,
-    id: u64,
-    shared: Arc<IndexJobShared>,
-}
-
-impl PtsIndexJob {
-    pub(crate) fn try_recv(
-        &self,
-    ) -> Result<Result<FramePtsIndex, MediaError>, crossbeam_channel::TryRecvError> {
-        self.receiver.try_recv()
-    }
-}
-
-impl Drop for PtsIndexJob {
-    fn drop(&mut self) {
-        self.shared.cancel.store(true, Ordering::Relaxed);
-        let pool = pts_index_pool();
-        let mut queue = lock_mutex(&pool.queue);
-        if let Some(position) = queue.iter().position(|job| job.id == self.id) {
-            let removed = queue.remove(position);
-            drop(queue);
-            drop(removed);
-            self.shared.mark_done();
-            return;
-        }
-        drop(queue);
-        self.shared.wait_done();
-    }
-}
-
-fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn pts_index_pool() -> &'static Arc<PtsIndexPool> {
-    static POOL: OnceLock<Arc<PtsIndexPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let pool = Arc::new(PtsIndexPool {
-            queue: Mutex::new(VecDeque::new()),
-            wake: Condvar::new(),
-            workers: AtomicUsize::new(0),
-        });
-        for index in 0..MAX_PTS_INDEX_WORKERS {
-            let worker_pool = Arc::clone(&pool);
-            match std::thread::Builder::new()
-                .name(format!("kerframe-pts-index-{index}"))
-                .spawn(move || pts_index_worker_loop(&worker_pool))
-            {
-                Ok(_) => {
-                    pool.workers.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    tracing::warn!(error = %error, "failed to spawn PTS index worker");
-                }
-            }
-        }
-        pool
-    })
-}
-
-fn pts_index_worker_loop(pool: &Arc<PtsIndexPool>) {
-    loop {
-        let job = {
-            let mut queue = lock_mutex(&pool.queue);
-            while queue.is_empty() {
-                queue = pool
-                    .wake
-                    .wait(queue)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            queue.pop_front()
-        };
-        let Some(job) = job else {
-            continue;
-        };
-        let result = if job.shared.cancel.load(Ordering::Relaxed) {
-            Err(index_error("index build cancelled"))
-        } else {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_pts_index_job(&job)))
-            {
-                Ok(result) => result,
-                Err(_) => Err(MediaError::Other("PTS index worker panicked".to_owned())),
-            }
-        };
-        let _ = job.sender.send(result);
-        job.shared.mark_done();
-    }
-}
-
-impl PtsIndexPool {
-    fn submit(&self, job: PendingIndexJob) {
-        let mut queue = lock_mutex(&self.queue);
-        queue.push_back(job);
-        drop(queue);
-        self.wake.notify_one();
-    }
-}
-
-fn run_pts_index_job(job: &PendingIndexJob) -> Result<FramePtsIndex, MediaError> {
-    let index = read_packets(&job.path, job.stream, Some(&job.shared.cancel))?;
-    if job.shared.cancel.load(Ordering::Relaxed) {
-        return Err(index_error("index build cancelled"));
-    }
-    if let Some(cache) = job
-        .cache_dir
-        .as_deref()
-        .map(|dir| cache_path(dir, &job.fingerprint, job.stream.index))
-        && !job.shared.cancel.load(Ordering::Relaxed)
-        && fingerprint_file(&job.path)
-            .is_some_and(|new| new.same_content_identity(&job.fingerprint))
-        && !job.shared.cancel.load(Ordering::Relaxed)
-        && let Err(error) = write_cache(&cache, &job.fingerprint, job.stream, &index)
-    {
-        tracing::debug!(error = %error, "could not save PTS index cache");
-    }
-    Ok(index)
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PtsIndexSource {
@@ -352,7 +178,9 @@ impl FramePtsIndex {
         if let Some(index) = Self::load_indexed(path, fingerprint, stream, cache_dir)? {
             return Ok(index);
         }
-        let index = read_packets(path, stream, cancel)?;
+        let index = read_packets(path, stream, || {
+            cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        })?;
         if let Some(cache) = cache_dir.map(|dir| cache_path(dir, fingerprint, stream.index))
             && fingerprint_file(path).is_some_and(|new| new.same_content_identity(fingerprint))
             && let Err(error) = write_cache(&cache, fingerprint, stream, &index)
@@ -360,44 +188,6 @@ impl FramePtsIndex {
             tracing::debug!(error = %error, "could not save PTS index cache");
         }
         Ok(index)
-    }
-
-    /// Queues packet-header scanning on the bounded global pool. Dropping the returned
-    /// handle cancels the job and waits for the worker to release the file handle.
-    pub(crate) fn spawn_packet_index(
-        path: PathBuf,
-        fingerprint: SourceFingerprint,
-        stream: IndexStream,
-        cache_dir: Option<PathBuf>,
-    ) -> PtsIndexJob {
-        let (sender, receiver) = crossbeam_channel::bounded(1);
-        let error_sender = sender.clone();
-        let id = NEXT_INDEX_JOB_ID.fetch_add(1, Ordering::Relaxed);
-        let shared = Arc::new(IndexJobShared::new());
-        let pool = pts_index_pool();
-        let job = PendingIndexJob {
-            id,
-            shared: Arc::clone(&shared),
-            sender,
-            path,
-            fingerprint,
-            stream,
-            cache_dir,
-        };
-        if pool.workers.load(Ordering::Acquire) == 0 {
-            drop(job);
-            shared.mark_done();
-            let _ = error_sender.send(Err(MediaError::Other(
-                "PTS index worker pool is unavailable".to_owned(),
-            )));
-        } else {
-            pool.submit(job);
-        }
-        PtsIndexJob {
-            receiver,
-            id,
-            shared,
-        }
     }
 
     fn from_points(
@@ -446,6 +236,36 @@ impl FramePtsIndex {
     #[must_use]
     pub fn keyframe_indices(&self) -> &[usize] {
         &self.keyframes
+    }
+
+    /// Presentation timestamp at frame ordinal `idx`.
+    #[must_use]
+    pub fn frame_pts(&self, idx: usize) -> Option<TimeUs> {
+        self.pts.get(idx).copied()
+    }
+
+    /// Presentation timestamp of keyframe ordinal `kf_idx`.
+    #[must_use]
+    pub fn keyframe_pts(&self, kf_idx: usize) -> Option<TimeUs> {
+        self.keyframes.get(kf_idx).and_then(|&idx| self.frame_pts(idx))
+    }
+
+    /// Clamps `target_us` to the indexed frame at or before it, or the first indexed frame.
+    #[must_use]
+    pub fn resolve_pts(&self, target_us: TimeUs) -> Option<TimeUs> {
+        self.index_at(target_us)
+            .and_then(|index| self.frame_pts(index))
+            .or_else(|| self.pts.first().copied())
+    }
+
+    /// Presentation timestamp of the nearest keyframe at or before `target_us`.
+    #[must_use]
+    pub fn nearest_keyframe_pts_le(&self, target_us: TimeUs) -> Option<TimeUs> {
+        let ordinal = self.index_at(target_us).unwrap_or(0);
+        let keyframe = self
+            .previous_keyframe(ordinal)
+            .or_else(|| self.keyframes.first().copied())?;
+        self.frame_pts(keyframe)
     }
 
     /// Last presentation index at or before target; no assumption about CFR.
@@ -539,10 +359,10 @@ fn stream_quantum(time_base: AVRational) -> TimeUs {
     tick_us(i64::from(time_base.num), i64::from(time_base.den))
 }
 
-fn read_packets(
+pub(super) fn read_packets(
     path: &Path,
     stream: IndexStream,
-    cancel: Option<&AtomicBool>,
+    mut cancelled: impl FnMut() -> bool,
 ) -> Result<FramePtsIndex, MediaError> {
     let mut format = open_media_input(path)?;
     let target_index = stream.index;
@@ -558,7 +378,7 @@ fn read_packets(
         .read_packet()
         .map_err(|error| index_error(format!("read packet header: {error}")))?
     {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if cancelled() {
             return Err(index_error("index build cancelled"));
         }
         if packet.stream_index != stream.index {
@@ -593,7 +413,7 @@ fn read_packets(
     FramePtsIndex::from_points(frames, PtsIndexSource::PacketHeaders, quantum)
 }
 
-fn cache_path(dir: &Path, fingerprint: &SourceFingerprint, stream: i32) -> PathBuf {
+pub(super) fn cache_path(dir: &Path, fingerprint: &SourceFingerprint, stream: i32) -> PathBuf {
     let hash = blake3::hash(fingerprint.path.as_bytes());
     dir.join(format!(
         "{}-s{stream}.ptsidx",
@@ -610,7 +430,7 @@ struct CacheHeader<'a> {
     time_base_den: i32,
 }
 
-fn read_cache(
+pub(super) fn read_cache(
     path: &Path,
     fingerprint: &SourceFingerprint,
     stream: IndexStream,
@@ -656,7 +476,7 @@ fn read_cache(
     decode_index(&flat, stream_quantum(stream.time_base))
 }
 
-fn write_cache(
+pub(super) fn write_cache(
     path: &Path,
     fingerprint: &SourceFingerprint,
     stream: IndexStream,
@@ -703,7 +523,7 @@ fn write_cache(
     Ok(())
 }
 
-fn encode_index(index: &FramePtsIndex) -> Vec<u8> {
+pub(super) fn encode_index(index: &FramePtsIndex) -> Vec<u8> {
     let mut raw = Vec::new();
     write_var(&mut raw, index.pts.len() as u64);
     let first = index.pts[0];
@@ -720,7 +540,7 @@ fn encode_index(index: &FramePtsIndex) -> Vec<u8> {
     raw
 }
 
-fn decode_index(mut raw: &[u8], quantum_us: TimeUs) -> Option<FramePtsIndex> {
+pub(super) fn decode_index(mut raw: &[u8], quantum_us: TimeUs) -> Option<FramePtsIndex> {
     let count = usize::try_from(read_var(&mut raw)?).ok()?;
     if !(1..=MAX_INDEX_FRAMES).contains(&count) {
         return None;
@@ -766,7 +586,7 @@ fn decode_index(mut raw: &[u8], quantum_us: TimeUs) -> Option<FramePtsIndex> {
     })
 }
 
-fn write_var(bytes: &mut Vec<u8>, mut number: u64) {
+pub(super) fn write_var(bytes: &mut Vec<u8>, mut number: u64) {
     while number >= 128 {
         bytes.push((number as u8 & 0x7f) | 0x80);
         number >>= 7;
@@ -774,7 +594,7 @@ fn write_var(bytes: &mut Vec<u8>, mut number: u64) {
     bytes.push(number as u8);
 }
 
-fn read_var(bytes: &mut &[u8]) -> Option<u64> {
+pub(super) fn read_var(bytes: &mut &[u8]) -> Option<u64> {
     let mut output = 0u64;
     for shift in (0..=63).step_by(7) {
         let (&part, rest) = bytes.split_first()?;
@@ -790,7 +610,7 @@ fn read_var(bytes: &mut &[u8]) -> Option<u64> {
     None
 }
 
-fn index_error(error: impl std::fmt::Display) -> MediaError {
+pub(super) fn index_error(error: impl std::fmt::Display) -> MediaError {
     MediaError::InvalidData(format!("video PTS index: {error}"))
 }
 
@@ -984,7 +804,7 @@ mod tests {
         let mut pts = Vec::new();
         let mut tick: TimeUs = 0;
         for i in 0..30 {
-            let us = crate::timeline::stream_ts_to_us(
+            let us = crate::util::stream_ts_to_us(
                 tick,
                 AVRational {
                     num: 1,

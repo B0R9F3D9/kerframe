@@ -37,6 +37,7 @@ use kerframe_core::{
 
 use crate::audio::decode_audio_frames;
 use crate::contract::MediaError;
+use crate::util::panic_message;
 use crate::paths::{
     AssetFingerprint, SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_file_in,
     source_fingerprint_id,
@@ -1251,16 +1252,6 @@ where
             "peaks generation worker panicked: {}",
             panic_message(payload.as_ref())
         ))),
-    }
-}
-
-pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic payload".to_owned()
     }
 }
 

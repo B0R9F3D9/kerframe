@@ -19,14 +19,33 @@
 )]
 
 use std::ffi::CStr;
+use std::sync::RwLock;
 
-use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters};
+use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters, AVPacket};
 use rsmpeg::avutil::{AVHWDeviceContext, AVRational};
 use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 use rustc_hash::FxHashMap;
 
 use crate::contract::MediaError;
+
+static REJECTED_DECODERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Replaces the decoder ids that recent codec probes marked unavailable.
+pub(crate) fn install_decoder_rejections(ids: impl IntoIterator<Item = String>) {
+    *REJECTED_DECODERS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = ids.into_iter().collect();
+}
+
+/// Returns whether the latest codec probe rejected `id`.
+pub(crate) fn decoder_was_rejected(id: &str) -> bool {
+    REJECTED_DECODERS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|rejected| rejected == id)
+}
 
 /// An opened video decoder plus the hardware device that was attached, if any.
 pub(crate) struct OpenedDecoder {
@@ -259,7 +278,7 @@ pub(crate) fn open_video_decoder(
                 record_fallback(&mut fallback_reason, "hardware decoder previously failed");
                 continue;
             }
-            if crate::codec_probe::decoder_was_rejected(candidate.name) {
+            if decoder_was_rejected(candidate.name) {
                 record_fallback(&mut fallback_reason, "hardware decoder rejected by probe");
                 continue;
             }
@@ -359,7 +378,7 @@ fn base_context(
 ) -> Result<AVCodecContext, MediaError> {
     if codecpar.width > 0
         && codecpar.height > 0
-        && !crate::frame_limits::within_frame_budget(
+        && !crate::util::within_frame_budget(
             i64::from(codecpar.width),
             i64::from(codecpar.height),
         )
@@ -376,7 +395,7 @@ fn base_context(
     // SAFETY: context is an owned, initialized AVCodecContext and has not
     // been opened or shared. The limit is checked by FFmpeg before frame allocation.
     unsafe {
-        (*context.as_mut_ptr()).max_pixels = crate::frame_limits::MAX_VIDEO_PIXELS;
+        (*context.as_mut_ptr()).max_pixels = crate::util::MAX_VIDEO_PIXELS;
     }
     Ok(context)
 }
@@ -543,6 +562,76 @@ mod tests {
     }
 }
 
+/// Static baseline H.264 Annex-B IDR frame (256×256, black YUV420P).
+/// Decoding it needs no runtime encoder, so hardware decoder probes still work
+/// when the linked FFmpeg has no libx264/libopenh264.
+const HW_H264_REFERENCE: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0d, 0xda, 0x04, 0x02, 0x1b, 0x01, 0x10, 0x00, 0x00,
+    0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xf1, 0x42, 0xaa, 0x00, 0x00, 0x00, 0x01, 0x68,
+    0xce, 0x0f, 0xc8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3a, 0x26, 0x28, 0x00, 0x09, 0x02, 0xc9,
+    0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xd7, 0x5d,
+    0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+    0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+    0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+    0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+    0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+    0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+    0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+    0x5d, 0x75, 0xe0,
+];
+
+pub(crate) fn h264_reference() -> Result<(AVCodecParameters, AVPacket, AVRational), String> {
+    let extradata = &HW_H264_REFERENCE[0..35];
+    let packet_data = HW_H264_REFERENCE;
+    let mut params = AVCodecParameters::new();
+    // SAFETY: `params` is a freshly allocated, exclusively owned codec parameter set.
+    unsafe {
+        let raw = params.as_mut_ptr();
+        (*raw).codec_type = ffi::AVMEDIA_TYPE_VIDEO;
+        (*raw).codec_id = ffi::AV_CODEC_ID_H264;
+        (*raw).width = 256;
+        (*raw).height = 256;
+        (*raw).format = ffi::AV_PIX_FMT_YUV420P;
+        (*raw).profile = ffi::AV_PROFILE_H264_CONSTRAINED_BASELINE as i32;
+        (*raw).level = 13;
+        (*raw).field_order = ffi::AV_FIELD_PROGRESSIVE;
+        (*raw).chroma_location = ffi::AVCHROMA_LOC_LEFT;
+        (*raw).sample_aspect_ratio = AVRational { num: 1, den: 1 };
+        (*raw).framerate = AVRational { num: 30, den: 1 };
+        let padded = extradata.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+        let buffer = ffi::av_mallocz(padded);
+        if buffer.is_null() {
+            return Err("H.264 reference extradata allocation failed".to_owned());
+        }
+        std::ptr::copy_nonoverlapping(extradata.as_ptr(), buffer.cast::<u8>(), extradata.len());
+        (*raw).extradata = buffer.cast::<u8>();
+        (*raw).extradata_size = extradata.len() as i32;
+    }
+    let mut packet = AVPacket::new();
+    // SAFETY: `packet` is exclusively owned; `av_new_packet` allocates a writable
+    // buffer of exactly `packet_data.len()` bytes before the copy.
+    unsafe {
+        let raw = packet.as_mut_ptr();
+        let result = ffi::av_new_packet(raw, packet_data.len() as i32);
+        if result < 0 {
+            return Err(format!(
+                "H.264 reference packet allocation failed: {result}"
+            ));
+        }
+        std::ptr::copy_nonoverlapping(packet_data.as_ptr(), (*raw).data, packet_data.len());
+        (*raw).pts = 0;
+        (*raw).dts = 0;
+        (*raw).duration = 1;
+        (*raw).flags |= ffi::AV_PKT_FLAG_KEY as i32;
+    }
+    Ok((params, packet, AVRational { num: 1, den: 30 }))
+}
+
+
 /// Probe a genuine hardware decode of a synthetic H.264 reference packet in
 /// the disposable process. The CPU fallback during setup is not a success.
 pub(crate) fn probe_hardware_decoder(name: &str) -> Result<(), String> {
@@ -553,7 +642,7 @@ pub(crate) fn probe_hardware_decoder(name: &str) -> Result<(), String> {
     if !candidate_runtime_available(candidate.name) {
         return Err(format!("{name} decoder runtime is not available"));
     }
-    let (params, packet, time_base) = crate::native_codec::h264_reference()?;
+    let (params, packet, time_base) = h264_reference()?;
     let codec = AVCodec::find_decoder(params.codec_id)
         .ok_or_else(|| "linked FFmpeg has no H.264 reference decoder".to_owned())?;
     let mut devices = HwDeviceCache::new();

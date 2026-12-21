@@ -8,35 +8,13 @@
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 
-use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters, AVPacket};
+use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters};
 use rsmpeg::avutil::{AVDictionary, AVFrame, AVHWDeviceContext, AVRational};
 use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 
 const SIZE: i32 = 256;
 const SMOKE_TIME_BASE: AVRational = AVRational { num: 1, den: 30 };
-
-/// Static baseline H.264 Annex-B IDR frame (256×256, black YUV420P).
-/// Decoding it needs no runtime encoder, so hardware decoder probes still work
-/// when the linked FFmpeg has no libx264/libopenh264.
-const H264_REFERENCE: &[u8] = &[
-    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0d, 0xda, 0x04, 0x02, 0x1b, 0x01, 0x10, 0x00, 0x00,
-    0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xf1, 0x42, 0xaa, 0x00, 0x00, 0x00, 0x01, 0x68,
-    0xce, 0x0f, 0xc8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3a, 0x26, 0x28, 0x00, 0x09, 0x02, 0xc9,
-    0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xd7, 0x5d,
-    0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
-    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
-    0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
-    0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
-    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
-    0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
-    0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
-    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
-    0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
-    0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
-    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
-    0x5d, 0x75, 0xe0,
-];
 
 pub(crate) fn probe_encoder(id: &str, vaapi_device: Option<&Path>) -> Result<(), String> {
     sample_packet(id, vaapi_device).map(|_| ())
@@ -105,53 +83,6 @@ fn sample_packet(id: &str, vaapi_device: Option<&Path>) -> Result<AVCodecParamet
         encode_sample(&codec, id, ffi::AV_PIX_FMT_YUV420P, None)
             .map_err(|planar| format!("NV12: {nv12}; YUV420P: {planar}"))
     })
-}
-
-pub(crate) fn h264_reference() -> Result<(AVCodecParameters, AVPacket, AVRational), String> {
-    let extradata = &H264_REFERENCE[0..35];
-    let packet_data = H264_REFERENCE;
-    let mut params = AVCodecParameters::new();
-    // SAFETY: `params` is a freshly allocated, exclusively owned codec parameter set.
-    unsafe {
-        let raw = params.as_mut_ptr();
-        (*raw).codec_type = ffi::AVMEDIA_TYPE_VIDEO;
-        (*raw).codec_id = ffi::AV_CODEC_ID_H264;
-        (*raw).width = SIZE;
-        (*raw).height = SIZE;
-        (*raw).format = ffi::AV_PIX_FMT_YUV420P;
-        (*raw).profile = ffi::AV_PROFILE_H264_CONSTRAINED_BASELINE as i32;
-        (*raw).level = 13;
-        (*raw).field_order = ffi::AV_FIELD_PROGRESSIVE;
-        (*raw).chroma_location = ffi::AVCHROMA_LOC_LEFT;
-        (*raw).sample_aspect_ratio = AVRational { num: 1, den: 1 };
-        (*raw).framerate = AVRational { num: 30, den: 1 };
-        let padded = extradata.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
-        let buffer = ffi::av_mallocz(padded);
-        if buffer.is_null() {
-            return Err("H.264 reference extradata allocation failed".to_owned());
-        }
-        std::ptr::copy_nonoverlapping(extradata.as_ptr(), buffer.cast::<u8>(), extradata.len());
-        (*raw).extradata = buffer.cast::<u8>();
-        (*raw).extradata_size = extradata.len() as i32;
-    }
-    let mut packet = AVPacket::new();
-    // SAFETY: `packet` is exclusively owned; `av_new_packet` allocates a writable
-    // buffer of exactly `packet_data.len()` bytes before the copy.
-    unsafe {
-        let raw = packet.as_mut_ptr();
-        let result = ffi::av_new_packet(raw, packet_data.len() as i32);
-        if result < 0 {
-            return Err(format!(
-                "H.264 reference packet allocation failed: {result}"
-            ));
-        }
-        std::ptr::copy_nonoverlapping(packet_data.as_ptr(), (*raw).data, packet_data.len());
-        (*raw).pts = 0;
-        (*raw).dts = 0;
-        (*raw).duration = 1;
-        (*raw).flags |= ffi::AV_PKT_FLAG_KEY as i32;
-    }
-    Ok((params, packet, SMOKE_TIME_BASE))
 }
 
 type HwProbe<'a> = (ffi::AVHWDeviceType, ffi::AVPixelFormat, Option<&'a CStr>);
@@ -333,8 +264,8 @@ pub(crate) fn vaapi_nodes() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{h264_reference, vaapi_nodes};
-    use crate::hwaccel::{HwDeviceCache, open_video_decoder};
+    use super::vaapi_nodes;
+    use crate::video::hwaccel::{HwDeviceCache, h264_reference, open_video_decoder};
     use rsmpeg::avcodec::AVCodec;
     use rsmpeg::ffi;
 

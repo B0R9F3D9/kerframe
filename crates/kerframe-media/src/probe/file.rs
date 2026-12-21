@@ -29,7 +29,7 @@ use rsmpeg::ffi;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::contract::MediaError;
+use crate::contract::{DEFAULT_IMAGE_SEQUENCE_FPS, MediaError};
 use crate::paths::{
     concrete_sequence_frames, is_image_path, open_media_input, parse_printf_pattern,
     sequence_frame_paths,
@@ -37,9 +37,6 @@ use crate::paths::{
 use crate::util::{
     CommandError, child_failure, parse_isolated_json, run_command_with_timeout, summarize_stderr,
 };
-
-/// Frame rate assumed for still-image sequences that do not carry timing metadata.
-pub const DEFAULT_IMAGE_SEQUENCE_FPS: Rational = Rational::new(30, 1);
 
 /// Result of probing one media file: asset kind plus validated metadata shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -329,10 +326,10 @@ fn read_stream_metadata(path: &Path, target: &Path) -> Result<Value, MediaError>
         .iter()
         .filter_map(native_stream)
         .collect::<Vec<_>>();
-    if crate::pts_index::likely_mp4(target)
-        && let Some(stream) = crate::pts_index::select_video_stream(source_streams)
+    if crate::index::likely_mp4(target)
+        && let Some(stream) = crate::index::select_video_stream(source_streams)
         && let Ok(track) = u32::try_from(stream.id)
-        && let Ok(Some(is_vfr)) = crate::mp4_index::vfr_preview(target, track)
+        && let Ok(Some(is_vfr)) = crate::index::mp4_index::vfr_preview(target, track)
         && let Some(metadata) = streams
             .iter_mut()
             .find(|metadata| value_to_i64(metadata.get("index")) == Some(i64::from(stream.index)))
@@ -521,7 +518,7 @@ fn parse_probe_json(
     if let Some(video) = visual_stream {
         let width = value_to_i64(video.get("width")).unwrap_or(0);
         let height = value_to_i64(video.get("height")).unwrap_or(0);
-        if width > 0 && height > 0 && !crate::frame_limits::within_frame_budget(width, height) {
+        if width > 0 && height > 0 && !crate::util::within_frame_budget(width, height) {
             return Err(probe_error(
                 path,
                 "visual stream exceeds the 16384 × 16384 frame budget",

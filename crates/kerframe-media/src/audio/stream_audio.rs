@@ -13,10 +13,10 @@ use kerframe_core::{Asset, AssetId, AudioChunk, TimeUs, TrackId, us_to_sample};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::audio::MixerAudioDecoder;
-use crate::conform::{AudioConformCache, ConformedAudio};
+use crate::audio::conform::{AudioConformCache, ConformedAudio};
 use crate::contract::MediaError;
 use crate::paths::{SourceFingerprint, fingerprint_file, resolve_asset_file_in};
-use crate::peaks::submit_audio_job;
+use crate::audio::peaks::submit_audio_job;
 
 const WINDOW_BEFORE_US: TimeUs = 1_000_000;
 const WINDOW_AFTER_US: TimeUs = 3_000_000;
@@ -596,7 +596,7 @@ impl WindowReader {
                 Err(payload) => {
                     tracing::warn!(
                         "background Conform worker panicked: {}",
-                        crate::peaks::panic_message(payload.as_ref())
+                        crate::util::panic_message(payload.as_ref())
                     );
                 }
             }

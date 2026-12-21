@@ -31,7 +31,7 @@
 //! ```
 use kerframe_core::{AssetId, TimeUs};
 
-use crate::contract::VideoFrame;
+use crate::contract::{CacheStats, VideoFrame};
 
 /// Cache key: asset id plus canonical frame timestamp in microseconds.
 pub type FrameCacheKey = (AssetId, TimeUs);
@@ -62,16 +62,6 @@ impl FrameCacheConfig {
             max_bytes,
         }
     }
-}
-
-/// Runtime cache counters exposed to telemetry and tests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CacheStats {
-    pub hits: u64,
-    pub misses: u64,
-    pub evictions: u64,
-    pub frames: usize,
-    pub bytes: usize,
 }
 
 #[derive(Debug, Clone)]

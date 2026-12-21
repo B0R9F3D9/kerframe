@@ -5,21 +5,20 @@ use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use kerframe_core::EncoderInfo;
 use serde::{Deserialize, Serialize};
 
-use crate::encoders::{ffmpeg_runtime_info, install_encoder_snapshot, probe_encoders_cancellable};
+use crate::probe::encoders::{ffmpeg_runtime_info, install_encoder_snapshot, probe_encoders_cancellable};
 use crate::util::{isolated_reply_cancellable, summarize_stderr};
 
 const CACHE_SCHEMA: u32 = 4;
 const CACHE_LIMIT_BYTES: u64 = 512 * 1024;
 const DECODER_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DECODER_PROBE_WORKERS: usize = 4;
-static DECODER_CHECKED: RwLock<Vec<DecoderProbeInfo>> = RwLock::new(Vec::new());
 static PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn lock_probe_slot(cancel: &AtomicBool) -> Option<std::sync::MutexGuard<'static, ()>> {
@@ -35,20 +34,6 @@ fn lock_probe_slot(cancel: &AtomicBool) -> Option<std::sync::MutexGuard<'static,
             Err(std::sync::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
         }
     }
-}
-
-pub(crate) fn decoder_was_rejected(id: &str) -> bool {
-    DECODER_CHECKED
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|entry| entry.id == id && !entry.available)
-}
-
-fn install_decoder_snapshot(reports: &[DecoderProbeInfo]) {
-    *DECODER_CHECKED
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = reports.to_vec();
 }
 
 const DECODERS: &[&str] = &[
@@ -99,7 +84,7 @@ impl CodecProbeIdentity {
 
 fn candidate_catalog_digest() -> String {
     let mut content = String::new();
-    for id in crate::encoders::encoder_candidate_ids() {
+    for id in crate::probe::encoders::encoder_candidate_ids() {
         content.push_str(id);
         content.push('\0');
     }
@@ -139,7 +124,7 @@ pub fn detect_decoder_candidate(id: &str) -> Option<DecoderProbeInfo> {
         .copied()
         .find(|known| known.eq_ignore_ascii_case(id.trim()))?;
     let started = Instant::now();
-    let result = crate::hwaccel::probe_hardware_decoder(id);
+    let result = crate::video::hwaccel::probe_hardware_decoder(id);
     Some(DecoderProbeInfo {
         id: id.to_owned(),
         available: result.is_ok(),
@@ -301,7 +286,13 @@ pub fn preload_codec_cache(identity: &CodecProbeIdentity, cache_path: &Path) -> 
         return false;
     };
     install_encoder_snapshot(&report.encoders);
-    install_decoder_snapshot(&report.decoders);
+    crate::video::hwaccel::install_decoder_rejections(
+        report
+            .decoders
+            .iter()
+            .filter(|decoder| !decoder.available)
+            .map(|decoder| decoder.id.clone()),
+    );
     true
 }
 
@@ -362,7 +353,13 @@ pub fn spawn_codec_probe_with_refresh(
                 return;
             }
             install_encoder_snapshot(&report.encoders);
-            install_decoder_snapshot(&report.decoders);
+            crate::video::hwaccel::install_decoder_rejections(
+        report
+            .decoders
+            .iter()
+            .filter(|decoder| !decoder.available)
+            .map(|decoder| decoder.id.clone()),
+    );
             tracing::debug!(
                 from_cache = report.from_cache,
                 encoders = ?report.encoders,
@@ -429,7 +426,7 @@ fn read_cache(path: &Path, identity: &CodecProbeIdentity) -> Option<CodecProbeRe
 }
 
 fn report_matches_catalog(report: &CodecProbeReport) -> bool {
-    let encoder_ids: Vec<&str> = crate::encoders::encoder_candidate_ids().collect();
+    let encoder_ids: Vec<&str> = crate::probe::encoders::encoder_candidate_ids().collect();
     let encoders_match = report.encoders.len() == encoder_ids.len()
         && report
             .encoders
@@ -437,7 +434,7 @@ fn report_matches_catalog(report: &CodecProbeReport) -> bool {
             .zip(encoder_ids)
             .all(|(info, expected)| {
                 info.id == expected
-                    && crate::encoders::encoder_capabilities(expected).as_ref()
+                    && crate::probe::encoders::encoder_capabilities(expected).as_ref()
                         == Some(&info.capabilities)
             });
     let decoders_match = report.decoders.len() == DECODERS.len()
@@ -482,13 +479,14 @@ mod tests {
 
     use super::{
         CACHE_LIMIT_BYTES, CACHE_SCHEMA, CacheEntry, CodecProbeIdentity, CodecProbeReport,
-        DECODERS, DecoderProbeInfo, cached_or_probe, decoder_candidate_ids, decoder_was_rejected,
-        install_decoder_snapshot, probe_decoders_with_timeout, read_cache, write_cache,
+        DECODERS, DecoderProbeInfo, cached_or_probe, decoder_candidate_ids,
+        probe_decoders_with_timeout, read_cache, write_cache,
     };
+    use crate::video::hwaccel::{decoder_was_rejected, install_decoder_rejections};
 
     fn valid_report() -> CodecProbeReport {
         CodecProbeReport {
-            encoders: crate::encoders::encoder_candidate_ids()
+            encoders: crate::probe::encoders::encoder_candidate_ids()
                 .map(|id| EncoderInfo {
                     id: id.to_owned(),
                     codec: "h264".to_owned(),
@@ -496,7 +494,7 @@ mod tests {
                     available: false,
                     reason: Some("test".to_owned()),
                     measured_ms: Some(0.0),
-                    capabilities: crate::encoders::encoder_capabilities(id).unwrap(),
+                    capabilities: crate::probe::encoders::encoder_capabilities(id).unwrap(),
                 })
                 .collect(),
             decoders: decoder_candidate_ids()
@@ -658,9 +656,9 @@ mod tests {
             reason: Some("rejected".to_owned()),
             measured_ms: 1.0,
         };
-        install_decoder_snapshot(&[rejected]);
+        install_decoder_rejections(std::iter::once(rejected.id));
         assert!(decoder_was_rejected("test-rejected-decoder"));
-        install_decoder_snapshot(&[]);
+        install_decoder_rejections(std::iter::empty());
         assert!(!decoder_was_rejected("test-rejected-decoder"));
     }
 
@@ -674,7 +672,7 @@ mod tests {
         report.encoders[0].reason = None;
         write_cache(&cache, identity.clone(), &report)?;
         assert!(super::preload_codec_cache(&identity, &cache));
-        let detected = crate::encoders::detect_encoders();
+        let detected = crate::probe::encoders::detect_encoders();
         assert_eq!(detected[0].id, report.encoders[0].id);
         assert!(detected[0].available);
         let other = CodecProbeIdentity {

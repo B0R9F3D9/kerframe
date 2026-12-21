@@ -2,7 +2,7 @@
 //!
 //! Hardware frames are transferred to system memory first (`AVFrame::hwframe_transfer_data`).
 //! Native layouts (`YUV420P`, `YUVJ420P`, `NV12`, `YUVA420P`, `P010LE`, `RGBA/BGRA/ARGB/ABGR`,
-//! `GRAY8`) capture a zero-copy reference-counted [`crate::frame_owner::OwnedAvFrame`] when backed
+//! `GRAY8`) capture a zero-copy reference-counted [`crate::contract::OwnedAvFrame`] when backed
 //! by valid `AVBufferRef` storage; `YUV420P10LE -> P010` repacking and `libswscale -> RGBA8`
 //! fallbacks reuse caller [`ByteBufferPool`] allocations without churning the heap.
 //! Color metadata (matrix, range, primaries, transfer, bit depth) is read from the original
@@ -23,9 +23,9 @@ use rsmpeg::avutil::AVFrame;
 use rsmpeg::ffi;
 use rsmpeg::swscale::SwsContext;
 
-use crate::buffer_pool::{ByteBufferPool, PooledPlane};
+use crate::contract::{ByteBufferPool, PooledPlane};
 use crate::contract::{CpuPlanes, FrameMeta, MediaError, VideoFrame};
-use crate::frame_owner::{FrameOwnerError, OwnedAvFrame};
+use crate::contract::{FrameOwnerError, OwnedAvFrame};
 
 /// Converts a decoded FFmpeg frame into a [`VideoFrame`], reusing `pool` only for fallback paths.
 pub(crate) fn video_frame_from_av_frame(
@@ -34,7 +34,7 @@ pub(crate) fn video_frame_from_av_frame(
     pts_us: TimeUs,
     pool: &ByteBufferPool,
 ) -> Result<VideoFrame, MediaError> {
-    if !crate::frame_limits::within_frame_budget(i64::from(frame.width), i64::from(frame.height)) {
+    if !crate::util::within_frame_budget(i64::from(frame.width), i64::from(frame.height)) {
         return Err(MediaError::Decode(
             "decoded dimensions exceed the frame budget".to_owned(),
         ));
@@ -53,7 +53,7 @@ pub(crate) fn video_frame_from_av_frame(
         transferred
             .hwframe_transfer_data(frame)
             .map_err(|err| MediaError::Decode(format!("hardware frame transfer failed: {err}")))?;
-        if !crate::frame_limits::within_frame_budget(
+        if !crate::util::within_frame_budget(
             i64::from(transferred.width),
             i64::from(transferred.height),
         ) {
@@ -614,7 +614,7 @@ impl RgbaScaler {
                 "thumbnail destination dimensions must be positive".to_owned(),
             ));
         }
-        if !crate::frame_limits::within_frame_budget(i64::from(dst_width), i64::from(dst_height)) {
+        if !crate::util::within_frame_budget(i64::from(dst_width), i64::from(dst_height)) {
             return Err(MediaError::Decode(
                 "thumbnail dimensions exceed the frame budget".to_owned(),
             ));
@@ -635,7 +635,7 @@ impl RgbaScaler {
                 "decoded frame has invalid dimensions".to_owned(),
             ));
         }
-        if !crate::frame_limits::within_frame_budget(
+        if !crate::util::within_frame_budget(
             i64::from(source.width),
             i64::from(source.height),
         ) {
@@ -864,7 +864,7 @@ mod tests {
         copy_plane_into, is_yuv_source_format, p010_word, sws_colorspace, sws_compatible_format,
         swscale_rgba_color, video_frame_from_av_frame,
     };
-    use crate::buffer_pool::ByteBufferPool;
+    use crate::contract::ByteBufferPool;
     use crate::contract::{CpuPlanes, Plane, VideoFrame};
     use kerframe_core::{
         ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange, PixelFormat, TransferFunction,
