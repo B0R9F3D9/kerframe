@@ -30,6 +30,7 @@
     "viewport_bg": "#000000",
     "playhead": "#ef4444",
     "selection_ring": "#fafafa",
+    "linked_ring": "#fafafa8c",
     "snap_guide": "#eab308",
     "ruler_text": "#71717a",
     "ruler_tick": "#27272a",

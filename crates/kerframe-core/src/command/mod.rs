@@ -11,7 +11,7 @@ use crate::audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking};
 use crate::effects::{Effect, EffectParam};
 use crate::error::CoreError;
 use crate::geometry::{BlendMode, Crop, LayerParam, Rgba, Vec2};
-use crate::ids::{AssetId, ClipId, EffectId, MediaBinId, TrackId};
+use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, MediaBinId, TrackId};
 pub use crate::model::TrimEdge;
 use crate::model::{
     Asset, AssetMetadata, AudioChannelMode, AudioCrossfade, CanvasSettings, Clip, ProjectMetadata,
@@ -23,7 +23,9 @@ mod asset_track;
 mod bins;
 mod clip;
 mod keyframe;
+mod links;
 mod property;
+mod ripple;
 
 /// Origin of a transaction, shown in history as `[UI]` / `[MCP]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -331,6 +333,38 @@ pub enum EditCommand {
         #[serde(default)]
         ripple_scope: crate::model::RippleScope,
     },
+    LinkClips {
+        clip_ids: Vec<ClipId>,
+        #[serde(default)]
+        link_group: Option<LinkGroupId>,
+    },
+    UnlinkClips {
+        clip_ids: Vec<ClipId>,
+    },
+    RippleDelete {
+        clip_id: ClipId,
+        #[serde(default)]
+        ripple_scope: crate::model::RippleScope,
+    },
+    RippleDeleteClips {
+        clip_ids: Vec<ClipId>,
+        #[serde(default)]
+        ripple_scope: crate::model::RippleScope,
+    },
+    RippleTrimClip {
+        clip_id: ClipId,
+        edge: TrimEdge,
+        new_boundary: TimeUs,
+        #[serde(default)]
+        ripple_scope: crate::model::RippleScope,
+    },
+    RippleTrimClips {
+        clip_ids: Vec<ClipId>,
+        edge: TrimEdge,
+        new_boundary: TimeUs,
+        #[serde(default)]
+        ripple_scope: crate::model::RippleScope,
+    },
     AddClip {
         track_id: TrackId,
         clip: Box<Clip>,
@@ -433,7 +467,7 @@ pub(crate) fn apply_move_clips_group(
 
 #[derive(Default)]
 pub(crate) struct FreshInsertGroups {
-    used: BTreeSet<crate::ids::LinkGroupId>,
+    used: BTreeSet<LinkGroupId>,
     next_suffix: u32,
 }
 
@@ -449,15 +483,35 @@ impl FreshInsertGroups {
         }
     }
 
-    pub(crate) fn next(&mut self, project: &crate::model::Project) -> crate::ids::LinkGroupId {
+    pub(crate) fn next(&mut self, project: &crate::model::Project) -> LinkGroupId {
         loop {
             self.next_suffix = self.next_suffix.wrapping_add(1).max(1);
-            let candidate =
-                crate::ids::LinkGroupId::new(format!("group_insert_{}", self.next_suffix));
+            let candidate = LinkGroupId::new(format!("group_insert_{}", self.next_suffix));
             if !project.link_group_exists(&candidate) && self.used.insert(candidate.clone()) {
                 return candidate;
             }
         }
+    }
+
+    pub(crate) fn next_with_base(
+        &mut self,
+        project: &crate::model::Project,
+        base: &str,
+    ) -> LinkGroupId {
+        let first = LinkGroupId::new(base.to_owned());
+        if !first.as_str().is_empty()
+            && !project.link_group_exists(&first)
+            && self.used.insert(first.clone())
+        {
+            return first;
+        }
+        for suffix in 2u32..=u32::MAX {
+            let candidate = LinkGroupId::new(format!("{base}_{suffix}"));
+            if !project.link_group_exists(&candidate) && self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+        LinkGroupId::new(format!("{base}_overflow"))
     }
 }
 
@@ -465,7 +519,8 @@ pub(crate) fn apply_command(
     project: &mut crate::model::Project,
     command: &EditCommand,
     retired: &RetiredIds,
-    insert_link_group: Option<crate::ids::LinkGroupId>,
+    insert_link_group: Option<LinkGroupId>,
+    split_link_group: Option<&LinkGroupId>,
     fresh_groups: &mut FreshInsertGroups,
 ) -> Result<(), CoreError> {
     match command {
@@ -518,11 +573,38 @@ pub(crate) fn apply_command(
             track_id,
             start_us,
             ripple_scope,
-        } => clip::apply_ripple_delete_gap(project, track_id, *start_us, *ripple_scope),
+        } => ripple::apply_ripple_delete_gap(project, track_id, *start_us, *ripple_scope),
+        EditCommand::LinkClips {
+            clip_ids,
+            link_group,
+        } => links::apply_link_clips(project, clip_ids, link_group.as_ref()),
+        EditCommand::UnlinkClips { clip_ids } => links::apply_unlink_clips(project, clip_ids),
+        EditCommand::RippleDelete {
+            clip_id,
+            ripple_scope,
+        } => ripple::apply_ripple_delete(project, clip_id, *ripple_scope),
+        EditCommand::RippleDeleteClips {
+            clip_ids,
+            ripple_scope,
+        } => ripple::apply_ripple_delete_clips(project, clip_ids, *ripple_scope),
+        EditCommand::RippleTrimClip {
+            clip_id,
+            edge,
+            new_boundary,
+            ripple_scope,
+        } => ripple::apply_ripple_trim_clip(project, clip_id, *edge, *new_boundary, *ripple_scope),
+        EditCommand::RippleTrimClips {
+            clip_ids,
+            edge,
+            new_boundary,
+            ripple_scope,
+        } => {
+            ripple::apply_ripple_trim_clips(project, clip_ids, *edge, *new_boundary, *ripple_scope)
+        }
         EditCommand::AddClip { track_id, clip } => clip::apply_add_clip(project, track_id, clip),
         EditCommand::RemoveClip { clip_id } => clip::apply_remove_clip(project, clip_id),
         EditCommand::SplitClip { clip_id, at_us } => {
-            clip::apply_split_clip(project, clip_id, *at_us, retired)
+            clip::apply_split_clip(project, clip_id, *at_us, retired, split_link_group)
         }
         EditCommand::TrimClip {
             clip_id,

@@ -2,12 +2,17 @@
 
 use std::collections::BTreeSet;
 
+use iced::mouse::ScrollDelta;
 use iced::widget::canvas;
 use iced::{Point, Rectangle, Size};
-use kerframe_core::{ClipId, Project, TrackKind};
+use kerframe_core::{AssetId, Clip, ClipId, Project, TimeRemap, TimeUs, TrackKind};
 
 use super::move_drag;
 use super::move_drag::{ClipDrag, ClipMoveCandidate};
+use super::{
+    WHEEL_LINE_SCROLL_PX, WHEEL_LINE_ZOOM_BASE, WHEEL_PIXEL_ZOOM_SENSITIVITY,
+    WHEEL_ZOOM_MAX_FACTOR, WHEEL_ZOOM_MIN_FACTOR,
+};
 use crate::fonts;
 use crate::theme::ThemeTokens;
 use crate::timeline_geometry::{TimelineGeometry, TimelineViewport};
@@ -295,4 +300,105 @@ pub(super) fn draw_move_overlay(
             );
         }
     }
+}
+
+pub(super) fn clip_badge_text(
+    project: &Project,
+    clip: &Clip,
+    proxy_assets: &BTreeSet<AssetId>,
+) -> String {
+    let mut badges: Vec<String> = Vec::new();
+    if !clip.effects.is_empty() || !clip.audio.effects.is_empty() {
+        badges.push("fx".to_owned());
+    }
+    if let Some(group) = &clip.link_group {
+        let participants = project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|other| other.link_group.as_ref() == Some(group))
+            .count();
+        if participants >= 2 {
+            badges.push("link".to_owned());
+        }
+    }
+    match &clip.time_remap {
+        TimeRemap::Constant { speed, reverse } if *speed != 1.0 || *reverse => {
+            badges.push(format!("speed {speed:.1}x"));
+        }
+        TimeRemap::SpeedCurve { .. } => badges.push("speed".to_owned()),
+        TimeRemap::FreezeFrame { .. } => badges.push("freeze".to_owned()),
+        _ => {}
+    }
+    if let Some(id) = clip.asset_id() {
+        if proxy_assets.contains(id) {
+            badges.push("proxy".to_owned());
+        }
+        if project
+            .assets
+            .get(id)
+            .is_some_and(|asset| asset.status == kerframe_core::AssetStatus::MissingMedia)
+        {
+            badges.push("offline".to_owned());
+        }
+    }
+    if !clip.enabled {
+        badges.push("off".to_owned());
+    }
+    badges.join(" ")
+}
+
+pub(super) fn badge_background_width(label: &str, rect_width: f32, scale: f32) -> f32 {
+    (label.chars().count() as f32 * 6.2 * scale + 4.0 * scale)
+        .min((rect_width - 4.0 * scale).max(0.0))
+}
+
+pub(crate) fn wheel_parameters(delta: ScrollDelta) -> (f32, f64) {
+    match delta {
+        ScrollDelta::Lines { x, y } => {
+            let dx = if x.is_finite() {
+                x * WHEEL_LINE_SCROLL_PX
+            } else {
+                0.0
+            };
+            let zoom = if y.is_finite() {
+                WHEEL_LINE_ZOOM_BASE
+                    .powf(f64::from(y))
+                    .clamp(WHEEL_ZOOM_MIN_FACTOR, WHEEL_ZOOM_MAX_FACTOR)
+            } else {
+                1.0
+            };
+            (dx, zoom)
+        }
+        ScrollDelta::Pixels { x, y } => {
+            let x = if x.is_finite() { x } else { 0.0 };
+            let y = if y.is_finite() { y } else { 0.0 };
+            // Trackpads report small cross-axis deltas even for a straight swipe.
+            if x.abs() > y.abs() {
+                (x, 1.0)
+            } else {
+                let zoom = (f64::from(y) * WHEEL_PIXEL_ZOOM_SENSITIVITY)
+                    .exp()
+                    .clamp(WHEEL_ZOOM_MIN_FACTOR, WHEEL_ZOOM_MAX_FACTOR);
+                (0.0, zoom)
+            }
+        }
+    }
+}
+
+pub(crate) fn ruler_step_us(viewport: &TimelineViewport, scale: f32) -> TimeUs {
+    let min_spacing = 96.0 * scale.max(1.0);
+    let minimum = (viewport.span_us() as f64 * f64::from(min_spacing) / f64::from(viewport.width))
+        .ceil() as TimeUs;
+    const STEPS_MS: &[TimeUs] = &[
+        1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1_000, 2_000, 2_500, 5_000, 10_000, 15_000,
+        30_000, 60_000, 120_000, 300_000, 600_000, 900_000, 1_800_000,
+    ];
+    const HOUR: TimeUs = 3_600_000_000;
+    STEPS_MS
+        .iter()
+        .map(|ms| ms * 1_000)
+        .find(|&step| step >= minimum)
+        .unwrap_or_else(|| (minimum.saturating_add(HOUR - 1) / HOUR) * HOUR)
 }

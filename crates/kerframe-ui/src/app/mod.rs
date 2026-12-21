@@ -267,6 +267,10 @@ pub enum Message {
         clip_id: ClipId,
         at_us: TimeUs,
     },
+    SplitClipSingle {
+        clip_id: ClipId,
+        at_us: TimeUs,
+    },
     MoveClip {
         snapshot_id: u64,
         clip_id: ClipId,
@@ -434,6 +438,10 @@ impl TimelineMessage for Message {
 
     fn split_clip(clip_id: ClipId, at_us: TimeUs) -> Option<Self> {
         Some(Self::SplitClip { clip_id, at_us })
+    }
+
+    fn split_clip_independent(clip_id: ClipId, at_us: TimeUs) -> Option<Self> {
+        Some(Self::SplitClipSingle { clip_id, at_us })
     }
 
     fn move_clip(
@@ -941,7 +949,7 @@ impl App {
                 .selection_anchor
                 .as_ref()
                 .and_then(|id| self.snapshot.project().find_clip(id))
-                .and_then(|(_, _, clip)| clip.link_group.as_ref())
+                .and_then(|(_, _, clip)| clip.link_group.clone())
         {
             self.selected_clips.extend(
                 self.snapshot
@@ -951,7 +959,7 @@ impl App {
                     .iter()
                     .filter(|t| !t.locked)
                     .flat_map(|t| t.clips.iter())
-                    .filter(|c| c.link_group.as_ref() == Some(group))
+                    .filter(|c| c.link_group.as_ref() == Some(&group))
                     .map(|c| c.id.clone()),
             );
         }

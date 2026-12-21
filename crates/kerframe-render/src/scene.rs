@@ -1417,4 +1417,51 @@ mod tests {
             "nested placement renders even when primary and sibling are outside the frame"
         );
     }
+
+    #[test]
+    fn ripple_trim_start_preview_keeps_original_start_and_shortened_end() {
+        let mut project = Project::new(kerframe_core::CanvasSettings::default());
+        let mut track = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
+        track.clips.push(Arc::new(Clip::new_text(
+            ClipId::from("c1"),
+            kerframe_core::TextClipData::plain("title"),
+            1_000_000,
+            2_000_000,
+        )));
+        project.timeline.tracks.push(Arc::new(track));
+        let placement = PreviewOverride {
+            video_fade: None,
+            group: Vec::new(),
+            trim: Some((kerframe_core::TrimEdge::Start, 2_000_000)),
+            clip_id: ClipId::from("c1"),
+            source_start: 1_000_000,
+            target_track_id: TrackId::from("t1"),
+            timeline_start: 1_000_000,
+        };
+        let mut provider = FailingProvider;
+        let mut visible = |time_us| {
+            prepare_scene_with_override(
+                &project,
+                time_us,
+                &mut provider,
+                64,
+                36,
+                4096,
+                Some(&placement),
+            )
+            .layers
+            .len()
+        };
+        assert_eq!(visible(500_000), 0);
+        assert_eq!(
+            visible(1_500_000),
+            1,
+            "ripple start preview must keep the clip at the original timeline start"
+        );
+        assert_eq!(
+            visible(2_500_000),
+            0,
+            "ripple start preview ends at old_start + new_duration"
+        );
+    }
 }

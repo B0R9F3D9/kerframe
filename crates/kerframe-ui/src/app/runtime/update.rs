@@ -21,7 +21,9 @@ use iced::keyboard::{
     Event, Key, Modifiers,
     key::{Code, Named, Physical},
 };
-use kerframe_core::{EditCommand, EditSource, PropertyChange, Track, TrackKind, Transaction};
+use kerframe_core::{
+    ClipId, EditCommand, EditSource, PropertyChange, RippleScope, Track, TrackKind, Transaction,
+};
 use kerframe_render::PreviewScale;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -46,6 +48,9 @@ pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
 
     match (key, modifiers) {
         (Key::Named(Named::Escape), NONE) => return Some(Message::Action(Action::Close)),
+        (Key::Named(Named::Delete | Named::Backspace), SHIFT) => {
+            return Some(Message::Action(Action::RippleDelete));
+        }
         (Key::Named(Named::Delete | Named::Backspace), NONE) => {
             return Some(Message::Action(Action::Delete));
         }
@@ -73,6 +78,7 @@ pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
         (Code::KeyX, ALT) => Message::Action(Action::Clear),
         (Code::KeyA, NONE) => Message::Action(Action::Forward),
         (Code::KeyD, NONE) => Message::Action(Action::Toggle),
+        (Code::KeyL, CMD) => Message::Action(Action::ToggleLinkGroup),
         (Code::KeyI, NONE) => Message::Action(Action::In),
         (Code::KeyO, NONE) => Message::Action(Action::Out),
         (Code::KeyS, CMD) => Message::RequestSave,
@@ -92,6 +98,17 @@ pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
     };
 
     Some(msg)
+}
+
+fn edit_command_label(command: &EditCommand) -> &'static str {
+    match command {
+        EditCommand::TrimClip { .. } => "Trim clip",
+        EditCommand::RippleTrimClip { .. } | EditCommand::RippleTrimClips { .. } => "Ripple trim",
+        EditCommand::RippleDelete { .. }
+        | EditCommand::RippleDeleteClips { .. }
+        | EditCommand::RippleDeleteGap { .. } => "Ripple delete",
+        _ => "Timeline edit",
+    }
 }
 
 impl App {
@@ -208,6 +225,118 @@ impl App {
                     clip_id: c.id.clone(),
                 }));
                 "Delete"
+            }
+            Action::RippleDelete => {
+                let selected_ids: Vec<_> = selected().map(|(_, _, c)| c.id.clone()).collect();
+                if selected_ids.is_empty() {
+                    return;
+                }
+                let mut target_set: BTreeSet<ClipId> = selected_ids.iter().cloned().collect();
+                if self.link_selection {
+                    for id in &selected_ids {
+                        if let Some((_, _, clip)) = project.find_clip(id)
+                            && let Some(group) = &clip.link_group
+                        {
+                            for track in &project.timeline.tracks {
+                                if track.locked || self.is_track_locked(&track.id) {
+                                    continue;
+                                }
+                                for other in &track.clips {
+                                    if other.link_group.as_ref() == Some(group) {
+                                        target_set.insert(other.id.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let targets: Vec<ClipId> = project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .flat_map(|track| &track.clips)
+                    .filter(|clip| target_set.contains(&clip.id))
+                    .map(|clip| clip.id.clone())
+                    .collect();
+                let Some(first) = targets
+                    .first()
+                    .and_then(|id| project.find_clip(id))
+                    .map(|(_, _, clip)| clip)
+                else {
+                    return;
+                };
+                let same_interval = targets.iter().all(|id| {
+                    project.find_clip(id).is_some_and(|(_, _, clip)| {
+                        clip.timeline_start == first.timeline_start
+                            && clip.timeline_end() == first.timeline_end()
+                    })
+                });
+                if same_interval {
+                    commands.push(EditCommand::RippleDeleteClips {
+                        clip_ids: targets,
+                        ripple_scope: RippleScope::AllUnlockedTracks,
+                    });
+                } else {
+                    for clip_id in targets.iter().skip(1) {
+                        commands.push(EditCommand::RemoveClip {
+                            clip_id: clip_id.clone(),
+                        });
+                    }
+                    commands.push(EditCommand::RippleDelete {
+                        clip_id: targets[0].clone(),
+                        ripple_scope: RippleScope::AllUnlockedTracks,
+                    });
+                }
+                "Ripple delete"
+            }
+            Action::Link => {
+                let clip_ids: Vec<_> = self.selected_clips.iter().cloned().collect();
+                if clip_ids.len() < 2 {
+                    self.record_action_error("Link requires at least two selected clips".into());
+                    return;
+                }
+                commands.push(EditCommand::LinkClips {
+                    clip_ids,
+                    link_group: None,
+                });
+                "Link clips"
+            }
+            Action::Unlink => {
+                let clip_ids: Vec<_> = self.selected_clips.iter().cloned().collect();
+                if clip_ids.is_empty() {
+                    return;
+                }
+                commands.push(EditCommand::UnlinkClips { clip_ids });
+                "Unlink clips"
+            }
+            Action::ToggleLinkGroup => {
+                let clip_ids: Vec<_> = self.selected_clips.iter().cloned().collect();
+                if clip_ids.is_empty() {
+                    return;
+                }
+                let first_group = clip_ids
+                    .first()
+                    .and_then(|id| project.find_clip(id))
+                    .and_then(|(_, _, clip)| clip.link_group.clone());
+                let all_linked = first_group.is_some()
+                    && (clip_ids.len() == 1
+                        || clip_ids.iter().all(|id| {
+                            project
+                                .find_clip(id)
+                                .is_some_and(|(_, _, clip)| clip.link_group == first_group)
+                        }));
+                if all_linked {
+                    commands.push(EditCommand::UnlinkClips { clip_ids });
+                    "Unlink clips"
+                } else if clip_ids.len() >= 2 {
+                    commands.push(EditCommand::LinkClips {
+                        clip_ids,
+                        link_group: None,
+                    });
+                    "Link clips"
+                } else {
+                    return;
+                }
             }
             Action::Toggle => {
                 commands.extend(selected().map(|(_, _, c)| EditCommand::SetProperty {
@@ -347,6 +476,7 @@ impl App {
                 | Message::MoveClipToNewTrack { .. }
                 | Message::AddTrack(_)
                 | Message::SplitClip { .. }
+                | Message::SplitClipSingle { .. }
                 | Message::Property(_)
         ) {
             self.menu = None;
@@ -369,6 +499,7 @@ impl App {
             | Message::SelectMany(..)
             | Message::AddTrack(_)
             | Message::SplitClip { .. }
+            | Message::SplitClipSingle { .. }
             | Message::MoveClip { .. } => false,
             _ => true,
         };
@@ -455,8 +586,9 @@ impl App {
             }
             Message::Edit(i, r, c) => {
                 if self.snapshot.identity() == i && self.snapshot.revision() == r {
+                    let label = edit_command_label(&c);
                     let _ = self.apply_gesture_transaction(Transaction::new(
-                        "Timeline edit",
+                        label,
                         EditSource::Human,
                         vec![*c],
                     ));
@@ -467,15 +599,33 @@ impl App {
                 if snapshot_id == self.snapshot.identity()
                     && revision == self.snapshot.revision()
                     && !commands.is_empty()
-                    && self
+                {
+                    let label = if commands
+                        .iter()
+                        .all(|command| matches!(command, EditCommand::TrimClip { .. }))
+                    {
+                        "Trim clip"
+                    } else if commands.iter().all(|command| {
+                        matches!(
+                            command,
+                            EditCommand::RippleTrimClip { .. }
+                                | EditCommand::RippleTrimClips { .. }
+                        )
+                    }) {
+                        "Ripple trim"
+                    } else {
+                        "Move clips"
+                    };
+                    if self
                         .apply_gesture_transaction(Transaction::new(
-                            "Move clips",
+                            label,
                             EditSource::Human,
                             commands,
                         ))
                         .is_err()
-                {
-                    self.preview_controller.cancel_interactions(true);
+                    {
+                        self.preview_controller.cancel_interactions(true);
+                    }
                 }
                 Task::none()
             }
@@ -769,6 +919,43 @@ impl App {
                 Task::none()
             }
             Message::SplitClip { clip_id, at_us } => {
+                let project = self.snapshot.project();
+                let Some((track, _, clip)) = project.find_clip(&clip_id) else {
+                    return Task::none();
+                };
+                if track.locked || self.is_track_locked(&track.id) {
+                    return Task::none();
+                }
+                let mut commands = vec![EditCommand::SplitClip {
+                    clip_id: clip_id.clone(),
+                    at_us,
+                }];
+                if self.link_selection
+                    && let Some(group) = clip.link_group.clone()
+                {
+                    for other_track in &project.timeline.tracks {
+                        if other_track.locked || self.is_track_locked(&other_track.id) {
+                            continue;
+                        }
+                        for other in &other_track.clips {
+                            if other.id != clip_id
+                                && other.link_group.as_ref() == Some(&group)
+                                && other.timeline_start < at_us
+                                && at_us < other.timeline_end()
+                            {
+                                commands.push(EditCommand::SplitClip {
+                                    clip_id: other.id.clone(),
+                                    at_us,
+                                });
+                            }
+                        }
+                    }
+                }
+                let transaction = Transaction::new("Razor split", EditSource::Human, commands);
+                let _ = self.apply_transaction(transaction);
+                Task::none()
+            }
+            Message::SplitClipSingle { clip_id, at_us } => {
                 if let Some((track, _, _)) = self.snapshot.project().find_clip(&clip_id)
                     && self.is_track_locked(&track.id)
                 {

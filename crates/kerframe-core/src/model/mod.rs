@@ -18,6 +18,7 @@
 mod asset;
 mod clip;
 mod project;
+pub(crate) mod ripple;
 mod timeline;
 mod transition;
 pub(crate) mod trim;

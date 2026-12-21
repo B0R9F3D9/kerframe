@@ -499,6 +499,7 @@ impl App {
                 &self.timeline_cache,
             )
             .with_tool(self.timeline_tool)
+            .with_link_selection(self.link_selection)
             .with_selection(&self.selected_clips)
             .with_proxy_assets(&self.proxy_assets)
             .with_label_cache(&self.timeline_label_cache)

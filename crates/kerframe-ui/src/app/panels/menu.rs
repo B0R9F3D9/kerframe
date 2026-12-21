@@ -59,7 +59,10 @@ impl App {
             "Paste Attributes" => {
                 self.attributes_clipboard.is_some() && !self.selected_clips.is_empty()
             }
-            "Copy" | "Cut" | "Copy Attributes" => !self.selected_clips.is_empty(),
+            "Copy" | "Cut" | "Copy Attributes" | "Unlink" | "Ripple Delete" => {
+                !self.selected_clips.is_empty()
+            }
+            "Link" => self.selected_clips.len() >= 2,
             "Undo" => self.can_undo(),
             "Redo" => self.engine.redo_depth() > 0,
             _ => true,
@@ -203,7 +206,29 @@ impl App {
                         ("Paste Attributes", Message::Action(Action::PasteAttributes)),
                         ("Enable / Disable", Message::Action(Action::Toggle)),
                         ("Delete", Message::Action(Action::Delete)),
+                        ("Ripple Delete", Message::Action(Action::RippleDelete)),
+                        (
+                            "Ripple Delete (Track Only)",
+                            Message::Edit(
+                                self.snapshot.identity(),
+                                self.snapshot.revision(),
+                                Box::new(EditCommand::RippleDelete {
+                                    clip_id: id.clone(),
+                                    ripple_scope: kerframe_core::RippleScope::TrackOnly,
+                                }),
+                            ),
+                        ),
                     ]);
+                    let linked = self
+                        .snapshot
+                        .project()
+                        .find_clip(id)
+                        .is_some_and(|(_, _, clip)| clip.link_group.is_some());
+                    items.push(if linked {
+                        ("Unlink", Message::Action(Action::Unlink))
+                    } else {
+                        ("Link", Message::Action(Action::Link))
+                    });
                 } else if let Some(track_id) = track
                     && let Some((_, t)) = self.snapshot.project().find_track(track_id)
                 {
@@ -335,6 +360,7 @@ impl App {
                             | "Copy Attributes"
                             | "Enable / Disable"
                             | "Delete"
+                            | "Ripple Delete"
                             | "Set In"
                             | "+ Video"
                     )

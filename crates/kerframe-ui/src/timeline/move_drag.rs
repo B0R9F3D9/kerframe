@@ -71,6 +71,8 @@ pub(super) struct ClipDrag {
     pub(super) base_identity: u64,
     pub(super) edit: Option<ActiveInteractiveEdit>,
     pub(super) duplicate: bool,
+    pub(super) independent: bool,
+    pub(super) group_ids: BTreeSet<ClipId>,
     pub(super) clip_id: ClipId,
     pub(super) source_track_id: TrackId,
     pub(super) source_track_index: usize,
@@ -189,8 +191,7 @@ pub(super) fn compute_clip_move(
     let raw = i128::from(pointer_time) - i128::from(drag.grab_offset_us);
     let proposed = raw.clamp(0, i128::from(max_start)) as TimeUs;
     let tracks = &project.timeline.tracks;
-    let is_group_move =
-        !drag.is_duplicate() && selected.contains(&drag.clip_id) && selected.len() > 1;
+    let is_group_move = !drag.is_duplicate() && !drag.independent && drag.group_ids.len() > 1;
     let source_locked = project
         .find_track(&drag.source_track_id)
         .is_some_and(|(_, track)| track.locked);
@@ -299,7 +300,7 @@ pub(super) fn compute_clip_move(
     } else if validity.is_valid() && is_group_move {
         let offset = target_track_index as i64 - drag.source_track_index as i64;
         let delta = timeline_start - drag.source_start;
-        validity = validate_group_move(project, locked_tracks, selected, delta, offset);
+        validity = validate_group_move(project, locked_tracks, &drag.group_ids, delta, offset);
     }
     ClipMoveCandidate {
         target_track_index: Some(target_track_index),
@@ -818,7 +819,6 @@ pub(super) fn preview_override_for(
     drag: &ClipDrag,
     candidate: &ClipMoveCandidate,
     project: &Project,
-    selected: &BTreeSet<ClipId>,
 ) -> Option<PreviewOverride> {
     if drag.is_duplicate() || !candidate.is_valid() {
         return None;
@@ -828,10 +828,10 @@ pub(super) fn preview_override_for(
     let offset = target_track_index as i64 - drag.source_track_index as i64;
     let delta = candidate.timeline_start.saturating_sub(drag.source_start);
     let mut group = Vec::new();
-    let group_active = selected.contains(&drag.clip_id) && selected.len() > 1;
+    let group_active = !drag.independent && drag.group_ids.len() > 1;
     let mut group_changed = false;
     if group_active {
-        for id in selected {
+        for id in &drag.group_ids {
             if id == &drag.clip_id {
                 continue;
             }

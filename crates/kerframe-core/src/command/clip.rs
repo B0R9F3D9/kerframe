@@ -169,7 +169,7 @@ fn max_fitting_crossfade(
     low
 }
 
-fn repair_track_crossfades(project: &mut Project, track_index: usize) {
+pub(super) fn repair_track_crossfades(project: &mut Project, track_index: usize) {
     let Project {
         assets,
         timeline,
@@ -321,8 +321,9 @@ pub(super) fn apply_split_clip(
     clip_id: &ClipId,
     at_us: TimeUs,
     retired: &RetiredIds,
+    split_link_group: Option<&crate::ids::LinkGroupId>,
 ) -> Result<(), CoreError> {
-    split_clip(project, clip_id, at_us, retired).map(|_| ())
+    split_clip(project, clip_id, at_us, retired, split_link_group).map(|_| ())
 }
 
 fn split_clip(
@@ -330,6 +331,7 @@ fn split_clip(
     clip_id: &ClipId,
     at_us: TimeUs,
     retired: &RetiredIds,
+    split_link_group: Option<&crate::ids::LinkGroupId>,
 ) -> Result<ClipId, CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let track = project
@@ -374,7 +376,7 @@ fn split_clip(
     right.id = right_id.clone();
     right.timeline_start = at_us;
     right.duration = right_duration;
-    right.link_group = None;
+    right.link_group = split_link_group.cloned();
     match &original.time_remap {
         TimeRemap::FreezeFrame { .. } => {}
         TimeRemap::Constant { speed, reverse } => {
@@ -686,164 +688,6 @@ pub(super) fn apply_reorder_effect(
     Ok(())
 }
 
-pub(super) fn apply_ripple_delete_gap(
-    project: &mut Project,
-    track_id: &TrackId,
-    start_us: TimeUs,
-    ripple_scope: crate::model::RippleScope,
-) -> Result<(), CoreError> {
-    use crate::model::RippleScope;
-    if start_us < 0 {
-        return Err(CoreError::validation(
-            "ripple delete gap start must be non-negative",
-        ));
-    }
-    let track_index = writable_track(project, track_id)?;
-    let track = project
-        .timeline
-        .tracks
-        .get(track_index)
-        .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
-    // Locate the first clip starting at or after the requested point. A clip that strictly
-    // contains `start_us` means the point is not inside a gap.
-    let next_index = track
-        .clips
-        .partition_point(|clip| clip.timeline_start < start_us);
-    if let Some(previous) = next_index.checked_sub(1).and_then(|i| track.clips.get(i))
-        && previous.timeline_end() > start_us
-    {
-        return Err(CoreError::validation(format!(
-            "ripple delete gap point {start_us} lies inside clip {}",
-            previous.id
-        )));
-    }
-    let next = track.clips.get(next_index).ok_or_else(|| {
-        CoreError::validation("ripple delete gap requires a following clip to close the gap")
-    })?;
-    let gap_start = if next_index > 0 {
-        track.clips[next_index - 1].timeline_end().max(0)
-    } else {
-        0
-    };
-    let gap_end = next.timeline_start;
-    if start_us < gap_start || start_us >= gap_end || gap_end <= gap_start {
-        return Err(CoreError::validation(
-            "ripple delete gap requires 0 <= start < gap before a following clip",
-        ));
-    }
-    let gap_len = gap_end - gap_start;
-    let linked_groups: BTreeSet<crate::ids::LinkGroupId> =
-        if ripple_scope == RippleScope::LinkedTracks {
-            track
-                .clips
-                .iter()
-                .filter(|clip| clip.timeline_start >= gap_end)
-                .filter_map(|clip| clip.link_group.clone())
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
-    let mut affected: Vec<usize> = Vec::new();
-    for (index, candidate) in project.timeline.tracks.iter().enumerate() {
-        let is_target = index == track_index;
-        if candidate.locked {
-            continue;
-        }
-        let include = match ripple_scope {
-            RippleScope::TrackOnly => is_target,
-            RippleScope::AllUnlockedTracks => true,
-            RippleScope::LinkedTracks => {
-                is_target
-                    || candidate.clips.iter().any(|clip| {
-                        clip.timeline_start >= gap_end
-                            && clip
-                                .link_group
-                                .as_ref()
-                                .is_some_and(|group| linked_groups.contains(group))
-                    })
-            }
-        };
-        if include {
-            affected.push(index);
-        }
-    }
-    if !affected.contains(&track_index) {
-        return Err(CoreError::validation(format!("track {track_id} is locked")));
-    }
-    let should_shift = |index: usize, clip: &Clip| {
-        clip.timeline_start >= gap_end
-            && (index == track_index
-                || ripple_scope != RippleScope::LinkedTracks
-                || clip
-                    .link_group
-                    .as_ref()
-                    .is_some_and(|group| linked_groups.contains(group)))
-    };
-    // Pre-validate every affected track before mutating anything: shifting the suffix by the
-    // target gap length can collide with a different gap, a clip spanning the boundary, or a
-    // short clip sitting inside the target gap on another track.
-    for &index in &affected {
-        let candidate = project
-            .timeline
-            .tracks
-            .get(index)
-            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-        let mut previous_end: TimeUs = 0;
-        let mut previous_start: Option<TimeUs> = None;
-        for slot in &candidate.clips {
-            let new_start = if should_shift(index, slot) {
-                slot.timeline_start
-                    .checked_sub(gap_len)
-                    .ok_or_else(|| CoreError::validation("ripple shift underflows"))?
-            } else {
-                slot.timeline_start
-            };
-            if new_start < 0 || new_start < previous_end {
-                return Err(CoreError::validation(format!(
-                    "ripple delete gap would overlap or reorder clips on track {}",
-                    candidate.id
-                )));
-            }
-            if previous_start.is_some_and(|previous| new_start <= previous) {
-                return Err(CoreError::validation(format!(
-                    "ripple delete gap would overlap or reorder clips on track {}",
-                    candidate.id
-                )));
-            }
-            previous_start = Some(new_start);
-            previous_end = new_start.saturating_add(slot.duration);
-        }
-    }
-    for index in affected {
-        let shifts_any = project
-            .timeline
-            .tracks
-            .get(index)
-            .ok_or_else(|| CoreError::validation("track index out of bounds"))?
-            .clips
-            .iter()
-            .any(|slot| should_shift(index, slot));
-        if !shifts_any {
-            continue;
-        }
-        let track = project
-            .track_mut(index)
-            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-        for slot in &mut track.clips {
-            if should_shift(index, slot) {
-                let clip = Arc::make_mut(slot);
-                clip.timeline_start = clip
-                    .timeline_start
-                    .checked_sub(gap_len)
-                    .ok_or_else(|| CoreError::validation("ripple shift underflows"))?;
-            }
-        }
-        repair_track_crossfades(project, index);
-        project.repair_track_transitions(index);
-    }
-    Ok(())
-}
-
 pub(super) fn apply_import_subtitles(
     project: &mut Project,
     track_id: &TrackId,
@@ -984,7 +828,7 @@ pub(super) fn overwrite(
     for c in affected {
         match (c.timeline_start < start, c.timeline_end() > end) {
             (true, true) => {
-                apply_split_clip(project, &c.id, end, retired)?;
+                apply_split_clip(project, &c.id, end, retired, None)?;
                 apply_trim_clip(project, &c.id, TrimEdge::End, start)?;
             }
             (true, false) => apply_trim_clip(project, &c.id, TrimEdge::End, start)?,
@@ -1069,7 +913,7 @@ pub(super) fn insert(
             .map(|c| (c.id.clone(), c.link_group.clone()))
             .collect();
         for (id, group) in cuts {
-            let right_id = split_clip(project, &id, at, retired)?;
+            let right_id = split_clip(project, &id, at, retired, None)?;
             if let Some(group) = group {
                 set_clip_link_group(project, &right_id, Some(group.clone()));
                 right_halves.push((group, right_id));

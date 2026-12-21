@@ -3,6 +3,7 @@
 //! These calculations live in the model layer so commands can call them top-down without the
 //! model depending on command dispatch.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::animation::trim_animated_start_with;
@@ -16,6 +17,16 @@ use super::clip::{
     Clip, ClipContent, SpeedCurve, SpeedPoint, TextClipData, TimeRemap, TrimEdge, WordTiming,
 };
 use super::project::Project;
+use super::ripple::{RippleEdit, affected_tracks, linked_groups_for_target};
+use super::timeline::RippleScope;
+
+pub(crate) struct RippleTrimPlan {
+    pub(crate) target_tracks: Vec<usize>,
+    pub(crate) replacements: Vec<(ClipId, Clip)>,
+    pub(crate) delta: TimeUs,
+    pub(crate) cutoff: TimeUs,
+    pub(crate) affected: Vec<usize>,
+}
 
 impl Project {
     /// Finds a clip and rejects edits on locked tracks.
@@ -374,6 +385,242 @@ impl Project {
             ClipContent::Text(_) | ClipContent::Adjustment => {}
         }
         Ok(())
+    }
+
+    pub(crate) fn plan_ripple_trim(
+        &self,
+        clip_ids: &[ClipId],
+        edge: TrimEdge,
+        new_boundary: TimeUs,
+        scope: RippleScope,
+    ) -> Result<RippleTrimPlan, CoreError> {
+        if clip_ids.is_empty() {
+            return Err(CoreError::validation(
+                "RippleTrimClips requires at least one clip",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut targets = Vec::with_capacity(clip_ids.len());
+        for clip_id in clip_ids {
+            if !seen.insert(clip_id) {
+                return Err(CoreError::validation(format!(
+                    "duplicate clip id {clip_id} in ripple trim"
+                )));
+            }
+            let (track_index, clip_index) = self.locate_clip(clip_id)?;
+            let clip = self
+                .timeline
+                .tracks
+                .get(track_index)
+                .and_then(|track| track.clips.get(clip_index))
+                .cloned()
+                .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+            targets.push((clip_id.clone(), track_index, clip));
+        }
+        let first = targets
+            .first()
+            .map(|(_, _, clip)| clip)
+            .ok_or_else(|| CoreError::validation("RippleTrimClips requires at least one clip"))?;
+        let cutoff = first.timeline_end();
+        let mut delta: Option<TimeUs> = None;
+        let mut target_tracks: Vec<usize> = Vec::new();
+        let mut linked_groups = BTreeSet::new();
+        let mut replacements = Vec::with_capacity(targets.len());
+        for (clip_id, track_index, original) in &targets {
+            if original.timeline_end() != cutoff {
+                return Err(CoreError::validation(
+                    "RippleTrimClips requires clips with the same timeline_end",
+                ));
+            }
+            let mut trimmed = self.trim_clip_preview(original, edge, new_boundary)?;
+            if edge == TrimEdge::Start {
+                trimmed.timeline_start = original.timeline_start;
+            }
+            if trimmed.timeline_start < 0 || trimmed.duration <= 0 {
+                return Err(CoreError::validation("invalid ripple trim bounds"));
+            }
+            trimmed
+                .timeline_start
+                .checked_add(trimmed.duration)
+                .ok_or_else(|| CoreError::validation("ripple trim timeline range overflows"))?;
+            self.validate_preview_source_bounds(&trimmed)?;
+            let clip_delta = trimmed
+                .duration
+                .checked_sub(original.duration)
+                .ok_or_else(|| CoreError::validation("ripple trim duration overflows"))?;
+            if let Some(expected) = delta {
+                if clip_delta != expected {
+                    return Err(CoreError::validation(
+                        "RippleTrimClips requires an identical duration delta for all clips",
+                    ));
+                }
+            } else {
+                delta = Some(clip_delta);
+            }
+            if !target_tracks.contains(track_index) {
+                target_tracks.push(*track_index);
+            }
+            if let Some(track) = self.timeline.tracks.get(*track_index) {
+                linked_groups.extend(linked_groups_for_target(
+                    track,
+                    original.link_group.as_ref(),
+                    cutoff,
+                ));
+            }
+            replacements.push((clip_id.clone(), trimmed));
+        }
+        let delta = delta.unwrap_or(0);
+        let affected =
+            affected_tracks(&self.timeline.tracks, &target_tracks, scope, &linked_groups);
+        let removed: [ClipId; 0] = [];
+        let edit = RippleEdit {
+            target_tracks: &target_tracks,
+            scope,
+            cutoff,
+            delta,
+            removed: &removed,
+            replacements: &replacements,
+        };
+        edit.validate(&self.timeline.tracks, &affected)?;
+        Ok(RippleTrimPlan {
+            target_tracks,
+            replacements,
+            delta,
+            cutoff,
+            affected,
+        })
+    }
+
+    /// Returns the placed clips and duration delta for a ripple trim without mutating the project.
+    pub fn ripple_trim_clips_preview(
+        &self,
+        clip_ids: &[ClipId],
+        edge: TrimEdge,
+        new_boundary: TimeUs,
+    ) -> Result<(Vec<(ClipId, Clip)>, TimeUs), CoreError> {
+        self.ripple_trim_clips_preview_in_scope(
+            clip_ids,
+            edge,
+            new_boundary,
+            RippleScope::AllUnlockedTracks,
+        )
+    }
+
+    /// Scoped variant of [`Self::ripple_trim_clips_preview`].
+    pub fn ripple_trim_clips_preview_in_scope(
+        &self,
+        clip_ids: &[ClipId],
+        edge: TrimEdge,
+        new_boundary: TimeUs,
+        scope: RippleScope,
+    ) -> Result<(Vec<(ClipId, Clip)>, TimeUs), CoreError> {
+        let plan = self.plan_ripple_trim(clip_ids, edge, new_boundary, scope)?;
+        Ok((plan.replacements, plan.delta))
+    }
+
+    /// Returns the placed clip and duration delta for a ripple trim without mutating the project.
+    /// `TrimEdge::Start` keeps the clip at its original timeline start so following clips close
+    /// the gap; `TrimEdge::End` keeps the start and changes the duration.
+    pub fn ripple_trim_preview(
+        &self,
+        id: &ClipId,
+        edge: TrimEdge,
+        new_boundary: TimeUs,
+    ) -> Result<(Arc<Clip>, TimeUs), CoreError> {
+        let plan = self.plan_ripple_trim(
+            std::slice::from_ref(id),
+            edge,
+            new_boundary,
+            RippleScope::AllUnlockedTracks,
+        )?;
+        let clip = plan
+            .replacements
+            .into_iter()
+            .next()
+            .map(|(_, clip)| Arc::new(clip))
+            .ok_or_else(|| CoreError::validation("ripple trim produced no clip"))?;
+        Ok((clip, plan.delta))
+    }
+
+    /// Clamps `desired` to the nearest boundary that produces a valid ripple trim preview.
+    pub fn clamp_ripple_trim_boundary(
+        &self,
+        clip_ids: &[ClipId],
+        edge: TrimEdge,
+        desired: TimeUs,
+        ripple_scope: RippleScope,
+    ) -> Result<(TimeUs, Arc<Clip>, TimeUs), CoreError> {
+        let first_id = clip_ids
+            .first()
+            .ok_or_else(|| CoreError::validation("RippleTrimClips requires at least one clip"))?;
+        let (track_index, clip_index) = self.locate_clip(first_id)?;
+        let track = &self.timeline.tracks[track_index];
+        let original = track
+            .clips
+            .get(clip_index)
+            .ok_or_else(|| CoreError::UnknownClip(first_id.clone()))?;
+        let original_boundary = match edge {
+            TrimEdge::Start => original.timeline_start,
+            TrimEdge::End => original.timeline_end(),
+        };
+        let clamped = match edge {
+            TrimEdge::Start => desired.clamp(0, original.timeline_end().saturating_sub(1).max(0)),
+            TrimEdge::End => desired.max(original.timeline_start.saturating_add(1)),
+        };
+        if clamped == original_boundary {
+            return Ok((clamped, Arc::clone(original), 0));
+        }
+        if let Ok(plan) = self.plan_ripple_trim(clip_ids, edge, clamped, ripple_scope) {
+            let clip = plan
+                .replacements
+                .into_iter()
+                .next()
+                .map(|(_, clip)| Arc::new(clip))
+                .ok_or_else(|| CoreError::validation("ripple trim produced no clip"))?;
+            return Ok((clamped, clip, plan.delta));
+        }
+        let (mut lo, mut hi) = if clamped < original_boundary {
+            (clamped, original_boundary)
+        } else {
+            (original_boundary, clamped)
+        };
+        if clamped < original_boundary {
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self
+                    .plan_ripple_trim(clip_ids, edge, mid, ripple_scope)
+                    .is_ok()
+                {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+        } else {
+            while lo < hi {
+                let span = hi - lo;
+                let mid = lo + span / 2 + span % 2;
+                if self
+                    .plan_ripple_trim(clip_ids, edge, mid, ripple_scope)
+                    .is_ok()
+                {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+        }
+        if lo == original_boundary {
+            return Ok((lo, Arc::clone(original), 0));
+        }
+        let plan = self.plan_ripple_trim(clip_ids, edge, lo, ripple_scope)?;
+        let clip = plan
+            .replacements
+            .into_iter()
+            .next()
+            .map(|(_, clip)| Arc::new(clip))
+            .ok_or_else(|| CoreError::validation("ripple trim produced no clip"))?;
+        Ok((lo, clip, plan.delta))
     }
 
     /// Clamps `desired` to the nearest boundary that produces a valid local trim preview.

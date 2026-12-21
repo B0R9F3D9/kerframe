@@ -989,12 +989,14 @@ fn execute_commands(
         let mut fresh_groups = crate::command::FreshInsertGroups::default();
         fresh_groups.reserve_commands(commands);
         let insert_links = prepare_insert_links(base, commands, &mut fresh_groups);
+        let split_links = prepare_split_links(base, commands, &mut fresh_groups);
         for (index, command) in commands.iter().enumerate() {
             apply_command(
                 &mut working,
                 command,
                 retired,
                 insert_links.get(&index).cloned().flatten(),
+                split_links.get(&index),
                 &mut fresh_groups,
             )?;
         }
@@ -1006,6 +1008,10 @@ fn execute_commands(
                 | EditCommand::RemoveTrack { .. }
                 | EditCommand::OverwriteClip { .. }
                 | EditCommand::RippleDeleteGap { .. }
+                | EditCommand::RippleDelete { .. }
+                | EditCommand::RippleDeleteClips { .. }
+                | EditCommand::LinkClips { .. }
+                | EditCommand::UnlinkClips { .. }
         )
     }) {
         crate::model::normalize_link_groups(&mut working);
@@ -1061,6 +1067,101 @@ fn prepare_insert_links(
         }
     }
     result
+}
+
+fn prepare_split_links(
+    base: &Project,
+    commands: &[EditCommand],
+    fresh_groups: &mut crate::command::FreshInsertGroups,
+) -> BTreeMap<usize, LinkGroupId> {
+    let mut group_members: BTreeMap<LinkGroupId, BTreeSet<ClipId>> = BTreeMap::new();
+    for timeline in std::iter::once(&base.timeline).chain(base.compounds.values()) {
+        for track in &timeline.tracks {
+            for clip in &track.clips {
+                if let Some(group) = &clip.link_group {
+                    group_members
+                        .entry(group.clone())
+                        .or_default()
+                        .insert(clip.id.clone());
+                }
+            }
+        }
+    }
+    let mut splits_by_clip: BTreeMap<ClipId, Vec<(crate::time::TimeUs, usize)>> = BTreeMap::new();
+    for (index, command) in commands.iter().enumerate() {
+        if let EditCommand::SplitClip { clip_id, at_us } = command {
+            splits_by_clip
+                .entry(clip_id.clone())
+                .or_default()
+                .push((*at_us, index));
+        }
+    }
+    for splits in splits_by_clip.values_mut() {
+        splits.sort_unstable();
+    }
+    let mut overrides = BTreeMap::new();
+    for members in group_members.values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let Some(first) = members.iter().next() else {
+            continue;
+        };
+        let counts: Vec<usize> = members
+            .iter()
+            .map(|id| splits_by_clip.get(id).map_or(0, Vec::len))
+            .collect();
+        if counts.contains(&0) {
+            continue;
+        }
+        let equal_counts = counts.windows(2).all(|pair| pair[0] == pair[1]);
+        if equal_counts {
+            for ordinal in 0..counts[0] {
+                let cut_indices: Vec<usize> = members
+                    .iter()
+                    .filter_map(|id| splits_by_clip.get(id)?.get(ordinal).map(|&(_, i)| i))
+                    .collect();
+                if cut_indices.len() != members.len() {
+                    continue;
+                }
+                let fresh =
+                    fresh_groups.next_with_base(base, &format!("group_split_{first}_{ordinal}"));
+                for index in cut_indices {
+                    overrides.insert(index, fresh.clone());
+                }
+            }
+            continue;
+        }
+        let mut cut_times: BTreeSet<crate::time::TimeUs> = BTreeSet::new();
+        for id in members {
+            if let Some(splits) = splits_by_clip.get(id) {
+                for &(at_us, _) in splits {
+                    cut_times.insert(at_us);
+                }
+            }
+        }
+        for at_us in cut_times {
+            let all_split_at_cut = members.iter().all(|id| {
+                splits_by_clip
+                    .get(id)
+                    .is_some_and(|splits| splits.iter().any(|&(time, _)| time == at_us))
+            });
+            if !all_split_at_cut {
+                continue;
+            }
+            let fresh = fresh_groups.next_with_base(base, &format!("group_split_{first}_{at_us}"));
+            for id in members {
+                if let Some(splits) = splits_by_clip.get(id) {
+                    for &(time, index) in splits {
+                        if time == at_us {
+                            overrides.insert(index, fresh.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    overrides
 }
 
 fn collect_active_ids(project: &Project) -> ActiveIds {

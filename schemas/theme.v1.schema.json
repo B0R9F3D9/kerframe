@@ -71,6 +71,7 @@
         "viewport_bg": { "$ref": "#/$defs/color" },
         "playhead": { "$ref": "#/$defs/color" },
         "selection_ring": { "$ref": "#/$defs/color" },
+        "linked_ring": { "$ref": "#/$defs/color" },
         "snap_guide": { "$ref": "#/$defs/color" },
         "ruler_text": { "$ref": "#/$defs/color" },
         "ruler_tick": { "$ref": "#/$defs/color" },

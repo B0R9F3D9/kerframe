@@ -135,6 +135,7 @@ pub struct NleTokens {
     pub viewport_bg: HexColor,
     pub playhead: HexColor,
     pub selection_ring: HexColor,
+    pub linked_ring: HexColor,
     pub snap_guide: HexColor,
     pub ruler_text: HexColor,
     pub ruler_tick: HexColor,
@@ -230,6 +231,7 @@ struct RawNle {
     viewport_bg: Option<HexColor>,
     playhead: Option<HexColor>,
     selection_ring: Option<HexColor>,
+    linked_ring: Option<HexColor>,
     snap_guide: Option<HexColor>,
     ruler_text: Option<HexColor>,
     ruler_tick: Option<HexColor>,
@@ -317,10 +319,15 @@ impl RawTheme {
             .clip_text_bg
             .unwrap_or_else(|| mix(ui.bg_surface, ui.warning, 0.16));
         let meter_red = self.nle.meter_red.unwrap_or(ui.danger);
+        let selection_ring = self.nle.selection_ring.unwrap_or(ui.text_primary);
         let nle = NleTokens {
             viewport_bg: self.nle.viewport_bg.unwrap_or(ui.bg_base),
             playhead: self.nle.playhead.unwrap_or(ui.danger),
-            selection_ring: self.nle.selection_ring.unwrap_or(ui.text_primary),
+            selection_ring,
+            linked_ring: self
+                .nle
+                .linked_ring
+                .unwrap_or_else(|| with_alpha(selection_ring, 0x8C)),
             snap_guide: self.nle.snap_guide.unwrap_or(ui.warning),
             ruler_text: self.nle.ruler_text.unwrap_or(ui.text_muted),
             ruler_tick: self.nle.ruler_tick.unwrap_or(ui.border_subtle),
@@ -527,6 +534,7 @@ fn apply_override(tokens: &mut ThemeTokens, key: &str, value: &str) -> Result<()
         ("nle", "viewport_bg") => set_color(&mut tokens.nle.viewport_bg, value),
         ("nle", "playhead") => set_color(&mut tokens.nle.playhead, value),
         ("nle", "selection_ring") => set_color(&mut tokens.nle.selection_ring, value),
+        ("nle", "linked_ring") => set_color(&mut tokens.nle.linked_ring, value),
         ("nle", "snap_guide") => set_color(&mut tokens.nle.snap_guide, value),
         ("nle", "ruler_text") => set_color(&mut tokens.nle.ruler_text, value),
         ("nle", "ruler_tick") => set_color(&mut tokens.nle.ruler_tick, value),
@@ -595,6 +603,7 @@ pub fn fallback_shadcn_zinc() -> ThemeTokens {
             viewport_bg: color(5, 5, 5),
             playhead: color(239, 68, 68),
             selection_ring: color(250, 250, 250),
+            linked_ring: HexColor::new_rgba(250, 250, 250, 0x8C),
             snap_guide: color(234, 179, 8),
             ruler_text: color(113, 113, 122),
             ruler_tick: color(39, 39, 42),

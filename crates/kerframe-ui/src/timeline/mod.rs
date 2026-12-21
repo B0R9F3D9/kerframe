@@ -11,9 +11,7 @@ use std::time::Duration;
 use iced::mouse::ScrollDelta;
 use iced::widget::canvas;
 use iced::{Point, Rectangle, Size, Theme, Vector};
-use kerframe_core::{
-    AssetId, Clip, ClipId, Project, ProjectSnapshot, TimeRemap, TimeUs, TrackId, TrackKind,
-};
+use kerframe_core::{AssetId, ClipId, Project, ProjectSnapshot, TimeUs, TrackId, TrackKind};
 
 use crate::fonts;
 use crate::preview_control::{ActiveInteractiveEdit, InteractiveEditKind, PreviewController};
@@ -29,7 +27,8 @@ pub use crate::timeline_geometry::{
     TimelineGeometry, TimelineHit, TimelineView, TimelineViewport, TrackLayout, hit_test_timeline,
     nearest_frame_boundary_us, scrub_time_us, visible_clips,
 };
-use draw::{draw_move_overlay, timeline_label};
+use draw::{badge_background_width, clip_badge_text, draw_move_overlay, timeline_label};
+pub(crate) use draw::{ruler_step_us, wheel_parameters};
 pub use widget::{TimecodeProgram, TimecodeState, TimelineWidget};
 
 pub const DEFAULT_TIMELINE_SPAN_US: TimeUs = 10_000_000;
@@ -104,6 +103,10 @@ pub trait TimelineMessage: Sized {
         None
     }
 
+    fn split_clip_independent(clip_id: ClipId, at_us: TimeUs) -> Option<Self> {
+        Self::split_clip(clip_id, at_us)
+    }
+
     fn move_clip(
         _snapshot_id: u64,
         _clip_id: ClipId,
@@ -148,39 +151,6 @@ pub enum TimelineMode {
     RulerOnly,
     /// Vertically scrollable tracks: no ruler and no top ruler inset.
     TracksOnly,
-}
-
-pub(crate) fn wheel_parameters(delta: ScrollDelta) -> (f32, f64) {
-    match delta {
-        ScrollDelta::Lines { x, y } => {
-            let dx = if x.is_finite() {
-                x * WHEEL_LINE_SCROLL_PX
-            } else {
-                0.0
-            };
-            let zoom = if y.is_finite() {
-                WHEEL_LINE_ZOOM_BASE
-                    .powf(f64::from(y))
-                    .clamp(WHEEL_ZOOM_MIN_FACTOR, WHEEL_ZOOM_MAX_FACTOR)
-            } else {
-                1.0
-            };
-            (dx, zoom)
-        }
-        ScrollDelta::Pixels { x, y } => {
-            let x = if x.is_finite() { x } else { 0.0 };
-            let y = if y.is_finite() { y } else { 0.0 };
-            // Trackpads report small cross-axis deltas even for a straight swipe.
-            if x.abs() > y.abs() {
-                (x, 1.0)
-            } else {
-                let zoom = (f64::from(y) * WHEEL_PIXEL_ZOOM_SENSITIVITY)
-                    .exp()
-                    .clamp(WHEEL_ZOOM_MIN_FACTOR, WHEEL_ZOOM_MAX_FACTOR);
-                (0.0, zoom)
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -279,70 +249,6 @@ pub fn format_timecode_us(time_us: TimeUs) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
 }
 
-fn ruler_step_us(viewport: &TimelineViewport, scale: f32) -> TimeUs {
-    let min_spacing = 96.0 * scale.max(1.0);
-    let minimum = (viewport.span_us() as f64 * f64::from(min_spacing) / f64::from(viewport.width))
-        .ceil() as TimeUs;
-    const STEPS_MS: &[TimeUs] = &[
-        1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1_000, 2_000, 2_500, 5_000, 10_000, 15_000,
-        30_000, 60_000, 120_000, 300_000, 600_000, 900_000, 1_800_000,
-    ];
-    const HOUR: TimeUs = 3_600_000_000;
-    STEPS_MS
-        .iter()
-        .map(|ms| ms * 1_000)
-        .find(|&step| step >= minimum)
-        .unwrap_or_else(|| (minimum.saturating_add(HOUR - 1) / HOUR) * HOUR)
-}
-
-fn clip_badge_text(project: &Project, clip: &Clip, proxy_assets: &BTreeSet<AssetId>) -> String {
-    let mut badges: Vec<String> = Vec::new();
-    if !clip.effects.is_empty() || !clip.audio.effects.is_empty() {
-        badges.push("fx".to_owned());
-    }
-    if let Some(group) = &clip.link_group {
-        let participants = project
-            .timeline
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .filter(|other| other.link_group.as_ref() == Some(group))
-            .count();
-        if participants >= 2 {
-            badges.push("link".to_owned());
-        }
-    }
-    match &clip.time_remap {
-        TimeRemap::Constant { speed, reverse } if *speed != 1.0 || *reverse => {
-            badges.push(format!("speed {speed:.1}x"));
-        }
-        TimeRemap::SpeedCurve { .. } => badges.push("speed".to_owned()),
-        TimeRemap::FreezeFrame { .. } => badges.push("freeze".to_owned()),
-        _ => {}
-    }
-    if let Some(id) = clip.asset_id() {
-        if proxy_assets.contains(id) {
-            badges.push("proxy".to_owned());
-        }
-        if project
-            .assets
-            .get(id)
-            .is_some_and(|asset| asset.status == kerframe_core::AssetStatus::MissingMedia)
-        {
-            badges.push("offline".to_owned());
-        }
-    }
-    if !clip.enabled {
-        badges.push("off".to_owned());
-    }
-    badges.join(" ")
-}
-
-fn badge_background_width(label: &str, rect_width: f32, scale: f32) -> f32 {
-    (label.chars().count() as f32 * 6.2 * scale + 4.0 * scale)
-        .min((rect_width - 4.0 * scale).max(0.0))
-}
-
 pub struct TimelineProgram<'a> {
     snapshot: Arc<ProjectSnapshot>,
     tokens: ThemeTokens,
@@ -352,6 +258,7 @@ pub struct TimelineProgram<'a> {
     tool: TimelineTool,
     locked_tracks: BTreeSet<TrackId>,
     proxy_assets: BTreeSet<AssetId>,
+    link_selection: bool,
     emit_bounds: bool,
     mode: TimelineMode,
     playhead: Arc<dyn Fn() -> TimeUs + Send + Sync>,
@@ -391,6 +298,7 @@ impl<'a> TimelineProgram<'a> {
             markers: Vec::new(),
             tool: TimelineTool::Move,
             proxy_assets: BTreeSet::new(),
+            link_selection: true,
             emit_bounds: true,
             mode: TimelineMode::Full,
             playhead,
@@ -457,6 +365,12 @@ impl<'a> TimelineProgram<'a> {
     #[must_use]
     pub fn with_proxy_assets(mut self, proxy_assets: &BTreeSet<AssetId>) -> Self {
         self.proxy_assets.clone_from(proxy_assets);
+        self
+    }
+
+    #[must_use]
+    pub fn with_link_selection(mut self, link_selection: bool) -> Self {
+        self.link_selection = link_selection;
         self
     }
     #[must_use]
@@ -710,6 +624,12 @@ impl<'a> TimelineProgram<'a> {
         frame.fill_rectangle(Point::ORIGIN, size, background);
 
         let project = self.snapshot.project();
+        let selected_link_groups: BTreeSet<_> = self
+            .selected
+            .iter()
+            .filter_map(|id| project.find_clip(id))
+            .filter_map(|(_, _, clip)| clip.link_group.clone())
+            .collect();
         let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
         let scale = geometry.scale;
         let ruler_height = geometry.ruler_height;
@@ -820,6 +740,12 @@ impl<'a> TimelineProgram<'a> {
                 }
                 let border_color = if self.selected.contains(&clip.id) {
                     tokens.nle.selection_ring.to_iced()
+                } else if clip
+                    .link_group
+                    .as_ref()
+                    .is_some_and(|group| selected_link_groups.contains(group))
+                {
+                    tokens.nle.linked_ring.to_iced()
                 } else if track.locked {
                     tokens.ui.text_muted.to_iced()
                 } else {
@@ -972,10 +898,15 @@ impl<'a> TimelineProgram<'a> {
                 Point::new(bounds.x + rel_x, bounds.y + rel_y),
             );
         }
-        if let Some((clip_id, at_us)) = hit.split_target(self.snapshot.project().canvas.fps)
-            && let Some(message) = Message::split_clip(clip_id.clone(), at_us)
-        {
-            return canvas::Action::publish(message).and_capture();
+        if let Some((clip_id, at_us)) = hit.split_target(self.snapshot.project().canvas.fps) {
+            let message = if state.ctrl || !self.link_selection {
+                Message::split_clip_independent(clip_id.clone(), at_us)
+            } else {
+                Message::split_clip(clip_id.clone(), at_us)
+            };
+            if let Some(message) = message {
+                return canvas::Action::publish(message).and_capture();
+            }
         }
         canvas::Action::capture()
     }
@@ -1036,11 +967,40 @@ impl<'a> TimelineProgram<'a> {
                         self.snapshot.revision(),
                     )
                 });
+                let independent = state.ctrl && !state.shift;
+                let mut group_ids = BTreeSet::new();
+                if !state.alt
+                    && !independent
+                    && self.selected.contains(&clip.id)
+                    && self.selected.len() > 1
+                {
+                    group_ids.extend(self.selected.iter().cloned());
+                } else {
+                    group_ids.insert(clip.id.clone());
+                }
+                if self.link_selection
+                    && !state.alt
+                    && !independent
+                    && let Some(group) = &clip.link_group
+                {
+                    for other_track in &project.timeline.tracks {
+                        if other_track.locked || self.locked_tracks.contains(&other_track.id) {
+                            continue;
+                        }
+                        for other in &other_track.clips {
+                            if other.link_group.as_ref() == Some(group) {
+                                group_ids.insert(other.id.clone());
+                            }
+                        }
+                    }
+                }
                 state.clip_drag = Some(ClipDrag {
                     base_revision: self.snapshot.revision(),
                     base_identity: self.snapshot.identity(),
                     edit,
                     duplicate: state.alt,
+                    independent,
+                    group_ids,
                     clip_id: clip.id.clone(),
                     source_track_id: track.id.clone(),
                     source_track_index: track_index,
@@ -1114,9 +1074,10 @@ impl<'a> TimelineProgram<'a> {
             && let (Some(controller), Some(token), Some(drag)) =
                 (&self.preview_controller, edit, state.clip_drag.as_ref())
         {
-            let preview = drag.candidate.as_ref().and_then(|candidate| {
-                move_drag::preview_override_for(drag, candidate, project, &self.selected)
-            });
+            let preview = drag
+                .candidate
+                .as_ref()
+                .and_then(|candidate| move_drag::preview_override_for(drag, candidate, project));
             controller.move_preview(token, preview);
         }
     }
@@ -1200,7 +1161,12 @@ impl<'a> TimelineProgram<'a> {
             )
         {
             self.cancel_move_drag(&drag, true);
-            return Message::select(Some(drag.clip_id)).map_or_else(canvas::Action::capture, |m| {
+            let message = if drag.independent {
+                Message::select_toggle(drag.clip_id)
+            } else {
+                Message::select(Some(drag.clip_id))
+            };
+            return message.map_or_else(canvas::Action::capture, |m| {
                 canvas::Action::publish(m).and_capture()
             });
         }
@@ -1283,7 +1249,7 @@ impl<'a> TimelineProgram<'a> {
                     canvas::Action::publish(m).and_capture()
                 });
         }
-        if self.selected.contains(&drag.clip_id) && self.selected.len() > 1 {
+        if !drag.independent && drag.group_ids.len() > 1 {
             let project = self.snapshot.project();
             let Some(target_index) = candidate.target_track_index else {
                 self.cancel_move_drag(&drag, true);
@@ -1292,17 +1258,17 @@ impl<'a> TimelineProgram<'a> {
             let offset = target_index as i64 - drag.source_track_index as i64;
             let delta = candidate.timeline_start - drag.source_start;
             let overwrite = candidate.validity == move_drag::ClipMoveValidity::Overwrite;
-            let mut commands = Vec::with_capacity(self.selected.len() * 2);
+            let mut commands = Vec::with_capacity(drag.group_ids.len() * 2);
             if overwrite {
                 commands.extend(
-                    self.selected
+                    drag.group_ids
                         .iter()
                         .cloned()
                         .map(|clip_id| kerframe_core::EditCommand::RemoveClip { clip_id }),
                 );
             }
             let mut valid = true;
-            for id in &self.selected {
+            for id in &drag.group_ids {
                 let Some((source_track, _, clip)) = project.find_clip(id) else {
                     valid = false;
                     break;
@@ -1507,7 +1473,16 @@ impl<'a> TimelineProgram<'a> {
                 let rel_y = position.y - bounds.y;
                 let viewport = self.viewport_for_bounds(bounds);
                 let p = Point::new(rel_x, rel_y);
-                if !state.alt && (state.ctrl || state.shift) && self.tool != TimelineTool::Razor {
+                let ctrl_trim = state.ctrl
+                    && !state.shift
+                    && self
+                        .handle_at(bounds, p)
+                        .is_some_and(|h| matches!(h, handles::Handle::Trim(..)));
+                if !state.alt
+                    && (state.ctrl || state.shift)
+                    && self.tool != TimelineTool::Razor
+                    && !ctrl_trim
+                {
                     let project = self.snapshot.project();
                     let hit = hit_test_timeline(
                         project,
@@ -1519,17 +1494,20 @@ impl<'a> TimelineProgram<'a> {
                         &BTreeSet::new(),
                     );
                     if let TimelineHit::Clip { clip, .. } = hit {
-                        let message = if state.ctrl {
-                            Message::select_toggle(clip.id.clone())
+                        if state.ctrl && !state.shift {
+                            if !self.selected.contains(&clip.id) {
+                                return Message::select_toggle(clip.id.clone()).map_or_else(
+                                    || Some(canvas::Action::capture()),
+                                    |m| Some(canvas::Action::publish(m).and_capture()),
+                                );
+                            }
                         } else {
-                            Message::select_range(clip.id.clone())
-                        };
-                        return message.map_or_else(
-                            || Some(canvas::Action::capture()),
-                            |m| Some(canvas::Action::publish(m).and_capture()),
-                        );
-                    }
-                    if matches!(hit, TimelineHit::Empty) {
+                            return Message::select_range(clip.id.clone()).map_or_else(
+                                || Some(canvas::Action::capture()),
+                                |m| Some(canvas::Action::publish(m).and_capture()),
+                            );
+                        }
+                    } else if matches!(hit, TimelineHit::Empty) {
                         state.marquee = Some(marquee::MarqueeDrag {
                             origin: p,
                             current: p,
@@ -1539,8 +1517,10 @@ impl<'a> TimelineProgram<'a> {
                     }
                 }
                 if let Some(h) = self.handle_at(bounds, p)
-                    && let Some(d) = self.begin_handle(h, p)
+                    && let Some(mut d) = self.begin_handle(h, p)
                 {
+                    d.ripple = state.alt && matches!(d.handle, handles::Handle::Trim(..));
+                    d.independent = state.ctrl && !state.shift;
                     state.handle = Some(d);
                     return Some(canvas::Action::capture());
                 }
@@ -1589,8 +1569,22 @@ impl<'a> TimelineProgram<'a> {
                             self.handle_motion(&mut d, p, bounds);
                         }
                         controller.finish_move_edit(d.token, true);
-                        if let Some(cmd) = d.command
-                            && let Some(m) = Message::edit(d.token.identity, d.token.revision, cmd)
+                        let mut commands = Vec::new();
+                        if let Some(cmd) = d.command {
+                            commands.push(cmd);
+                        }
+                        commands.extend(d.extra_commands);
+                        if commands.len() == 1 {
+                            if let Some(m) = Message::edit(
+                                d.token.identity,
+                                d.token.revision,
+                                commands.remove(0),
+                            ) {
+                                return Some(canvas::Action::publish(m).and_capture());
+                            }
+                        } else if commands.len() > 1
+                            && let Some(m) =
+                                Message::move_clips(d.token.identity, d.token.revision, commands)
                         {
                             return Some(canvas::Action::publish(m).and_capture());
                         }

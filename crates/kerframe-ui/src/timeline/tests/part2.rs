@@ -1001,6 +1001,8 @@ fn move_overlay_draws_overwrite_hatch_and_new_track_ghost() -> Result<(), Box<dy
         base_identity: 1,
         edit: None,
         duplicate: false,
+        independent: false,
+        group_ids: BTreeSet::new(),
         clip_id: clip.id.clone(),
         source_track_id: TrackId::from("t1"),
         source_track_index: 0,
