@@ -604,6 +604,28 @@ impl App {
         .into()
     }
 
+    pub(super) fn icon_tooltip<'a>(
+        &'a self,
+        content: impl Into<Element<'a, Message>>,
+        label: impl Into<String>,
+    ) -> Element<'a, Message> {
+        let scale = self.tokens.ui_scale;
+        let tokens = self.tokens.clone();
+        let label = label.into();
+        let tip = container(
+            text(label)
+                .size(style::FONT_HUD * scale)
+                .font(fonts::GEIST_MONO)
+                .color(tokens.ui.text_primary.to_iced()),
+        )
+        .padding([3.0 * scale, 6.0 * scale])
+        .style(move |_| style::tooltip_box(&tokens));
+        iced::widget::tooltip(content, tip, iced::widget::tooltip::Position::Bottom)
+            .delay(Duration::from_millis(400))
+            .gap(4.0 * scale)
+            .into()
+    }
+
     pub(super) fn headers_width(&self) -> f32 {
         HEADERS_WIDTH * self.tokens.ui_scale
     }

@@ -165,7 +165,7 @@ pub(super) fn measure_text(content: &str, size: f32, font: iced::Font) -> f32 {
     paragraph.min_bounds().width
 }
 
-fn elide_text(content: &str, size: f32, font: iced::Font, max_width: f32) -> String {
+pub(super) fn elide_text(content: &str, size: f32, font: iced::Font, max_width: f32) -> String {
     if max_width <= 0.0 {
         return String::new();
     }

@@ -5,12 +5,20 @@
 //! Explorer scrolling never evicts the timeline filmstrip atlas.
 
 use super::*;
+#[path = "cards_preview.rs"]
+mod preview;
 use crate::gpu_primitives::{
     ATLAS_SIZE, ATLAS_TILE_HEIGHT, ATLAS_TILE_WIDTH, BrowserFilmstripPrimitive, FilmstripAtlas,
     FilmstripInstance, FilmstripTileUpdate, ThumbnailAtlas, TileKey,
 };
 use kerframe_core::{Asset, AssetId, AssetStatus, TimeUs};
 use kerframe_media::{ThumbnailBatchRequest, ThumbnailCache, ThumbnailTile};
+#[cfg(test)]
+pub(crate) use preview::test_picture;
+pub(crate) use preview::{
+    PREVIEW_FAST_MAX_HEIGHT, PREVIEW_FAST_MAX_WIDTH, Picture, PreviewKey, PreviewRequest,
+    TOOLTIP_PREVIEW_MAX_HEIGHT, TOOLTIP_PREVIEW_MAX_WIDTH,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -49,7 +57,7 @@ impl CardRef {
         }
     }
 
-    fn visual(&self) -> bool {
+    pub(crate) fn visual(&self) -> bool {
         match self {
             Self::File { visual, .. } | Self::Media { visual, .. } => *visual,
         }
@@ -230,7 +238,21 @@ impl CardsState {
     }
 }
 
+#[derive(Default, Clone)]
+pub(crate) struct Details {
+    requested_probe: bool,
+    used: u64,
+    kind: Option<AssetKind>,
+    pub stats: Option<(u64, i64)>,
+    pub metadata: Option<Arc<kerframe_core::AssetMetadata>>,
+}
 struct BrowserCardsInner {
+    pictures: Mutex<preview::Pictures>,
+    details: Mutex<BTreeMap<PathBuf, Details>>,
+    cancel_details: arc_swap::ArcSwap<AtomicBool>,
+
+    decode_gate: Mutex<()>,
+    clock: AtomicU64,
     state: Mutex<CardsState>,
     events: Mutex<VecDeque<CardEvent>>,
     notify: Arc<tokio::sync::Notify>,
@@ -271,7 +293,7 @@ fn resolve_keyframe(keyframes: Option<&[TimeUs]>, target: TimeUs) -> TimeUs {
     }
 }
 
-fn zone_target(duration: TimeUs, zone: u8) -> TimeUs {
+pub(super) fn zone_target(duration: TimeUs, zone: u8) -> TimeUs {
     if zone == 0 || duration <= 0 {
         0
     } else {
@@ -304,7 +326,129 @@ fn cancel_job(job: Job) {
     }
 }
 
+impl BrowserCardsInner {
+    fn save_details(&self, path: &Path, change: impl FnOnce(&mut Details)) {
+        let mut cache = self.details.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= 4096
+            && !cache.contains_key(path)
+            && let Some(key) = cache
+                .iter()
+                .min_by_key(|(_, d)| d.used)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&key);
+        }
+        let d = cache.entry(path.into()).or_default();
+        d.used = self.clock.fetch_add(1, Ordering::Relaxed);
+        change(d);
+    }
+    fn summary(
+        &self,
+        path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(AssetKind, Arc<kerframe_core::AssetMetadata>), String> {
+        if let Some(d) = self
+            .details
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            && let (Some(kind), Some(m)) = (d.kind, &d.metadata)
+        {
+            return Ok((kind, Arc::clone(m)));
+        }
+        let result = kerframe_media::probe_summary_by_path_cancellable(path, cancel)
+            .map_err(|e| e.to_string())?;
+        let meta = Arc::new(result.metadata);
+        self.save_details(path, |d| {
+            d.kind = Some(result.kind);
+            d.metadata = Some(Arc::clone(&meta));
+            d.requested_probe = true;
+        });
+        Ok((result.kind, meta))
+    }
+}
+struct DetailJob {
+    cancel: Arc<AtomicBool>,
+    owner: std::sync::Weak<BrowserCardsInner>,
+    path: PathBuf,
+    probe: bool,
+}
+#[derive(Default)]
+struct DetailQueue {
+    jobs: Mutex<Vec<DetailJob>>,
+    ready: Condvar,
+}
+impl DetailQueue {
+    fn get() -> &'static Self {
+        static QUEUE: std::sync::OnceLock<Arc<DetailQueue>> = std::sync::OnceLock::new();
+        QUEUE.get_or_init(|| {
+            let queue = Arc::new(Self::default());
+            let worker = Arc::clone(&queue);
+            let _ = std::thread::Builder::new()
+                .name("browser-details".into())
+                .spawn(move || worker.run());
+            queue
+        })
+    }
+    fn push(&self, job: DetailJob) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.retain(|v| !v.owner.ptr_eq(&job.owner) || v.path != job.path);
+        if jobs.len() >= 128 {
+            jobs.remove(0);
+        }
+        jobs.push(job);
+        self.ready.notify_one();
+    }
+    fn run(&self) {
+        let mut dirty = Vec::<Arc<BrowserCardsInner>>::new();
+        let mut last = Instant::now();
+        loop {
+            let job = {
+                let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+                if jobs.is_empty() || last.elapsed() >= Duration::from_millis(20) {
+                    for inner in dirty.drain(..) {
+                        inner.cards_version.fetch_add(1, Ordering::AcqRel);
+                        inner.wake();
+                    }
+                    last = Instant::now();
+                }
+                while jobs.is_empty() {
+                    jobs = self
+                        .ready
+                        .wait(jobs)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                jobs.pop()
+            };
+            let Some(job) = job else { continue };
+            let Some(inner) = job.owner.upgrade() else {
+                continue;
+            };
+            if job.cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            let stats = std::fs::metadata(&job.path)
+                .ok()
+                .map(|m| directory::file_stats(&m));
+            if job.probe {
+                let _ = inner.summary(&job.path, &job.cancel);
+            }
+            if job.cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            inner.save_details(&job.path, |d| {
+                d.stats = stats;
+                d.requested_probe |= job.probe;
+            });
+            if !dirty.iter().any(|v| Arc::ptr_eq(v, &inner)) {
+                dirty.push(inner);
+            }
+        }
+    }
+}
+
 struct WorkerPool {
+    preview: Arc<(Mutex<Option<Job>>, Condvar)>,
     visible: Arc<(Mutex<Vec<Job>>, Condvar)>,
     hover: Arc<(Mutex<Option<Job>>, Condvar)>,
 }
@@ -314,6 +458,7 @@ impl WorkerPool {
         static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
             let visible = Arc::new((Mutex::new(Vec::<Job>::new()), Condvar::new()));
+            let preview = Arc::new((Mutex::new(None::<Job>), Condvar::new()));
             let hover = Arc::new((Mutex::new(None::<Job>), Condvar::new()));
             {
                 let queue = Arc::clone(&visible);
@@ -335,10 +480,12 @@ impl WorkerPool {
                         }
                     });
             }
-            {
-                let queue = Arc::clone(&hover);
+            for (name, queue) in [
+                ("browser-hover", Arc::clone(&hover)),
+                ("browser-preview", Arc::clone(&preview)),
+            ] {
                 let _ = std::thread::Builder::new()
-                    .name("browser-hover".to_owned())
+                    .name(name.to_owned())
                     .spawn(move || {
                         loop {
                             let job = {
@@ -355,7 +502,11 @@ impl WorkerPool {
                         }
                     });
             }
-            Self { visible, hover }
+            Self {
+                visible,
+                hover,
+                preview,
+            }
         })
     }
 
@@ -404,6 +555,12 @@ impl BrowserCardsService {
     pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(BrowserCardsInner {
+                cancel_details: arc_swap::ArcSwap::from_pointee(AtomicBool::new(false)),
+
+                pictures: Mutex::default(),
+                decode_gate: Mutex::new(()),
+                clock: AtomicU64::new(0),
+                details: Mutex::default(),
                 state: Mutex::new(CardsState::new()),
                 events: Mutex::new(VecDeque::new()),
                 notify: Arc::new(tokio::sync::Notify::new()),
@@ -415,7 +572,42 @@ impl BrowserCardsService {
             }),
         }
     }
-
+    pub(crate) fn details(&self, path: &Path) -> Option<Details> {
+        let mut cache = self
+            .inner
+            .details
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let d = cache.get_mut(path)?;
+        d.used = self.inner.clock.fetch_add(1, Ordering::Relaxed);
+        Some(d.clone())
+    }
+    pub(crate) fn begin_visible(&self) {
+        self.inner
+            .cancel_details
+            .swap(Arc::new(AtomicBool::new(false)))
+            .store(true, Ordering::Release);
+    }
+    pub(crate) fn inspect(&self, path: PathBuf, probe: bool) {
+        if self
+            .details(&path)
+            .is_some_and(|v| v.stats.is_some() && (!probe || v.requested_probe))
+        {
+            return;
+        }
+        DetailQueue::get().push(DetailJob {
+            cancel: self.inner.cancel_details.load_full(),
+            owner: Arc::downgrade(&self.inner),
+            path,
+            probe,
+        });
+    }
+    pub(crate) fn wake_view(&self) {
+        self.inner.wake();
+    }
+    pub(crate) fn wake_workers(&self) {
+        self.inner.notify_workers();
+    }
     pub(crate) fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.inner.notify)
     }
@@ -557,6 +749,16 @@ impl BrowserCardsService {
     }
 
     pub(crate) fn invalidate_paths(&self, paths: &[PathBuf]) {
+        self.inner
+            .pictures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invalidate(paths);
+        if let Ok(mut cache) = self.inner.details.lock() {
+            for path in paths {
+                cache.remove(path);
+            }
+        }
         if paths.is_empty() {
             return;
         }
@@ -675,6 +877,14 @@ impl BrowserCardsService {
         had_events
     }
 
+    pub(crate) fn has_tile(&self, card: &CardRef, zone: u8) -> bool {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::cached_tile_for(&mut state, card, zone).is_some()
+    }
     fn cached_tile_for(
         state: &mut CardsState,
         card: &CardRef,
@@ -765,18 +975,6 @@ impl BrowserCardsService {
 }
 
 fn decode_request(inner: &BrowserCardsInner, request: &Request) -> Result<Decoded, String> {
-    while inner.is_foreground_busy() && !request.cancel.load(Ordering::Acquire) {
-        let guard = inner
-            .worker_wait
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let _ = inner
-            .worker_wait
-            .1
-            .wait_timeout(guard, Duration::from_millis(25))
-            .unwrap_or_else(PoisonError::into_inner);
-    }
     if request.cancel.load(Ordering::Acquire) {
         return Err("cancelled".to_owned());
     }
@@ -788,18 +986,17 @@ fn decode_request(inner: &BrowserCardsInner, request: &Request) -> Result<Decode
             .cloned()
             .ok_or_else(|| "asset not found".to_owned())?,
         CardRef::File { path, .. } => {
-            let summary = kerframe_media::probe_summary_by_path_cancellable(path, &request.cancel)
-                .map_err(|error| error.to_string())?;
-            if !summary.kind.is_visual() {
+            let (kind, metadata) = inner.summary(path, &request.cancel)?;
+            if !kind.is_visual() {
                 return Err("not a visual media file".to_owned());
             }
             Asset {
                 id: AssetId::new("browser"),
-                kind: summary.kind,
+                kind,
                 relative_path: String::new(),
                 fallback_absolute_path: path.to_string_lossy().into_owned(),
                 status: AssetStatus::Online,
-                metadata: summary.metadata,
+                metadata: (*metadata).clone(),
             }
         }
     };
@@ -812,7 +1009,7 @@ fn decode_request(inner: &BrowserCardsInner, request: &Request) -> Result<Decode
     } else {
         zone_target(duration, request.zone)
     };
-    let batch = kerframe_media::thumbnails::load_or_decode_batch(
+    let batch = kerframe_media::thumbnails::load_or_decode_batch_paced(
         &ThumbnailBatchRequest {
             asset,
             project_dir: request.project_dir.clone(),
@@ -821,6 +1018,25 @@ fn decode_request(inner: &BrowserCardsInner, request: &Request) -> Result<Decode
             cache: ThumbnailCache::user(),
         },
         &request.cancel,
+        || {
+            if !inner.is_foreground_busy() {
+                return None;
+            }
+            let permit = inner
+                .decode_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let lock = inner
+                .worker_wait
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _wait = inner
+                .worker_wait
+                .1
+                .wait_timeout(lock, Duration::from_millis(4));
+            Some(permit)
+        },
     )
     .map_err(|error| error.to_string())?;
     if request.cancel.load(Ordering::Acquire) {
@@ -848,6 +1064,20 @@ fn decode_request(inner: &BrowserCardsInner, request: &Request) -> Result<Decode
 
 #[cfg(test)]
 impl BrowserCardsService {
+    pub(crate) fn seed_test_details(
+        &self,
+        path: PathBuf,
+        metadata: kerframe_core::AssetMetadata,
+        stats: Option<(u64, i64)>,
+    ) {
+        self.inner.save_details(&path, |details| {
+            details.kind = Some(AssetKind::Video);
+            details.metadata = Some(Arc::new(metadata));
+            details.stats = stats;
+            details.requested_probe = true;
+        });
+    }
+
     pub(crate) fn seed_test_cover(&self, card: &CardRef) {
         let source = card.source();
         let mut state = self

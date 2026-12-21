@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+time.workspace = true
 kerframe-core.workspace = true
 kerframe-media.workspace = true
 kerframe-render.workspace = true

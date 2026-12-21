@@ -116,6 +116,7 @@ impl App {
                 self.gap_menu = None;
                 self.panel_menu = None;
                 self.media_menu = None;
+                self.browser.options = false;
                 self.close_top_menu();
                 self.project_settings = None;
                 self.bin_rename = None;

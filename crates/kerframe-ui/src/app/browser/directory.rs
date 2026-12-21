@@ -71,6 +71,8 @@ impl EntryKind {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FileHot {
+    size_bytes: u64,
+    mtime_s: i64,
     name_off: u32,
     name_len: u32,
     frames: u32,
@@ -80,7 +82,7 @@ struct FileHot {
 
 /// Immutable directory listing stored in Structure-of-Arrays form: all names live in one
 /// contiguous arena and only compact fixed-size metadata entries are sorted/reordered.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct DirSnapshot {
     pub dir: PathBuf,
     root_view: bool,
@@ -88,7 +90,26 @@ pub struct DirSnapshot {
     hot: Vec<FileHot>,
 }
 
+pub(super) fn file_stats(m: &std::fs::Metadata) -> (u64, i64) {
+    (
+        m.len(),
+        m.modified()
+            .ok()
+            .and_then(|v| v.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |t| t.as_secs() as i64),
+    )
+}
 impl DirSnapshot {
+    pub(super) fn with_stats(&self) -> Self {
+        let mut result = self.clone();
+        for (i, h) in result.hot.iter_mut().enumerate() {
+            if let Ok(m) = std::fs::metadata(self.path(i)) {
+                (h.size_bytes, h.mtime_s) = file_stats(&m);
+            }
+        }
+        result
+    }
+
     pub(super) fn empty() -> Arc<Self> {
         Arc::new(Self {
             dir: PathBuf::new(),
@@ -108,6 +129,11 @@ impl DirSnapshot {
         self.names.get(start..end).unwrap_or("").as_bytes()
     }
 
+    pub(super) fn stats(&self, i: usize) -> (u64, i64) {
+        self.hot
+            .get(i)
+            .map_or((0, 0), |h| (h.size_bytes, h.mtime_s))
+    }
     pub(super) fn name(&self, index: usize) -> &str {
         let Some(hot) = self.hot.get(index).copied() else {
             return "";
@@ -536,6 +562,8 @@ fn roots_snapshot(generation: &AtomicU64, n: u64) -> Arc<DirSnapshot> {
             continue;
         };
         hot.push(FileHot {
+            size_bytes: 0,
+            mtime_s: 0,
             name_off: offset,
             name_len: len,
             frames: 1,
@@ -643,6 +671,8 @@ fn list_with_scratch(
         };
         scratch.seq.push(parsed);
         hot.push(FileHot {
+            size_bytes: 0,
+            mtime_s: 0,
             name_off,
             name_len,
             frames: 1,

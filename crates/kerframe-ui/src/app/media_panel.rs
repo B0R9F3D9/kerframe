@@ -1,9 +1,10 @@
 //! Media Pool bins UI, virtualized asset list, cached usage counts and batch Relink.
 
-use std::collections::BTreeSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use iced::widget::{column, container, row, stack, text, text_input};
+use iced::widget::{button, column, container, row, stack, text, text_input};
 use iced::{Alignment, Element, Fill, Length, Point, Rectangle, Task};
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, EditCommand, EditSource, MediaBinId, Project,
@@ -11,31 +12,47 @@ use kerframe_core::{
 };
 use kerframe_media::probe_file;
 
-use super::browser::CardRef;
 use super::browser::list::{CardListModel, CardListWidget, DragPayload, DropTarget};
+use super::browser::{CardRef, ViewMode};
 use super::menu::right_click_area;
 use super::{App, MediaMenuTarget, Message, RelinkTarget, style};
 use crate::fonts;
 use crate::theme::ThemeTokens;
+
+pub(super) const MEDIA_TABLE_COLUMNS: [(f32, &str); 5] = [
+    (0.34, "Name"),
+    (0.19, "Size"),
+    (0.15, "Type"),
+    (0.18, "Duration"),
+    (0.14, "Used"),
+];
 
 #[derive(Default)]
 pub(super) struct MediaListCache {
     identity: u64,
     revision: u64,
     search: String,
-    grid: bool,
+    view: ViewMode,
+    sort: usize,
+    reverse: bool,
+    columns: usize,
     selected_bin: Option<MediaBinId>,
+    dir: Option<PathBuf>,
+    stats_revision: u64,
     rows: std::sync::Arc<MediaRows>,
 }
 
 pub(super) struct MediaRows {
     pub epoch: u64,
     pub content_revision: u64,
-    pub grid: bool,
+    pub view: ViewMode,
+    pub columns: usize,
+    pub stats: BTreeMap<AssetId, (u64, i64)>,
+
     pub rows: Vec<MediaRow>,
     pub tops: Vec<f32>,
-    pub total_height_logical: f32,
-    pub usage: std::collections::BTreeMap<AssetId, u32>,
+    pub before: Vec<usize>,
+    pub usage: BTreeMap<AssetId, u32>,
 }
 
 pub(super) struct MediaRow {
@@ -61,22 +78,35 @@ impl Default for MediaRows {
         Self {
             epoch: 0,
             content_revision: u64::MAX,
-            grid: false,
+            view: ViewMode::List,
+            columns: 2,
+            stats: BTreeMap::new(),
             rows: Vec::new(),
             tops: Vec::new(),
-            total_height_logical: 0.0,
-            usage: std::collections::BTreeMap::new(),
+            before: Vec::new(),
+            usage: BTreeMap::new(),
         }
     }
 }
 
-fn hash_epoch(identity: u64, search: &str, grid: bool, bin: Option<&MediaBinId>) -> u64 {
+fn hash_epoch(
+    identity: u64,
+    search: &str,
+    view: ViewMode,
+    sort: usize,
+    reverse: bool,
+    bin: Option<&MediaBinId>,
+) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ identity;
     for byte in search.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    hash ^= u64::from(grid);
+    hash ^= u64::from(view as u8);
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    hash ^= sort as u64;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    hash ^= u64::from(reverse);
     hash = hash.wrapping_mul(0x0100_0000_01b3);
     if let Some(bin) = bin {
         for byte in bin.as_str().as_bytes() {
@@ -92,31 +122,62 @@ impl MediaListCache {
         &mut self,
         snapshot: &std::sync::Arc<kerframe_core::ProjectSnapshot>,
         search: &str,
-        grid: bool,
+        view: ViewMode,
+        columns: usize,
+        sort: usize,
+        reverse: bool,
         selected_bin: Option<&MediaBinId>,
+        dir: Option<&Path>,
+        cards: &super::browser::BrowserCardsService,
+        media_stats: &BTreeMap<AssetId, (u64, i64)>,
+        stats_revision: u64,
     ) -> std::sync::Arc<MediaRows> {
         let project = snapshot.project();
         if self.identity == snapshot.identity()
             && self.revision == snapshot.revision()
             && self.search == search
-            && self.grid == grid
+            && self.view == view
+            && self.columns == columns
+            && self.sort == sort
+            && self.reverse == reverse
             && self.selected_bin.as_ref() == selected_bin
+            && self.dir.as_deref() == dir
+            && self.stats_revision == stats_revision
         {
             return std::sync::Arc::clone(&self.rows);
+        }
+        let mut stats = media_stats.clone();
+        for asset in project.assets.values() {
+            if stats.contains_key(&asset.id) {
+                continue;
+            }
+            let path = super::browser::list::asset_path(asset, dir);
+            if let Some(value) = cards.details(&path).and_then(|details| details.stats) {
+                stats.insert(asset.id.clone(), value);
+            }
         }
         let rows = std::sync::Arc::new(build_media_rows(
             project,
             snapshot.identity(),
             snapshot.revision(),
             search,
-            grid,
+            view,
+            columns,
+            sort,
+            reverse,
             selected_bin,
+            stats,
         ));
         self.identity = snapshot.identity();
         self.revision = snapshot.revision();
         self.search = search.to_owned();
-        self.grid = grid;
+        self.view = view;
+        self.columns = columns;
+        self.sort = sort;
+        self.reverse = reverse;
         self.selected_bin = selected_bin.cloned();
+        self.dir = dir.map(Path::to_path_buf);
+        self.stats_revision = stats_revision;
         self.rows = rows;
         std::sync::Arc::clone(&self.rows)
     }
@@ -156,38 +217,150 @@ fn asset_display_name(asset: &Asset) -> String {
         .unwrap_or_else(|| asset.id.to_string())
 }
 
+fn asset_kind_label(kind: AssetKind) -> &'static str {
+    match kind {
+        AssetKind::Video => "Video",
+        AssetKind::Audio => "Audio",
+        AssetKind::Image => "Image",
+        AssetKind::ImageSequence => "Image Seq",
+        AssetKind::Lut => "LUT",
+    }
+}
+
+pub(super) fn collect_media_stats(
+    project: &Project,
+    dir: Option<&Path>,
+) -> BTreeMap<AssetId, (u64, i64)> {
+    project
+        .assets
+        .values()
+        .filter_map(|asset| {
+            let path = super::browser::list::asset_path(asset, dir);
+            let metadata = std::fs::metadata(path).ok()?;
+            let mtime = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_secs() as i64);
+            Some((asset.id.clone(), (metadata.len(), mtime)))
+        })
+        .collect()
+}
+
+impl App {
+    pub(super) fn media_stats_task(&mut self) -> Task<Message> {
+        self.browser.media_stats_generation =
+            self.browser.media_stats_generation.wrapping_add(1).max(1);
+        let generation = self.browser.media_stats_generation;
+        let snapshot = std::sync::Arc::clone(&self.snapshot);
+        let dir = self.project_dir.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    collect_media_stats(snapshot.project(), dir.as_deref())
+                })
+                .await
+                .ok()
+            },
+            move |stats| {
+                Message::Browser(super::browser::Event::MediaStats(
+                    generation,
+                    stats.unwrap_or_default(),
+                ))
+            },
+        )
+    }
+}
+
+fn compare_assets(
+    left: &Asset,
+    right: &Asset,
+    sort: usize,
+    stats: &BTreeMap<AssetId, (u64, i64)>,
+    usage: &BTreeMap<AssetId, u32>,
+) -> Ordering {
+    let primary = match sort {
+        0 => asset_display_name(left)
+            .to_lowercase()
+            .cmp(&asset_display_name(right).to_lowercase()),
+        1 => stats
+            .get(&left.id)
+            .map_or(0, |value| value.0)
+            .cmp(&stats.get(&right.id).map_or(0, |value| value.0)),
+        2 => asset_kind_label(left.kind).cmp(asset_kind_label(right.kind)),
+        3 => left.metadata.duration_us.cmp(&right.metadata.duration_us),
+        4 => usage
+            .get(&left.id)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&usage.get(&right.id).copied().unwrap_or(0)),
+        _ => Ordering::Equal,
+    };
+    primary
+        .then_with(|| {
+            asset_display_name(left)
+                .to_lowercase()
+                .cmp(&asset_display_name(right).to_lowercase())
+        })
+        .then_with(|| left.id.as_str().cmp(right.id.as_str()))
+}
+
 fn push_asset_rows(
     rows: &mut Vec<MediaRow>,
     assets: &[AssetId],
     project: &Project,
     search_lower: &str,
-    grid: bool,
+    view: ViewMode,
+    columns: usize,
+    sort: usize,
+    reverse: bool,
+    stats: &BTreeMap<AssetId, (u64, i64)>,
+    usage: &BTreeMap<AssetId, u32>,
 ) {
-    let filtered: Vec<&Asset> = assets
+    let mut filtered: Vec<&Asset> = assets
         .iter()
         .filter_map(|id| project.find_asset(id))
         .filter(|asset| asset_matches(asset, search_lower))
         .collect();
-    if grid {
-        for chunk in filtered.chunks(2) {
-            rows.push(MediaRow {
-                kind: MediaRowKind::Assets,
-                height_logical: 100.0,
-                cells: chunk
-                    .iter()
-                    .map(|asset| MediaCell::Asset(asset.id.clone()))
-                    .collect(),
-                depth: 0,
-            });
+    if view == ViewMode::Table {
+        filtered.sort_by(|left, right| {
+            let order = compare_assets(left, right, sort, stats, usage);
+            if reverse { order.reverse() } else { order }
+        });
+    }
+    match view {
+        ViewMode::Grid => {
+            for chunk in filtered.chunks(columns.max(1)) {
+                rows.push(MediaRow {
+                    kind: MediaRowKind::Assets,
+                    height_logical: 26.0,
+                    cells: chunk
+                        .iter()
+                        .map(|asset| MediaCell::Asset(asset.id.clone()))
+                        .collect(),
+                    depth: 0,
+                });
+            }
         }
-    } else {
-        for asset in filtered {
-            rows.push(MediaRow {
-                kind: MediaRowKind::Assets,
-                height_logical: 36.0,
-                cells: vec![MediaCell::Asset(asset.id.clone())],
-                depth: 0,
-            });
+        ViewMode::List => {
+            for asset in filtered {
+                rows.push(MediaRow {
+                    kind: MediaRowKind::Assets,
+                    height_logical: 36.0,
+                    cells: vec![MediaCell::Asset(asset.id.clone())],
+                    depth: 0,
+                });
+            }
+        }
+        ViewMode::Table => {
+            for asset in filtered {
+                rows.push(MediaRow {
+                    kind: MediaRowKind::Assets,
+                    height_logical: 24.0,
+                    cells: vec![MediaCell::Asset(asset.id.clone())],
+                    depth: 0,
+                });
+            }
         }
     }
 }
@@ -197,11 +370,15 @@ fn build_media_rows(
     identity: u64,
     revision: u64,
     search: &str,
-    grid: bool,
+    view: ViewMode,
+    columns: usize,
+    sort: usize,
+    reverse: bool,
     selected_bin: Option<&MediaBinId>,
+    stats: BTreeMap<AssetId, (u64, i64)>,
 ) -> MediaRows {
     let search_lower = search.to_lowercase();
-    let mut usage: std::collections::BTreeMap<AssetId, u32> = std::collections::BTreeMap::new();
+    let mut usage: BTreeMap<AssetId, u32> = BTreeMap::new();
     for track in &project.timeline.tracks {
         for clip in &track.clips {
             if let Some(asset_id) = clip.asset_id() {
@@ -248,7 +425,18 @@ fn build_media_rows(
             depth,
         });
         grouped.extend(bin.asset_ids.iter().cloned());
-        push_asset_rows(&mut rows, &matching_assets, project, &search_lower, grid);
+        push_asset_rows(
+            &mut rows,
+            &matching_assets,
+            project,
+            &search_lower,
+            view,
+            columns,
+            sort,
+            reverse,
+            &stats,
+            &usage,
+        );
     }
     if subtree.is_none() {
         let ungrouped: Vec<AssetId> = project
@@ -257,21 +445,43 @@ fn build_media_rows(
             .filter(|asset| !grouped.contains(&asset.id))
             .map(|asset| asset.id.clone())
             .collect();
-        push_asset_rows(&mut rows, &ungrouped, project, &search_lower, grid);
+        push_asset_rows(
+            &mut rows,
+            &ungrouped,
+            project,
+            &search_lower,
+            view,
+            columns,
+            sort,
+            reverse,
+            &stats,
+            &usage,
+        );
     }
     let mut tops = Vec::with_capacity(rows.len());
     let mut total = 0.0f32;
+    let mut before = Vec::new();
+    let mut count = 0;
     for row in &rows {
+        before.push(count);
+        if view == ViewMode::Grid && matches!(row.kind, MediaRowKind::Assets) {
+            count += 1;
+        }
         tops.push(total);
         total += row.height_logical;
     }
+    before.push(count);
+    tops.push(total);
     MediaRows {
-        epoch: hash_epoch(identity, search, grid, selected_bin),
-        content_revision: revision,
-        grid,
+        before,
+        epoch: hash_epoch(identity, "", view, sort, reverse, selected_bin),
+        content_revision: revision
+            ^ hash_epoch(identity, search, view, sort, reverse, selected_bin),
+        view,
+        columns,
+        stats,
         rows,
         tops,
-        total_height_logical: total,
         usage,
     }
 }
@@ -445,7 +655,7 @@ impl App {
         msg: Message,
     ) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
-        iced::widget::button(
+        button(
             container(
                 text(label)
                     .wrapping(text::Wrapping::None)
@@ -467,6 +677,33 @@ impl App {
             }
         })
         .into()
+    }
+
+    fn media_table_header(&self) -> Element<'_, Message> {
+        let scale = self.tokens.ui_scale;
+        let active = self.browser.media_sort;
+        let reverse = self.browser.media_reverse;
+        let mut header = row![].spacing(0.0);
+        for (index, (portion, label)) in MEDIA_TABLE_COLUMNS.into_iter().enumerate() {
+            let text_label = if active == index {
+                format!("{label} {}", if reverse { "▼" } else { "▲" })
+            } else {
+                label.to_owned()
+            };
+            let color = if active == index {
+                self.tokens.ui.text_primary
+            } else {
+                self.tokens.ui.text_muted
+            };
+            header = header.push(
+                button(text(text_label).size(10.0 * scale).color(color.to_iced()))
+                    .padding([2.0 * scale, 4.0 * scale])
+                    .width(Length::FillPortion((portion * 100.0).round() as u16))
+                    .style(move |_, status| super::button_ghost(&self.tokens, status))
+                    .on_press(Message::Browser(super::browser::Event::MediaSort(index))),
+            );
+        }
+        header.into()
     }
 
     pub(super) fn media_panel_body<'a>(&'a self) -> Element<'a, Message> {
@@ -492,37 +729,11 @@ impl App {
         let header = right_click_area(0.0, header_buttons, |point| {
             Message::MediaMenu(point, MediaMenuTarget::Empty)
         });
-        let rows = self.browser.media_cache.borrow_mut().rows(
-            &self.snapshot,
-            &self.browser.search,
-            self.browser.grid,
-            self.browser.selected_bin.as_ref(),
-        );
         let mut body: iced::widget::Column<'a, Message> = column![].spacing(2.0 * s);
-        use super::browser::Event;
-        body = body.push(header).push(
-            row![
-                text_input("Search", &self.browser.search)
-                    .on_input(|q| Message::Browser(Event::Search(q)))
-                    .size(style::FONT_CONTROL * s)
-                    .style(move |_, status| style::input_text(
-                        &self.tokens,
-                        matches!(status, text_input::Status::Focused { .. })
-                    )),
-                self.compact_button(
-                    "Grid",
-                    self.browser.grid,
-                    Message::Browser(Event::Grid(true))
-                ),
-                self.compact_button(
-                    "List",
-                    !self.browser.grid,
-                    Message::Browser(Event::Grid(false))
-                )
-            ]
-            .spacing(2.0 * s)
-            .align_y(Alignment::Center),
-        );
+        body = body
+            .push(header)
+            .push(self.list_tools(&self.browser.search, true))
+            .push(self.list_rule());
         if let Some((bin_id, value)) = &self.bin_rename {
             let input = text_input("Bin name", value)
                 .size(style::FONT_CONTROL * s)
@@ -553,23 +764,44 @@ impl App {
                     .color(self.tokens.ui.text_muted.to_iced()),
             );
         }
-        let model = MediaListModel {
-            rows: std::sync::Arc::clone(&rows),
-            project: std::sync::Arc::clone(&self.snapshot),
-            tokens: &self.tokens,
-            selected_asset: self.asset_selection.as_ref(),
-            proxy_assets: &self.proxy_assets,
-            selected_bin: self.browser.selected_bin.as_ref(),
-            renaming_bin: self.bin_rename.as_ref().map(|(id, _)| id),
-        };
-        let widget = CardListWidget::new(
-            model,
-            std::sync::Arc::clone(&self.browser.cards),
-            std::sync::Arc::clone(&self.snapshot),
-            self.project_dir.clone(),
-            std::sync::Arc::clone(&self.browser.drag),
-        );
-        body = body.push(widget);
+
+        {
+            let rows = self.browser.media_cache.borrow_mut().rows(
+                &self.snapshot,
+                &self.browser.search,
+                self.browser.media_view,
+                self.layout.grid_columns.clamp(2, 5) as usize,
+                self.browser.media_sort,
+                self.browser.media_reverse,
+                self.browser.selected_bin.as_ref(),
+                self.project_dir.as_deref(),
+                &self.browser.cards,
+                &self.browser.media_stats,
+                self.browser.media_stats_revision,
+            );
+            if self.browser.media_view == ViewMode::Table && !rows.rows.is_empty() {
+                body = body.push(self.media_table_header());
+            }
+            let model = MediaListModel {
+                cards: &self.browser.cards,
+                dir: self.project_dir.as_deref(),
+                rows: std::sync::Arc::clone(&rows),
+                project: std::sync::Arc::clone(&self.snapshot),
+                tokens: &self.tokens,
+                selected_asset: self.asset_selection.as_ref(),
+                proxy_assets: &self.proxy_assets,
+                selected_bin: self.browser.selected_bin.as_ref(),
+                renaming_bin: self.bin_rename.as_ref().map(|(id, _)| id),
+            };
+            let widget = CardListWidget::new(
+                model,
+                std::sync::Arc::clone(&self.browser.cards),
+                std::sync::Arc::clone(&self.snapshot),
+                self.project_dir.clone(),
+                std::sync::Arc::clone(&self.browser.drag),
+            );
+            body = body.push(widget);
+        }
         let content: Element<'a, Message> = container(body)
             .width(Fill)
             .height(Fill)
@@ -586,6 +818,8 @@ impl App {
 }
 
 struct MediaListModel<'a> {
+    cards: &'a super::browser::BrowserCardsService,
+    dir: Option<&'a Path>,
     rows: std::sync::Arc<MediaRows>,
     project: std::sync::Arc<kerframe_core::ProjectSnapshot>,
     tokens: &'a ThemeTokens,
@@ -622,18 +856,75 @@ impl MediaListModel<'_> {
     }
 }
 
+impl MediaListModel<'_> {
+    fn asset_stats(&self, asset: &Asset) -> (u64, i64) {
+        self.rows
+            .stats
+            .get(&asset.id)
+            .copied()
+            .or_else(|| {
+                let path = super::browser::list::asset_path(asset, self.dir);
+                self.cards.details(&path).and_then(|details| details.stats)
+            })
+            .unwrap_or((0, 0))
+    }
+
+    fn asset_box(&self, row: usize, col: usize, width: f32) -> Option<Rectangle> {
+        let row_data = self.rows.rows.get(row)?;
+        if matches!(row_data.kind, MediaRowKind::Bin { .. }) {
+            return None;
+        }
+        let scale = self.tokens.ui_scale;
+        match self.rows.view {
+            ViewMode::Grid => {
+                let columns = self.rows.columns.max(1) as f32;
+                let gap = 4.0 * scale;
+                let cell_width = (width - gap * (columns - 1.0)) / columns;
+                let x = col as f32 * (cell_width + gap);
+                let thumb_width = (cell_width - 4.0 * scale).max(1.0);
+                Some(Rectangle {
+                    x: x + 2.0 * scale,
+                    y: 2.0 * scale,
+                    width: thumb_width,
+                    height: thumb_width * 9.0 / 16.0,
+                })
+            }
+            ViewMode::List => (col == 0).then_some(Rectangle {
+                x: 4.0 * scale,
+                y: 2.0 * scale,
+                width: 56.0 * scale,
+                height: 31.5 * scale,
+            }),
+            ViewMode::Table => {
+                let height = self.row_height(row, width);
+                let thumb_height = 28.0 * scale * 9.0 / 16.0;
+                Some(Rectangle {
+                    x: 4.0 * scale,
+                    y: ((height - thumb_height) * 0.5).max(0.0),
+                    width: 28.0 * scale,
+                    height: thumb_height,
+                })
+            }
+        }
+    }
+}
+
 impl CardListModel for MediaListModel<'_> {
+    fn inspection_theme(&self) -> Option<&ThemeTokens> {
+        Some(self.tokens)
+    }
+    fn usage(&self, id: &AssetId) -> Option<u32> {
+        Some(self.rows.usage.get(id).copied().unwrap_or(0))
+    }
     fn scroll_epoch(&self) -> u64 {
         self.rows.epoch
     }
 
-    fn content_revision(&self) -> u64 {
-        self.rows.content_revision
-    }
-
-    fn draw_revision(&self) -> u64 {
-        let mut hash =
-            self.rows.epoch ^ self.rows.content_revision.rotate_left(17) ^ self.theme_fingerprint();
+    fn model_revision(&self) -> u64 {
+        let mut hash = self.rows.epoch
+            ^ (self.rows.columns as u64).rotate_left(39)
+            ^ self.rows.content_revision.rotate_left(17)
+            ^ self.theme_fingerprint();
         if let Some(asset) = self.selected_asset {
             for byte in asset.as_str().as_bytes() {
                 hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
@@ -661,48 +952,54 @@ impl CardListModel for MediaListModel<'_> {
         self.rows.rows.len()
     }
 
-    fn row_top(&self, row: usize) -> f32 {
-        self.rows.tops.get(row).copied().unwrap_or(0.0) * self.tokens.ui_scale
-    }
-
-    fn row_height(&self, row: usize) -> f32 {
+    fn row_top(&self, row: usize, width: f32) -> f32 {
+        let s = self.tokens.ui_scale;
+        let extra = if self.rows.view == ViewMode::Grid {
+            ((width / s + 4.0) / self.rows.columns.max(1) as f32 - 8.0).max(1.0) * 9.0 / 16.0
+        } else {
+            0.0
+        };
         self.rows
-            .rows
+            .tops
             .get(row)
-            .map_or(0.0, |row| row.height_logical * self.tokens.ui_scale)
+            .map_or(0.0, |top| (top + self.rows.before[row] as f32 * extra) * s)
     }
-
-    fn total_height(&self) -> f32 {
-        self.rows.total_height_logical * self.tokens.ui_scale
+    fn row_height(&self, row: usize, width: f32) -> f32 {
+        self.row_top(row + 1, width) - self.row_top(row, width)
     }
-
-    fn row_at(&self, y: f32) -> Option<usize> {
-        if y < 0.0 || self.rows.rows.is_empty() {
+    fn total_height(&self, width: f32) -> f32 {
+        self.row_top(self.row_count(), width)
+    }
+    fn row_at(&self, y: f32, width: f32) -> Option<usize> {
+        if y < 0.0 || y >= self.total_height(width) {
             return None;
         }
-        let logical = y / self.tokens.ui_scale.max(0.01);
-        let index = self
-            .rows
-            .tops
-            .partition_point(|top| *top <= logical)
-            .saturating_sub(1);
-        let row = self.rows.rows.get(index)?;
-        (logical < self.rows.tops[index] + row.height_logical).then_some(index)
+        let mut low = 0;
+        let mut high = self.row_count();
+        while low < high {
+            let mid = (low + high) / 2;
+            if self.row_top(mid + 1, width) <= y {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        (low < self.row_count()).then_some(low)
     }
-
     fn cell_count(&self, row: usize) -> usize {
         self.rows.rows.get(row).map_or(0, |row| row.cells.len())
     }
 
     fn cell_at(&self, row: usize, x: f32, width: f32) -> Option<(usize, Rectangle)> {
+        let height = self.row_height(row, width);
         let row = self.rows.rows.get(row)?;
         let count = row.cells.len();
         if count == 0 {
             return None;
         }
-        let s = self.tokens.ui_scale;
-        let height = row.height_logical * s;
-        let full_width = matches!(row.kind, MediaRowKind::Bin { .. }) || !self.rows.grid;
+        let scale = self.tokens.ui_scale;
+        let full_width =
+            matches!(row.kind, MediaRowKind::Bin { .. }) || self.rows.view != ViewMode::Grid;
         if full_width {
             return Some((
                 0,
@@ -714,8 +1011,8 @@ impl CardListModel for MediaListModel<'_> {
                 },
             ));
         }
-        let columns = if self.rows.grid { 2 } else { count };
-        let gap = 4.0 * s;
+        let columns = self.rows.columns.max(1);
+        let gap = 4.0 * scale;
         let cell_width = (width - gap * (columns as f32 - 1.0)) / columns as f32;
         let mut index = (x / (cell_width + gap)).floor();
         if !index.is_finite() || index < 0.0 {
@@ -747,6 +1044,13 @@ impl CardListModel for MediaListModel<'_> {
             .is_some_and(|asset| asset.kind.is_visual())
     }
 
+    fn cell_inspectable(&self, row: usize, col: usize) -> bool {
+        matches!(
+            self.rows.rows.get(row).and_then(|row| row.cells.get(col)),
+            Some(MediaCell::Asset(_))
+        )
+    }
+
     fn cell_ref(&self, row: usize, col: usize) -> Option<CardRef> {
         let cell = self.rows.rows.get(row)?.cells.get(col)?;
         let MediaCell::Asset(id) = cell else {
@@ -764,27 +1068,7 @@ impl CardListModel for MediaListModel<'_> {
         if !self.cell_visual(row, col) {
             return None;
         }
-        let row_data = self.rows.rows.get(row)?;
-        let count = row_data.cells.len().max(1);
-        let s = self.tokens.ui_scale;
-        if !self.rows.grid && count == 1 {
-            return Some(Rectangle {
-                x: 4.0 * s,
-                y: 2.0 * s,
-                width: 56.0 * s,
-                height: 31.5 * s,
-            });
-        }
-        let columns = 2.0f32;
-        let gap = 4.0 * s;
-        let cell_width = (width - gap * (columns - 1.0)) / columns;
-        let x = col as f32 * (cell_width + gap);
-        Some(Rectangle {
-            x: x + 2.0 * s,
-            y: 2.0 * s,
-            width: (cell_width - 4.0 * s).max(1.0),
-            height: 72.0 * s,
-        })
+        self.asset_box(row, col, width)
     }
 
     fn draw_row(
@@ -799,7 +1083,7 @@ impl CardListModel for MediaListModel<'_> {
             return;
         };
         let s = self.tokens.ui_scale;
-        let height = row.height_logical * s;
+        let height = self.row_height(row_index, width);
         match &row.kind {
             MediaRowKind::Bin { id, name } => {
                 let selected = self.selected_bin == Some(id);
@@ -834,14 +1118,17 @@ impl CardListModel for MediaListModel<'_> {
                 }
             }
             MediaRowKind::Assets => {
+                let view = self.rows.view;
+                let grid = view == ViewMode::Grid;
                 for (col, cell) in row.cells.iter().enumerate() {
                     let MediaCell::Asset(id) = cell else {
                         continue;
                     };
-                    let Some((_, rect)) = self.cell_at(row_index, 0.0, width) else {
+                    let Some(rect) = self.cell_at(row_index, 0.0, width).map(|(_, rect)| rect)
+                    else {
                         continue;
                     };
-                    let cell_width = if self.rows.grid { rect.width } else { width };
+                    let cell_width = if grid { rect.width } else { width };
                     let gap = 4.0 * s;
                     let x = col as f32 * (cell_width + gap);
                     if let Some(asset) = self.project.project().find_asset(id) {
@@ -860,6 +1147,24 @@ impl CardListModel for MediaListModel<'_> {
                                 self.tokens.ui.bg_surface.to_iced(),
                             );
                         }
+                        if selected && grid {
+                            super::browser::list::grid_border(
+                                frame,
+                                Rectangle {
+                                    x,
+                                    y: row_top,
+                                    width: cell_width,
+                                    height,
+                                },
+                                self.tokens,
+                            );
+                        } else if selected {
+                            frame.fill_rectangle(
+                                Point::new(x, row_top),
+                                iced::Size::new(2.0 * s, height),
+                                self.tokens.ui.accent.to_iced(),
+                            );
+                        }
                         let missing = asset.status == kerframe_core::AssetStatus::MissingMedia;
                         let color = if missing {
                             self.tokens.ui.danger.to_iced()
@@ -876,70 +1181,56 @@ impl CardListModel for MediaListModel<'_> {
                             ""
                         };
                         let vfr = if asset.metadata.is_vfr { " VFR" } else { "" };
-                        let grid = row.height_logical > 50.0;
-                        if grid {
-                            if let Some(thumb) = self.thumb_rect(row_index, col, width) {
-                                frame.fill_rectangle(
-                                    Point::new(thumb.x, row_top + thumb.y),
-                                    iced::Size::new(thumb.width, thumb.height),
-                                    self.tokens.ui.bg_base.to_iced(),
-                                );
-                                frame.stroke_rectangle(
-                                    Point::new(thumb.x, row_top + thumb.y),
-                                    iced::Size::new(thumb.width, thumb.height),
-                                    iced::widget::canvas::Stroke::default()
-                                        .with_color(self.tokens.ui.border_subtle.to_iced())
-                                        .with_width(self.tokens.metrics.border_width),
-                                );
-                                super::browser::list::draw_text_line(
+                        let box_rect = self.asset_box(row_index, col, width);
+                        if let Some(box_rect) = box_rect {
+                            super::browser::list::thumbnail_box(
+                                frame,
+                                box_rect,
+                                row_top,
+                                self.tokens,
+                            );
+                            let show_icon = if asset.kind.is_visual() {
+                                let zone =
+                                    hover.filter(|(c, _)| *c == col).map_or(0, |(_, zone)| zone);
+                                !self
+                                    .cell_ref(row_index, col)
+                                    .is_some_and(|card| self.cards.has_tile(&card, zone))
+                            } else {
+                                true
+                            };
+                            if show_icon {
+                                let icon_size = if view == ViewMode::Table {
+                                    12.0 * s
+                                } else {
+                                    16.0 * s
+                                };
+                                let scale = icon_size / 16.0;
+                                super::browser::list::asset_icon(
                                     frame,
-                                    "◇",
+                                    asset.kind,
                                     Point::new(
-                                        thumb.x + thumb.width * 0.5 - 4.0 * s,
-                                        row_top + thumb.y + thumb.height * 0.5 - 6.0 * s,
+                                        box_rect.x + (box_rect.width - icon_size) * 0.5,
+                                        row_top + box_rect.y + (box_rect.height - icon_size) * 0.5,
                                     ),
-                                    thumb.width,
-                                    style::FONT_HUD * s,
-                                    fonts::GEIST,
-                                    self.tokens.ui.text_muted.to_iced(),
+                                    scale,
+                                    self.tokens,
                                 );
                             }
+                        }
+                        if view == ViewMode::Grid {
                             super::browser::list::draw_text_line(
                                 frame,
                                 &format!(
                                     "{name} ×{count}{proxy}{vfr}{}",
                                     if missing { " (missing)" } else { "" }
                                 ),
-                                Point::new(x + 4.0 * s, row_top + 75.0 * s),
+                                Point::new(x + 4.0 * s, row_top + height - 21.0 * s),
                                 cell_width - 8.0 * s,
                                 style::FONT_HUD * s,
                                 fonts::GEIST,
                                 color,
                             );
-                        } else {
-                            if let Some(thumb) = self.thumb_rect(row_index, col, width) {
-                                frame.fill_rectangle(
-                                    Point::new(thumb.x, row_top + thumb.y),
-                                    iced::Size::new(thumb.width, thumb.height),
-                                    self.tokens.ui.bg_base.to_iced(),
-                                );
-                                frame.stroke_rectangle(
-                                    Point::new(thumb.x, row_top + thumb.y),
-                                    iced::Size::new(thumb.width, thumb.height),
-                                    iced::widget::canvas::Stroke::default()
-                                        .with_color(self.tokens.ui.border_subtle.to_iced())
-                                        .with_width(self.tokens.metrics.border_width),
-                                );
-                                super::browser::list::draw_text_line(
-                                    frame,
-                                    "◇",
-                                    Point::new(thumb.x + 22.0 * s, row_top + 10.0 * s),
-                                    thumb.width,
-                                    style::FONT_HUD * s,
-                                    fonts::GEIST,
-                                    self.tokens.ui.text_muted.to_iced(),
-                                );
-                            }
+                        } else if view == ViewMode::List {
                             super::browser::list::draw_text_line(
                                 frame,
                                 &format!(
@@ -952,30 +1243,101 @@ impl CardListModel for MediaListModel<'_> {
                                 fonts::GEIST,
                                 color,
                             );
+                            let stats = self.asset_stats(asset);
                             let ext = Path::new(&name)
                                 .extension()
                                 .unwrap_or_default()
-                                .to_string_lossy();
-                            let fps = asset
-                                .metadata
-                                .fps
-                                .map(|f| format!("{:.2} fps", f.as_f64()))
-                                .unwrap_or_default();
+                                .to_string_lossy()
+                                .to_uppercase();
+                            let mut parts = Vec::new();
+                            if !missing && stats.0 > 0 {
+                                parts.push(super::browser::list::file_size(stats.0));
+                            }
+                            if !ext.is_empty() {
+                                parts.push(ext);
+                            }
+                            if asset.kind == AssetKind::Video
+                                && let Some(fps) = asset.metadata.fps
+                            {
+                                parts.push(format!("{:.2} fps", fps.as_f64()));
+                            }
+                            match asset.kind {
+                                AssetKind::Image => {
+                                    if asset.metadata.width > 0 && asset.metadata.height > 0 {
+                                        parts.push(format!(
+                                            "{}×{}",
+                                            asset.metadata.width, asset.metadata.height
+                                        ));
+                                    }
+                                }
+                                AssetKind::Video | AssetKind::Audio | AssetKind::ImageSequence => {
+                                    parts.push(format!(
+                                        "{:.2}s",
+                                        asset.metadata.duration_us as f64 / 1e6
+                                    ));
+                                }
+                                AssetKind::Lut => {}
+                            }
                             super::browser::list::draw_text_line(
                                 frame,
-                                &format!(
-                                    "{} {} {} {:.2}s",
-                                    ext,
-                                    asset.metadata.video_codec.as_deref().unwrap_or_default(),
-                                    fps,
-                                    asset.metadata.duration_us as f64 / 1e6
-                                ),
+                                &parts.join(" · "),
                                 Point::new(x + 66.0 * s, row_top + 18.0 * s),
                                 cell_width - 70.0 * s,
                                 style::FONT_HUD * s,
                                 fonts::GEIST_MONO,
                                 color,
                             );
+                        } else {
+                            let name_width = (MEDIA_TABLE_COLUMNS[0].0 * width - 38.0 * s).max(0.0);
+                            super::browser::list::draw_text_line(
+                                frame,
+                                &format!("{name}{proxy}{vfr}"),
+                                Point::new(x + 36.0 * s, row_top + 4.0 * s),
+                                name_width,
+                                style::FONT_HUD * s,
+                                fonts::GEIST,
+                                color,
+                            );
+                            let stats = self.asset_stats(asset);
+                            let size = if missing || stats.0 == 0 {
+                                "—".to_owned()
+                            } else {
+                                super::browser::list::file_size(stats.0)
+                            };
+                            let info = match asset.kind {
+                                AssetKind::Image => {
+                                    if asset.metadata.width > 0 && asset.metadata.height > 0 {
+                                        format!(
+                                            "{}×{}",
+                                            asset.metadata.width, asset.metadata.height
+                                        )
+                                    } else {
+                                        "—".to_owned()
+                                    }
+                                }
+                                AssetKind::Lut => "—".to_owned(),
+                                _ => format!("{:.2}s", asset.metadata.duration_us as f64 / 1e6),
+                            };
+                            let cells = [
+                                size,
+                                asset_kind_label(asset.kind).to_owned(),
+                                info,
+                                format!("×{count}"),
+                            ];
+                            let mut offset = MEDIA_TABLE_COLUMNS[0].0;
+                            for (index, label) in cells.into_iter().enumerate() {
+                                let span = MEDIA_TABLE_COLUMNS[index + 1].0;
+                                super::browser::list::draw_text_line(
+                                    frame,
+                                    &label,
+                                    Point::new(offset * width + 4.0 * s, row_top + 5.0 * s),
+                                    (span * width - 8.0 * s).max(0.0),
+                                    10.0 * s,
+                                    fonts::GEIST_MONO,
+                                    self.tokens.ui.text_secondary.to_iced(),
+                                );
+                                offset += span;
+                            }
                         }
                     }
                 }
@@ -1217,6 +1579,213 @@ mod tests {
     use super::*;
     use crate::app::tests::test_app_with_project;
 
+    fn add_asset(
+        app: &mut App,
+        id: &str,
+        kind: AssetKind,
+        path: &Path,
+        metadata: AssetMetadata,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let seeded_metadata = metadata.clone();
+        let mut asset = Asset::new(
+            id.into(),
+            kind,
+            "",
+            path.to_string_lossy().into_owned(),
+            metadata,
+        );
+        asset.status = kerframe_core::AssetStatus::Online;
+        app.apply_transaction(Transaction::new(
+            "Add asset",
+            EditSource::Human,
+            vec![EditCommand::AddAsset { asset }],
+        ))?;
+        let stats = std::fs::metadata(path).map(|m| (m.len(), 1)).ok();
+        app.browser
+            .cards
+            .seed_test_details(path.to_path_buf(), seeded_metadata, stats);
+        Ok(())
+    }
+
+    #[test]
+    fn table_mode_sorts_assets_by_size_and_keeps_columns_hit_testable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::advanced::layout;
+        use iced::advanced::widget::Tree;
+        let temp = tempfile::tempdir()?;
+        let small = temp.path().join("small.mp4");
+        let medium = temp.path().join("medium.wav");
+        let large = temp.path().join("large.mp4");
+        std::fs::write(&small, vec![0u8; 10])?;
+        std::fs::write(&medium, vec![0u8; 20])?;
+        std::fs::write(&large, vec![0u8; 30])?;
+        let mut app =
+            test_app_with_project(Project::new(kerframe_core::CanvasSettings::default()))?;
+        add_asset(
+            &mut app,
+            "small",
+            AssetKind::Video,
+            &small,
+            AssetMetadata {
+                duration_us: 1_000_000,
+                width: 640,
+                height: 360,
+                ..Default::default()
+            },
+        )?;
+        add_asset(
+            &mut app,
+            "medium",
+            AssetKind::Audio,
+            &medium,
+            AssetMetadata {
+                duration_us: 3_000_000,
+                audio_streams: vec![kerframe_core::AudioStreamInfo {
+                    stream_index: 0,
+                    codec: "pcm".into(),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    language: None,
+                }],
+                ..Default::default()
+            },
+        )?;
+        add_asset(
+            &mut app,
+            "large",
+            AssetKind::Video,
+            &large,
+            AssetMetadata {
+                duration_us: 2_000_000,
+                width: 1280,
+                height: 720,
+                ..Default::default()
+            },
+        )?;
+        let rows = app.browser.media_cache.borrow_mut().rows(
+            &app.snapshot,
+            "",
+            ViewMode::Table,
+            2,
+            1,
+            false,
+            None,
+            Some(temp.path()),
+            &app.browser.cards,
+            &app.browser.media_stats,
+            app.browser.media_stats_revision,
+        );
+        let order: Vec<String> = rows
+            .rows
+            .iter()
+            .filter_map(|row| row.cells.first())
+            .filter_map(|cell| match cell {
+                MediaCell::Asset(id) => Some(id.as_str().to_owned()),
+                MediaCell::Bin(_) => None,
+            })
+            .collect();
+        assert_eq!(order, ["small", "medium", "large"]);
+        assert_eq!(rows.rows[0].height_logical, 24.0);
+        let model = MediaListModel {
+            cards: &app.browser.cards,
+            dir: Some(temp.path()),
+            rows: std::sync::Arc::clone(&rows),
+            project: std::sync::Arc::clone(&app.snapshot),
+            tokens: &app.tokens,
+            selected_asset: None,
+            proxy_assets: &app.proxy_assets,
+            selected_bin: None,
+            renaming_bin: None,
+        };
+        for (row, asset_id) in ["small", "medium", "large"].iter().enumerate() {
+            assert!(model.cell_inspectable(row, 0));
+            let (col, rect) = model.cell_at(row, 200.0, 320.0).ok_or("table hit")?;
+            assert_eq!(col, 0);
+            assert_eq!(rect.width, 320.0);
+            let (_, top) = (0, model.row_top(row, 320.0));
+            let next = model.row_top(row + 1, 320.0);
+            assert!((next - top - 24.0 * app.tokens.ui_scale).abs() < 0.01);
+            if *asset_id != "medium" {
+                let thumb = model.thumb_rect(row, 0, 320.0).ok_or("thumb")?;
+                assert!((thumb.width * 9.0 / 16.0 - thumb.height).abs() < 0.01);
+            } else {
+                assert!(model.thumb_rect(row, 0, 320.0).is_none());
+            }
+        }
+        let mut renderer = crate::app::tests::test_renderer()?;
+        let widget = CardListWidget::new(
+            model,
+            std::sync::Arc::clone(&app.browser.cards),
+            std::sync::Arc::clone(&app.snapshot),
+            Some(temp.path().to_path_buf()),
+            std::sync::Arc::clone(&app.browser.drag),
+        );
+        let mut element: Element<'_, Message> = widget.into();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(320.0, 240.0)),
+        );
+        let theme = crate::theme::iced_theme(&app.tokens);
+        let style = iced::advanced::renderer::Style::default();
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &style,
+            layout::Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &node.bounds(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn media_bins_are_not_inspectable() -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::browser::list::CardListModel;
+        let mut app =
+            test_app_with_project(Project::new(kerframe_core::CanvasSettings::default()))?;
+        let _ = app.apply_transaction(Transaction::new(
+            "Create bin",
+            EditSource::Human,
+            vec![EditCommand::CreateBin {
+                bin_id: MediaBinId::from("bin"),
+                name: "Bin".to_owned(),
+                parent_id: None,
+            }],
+        ));
+        let rows = app.browser.media_cache.borrow_mut().rows(
+            &app.snapshot,
+            "",
+            ViewMode::Table,
+            2,
+            0,
+            false,
+            None,
+            None,
+            &app.browser.cards,
+            &app.browser.media_stats,
+            app.browser.media_stats_revision,
+        );
+        let model = MediaListModel {
+            cards: &app.browser.cards,
+            dir: None,
+            rows,
+            project: std::sync::Arc::clone(&app.snapshot),
+            tokens: &app.tokens,
+            selected_asset: None,
+            proxy_assets: &app.proxy_assets,
+            selected_bin: None,
+            renaming_bin: None,
+        };
+        let bin = (0..model.row_count())
+            .find(|&row| matches!(model.rows.rows[row].kind, MediaRowKind::Bin { .. }))
+            .ok_or("missing bin")?;
+        assert!(!model.cell_inspectable(bin, 0));
+        Ok(())
+    }
+
     #[test]
     fn grid_bin_rows_accept_clicks_across_full_width() -> Result<(), Box<dyn std::error::Error>> {
         let mut app =
@@ -1230,12 +1799,22 @@ mod tests {
                 parent_id: None,
             }],
         ));
-        let rows = app
-            .browser
-            .media_cache
-            .borrow_mut()
-            .rows(&app.snapshot, "", true, None);
+        let rows = app.browser.media_cache.borrow_mut().rows(
+            &app.snapshot,
+            "",
+            ViewMode::Grid,
+            2,
+            0,
+            false,
+            None,
+            None,
+            &app.browser.cards,
+            &app.browser.media_stats,
+            app.browser.media_stats_revision,
+        );
         let model = MediaListModel {
+            cards: &app.browser.cards,
+            dir: None,
             rows: std::sync::Arc::clone(&rows),
             project: std::sync::Arc::clone(&app.snapshot),
             tokens: &app.tokens,

@@ -180,6 +180,7 @@ impl App {
     /// Entry point for destructive intents; prompts `Save / Don't Save / Cancel` when dirty.
     pub(super) fn request_destructive(&mut self, intent: DestructiveIntent) -> Task<Message> {
         self.panel_menu = None;
+        self.browser.options = false;
         if self.is_project_dirty() {
             self.unsaved_prompt = Some(intent);
             Task::none()
@@ -325,6 +326,7 @@ impl App {
     }
 
     pub(super) fn request_save(&mut self) -> Task<Message> {
+        self.browser.options = false;
         if let Some(path) = self.project_path.clone() {
             self.start_save_to_path(path, None)
         } else {
@@ -333,6 +335,7 @@ impl App {
     }
 
     pub(super) fn request_save_as(&mut self) -> Task<Message> {
+        self.browser.options = false;
         self.begin_save_as_dialog(None)
     }
 
@@ -481,6 +484,7 @@ impl App {
     // ----- Project Settings dialog -----
 
     pub(super) fn open_project_settings(&mut self) {
+        self.browser.options = false;
         self.action_error = None;
         let canvas = &self.snapshot.project().canvas;
         self.project_settings = Some(ProjectSettingsDraft {

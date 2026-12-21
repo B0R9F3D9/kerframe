@@ -1,6 +1,7 @@
 pub(super) mod cards;
 mod directory;
 pub(super) mod list;
+mod monitor;
 use super::*;
 use cards::BrowserCardsService as CardsService;
 pub(super) use cards::{BrowserCardsService, CardRef};
@@ -12,6 +13,12 @@ use kerframe_core::{
 };
 use list::{CardListWidget, DragSlot, ExplorerListModel};
 pub(super) use list::{DragPayload, DropTarget};
+#[cfg(test)]
+pub(crate) use monitor::{
+    PlayerTag, SourceButtonsTag, SourceControlsTag, SourceScrubberTag, SourceTimecodeTag, Tagged,
+    TimelineAreaTag,
+};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -19,6 +26,14 @@ use std::sync::atomic::AtomicBool;
 pub enum Destination {
     Timeline(TimeUs, Option<TrackId>),
     Pool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ViewMode {
+    #[default]
+    List,
+    Grid,
+    Table,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,19 +45,29 @@ pub enum Event {
     Invalidate(Vec<PathBuf>),
     Query(String),
     Sequences,
+    Hidden,
+    Options,
+    FavoritesBar,
+    ExplorerView(ViewMode),
+    MediaView(ViewMode),
+    Sort(usize),
+    MediaSort(usize),
+    MediaStats(u64, BTreeMap<AssetId, (u64, i64)>),
+    SortedStats(u64, Arc<DirSnapshot>),
     Select(PathBuf),
     OpenSelection,
     Info(PathBuf, Box<Option<kerframe_core::AssetMetadata>>),
     Favorite,
     Filter(&'static str),
     Search(String),
-    Grid(bool),
+    Columns(u8),
     Jump(usize),
     Open(PathBuf),
     Prepared(u64, Box<Result<importing::PreparedImport, String>>),
     Program(bool),
     Seek(i64),
     SeekRelease,
+    CancelScrub,
     StepSource(i64),
     Place(bool),
     Scope,
@@ -66,20 +91,35 @@ pub(super) struct Browser {
     history_cache: Vec<(PathBuf, Arc<DirSnapshot>)>,
     query: String,
     expanded: bool,
+    hidden: bool,
+    pub options: bool,
+    hide_favorites: bool,
+    pub explorer_view: ViewMode,
+    pub media_view: ViewMode,
+    sort: usize,
+    reverse: bool,
+    stats_loaded: bool,
+    pub media_sort: usize,
+    pub media_reverse: bool,
+    pub media_stats: BTreeMap<AssetId, (u64, i64)>,
+    pub media_stats_revision: u64,
+    pub media_stats_generation: u64,
     generation: Arc<AtomicU64>,
     error: Option<String>,
     pub selected: Option<PathBuf>,
     pub info: Option<kerframe_core::AssetMetadata>,
     filter: Option<&'static str>,
     listing: u64,
-    dir_epoch: u64,
+    scroll_epoch: u64,
+    filter_revision: u64,
+
     pub search: String,
-    pub grid: bool,
     pub open: u64,
     pub source: Option<Source>,
     pub active: bool,
     pub program_playhead: TimeUs,
     pub source_scrubbing: Arc<AtomicBool>,
+    pub resume_after_scrub: bool,
     pub selected_bin: Option<MediaBinId>,
     pub cards: Arc<CardsService>,
     pub drag: DragSlot,
@@ -97,20 +137,35 @@ impl Default for Browser {
             history_cache: Vec::new(),
             query: String::new(),
             expanded: false,
+            hidden: false,
+            options: false,
+            hide_favorites: false,
+            explorer_view: ViewMode::List,
+            media_view: ViewMode::List,
+            sort: 0,
+            reverse: false,
+            stats_loaded: false,
+            media_sort: 0,
+            media_reverse: false,
+            media_stats: BTreeMap::new(),
+            media_stats_revision: 0,
+            media_stats_generation: 0,
             generation: Arc::new(AtomicU64::new(0)),
             error: None,
             selected: None,
             info: None,
             filter: None,
             listing: 0,
-            dir_epoch: 0,
+            scroll_epoch: 0,
+            filter_revision: 0,
+
             search: String::new(),
-            grid: false,
             open: 0,
             source: None,
             active: false,
             program_playhead: 0,
             source_scrubbing: Arc::new(AtomicBool::new(false)),
+            resume_after_scrub: false,
             selected_bin: None,
             cards: Arc::new(CardsService::new()),
             drag: Arc::default(),
@@ -120,6 +175,7 @@ impl Default for Browser {
 }
 
 pub(super) struct Source {
+    peaks: Arc<ArcSwapOption<kerframe_media::PeaksLevel>>,
     asset: Asset,
     pub snapshot: Arc<ProjectSnapshot>,
     pub pos: i64,
@@ -152,6 +208,20 @@ fn prepared_asset(p: importing::PreparedImport, id: AssetId) -> Option<Asset> {
 }
 
 impl Browser {
+    pub(super) fn reset_media_stats(&mut self) {
+        self.media_stats.clear();
+        self.media_stats_revision = self.media_stats_revision.wrapping_add(1);
+        self.media_stats_generation = self.media_stats_generation.wrapping_add(1).max(1);
+    }
+
+    fn sort_label(&self, i: usize, label: &str) -> String {
+        if self.sort == i {
+            format!("{label} {}", if self.reverse { "▼" } else { "▲" })
+        } else {
+            label.to_owned()
+        }
+    }
+
     pub fn watcher(&self) -> Subscription<Message> {
         if self.dir.as_os_str().is_empty() {
             Subscription::none()
@@ -161,6 +231,7 @@ impl Browser {
     }
 
     fn filter_entries(&mut self) {
+        self.filter_revision = self.filter_revision.wrapping_add(1);
         let query = if self.query.is_ascii() {
             self.query.to_ascii_lowercase()
         } else {
@@ -178,7 +249,8 @@ impl Browser {
                 || self
                     .filter
                     .is_none_or(|filter| filter == "All" || kind.label() == filter);
-            if kind_ok
+            if (self.hidden || !self.dir_snapshot.name(index).starts_with('.'))
+                && kind_ok
                 && self.dir_snapshot.matches_search(index, &query)
                 && let Ok(index_u32) = u32::try_from(index)
             {
@@ -186,9 +258,42 @@ impl Browser {
             }
             index += 1;
         }
+        let d = &self.dir_snapshot;
+        if self.sort != 0 || self.reverse {
+            indices.sort_unstable_by(|&a, &b| {
+                let (a, b) = (a as usize, b as usize);
+                d.is_folder(b).cmp(&d.is_folder(a)).then_with(|| {
+                    let order = match self.sort {
+                        1 => d.stats(a).0.cmp(&d.stats(b).0),
+                        2 => d.kind(a).label().cmp(d.kind(b).label()),
+                        3 => d.stats(a).1.cmp(&d.stats(b).1),
+                        _ => a.cmp(&b),
+                    }
+                    .then(a.cmp(&b));
+                    if self.reverse { order.reverse() } else { order }
+                })
+            });
+        }
         self.indices = indices.into();
     }
 
+    fn sort_stats(&self) -> Task<Message> {
+        let n = self.listing;
+        let snapshot = Arc::clone(&self.dir_snapshot);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || Arc::new(snapshot.with_stats()))
+                    .await
+                    .ok()
+            },
+            move |result| {
+                Message::Browser(Event::SortedStats(
+                    n,
+                    result.unwrap_or_else(DirSnapshot::empty),
+                ))
+            },
+        )
+    }
     fn cache_snapshot(&mut self, path: PathBuf, snapshot: Arc<DirSnapshot>) {
         self.history_cache.retain(|(cached, _)| cached != &path);
         self.history_cache.insert(0, (path, snapshot));
@@ -204,12 +309,14 @@ impl Browser {
 
     fn apply_snapshot(&mut self, path: PathBuf, snapshot: Arc<DirSnapshot>, cache: bool) {
         if self.dir != path {
+            self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
             self.dir = path.clone();
-            self.dir_epoch = self.dir_epoch.wrapping_add(1).max(1);
+
             self.selected = None;
             self.info = None;
             self.open = self.open.wrapping_add(1);
             self.query.clear();
+            self.stats_loaded = false;
         }
         self.dir_snapshot = Arc::clone(&snapshot);
         self.error = None;
@@ -226,14 +333,16 @@ impl Browser {
         generation.store(n, Ordering::Relaxed);
         if self.dir != path {
             self.drag.store(None);
+            self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
             self.dir = path.clone();
-            self.dir_epoch = self.dir_epoch.wrapping_add(1).max(1);
+
             self.dir_snapshot = DirSnapshot::empty();
             self.indices = Arc::default();
             self.selected = None;
             self.info = None;
             self.open = self.open.wrapping_add(1);
             self.query.clear();
+            self.stats_loaded = false;
         }
         self.error = None;
         Task::perform(
@@ -330,6 +439,18 @@ impl App {
             && self.rename_focus.is_none()
             && !self.show_welcome;
         let b = &mut self.browser;
+        if !matches!(
+            e,
+            Options
+                | CardsReady
+                | Info(..)
+                | Listed(..)
+                | Columns(..)
+                | SortedStats(..)
+                | MediaStats(..)
+        ) {
+            b.options = false;
+        }
         match e {
             Browse(path) => {
                 if b.dir != path && !b.dir.as_os_str().is_empty() {
@@ -372,6 +493,9 @@ impl App {
                 Ok(files) => {
                     let path = b.dir.clone();
                     b.apply_snapshot(path, files, true);
+                    if matches!(b.sort, 1 | 3) && !b.stats_loaded {
+                        return b.sort_stats();
+                    }
                 }
                 Err(err) => b.error = Some(err),
             },
@@ -415,6 +539,49 @@ impl App {
                 b.query = q;
                 b.filter_entries();
             }
+            Options => b.options = !b.options,
+            FavoritesBar => b.hide_favorites = !b.hide_favorites,
+            Hidden => {
+                b.hidden = !b.hidden;
+                b.filter_entries();
+            }
+            ExplorerView(view) => {
+                if b.explorer_view != view {
+                    b.scroll_epoch = b.scroll_epoch.wrapping_add(1);
+                    b.explorer_view = view;
+                    b.filter_entries();
+                }
+            }
+            MediaView(view) => {
+                b.media_view = view;
+                if view == ViewMode::Table && b.media_sort == 1 {
+                    return self.media_stats_task();
+                }
+            }
+            MediaSort(i) => {
+                b.media_reverse = b.media_sort == i && !b.media_reverse;
+                b.media_sort = i;
+                if i == 1 {
+                    return self.media_stats_task();
+                }
+            }
+            MediaStats(generation, stats) if generation == b.media_stats_generation => {
+                b.media_stats = stats;
+                b.media_stats_revision = b.media_stats_revision.wrapping_add(1);
+            }
+            Sort(i) => {
+                b.reverse = b.sort == i && !b.reverse;
+                b.sort = i;
+                if matches!(i, 1 | 3) && !b.stats_loaded {
+                    return b.sort_stats();
+                }
+                b.filter_entries();
+            }
+            SortedStats(n, files) if n == b.listing && files.dir == b.dir => {
+                b.dir_snapshot = files;
+                b.stats_loaded = true;
+                b.filter_entries();
+            }
             Sequences => {
                 b.expanded = !b.expanded;
                 b.filter_entries();
@@ -427,7 +594,11 @@ impl App {
                 b.drag.store(None);
                 b.search = q;
             }
-            Grid(grid) => b.grid = grid,
+            Columns(n) => {
+                self.layout.grid_columns = n.clamp(2, 5);
+                self.schedule_layout_save();
+                return Task::none();
+            }
             Jump(i) => {
                 self.reset_scrub();
                 match self.engine.jump_to_history(i) {
@@ -439,6 +610,7 @@ impl App {
                 }
             }
             Open(path) => {
+                b.selected = Some(path.clone());
                 b.open = b.open.wrapping_add(1);
                 let n = b.open;
                 let dir = self.project_dir.clone();
@@ -489,7 +661,11 @@ impl App {
             }
             Seek(t) => {
                 if let Some(src) = &mut b.source {
-                    src.pos = t.clamp(0, src.len);
+                    let scrubbing = b.source_scrubbing.load(Ordering::Acquire);
+                    if !scrubbing {
+                        b.resume_after_scrub = self.transport.is_playing();
+                    }
+                    src.pos = t.clamp(0, src.len.saturating_sub(1).max(0));
                     if self.transport.is_playing() {
                         self.transport.pause();
                     }
@@ -500,6 +676,22 @@ impl App {
             SeekRelease => {
                 if b.source.is_some() {
                     b.source_scrubbing.store(false, Ordering::Release);
+                    self.preview_controller.finish_scrub_exact();
+                    let resume = std::mem::take(&mut b.resume_after_scrub)
+                        && b.source
+                            .as_ref()
+                            .is_some_and(|src| src.pos < src.last_frame());
+                    if resume {
+                        self.reset_scrub();
+                        self.preview_controller.toggle_playback();
+                        self.browser.cards.wake_workers();
+                    }
+                }
+            }
+            CancelScrub => {
+                if b.source.is_some() {
+                    b.source_scrubbing.store(false, Ordering::Release);
+                    b.resume_after_scrub = false;
                     self.preview_controller.finish_scrub_exact();
                 }
             }
@@ -516,7 +708,7 @@ impl App {
                     src.pos = src
                         .pos
                         .saturating_add(frame_us.saturating_mul(delta))
-                        .clamp(0, src.len);
+                        .clamp(0, src.len.saturating_sub(1).max(0));
                     b.source_scrubbing.store(false, Ordering::Release);
                     self.transport.pause();
                     self.preview_controller.seek_exact(src.pos);
@@ -559,11 +751,41 @@ impl App {
                     self.browser.program_playhead = self.transport.playhead_us();
                 }
                 self.transport.pause();
+                if src.still() {
+                    self.browser.cards.inspect(
+                        list::asset_path(&src.asset, self.project_dir.as_deref()),
+                        false,
+                    );
+                }
+                if src.asset.kind == AssetKind::Audio {
+                    let peaks = Arc::clone(&src.peaks);
+                    let cards = Arc::clone(&self.browser.cards);
+                    let request = kerframe_media::PeaksLevelRequest {
+                        asset: src.asset.clone(),
+                        project_dir: self.project_dir.clone(),
+                        cache_dir: None,
+                        stream_index: src
+                            .asset
+                            .metadata
+                            .audio_streams
+                            .first()
+                            .map_or(0, |v| v.stream_index),
+                        step_ms: 10,
+                        level: kerframe_media::select_peaks_level_for_span(10, 0, src.len, 280),
+                    };
+                    let _ = kerframe_media::spawn_peaks_level_generation(request, move |result| {
+                        if let Ok(level) = result {
+                            peaks.store(Some(Arc::new(level)));
+                            cards.wake_view();
+                        }
+                    });
+                }
                 self.browser.source = Some(src);
                 self.browser.active = true;
                 self.browser
                     .source_scrubbing
                     .store(false, Ordering::Release);
+                self.browser.resume_after_scrub = false;
                 self.enter_source_monitor();
             }
             Err(e) => self.record_action_error(e.to_string()),
@@ -571,15 +793,17 @@ impl App {
     }
 
     pub(super) fn enter_source_monitor(&mut self) {
-        let Some(src) = &self.browser.source else {
+        let Some(src) = &mut self.browser.source else {
             return;
         };
         let snapshot = Arc::clone(&src.snapshot);
-        let pos = src.pos;
+        let pos = src.pos.clamp(0, src.len.saturating_sub(1).max(0));
+        src.pos = pos;
         let len = src.len;
+        self.browser.resume_after_scrub = false;
         self.transport.pause();
-        self.transport.update_end_us(len);
         self.transport.update_project(Arc::clone(&snapshot));
+        self.transport.update_end_us(len);
         self.preview_controller.on_project_changed(snapshot);
         self.transport.seek(pos);
         self.preview_controller.seek_exact(pos);
@@ -597,6 +821,7 @@ impl App {
         self.browser
             .source_scrubbing
             .store(false, Ordering::Release);
+        self.browser.resume_after_scrub = false;
         let playhead = self.browser.program_playhead;
         self.transport.update_project(Arc::clone(&self.snapshot));
         self.transport
@@ -811,163 +1036,543 @@ impl App {
     }
     pub(super) fn source_controls<'a>(&'a self, src: &'a Source) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
-        let btn = |label, e| self.compact_button(label, false, Message::Browser(e));
-        let frame_us = src
-            .snapshot
-            .project()
-            .canvas
-            .fps
-            .frame_to_us_round(1)
-            .max(1);
-        let len = src.len.max(1);
-        let live_pos = if self.transport.is_playing() {
-            self.transport.playhead_us().clamp(0, len)
-        } else {
-            src.pos.clamp(0, len)
+        let btn = |label: &'static str, tip: &'static str, event| -> Element<'a, Message> {
+            self.icon_tooltip(
+                self.compact_button(label, false, Message::Browser(event)),
+                tip,
+            )
         };
-        let slider = iced::widget::slider(0.0..=len as f64, live_pos as f64, move |value| {
-            Message::Browser(Event::Seek(value.round() as i64))
-        })
-        .step(frame_us.max(1) as f64)
-        .on_release(Message::Browser(Event::SeekRelease))
-        .style(move |theme, status| style::slider_style(&self.tokens, theme, status));
-        let playing = self.transport.is_playing();
-        column![
-            slider,
-            row![
-                btn("◀|", Event::StepSource(-1)),
-                self.compact_button(
-                    if playing { "Pause" } else { "Play" },
-                    playing,
-                    Message::TogglePlayback
+        let scope_label = match src.scope {
+            RippleScope::TrackOnly => "Track",
+            RippleScope::LinkedTracks => "Linked",
+            RippleScope::AllUnlockedTracks => "All",
+        };
+        let scope = self.icon_tooltip(
+            self.compact_button(scope_label, false, Message::Browser(Event::Scope)),
+            format!("Ripple scope: {scope_label}"),
+        );
+        let insert = btn("Insert", "Insert into timeline", Event::Place(true));
+        let overwrite = btn("Overwrite", "Overwrite on timeline", Event::Place(false));
+        if src.still() {
+            let a = &src.asset;
+            let path = list::asset_path(a, self.project_dir.as_deref());
+            let ext = path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_uppercase();
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            use std::fmt::Write as _;
+            let mut summary = format!("{}×{} · {ext}", a.metadata.width, a.metadata.height);
+            if let Some((bytes, mtime)) = self.browser.cards.details(&path).and_then(|d| d.stats) {
+                let _ = write!(summary, " · {}", list::file_size(bytes));
+                if mtime != 0 {
+                    let _ = write!(summary, " · {}", list::date(mtime));
+                }
+            }
+            let info = column![
+                ElidedText::new(
+                    name,
+                    style::FONT_CONTROL * s,
+                    fonts::GEIST,
+                    self.tokens.ui.text_primary.to_iced()
                 ),
-                btn("|▶", Event::StepSource(1)),
-                self.compact_button("I", false, Message::Action(Action::In)),
-                self.compact_button("O", false, Message::Action(Action::Out)),
-                text(format!(
-                    "{:.3} • {:.3} – {:.3}",
-                    live_pos as f64 / 1e6,
-                    src.start as f64 / 1e6,
-                    src.end as f64 / 1e6
-                ))
-                .font(fonts::GEIST_MONO)
-                .size(style::FONT_HUD * s),
-                btn(
-                    match src.scope {
-                        RippleScope::TrackOnly => "Track",
-                        RippleScope::LinkedTracks => "Linked",
-                        RippleScope::AllUnlockedTracks => "All",
-                    },
-                    Event::Scope
-                ),
-                btn("Insert", Event::Place(true)),
-                btn("Overwrite", Event::Place(false))
+                ElidedText::new(
+                    summary,
+                    style::FONT_HUD * s,
+                    fonts::GEIST_MONO,
+                    self.tokens.ui.text_secondary.to_iced()
+                )
             ]
-            .spacing(3.0 * s)
-            .align_y(Alignment::Center)
+            .width(Fill);
+            let tokens = self.tokens.clone();
+            return container(
+                row![info, scope, insert, overwrite]
+                    .spacing(3. * s)
+                    .align_y(Alignment::Center),
+            )
+            .width(Fill)
+            .height(Length::Shrink)
+            .padding([5.0 * s, 8.0 * s])
+            .clip(true)
+            .style(move |_| panel_container(&tokens))
+            .into();
+        }
+        let tokens = self.tokens.clone();
+        let scrubber = Element::new(monitor::SourceScrubber(self, src));
+        let timecode = Element::new(monitor::SourceTimecode(self, src));
+        #[cfg(test)]
+        let scrubber: Element<'a, Message> =
+            Element::new(Tagged::<SourceScrubberTag>::new(scrubber));
+        #[cfg(test)]
+        let timecode: Element<'a, Message> =
+            Element::new(Tagged::<SourceTimecodeTag>::new(timecode));
+        let playing = self.transport.is_playing();
+        let buttons = row![
+            btn("◀|", "Previous frame", Event::StepSource(-1)),
+            self.compact_button(
+                if playing { "Pause" } else { "Play" },
+                playing,
+                Message::TogglePlayback
+            ),
+            btn("|▶", "Next frame", Event::StepSource(1)),
+            self.icon_tooltip(
+                self.compact_button("I", false, Message::Action(Action::In)),
+                "Set In point (I)"
+            ),
+            self.icon_tooltip(
+                self.compact_button("O", false, Message::Action(Action::Out)),
+                "Set Out point (O)"
+            ),
+            scope,
+            insert,
+            overwrite
         ]
+        .spacing(3.0 * s)
+        .align_y(Alignment::Center);
+        #[cfg(test)]
+        let buttons: Element<'a, Message> = Element::new(Tagged::<SourceButtonsTag>::new(buttons));
+        container(
+            column![scrubber, timecode, buttons]
+                .spacing(4.0 * s)
+                .width(Fill),
+        )
+        .width(Fill)
+        .height(Length::Shrink)
+        .padding([5.0 * s, 8.0 * s])
+        .clip(true)
+        .style(move |_| panel_container(&tokens))
         .into()
+    }
+    pub(super) fn density(&self) -> Element<'_, Message> {
+        let n = self.layout.grid_columns.clamp(2, 5);
+        row![
+            self.icon_tooltip(
+                self.compact_button("−", false, Message::Browser(Event::Columns(n - 1))),
+                "Fewer columns"
+            ),
+            text(n.to_string()).size(style::FONT_HUD * self.tokens.ui_scale),
+            self.icon_tooltip(
+                self.compact_button("+", false, Message::Browser(Event::Columns(n + 1))),
+                "More columns"
+            )
+        ]
+        .align_y(Alignment::Center)
+        .into()
+    }
+    pub(super) fn list_tools<'a>(&'a self, query: &'a str, media: bool) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let ui = &self.tokens.ui;
+        let view = if media {
+            self.browser.media_view
+        } else {
+            self.browser.explorer_view
+        };
+        let edit = move |value| {
+            Message::Browser(if media {
+                Event::Search(value)
+            } else {
+                Event::Query(value)
+            })
+        };
+        let input = iced::widget::text_input("Search", query)
+            .padding(iced::Padding {
+                top: 3. * s,
+                bottom: 3. * s,
+                left: 5. * s,
+                right: if query.is_empty() { 5. * s } else { 22. * s },
+            })
+            .size(style::FONT_CONTROL * s)
+            .on_input(edit)
+            .style(move |_, status| {
+                let mut field = style::input_text(&self.tokens, false);
+                field.border.color = if matches!(
+                    status,
+                    iced::widget::text_input::Status::Hovered
+                        | iced::widget::text_input::Status::Focused { .. }
+                ) {
+                    ui.border_strong
+                } else {
+                    ui.border_subtle
+                }
+                .to_iced();
+                field
+            });
+        let mut search = iced::widget::stack![input].width(Fill);
+        if !query.is_empty() {
+            search = search.push(
+                container(self.icon_tooltip(
+                    self.compact_button("×", false, edit(String::new())),
+                    "Clear search",
+                ))
+                .align_right(Fill),
+            );
+        }
+        let mut tools = row![search].spacing(2. * s).align_y(Alignment::Center);
+        if !media {
+            tools = tools.push(
+                iced::widget::pick_list(
+                    ["All", "Video", "Audio", "Images", "LUTs", "Subtitles"],
+                    Some(self.browser.filter.unwrap_or("All")),
+                    |f| Message::Browser(Event::Filter(f)),
+                )
+                .width(74. * s)
+                .padding(3. * s)
+                .text_size(style::FONT_HUD * s)
+                .style(move |_, status| {
+                    style::pick_list_style(
+                        &self.tokens,
+                        matches!(status, iced::widget::pick_list::Status::Hovered),
+                    )
+                })
+                .menu_style(move |_| iced::overlay::menu::Style {
+                    background: ui.bg_panel.to_iced().into(),
+                    border: style::pick_list_style(&self.tokens, false).border,
+                    text_color: ui.text_primary.to_iced(),
+                    selected_text_color: ui.text_primary.to_iced(),
+                    selected_background: ui.bg_hover.to_iced().into(),
+                    shadow: Default::default(),
+                }),
+            );
+        }
+        for (glyph, mode, label) in [
+            (list::ViewIcon::List, ViewMode::List, "List view"),
+            (list::ViewIcon::Grid, ViewMode::Grid, "Grid view"),
+            (list::ViewIcon::Table, ViewMode::Table, "Table view"),
+        ] {
+            let active = view == mode;
+            let control = button(
+                canvas(list::ViewGlyph(&self.tokens, glyph))
+                    .width(22. * s)
+                    .height(22. * s),
+            )
+            .padding(0)
+            .width(22. * s)
+            .height(22. * s)
+            .on_press(Message::Browser(if media {
+                Event::MediaView(mode)
+            } else {
+                Event::ExplorerView(mode)
+            }))
+            .style(move |_, status| style::button_segment(&self.tokens, active, status));
+            tools = tools.push(self.icon_tooltip(control, label));
+        }
+        if !media {
+            let options = button(
+                canvas(list::ViewGlyph(&self.tokens, list::ViewIcon::Options))
+                    .width(22. * s)
+                    .height(22. * s),
+            )
+            .padding(0)
+            .on_press(Message::Browser(Event::Options))
+            .style(move |_, status| {
+                style::button_segment(&self.tokens, self.browser.options, status)
+            });
+            tools = tools.push(self.icon_tooltip(options, "View & sort options"));
+        } else if view == ViewMode::Grid {
+            tools = tools.push(self.density());
+        }
+        tools.height(24. * s).into()
+    }
+    pub(super) fn list_rule(&self) -> Element<'_, Message> {
+        container(space::horizontal())
+            .height(self.tokens.metrics.border_width)
+            .width(Fill)
+            .style(|_| container::Style {
+                background: Some(self.tokens.ui.border_subtle.to_iced().into()),
+                ..Default::default()
+            })
+            .into()
     }
     pub(super) fn explorer(&self) -> Element<'_, Message> {
         let b = &self.browser;
         let s = self.tokens.ui_scale;
         let favorites = &self.layout.explorer_favorites;
-        let btn = |name, event| self.compact_button(name, false, Message::Browser(event));
-        let mut body = column![
-            row![
-                btn("‹", Event::Back(false)),
-                btn("›", Event::Back(true)),
-                btn(
-                    "↑",
-                    Event::Browse(b.dir.parent().unwrap_or(Path::new("")).into())
-                ),
-                self.compact_button(
-                    "★",
-                    favorites.contains(&b.dir),
-                    Message::Browser(Event::Favorite)
-                ),
-                iced::widget::pick_list(
-                    ["All", "Video", "Audio", "Images", "LUTs"],
-                    Some(b.filter.unwrap_or("All")),
-                    |f| Message::Browser(Event::Filter(f))
-                )
-                .text_size(style::FONT_CONTROL * s)
-                .style(move |_theme, status| style::pick_list_style(
-                    &self.tokens,
-                    matches!(status, iced::widget::pick_list::Status::Hovered)
-                ))
-            ]
-            .spacing(2.0 * s)
-            .align_y(Alignment::Center),
-            text(if b.dir.as_os_str().is_empty() {
-                "Computer".into()
+        let h = style::COMPACT_HEIGHT * s;
+        let btn = |label, tip, event| -> Element<'_, Message> {
+            let control = button(text(label).size(style::FONT_CONTROL * s).center())
+                .width(h)
+                .height(h)
+                .padding(0)
+                .on_press(Message::Browser(event))
+                .style(|_, status| button_ghost(&self.tokens, status));
+            self.icon_tooltip(control, tip)
+        };
+        let mut crumbs =
+            row![btn("…", "Computer & Drives", Event::Browse(PathBuf::new()))].spacing(4. * s);
+        let parts = b.dir.ancestors().take(2).collect::<Vec<_>>();
+        for path in parts.into_iter().rev() {
+            let name = path.file_name().map_or_else(
+                || {
+                    if path.as_os_str().is_empty() {
+                        "Computer".into()
+                    } else {
+                        path.display().to_string()
+                    }
+                },
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let label = if name.chars().count() > 13 {
+                format!("{}…", name.chars().take(12).collect::<String>())
             } else {
-                b.dir.display().to_string()
-            })
-            .size(style::FONT_HUD * s),
-            row![
-                iced::widget::text_input("Search", &b.query)
-                    .on_input(|q| Message::Browser(Event::Query(q)))
-                    .size(style::FONT_CONTROL * s)
-                    .style(move |_, status| style::input_text(
-                        &self.tokens,
-                        matches!(status, iced::widget::text_input::Status::Focused { .. })
-                    )),
-                self.compact_button("Sequences", !b.expanded, Message::Browser(Event::Sequences))
-            ]
-            .spacing(2.0 * s)
-            .align_y(Alignment::Center)
-        ];
-        if !favorites.is_empty() {
-            let mut favorite_rows = column![].spacing(1.0 * s);
+                name
+            };
+            let color = if path == b.dir {
+                self.tokens.ui.text_primary
+            } else {
+                self.tokens.ui.text_secondary
+            };
+            crumbs = crumbs
+                .push(text("›").color(self.tokens.ui.text_muted.to_iced()))
+                .push(
+                    button(text(label).size(style::FONT_HUD * s).color(color.to_iced()))
+                        .padding([0., 3. * s])
+                        .on_press(Message::Browser(Event::Browse(path.into())))
+                        .style(|_, status| button_ghost(&self.tokens, status)),
+                );
+        }
+        let path = container(crumbs.align_y(Alignment::Center))
+            .padding([0., 5. * s])
+            .width(Fill)
+            .center_y(h)
+            .clip(true)
+            .style(|_| style::segmented_item(&self.tokens, false));
+        let nav = row![
+            btn("‹", "Back", Event::Back(false)),
+            btn("›", "Forward", Event::Back(true)),
+            btn(
+                "↑",
+                "Parent folder",
+                Event::Browse(b.dir.parent().unwrap_or(Path::new("")).into())
+            ),
+            path,
+            btn(
+                if favorites.contains(&b.dir) {
+                    "★"
+                } else {
+                    "☆"
+                },
+                "Toggle favorite",
+                Event::Favorite
+            )
+        ]
+        .height(24. * s)
+        .spacing(2. * s)
+        .align_y(Alignment::Center);
+        let mut body = column![nav, self.list_tools(&b.query, false), self.list_rule()];
+        if !favorites.is_empty() && !b.hide_favorites {
+            let mut chips = row![].spacing(2. * s);
             for path in favorites {
-                favorite_rows = favorite_rows.push(self.owned_compact_button(
-                    format!("★ {}", path.display()),
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy();
+                chips = chips.push(self.owned_compact_button(
+                    format!("★ {name}"),
                     false,
                     Message::Browser(Event::Browse(path.clone())),
                 ));
             }
-            let height = (favorites.len() as f32 * 23.0 * s)
-                .min(92.0 * s)
-                .max(23.0 * s);
+            body = body
+                .push(
+                    iced::widget::scrollable(chips)
+                        .direction(iced::widget::scrollable::Direction::Horizontal(
+                            Default::default(),
+                        ))
+                        .height(h),
+                )
+                .push(self.list_rule());
+        }
+        if b.error.is_some() || b.indices.is_empty() {
+            let denied = b
+                .error
+                .as_ref()
+                .is_some_and(|e| e.contains("permitted") || e.contains("denied"));
+            let (title, hint) = if denied {
+                ("Access denied", "Check folder permissions and try again.")
+            } else if b.error.is_some() {
+                ("Cannot open folder", "Check the location and try again.")
+            } else if !b.query.is_empty() || b.filter.is_some_and(|f| f != "All") {
+                ("No matches", "Try another search or filter.")
+            } else {
+                ("Folder is empty", "Choose another folder.")
+            };
             body = body.push(
-                iced::widget::scrollable(favorite_rows)
-                    .height(Length::Fixed(height))
-                    .width(Fill),
+                container(
+                    column![
+                        canvas(list::EmptyIcon(&self.tokens, denied))
+                            .width(36. * s)
+                            .height(36. * s),
+                        text(title).size(14. * s),
+                        text(hint).size(style::FONT_HUD * s),
+                        row![
+                            self.compact_button(
+                                "Go Back",
+                                false,
+                                Message::Browser(Event::Back(false))
+                            ),
+                            self.compact_button(
+                                "Retry",
+                                false,
+                                Message::Browser(Event::Refresh(b.dir.clone()))
+                            )
+                        ]
+                    ]
+                    .spacing(6. * s)
+                    .align_x(Alignment::Center),
+                )
+                .center(Fill),
             );
+        } else {
+            if b.explorer_view == ViewMode::Table {
+                let mut header = row![];
+                for (i, label) in ["Name", "Size", "Type", "Modified"].into_iter().enumerate() {
+                    header = header.push(
+                        button(
+                            text(b.sort_label(i, label)).size(10. * s).color(
+                                if b.sort == i {
+                                    self.tokens.ui.text_primary
+                                } else {
+                                    self.tokens.ui.text_muted
+                                }
+                                .to_iced(),
+                            ),
+                        )
+                        .padding(2.)
+                        .width(Length::FillPortion([35, 19, 17, 29][i]))
+                        .style(|_, status| button_ghost(&self.tokens, status))
+                        .on_press(Message::Browser(Event::Sort(i))),
+                    );
+                }
+                body = body.push(header);
+            }
+
+            {
+                let columns = if b.explorer_view == ViewMode::Grid {
+                    self.layout.grid_columns.clamp(2, 5) as usize
+                } else {
+                    1
+                };
+                let model = ExplorerListModel {
+                    cards: &b.cards,
+                    snapshot: &b.dir_snapshot,
+                    indices: &b.indices,
+                    selected_index: b
+                        .selected
+                        .as_deref()
+                        .and_then(|path| b.dir_snapshot.index_of_path(path)),
+                    expanded: b.expanded,
+                    epoch: b.scroll_epoch,
+                    content_revision: b.filter_revision,
+                    tokens: &self.tokens,
+                    view: b.explorer_view,
+                    columns,
+                    row_height: 30. * s,
+                };
+                let widget = CardListWidget::new(
+                    model,
+                    Arc::clone(&b.cards),
+                    Arc::clone(&self.snapshot),
+                    self.project_dir.clone(),
+                    Arc::clone(&b.drag),
+                );
+                body = body.push(widget);
+            }
         }
-        if let Some(err) = &b.error {
-            body = body.push(text(err).color(self.tokens.ui.danger.to_iced()));
-        }
-        let model = ExplorerListModel {
-            snapshot: &b.dir_snapshot,
-            indices: &b.indices,
-            selected_index: b
-                .selected
-                .as_deref()
-                .and_then(|path| b.dir_snapshot.index_of_path(path)),
-            expanded: b.expanded,
-            epoch: b.dir_epoch,
-            content_revision: b.listing,
-            tokens: &self.tokens,
-            row_height: 36.0 * s,
-        };
-        let widget = CardListWidget::new(
-            model,
-            Arc::clone(&b.cards),
-            Arc::clone(&self.snapshot),
-            self.project_dir.clone(),
-            Arc::clone(&b.drag),
-        );
-        body = body.push(widget);
-        container(body.height(Fill).width(Fill).spacing(3.0 * s))
+        let panel = container(body.height(Fill).width(Fill).spacing(2. * s))
+            .padding([6. * s, 8. * s])
             .height(Fill)
+            .width(Fill);
+        let layers = iced::widget::stack![panel];
+        if !b.options {
+            return layers.into();
+        }
+        let item = |label: String, active: bool, event| {
+            button(
+                text(label)
+                    .size(style::FONT_CONTROL * s)
+                    .align_y(Alignment::Center)
+                    .height(h),
+            )
             .width(Fill)
+            .padding([0., 6. * s])
+            .on_press(Message::Browser(event))
+            .style(move |_, status| {
+                if active {
+                    style::selected(&self.tokens, status)
+                } else {
+                    button_ghost(&self.tokens, status)
+                }
+            })
+        };
+        let mut options = column![
+            item("Show hidden".into(), b.hidden, Event::Hidden),
+            item("Group sequences".into(), !b.expanded, Event::Sequences),
+            item("Favorites".into(), !b.hide_favorites, Event::FavoritesBar),
+            self.list_rule()
+        ];
+        for (i, label) in [
+            "Sort by name",
+            "Sort by size",
+            "Sort by type",
+            "Sort by modified",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            options = options.push(item(b.sort_label(i, label), b.sort == i, Event::Sort(i)));
+        }
+        options = options.push(self.list_rule()).push(
+            row![
+                text("Columns").size(style::FONT_HUD * s),
+                space::horizontal(),
+                self.density()
+            ]
+            .padding([2. * s, 6. * s])
+            .width(Fill)
+            .align_y(Alignment::Center),
+        );
+        let menu = container(options)
+            .padding(5. * s)
+            .width(158. * s)
+            .style(|_| style::segmented_item(&self.tokens, false));
+        layers
+            .push(
+                iced::widget::mouse_area(space::horizontal().height(Fill))
+                    .on_press(Message::Browser(Event::Options)),
+            )
+            .push(
+                container(iced::widget::opaque(menu))
+                    .padding([58. * s, 8. * s])
+                    .align_right(Fill),
+            )
             .into()
     }
 }
 
 impl Source {
+    pub(super) fn still(&self) -> bool {
+        self.asset.kind == AssetKind::Image
+    }
+    pub(super) fn last_frame(&self) -> i64 {
+        (self.len
+            - if self.asset.kind.is_visual() {
+                self.snapshot
+                    .project()
+                    .canvas
+                    .fps
+                    .frame_to_us_round(1)
+                    .max(1)
+            } else {
+                1
+            })
+        .max(0)
+    }
+
     fn new(asset: Asset, mut canvas: CanvasSettings) -> Result<Self, CoreError> {
         let len = if asset.kind == AssetKind::Image {
             importing::STILL_IMPORT_DURATION_US
@@ -1040,6 +1645,7 @@ impl Source {
             .apply(Transaction::new("Source", EditSource::Human, commands))?
             .snapshot;
         Ok(Self {
+            peaks: Arc::default(),
             asset,
             snapshot,
             len,
@@ -1120,7 +1726,7 @@ mod tests {
         let bounds = node.bounds();
         let style = iced::advanced::renderer::Style::default();
         let mut clipboard = iced::advanced::clipboard::Null;
-        let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 40.0));
+        let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 140.0));
         let mut times = Vec::new();
         for row in 0..101 {
             let start = Instant::now();
@@ -1238,12 +1844,102 @@ mod tests {
         b.apply_snapshot(temp.path().to_path_buf(), files, false);
         assert_eq!(b.indices.len(), 3);
         b.query = "CLIP".into();
+        let revision = b.filter_revision;
         b.filter_entries();
+        assert_ne!(revision, b.filter_revision);
         assert_eq!(b.indices.len(), 2);
         assert!(list(temp.path(), &b.generation, b.listing + 1).is_err());
         Ok(())
     }
 
+    #[test]
+    fn grid_hit_testing_and_thumbnails_follow_column_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::list::CardListModel;
+        let app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        let temp = tempfile::tempdir()?;
+        for i in 0..7 {
+            std::fs::write(temp.path().join(format!("v{i}.mp4")), [])?;
+        }
+        let mut b = Browser::default();
+        let files = list(temp.path(), &b.generation, b.listing)?;
+        b.apply_snapshot(temp.path().into(), files, false);
+        for columns in 2..=5 {
+            let model = ExplorerListModel {
+                cards: &b.cards,
+                snapshot: &b.dir_snapshot,
+                indices: &b.indices,
+                selected_index: None,
+                expanded: false,
+                epoch: 1,
+                content_revision: 1,
+                tokens: &app.tokens,
+                view: ViewMode::Grid,
+                columns,
+                row_height: 100.,
+            };
+            assert_eq!(model.row_count(), 7_usize.div_ceil(columns));
+            for width in [230., 480.] {
+                let (col, _) = model
+                    .cell_at(0, width - 1., width)
+                    .ok_or("missing last cell")?;
+                assert_eq!(col, columns - 1);
+                let rect = model.thumb_rect(0, col, width).ok_or("missing thumbnail")?;
+                assert!((rect.width * 9. - rect.height * 16.).abs() < 0.001);
+                assert!(rect.x + rect.width <= width);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn table_shows_direction_only_for_active_column() {
+        let mut browser = Browser::default();
+        assert_eq!(browser.sort_label(0, "Name"), "Name ▲");
+        assert_eq!(browser.sort_label(1, "Size"), "Size");
+        browser.reverse = true;
+        assert_eq!(browser.sort_label(0, "Name"), "Name ▼");
+    }
+    #[test]
+    fn folders_first_in_both_directions() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        std::fs::create_dir(temp.path().join("z"))?;
+        std::fs::write(temp.path().join("a"), [])?;
+        let mut b = Browser::default();
+        let files = list(temp.path(), &b.generation, b.listing)?;
+        b.apply_snapshot(temp.path().into(), files, false);
+        for sort in 0..4 {
+            for reverse in [true, false] {
+                b.sort = sort;
+                b.reverse = reverse;
+                b.filter_entries();
+                assert!(b.dir_snapshot.is_folder(b.indices[0] as usize));
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn hidden_entries_and_size_sort_use_snapshot_stats() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        for (name, size) in [(".hidden", 2), ("large", 8), ("small", 1)] {
+            std::fs::write(temp.path().join(name), vec![0; size])?;
+        }
+        let mut b = Browser::default();
+        let files = list(temp.path(), &b.generation, b.listing)?;
+        b.apply_snapshot(temp.path().into(), files, false);
+        assert_eq!(b.indices.len(), 2);
+        b.dir_snapshot = Arc::new(b.dir_snapshot.with_stats());
+        b.sort = 1;
+        b.hidden = true;
+        b.filter_entries();
+        assert_eq!(
+            b.indices
+                .iter()
+                .map(|&i| b.dir_snapshot.stats(i as usize).0)
+                .collect::<Vec<_>>(),
+            [1, 2, 8]
+        );
+        Ok(())
+    }
     #[test]
     fn select_asset_does_not_steal_program_monitor() -> Result<(), Box<dyn std::error::Error>> {
         let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
@@ -1255,6 +1951,35 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn square_source_uses_its_own_canvas_for_preview() -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(Project::new(CanvasSettings {
+            width: 1280,
+            height: 720,
+            ..Default::default()
+        }))?;
+        app.preview_controller.set_viewport_size(1280, 720);
+        for kind in [AssetKind::Video, AssetKind::Image] {
+            app.open_source(Asset::new(
+                "square".into(),
+                kind,
+                "square.png",
+                "/tmp/square.png",
+                AssetMetadata {
+                    width: 540,
+                    height: 540,
+                    duration_us: 2_000_000,
+                    ..Default::default()
+                },
+            ));
+            let req = app.preview_controller.current_request();
+            assert_eq!((req.viewport_width, req.viewport_height), (720, 720));
+            app.restore_program_monitor();
+            let req = app.preview_controller.current_request();
+            assert_eq!((req.viewport_width, req.viewport_height), (1280, 720));
+        }
+        Ok(())
+    }
     #[test]
     fn source_image_insert_stays_static_and_video_audio_is_linked()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1271,6 +1996,10 @@ mod tests {
             },
         );
         app.open_source(image);
+        let _ = app.update(Message::TogglePlayback);
+        let _ = app.update(Message::StepFrame(1));
+        assert!(!app.transport.is_playing());
+        assert_eq!(app.transport.playhead_us(), 0);
         let _ = app.browser_event(Seek(1_000_000));
         let _ = app.update(Message::Action(Action::In));
         let _ = app.browser_event(Seek(3_000_000));
@@ -1394,6 +2123,9 @@ mod tests {
         assert_eq!(audio.clips.len(), 1);
         assert_eq!(audio.clips[0].audio.stream_index, 1);
         assert_eq!(app.transport.end_us(), 2_000_000);
+        app.browser.source.as_mut().ok_or("source")?.pos = 14_212_000;
+        app.enter_source_monitor();
+        assert_eq!(app.transport.playhead_us(), 1_999_999);
         let _ = app.browser_event(Program(false));
         assert_eq!(
             app.transport.end_us(),
@@ -1702,6 +2434,152 @@ mod tests {
         app.undo()?;
         app.undo()?;
         assert!(app.snapshot.project().assets.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn source_seek_release_resumes_playback_only_when_it_was_playing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        let asset = Asset::new(
+            "source".into(),
+            AssetKind::Video,
+            "clip.mp4",
+            "/tmp/clip-source-resume.mp4",
+            AssetMetadata {
+                duration_us: 2_000_000,
+                width: 640,
+                height: 360,
+                ..Default::default()
+            },
+        );
+        app.open_source(asset);
+        let _ = app.update(Message::TogglePlayback);
+        assert!(app.transport.is_playing());
+        let _ = app.browser_event(Seek(500_000));
+        assert!(!app.transport.is_playing(), "press pauses during scrub");
+        assert!(app.browser.resume_after_scrub);
+        let _ = app.browser_event(Seek(900_000));
+        let _ = app.browser_event(SeekRelease);
+        assert!(app.transport.is_playing(), "release resumes playback");
+        assert!(!app.browser.resume_after_scrub);
+
+        let _ = app.update(Message::TogglePlayback);
+        assert!(!app.transport.is_playing());
+        let _ = app.browser_event(Seek(300_000));
+        assert!(!app.browser.resume_after_scrub);
+        assert!(!app.transport.is_playing());
+        let _ = app.browser_event(SeekRelease);
+        assert!(!app.transport.is_playing(), "paused source stays paused");
+        assert!(!app.browser.resume_after_scrub);
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_scrub_clears_source_scrubbing_without_resuming_playback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        let asset = Asset::new(
+            "source".into(),
+            AssetKind::Video,
+            "clip.mp4",
+            "/tmp/clip-source-cancel.mp4",
+            AssetMetadata {
+                duration_us: 2_000_000,
+                width: 640,
+                height: 360,
+                ..Default::default()
+            },
+        );
+        app.open_source(asset);
+        let _ = app.update(Message::TogglePlayback);
+        assert!(app.transport.is_playing());
+        let _ = app.browser_event(Seek(400_000));
+        assert!(app.browser.source_scrubbing.load(Ordering::Acquire));
+        assert!(app.browser.resume_after_scrub);
+        let _ = app.browser_event(CancelScrub);
+        assert!(!app.browser.source_scrubbing.load(Ordering::Acquire));
+        assert!(!app.browser.resume_after_scrub);
+        assert!(!app.transport.is_playing());
+        Ok(())
+    }
+
+    #[test]
+    fn columns_keep_options_open_while_menus_and_modal_close_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        app.browser.options = true;
+        let _ = app.browser_event(Columns(4));
+        assert!(app.browser.options);
+        assert_eq!(app.layout.grid_columns, 4);
+
+        app.browser.options = true;
+        let _ = app.update(Message::TopMenu(TopMenu::File));
+        assert!(!app.browser.options, "opening File closes the options menu");
+
+        app.browser.options = true;
+        let _ = app.update(Message::Menu(iced::Point::ORIGIN, None, None, 0));
+        assert!(!app.browser.options, "context menu closes the options menu");
+
+        app.browser.options = true;
+        let _ = app.update(Message::MediaMenu(
+            iced::Point::ORIGIN,
+            MediaMenuTarget::Empty,
+        ));
+        assert!(!app.browser.options, "media menu closes the options menu");
+
+        app.browser.options = true;
+        let _ = app.update(Message::OpenProjectSettings);
+        assert!(!app.browser.options, "modal closes the options menu");
+
+        app.browser.options = true;
+        let _ = app.update(Message::Action(Action::Close));
+        assert!(!app.browser.options, "Escape closes the options menu");
+        Ok(())
+    }
+
+    #[test]
+    fn folders_never_open_explorer_tooltip_in_any_view_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::list::CardListModel;
+        let app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        let temp = tempfile::tempdir()?;
+        std::fs::create_dir(temp.path().join("folder"))?;
+        std::fs::write(temp.path().join("clip.mp4"), [])?;
+        let mut browser = Browser::default();
+        let snapshot = list(temp.path(), &browser.generation, 0)?;
+        browser.apply_snapshot(temp.path().into(), snapshot, false);
+        let folder_position = browser
+            .indices
+            .iter()
+            .position(|&index| browser.dir_snapshot.is_folder(index as usize))
+            .ok_or("missing folder")?;
+        let file_position = browser
+            .indices
+            .iter()
+            .position(|&index| !browser.dir_snapshot.is_folder(index as usize))
+            .ok_or("missing file")?;
+        for view in [ViewMode::List, ViewMode::Grid, ViewMode::Table] {
+            let columns = if view == ViewMode::Grid { 2 } else { 1 };
+            let model = ExplorerListModel {
+                cards: &browser.cards,
+                snapshot: &browser.dir_snapshot,
+                indices: &browser.indices,
+                selected_index: None,
+                expanded: false,
+                epoch: 1,
+                content_revision: 1,
+                tokens: &app.tokens,
+                view,
+                columns,
+                row_height: 30.,
+            };
+            assert!(
+                !model.cell_inspectable(folder_position / columns, folder_position % columns),
+                "{view:?}"
+            );
+            assert!(model.cell_inspectable(file_position / columns, file_position % columns));
+        }
         Ok(())
     }
 }

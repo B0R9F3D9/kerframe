@@ -1487,6 +1487,7 @@ impl App {
         self.browser.drag.store(None);
         self.browser.active = false;
         self.browser.source = None;
+        self.browser.reset_media_stats();
         self.browser.open += 1;
         self.project_generation = self.project_generation.wrapping_add(1).max(1);
         self.meter_generation
@@ -1657,6 +1658,7 @@ impl App {
         if self.browser.active && self.browser.source.is_some() {
             if let Some(src) = &self.browser.source {
                 self.transport.update_project(Arc::clone(&src.snapshot));
+                self.transport.update_end_us(src.len());
             }
         } else {
             self.transport
@@ -1767,9 +1769,23 @@ impl App {
             .take();
         match result {
             Some(Ok(playback)) => {
-                playback.update_project(Arc::clone(&self.snapshot));
-                self.transport
-                    .update_end_us(transport_end_us(self.snapshot.project()));
+                let snapshot = self
+                    .browser
+                    .source
+                    .as_ref()
+                    .filter(|_| self.browser.active)
+                    .map_or(&self.snapshot, |src| &src.snapshot);
+                playback.update_project(Arc::clone(snapshot));
+                self.transport.update_end_us(
+                    self.browser
+                        .source
+                        .as_ref()
+                        .filter(|_| self.browser.active)
+                        .map_or_else(
+                            || transport_end_us(self.snapshot.project()),
+                            browser::Source::len,
+                        ),
+                );
                 self.transport.attach_playback(playback);
             }
             Some(Err(error)) => {
@@ -1790,6 +1806,30 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if !matches!(
+            message,
+            Message::Browser(..)
+                | Message::TransportEvent(_)
+                | Message::TransportStatus
+                | Message::PreviewInitialized
+                | Message::PlaybackInitialized
+                | Message::TimelineMediaReady
+                | Message::ToastTick
+                | Message::ToastHover(_)
+                | Message::Reveal
+                | Message::Revealed(_)
+                | Message::DismissActionError
+                | Message::Frame
+                | Message::ColorSpaceChecked { .. }
+                | Message::WindowOpened(_)
+                | Message::WindowResized(_)
+                | Message::SystemFontsScan
+                | Message::SystemFontsLoaded
+                | Message::TopMenuCursor(_)
+                | Message::SubmenuGraceElapsed { .. }
+        ) {
+            self.browser.options = false;
+        }
         if matches!(message, Message::Action(Action::Close)) && self.active_menu.is_some() {
             self.dismiss_top_menu();
             return Task::none();
@@ -2080,9 +2120,20 @@ impl App {
                 }
                 Task::none()
             }
+            Message::TogglePlayback | Message::StepFrame(_)
+                if self.browser.active
+                    && self
+                        .browser
+                        .source
+                        .as_ref()
+                        .is_some_and(browser::Source::still) =>
+            {
+                Task::none()
+            }
             Message::TogglePlayback => {
                 self.reset_scrub();
                 self.preview_controller.toggle_playback();
+                self.browser.cards.wake_workers();
                 if self.browser.active
                     && !self.transport.is_playing()
                     && let Some(src) = &mut self.browser.source
@@ -2142,7 +2193,18 @@ impl App {
                 Task::none()
             }
             Message::TransportEvent(event) => {
+                let ended = matches!(event.event, kerframe_audio::PlaybackEvent::EndOfInput);
                 let refresh = self.transport.apply_transport_event(event);
+                if refresh
+                    && ended
+                    && !self.transport.is_playing()
+                    && self.browser.active
+                    && let Some(src) = self.browser.source.as_mut()
+                {
+                    src.pos = src.last_frame();
+                    self.transport.seek(src.pos);
+                    self.browser.cards.wake_workers();
+                }
                 if refresh {
                     self.reset_scrub();
                     self.submit_preview_request();
@@ -2654,8 +2716,13 @@ impl App {
         let source = self.browser.source.as_ref().filter(|_| self.browser.active);
         let empty_project = source.is_none() && project_is_empty(self.snapshot.project());
         let controller = Arc::clone(&self.preview_controller);
-        let preview_fps = self.snapshot.project().canvas.fps;
+        let c = source.map_or(&self.snapshot.project().canvas, |src| {
+            &src.snapshot.project().canvas
+        });
+        let preview_fps = c.fps;
+        let last = source.map(browser::Source::last_frame);
         let frame_state = Arc::new(move |playhead_us: TimeUs| -> PlayerFrameState {
+            let playhead_us = last.map_or(playhead_us, |end| playhead_us.min(end));
             if empty_project {
                 return PlayerFrameState::Clear;
             }
@@ -2694,6 +2761,12 @@ impl App {
             Arc::clone(&is_playing),
         );
 
+        let playhead: Arc<dyn Fn() -> TimeUs + Send + Sync> = if self.browser.active {
+            let saved = self.browser.program_playhead;
+            Arc::new(move || saved)
+        } else {
+            playhead
+        };
         let toolbar = self.toolbar(size);
         let ruler_program = TimelineProgram::new(
             Arc::clone(&self.snapshot),
@@ -2715,9 +2788,8 @@ impl App {
             .width(Fill)
             .height(Length::Fixed(crate::timeline::RULER_HEIGHT * scale))
             .into();
-        let c = &self.snapshot.project().canvas;
         let dimensions = (c.width, c.height);
-        let player_widget = shader(player.with_native_size(self.native_zoom.then_some(dimensions)))
+        let player_widget = shader(player.with_canvas(dimensions, self.native_zoom))
             .width(Fill)
             .height(Fill);
         let mut player_widget = iced::widget::stack![player_widget].width(Fill).height(Fill);
@@ -2767,11 +2839,14 @@ impl App {
             }
             space().into()
         });
-        let player_widget: Element<'_, Message> =
-            iced::widget::stack![player_widget, viewport_reporter.width(Fill).height(Fill)]
-                .width(Fill)
-                .height(Fill)
-                .into();
+        let player_widget: Element<'_, Message> = container(iced::widget::stack![
+            player_widget,
+            viewport_reporter.width(Fill).height(Fill)
+        ])
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .into();
         let meters_widget = canvas(meters).width(Fill).height(Fill);
         let playing = self.transport.is_playing();
         let transport_group = row![
@@ -2906,6 +2981,18 @@ impl App {
             Some(src) => self.source_controls(src),
             None => transport_panel.into(),
         };
+        let player_widget: Element<'_, Message> = match source.and_then(|src| self.audio_view(src))
+        {
+            Some(audio) => container(audio).width(Fill).height(Fill).clip(true).into(),
+            None => player_widget,
+        };
+        #[cfg(test)]
+        let player_widget: Element<'_, Message> =
+            Element::new(browser::Tagged::<browser::PlayerTag>::new(player_widget));
+        #[cfg(test)]
+        let transport_panel: Element<'_, Message> = Element::new(browser::Tagged::<
+            browser::SourceControlsTag,
+        >::new(transport_panel));
         let mut center_column = column![program_bar, player_widget, transport_panel];
         if let Some(canvas) = self.match_banner.as_ref() {
             let summary = importing::canvas_summary(canvas);
@@ -3043,6 +3130,10 @@ impl App {
         .width(Fill)
         .height(Length::Fixed(layout.timeline_height_px * scale))
         .into();
+        #[cfg(test)]
+        let timeline_area: Element<'_, Message> = Element::new(browser::Tagged::<
+            browser::TimelineAreaTag,
+        >::new(timeline_area));
         let logical_width = size.width / scale.max(0.01);
         let logical_height = size.height / scale.max(0.01);
         let (max_left, _, _) = crate::clamp_layout_values(
@@ -3555,7 +3646,8 @@ impl App {
         let cards_events = if matches!(
             self.layout.active_left_tab,
             LeftTab::Explorer | LeftTab::Media
-        ) {
+        ) || self.browser.active
+        {
             browser_cards_event_subscription(Arc::clone(&self.browser.cards))
         } else {
             Subscription::none()
@@ -12977,5 +13069,143 @@ mod tests {
             super::runtime_event_message(space, iced::event::Status::Ignored, window),
             Some(Message::TogglePlayback)
         );
+    }
+
+    #[test]
+    fn source_controls_do_not_overlap_player_or_timeline_for_video_and_still()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::advanced::layout;
+        use iced::advanced::widget::Tree;
+        use std::any::Any;
+        use std::marker::PhantomData;
+
+        #[derive(Default)]
+        struct BoundsProbe {
+            player: Option<Rectangle>,
+            controls: Option<Rectangle>,
+            scrubber: Option<Rectangle>,
+            timecode: Option<Rectangle>,
+            buttons: Option<Rectangle>,
+            timeline: Option<Rectangle>,
+        }
+        impl iced::advanced::widget::Operation for BoundsProbe {
+            fn traverse(
+                &mut self,
+                operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+            ) {
+                operate(self);
+            }
+            fn custom(
+                &mut self,
+                _: Option<&iced::widget::Id>,
+                bounds: Rectangle,
+                state: &mut dyn Any,
+            ) {
+                if state.is::<PhantomData<super::browser::PlayerTag>>() {
+                    self.player = Some(bounds);
+                } else if state.is::<PhantomData<super::browser::SourceControlsTag>>() {
+                    self.controls = Some(bounds);
+                } else if state.is::<PhantomData<super::browser::SourceScrubberTag>>() {
+                    self.scrubber = Some(bounds);
+                } else if state.is::<PhantomData<super::browser::SourceTimecodeTag>>() {
+                    self.timecode = Some(bounds);
+                } else if state.is::<PhantomData<super::browser::SourceButtonsTag>>() {
+                    self.buttons = Some(bounds);
+                } else if state.is::<PhantomData<super::browser::TimelineAreaTag>>() {
+                    self.timeline = Some(bounds);
+                }
+            }
+        }
+        fn overlaps(a: Rectangle, b: Rectangle) -> bool {
+            a.x < b.x + b.width
+                && b.x < a.x + a.width
+                && a.y < b.y + b.height
+                && b.y < a.y + a.height
+        }
+
+        ensure_test_fonts();
+        let mut renderer = test_renderer()?;
+        let size = iced::Size::new(1200.0, 800.0);
+        for (kind, name) in [
+            (kerframe_core::AssetKind::Video, "source.mp4"),
+            (kerframe_core::AssetKind::Image, "source.png"),
+        ] {
+            let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+            app.show_welcome = false;
+            let metadata = kerframe_core::AssetMetadata {
+                duration_us: 2_000_000,
+                width: 640,
+                height: 360,
+                fps: Some(Rational::new(30, 1)),
+                ..Default::default()
+            };
+            app.open_source(kerframe_core::Asset::new(
+                "source".into(),
+                kind,
+                name,
+                format!("/tmp/{name}"),
+                metadata,
+            ));
+            let mut element = app.view();
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, size),
+            );
+            let mut probe = BoundsProbe::default();
+            element.as_widget_mut().operate(
+                &mut tree,
+                layout::Layout::new(&node),
+                &renderer,
+                &mut probe,
+            );
+            let player = probe.player.ok_or("missing player bounds")?;
+            let controls = probe.controls.ok_or("missing source controls bounds")?;
+            let timeline = probe.timeline.ok_or("missing timeline bounds")?;
+            assert!(
+                player.y + player.height <= controls.y + 0.01,
+                "{kind:?}: player {player:?} overlaps source controls {controls:?}"
+            );
+            assert!(
+                controls.y + controls.height <= timeline.y + 0.01,
+                "{kind:?}: source controls {controls:?} overlaps timeline {timeline:?}"
+            );
+            assert!(
+                controls.y >= player.y && controls.height < player.height,
+                "{kind:?}: source controls must shrink below the fill player"
+            );
+            if kind == kerframe_core::AssetKind::Video {
+                let scrubber = probe.scrubber.ok_or("missing scrubber bounds")?;
+                let timecode = probe.timecode.ok_or("missing timecode bounds")?;
+                let buttons = probe.buttons.ok_or("missing source buttons bounds")?;
+                assert!(
+                    (scrubber.height - 18.0 * app.tokens.ui_scale).abs() < 0.01,
+                    "scrubber is a pure 18px bar: {scrubber:?}"
+                );
+                assert!(!overlaps(scrubber, timecode));
+                assert!(!overlaps(scrubber, buttons));
+                assert!(!overlaps(timecode, buttons));
+                assert!(scrubber.y + scrubber.height <= timecode.y + 0.01);
+                assert!(timecode.y + timecode.height <= buttons.y + 0.01);
+                for inner in [scrubber, timecode, buttons] {
+                    assert!(
+                        inner.y >= controls.y
+                            && inner.y + inner.height <= controls.y + controls.height + 0.01,
+                        "{kind:?}: inner {inner:?} escapes controls {controls:?}"
+                    );
+                }
+            }
+            element.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &app.theme(),
+                &iced::advanced::renderer::Style::default(),
+                layout::Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &node.bounds(),
+            );
+        }
+        Ok(())
     }
 }
