@@ -9,7 +9,7 @@ use kerframe_core::{Asset, AssetId, AssetKind, MediaBinId, Project};
 use super::view_mode::ViewMode;
 
 #[derive(Default)]
-pub(super) struct MediaListCache {
+pub(crate) struct MediaListCache {
     identity: u64,
     revision: u64,
     search: String,
@@ -23,7 +23,7 @@ pub(super) struct MediaListCache {
     rows: std::sync::Arc<MediaRows>,
 }
 
-pub(super) struct MediaRows {
+pub(crate) struct MediaRows {
     pub epoch: u64,
     pub content_revision: u64,
     pub view: ViewMode,
@@ -36,20 +36,20 @@ pub(super) struct MediaRows {
     pub usage: BTreeMap<AssetId, u32>,
 }
 
-pub(super) struct MediaRow {
+pub(crate) struct MediaRow {
     pub kind: MediaRowKind,
     pub height_logical: f32,
     pub cells: Vec<MediaCell>,
     pub depth: usize,
 }
 
-pub(super) enum MediaRowKind {
+pub(crate) enum MediaRowKind {
     Bin { id: MediaBinId, name: String },
     Assets,
 }
 
 #[derive(Clone)]
-pub(super) enum MediaCell {
+pub(crate) enum MediaCell {
     Bin(MediaBinId),
     Asset(AssetId),
 }
@@ -99,7 +99,7 @@ fn hash_epoch(
 }
 
 impl MediaListCache {
-    pub(super) fn rows(
+    pub(crate) fn rows(
         &mut self,
         snapshot: &std::sync::Arc<kerframe_core::ProjectSnapshot>,
         search: &str,
@@ -171,7 +171,7 @@ fn bin_subtree(project: &Project, root: &MediaBinId) -> BTreeSet<MediaBinId> {
     selected
 }
 
-pub(super) fn asset_matches(asset: &Asset, query_lower: &str) -> bool {
+pub(crate) fn asset_matches(asset: &Asset, query_lower: &str) -> bool {
     if query_lower.is_empty() {
         return true;
     }
@@ -179,7 +179,7 @@ pub(super) fn asset_matches(asset: &Asset, query_lower: &str) -> bool {
     name.contains(query_lower)
 }
 
-pub(super) fn asset_display_name(asset: &Asset) -> String {
+pub(crate) fn asset_display_name(asset: &Asset) -> String {
     Path::new(&asset.relative_path)
         .file_name()
         .or_else(|| Path::new(&asset.fallback_absolute_path).file_name())
@@ -187,7 +187,7 @@ pub(super) fn asset_display_name(asset: &Asset) -> String {
         .unwrap_or_else(|| asset.id.to_string())
 }
 
-pub(super) fn asset_kind_label(kind: AssetKind) -> &'static str {
+pub(crate) fn asset_kind_label(kind: AssetKind) -> &'static str {
     match kind {
         AssetKind::Video => "Video",
         AssetKind::Audio => "Audio",

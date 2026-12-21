@@ -1,6 +1,7 @@
 //! Browser event handling and source-monitor placement operations.
 
 use super::*;
+use crate::app::import_contract;
 
 fn prepared_asset(p: import_contract::PreparedImport, id: AssetId) -> Option<Asset> {
     if let import_contract::PreparedImport::Media {

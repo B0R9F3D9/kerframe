@@ -26,7 +26,7 @@ impl App {
         )
     }
 
-    pub(super) fn from_settings_with_runtime(
+    pub(crate) fn from_settings_with_runtime(
         settings: Settings,
         registry: ThemeRegistry,
         gpu_slot: Arc<GpuContextSlot>,
@@ -43,7 +43,7 @@ impl App {
         )
     }
 
-    pub(super) fn from_settings_with_runtime_and_recovery(
+    pub(crate) fn from_settings_with_runtime_and_recovery(
         settings: Settings,
         registry: ThemeRegistry,
         gpu_slot: Arc<GpuContextSlot>,
@@ -189,7 +189,7 @@ impl App {
         app
     }
 
-    pub(super) fn configure_browser_busy_probe(&self) {
+    pub(crate) fn configure_browser_busy_probe(&self) {
         let transport = Arc::clone(&self.transport);
         let preview = Arc::clone(&self.preview_controller);
         let scrubbing = self.browser.source_scrubbing_handle();
@@ -209,7 +209,7 @@ impl App {
         Self::try_from_editor_options_with_init(options, settings, registry, None, None)
     }
 
-    pub(super) fn try_from_editor_options_with_init(
+    pub(crate) fn try_from_editor_options_with_init(
         options: EditorOptions,
         settings: Settings,
         registry: ThemeRegistry,
@@ -228,7 +228,7 @@ impl App {
         )
     }
 
-    pub(super) fn try_from_editor_options_with_runtime(
+    pub(crate) fn try_from_editor_options_with_runtime(
         options: EditorOptions,
         settings: Settings,
         registry: ThemeRegistry,
@@ -389,7 +389,7 @@ impl App {
     /// Schedules heavy GPU preview initialization and deferred audio worker startup after the
     /// first window frame is presented. Errors and readiness arrive as iced tasks; the latest
     /// project snapshot and playhead are used when initialization finishes.
-    pub(super) fn background_init_task(&mut self) -> Task<Message> {
+    pub(crate) fn background_init_task(&mut self) -> Task<Message> {
         let mut tasks = vec![self.browse_home()];
         if self.startup_project_path.is_some() {
             if let Some(path) = self.startup_project_path.take() {

@@ -1,0 +1,8 @@
+//! Shared application domain models, editing actions and import/view contracts.
+
+pub(crate) mod actions;
+pub(crate) mod import_contract;
+pub(crate) mod media_model;
+pub(crate) mod view_mode;
+
+pub use actions::Action;

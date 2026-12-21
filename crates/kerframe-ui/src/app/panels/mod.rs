@@ -8,7 +8,7 @@ use iced::advanced::{Clipboard, Shell};
 use iced::widget::{column, mouse_area, opaque, pin, responsive, stack, text_input};
 use iced::{Background, Border, Point, Rectangle, Shadow, Size, Vector, mouse};
 use kerframe_core::PropertyChange as P;
-#[path = "panels/menu.rs"]
+#[path = "menu.rs"]
 mod menu_entries;
 use super::menu::{self, MenuWidth};
 

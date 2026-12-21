@@ -1,44 +1,28 @@
 //! Native `iced` application shell wiring themes, fonts, timeline, player and meters.
 
-#[path = "runtime/action.rs"]
-mod action;
-#[path = "runtime/actions.rs"]
-mod actions;
-#[path = "runtime/controls.rs"]
-mod controls;
-#[path = "runtime/import_contract.rs"]
-mod import_contract;
-#[path = "runtime/media_model.rs"]
-mod media_model;
-#[path = "runtime/view_mode.rs"]
-mod view_mode;
-pub use view_mode::ViewMode;
-#[path = "runtime/attributes.rs"]
-mod attributes;
-#[path = "runtime/boot.rs"]
-mod boot;
 mod browser;
-#[path = "runtime/elided.rs"]
-mod elided;
 mod headers;
 mod importing;
 mod media_panel;
-mod menu;
+mod model;
 mod panels;
 mod project_io;
+mod runtime;
 mod still_frame;
-#[path = "runtime/subscriptions.rs"]
-mod subscriptions;
 mod top_menu;
-#[path = "runtime/update.rs"]
-mod update;
-#[path = "runtime/view.rs"]
-mod view;
-pub use action::Action;
-use elided::ElidedText;
-pub use subscriptions::{run, run_editor, run_editor_with_init, run_editor_with_init_and_handler};
+mod widgets;
+
+pub use model::Action;
+pub use model::view_mode::ViewMode;
+pub use runtime::subscriptions::{
+    run, run_editor, run_editor_with_init, run_editor_with_init_and_handler,
+};
 pub use top_menu::TopMenu;
+
+pub(crate) use model::{actions, import_contract, media_model, view_mode};
 use top_menu::{MenuItemId, SafeTriangle, SubmenuId};
+use widgets::elided::ElidedText;
+pub(super) use widgets::{controls, elided, menu};
 type MenuTarget = (iced::Point, Option<ClipId>, Option<TrackId>, TimeUs);
 use kerframe_core::{PropertyChange, Track, TrackKind};
 use std::cell::RefCell;
@@ -508,7 +492,7 @@ pub struct App {
     timeline_tool: TimelineTool,
     selected_clips: BTreeSet<ClipId>,
     selection_anchor: Option<ClipId>,
-    attributes_clipboard: Option<attributes::ClipAttributes>,
+    attributes_clipboard: Option<actions::ClipAttributes>,
     proxy_assets: BTreeSet<AssetId>,
     clipboard: TimelineClipboard,
     menu: Option<MenuTarget>,
@@ -1053,7 +1037,7 @@ impl App {
         let Some((track, _, clip)) = self.snapshot.project().find_clip(&id) else {
             return false;
         };
-        self.attributes_clipboard = Some(attributes::ClipAttributes::from_clip(clip, track.kind));
+        self.attributes_clipboard = Some(actions::ClipAttributes::from_clip(clip, track.kind));
         true
     }
 
@@ -1072,7 +1056,7 @@ impl App {
                 let Some((track, _, clip)) = project.find_clip(&id) else {
                     continue;
                 };
-                commands.extend(attributes::paste_attribute_commands(
+                commands.extend(actions::paste_attribute_commands(
                     &clipboard,
                     project,
                     &self.engine,
@@ -1412,9 +1396,6 @@ impl App {
         self.rename_focus = None;
     }
 }
-
-#[cfg(test)]
-mod tests_34b;
 
 #[cfg(test)]
 mod tests;

@@ -4,7 +4,7 @@ use super::*;
 use iced::widget::column;
 
 impl App {
-    pub(super) fn view<'a>(&'a self) -> Element<'a, Message> {
+    pub(crate) fn view<'a>(&'a self) -> Element<'a, Message> {
         let cache_changed = {
             let mut key = self.timeline_key.borrow_mut();
             let changed = key.as_ref().is_none_or(|previous| {
@@ -40,7 +40,7 @@ impl App {
         self.toast(editor)
     }
 
-    pub(super) fn editor_view<'a>(&'a self, size: iced::Size) -> Element<'a, Message> {
+    pub(crate) fn editor_view<'a>(&'a self, size: iced::Size) -> Element<'a, Message> {
         let viewport =
             self.with_track_heights(self.timeline_view.viewport(self.timeline_bounds.0.max(1.0)));
         let scale = self.tokens.ui_scale;
@@ -609,7 +609,7 @@ impl App {
             })
             .into()
     }
-    pub(super) fn preview_failure(&self) -> Option<String> {
+    pub(crate) fn preview_failure(&self) -> Option<String> {
         if let Some(error) = self
             .preview_error
             .as_ref()
@@ -623,7 +623,7 @@ impl App {
             .filter(|error| !error.is_empty())
     }
 
-    pub(super) fn status_line(&self) -> Option<(String, bool)> {
+    pub(crate) fn status_line(&self) -> Option<(String, bool)> {
         if let Some(error) = self.preview_failure() {
             return Some((error, true));
         }
@@ -631,7 +631,7 @@ impl App {
         (!status.is_empty()).then_some((status, false))
     }
 
-    pub(super) fn status_widget<'a>(&'a self, scale: f32) -> Element<'a, Message> {
+    pub(crate) fn status_widget<'a>(&'a self, scale: f32) -> Element<'a, Message> {
         let Some((label, is_error)) = self.status_line() else {
             return space::horizontal().into();
         };
@@ -658,7 +658,7 @@ impl App {
         .into()
     }
 
-    pub(super) fn history_button(&self, msg: Message, enabled: bool) -> Element<'_, Message> {
+    pub(crate) fn history_button(&self, msg: Message, enabled: bool) -> Element<'_, Message> {
         let s = self.tokens.ui_scale;
         let color = if enabled {
             self.tokens.ui.text_primary
@@ -683,7 +683,7 @@ impl App {
         .style(|_, st| button_ghost(&self.tokens, st))
         .into()
     }
-    pub(super) fn toolbar_button<'a>(
+    pub(crate) fn toolbar_button<'a>(
         &'a self,
         label: &'a str,
         msg: Message,
@@ -701,7 +701,7 @@ impl App {
         .style(|_, status| button_ghost(&self.tokens, status))
         .into()
     }
-    pub(super) fn top_menu_button(&self, menu: TopMenu) -> Element<'_, Message> {
+    pub(crate) fn top_menu_button(&self, menu: TopMenu) -> Element<'_, Message> {
         let s = self.tokens.ui_scale;
         let tokens = self.tokens.clone();
         let active = self.active_menu == Some(menu);
@@ -729,7 +729,7 @@ impl App {
             button.into()
         }
     }
-    pub(super) fn toolbar_toggle<'a>(
+    pub(crate) fn toolbar_toggle<'a>(
         &'a self,
         label: &'a str,
         active: bool,
@@ -748,7 +748,7 @@ impl App {
         .style(move |_, status| style::button_toggle(&self.tokens, active, status))
         .into()
     }
-    pub(super) fn toolbar(&self, size: iced::Size) -> Element<'_, Message> {
+    pub(crate) fn toolbar(&self, size: iced::Size) -> Element<'_, Message> {
         let tokens = self.tokens.clone();
         let scale = tokens.ui_scale;
         let full_title = self.snapshot.project().metadata.name.clone();
@@ -887,7 +887,7 @@ impl App {
         .style(|_| panel_container(&self.tokens))
         .into()
     }
-    pub(super) fn divider(&self) -> Element<'_, Message> {
+    pub(crate) fn divider(&self) -> Element<'_, Message> {
         container(space())
             .width(self.tokens.metrics.border_width)
             .height(12. * self.tokens.ui_scale)
@@ -897,7 +897,7 @@ impl App {
             })
             .into()
     }
-    pub(super) fn status_bar(&self) -> Element<'_, Message> {
+    pub(crate) fn status_bar(&self) -> Element<'_, Message> {
         let s = self.tokens.ui_scale;
         let c = &self.snapshot.project().canvas;
         let gpu = self.gpu_slot.current().map_or_else(
@@ -938,7 +938,7 @@ impl App {
             .into()
     }
 
-    pub(super) fn theme(&self) -> Theme {
+    pub(crate) fn theme(&self) -> Theme {
         iced_theme(&self.tokens)
     }
 }

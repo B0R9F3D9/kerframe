@@ -1,6 +1,4 @@
-//! Copy/Paste Attributes clipboard (session state) and batch command builder.
-//! Attributes are applied as one `Transaction` of typed `SetProperty`/keyframe/effect commands;
-//! no separate project entity or undo entry is created.
+//! User-invoked editing actions and copy/paste attribute commands.
 
 use kerframe_core::ClipId;
 use kerframe_core::{
@@ -10,7 +8,7 @@ use kerframe_core::{
 };
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ClipAttributes {
+pub(crate) struct ClipAttributes {
     transform: Transform,
     crop: Crop,
     layer_params: LayerParams,
@@ -142,7 +140,7 @@ fn effects_equivalent(left: &[Effect], right: &[Effect]) -> bool {
             .all(|(a, b)| a.kind == b.kind && a.enabled == b.enabled && a.mask == b.mask)
 }
 
-pub(super) fn paste_attribute_commands(
+pub(crate) fn paste_attribute_commands(
     attributes: &ClipAttributes,
     project: &Project,
     engine: &ProjectEngine,
@@ -398,4 +396,23 @@ pub(super) fn paste_attribute_commands(
         });
     }
     commands
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Copy,
+    Cut,
+    Paste,
+    CopyAttributes,
+    PasteAttributes,
+    Delete,
+    Toggle,
+    Forward,
+    In,
+    Out,
+    Clear,
+    Close,
+    Export,
+    ExportStill,
+    Whole,
 }

@@ -1,5 +1,5 @@
 use super::elided;
-use super::{App, Message};
+use crate::app::{App, Message};
 use crate::fonts;
 use crate::style;
 use iced::advanced::layout::{self, Layout};
@@ -180,7 +180,7 @@ impl<'a> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a> {
     }
 }
 
-pub(super) fn right_click_area<'a>(
+pub(crate) fn right_click_area<'a>(
     track_top: f32,
     content: impl Into<Element<'a, Message>>,
     on_right_press: impl Fn(Point) -> Message + 'a,
@@ -188,7 +188,7 @@ pub(super) fn right_click_area<'a>(
     Element::new(RightClickArea::new(track_top, content, on_right_press))
 }
 
-pub(super) fn arrows(content: Element<'_, Message>) -> Element<'_, Message> {
+pub(crate) fn arrows(content: Element<'_, Message>) -> Element<'_, Message> {
     Element::new(RightClickArea {
         track_top: 0.,
         content,
@@ -205,7 +205,7 @@ const MENU_MAX_WIDTH: f32 = 260.0;
 
 /// Computes the compact width of one dropdown/context menu from its actual labels,
 /// shortcut hints and checkmark gutter instead of using one fixed wide constant.
-pub(super) struct MenuWidth {
+pub(crate) struct MenuWidth {
     scale: f32,
     max_label: f32,
     max_hint: f32,
@@ -214,7 +214,7 @@ pub(super) struct MenuWidth {
 }
 
 impl MenuWidth {
-    pub(super) fn new(scale: f32) -> Self {
+    pub(crate) fn new(scale: f32) -> Self {
         Self {
             scale: if scale.is_finite() && scale > 0.0 {
                 scale
@@ -228,7 +228,7 @@ impl MenuWidth {
         }
     }
 
-    pub(super) fn add(&mut self, label: &str, hint: Option<&str>, checkable: bool) {
+    pub(crate) fn add(&mut self, label: &str, hint: Option<&str>, checkable: bool) {
         let label_width =
             elided::measure_text(label, style::FONT_CONTROL * self.scale, fonts::GEIST);
         self.max_label = self.max_label.max(label_width);
@@ -241,7 +241,7 @@ impl MenuWidth {
         self.has_checkable |= checkable;
     }
 
-    pub(super) fn width(&self) -> f32 {
+    pub(crate) fn width(&self) -> f32 {
         let mut width = (MENU_CONTAINER_PAD_X + MENU_ITEM_PAD_X) * self.scale + self.max_label;
         if self.has_checkable {
             width += MENU_CHECK_GUTTER * self.scale;
@@ -254,7 +254,7 @@ impl MenuWidth {
 }
 
 impl App {
-    pub(super) fn menu_hint(label: &str, hint_override: Option<&str>) -> String {
+    pub(crate) fn menu_hint(label: &str, hint_override: Option<&str>) -> String {
         if let Some(hint) = hint_override {
             return hint.to_owned();
         }

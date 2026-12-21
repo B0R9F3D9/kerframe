@@ -9,10 +9,10 @@ use super::*;
 use crate::fonts;
 use crate::style;
 
-pub(super) const FOOTER_HEIGHT: f32 = style::COMPACT_HEIGHT + 8.0;
+pub(crate) const FOOTER_HEIGHT: f32 = style::COMPACT_HEIGHT + 8.0;
 
 impl App {
-    pub(super) fn compact_button<'a>(
+    pub(crate) fn compact_button<'a>(
         &'a self,
         label: &'a str,
         active: bool,
@@ -38,7 +38,7 @@ impl App {
         .into()
     }
 
-    pub(super) fn icon_tooltip<'a>(
+    pub(crate) fn icon_tooltip<'a>(
         &'a self,
         content: impl Into<Element<'a, Message>>,
         label: impl Into<String>,
@@ -60,7 +60,7 @@ impl App {
             .into()
     }
 
-    pub(super) fn segment_button<'a>(
+    pub(crate) fn segment_button<'a>(
         &'a self,
         label: &'a str,
         active: bool,
@@ -79,7 +79,7 @@ impl App {
         .style(move |_, status| style::button_segment(&self.tokens, active, status))
         .into()
     }
-    pub(super) fn control_button<'a>(
+    pub(crate) fn control_button<'a>(
         &'a self,
         label: &'a str,
         active: bool,
@@ -127,7 +127,7 @@ impl App {
         .into()
     }
 
-    pub(super) fn segment<'a>(&'a self, items: Element<'a, Message>) -> Element<'a, Message> {
+    pub(crate) fn segment<'a>(&'a self, items: Element<'a, Message>) -> Element<'a, Message> {
         container(items)
             .padding(2. * self.tokens.ui_scale)
             .style(|_| container::Style {

@@ -11,9 +11,9 @@ use kerframe_core::{
     TrackId, TrackKind, Transaction,
 };
 
-use super::importing::{PreparedImport, canvas_summary, parse_ass, parse_srt, prepare_import};
-use super::media_panel::plan_relink;
-use super::{
+use crate::app::importing::{PreparedImport, canvas_summary, parse_ass, parse_srt, prepare_import};
+use crate::app::media_panel::plan_relink;
+use crate::app::{
     App, AspectPreset, DestructiveIntent, EditorOptions, Message, PanelKind, ProjectSettingsField,
     SplitterKind, UnsavedDecision,
 };

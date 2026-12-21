@@ -11,7 +11,7 @@ pub(crate) fn runtime_event_message(
         return Some(Message::FileDropped(path.clone()));
     }
     if status == iced::event::Status::Ignored {
-        actions::shortcut(event)
+        update::shortcut(event)
     } else {
         None
     }
@@ -464,7 +464,7 @@ pub fn run_editor_with_init_and_handler(
 }
 
 impl App {
-    pub(super) fn subscription(&self) -> Subscription<Message> {
+    pub(crate) fn subscription(&self) -> Subscription<Message> {
         let window_open = iced::window::open_events().map(Message::WindowOpened);
         let window_close = iced::window::close_requests().map(|_| Message::CloseRequested);
         let window_resize =

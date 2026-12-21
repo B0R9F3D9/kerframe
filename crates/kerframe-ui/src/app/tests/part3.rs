@@ -274,7 +274,7 @@ fn shortcuts_use_physical_keys_accept_alt_x_and_reject_shift_combinations() {
             repeat: false,
         })
     };
-    let shortcut = actions::shortcut;
+    let shortcut = runtime::update::shortcut;
     assert_eq!(
         shortcut(key_event(Code::KeyC, "с", Modifiers::CTRL)),
         Some(Message::Action(Action::Copy))
@@ -1214,11 +1214,11 @@ fn header_menu_offers_rename_and_backspace_edits_name_instead_of_deleting_clip()
     let shortcut = if captured {
         None
     } else {
-        actions::shortcut(key_event.clone())
+        runtime::update::shortcut(key_event.clone())
     };
     assert_eq!(shortcut, None);
     assert_eq!(
-        actions::shortcut(key_event),
+        runtime::update::shortcut(key_event),
         Some(Message::Action(Action::Delete)),
         "raw Backspace is still a global Delete shortcut when Ignored"
     );

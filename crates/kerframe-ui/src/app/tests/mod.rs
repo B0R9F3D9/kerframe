@@ -15,7 +15,7 @@ use kerframe_core::{
 };
 
 use super::{Action, App, EditorOptions, Message, scale_label};
-use crate::app::subscriptions::{
+use crate::app::runtime::subscriptions::{
     DeviceLostSubscriptionKey, TimelineMediaSubscriptionKey, TransportStreamEvent,
     TransportSubscriptionKey, boot_editor_or_fallback, device_lost_event_stream,
     finish_application_run, runtime_event_message, timeline_media_event_stream,
@@ -779,3 +779,5 @@ mod part4;
 mod part5;
 #[cfg(test)]
 mod part6;
+
+mod tests_34b;

@@ -5,6 +5,7 @@ pub(super) mod list;
 mod monitor;
 mod ops;
 mod view;
+use super::media_model;
 use super::*;
 use cards::BrowserCardsService as CardsService;
 pub(super) use cards::{BrowserCardsService, CardRef};

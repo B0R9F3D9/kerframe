@@ -392,11 +392,11 @@ fn space_toggles_playback_and_enter_opens_explorer_selection() {
         })
     };
     assert_eq!(
-        actions::shortcut(event(Code::Space)),
+        runtime::update::shortcut(event(Code::Space)),
         Some(Message::TogglePlayback)
     );
     assert!(matches!(
-        actions::shortcut(event(Code::Enter)),
+        runtime::update::shortcut(event(Code::Enter)),
         Some(Message::Browser(OpenSelection))
     ));
 }
