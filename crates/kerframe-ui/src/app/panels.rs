@@ -567,8 +567,8 @@ impl App {
         let mut list = column![].spacing(s);
         for entry in entries.into_iter().rev() {
             let tag = match entry.source {
-                EditSource::Human => "UI",
-                EditSource::Agent => "MCP",
+                EditSource::Human => "[UI]",
+                EditSource::Agent => "[MCP]",
             };
             let current = entry.state == kerframe_core::HistoryState::Current;
             let color = match entry.state {

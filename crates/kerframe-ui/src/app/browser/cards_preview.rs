@@ -152,10 +152,20 @@ impl BrowserCardsService {
                 if job_cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let Ok((_, metadata)) = inner.summary(&key.path, &job_cancel) else {
-                    return;
+                let metadata = match inner.summary(&key.path, &job_cancel) {
+                    Ok((_, metadata)) => metadata,
+                    Err(error) => {
+                        if !job_cancel.load(Ordering::Acquire) {
+                            tracing::debug!(
+                                path = %key.path.display(),
+                                %error,
+                                "browser preview metadata probe failed; keeping placeholder"
+                            );
+                        }
+                        return;
+                    }
                 };
-                let Ok((width, height, bytes)) = kerframe_media::thumbnails::preview_rgba(
+                let (width, height, bytes) = match kerframe_media::thumbnails::preview_rgba(
                     &key.path,
                     &metadata,
                     key.time,
@@ -163,8 +173,19 @@ impl BrowserCardsService {
                     key.max_width,
                     key.max_height,
                     &job_cancel,
-                ) else {
-                    return;
+                ) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        if !job_cancel.load(Ordering::Acquire) {
+                            tracing::warn!(
+                                path = %key.path.display(),
+                                time = key.time,
+                                %error,
+                                "browser preview decode failed; keeping placeholder"
+                            );
+                        }
+                        return;
+                    }
                 };
                 if job_cancel.load(Ordering::Acquire) {
                     return;
@@ -173,6 +194,13 @@ impl BrowserCardsService {
                     .checked_mul(height as usize)
                     .and_then(|pixels| pixels.checked_mul(4));
                 if width == 0 || height == 0 || expected != Some(bytes.len()) {
+                    tracing::warn!(
+                        path = %key.path.display(),
+                        width,
+                        height,
+                        bytes = bytes.len(),
+                        "browser preview returned invalid RGBA dimensions; keeping placeholder"
+                    );
                     return;
                 }
                 let picture = Picture {

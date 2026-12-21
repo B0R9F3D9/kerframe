@@ -73,6 +73,44 @@ const PREVIEW_SCALES: [PreviewScale; 4] = [
     PreviewScale::Eighth,
 ];
 
+struct PreviewErrorIcon<'a>(&'a ThemeTokens);
+
+impl canvas::Program<Message> for PreviewErrorIcon<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let s = self.0.ui_scale;
+        let color = self.0.ui.danger.to_iced();
+        let path = canvas::Path::new(|path| {
+            path.rectangle(
+                iced::Point::new(3.0 * s, 4.0 * s),
+                iced::Size::new(22.0 * s, 16.0 * s),
+            );
+            path.move_to(iced::Point::new(9.0 * s, 8.0 * s));
+            path.line_to(iced::Point::new(19.0 * s, 8.0 * s));
+            path.move_to(iced::Point::new(9.0 * s, 16.0 * s));
+            path.line_to(iced::Point::new(19.0 * s, 16.0 * s));
+            path.move_to(iced::Point::new(5.0 * s, 22.0 * s));
+            path.line_to(iced::Point::new(23.0 * s, 2.0 * s));
+        });
+        frame.stroke(
+            &path,
+            canvas::Stroke::default()
+                .with_width(1.6 * s)
+                .with_color(color),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
 /// Destructive project action gated by the Unsaved changes dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DestructiveIntent {
@@ -1755,6 +1793,7 @@ impl App {
                 self.submit_preview_request();
             }
             Some(Err(error)) => {
+                tracing::warn!(%error, "preview initialization failed");
                 self.preview_error = Some(error);
             }
             None => {}
@@ -2715,6 +2754,7 @@ impl App {
         let preview_for_frame = self.preview.clone();
         let source = self.browser.source.as_ref().filter(|_| self.browser.active);
         let empty_project = source.is_none() && project_is_empty(self.snapshot.project());
+        let preview_failure = self.preview_failure();
         let controller = Arc::clone(&self.preview_controller);
         let c = source.map_or(&self.snapshot.project().canvas, |src| {
             &src.snapshot.project().canvas
@@ -2818,6 +2858,43 @@ impl App {
                 .center(Fill)
                 .into()
             }));
+        }
+        if let Some(error) = preview_failure {
+            let tokens = self.tokens.clone();
+            let card_tokens = self.tokens.clone();
+            let error_width = (280.0 * scale).max(80.0);
+            let card = container(
+                column![
+                    canvas(PreviewErrorIcon(&self.tokens))
+                        .width(Length::Fixed(28.0 * scale))
+                        .height(Length::Fixed(24.0 * scale)),
+                    text("Preview unavailable")
+                        .size(style::FONT_CONTROL * scale)
+                        .font(fonts::GEIST)
+                        .color(tokens.ui.text_primary.to_iced()),
+                    container(ElidedText::new(
+                        error,
+                        style::FONT_HUD * scale,
+                        fonts::GEIST_MONO,
+                        tokens.ui.text_secondary.to_iced(),
+                    ))
+                    .width(Length::Fixed(error_width))
+                    .center_x(Length::Fixed(error_width)),
+                ]
+                .spacing(4.0 * scale)
+                .align_x(Alignment::Center),
+            )
+            .padding([10.0 * scale, 14.0 * scale])
+            .style(move |_| container::Style {
+                background: Some(card_tokens.ui.bg_surface.to_iced().scale_alpha(0.92).into()),
+                border: iced::Border {
+                    color: card_tokens.ui.danger.to_iced(),
+                    width: card_tokens.metrics.border_width,
+                    radius: card_tokens.metrics.radius_md.into(),
+                },
+                ..Default::default()
+            });
+            player_widget = player_widget.push(container(card).center(Fill));
         }
         let viewport_tracker = Arc::clone(&self.player_viewport);
         let viewport_controller = Arc::clone(&self.preview_controller);
@@ -3225,20 +3302,22 @@ impl App {
             })
             .into()
     }
-    fn status_line(&self) -> Option<(String, bool)> {
+    fn preview_failure(&self) -> Option<String> {
         if let Some(error) = self
             .preview_error
             .as_ref()
             .filter(|error| !error.is_empty())
         {
-            return Some((error.clone(), true));
+            return Some(error.clone());
         }
-        if let Some(error) = self
-            .preview
+        self.preview
             .as_ref()
             .and_then(|preview| preview.current_error())
             .filter(|error| !error.is_empty())
-        {
+    }
+
+    fn status_line(&self) -> Option<(String, bool)> {
+        if let Some(error) = self.preview_failure() {
             return Some((error, true));
         }
         let status = self.transport.status_text();
@@ -8899,6 +8978,96 @@ mod tests {
                 "Audio unavailable: deferred device unavailable".to_owned(),
                 false
             ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_panel_renders_ui_and_mcp_bracketed_badges_across_undo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::advanced::layout;
+        use iced::advanced::widget::Tree;
+        ensure_test_fonts();
+        let renderer = test_renderer()?;
+        let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+        app.apply_transaction(Transaction::new(
+            "human edit",
+            EditSource::Human,
+            vec![EditCommand::AddTrack {
+                track: Track::new(TrackId::from("t-ui"), TrackKind::Video, "UI"),
+            }],
+        ))?;
+        app.apply_transaction(Transaction::new(
+            "agent edit",
+            EditSource::Agent,
+            vec![EditCommand::AddTrack {
+                track: Track::new(TrackId::from("t-mcp"), TrackKind::Video, "MCP"),
+            }],
+        ))?;
+        let _ = app.update(Message::SetLeftTab(crate::ui_layout::LeftTab::History));
+        let collect_labels = |app: &App| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            let mut element = app.view();
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1280.0, 800.0)),
+            );
+            let mut probe = TextProbe::default();
+            element.as_widget_mut().operate(
+                &mut tree,
+                layout::Layout::new(&node),
+                &renderer,
+                &mut probe,
+            );
+            Ok(probe.texts.into_iter().map(|(text, _)| text).collect())
+        };
+        let labels = collect_labels(&app)?;
+        assert!(labels.iter().any(|text| text == "[UI]"), "{labels:?}");
+        assert!(labels.iter().any(|text| text == "[MCP]"), "{labels:?}");
+        assert!(labels.iter().any(|text| text == "human edit"), "{labels:?}");
+        assert!(labels.iter().any(|text| text == "agent edit"), "{labels:?}");
+
+        app.undo()?;
+        let labels = collect_labels(&app)?;
+        assert!(labels.iter().any(|text| text == "[UI]"), "{labels:?}");
+        assert!(labels.iter().any(|text| text == "[MCP]"), "{labels:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn preview_failure_draws_visible_fallback_with_error_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::advanced::layout;
+        use iced::advanced::widget::Tree;
+        ensure_test_fonts();
+        let renderer = test_renderer()?;
+        let mut app = test_app_with_project(widget_project())?;
+        app.preview = Some(Arc::new(ErrorPreviewBackend {
+            error: Some("decoder failed at frame 7".to_owned()),
+        }));
+        let mut element = app.view();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1280.0, 800.0)),
+        );
+        let mut probe = TextProbe::default();
+        element.as_widget_mut().operate(
+            &mut tree,
+            layout::Layout::new(&node),
+            &renderer,
+            &mut probe,
+        );
+        let texts: Vec<&str> = probe.texts.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(
+            texts.contains(&"Preview unavailable"),
+            "missing fallback title: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("decoder failed")),
+            "missing fallback error text: {texts:?}"
         );
         Ok(())
     }

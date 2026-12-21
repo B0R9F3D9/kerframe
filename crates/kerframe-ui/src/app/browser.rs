@@ -2438,6 +2438,137 @@ mod tests {
     }
 
     #[test]
+    fn source_place_across_transition_runs_repair_cascade_atomically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_core::{
+            AssetId, ClipId, Transition, TransitionAlignment, TransitionId, TransitionKind,
+            TransitionParams,
+        };
+
+        let transition = |id: &str, left: &str, right: &str| Transition {
+            id: TransitionId::from(id),
+            left_clip_id: ClipId::from(left),
+            right_clip_id: ClipId::from(right),
+            kind: TransitionKind::CrossDissolve,
+            duration_us: 200_000,
+            alignment: TransitionAlignment::Center,
+            params: TransitionParams::CrossDissolve,
+        };
+        let project = || {
+            let mut project = Project::new(CanvasSettings::default());
+            project.insert_asset(Asset::new(
+                "v1".into(),
+                AssetKind::Video,
+                "v1.mp4",
+                "/tmp/v1.mp4",
+                AssetMetadata {
+                    duration_us: 5_000_000,
+                    width: 640,
+                    height: 360,
+                    ..Default::default()
+                },
+            ));
+            let mut main = Track::new(TrackId::from("v1"), TrackKind::Video, "V1");
+            main.push_clip(Clip::new_media(
+                ClipId::from("a"),
+                AssetId::from("v1"),
+                0,
+                0,
+                1_000_000,
+            ));
+            main.push_clip(Clip::new_media(
+                ClipId::from("b"),
+                AssetId::from("v1"),
+                1_000_000,
+                1_000_000,
+                1_000_000,
+            ));
+            main.transitions.push(transition("ab", "a", "b"));
+            project.push_track(main);
+            let mut other = Track::new(TrackId::from("v2"), TrackKind::Video, "V2");
+            other.push_clip(Clip::new_media(
+                ClipId::from("c"),
+                AssetId::from("v1"),
+                0,
+                0,
+                1_000_000,
+            ));
+            other.push_clip(Clip::new_media(
+                ClipId::from("d"),
+                AssetId::from("v1"),
+                1_000_000,
+                1_000_000,
+                1_000_000,
+            ));
+            other.transitions.push(transition("cd", "c", "d"));
+            project.push_track(other);
+            project
+        };
+        let source = Asset::new(
+            "source".into(),
+            AssetKind::Video,
+            "source.mp4",
+            "/tmp/source.mp4",
+            AssetMetadata {
+                duration_us: 2_000_000,
+                width: 640,
+                height: 360,
+                ..Default::default()
+            },
+        );
+        for insert in [false, true] {
+            let mut app = test_app_with_project(project())?;
+            app.transport.seek(500_000);
+            app.open_source(source.clone());
+            let _ = app.browser_event(Seek(700_000));
+            let _ = app.update(Message::Action(Action::Out));
+            let _ = app.browser_event(Place(insert));
+            assert_eq!(app.snapshot.revision(), 1, "{:?}", app.action_error);
+            assert!(app.action_error.is_none(), "{:?}", app.action_error);
+            let project = app.snapshot.project();
+            project.validate()?;
+            let main = project
+                .find_track(&TrackId::from("v1"))
+                .ok_or("missing main track")?
+                .1;
+            assert!(
+                main.transitions.is_empty(),
+                "transition touching the placed interval must be removed by the cascade"
+            );
+            let placed = main
+                .clips
+                .iter()
+                .find(|clip| clip.asset_id() == Some(&AssetId::from("source")))
+                .ok_or("missing placed source clip")?;
+            assert_eq!((placed.timeline_start, placed.duration), (500_000, 700_000));
+            for pair in main.clips.windows(2) {
+                assert!(
+                    pair[0].timeline_end() <= pair[1].timeline_start,
+                    "clips overlap after source placement"
+                );
+            }
+            let other = project
+                .find_track(&TrackId::from("v2"))
+                .ok_or("missing other track")?
+                .1;
+            assert_eq!(other.transitions.len(), 1);
+            assert_eq!(other.transitions[0].id, TransitionId::from("cd"));
+
+            app.undo()?;
+            assert_eq!(app.snapshot.revision(), 2);
+            let project = app.snapshot.project();
+            let main = project
+                .find_track(&TrackId::from("v1"))
+                .ok_or("missing main track after undo")?
+                .1;
+            assert_eq!(main.transitions.len(), 1);
+            assert_eq!(main.transitions[0].id, TransitionId::from("ab"));
+            assert_eq!(main.clips.len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn source_seek_release_resumes_playback_only_when_it_was_playing()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;

@@ -866,6 +866,21 @@ impl Overlay<Message, Theme, iced::Renderer> for ScrubPreview<'_> {
             width: (bounds.width - 4.0 * scale).max(0.0),
             height: (height - 2.0 * scale).max(0.0),
         };
+        if self.picture.is_none() {
+            let icon_scale = (content.height / 40.0).max(scale);
+            let size = 16.0 * icon_scale;
+            let origin = Point::new(
+                content.x - bounds.x + (content.width - size) * 0.5,
+                content.y - bounds.y + (content.height - size) * 0.5,
+            );
+            list::asset_icon(
+                &mut frame,
+                AssetKind::Video,
+                origin,
+                icon_scale,
+                self.tokens,
+            );
+        }
         renderer.with_layer(bounds, |renderer| {
             renderer.with_translation(iced::Vector::new(bounds.x, bounds.y), |renderer| {
                 GeometryRenderer::draw_geometry(renderer, frame.into_geometry())
