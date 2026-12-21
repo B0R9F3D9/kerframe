@@ -125,9 +125,7 @@ impl<P: AudioSourceProvider> ProjectPcmSource<P> {
         let frames = usize::try_from(window_frames).map_err(|_| AudioError::SizeOverflow)?;
         let end = project_end(project, rate);
         let live_audio = LiveAudioOverride::new();
-        let mut mixer = OfflineMixer::with_frame_range_preview(project, provider, 0, end)?;
-        mixer.set_live_audio_override(live_audio.clone());
-        mixer.set_live_base_revision(snapshot.revision());
+        let mixer = OfflineMixer::with_live_override(provider, &snapshot, live_audio.clone())?;
         Ok(Self {
             project: snapshot,
             mixer: Some(mixer),
@@ -150,7 +148,7 @@ impl<P: AudioSourceProvider> ProjectPcmSource<P> {
     pub fn install_live_audio_override(&mut self, live: LiveAudioOverride) {
         self.live_audio = live.clone();
         if let Some(mixer) = &mut self.mixer {
-            mixer.set_live_audio_override(live);
+            mixer.attach_live_override(live);
         }
     }
 
@@ -181,11 +179,11 @@ impl<P: AudioSourceProvider> ProjectPcmSource<P> {
     ) -> Result<(), AudioError> {
         self.ensure_sample_rate(&snapshot)?;
         let revision = snapshot.revision();
+        if let Some(mixer) = &mut self.mixer {
+            mixer.advance_visual_snapshot(&snapshot);
+        }
         self.end = project_end(snapshot.project(), self.rate);
         self.project = snapshot;
-        if let Some(mixer) = &mut self.mixer {
-            mixer.set_live_base_revision(revision);
-        }
         self.live_audio.retain_base_revision(revision);
         Ok(())
     }
@@ -232,11 +230,11 @@ impl<P: AudioSourceProvider> ProjectPcmSource<P> {
             });
         }
         let revision = snapshot.revision();
+        if let Some(mixer) = &mut self.mixer {
+            mixer.replace_snapshot(&snapshot);
+        }
         self.end = project_end(snapshot.project(), self.rate);
         self.project = snapshot;
-        if let Some(mixer) = &mut self.mixer {
-            mixer.set_live_base_revision(revision);
-        }
         self.live_audio.retain_base_revision(revision);
         self.force_reconfigure = true;
         Ok(())

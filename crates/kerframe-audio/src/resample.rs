@@ -100,8 +100,7 @@ impl VoiceResampler {
         match &mut self.plan {
             Plan::Fft(plan) => plan.reset_at(output_frame),
             Plan::Sinc(plan) => {
-                plan.frame = output_frame;
-                plan.output.pending = 0..0;
+                plan.reset_at(output_frame);
                 Ok(())
             }
         }
@@ -112,21 +111,10 @@ impl VoiceResampler {
         max_frames: usize,
         mut fill_input: impl FnMut(i64, &mut [Vec<f32>], usize) -> Result<(), AudioError>,
     ) -> Result<(&[f32], &[f32]), AudioError> {
-        let output = match &mut self.plan {
-            Plan::Fft(plan) => {
-                while plan.output.pending.is_empty() {
-                    plan.process(&mut fill_input)?;
-                }
-                &mut plan.output
-            }
-            Plan::Sinc(plan) => {
-                if plan.output.pending.is_empty() {
-                    plan.process(&mut fill_input)?;
-                }
-                &mut plan.output
-            }
-        };
-        Ok(output.take(max_frames))
+        match &mut self.plan {
+            Plan::Fft(plan) => plan.read_planar(max_frames, &mut fill_input),
+            Plan::Sinc(plan) => plan.read_planar(max_frames, &mut fill_input),
+        }
     }
 }
 
@@ -220,6 +208,17 @@ impl FftPlan {
         Ok(())
     }
 
+    fn read_planar(
+        &mut self,
+        max_frames: usize,
+        fill_input: &mut FillInput<'_>,
+    ) -> Result<(&[f32], &[f32]), AudioError> {
+        while self.output.pending.is_empty() {
+            self.process(fill_input)?;
+        }
+        Ok(self.output.take(max_frames))
+    }
+
     fn process(&mut self, fill_input: &mut FillInput<'_>) -> Result<(), AudioError> {
         let needed = self.engine.input_frames_next();
         let channels = self.input.len();
@@ -290,6 +289,22 @@ impl SincPlan {
             target_rate: i64::try_from(target).map_err(|_| AudioError::SizeOverflow)?,
             frame: 0,
         })
+    }
+
+    fn reset_at(&mut self, output_frame: i64) {
+        self.frame = output_frame;
+        self.output.pending = 0..0;
+    }
+
+    fn read_planar(
+        &mut self,
+        max_frames: usize,
+        fill_input: &mut FillInput<'_>,
+    ) -> Result<(&[f32], &[f32]), AudioError> {
+        if self.output.pending.is_empty() {
+            self.process(fill_input)?;
+        }
+        Ok(self.output.take(max_frames))
     }
 
     fn process(&mut self, fill_input: &mut FillInput<'_>) -> Result<(), AudioError> {

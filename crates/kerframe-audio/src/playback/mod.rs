@@ -106,6 +106,8 @@ struct PlaybackShared {
     live_audio: LiveAudioOverride,
     event_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     worker_exited: AtomicBool,
+    state_generation: Mutex<u64>,
+    state_ready: Condvar,
 }
 
 impl PlaybackShared {
@@ -130,6 +132,52 @@ impl PlaybackShared {
             .clone();
         if let Some(waker) = waker {
             waker();
+        }
+        self.notify_state_change();
+    }
+
+    fn notify_state_change(&self) {
+        let mut generation = self
+            .state_generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+        self.state_ready.notify_all();
+    }
+
+    fn publish_paused(&self, timeline_us: TimeUs, command_id: u64) {
+        publish_paused_at(timeline_us, self.session_id, command_id);
+        self.notify_state_change();
+    }
+
+    #[cfg(test)]
+    fn wait_for_clock_snapshot(
+        &self,
+        timeout: Duration,
+        mut predicate: impl FnMut(&ClockSnapshot) -> bool,
+    ) -> Option<ClockSnapshot> {
+        let mut remaining = timeout;
+        let mut generation = self
+            .state_generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let snapshot = CLOCK.snapshot_full();
+            if snapshot.session_id == self.session_id && predicate(&snapshot) {
+                return Some(snapshot);
+            }
+            if remaining.is_zero() {
+                return None;
+            }
+            let slice = remaining.min(Duration::from_millis(25));
+            let (next, outcome) = self
+                .state_ready
+                .wait_timeout(generation, slice)
+                .unwrap_or_else(PoisonError::into_inner);
+            generation = next;
+            if outcome.timed_out() {
+                remaining = remaining.saturating_sub(slice);
+            }
         }
     }
 }
@@ -284,11 +332,13 @@ impl StartMode {
     fn position(self, base: TimeUs, now: Instant) -> TimeUs {
         match self {
             Self::Exact => base,
-            Self::Follow(origin) => {
-                let elapsed = now.saturating_duration_since(origin).as_micros();
-                base.saturating_add(TimeUs::try_from(elapsed).unwrap_or(TimeUs::MAX))
-            }
+            Self::Follow(origin) => Self::advance(base, now.saturating_duration_since(origin)),
         }
+    }
+
+    fn advance(base: TimeUs, elapsed: Duration) -> TimeUs {
+        let elapsed = elapsed.as_micros();
+        base.saturating_add(TimeUs::try_from(elapsed).unwrap_or(TimeUs::MAX))
     }
 }
 
@@ -531,6 +581,8 @@ impl DevicePlayback {
             live_audio: LiveAudioOverride::new(),
             event_waker: Mutex::new(None),
             worker_exited: AtomicBool::new(false),
+            state_generation: Mutex::new(0),
+            state_ready: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
@@ -547,7 +599,7 @@ impl DevicePlayback {
                         &worker_shared,
                     ),
                     Err(error) => {
-                        publish_paused_at(0, session_id, 0);
+                        worker_shared.publish_paused(0, 0);
                         Err(PlaybackError::from(error))
                     }
                 };
@@ -656,6 +708,15 @@ impl DevicePlayback {
     #[must_use]
     pub fn clock_snapshot(&self) -> Option<ClockSnapshot> {
         self.sync_handle().clock_snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_clock_snapshot(
+        &self,
+        timeout: Duration,
+        predicate: impl FnMut(&ClockSnapshot) -> bool,
+    ) -> Option<ClockSnapshot> {
+        self.shared.wait_for_clock_snapshot(timeout, predicate)
     }
 
     #[must_use]
@@ -823,7 +884,7 @@ fn run(
     let mut right = [0.0; BLOCK];
     let mut meter_state = PlaybackMeters::default();
     let mut applied_snapshot: Option<Arc<ProjectSnapshot>> = None;
-    publish_paused_at(0, session_id, 0);
+    shared.publish_paused(0, 0);
 
     while !shutdown.load(Ordering::Acquire) {
         refresh_awaiting(&mut awaiting, session_id);
@@ -852,7 +913,7 @@ fn run(
                 awaiting = None;
                 speed = ShuttleRate::PAUSED;
                 retired = drain.target_us;
-                publish_paused_at(drain.target_us, session_id, command_id);
+                shared.publish_paused(drain.target_us, command_id);
                 sink.send(session_id, command_id, PlaybackEvent::EndOfInput);
             }
         }
@@ -918,7 +979,7 @@ fn run(
                     retired = position;
                     retry = FIRST_RETRY;
                     awaiting_notice = false;
-                    publish_paused_at(position, session_id, command_id);
+                    shared.publish_paused(position, command_id);
                 }
                 PlaybackCommand::Locate { timeline_us, rate } => {
                     let position = timeline_us.max(0);
@@ -960,12 +1021,12 @@ fn run(
                         meter = None;
                         reset_meters(&shared.meters, &mut meter_state);
                         pending = None;
-                        publish_paused_at(retired, session_id, command_id);
+                        shared.publish_paused(retired, command_id);
                     } else {
                         pause_drop_due = None;
                         pending = Some(current.start);
                         if outlet.is_none() {
-                            publish_paused_at(retired, session_id, command_id);
+                            shared.publish_paused(retired, command_id);
                         }
                         retry_due = Instant::now();
                     }
@@ -997,12 +1058,12 @@ fn run(
                         drop(outlet.take());
                         meter = None;
                         reset_meters(&shared.meters, &mut meter_state);
-                        publish_paused_at(retired, session_id, command_id);
+                        shared.publish_paused(retired, command_id);
                     } else {
                         pending_arm = Some(token);
                         pending = Some(current.start);
                         if outlet.is_none() {
-                            publish_paused_at(retired, session_id, command_id);
+                            shared.publish_paused(retired, command_id);
                         }
                         retry_due = Instant::now();
                     }
@@ -1053,7 +1114,7 @@ fn run(
                             pending = None;
                             awaiting = None;
                             speed = ShuttleRate::PAUSED;
-                            publish_paused_at(retired, session_id, command_id);
+                            shared.publish_paused(retired, command_id);
                             continue;
                         }
                     }
@@ -1076,7 +1137,7 @@ fn run(
                             pending = None;
                             awaiting = None;
                             speed = ShuttleRate::PAUSED;
-                            publish_paused_at(retired, session_id, command_id);
+                            shared.publish_paused(retired, command_id);
                             continue;
                         }
                     }
@@ -1151,9 +1212,7 @@ fn run(
                                                     awaiting = None;
                                                     speed = ShuttleRate::PAUSED;
                                                     retired = position;
-                                                    publish_paused_at(
-                                                        position, session_id, command_id,
-                                                    );
+                                                    shared.publish_paused(position, command_id);
                                                     continue;
                                                 }
                                             }
@@ -1172,7 +1231,7 @@ fn run(
                                         pending = None;
                                         awaiting = None;
                                         speed = ShuttleRate::PAUSED;
-                                        publish_paused_at(retired, session_id, command_id);
+                                        shared.publish_paused(retired, command_id);
                                         continue;
                                     }
                                 }
@@ -1191,7 +1250,7 @@ fn run(
                             pending = None;
                             awaiting = None;
                             speed = ShuttleRate::PAUSED;
-                            publish_paused_at(retired, session_id, command_id);
+                            shared.publish_paused(retired, command_id);
                             continue;
                         }
                     }
@@ -1214,7 +1273,7 @@ fn run(
                             pending = None;
                             awaiting = None;
                             speed = ShuttleRate::PAUSED;
-                            publish_paused_at(retired, session_id, command_id);
+                            shared.publish_paused(retired, command_id);
                             continue;
                         }
                     }
@@ -1253,7 +1312,7 @@ fn run(
             rendered_frames = 0;
             retired = position.max(0);
             pending = Some(StartMode::Exact);
-            publish_paused_at(retired, session_id, command_id);
+            shared.publish_paused(retired, command_id);
             retry_due = now;
         }
         if outlet.is_none() && now >= retry_due {
@@ -1294,7 +1353,7 @@ fn run(
                     };
                     rendered_frames = 0;
                     speed = ShuttleRate::PAUSED;
-                    publish_paused_at(retired, session_id, command_id);
+                    shared.publish_paused(retired, command_id);
                     continue;
                 }
                 Err(_) => {
@@ -1389,7 +1448,7 @@ fn run(
                 };
                 rendered_frames = 0;
                 speed = ShuttleRate::PAUSED;
-                publish_paused_at(retired, session_id, command_id);
+                shared.publish_paused(retired, command_id);
                 continue;
             }
             if !anchor_set {
@@ -1497,12 +1556,12 @@ fn run(
             rendered_frames = 0;
             speed = ShuttleRate::PAUSED;
             retired = position;
-            publish_paused_at(position, session_id, command_id);
+            shared.publish_paused(position, command_id);
         }
     }
     let position = paused_position(pending, &mut awaiting, retired, session_id);
     drop(outlet.take());
-    publish_paused_at(position, session_id, command_id);
+    shared.publish_paused(position, command_id);
     Ok(())
 }
 
@@ -1609,540 +1668,4 @@ fn monotonic_ns() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Condvar, Mutex, PoisonError};
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    use super::{
-        CommandQueue, CommandQueueState, CommandReceiver, CommandSender, DevicePlayback,
-        PlaybackCommand, PlaybackEvent, coalesce_commands,
-    };
-
-    static PLAYBACK_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn playback_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        PLAYBACK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-    use crate::{AudioError, PlaybackSource, ShuttleRate};
-
-    struct SilentSource;
-
-    impl PlaybackSource for SilentSource {
-        fn sample_rate(&self) -> u32 {
-            48_000
-        }
-
-        fn total_frames(&self) -> i64 {
-            0
-        }
-
-        fn read_frames(
-            &mut self,
-            _start: i64,
-            _left: &mut [f32],
-            _right: &mut [f32],
-        ) -> Result<usize, AudioError> {
-            Ok(0)
-        }
-    }
-
-    fn command_queue() -> (CommandSender, CommandReceiver) {
-        let queue = Arc::new(CommandQueue {
-            state: Mutex::new(CommandQueueState {
-                pending: VecDeque::new(),
-                closed: false,
-            }),
-            ready: Condvar::new(),
-        });
-        (
-            CommandSender {
-                queue: Arc::clone(&queue),
-            },
-            CommandReceiver { queue },
-        )
-    }
-
-    #[test]
-    fn arm_and_start_armed_preserve_order_across_locate_coalescing()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (sender, receiver) = command_queue();
-        assert!(
-            sender
-                .try_send(
-                    PlaybackCommand::Locate {
-                        timeline_us: 100,
-                        rate: ShuttleRate::NORMAL,
-                    },
-                    1,
-                )
-                .is_ok()
-        );
-        assert!(
-            sender
-                .try_send(
-                    PlaybackCommand::Locate {
-                        timeline_us: 200,
-                        rate: ShuttleRate::NORMAL,
-                    },
-                    2,
-                )
-                .is_ok()
-        );
-        assert!(
-            sender
-                .try_send(
-                    PlaybackCommand::Arm {
-                        timeline_us: 300,
-                        rate: ShuttleRate::NORMAL,
-                        token: 7,
-                    },
-                    3,
-                )
-                .is_ok()
-        );
-        assert!(
-            sender
-                .try_send(PlaybackCommand::StartArmed { token: 7 }, 4)
-                .is_ok()
-        );
-        assert!(
-            sender
-                .try_send(
-                    PlaybackCommand::Arm {
-                        timeline_us: 400,
-                        rate: ShuttleRate::NORMAL,
-                        token: 8,
-                    },
-                    5,
-                )
-                .is_ok()
-        );
-        assert!(
-            sender
-                .try_send(PlaybackCommand::StartArmed { token: 7 }, 6)
-                .is_ok()
-        );
-        assert!(
-            sender
-                .try_send(
-                    PlaybackCommand::Locate {
-                        timeline_us: 500,
-                        rate: ShuttleRate::NORMAL,
-                    },
-                    7,
-                )
-                .is_ok()
-        );
-        assert!(sender.try_send(PlaybackCommand::Pause, 8).is_ok());
-        drop(sender);
-        let mut received = Vec::new();
-        while let Ok(command) = receiver.try_recv() {
-            received.push(command);
-        }
-        let summary: Vec<(u64, PlaybackCommand)> = received
-            .into_iter()
-            .map(|queued| (queued.command_id, queued.command))
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                (
-                    2,
-                    PlaybackCommand::Locate {
-                        timeline_us: 200,
-                        rate: ShuttleRate::NORMAL,
-                    }
-                ),
-                (
-                    3,
-                    PlaybackCommand::Arm {
-                        timeline_us: 300,
-                        rate: ShuttleRate::NORMAL,
-                        token: 7,
-                    }
-                ),
-                (4, PlaybackCommand::StartArmed { token: 7 }),
-                (
-                    5,
-                    PlaybackCommand::Arm {
-                        timeline_us: 400,
-                        rate: ShuttleRate::NORMAL,
-                        token: 8,
-                    }
-                ),
-                (6, PlaybackCommand::StartArmed { token: 7 }),
-                (
-                    8,
-                    PlaybackCommand::Locate {
-                        timeline_us: 500,
-                        rate: ShuttleRate::PAUSED,
-                    }
-                ),
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn stopped_worker_rejects_new_commands() {
-        let (sender, receiver) = command_queue();
-        drop(receiver);
-        assert!(matches!(
-            sender.try_send(PlaybackCommand::Pause, 1),
-            Err(std::sync::mpsc::TrySendError::Disconnected(
-                PlaybackCommand::Pause
-            ))
-        ));
-    }
-
-    #[test]
-    fn coalescing_preserves_latest_locate_and_pause_intent() {
-        assert_eq!(
-            coalesce_commands(
-                PlaybackCommand::Locate {
-                    timeline_us: 100,
-                    rate: ShuttleRate::NORMAL,
-                },
-                PlaybackCommand::Locate {
-                    timeline_us: 200,
-                    rate: ShuttleRate::NORMAL,
-                },
-            ),
-            PlaybackCommand::Locate {
-                timeline_us: 200,
-                rate: ShuttleRate::NORMAL,
-            }
-        );
-        assert_eq!(
-            coalesce_commands(
-                PlaybackCommand::Locate {
-                    timeline_us: 100,
-                    rate: ShuttleRate::NORMAL,
-                },
-                PlaybackCommand::Pause,
-            ),
-            PlaybackCommand::Locate {
-                timeline_us: 100,
-                rate: ShuttleRate::PAUSED,
-            }
-        );
-        assert_eq!(
-            coalesce_commands(
-                PlaybackCommand::Pause,
-                PlaybackCommand::Locate {
-                    timeline_us: 300,
-                    rate: ShuttleRate::NORMAL,
-                },
-            ),
-            PlaybackCommand::Locate {
-                timeline_us: 300,
-                rate: ShuttleRate::NORMAL,
-            }
-        );
-        assert_eq!(
-            coalesce_commands(PlaybackCommand::Pause, PlaybackCommand::Pause),
-            PlaybackCommand::Pause
-        );
-    }
-
-    #[test]
-    fn single_pending_coalescing_replaces_intent_and_keeps_disconnected_and_final_command()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (sender, receiver) = command_queue();
-        assert!(
-            sender
-                .try_send(
-                    PlaybackCommand::Locate {
-                        timeline_us: 100,
-                        rate: ShuttleRate::NORMAL,
-                    },
-                    1
-                )
-                .is_ok()
-        );
-        assert!(
-            sender
-                .try_send(
-                    PlaybackCommand::Locate {
-                        timeline_us: 900_000,
-                        rate: ShuttleRate::NORMAL,
-                    },
-                    2
-                )
-                .is_ok()
-        );
-        assert!(
-            sender
-                .try_send(
-                    PlaybackCommand::Locate {
-                        timeline_us: 777_000,
-                        rate: ShuttleRate::NORMAL,
-                    },
-                    3
-                )
-                .is_ok()
-        );
-        assert!(sender.try_send(PlaybackCommand::Pause, 4).is_ok());
-        drop(sender);
-        let final_command = receiver.try_recv()?;
-        assert_eq!(final_command.command_id, 4);
-        assert_eq!(
-            final_command.command,
-            PlaybackCommand::Locate {
-                timeline_us: 777_000,
-                rate: ShuttleRate::PAUSED,
-            }
-        );
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn playback_command_disconnect_and_coalesced_final_pause_without_audio_device()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let _test_guard = playback_test_guard();
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let gate_worker = Arc::clone(&gate);
-        let playback = DevicePlayback::spawn(move || {
-            let (lock, ready) = &*gate_worker;
-            let mut released = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            while !*released {
-                released = ready.wait(released).unwrap_or_else(PoisonError::into_inner);
-            }
-            Ok(SilentSource)
-        })?;
-        let session_id = playback.session_id();
-        let mut accepted = true;
-        for index in 0..64_i64 {
-            accepted &= playback
-                .try_command_with_id(
-                    PlaybackCommand::Locate {
-                        timeline_us: index + 1,
-                        rate: ShuttleRate::PAUSED,
-                    },
-                    index as u64 + 1,
-                )
-                .is_ok();
-        }
-        accepted &= playback
-            .try_command_with_id(
-                PlaybackCommand::Locate {
-                    timeline_us: 777_000,
-                    rate: ShuttleRate::NORMAL,
-                },
-                100,
-            )
-            .is_ok();
-        accepted &= playback
-            .try_command_with_id(PlaybackCommand::Pause, 101)
-            .is_ok();
-        {
-            let (lock, ready) = &*gate;
-            let mut released = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            *released = true;
-            ready.notify_all();
-        }
-        assert!(accepted, "nonblocking command delivery rejected a command");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(snapshot) = playback.try_clock_snapshot()
-                && snapshot.session_id == session_id
-                && snapshot.state.anchor_timeline_us == 777_000
-                && snapshot.state.speed == ShuttleRate::PAUSED
-                && snapshot.command_id == 101
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err("final coalesced Locate/Pause was not delivered".into());
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert!(playback.try_tagged_event().is_none());
-        drop(playback);
-        Ok(())
-    }
-
-    #[test]
-    fn only_a_running_timeline_advances_during_device_startup() {
-        let sent = Instant::now();
-        let ready = sent + Duration::from_millis(250);
-        assert_eq!(super::StartMode::Exact.position(0, ready), 0);
-        assert_eq!(super::StartMode::Exact.position(123_000, ready), 123_000);
-        assert_eq!(
-            super::StartMode::Follow(sent).position(123_000, ready),
-            373_000
-        );
-    }
-
-    #[test]
-    fn opening_output_does_not_advance_the_requested_start()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let _test_guard = playback_test_guard();
-        let playback = DevicePlayback::spawn(|| Ok(SilentSource))?;
-        // Device notification runs on the worker between opening the stream and
-        // committing the first playing anchor. Hold it there for a known delay.
-        playback.set_event_waker(Arc::new(|| thread::sleep(Duration::from_millis(40))));
-        playback.try_command(PlaybackCommand::Locate {
-            timeline_us: 0,
-            rate: ShuttleRate::NORMAL,
-        })?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(event) = playback.try_tagged_event() {
-                match event.event {
-                    PlaybackEvent::WaitingForDevice => return Ok(()),
-                    PlaybackEvent::Device { .. } => {}
-                    PlaybackEvent::Fault(error) => return Err(error.into()),
-                    PlaybackEvent::EndOfInput => {
-                        // A zero-length source drains at the first anchor.
-                        let snapshot = playback.clock_snapshot().ok_or("missing clock")?;
-                        assert_eq!(snapshot.command_id, event.command_id);
-                        assert_eq!(snapshot.state.anchor_timeline_us, 0);
-                        break;
-                    }
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err("worker did not drain the test source".into());
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn worker_tags_output_events_and_rejects_stale_session_clocks()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let _test_guard = playback_test_guard();
-        let first = DevicePlayback::spawn(|| Ok(SilentSource))?;
-        let first_session = first.session_id();
-        assert!(
-            first
-                .try_command_with_id(
-                    PlaybackCommand::Locate {
-                        timeline_us: 500_000,
-                        rate: ShuttleRate::NORMAL,
-                    },
-                    7
-                )
-                .is_ok()
-        );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut waiting = None;
-        while Instant::now() < deadline {
-            if let Some(envelope) = first.try_tagged_event()
-                && matches!(
-                    envelope.event,
-                    PlaybackEvent::WaitingForDevice | PlaybackEvent::Device { .. }
-                )
-            {
-                waiting = Some(envelope);
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        let waiting = waiting.ok_or("no output device status event")?;
-        assert_eq!(waiting.session_id, first_session);
-        assert_eq!(waiting.command_id, 7);
-        // Pausing and restarting at the same position still gets a fresh command id.
-        assert!(first.try_command_with_id(PlaybackCommand::Pause, 8).is_ok());
-        assert!(
-            first
-                .try_command_with_id(
-                    PlaybackCommand::Locate {
-                        timeline_us: 500_000,
-                        rate: ShuttleRate::NORMAL,
-                    },
-                    9
-                )
-                .is_ok()
-        );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(snapshot) = first.try_clock_snapshot()
-                && snapshot.command_id == 9
-                && snapshot.state.anchor_timeline_us == 500_000
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err("restarted same-position command was not published".into());
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        let old_handle = first.sync_handle();
-        drop(first);
-        let second = DevicePlayback::spawn(|| Ok(SilentSource))?;
-        assert_ne!(second.session_id(), first_session);
-        let snapshot = second.clock_snapshot().ok_or("second session clock")?;
-        assert_eq!(snapshot.session_id, second.session_id());
-        assert_eq!(snapshot.command_id, 0);
-        assert!(old_handle.clock_snapshot().is_none());
-        assert!(old_handle.try_clock_snapshot().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn worker_starts_paused_without_output_events() -> Result<(), Box<dyn std::error::Error>> {
-        let _test_guard = playback_test_guard();
-        let playback = DevicePlayback::spawn(|| Ok(SilentSource))?;
-        let snapshot = playback.clock_snapshot().ok_or("initial session clock")?;
-        assert_eq!(snapshot.state.speed, ShuttleRate::PAUSED);
-        assert_eq!(snapshot.state.anchor_timeline_us, 0);
-        assert!(playback.try_tagged_event().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn source_error_publishes_tagged_fault_closes_events_and_marks_worker_exited()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let _test_guard = playback_test_guard();
-        let playback = DevicePlayback::spawn::<SilentSource>(|| {
-            Err(AudioError::InvalidPcm("broken test source"))
-        })?;
-        let session_id = playback.session_id();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut fault = None;
-        while Instant::now() < deadline {
-            if let Some(envelope) = playback.try_tagged_event()
-                && let PlaybackEvent::Fault(message) = envelope.event
-            {
-                assert_eq!(envelope.session_id, session_id);
-                assert!(message.contains("broken test source"));
-                fault = Some(());
-                break;
-            }
-            if playback.is_worker_exited() {
-                while let Some(envelope) = playback.try_tagged_event() {
-                    if let PlaybackEvent::Fault(message) = envelope.event {
-                        assert_eq!(envelope.session_id, session_id);
-                        assert!(message.contains("broken test source"));
-                        fault = Some(());
-                    }
-                }
-                if fault.is_some() {
-                    break;
-                }
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert!(fault.is_some(), "source error must emit a Fault event");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !playback.event_channel_disconnected() {
-            if Instant::now() >= deadline {
-                return Err("worker exit did not close the event channel".into());
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert!(playback.is_worker_exited());
-        Ok(())
-    }
-}
+mod tests;

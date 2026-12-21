@@ -1,12 +1,20 @@
 use std::sync::Arc;
 
-use kerframe_core::{Asset, AudioChannelMode, AudioTimeStretch, TimeUs, TrackId, round_i128};
+use kerframe_core::{Asset, AudioChannelMode, AudioTimeStretch, Clip, TimeUs, TrackId, round_i128};
 
 use crate::resample::{
     CLIP_SPEED_GRID_FEATURE, CLIP_SPEED_RATIO_FEATURE, ClipRate, VoiceResampler, media_output_frame,
 };
 use crate::stretch::PitchPlan;
 use crate::{AudioChunk, AudioError, finite, silent_samples};
+
+pub(crate) const CLIP_TIME_REMAP_FEATURE: &str = "non-constant or reversed time_remap";
+
+pub(crate) fn constant_clip_speed(clip: &Clip) -> Option<f64> {
+    clip.time_remap
+        .constant_speed()
+        .filter(|_| !clip.time_remap.is_reversed())
+}
 
 const WINDOW_US: TimeUs = 1_000_000;
 const DIRECT_BLOCK: usize = 1024;
@@ -55,6 +63,12 @@ impl SourceWindow {
             chunk: None,
             previous: None,
         }
+    }
+
+    fn reset(&mut self) {
+        self.subject = None;
+        self.chunk = None;
+        self.previous = None;
     }
 
     fn select(
@@ -240,9 +254,7 @@ impl LanePcm {
     }
 
     pub(crate) fn release(&mut self) {
-        self.source.subject = None;
-        self.source.chunk = None;
-        self.source.previous = None;
+        self.source.reset();
         self.plans.clear();
         self.scratch.clear();
         self.finish();
@@ -252,15 +264,14 @@ impl LanePcm {
         &mut self,
         provider: &mut impl AudioSourceProvider,
         asset: &Arc<Asset>,
-        clip: &kerframe_core::Clip,
+        clip: &Clip,
         target_rate: u32,
         timeline_frame: i64,
     ) -> Result<(), AudioError> {
-        let constant =
-            crate::mixer::constant_clip_speed(clip).ok_or_else(|| AudioError::Unsupported {
-                clip_id: clip.id.clone(),
-                feature: crate::mixer::CLIP_TIME_REMAP_FEATURE,
-            })?;
+        let constant = constant_clip_speed(clip).ok_or_else(|| AudioError::Unsupported {
+            clip_id: clip.id.clone(),
+            feature: CLIP_TIME_REMAP_FEATURE,
+        })?;
         let speed = ClipRate::from_speed(constant).ok_or_else(|| AudioError::Unsupported {
             clip_id: clip.id.clone(),
             feature: CLIP_SPEED_GRID_FEATURE,

@@ -9,21 +9,13 @@ use crate::fade::{Envelope, Transition, is_contiguous_source};
 use crate::fx::{DelayLine, Dynamics, EffectChain, TruePeakLimiter, db_gain, peak};
 use crate::live::{GainSmoother, LiveAudioOverride, LiveAudioState};
 use crate::resample::{CLIP_SPEED_GRID_FEATURE, CLIP_SPEED_RATIO_FEATURE, ClipRate};
-use crate::source::LanePcm;
+use crate::source::{CLIP_TIME_REMAP_FEATURE, LanePcm, constant_clip_speed};
 use crate::{AudioError, AudioSourceProvider, STEREO_CHANNELS, finite, silent_samples};
 use rayon::prelude::*;
 
 const DSP_BLOCK: usize = 4096;
 const PARALLEL_SAMPLE_WORK: usize = 4096;
 const WARMUP_US: TimeUs = 200_000;
-
-pub(crate) const CLIP_TIME_REMAP_FEATURE: &str = "non-constant or reversed time_remap";
-
-pub(crate) fn constant_clip_speed(clip: &Clip) -> Option<f64> {
-    clip.time_remap
-        .constant_speed()
-        .filter(|_| !clip.time_remap.is_reversed())
-}
 
 fn validate_clip_speed(clip: &Clip, asset: &Asset, target_rate: u32) -> Result<(), AudioError> {
     let constant = constant_clip_speed(clip).ok_or_else(|| AudioError::Unsupported {
@@ -267,12 +259,39 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
         Ok(())
     }
 
-    pub(crate) fn set_live_audio_override(&mut self, live: LiveAudioOverride) {
-        self.live_audio = live;
+    pub(crate) fn with_live_override(
+        provider: P,
+        snapshot: &ProjectSnapshot,
+        live: LiveAudioOverride,
+    ) -> Result<Self, AudioError> {
+        let project = snapshot.project();
+        let end_us = project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .map(|clip| clip.timeline_end())
+            .max()
+            .unwrap_or(0);
+        let end_frame = us_to_sample(end_us, project.canvas.sample_rate);
+        let mut mixer = Self::with_frame_range_preview(project, provider, 0, end_frame)?;
+        mixer.live_audio = live;
+        mixer.live_base_revision = snapshot.revision();
+        Ok(mixer)
     }
 
-    pub(crate) fn set_live_base_revision(&mut self, revision: u64) {
-        self.live_base_revision = revision;
+    pub(crate) fn attach_live_override(&mut self, live: LiveAudioOverride) {
+        self.live_audio = live;
+        self.live_audio
+            .retain_base_revision(self.live_base_revision);
+    }
+
+    pub(crate) fn advance_visual_snapshot(&mut self, snapshot: &ProjectSnapshot) {
+        self.live_base_revision = snapshot.revision();
+    }
+
+    pub(crate) fn replace_snapshot(&mut self, snapshot: &ProjectSnapshot) {
+        self.live_base_revision = snapshot.revision();
     }
 
     /// Applies committed `Track.gain_db` / `Clip.audio.volume` values in place without rebuilding
