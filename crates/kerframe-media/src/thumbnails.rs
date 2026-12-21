@@ -594,6 +594,17 @@ pub fn load_or_decode_batch(
     request: &ThumbnailBatchRequest,
     cancel: &AtomicBool,
 ) -> Result<ThumbnailBatchResult, MediaError> {
+    load_or_decode_batch_paced(request, cancel, || ())
+}
+
+/// Acquires the caller's decode permit only after a tile misses the disk cache.
+pub fn load_or_decode_batch_paced<G>(
+    request: &ThumbnailBatchRequest,
+    cancel: &AtomicBool,
+    acquire: impl FnOnce() -> G,
+) -> Result<ThumbnailBatchResult, MediaError> {
+    let mut acquire = Some(acquire);
+    let permit = std::cell::OnceCell::new();
     if cancel.load(Ordering::Relaxed) {
         return Err(cancelled_error());
     }
@@ -733,6 +744,12 @@ pub fn load_or_decode_batch(
                 Err(error) => {
                     tracing::debug!(%error, "thumbnail cache read failed; decoding");
                 }
+            }
+        }
+        if let Some(acquire) = acquire.take() {
+            permit.get_or_init(acquire);
+            if cancel.load(Ordering::Acquire) {
+                return Err(cancelled_error());
             }
         }
         if decoder.is_none() {
@@ -1409,6 +1426,188 @@ fn render_tile_from_av_frame(
         dst.copy_from_slice(row);
     }
     Ok(tile)
+}
+
+/// Decodes a dedicated preview frame as upright RGBA.
+///
+/// `fast` selects the first decodable I-frame near `target`. Otherwise the exact frame covering
+/// `target` is decoded. Output is capped to `max_width x max_height` without upscaling and never
+/// comes from the filmstrip atlas.
+pub fn preview_rgba(
+    path: &Path,
+    metadata: &kerframe_core::AssetMetadata,
+    target: TimeUs,
+    fast: bool,
+    max_width: u32,
+    max_height: u32,
+    cancel: &AtomicBool,
+) -> Result<(u32, u32, Vec<u8>), MediaError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_error());
+    }
+    let mut decoder = KeyframeDecoder::open(path, None, fast)?;
+    decoder.scaler.set_fast_filter();
+    if target > 0 {
+        let seek_ts = seek_target_ts(decoder.stream.base_us, decoder.stream.time_base, target);
+        let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
+        decoder
+            .format
+            .seek(decoder.stream.index, seek_ts, flags)
+            .map_err(|error| MediaError::Decode(format!("preview seek failed: {error}")))?;
+        decoder.decoder.flush_buffers();
+    }
+    let mut best: Option<AVFrame> = None;
+    let mut consecutive_packet_errors = 0u8;
+    'decode: loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(cancelled_error());
+        }
+        let packet = match decoder.format.read_packet() {
+            Ok(Some(packet)) => Some(packet),
+            Ok(None) => None,
+            Err(error) => {
+                return Err(MediaError::Decode(format!(
+                    "preview packet read failed: {error}"
+                )));
+            }
+        };
+        let Some(packet) = packet else {
+            let _ = decoder.decoder.send_packet(None);
+            let (_, done) = drain_preview_frames(&mut decoder, target, fast, cancel, &mut best)?;
+            if done {
+                break 'decode;
+            }
+            break;
+        };
+        if packet.stream_index != decoder.stream.index {
+            continue;
+        }
+        if fast && i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) == 0 {
+            continue;
+        }
+        let mut retries = 0u8;
+        loop {
+            match decoder.decoder.send_packet(Some(&packet)) {
+                Ok(()) => {
+                    consecutive_packet_errors = 0;
+                    break;
+                }
+                Err(RsmpegError::DecoderFullError) => {
+                    let (_, done) =
+                        drain_preview_frames(&mut decoder, target, fast, cancel, &mut best)?;
+                    if done {
+                        break 'decode;
+                    }
+                    retries = retries.saturating_add(1);
+                    if retries > 64 {
+                        return Err(MediaError::Decode(
+                            "preview decoder stayed full while resending packet".to_owned(),
+                        ));
+                    }
+                }
+                Err(error) => {
+                    consecutive_packet_errors = consecutive_packet_errors.saturating_add(1);
+                    if consecutive_packet_errors >= 16 {
+                        return Err(MediaError::Decode(format!(
+                            "preview packet rejected 16 times in a row: {error}"
+                        )));
+                    }
+                    continue 'decode;
+                }
+            }
+        }
+        let (valid, done) = drain_preview_frames(&mut decoder, target, fast, cancel, &mut best)?;
+        if done {
+            break 'decode;
+        }
+        if fast && !valid {
+            let _ = decoder.decoder.send_packet(None);
+            let (valid_after_drain, done) =
+                drain_preview_frames(&mut decoder, target, fast, cancel, &mut best)?;
+            if done {
+                break 'decode;
+            }
+            if !valid_after_drain {
+                // Corrupt or empty keyframe: reset decoder state and continue scanning for the
+                // next keyframe packet without walking through the rest of this GOP.
+                decoder.decoder.flush_buffers();
+            }
+        }
+    }
+    let frame = best.ok_or_else(|| MediaError::Decode("no preview frame decoded".to_owned()))?;
+    if frame.width <= 0 || frame.height <= 0 || cancel.load(Ordering::Acquire) {
+        return if cancel.load(Ordering::Acquire) {
+            Err(cancelled_error())
+        } else {
+            Err(MediaError::Decode(
+                "preview frame has invalid dimensions".to_owned(),
+            ))
+        };
+    }
+    let quarters = rotation_quarters(metadata.rotation_deg);
+    let (mut width, mut height) = (frame.width as u32, frame.height as u32);
+    if quarters % 2 == 1 {
+        std::mem::swap(&mut width, &mut height);
+    }
+    let max_width = f64::from(max_width.max(1));
+    let max_height = f64::from(max_height.max(1));
+    let scale = (max_width / f64::from(width))
+        .min(max_height / f64::from(height))
+        .min(1.0);
+    let (width, height) = (
+        ((f64::from(width) * scale).round() as u32).max(1),
+        ((f64::from(height) * scale).round() as u32).max(1),
+    );
+    let (scaled_width, scaled_height) = if quarters % 2 == 1 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut bytes = decoder
+        .scaler
+        .scale(&frame, scaled_width, scaled_height, metadata.color)?;
+    composite_rgba_over_black(&mut bytes);
+    let rotated = rotate_rgba_quarter_turns(bytes, scaled_width, scaled_height, quarters)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| MediaError::Decode("preview dimensions overflow".to_owned()))?;
+    if width == 0 || height == 0 || rotated.len() != expected {
+        return Err(MediaError::Decode(format!(
+            "preview frame buffer has {} bytes, expected {expected}",
+            rotated.len()
+        )));
+    }
+    Ok((width, height, rotated))
+}
+
+fn drain_preview_frames(
+    decoder: &mut KeyframeDecoder,
+    target: TimeUs,
+    fast: bool,
+    cancel: &AtomicBool,
+    best: &mut Option<AVFrame>,
+) -> Result<(bool, bool), MediaError> {
+    let mut valid = false;
+    while let Some(frame) = decoder.receive_frame(cancel)? {
+        if corrupt_frame(&frame) {
+            continue;
+        }
+        valid = true;
+        let pts = frame_timestamp_us(&frame, &decoder.stream, target);
+        if pts > target && best.is_some() {
+            return Ok((valid, true));
+        }
+        *best = Some(frame);
+        if fast || pts >= target {
+            return Ok((valid, true));
+        }
+    }
+    Ok((valid, false))
+}
+
+fn corrupt_frame(frame: &AVFrame) -> bool {
+    frame.flags & (ffi::AV_FRAME_FLAG_CORRUPT as i32) != 0 || frame.decode_error_flags != 0
 }
 
 /// Decodes one thumbnail synchronously through the same strict I-frame path (for tests/tools).

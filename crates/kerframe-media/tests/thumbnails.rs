@@ -210,6 +210,50 @@ fn thumbnails_quota_prunes_oldest_and_corrupt_tpack_redecodes() -> TestResult {
         Err(kerframe_media::MediaError::AssetOffline(_))
     ));
 
+    // Dedicated preview decode bypasses the filmstrip atlas and distinguishes keyframe fast mode
+    // from the exact frame covering the requested PTS.
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (width, height, exact) = kerframe_media::thumbnails::preview_rgba(
+        &video,
+        &asset.metadata,
+        400_000,
+        false,
+        768,
+        432,
+        &cancel,
+    )?;
+    assert_eq!((width, height), (320, 180), "preview never upscales");
+    assert_eq!(exact.len(), 320 * 180 * 4);
+    let (fast_width, fast_height, fast) = kerframe_media::thumbnails::preview_rgba(
+        &video,
+        &asset.metadata,
+        400_000,
+        true,
+        384,
+        216,
+        &cancel,
+    )?;
+    assert_eq!((fast_width, fast_height), (320, 180));
+    assert!(fast_width <= 384 && fast_height <= 216);
+    assert_eq!(fast.len(), fast_width as usize * fast_height as usize * 4);
+    assert_ne!(
+        exact, fast,
+        "exact preview must not be the preceding keyframe"
+    );
+    cancel.store(true, std::sync::atomic::Ordering::Release);
+    assert!(
+        kerframe_media::thumbnails::preview_rgba(
+            &video,
+            &asset.metadata,
+            400_000,
+            false,
+            768,
+            432,
+            &cancel,
+        )
+        .is_err()
+    );
+
     // Source fingerprint change invalidates the tile key.
     let old_fingerprint = tiles[2].1;
     let replacement = dir.join("replacement.mp4");
@@ -271,6 +315,59 @@ fn thumbnail_background_batch_is_bounded_and_reports_partial_errors() -> TestRes
         .err()
         .ok_or("oversized batch must fail")?;
     assert!(matches!(error, kerframe_media::MediaError::InvalidData(_)));
+    Ok(())
+}
+
+#[test]
+fn preview_rgba_respects_explicit_max_dimensions() -> TestResult {
+    let dir = TestDir::new("preview-max-size")?;
+    let image = dir.join("large.png");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1280x720:rate=30:duration=0.1",
+        "-frames:v",
+        "1",
+        path_str(&image)?,
+    ])?;
+    let probe = probe_file(&image)?;
+    let mut asset = asset_from_probe(AssetId::from("large"), &image, dir.path(), &probe);
+    asset.status = AssetStatus::Online;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (width, height, frame) = kerframe_media::thumbnails::preview_rgba(
+        &image,
+        &asset.metadata,
+        0,
+        false,
+        768,
+        432,
+        &cancel,
+    )?;
+    assert_eq!((width, height), (768, 432));
+    assert_eq!(frame.len(), 768 * 432 * 4);
+    let (width, height, capped) = kerframe_media::thumbnails::preview_rgba(
+        &image,
+        &asset.metadata,
+        0,
+        false,
+        1920,
+        1080,
+        &cancel,
+    )?;
+    assert_eq!((width, height), (1280, 720), "no upscale beyond source");
+    assert_eq!(capped.len(), 1280 * 720 * 4);
+    let (width, height, small) = kerframe_media::thumbnails::preview_rgba(
+        &image,
+        &asset.metadata,
+        0,
+        false,
+        256,
+        144,
+        &cancel,
+    )?;
+    assert_eq!((width, height), (256, 144));
+    assert_eq!(small.len(), 256 * 144 * 4);
     Ok(())
 }
 
@@ -362,7 +459,23 @@ fn still_image_thumbnail_is_scaled_cached_and_reused() -> TestResult {
     assert_eq!(first.entries[0].tile.rgba.len(), THUMBNAIL_BYTES);
     assert_eq!(first.entries[0].tile.pts_us, 0);
     assert_eq!(first.decoded_keyframes, 1);
-    let second = decode_thumbnail_tile(&asset, None, 0, 0, Some(cache))?;
+    let playing = std::sync::atomic::AtomicBool::new(true);
+    let second = kerframe_media::thumbnails::load_or_decode_batch_paced(
+        &ThumbnailBatchRequest {
+            asset,
+            project_dir: None,
+            stream_index: Some(0),
+            target_pts_us: vec![0],
+            cache: Some(cache),
+        },
+        &std::sync::atomic::AtomicBool::new(false),
+        || {
+            assert!(
+                !playing.load(std::sync::atomic::Ordering::Acquire),
+                "a disk hit must bypass the playback gate"
+            )
+        },
+    )?;
     assert_eq!(second.decoded_keyframes, 0);
     assert_eq!(second.cached_keyframes, 1);
     assert!(second.entries[0].from_cache);

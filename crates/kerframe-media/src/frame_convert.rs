@@ -205,6 +205,17 @@ fn is_full_range_format(format: ffi::AVPixelFormat) -> bool {
     )
 }
 
+/// Deprecated `YUVJ*` formats encode full-range YUV; libswscale logs a warning when they are
+/// passed directly. Use the planar equivalent and carry the full-range flag through color details.
+fn sws_compatible_format(format: ffi::AVPixelFormat) -> ffi::AVPixelFormat {
+    match format {
+        ffi::AV_PIX_FMT_YUVJ420P => ffi::AV_PIX_FMT_YUV420P,
+        ffi::AV_PIX_FMT_YUVJ422P => ffi::AV_PIX_FMT_YUV422P,
+        ffi::AV_PIX_FMT_YUVJ444P => ffi::AV_PIX_FMT_YUV444P,
+        _ => format,
+    }
+}
+
 /// True when the pixel format is a YUV format with chroma components (not RGB, gray or gray+alpha).
 fn is_yuv_source_format(format: ffi::AVPixelFormat) -> bool {
     let Some(descriptor) = pixfmt_descriptor(format) else {
@@ -514,10 +525,11 @@ fn convert_to_rgba(
 ) -> Result<(PixelFormat, CpuPlanes, ColorMetadata), MediaError> {
     let width = frame.width;
     let height = frame.height;
+    let sws_source_format = sws_compatible_format(source_format);
     let mut scaler = SwsContext::get_context(
         width,
         height,
-        source_format,
+        sws_source_format,
         width,
         height,
         ffi::AV_PIX_FMT_RGBA,
@@ -564,6 +576,7 @@ struct RgbaScalerKey {
     dst_width: u32,
     dst_height: u32,
     color: ColorMetadata,
+    fast_filter: bool,
 }
 
 /// Reusable `swscale` context and destination frame for repeated same-stream thumbnail tiles.
@@ -574,11 +587,18 @@ pub(crate) struct RgbaScaler {
     destination: Option<AVFrame>,
     row_bytes: usize,
     height: usize,
+    fast_filter: bool,
 }
 
 impl RgbaScaler {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Uses `SWS_FAST_BILINEAR` for latency-sensitive previews while keeping the default
+    /// `SWS_BILINEAR` filter for filmstrip tiles.
+    pub(crate) fn set_fast_filter(&mut self) {
+        self.fast_filter = true;
     }
 
     /// Converts and scales one decoded frame to straight RGBA8 at `(dst_width, dst_height)`.
@@ -628,27 +648,34 @@ impl RgbaScaler {
             software_or_none(frame_is_hardware(frame), source),
             fallback_color,
         );
+        let sws_source_format = sws_compatible_format(source.format);
         let key = RgbaScalerKey {
             src_width: source.width,
             src_height: source.height,
-            src_format: source.format,
+            src_format: sws_source_format,
             dst_width,
             dst_height,
             color,
+            fast_filter: self.fast_filter,
         };
         if self.key != Some(key) {
             let dst_width_i32 = i32::try_from(dst_width)
                 .map_err(|_| MediaError::Decode("thumbnail width overflow".to_owned()))?;
             let dst_height_i32 = i32::try_from(dst_height)
                 .map_err(|_| MediaError::Decode("thumbnail height overflow".to_owned()))?;
+            let filter = if self.fast_filter {
+                ffi::SWS_FAST_BILINEAR
+            } else {
+                ffi::SWS_BILINEAR
+            };
             let mut scaler = SwsContext::get_context(
                 source.width,
                 source.height,
-                source.format,
+                sws_source_format,
                 dst_width_i32,
                 dst_height_i32,
                 ffi::AV_PIX_FMT_RGBA,
-                ffi::SWS_BILINEAR,
+                filter,
                 None,
                 None,
                 None,
@@ -834,8 +861,8 @@ fn copy_plane_into(
 #[cfg(test)]
 mod tests {
     use super::{
-        copy_plane_into, is_yuv_source_format, p010_word, sws_colorspace, swscale_rgba_color,
-        video_frame_from_av_frame,
+        copy_plane_into, is_yuv_source_format, p010_word, sws_colorspace, sws_compatible_format,
+        swscale_rgba_color, video_frame_from_av_frame,
     };
     use crate::buffer_pool::ByteBufferPool;
     use crate::contract::{CpuPlanes, Plane, VideoFrame};
@@ -889,6 +916,30 @@ mod tests {
         assert!(!is_yuv_source_format(ffi::AV_PIX_FMT_GRAY8));
         assert!(!is_yuv_source_format(ffi::AV_PIX_FMT_YA8));
         assert!(!is_yuv_source_format(ffi::AV_PIX_FMT_PAL8));
+    }
+
+    #[test]
+    fn deprecated_full_range_formats_use_planar_swscale_equivalents() {
+        assert_eq!(
+            sws_compatible_format(ffi::AV_PIX_FMT_YUVJ420P),
+            ffi::AV_PIX_FMT_YUV420P
+        );
+        assert_eq!(
+            sws_compatible_format(ffi::AV_PIX_FMT_YUVJ422P),
+            ffi::AV_PIX_FMT_YUV422P
+        );
+        assert_eq!(
+            sws_compatible_format(ffi::AV_PIX_FMT_YUVJ444P),
+            ffi::AV_PIX_FMT_YUV444P
+        );
+        assert_eq!(
+            sws_compatible_format(ffi::AV_PIX_FMT_YUV420P),
+            ffi::AV_PIX_FMT_YUV420P
+        );
+        assert_eq!(
+            sws_compatible_format(ffi::AV_PIX_FMT_RGBA),
+            ffi::AV_PIX_FMT_RGBA
+        );
     }
 
     #[test]
