@@ -1,0 +1,422 @@
+//! Application boot, constructor and deferred preview/playback initialization.
+
+use super::*;
+
+impl App {
+    /// Boots state from `settings.json`, user themes and a blank project canvas.
+    #[must_use]
+    pub fn boot() -> Self {
+        let settings = crate::settings::load_or_default();
+        let mut registry = ThemeRegistry::builtin();
+        if let Some(dir) = crate::theme::user_themes_dir() {
+            registry.load_user_dir(&dir);
+        }
+        Self::from_settings(settings, registry)
+    }
+
+    /// Deterministic constructor from explicit settings and a prepared theme registry.
+    #[must_use]
+    pub fn from_settings(settings: Settings, registry: ThemeRegistry) -> Self {
+        Self::from_settings_with_runtime(
+            settings,
+            registry,
+            Arc::new(GpuContextSlot::new()),
+            Arc::new(DeviceLostMonitor::new()),
+            None,
+        )
+    }
+
+    pub(super) fn from_settings_with_runtime(
+        settings: Settings,
+        registry: ThemeRegistry,
+        gpu_slot: Arc<GpuContextSlot>,
+        device_lost_monitor: Arc<DeviceLostMonitor>,
+        device_lost_handler: Option<DeviceLostHandler>,
+    ) -> Self {
+        Self::from_settings_with_runtime_and_recovery(
+            settings,
+            registry,
+            gpu_slot,
+            device_lost_monitor,
+            device_lost_handler,
+            None,
+        )
+    }
+
+    pub(super) fn from_settings_with_runtime_and_recovery(
+        settings: Settings,
+        registry: ThemeRegistry,
+        gpu_slot: Arc<GpuContextSlot>,
+        device_lost_monitor: Arc<DeviceLostMonitor>,
+        device_lost_handler: Option<DeviceLostHandler>,
+        recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    ) -> Self {
+        let tokens = resolve_theme(&registry, &settings);
+        let theme_registry = registry;
+        let engine = match recovery_snapshot {
+            Some(slot) => {
+                match ProjectEngine::new_with_recovery_snapshot(
+                    Project::new(CanvasSettings::default()),
+                    slot,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) => {
+                        tracing::error!(%error, "default recovery project was rejected");
+                        blank_engine()
+                    }
+                }
+            }
+            None => blank_engine(),
+        };
+        let snapshot = engine.snapshot();
+        let timeline_view = TimelineView::fit(timeline_bound_us(snapshot.project()));
+        let transport = Arc::new(Transport::new(None, None, 0));
+        let timeline_media = Arc::new(TimelineMediaService::with_session(1));
+        timeline_media.set_show_thumbnails(settings.appearance.show_timeline_thumbnails);
+        let preview_controller = PreviewController::new(
+            Arc::clone(&snapshot),
+            PreviewScale::Full,
+            Arc::clone(&transport),
+        );
+        let startup_project_path =
+            if settings.general.startup == kerframe_core::StartupBehavior::LastProject {
+                settings
+                    .recent_projects
+                    .iter()
+                    .find(|recent| recent.is_available())
+                    .map(|recent| recent.path.clone())
+            } else {
+                None
+            };
+        let saved_project = Some(snapshot.project().clone());
+        let show_welcome = startup_project_path.is_none()
+            || settings.general.startup == kerframe_core::StartupBehavior::Welcome;
+        let app = Self {
+            engine,
+            snapshot,
+            tokens,
+            settings,
+            theme_registry,
+            theme_generation: 0,
+            timeline_cache: canvas::Cache::new(),
+            timeline_label_cache: canvas::Cache::new(),
+            ruler_cache: canvas::Cache::new(),
+            timeline_key: RefCell::new(None),
+            timeline_view,
+            timeline_tool: TimelineTool::Move,
+            selected_clips: BTreeSet::new(),
+            selection_anchor: None,
+            attributes_clipboard: None,
+            proxy_assets: BTreeSet::new(),
+            clipboard: TimelineClipboard::default(),
+            menu: None,
+            gap_menu: None,
+            track_heights: std::collections::BTreeMap::new(),
+            export: None,
+            rename: None,
+            rename_focus: None,
+            timeline_media,
+            timeline_bounds: (0.0, 0.0),
+            system_fonts: Arc::new(fonts::SystemFontLoader::new()),
+            system_fonts_scan_started: false,
+            system_fonts_reloaded: false,
+            action_error: None,
+            window: None,
+            srgb_configured: !cfg!(target_os = "macos"),
+            color_space_attempts: 0,
+            transport,
+            preview: None,
+            preview_controller,
+            preview_scale: PreviewScale::Full,
+            preview_error: None,
+            project_generation: 1,
+            meter_generation: Arc::new(AtomicU64::new(1)),
+            project_dir: None,
+            playback_factory: None,
+            preview_slot: Arc::new(Mutex::new(None)),
+            playback_slot: Arc::new(Mutex::new(None)),
+            preview_init_started: false,
+            startup_started: None,
+            gpu_slot,
+            device_lost_monitor,
+            device_lost_handler,
+            device_lost_handled: false,
+            project_path: None,
+            saved_project,
+            show_welcome,
+            unsaved_prompt: None,
+            pending_destructive: None,
+            project_settings: None,
+            save_generation: 0,
+            save_latest: Arc::new(AtomicU64::new(0)),
+            save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            save_as_generation: 0,
+            pending_save_as_intent: None,
+            open_generation: 0,
+            startup_project_path,
+            layout: UiLayout::default(),
+            layout_writer: None,
+            settings_writer: None,
+            viewport_size: iced::Size::new(1280.0, 800.0),
+            panel_menu: None,
+            active_menu: None,
+            submenu_open: None,
+            cursor_pos: iced::Point::ORIGIN,
+            safe_triangle: None,
+            submenu_timer_gen: 0,
+            pending_parent_hover: None,
+            submenu_timer_pending: false,
+            snap_enabled: true,
+            link_selection: false,
+            safe_zones: false,
+            native_zoom: false,
+            match_banner: None,
+            browser: Default::default(),
+            cursor_tracker: Arc::new(Mutex::new(iced::Point::ORIGIN)),
+            player_viewport: Arc::new(Mutex::new((0, 0))),
+            asset_selection: None,
+            bin_rename: None,
+            media_menu: None,
+            relink_generation: 0,
+            still_generation: 0,
+            pending_still_time_us: 0,
+            toast_ticks: 0,
+            toast_hover: false,
+            toast_path: None,
+            status_notice: None,
+        };
+        app.configure_browser_busy_probe();
+        app
+    }
+
+    pub(super) fn configure_browser_busy_probe(&self) {
+        let transport = Arc::clone(&self.transport);
+        let preview = Arc::clone(&self.preview_controller);
+        let scrubbing = self.browser.source_scrubbing_handle();
+        self.browser.set_cards_busy_probe(move || {
+            transport.is_playing()
+                || preview.is_interactive_scrub()
+                || scrubbing.load(Ordering::Acquire)
+        });
+    }
+
+    /// Builds the editor from CLI inputs without blocking on GPU or audio startup.
+    pub fn try_from_editor_options(
+        options: EditorOptions,
+        settings: Settings,
+        registry: ThemeRegistry,
+    ) -> Result<Self, CoreError> {
+        Self::try_from_editor_options_with_init(options, settings, registry, None, None)
+    }
+
+    pub(super) fn try_from_editor_options_with_init(
+        options: EditorOptions,
+        settings: Settings,
+        registry: ThemeRegistry,
+        playback_factory: Option<PlaybackFactory>,
+        recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    ) -> Result<Self, CoreError> {
+        Self::try_from_editor_options_with_runtime(
+            options,
+            settings,
+            registry,
+            playback_factory,
+            recovery_snapshot,
+            Arc::new(GpuContextSlot::new()),
+            Arc::new(DeviceLostMonitor::new()),
+            None,
+        )
+    }
+
+    pub(super) fn try_from_editor_options_with_runtime(
+        options: EditorOptions,
+        settings: Settings,
+        registry: ThemeRegistry,
+        playback_factory: Option<PlaybackFactory>,
+        recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+        gpu_slot: Arc<GpuContextSlot>,
+        device_lost_monitor: Arc<DeviceLostMonitor>,
+        device_lost_handler: Option<DeviceLostHandler>,
+    ) -> Result<Self, CoreError> {
+        let EditorOptions {
+            project,
+            project_dir,
+            project_path,
+            playback,
+            playback_error,
+        } = options;
+        let mut settings = settings;
+        if let Some(path) = &project_path {
+            settings.record_recent_project(path.clone(), current_unix_s());
+        }
+        let tokens = resolve_theme(&registry, &settings);
+        let theme_registry = registry;
+        let engine = match recovery_snapshot {
+            Some(slot) => ProjectEngine::new_with_recovery_snapshot(project, slot)?,
+            None => ProjectEngine::new(project)?,
+        };
+        let snapshot = engine.snapshot();
+        let timeline_view = TimelineView::fit(timeline_bound_us(snapshot.project()));
+        let end_us = transport_end_us(snapshot.project());
+        let has_deferred_playback = playback_factory.is_some();
+        let transport = Arc::new(Transport::new(playback, playback_error, end_us));
+        if has_deferred_playback {
+            transport.set_default_status("Audio: starting");
+            transport.set_status("Audio: starting");
+        }
+        transport.update_project(Arc::clone(&snapshot));
+        let timeline_media = Arc::new(TimelineMediaService::with_session(1));
+        timeline_media.set_show_thumbnails(settings.appearance.show_timeline_thumbnails);
+        let preview_controller = PreviewController::new(
+            Arc::clone(&snapshot),
+            PreviewScale::Full,
+            Arc::clone(&transport),
+        );
+        let explicit_project = project_path.is_some();
+        let startup_project_path = if !explicit_project
+            && settings.general.startup == kerframe_core::StartupBehavior::LastProject
+        {
+            settings
+                .recent_projects
+                .iter()
+                .find(|recent| recent.is_available())
+                .map(|recent| recent.path.clone())
+        } else {
+            None
+        };
+        let saved_project = Some(snapshot.project().clone());
+        let show_welcome = !explicit_project
+            && (settings.general.startup == kerframe_core::StartupBehavior::Welcome
+                || startup_project_path.is_none());
+        let app = Self {
+            engine,
+            snapshot,
+            tokens,
+            settings,
+            theme_registry,
+            theme_generation: 0,
+            timeline_cache: canvas::Cache::new(),
+            timeline_label_cache: canvas::Cache::new(),
+            ruler_cache: canvas::Cache::new(),
+            timeline_key: RefCell::new(None),
+            timeline_view,
+            timeline_tool: TimelineTool::Move,
+            selected_clips: BTreeSet::new(),
+            selection_anchor: None,
+            attributes_clipboard: None,
+            proxy_assets: BTreeSet::new(),
+            clipboard: TimelineClipboard::default(),
+            menu: None,
+            gap_menu: None,
+            track_heights: std::collections::BTreeMap::new(),
+            export: None,
+            rename: None,
+            rename_focus: None,
+            timeline_media,
+            timeline_bounds: (0.0, 0.0),
+            system_fonts: Arc::new(fonts::SystemFontLoader::new()),
+            system_fonts_scan_started: false,
+            system_fonts_reloaded: false,
+            action_error: None,
+            window: None,
+            srgb_configured: !cfg!(target_os = "macos"),
+            color_space_attempts: 0,
+            transport,
+            preview: None,
+            preview_controller,
+            preview_scale: PreviewScale::Full,
+            preview_error: None,
+            project_generation: 1,
+            meter_generation: Arc::new(AtomicU64::new(1)),
+            project_dir,
+            playback_factory,
+            preview_slot: Arc::new(Mutex::new(None)),
+            playback_slot: Arc::new(Mutex::new(None)),
+            preview_init_started: false,
+            startup_started: Some(Instant::now()),
+            gpu_slot,
+            device_lost_monitor,
+            device_lost_handler,
+            device_lost_handled: false,
+            project_path,
+            saved_project,
+            show_welcome,
+            unsaved_prompt: None,
+            pending_destructive: None,
+            project_settings: None,
+            save_generation: 0,
+            save_latest: Arc::new(AtomicU64::new(0)),
+            save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            save_as_generation: 0,
+            pending_save_as_intent: None,
+            open_generation: 0,
+            startup_project_path,
+            layout: UiLayout::default(),
+            layout_writer: None,
+            settings_writer: None,
+            viewport_size: iced::Size::new(1280.0, 800.0),
+            panel_menu: None,
+            active_menu: None,
+            submenu_open: None,
+            cursor_pos: iced::Point::ORIGIN,
+            safe_triangle: None,
+            submenu_timer_gen: 0,
+            pending_parent_hover: None,
+            submenu_timer_pending: false,
+            snap_enabled: true,
+            link_selection: false,
+            safe_zones: false,
+            native_zoom: false,
+            match_banner: None,
+            browser: Default::default(),
+            cursor_tracker: Arc::new(Mutex::new(iced::Point::ORIGIN)),
+            player_viewport: Arc::new(Mutex::new((0, 0))),
+            asset_selection: None,
+            bin_rename: None,
+            media_menu: None,
+            relink_generation: 0,
+            still_generation: 0,
+            pending_still_time_us: 0,
+            toast_ticks: 0,
+            toast_hover: false,
+            toast_path: None,
+            status_notice: None,
+        };
+        app.configure_browser_busy_probe();
+        Ok(app)
+    }
+
+    /// Schedules heavy GPU preview initialization and deferred audio worker startup after the
+    /// first window frame is presented. Errors and readiness arrive as iced tasks; the latest
+    /// project snapshot and playhead are used when initialization finishes.
+    pub(super) fn background_init_task(&mut self) -> Task<Message> {
+        let mut tasks = vec![self.browse_home()];
+        if self.startup_project_path.is_some() {
+            if let Some(path) = self.startup_project_path.take() {
+                tasks.push(self.begin_open_path(&path));
+            }
+        } else if !self.preview_init_started {
+            tasks.push(self.start_preview_init_task());
+        }
+        if let Some(factory) = self.playback_factory.take() {
+            let slot = Arc::clone(&self.playback_slot);
+            let started = self.startup_started;
+            tasks.push(Task::perform(
+                async move {
+                    let result = tokio::task::spawn_blocking(factory)
+                        .await
+                        .unwrap_or_else(|error| Err(format!("Audio init task failed: {error}")));
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+                    if let Some(started) = started {
+                        tracing::info!(
+                            elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
+                            "audio initialization finished"
+                        );
+                    }
+                },
+                |()| Message::PlaybackInitialized,
+            ));
+        }
+        Task::batch(tasks)
+    }
+}

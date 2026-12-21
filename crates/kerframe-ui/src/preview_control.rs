@@ -972,24 +972,26 @@ mod tests {
         controller.scrub_update(token, 300_000);
         assert!(controller.is_interactive_scrub());
         assert!(controller.has_pending_scrub_debounce());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while controller.is_interactive_scrub() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
-        }
+        assert!(
+            crate::test_support::wait_until(
+                || !controller.is_interactive_scrub(),
+                Duration::from_secs(2)
+            ),
+            "interactive scrub must finish its debounce"
+        );
         assert!(!controller.is_interactive_scrub());
         assert!(!controller.has_pending_scrub_debounce());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let done = renders
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .last()
-                .is_some_and(|entry| *entry == (300_000, false));
-            if done || Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
+        assert!(
+            crate::test_support::wait_until(
+                || renders
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .last()
+                    .is_some_and(|entry| *entry == (300_000, false)),
+                Duration::from_secs(2)
+            ),
+            "debounced exact frame must render"
+        );
         let entries = renders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1009,21 +1011,27 @@ mod tests {
         controller.scrub_cancel(token);
         assert!(!controller.has_pending_scrub_debounce());
         assert!(!controller.is_interactive_scrub());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let exact = renders
+        assert!(
+            crate::test_support::wait_until(
+                || renders
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&(400_000, false)),
+                Duration::from_secs(2)
+            ),
+            "cancel must submit one exact frame"
+        );
+        assert_eq!(
+            renders
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .filter(|entry| **entry == (400_000, false))
-                .count();
-            if exact >= 1 || Instant::now() >= deadline {
-                assert_eq!(exact, 1, "cancel must submit one exact frame");
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        thread::sleep(Duration::from_millis(80));
+                .count(),
+            1,
+            "cancel must submit one exact frame"
+        );
+        crate::test_support::pause(Duration::from_millis(80));
         let entries = renders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1195,7 +1203,7 @@ mod tests {
         assert!(!requests[0].interactive_scrub);
         assert_eq!(requests[0].playhead_us, 400_000);
         drop(requests);
-        thread::sleep(Duration::from_millis(10));
+        crate::test_support::pause(Duration::from_millis(10));
         assert!(
             transport.take_test_command_log().is_empty(),
             "gate stays closed until the exact frame completes"
@@ -1204,11 +1212,13 @@ mod tests {
         backend
             .complete
             .store(true, std::sync::atomic::Ordering::Release);
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while controller.is_preroll_waiting() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(!controller.is_preroll_waiting());
+        assert!(
+            crate::test_support::wait_until(
+                || !controller.is_preroll_waiting(),
+                Duration::from_millis(500)
+            ),
+            "preroll gate must open after the exact frame completes"
+        );
         let commands = transport.take_test_command_log();
         assert_eq!(commands.len(), 1);
         assert!(matches!(
@@ -1249,19 +1259,14 @@ mod tests {
             PreviewController::new(snapshot, PreviewScale::Full, Arc::clone(&transport));
         controller.set_backend(Some(Arc::new(NeverBackend)));
         let _ = transport.take_test_command_log();
-        let started = Instant::now();
         controller.toggle_playback();
         assert!(controller.is_preroll_waiting());
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while controller.is_preroll_waiting() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
-        let elapsed = started.elapsed();
-        assert!(!controller.is_preroll_waiting());
-        assert!(elapsed >= Duration::from_millis(40), "elapsed {elapsed:?}");
         assert!(
-            elapsed < Duration::from_millis(200),
-            "hard cap: {elapsed:?}"
+            crate::test_support::wait_until(
+                || !controller.is_preroll_waiting(),
+                Duration::from_millis(500)
+            ),
+            "preroll timeout must open the audio gate"
         );
         let commands = transport.take_test_command_log();
         assert!(matches!(

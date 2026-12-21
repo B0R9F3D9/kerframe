@@ -12,34 +12,7 @@ use kerframe_media::{ProbeResult, probe_file};
 
 use super::{App, Message};
 
-pub(super) const STILL_IMPORT_DURATION_US: TimeUs = 5_000_000;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SubtitleCue {
-    pub start_us: TimeUs,
-    pub end_us: TimeUs,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum PreparedImport {
-    Media {
-        path: PathBuf,
-        kind: AssetKind,
-        metadata: AssetMetadata,
-        relative_path: String,
-        fallback_absolute_path: String,
-    },
-    Lut {
-        path: PathBuf,
-        relative_path: String,
-        fallback_absolute_path: String,
-    },
-    Subtitles {
-        path: PathBuf,
-        cues: Vec<SubtitleCue>,
-    },
-}
+pub use super::import_contract::{PreparedImport, STILL_IMPORT_DURATION_US, SubtitleCue};
 
 #[derive(Clone, Debug, PartialEq)]
 struct ImportOutcome {

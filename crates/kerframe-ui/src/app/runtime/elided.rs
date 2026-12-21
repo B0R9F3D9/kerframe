@@ -734,8 +734,11 @@ mod tests {
                 )
                 .is_none()
         );
-        std::thread::sleep(Duration::from_millis(25));
-        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+        let HoverState::Hovered { at } = tree.state.downcast_ref::<ElidedState>().hover else {
+            panic!("truncated hover must wait for its delay");
+        };
+        crate::test_support::pause(Duration::from_millis(25));
+        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(at));
         let _ = update_element(
             &mut truncated,
             &mut tree,
@@ -855,8 +858,11 @@ mod tests {
             cursor,
             &hover,
         );
-        std::thread::sleep(Duration::from_millis(10));
-        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+        let HoverState::Hovered { at } = tree.state.downcast_ref::<ElidedState>().hover else {
+            panic!("truncated hover must wait for its delay");
+        };
+        crate::test_support::pause(Duration::from_millis(10));
+        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(at));
         let _ = update_element(
             &mut element,
             &mut tree,

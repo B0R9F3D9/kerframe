@@ -2,20 +2,31 @@
 //! inspector, export monitor, command palette and HUD (Phase 3).
 
 pub mod app;
+#[path = "support/fonts.rs"]
 pub mod fonts;
+#[path = "support/format.rs"]
 mod format;
 pub mod gpu_primitives;
+#[path = "support/gpu_runtime.rs"]
 pub mod gpu_runtime;
+#[path = "support/macos.rs"]
 pub mod macos;
+#[path = "support/persist.rs"]
 pub mod persist;
 pub mod player;
 pub mod preview_control;
+#[path = "support/settings.rs"]
 pub mod settings;
 pub mod style;
+#[cfg(test)]
+#[path = "support/test_support.rs"]
+mod test_support;
 pub mod theme;
 pub mod timeline;
+pub(crate) mod timeline_geometry;
 pub mod timeline_media;
 pub mod transport;
+#[path = "support/ui_layout.rs"]
 pub mod ui_layout;
 
 pub use preview_control::{ActiveInteractiveEdit, ActivePreviewOverride, InteractiveEditKind};

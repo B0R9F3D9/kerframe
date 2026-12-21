@@ -288,7 +288,7 @@ impl TimelineProgram<'_> {
         let threshold = ((v.span_us() as f64) * 6. / f64::from(v.width.max(1.0))) as i64;
         let playhead = (self.playhead)();
         let time = |exclude: Option<&ClipId>| {
-            if !v.track_heights.snap_enabled {
+            if !v.track_heights.snap_enabled() {
                 return v.x_to_time(p.x).max(0);
             }
             snap_time_us_with_context(

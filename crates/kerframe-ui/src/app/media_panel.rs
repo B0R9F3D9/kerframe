@@ -1,6 +1,5 @@
 //! Media Pool bins UI, virtualized asset list, cached usage counts and batch Relink.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -19,6 +18,10 @@ use super::{App, MediaMenuTarget, Message, RelinkTarget, style};
 use crate::fonts;
 use crate::theme::ThemeTokens;
 
+pub(super) use super::media_model::{
+    MediaCell, MediaRowKind, MediaRows, asset_display_name, asset_kind_label,
+};
+
 pub(super) const MEDIA_TABLE_COLUMNS: [(f32, &str); 5] = [
     (0.34, "Name"),
     (0.19, "Size"),
@@ -26,206 +29,6 @@ pub(super) const MEDIA_TABLE_COLUMNS: [(f32, &str); 5] = [
     (0.18, "Duration"),
     (0.14, "Used"),
 ];
-
-#[derive(Default)]
-pub(super) struct MediaListCache {
-    identity: u64,
-    revision: u64,
-    search: String,
-    view: ViewMode,
-    sort: usize,
-    reverse: bool,
-    columns: usize,
-    selected_bin: Option<MediaBinId>,
-    dir: Option<PathBuf>,
-    stats_revision: u64,
-    rows: std::sync::Arc<MediaRows>,
-}
-
-pub(super) struct MediaRows {
-    pub epoch: u64,
-    pub content_revision: u64,
-    pub view: ViewMode,
-    pub columns: usize,
-    pub stats: BTreeMap<AssetId, (u64, i64)>,
-
-    pub rows: Vec<MediaRow>,
-    pub tops: Vec<f32>,
-    pub before: Vec<usize>,
-    pub usage: BTreeMap<AssetId, u32>,
-}
-
-pub(super) struct MediaRow {
-    pub kind: MediaRowKind,
-    pub height_logical: f32,
-    pub cells: Vec<MediaCell>,
-    pub depth: usize,
-}
-
-pub(super) enum MediaRowKind {
-    Bin { id: MediaBinId, name: String },
-    Assets,
-}
-
-#[derive(Clone)]
-pub(super) enum MediaCell {
-    Bin(MediaBinId),
-    Asset(AssetId),
-}
-
-impl Default for MediaRows {
-    fn default() -> Self {
-        Self {
-            epoch: 0,
-            content_revision: u64::MAX,
-            view: ViewMode::List,
-            columns: 2,
-            stats: BTreeMap::new(),
-            rows: Vec::new(),
-            tops: Vec::new(),
-            before: Vec::new(),
-            usage: BTreeMap::new(),
-        }
-    }
-}
-
-fn hash_epoch(
-    identity: u64,
-    search: &str,
-    view: ViewMode,
-    sort: usize,
-    reverse: bool,
-    bin: Option<&MediaBinId>,
-) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ identity;
-    for byte in search.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash ^= u64::from(view as u8);
-    hash = hash.wrapping_mul(0x0100_0000_01b3);
-    hash ^= sort as u64;
-    hash = hash.wrapping_mul(0x0100_0000_01b3);
-    hash ^= u64::from(reverse);
-    hash = hash.wrapping_mul(0x0100_0000_01b3);
-    if let Some(bin) = bin {
-        for byte in bin.as_str().as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    hash
-}
-
-impl MediaListCache {
-    pub(super) fn rows(
-        &mut self,
-        snapshot: &std::sync::Arc<kerframe_core::ProjectSnapshot>,
-        search: &str,
-        view: ViewMode,
-        columns: usize,
-        sort: usize,
-        reverse: bool,
-        selected_bin: Option<&MediaBinId>,
-        dir: Option<&Path>,
-        cards: &super::browser::BrowserCardsService,
-        media_stats: &BTreeMap<AssetId, (u64, i64)>,
-        stats_revision: u64,
-    ) -> std::sync::Arc<MediaRows> {
-        let project = snapshot.project();
-        if self.identity == snapshot.identity()
-            && self.revision == snapshot.revision()
-            && self.search == search
-            && self.view == view
-            && self.columns == columns
-            && self.sort == sort
-            && self.reverse == reverse
-            && self.selected_bin.as_ref() == selected_bin
-            && self.dir.as_deref() == dir
-            && self.stats_revision == stats_revision
-        {
-            return std::sync::Arc::clone(&self.rows);
-        }
-        let mut stats = media_stats.clone();
-        for asset in project.assets.values() {
-            if stats.contains_key(&asset.id) {
-                continue;
-            }
-            let path = super::browser::list::asset_path(asset, dir);
-            if let Some(value) = cards.details(&path).and_then(|details| details.stats) {
-                stats.insert(asset.id.clone(), value);
-            }
-        }
-        let rows = std::sync::Arc::new(build_media_rows(
-            project,
-            snapshot.identity(),
-            snapshot.revision(),
-            search,
-            view,
-            columns,
-            sort,
-            reverse,
-            selected_bin,
-            stats,
-        ));
-        self.identity = snapshot.identity();
-        self.revision = snapshot.revision();
-        self.search = search.to_owned();
-        self.view = view;
-        self.columns = columns;
-        self.sort = sort;
-        self.reverse = reverse;
-        self.selected_bin = selected_bin.cloned();
-        self.dir = dir.map(Path::to_path_buf);
-        self.stats_revision = stats_revision;
-        self.rows = rows;
-        std::sync::Arc::clone(&self.rows)
-    }
-}
-
-fn bin_subtree(project: &Project, root: &MediaBinId) -> BTreeSet<MediaBinId> {
-    let mut selected = BTreeSet::new();
-    selected.insert(root.clone());
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bin in &project.bins {
-            if let Some(parent) = &bin.parent_id
-                && selected.contains(parent)
-                && selected.insert(bin.id.clone())
-            {
-                changed = true;
-            }
-        }
-    }
-    selected
-}
-
-fn asset_matches(asset: &Asset, query_lower: &str) -> bool {
-    if query_lower.is_empty() {
-        return true;
-    }
-    let name = asset_display_name(asset).to_lowercase();
-    name.contains(query_lower)
-}
-
-fn asset_display_name(asset: &Asset) -> String {
-    Path::new(&asset.relative_path)
-        .file_name()
-        .or_else(|| Path::new(&asset.fallback_absolute_path).file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| asset.id.to_string())
-}
-
-fn asset_kind_label(kind: AssetKind) -> &'static str {
-    match kind {
-        AssetKind::Video => "Video",
-        AssetKind::Audio => "Audio",
-        AssetKind::Image => "Image",
-        AssetKind::ImageSequence => "Image Seq",
-        AssetKind::Lut => "LUT",
-    }
-}
 
 pub(super) fn collect_media_stats(
     project: &Project,
@@ -249,9 +52,7 @@ pub(super) fn collect_media_stats(
 
 impl App {
     pub(super) fn media_stats_task(&mut self) -> Task<Message> {
-        self.browser.media_stats_generation =
-            self.browser.media_stats_generation.wrapping_add(1).max(1);
-        let generation = self.browser.media_stats_generation;
+        let generation = self.browser.reset_media_stats_generation();
         let snapshot = std::sync::Arc::clone(&self.snapshot);
         let dir = self.project_dir.clone();
         Task::perform(
@@ -269,220 +70,6 @@ impl App {
                 ))
             },
         )
-    }
-}
-
-fn compare_assets(
-    left: &Asset,
-    right: &Asset,
-    sort: usize,
-    stats: &BTreeMap<AssetId, (u64, i64)>,
-    usage: &BTreeMap<AssetId, u32>,
-) -> Ordering {
-    let primary = match sort {
-        0 => asset_display_name(left)
-            .to_lowercase()
-            .cmp(&asset_display_name(right).to_lowercase()),
-        1 => stats
-            .get(&left.id)
-            .map_or(0, |value| value.0)
-            .cmp(&stats.get(&right.id).map_or(0, |value| value.0)),
-        2 => asset_kind_label(left.kind).cmp(asset_kind_label(right.kind)),
-        3 => left.metadata.duration_us.cmp(&right.metadata.duration_us),
-        4 => usage
-            .get(&left.id)
-            .copied()
-            .unwrap_or(0)
-            .cmp(&usage.get(&right.id).copied().unwrap_or(0)),
-        _ => Ordering::Equal,
-    };
-    primary
-        .then_with(|| {
-            asset_display_name(left)
-                .to_lowercase()
-                .cmp(&asset_display_name(right).to_lowercase())
-        })
-        .then_with(|| left.id.as_str().cmp(right.id.as_str()))
-}
-
-fn push_asset_rows(
-    rows: &mut Vec<MediaRow>,
-    assets: &[AssetId],
-    project: &Project,
-    search_lower: &str,
-    view: ViewMode,
-    columns: usize,
-    sort: usize,
-    reverse: bool,
-    stats: &BTreeMap<AssetId, (u64, i64)>,
-    usage: &BTreeMap<AssetId, u32>,
-) {
-    let mut filtered: Vec<&Asset> = assets
-        .iter()
-        .filter_map(|id| project.find_asset(id))
-        .filter(|asset| asset_matches(asset, search_lower))
-        .collect();
-    if view == ViewMode::Table {
-        filtered.sort_by(|left, right| {
-            let order = compare_assets(left, right, sort, stats, usage);
-            if reverse { order.reverse() } else { order }
-        });
-    }
-    match view {
-        ViewMode::Grid => {
-            for chunk in filtered.chunks(columns.max(1)) {
-                rows.push(MediaRow {
-                    kind: MediaRowKind::Assets,
-                    height_logical: 26.0,
-                    cells: chunk
-                        .iter()
-                        .map(|asset| MediaCell::Asset(asset.id.clone()))
-                        .collect(),
-                    depth: 0,
-                });
-            }
-        }
-        ViewMode::List => {
-            for asset in filtered {
-                rows.push(MediaRow {
-                    kind: MediaRowKind::Assets,
-                    height_logical: 36.0,
-                    cells: vec![MediaCell::Asset(asset.id.clone())],
-                    depth: 0,
-                });
-            }
-        }
-        ViewMode::Table => {
-            for asset in filtered {
-                rows.push(MediaRow {
-                    kind: MediaRowKind::Assets,
-                    height_logical: 24.0,
-                    cells: vec![MediaCell::Asset(asset.id.clone())],
-                    depth: 0,
-                });
-            }
-        }
-    }
-}
-
-fn build_media_rows(
-    project: &Project,
-    identity: u64,
-    revision: u64,
-    search: &str,
-    view: ViewMode,
-    columns: usize,
-    sort: usize,
-    reverse: bool,
-    selected_bin: Option<&MediaBinId>,
-    stats: BTreeMap<AssetId, (u64, i64)>,
-) -> MediaRows {
-    let search_lower = search.to_lowercase();
-    let mut usage: BTreeMap<AssetId, u32> = BTreeMap::new();
-    for track in &project.timeline.tracks {
-        for clip in &track.clips {
-            if let Some(asset_id) = clip.asset_id() {
-                *usage.entry(asset_id.clone()).or_default() += 1;
-            }
-        }
-    }
-    let subtree: Option<BTreeSet<MediaBinId>> = selected_bin.map(|bin| bin_subtree(project, bin));
-    let mut rows: Vec<MediaRow> = Vec::new();
-    let mut grouped: BTreeSet<AssetId> = BTreeSet::new();
-    for bin in &project.bins {
-        if let Some(subtree) = &subtree
-            && !subtree.contains(&bin.id)
-        {
-            for id in &bin.asset_ids {
-                grouped.insert(id.clone());
-            }
-            continue;
-        }
-        let matching_assets: Vec<AssetId> = bin
-            .asset_ids
-            .iter()
-            .filter(|id| {
-                project
-                    .find_asset(id)
-                    .is_some_and(|asset| asset_matches(asset, &search_lower))
-            })
-            .cloned()
-            .collect();
-        let bin_matches =
-            search_lower.is_empty() || bin.name.to_lowercase().contains(&search_lower);
-        if !bin_matches && matching_assets.is_empty() {
-            grouped.extend(bin.asset_ids.iter().cloned());
-            continue;
-        }
-        let depth = bin_depth(project, &bin.id);
-        rows.push(MediaRow {
-            kind: MediaRowKind::Bin {
-                id: bin.id.clone(),
-                name: bin.name.clone(),
-            },
-            height_logical: 24.0,
-            cells: vec![MediaCell::Bin(bin.id.clone())],
-            depth,
-        });
-        grouped.extend(bin.asset_ids.iter().cloned());
-        push_asset_rows(
-            &mut rows,
-            &matching_assets,
-            project,
-            &search_lower,
-            view,
-            columns,
-            sort,
-            reverse,
-            &stats,
-            &usage,
-        );
-    }
-    if subtree.is_none() {
-        let ungrouped: Vec<AssetId> = project
-            .assets
-            .values()
-            .filter(|asset| !grouped.contains(&asset.id))
-            .map(|asset| asset.id.clone())
-            .collect();
-        push_asset_rows(
-            &mut rows,
-            &ungrouped,
-            project,
-            &search_lower,
-            view,
-            columns,
-            sort,
-            reverse,
-            &stats,
-            &usage,
-        );
-    }
-    let mut tops = Vec::with_capacity(rows.len());
-    let mut total = 0.0f32;
-    let mut before = Vec::new();
-    let mut count = 0;
-    for row in &rows {
-        before.push(count);
-        if view == ViewMode::Grid && matches!(row.kind, MediaRowKind::Assets) {
-            count += 1;
-        }
-        tops.push(total);
-        total += row.height_logical;
-    }
-    before.push(count);
-    tops.push(total);
-    MediaRows {
-        before,
-        epoch: hash_epoch(identity, "", view, sort, reverse, selected_bin),
-        content_revision: revision
-            ^ hash_epoch(identity, search, view, sort, reverse, selected_bin),
-        view,
-        columns,
-        stats,
-        rows,
-        tops,
-        usage,
     }
 }
 
@@ -681,8 +268,7 @@ impl App {
 
     fn media_table_header(&self) -> Element<'_, Message> {
         let scale = self.tokens.ui_scale;
-        let active = self.browser.media_sort;
-        let reverse = self.browser.media_reverse;
+        let (active, reverse) = self.browser.media_sort_state();
         let mut header = row![].spacing(0.0);
         for (index, (portion, label)) in MEDIA_TABLE_COLUMNS.into_iter().enumerate() {
             let text_label = if active == index {
@@ -732,7 +318,7 @@ impl App {
         let mut body: iced::widget::Column<'a, Message> = column![].spacing(2.0 * s);
         body = body
             .push(header)
-            .push(self.list_tools(&self.browser.search, true))
+            .push(self.list_tools(self.browser.search_ref(), true))
             .push(self.list_rule());
         if let Some((bin_id, value)) = &self.bin_rename {
             let input = text_input("Bin name", value)
@@ -766,39 +352,31 @@ impl App {
         }
 
         {
-            let rows = self.browser.media_cache.borrow_mut().rows(
+            let rows = self.browser.build_media_rows(
                 &self.snapshot,
-                &self.browser.search,
-                self.browser.media_view,
-                self.layout.grid_columns.clamp(2, 5) as usize,
-                self.browser.media_sort,
-                self.browser.media_reverse,
-                self.browser.selected_bin.as_ref(),
                 self.project_dir.as_deref(),
-                &self.browser.cards,
-                &self.browser.media_stats,
-                self.browser.media_stats_revision,
+                self.layout.grid_columns.clamp(2, 5) as usize,
             );
-            if self.browser.media_view == ViewMode::Table && !rows.rows.is_empty() {
+            if self.browser.media_mode() == ViewMode::Table && !rows.rows.is_empty() {
                 body = body.push(self.media_table_header());
             }
             let model = MediaListModel {
-                cards: &self.browser.cards,
+                cards: self.browser.cards_handle(),
                 dir: self.project_dir.as_deref(),
                 rows: std::sync::Arc::clone(&rows),
                 project: std::sync::Arc::clone(&self.snapshot),
                 tokens: &self.tokens,
                 selected_asset: self.asset_selection.as_ref(),
                 proxy_assets: &self.proxy_assets,
-                selected_bin: self.browser.selected_bin.as_ref(),
+                selected_bin: self.browser.selected_bin_value(),
                 renaming_bin: self.bin_rename.as_ref().map(|(id, _)| id),
             };
             let widget = CardListWidget::new(
                 model,
-                std::sync::Arc::clone(&self.browser.cards),
+                self.browser.cards_handle(),
                 std::sync::Arc::clone(&self.snapshot),
                 self.project_dir.clone(),
-                std::sync::Arc::clone(&self.browser.drag),
+                self.browser.drag_handle(),
             );
             body = body.push(widget);
         }
@@ -818,14 +396,14 @@ impl App {
 }
 
 struct MediaListModel<'a> {
-    cards: &'a super::browser::BrowserCardsService,
+    cards: std::sync::Arc<super::browser::BrowserCardsService>,
     dir: Option<&'a Path>,
     rows: std::sync::Arc<MediaRows>,
     project: std::sync::Arc<kerframe_core::ProjectSnapshot>,
     tokens: &'a ThemeTokens,
     selected_asset: Option<&'a AssetId>,
     proxy_assets: &'a BTreeSet<AssetId>,
-    selected_bin: Option<&'a MediaBinId>,
+    selected_bin: Option<MediaBinId>,
     renaming_bin: Option<&'a MediaBinId>,
 }
 
@@ -930,7 +508,7 @@ impl CardListModel for MediaListModel<'_> {
                 hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
             }
         }
-        if let Some(bin) = self.selected_bin {
+        if let Some(bin) = self.selected_bin.as_ref() {
             for byte in bin.as_str().as_bytes() {
                 hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
             }
@@ -1086,7 +664,7 @@ impl CardListModel for MediaListModel<'_> {
         let height = self.row_height(row_index, width);
         match &row.kind {
             MediaRowKind::Bin { id, name } => {
-                let selected = self.selected_bin == Some(id);
+                let selected = self.selected_bin.as_ref() == Some(id);
                 if selected {
                     frame.fill_rectangle(
                         Point::new(0.0, row_top),
@@ -1387,22 +965,6 @@ impl CardListModel for MediaListModel<'_> {
     }
 }
 
-fn bin_depth(project: &Project, bin_id: &MediaBinId) -> usize {
-    let mut depth = 0usize;
-    let mut cursor = Some(bin_id);
-    while let Some(id) = cursor {
-        let Some(bin) = project.bins.iter().find(|bin| &bin.id == id) else {
-            break;
-        };
-        depth += 1;
-        cursor = bin.parent_id.as_ref();
-        if depth > project.bins.len() {
-            break;
-        }
-    }
-    depth.saturating_sub(1)
-}
-
 /// Builds a relocation plan for missing assets using the chosen file and its directory.
 pub(super) fn plan_relink(
     project: &Project,
@@ -1662,19 +1224,15 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        let rows = app.browser.media_cache.borrow_mut().rows(
-            &app.snapshot,
-            "",
-            ViewMode::Table,
-            2,
-            1,
-            false,
-            None,
-            Some(temp.path()),
-            &app.browser.cards,
-            &app.browser.media_stats,
-            app.browser.media_stats_revision,
-        );
+        let _ = app
+            .browser
+            .handle_event(crate::app::browser::Event::MediaView(ViewMode::Table));
+        let _ = app
+            .browser
+            .handle_event(crate::app::browser::Event::MediaSort(1));
+        let rows = app
+            .browser
+            .build_media_rows(&app.snapshot, Some(temp.path()), 2);
         let order: Vec<String> = rows
             .rows
             .iter()
@@ -1687,7 +1245,7 @@ mod tests {
         assert_eq!(order, ["small", "medium", "large"]);
         assert_eq!(rows.rows[0].height_logical, 24.0);
         let model = MediaListModel {
-            cards: &app.browser.cards,
+            cards: std::sync::Arc::clone(&app.browser.cards),
             dir: Some(temp.path()),
             rows: std::sync::Arc::clone(&rows),
             project: std::sync::Arc::clone(&app.snapshot),
@@ -1755,21 +1313,9 @@ mod tests {
                 parent_id: None,
             }],
         ));
-        let rows = app.browser.media_cache.borrow_mut().rows(
-            &app.snapshot,
-            "",
-            ViewMode::Table,
-            2,
-            0,
-            false,
-            None,
-            None,
-            &app.browser.cards,
-            &app.browser.media_stats,
-            app.browser.media_stats_revision,
-        );
+        let rows = app.browser.build_media_rows(&app.snapshot, None, 2);
         let model = MediaListModel {
-            cards: &app.browser.cards,
+            cards: std::sync::Arc::clone(&app.browser.cards),
             dir: None,
             rows,
             project: std::sync::Arc::clone(&app.snapshot),
@@ -1799,21 +1345,9 @@ mod tests {
                 parent_id: None,
             }],
         ));
-        let rows = app.browser.media_cache.borrow_mut().rows(
-            &app.snapshot,
-            "",
-            ViewMode::Grid,
-            2,
-            0,
-            false,
-            None,
-            None,
-            &app.browser.cards,
-            &app.browser.media_stats,
-            app.browser.media_stats_revision,
-        );
+        let rows = app.browser.build_media_rows(&app.snapshot, None, 2);
         let model = MediaListModel {
-            cards: &app.browser.cards,
+            cards: std::sync::Arc::clone(&app.browser.cards),
             dir: None,
             rows: std::sync::Arc::clone(&rows),
             project: std::sync::Arc::clone(&app.snapshot),

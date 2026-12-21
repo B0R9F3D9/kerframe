@@ -5,24 +5,6 @@ use iced::keyboard::{
 };
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Action {
-    Copy,
-    Cut,
-    Paste,
-    CopyAttributes,
-    PasteAttributes,
-    Delete,
-    Toggle,
-    Forward,
-    In,
-    Out,
-    Clear,
-    Close,
-    Export,
-    ExportStill,
-    Whole,
-}
 pub(super) fn shortcut(event: iced::Event) -> Option<Message> {
     const NONE: Modifiers = Modifiers::empty();
     const CMD: Modifiers = Modifiers::COMMAND;
@@ -116,7 +98,7 @@ impl App {
                 self.gap_menu = None;
                 self.panel_menu = None;
                 self.media_menu = None;
-                self.browser.options = false;
+                self.browser.set_options_closed();
                 self.close_top_menu();
                 self.project_settings = None;
                 self.bin_rename = None;

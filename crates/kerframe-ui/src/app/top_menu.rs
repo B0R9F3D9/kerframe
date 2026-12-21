@@ -395,7 +395,7 @@ impl App {
     }
 
     pub(super) fn activate_top_menu(&mut self, menu: TopMenu) {
-        self.browser.options = false;
+        self.browser.set_options_closed();
         self.active_menu = Some(menu);
         self.reset_submenu_state();
     }

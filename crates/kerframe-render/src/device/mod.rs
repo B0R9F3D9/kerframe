@@ -4,7 +4,7 @@ pub mod gpu_context;
 mod init;
 pub mod present;
 
-pub(crate) use init::DeviceLostHandler;
+pub use init::DeviceLostHandler;
 pub use init::RenderDevice;
 
 use kerframe_core::{Project, TimeUs};

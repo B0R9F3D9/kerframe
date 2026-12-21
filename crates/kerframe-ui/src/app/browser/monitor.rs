@@ -1,3 +1,4 @@
+use super::item_draw;
 use super::*;
 use iced::advanced::graphics::geometry::Renderer as GeometryRenderer;
 use iced::advanced::{
@@ -599,7 +600,7 @@ fn source_preview_keys(
     project_dir: Option<&Path>,
     time: TimeUs,
 ) -> (cards::PreviewKey, cards::PreviewKey) {
-    let path = list::asset_path(&source.asset, project_dir);
+    let path = item_draw::asset_path(&source.asset, project_dir);
     let exact = cards::PreviewKey {
         path,
         source: source.snapshot.identity(),
@@ -722,9 +723,9 @@ impl Widget<Message, Theme, iced::Renderer> for SourceScrubber<'_> {
                 if self.1.asset.kind != AssetKind::Video {
                     return;
                 }
-                let service = &self.0.browser.cards;
-                let path = list::asset_path(&self.1.asset, self.0.project_dir.as_deref());
-                if let Some(next) = state.schedule(service, path, hover, *now) {
+                let service = self.0.browser.cards_handle();
+                let path = item_draw::asset_path(&self.1.asset, self.0.project_dir.as_deref());
+                if let Some(next) = state.schedule(&service, path, hover, *now) {
                     shell.request_redraw_at(next);
                 }
             }
@@ -767,7 +768,7 @@ impl Widget<Message, Theme, iced::Renderer> for SourceScrubber<'_> {
         if state.drag || !hover.visible(self.1.snapshot.identity(), now) {
             return None;
         }
-        let service = &self.0.browser.cards;
+        let service = self.0.browser.cards_handle();
         let (exact, fast) = source_preview_keys(self.1, self.0.project_dir.as_deref(), hover.time);
         let picture = service
             .full_preview_for(&exact)
@@ -851,7 +852,7 @@ impl Overlay<Message, Theme, iced::Renderer> for ScrubPreview<'_> {
             milliseconds % 1000
         );
         let estimated = elided::measure_text(&label, 11.0 * scale, fonts::GEIST_MONO);
-        list::draw_text_line(
+        item_draw::draw_text_line(
             &mut frame,
             &label,
             Point::new((bounds.width - estimated) * 0.5, height + 3.0 * scale),
@@ -873,7 +874,7 @@ impl Overlay<Message, Theme, iced::Renderer> for ScrubPreview<'_> {
                 content.x - bounds.x + (content.width - size) * 0.5,
                 content.y - bounds.y + (content.height - size) * 0.5,
             );
-            list::asset_icon(
+            item_draw::asset_icon(
                 &mut frame,
                 AssetKind::Video,
                 origin,
@@ -1054,234 +1055,4 @@ mod layout_probe {
 pub(crate) use layout_probe::*;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn preview_key(path: &str, time: TimeUs, fast: bool) -> cards::PreviewKey {
-        cards::PreviewKey {
-            path: PathBuf::from(path),
-            source: 1,
-            time,
-            fast,
-            max_width: cards::PREVIEW_FAST_MAX_WIDTH,
-            max_height: cards::PREVIEW_FAST_MAX_HEIGHT,
-        }
-    }
-
-    #[test]
-    fn moving_inside_scrubber_preserves_open_preview() {
-        let now = Instant::now();
-        let first = ScrubHover::moved(None, 1, Point::ORIGIN, 0, now);
-        assert_eq!(first.prefetch_due, now + HOVER_PREFETCH_DELAY);
-        let later = now + HOVER_OPEN_DELAY + Duration::from_millis(5);
-        let moved = ScrubHover::moved(Some(first), 1, Point::new(30.0, 4.0), 500_000, later);
-        assert!(moved.visible(1, later));
-        assert!(moved.decode_due > later);
-        assert!(!moved.visible(2, later));
-        assert_eq!(moved.time, 500_000);
-    }
-
-    #[test]
-    fn scrub_pacer_throttles_fast_requests_and_debounces_exact_frame() {
-        let start = Instant::now();
-        let mut pacer = ScrubPacer::default();
-        let exact = preview_key("clip.mp4", 400_000, false);
-        let fast = preview_key("clip.mp4", 400_000, true);
-        let decode_due = start + HOVER_DEBOUNCE;
-
-        assert!(matches!(
-            pacer.step(exact.clone(), fast.clone(), false, false, false, start),
-            Pace::Send(key, true) if key == fast
-        ));
-        assert!(matches!(
-            pacer.step(
-                exact.clone(),
-                fast.clone(),
-                false,
-                false,
-                false,
-                start + Duration::from_millis(10)
-            ),
-            Pace::Pending
-        ));
-        pacer.mark_done();
-        assert!(matches!(
-            pacer.step(
-                exact.clone(),
-                fast.clone(),
-                false,
-                false,
-                false,
-                start + Duration::from_millis(12)
-            ),
-            Pace::Wait(_)
-        ));
-        assert!(matches!(
-            pacer.step(exact.clone(), fast, true, false, false, decode_due),
-            Pace::Send(key, false) if key == exact
-        ));
-    }
-
-    #[test]
-    fn scrub_pacer_keeps_fast_in_flight_on_moves_but_cancels_exact() {
-        let start = Instant::now();
-        let mut pacer = ScrubPacer::default();
-        let exact_one = preview_key("clip.mp4", 400_000, false);
-        let fast_one = preview_key("clip.mp4", 400_000, true);
-        assert!(matches!(
-            pacer.step(
-                exact_one,
-                fast_one.clone(),
-                false,
-                false,
-                false,
-                start
-            ),
-            Pace::Send(key, true) if key == fast_one
-        ));
-
-        let moved = start + Duration::from_millis(5);
-        let exact_two = preview_key("clip.mp4", 900_000, false);
-        let fast_two = preview_key("clip.mp4", 900_000, true);
-        assert!(
-            !pacer.should_cancel(&exact_two, &fast_two, false, moved),
-            "fast decode for the same file must finish instead of being canceled"
-        );
-        assert_eq!(pacer.in_flight_key(), Some(&fast_one));
-        assert!(matches!(
-            pacer.step(
-                exact_two.clone(),
-                fast_two.clone(),
-                false,
-                false,
-                false,
-                moved
-            ),
-            Pace::Pending
-        ));
-        pacer.mark_done();
-        assert!(matches!(
-            pacer.step(
-                exact_two.clone(),
-                fast_two.clone(),
-                false,
-                false,
-                false,
-                moved + Duration::from_millis(1)
-            ),
-            Pace::Wait(_)
-        ));
-        let after_throttle = start + FAST_THROTTLE + Duration::from_millis(1);
-        assert!(matches!(
-            pacer.step(
-                exact_two.clone(),
-                fast_two.clone(),
-                false,
-                false,
-                false,
-                after_throttle
-            ),
-            Pace::Send(key, true) if key == fast_two
-        ));
-        assert!(
-            pacer.should_cancel(&exact_two, &fast_two, true, after_throttle),
-            "settling cancels the in-flight fast decode"
-        );
-        assert!(pacer.in_flight_is_empty());
-        assert!(matches!(
-            pacer.step(
-                exact_two.clone(),
-                fast_two.clone(),
-                true,
-                false,
-                true,
-                after_throttle
-            ),
-            Pace::Send(key, false) if key == exact_two
-        ));
-
-        let moved_again = after_throttle + Duration::from_millis(5);
-        let exact_three = preview_key("clip.mp4", 1_200_000, false);
-        let fast_three = preview_key("clip.mp4", 1_200_000, true);
-        assert!(
-            pacer.should_cancel(&exact_three, &fast_three, false, moved_again),
-            "resuming movement cancels the in-flight exact decode"
-        );
-        assert!(pacer.in_flight_is_empty());
-
-        let other_exact = preview_key("other.mp4", 1_200_000, false);
-        let other_fast = preview_key("other.mp4", 1_200_000, true);
-        pacer.next_fast = None;
-        let _ = pacer.step(
-            exact_three.clone(),
-            fast_three.clone(),
-            false,
-            false,
-            false,
-            moved_again,
-        );
-        assert!(
-            pacer.should_cancel(&other_exact, &other_fast, false, moved_again),
-            "changing files cancels an in-flight fast decode immediately"
-        );
-    }
-
-    #[test]
-    fn source_change_clears_preview_state() {
-        let now = Instant::now();
-        let mut state = ScrubState {
-            source: 7,
-            displayed_picture: Some((
-                cards::CardSource::File(PathBuf::from("clip.mp4")),
-                cards::test_picture(),
-            )),
-            hover: Some(ScrubHover::moved(None, 7, Point::ORIGIN, 0, now)),
-            ..Default::default()
-        };
-        state.pacer.next_fast = Some(now);
-        assert!(!state.sync_source(7));
-        assert!(state.sync_source(8));
-        assert!(state.displayed_picture.is_none());
-        assert!(state.hover.is_none());
-        assert!(state.pacer.next_fast.is_none());
-    }
-
-    #[test]
-    fn unimported_sources_with_same_asset_id_use_distinct_preview_keys()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let metadata = kerframe_core::AssetMetadata {
-            duration_us: 2_000_000,
-            width: 640,
-            height: 360,
-            ..Default::default()
-        };
-        let first = Source::new(
-            Asset::new(
-                "browser".into(),
-                AssetKind::Video,
-                "first.mp4",
-                "/tmp/first.mp4",
-                metadata.clone(),
-            ),
-            CanvasSettings::default(),
-        )?;
-        let second = Source::new(
-            Asset::new(
-                "browser".into(),
-                AssetKind::Video,
-                "second.mp4",
-                "/tmp/second.mp4",
-                metadata,
-            ),
-            CanvasSettings::default(),
-        )?;
-        let (exact_a, fast_a) = source_preview_keys(&first, None, 1_250_000);
-        let (exact_b, fast_b) = source_preview_keys(&second, None, 1_250_000);
-        assert_ne!(exact_a.source, exact_b.source);
-        assert_ne!(exact_a.path, exact_b.path);
-        assert_ne!(fast_a, fast_b);
-        assert_ne!(exact_a, exact_b);
-        assert_eq!(fast_a.time, 1_200_000);
-        Ok(())
-    }
-}
+mod tests;

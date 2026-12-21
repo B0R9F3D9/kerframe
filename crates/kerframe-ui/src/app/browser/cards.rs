@@ -175,6 +175,119 @@ impl CardEntry {
         self.pending_zone = None;
         self.pending_target = None;
     }
+
+    fn matches_pending(&self, token: u64) -> bool {
+        self.pending_token == Some(token)
+    }
+
+    fn begin_request(
+        &mut self,
+        clock: u64,
+        duration_hint: Option<TimeUs>,
+        zone: u8,
+        token: u64,
+        cancel: Arc<AtomicBool>,
+        priority: Priority,
+    ) -> bool {
+        self.last_used = clock;
+        let duration = self.duration_us.or(duration_hint);
+        let target = duration.map(|duration| zone_target(duration, zone));
+        let resolved = target.map(|target| resolve_keyframe(self.keyframes.as_deref(), target));
+        if let Some(tile_time) = resolved
+            && self.cached_tile(tile_time).is_some()
+        {
+            self.cancel_pending();
+            self.failed = false;
+            return false;
+        }
+        if self.failed {
+            if priority == Priority::Visible {
+                return false;
+            }
+            self.failed = false;
+        }
+        if self.pending_token.is_some()
+            && self.pending_zone == Some(zone)
+            && self.pending_target == resolved
+        {
+            return false;
+        }
+        if self.pending_token.is_some() && priority == Priority::Visible && zone == 0 {
+            // Keep an in-flight hover decode; the cover request is retried on the next redraw.
+            return false;
+        }
+        self.cancel_pending();
+        self.pending_token = Some(token);
+        self.pending_zone = Some(zone);
+        self.pending_target = resolved;
+        self.pending_cancel = Some(cancel);
+        true
+    }
+
+    fn older_than(&self, other: &Self) -> bool {
+        self.last_used < other.last_used
+    }
+
+    fn is_idle(&self) -> bool {
+        self.pending_token.is_none()
+    }
+
+    fn tile_for_zone(
+        &mut self,
+        zone: u8,
+        duration_hint: Option<TimeUs>,
+        clock: u64,
+    ) -> Option<Arc<ThumbnailTile>> {
+        self.last_used = clock;
+        let duration = self.duration_us.or(duration_hint)?;
+        let target = zone_target(duration, zone);
+        let resolved = resolve_keyframe(self.keyframes.as_deref(), target);
+        self.cached_tile(resolved).or_else(|| self.fallback_tile())
+    }
+
+    fn accept_event(
+        &mut self,
+        token: u64,
+        cancelled: bool,
+        result: Result<Decoded, String>,
+    ) -> bool {
+        if self.pending_token != Some(token) {
+            return false;
+        }
+        let cover = self.pending_zone == Some(0);
+        self.pending_token = None;
+        self.pending_zone = None;
+        self.pending_target = None;
+        self.pending_cancel = None;
+        if cancelled {
+            return true;
+        }
+        match result {
+            Ok(decoded) => {
+                if self
+                    .fingerprint
+                    .is_some_and(|old| old != decoded.fingerprint)
+                {
+                    self.clear_tiles();
+                }
+                self.fingerprint = Some(decoded.fingerprint);
+                self.duration_us = Some(decoded.duration_us);
+                if !decoded.keyframes.is_empty() {
+                    self.keyframes = Some(decoded.keyframes);
+                }
+                if let Some(tile) = decoded.tile {
+                    self.insert_tile(tile, cover);
+                }
+                self.failed = false;
+                true
+            }
+            Err(error) => {
+                tracing::debug!(%error, "browser thumbnail decode failed");
+                self.failed = true;
+                true
+            }
+        }
+    }
 }
 
 struct CardsState {
@@ -235,6 +348,161 @@ impl CardsState {
             .collect();
         self.atlas_snapshot = FilmstripAtlas::new(self.tile_generation_high, tiles)
             .with_ack(Arc::clone(&self.tile_upload_ack));
+    }
+
+    fn cancel_hover(&mut self) -> bool {
+        let Some((source, token, cancel)) = self.hover.take() else {
+            return false;
+        };
+        cancel.store(true, Ordering::Release);
+        if let Some(entry) = self.entries.get_mut(&source)
+            && entry.matches_pending(token)
+        {
+            entry.cancel_pending();
+        }
+        true
+    }
+
+    fn begin_request(
+        &mut self,
+        source: CardSource,
+        card: &CardRef,
+        zone: u8,
+        token: u64,
+        cancel: Arc<AtomicBool>,
+        priority: Priority,
+    ) -> bool {
+        let now = self.next_clock();
+        if !self.entries.contains_key(&source) && self.entries.len() >= MAX_CACHED_CARDS {
+            let evict = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.is_idle())
+                .fold(
+                    None::<(&CardSource, &CardEntry)>,
+                    |best, current| match best {
+                        Some(previous) if !current.1.older_than(previous.1) => Some(previous),
+                        _ => Some(current),
+                    },
+                )
+                .map(|(key, _)| key.clone());
+            if let Some(key) = evict {
+                self.entries.remove(&key);
+            }
+        }
+        let duration_hint = card.duration_hint();
+        let entry = self.entries.entry(source.clone()).or_default();
+        let scheduled = entry.begin_request(
+            now,
+            duration_hint,
+            zone,
+            token,
+            Arc::clone(&cancel),
+            priority,
+        );
+        if scheduled && priority == Priority::Hover {
+            self.hover = Some((source, token, cancel));
+        }
+        scheduled
+    }
+
+    fn invalidate_paths(&mut self, paths: &[PathBuf]) -> bool {
+        let stale: Vec<CardSource> = self
+            .entries
+            .keys()
+            .filter(|source| match source {
+                CardSource::File(path) => paths.iter().any(|changed| changed == path),
+                CardSource::Media(_) => false,
+            })
+            .cloned()
+            .collect();
+        let mut removed = false;
+        for source in stale {
+            if let Some(entry) = self.entries.get_mut(&source) {
+                entry.cancel_pending();
+            }
+            self.entries.remove(&source);
+            removed = true;
+        }
+        removed
+    }
+
+    fn clear_hover_token(&mut self, token: u64) {
+        if self
+            .hover
+            .as_ref()
+            .is_some_and(|(_, hovered, _)| *hovered == token)
+        {
+            self.hover = None;
+        }
+    }
+
+    fn apply_event(
+        &mut self,
+        source: &CardSource,
+        token: u64,
+        cancelled: bool,
+        result: Result<Decoded, String>,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(source) else {
+            return false;
+        };
+        entry.accept_event(token, cancelled, result)
+    }
+
+    fn cached_tile(&mut self, card: &CardRef, zone: u8) -> Option<(TileKey, Arc<[u8]>)> {
+        let source = card.source();
+        let now = self.next_clock();
+        let duration_hint = card.duration_hint();
+        let entry = self.entries.get_mut(&source)?;
+        let tile = entry.tile_for_zone(zone, duration_hint, now)?;
+        let key = TileKey {
+            asset_fingerprint: tile.asset_fingerprint.0,
+            stream_index: tile.stream_index,
+            pts_us: tile.pts_us,
+        };
+        Some((key, Arc::clone(&tile.rgba)))
+    }
+
+    fn build_primitive(&mut self, items: &[(CardRef, u8, [f32; 4])]) -> BrowserFilmstripPrimitive {
+        let mut instances = Vec::with_capacity(items.len());
+        let mut atlas_changed = false;
+        for (card, zone, rect) in items {
+            let Some((key, rgba)) = self.cached_tile(card, *zone) else {
+                continue;
+            };
+            let tile = if let Some(tile) = self.atlas.get(&key) {
+                tile
+            } else {
+                let allocated = self.atlas.allocate(key);
+                self.tile_updates_by_slot.insert(
+                    allocated.slot,
+                    FilmstripTileUpdate::new(
+                        allocated.x,
+                        allocated.y,
+                        allocated.generation,
+                        Arc::clone(&rgba),
+                    ),
+                );
+                self.tile_generation_high = self.tile_generation_high.max(allocated.generation);
+                atlas_changed = true;
+                allocated
+            };
+            let uv = [
+                tile.x as f32 + 0.5,
+                tile.y as f32 + 0.5,
+                (tile.x + ATLAS_TILE_WIDTH) as f32 - 0.5,
+                (tile.y + ATLAS_TILE_HEIGHT) as f32 - 0.5,
+            ]
+            .map(|value| value / ATLAS_SIZE as f32);
+            instances.push(FilmstripInstance::new(
+                rect[0], rect[1], rect[2], rect[3], uv,
+            ));
+        }
+        if atlas_changed {
+            self.publish_atlas();
+        }
+        BrowserFilmstripPrimitive::new(instances, Some(self.atlas_snapshot.clone()))
     }
 }
 
@@ -647,66 +915,20 @@ impl BrowserCardsService {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if priority == Priority::Hover
-            && let Some((old_source, old_token, old_cancel)) = state.hover.take()
-        {
-            old_cancel.store(true, Ordering::Release);
-            if let Some(old_entry) = state.entries.get_mut(&old_source)
-                && old_entry.pending_token == Some(old_token)
-            {
-                old_entry.cancel_pending();
-            }
+        if priority == Priority::Hover && state.cancel_hover() {
             self.inner.notify_workers();
         }
-        let now = state.next_clock();
-        if !state.entries.contains_key(&source) && state.entries.len() >= MAX_CACHED_CARDS {
-            let evict = state
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.pending_token.is_none())
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone());
-            if let Some(key) = evict {
-                state.entries.remove(&key);
-            }
-        }
-        let entry = state.entries.entry(source.clone()).or_default();
-        entry.last_used = now;
-        let duration = entry.duration_us.or_else(|| card.duration_hint());
-        let target = duration.map(|duration| zone_target(duration, zone));
-        let resolved = target.map(|target| resolve_keyframe(entry.keyframes.as_deref(), target));
-        if let Some(tile_time) = resolved
-            && entry.cached_tile(tile_time).is_some()
-        {
-            entry.cancel_pending();
-            entry.failed = false;
+        if !state.begin_request(
+            source.clone(),
+            &card,
+            zone,
+            token,
+            Arc::clone(&cancel),
+            priority,
+        ) {
             return;
         }
-        if entry.failed {
-            if priority == Priority::Visible {
-                return;
-            }
-            entry.failed = false;
-        }
-        if entry.pending_token.is_some()
-            && entry.pending_zone == Some(zone)
-            && entry.pending_target == resolved
-        {
-            return;
-        }
-        if entry.pending_token.is_some() && priority == Priority::Visible && zone == 0 {
-            // Keep an in-flight hover decode; the cover request is retried on the next redraw.
-            return;
-        }
-        entry.cancel_pending();
         self.inner.notify_workers();
-        entry.pending_token = Some(token);
-        entry.pending_zone = Some(zone);
-        entry.pending_target = resolved;
-        entry.pending_cancel = Some(Arc::clone(&cancel));
-        if priority == Priority::Hover {
-            state.hover = Some((source.clone(), token, Arc::clone(&cancel)));
-        }
         drop(state);
         let inner = Arc::downgrade(&self.inner);
         let token_for_job = token;
@@ -767,20 +989,7 @@ impl BrowserCardsService {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let stale: Vec<CardSource> = state
-            .entries
-            .keys()
-            .filter(|source| match source {
-                CardSource::File(path) => paths.iter().any(|changed| changed == path),
-                CardSource::Media(_) => false,
-            })
-            .cloned()
-            .collect();
-        for source in stale {
-            if let Some(entry) = state.entries.get_mut(&source) {
-                entry.cancel_pending();
-            }
-            state.entries.remove(&source);
+        if state.invalidate_paths(paths) {
             self.inner.notify_workers();
         }
     }
@@ -791,13 +1000,7 @@ impl BrowserCardsService {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some((source, token, cancel)) = state.hover.take() {
-            cancel.store(true, Ordering::Release);
-            if let Some(entry) = state.entries.get_mut(&source)
-                && entry.pending_token == Some(token)
-            {
-                entry.cancel_pending();
-            }
+        if state.cancel_hover() {
             drop(state);
             self.inner.notify_workers();
         }
@@ -823,52 +1026,9 @@ impl BrowserCardsService {
             .unwrap_or_else(PoisonError::into_inner);
         let mut changed = false;
         for event in events {
-            if state
-                .hover
-                .as_ref()
-                .is_some_and(|(_, token, _)| *token == event.token)
-            {
-                state.hover = None;
-            }
-            let Some(entry) = state.entries.get_mut(&event.source) else {
-                continue;
-            };
-            if entry.pending_token != Some(event.token) {
-                continue;
-            }
-            let cover = entry.pending_zone == Some(0);
-            entry.pending_token = None;
-            entry.pending_zone = None;
-            entry.pending_target = None;
-            entry.pending_cancel = None;
-            if event.cancelled {
+            state.clear_hover_token(event.token);
+            if state.apply_event(&event.source, event.token, event.cancelled, event.result) {
                 changed = true;
-                continue;
-            }
-            match event.result {
-                Ok(decoded) => {
-                    if entry
-                        .fingerprint
-                        .is_some_and(|old| old != decoded.fingerprint)
-                    {
-                        entry.clear_tiles();
-                    }
-                    entry.fingerprint = Some(decoded.fingerprint);
-                    entry.duration_us = Some(decoded.duration_us);
-                    if !decoded.keyframes.is_empty() {
-                        entry.keyframes = Some(decoded.keyframes);
-                    }
-                    if let Some(tile) = decoded.tile {
-                        entry.insert_tile(tile, cover);
-                    }
-                    entry.failed = false;
-                    changed = true;
-                }
-                Err(error) => {
-                    tracing::debug!(source = ?event.source, %error, "browser thumbnail decode failed");
-                    entry.failed = true;
-                    changed = true;
-                }
             }
         }
         if changed {
@@ -883,29 +1043,7 @@ impl BrowserCardsService {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Self::cached_tile_for(&mut state, card, zone).is_some()
-    }
-    fn cached_tile_for(
-        state: &mut CardsState,
-        card: &CardRef,
-        zone: u8,
-    ) -> Option<(TileKey, Arc<[u8]>)> {
-        let source = card.source();
-        let now = state.next_clock();
-        let entry = state.entries.get_mut(&source)?;
-        entry.last_used = now;
-        let duration = entry.duration_us.or_else(|| card.duration_hint())?;
-        let target = zone_target(duration, zone);
-        let resolved = resolve_keyframe(entry.keyframes.as_deref(), target);
-        let tile = entry
-            .cached_tile(resolved)
-            .or_else(|| entry.fallback_tile())?;
-        let key = TileKey {
-            asset_fingerprint: tile.asset_fingerprint.0,
-            stream_index: tile.stream_index,
-            pts_us: tile.pts_us,
-        };
-        Some((key, Arc::clone(&tile.rgba)))
+        state.cached_tile(card, zone).is_some()
     }
 
     #[cfg(test)]
@@ -915,7 +1053,7 @@ impl BrowserCardsService {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Self::cached_tile_for(&mut state, card, zone)
+        state.cached_tile(card, zone)
     }
 
     /// Resolves all visible card thumbnails and builds one filmstrip primitive under a single
@@ -932,45 +1070,7 @@ impl BrowserCardsService {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut instances = Vec::with_capacity(items.len());
-        let mut atlas_changed = false;
-        for (card, zone, rect) in items {
-            let Some((key, rgba)) = Self::cached_tile_for(&mut state, card, *zone) else {
-                continue;
-            };
-            let tile = if let Some(tile) = state.atlas.get(&key) {
-                tile
-            } else {
-                let allocated = state.atlas.allocate(key);
-                state.tile_updates_by_slot.insert(
-                    allocated.slot,
-                    FilmstripTileUpdate::new(
-                        allocated.x,
-                        allocated.y,
-                        allocated.generation,
-                        Arc::clone(&rgba),
-                    ),
-                );
-                state.tile_generation_high = state.tile_generation_high.max(allocated.generation);
-                atlas_changed = true;
-                allocated
-            };
-            let uv = [
-                tile.x as f32 + 0.5,
-                tile.y as f32 + 0.5,
-                (tile.x + ATLAS_TILE_WIDTH) as f32 - 0.5,
-                (tile.y + ATLAS_TILE_HEIGHT) as f32 - 0.5,
-            ]
-            .map(|value| value / ATLAS_SIZE as f32);
-            instances.push(FilmstripInstance::new(
-                rect[0], rect[1], rect[2], rect[3], uv,
-            ));
-        }
-        if atlas_changed {
-            state.publish_atlas();
-        }
-        let atlas = state.atlas_snapshot.clone();
-        BrowserFilmstripPrimitive::new(instances, Some(atlas))
+        state.build_primitive(items)
     }
 }
 

@@ -1,3 +1,4 @@
+pub(super) use super::controls::FOOTER_HEIGHT;
 use super::*;
 use crate::preview_control::InteractiveEditKind;
 use crate::style;
@@ -6,7 +7,6 @@ use iced::{Point, Rectangle, Size, mouse};
 use kerframe_core::{PropertyChange as P, TrackColor as C, TrackKind as K};
 
 pub(super) const HEADERS_WIDTH: f32 = 206.0;
-pub(super) const FOOTER_HEIGHT: f32 = style::COMPACT_HEIGHT + 8.0;
 const GAIN_SLIDER_WIDTH: f32 = 112.0;
 const GAIN_SLIDER_HEIGHT: f32 = 18.0;
 
@@ -578,54 +578,6 @@ impl canvas::Program<Message> for HeightHandleProgram {
 }
 
 impl App {
-    pub(super) fn compact_button<'a>(
-        &'a self,
-        label: &'a str,
-        active: bool,
-        msg: Message,
-    ) -> Element<'a, Message> {
-        let s = self.tokens.ui_scale;
-        button(style::button_label(
-            label,
-            style::FONT_CONTROL * s,
-            None,
-            false,
-        ))
-        .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-        .padding([0., 5. * s])
-        .on_press(msg)
-        .style(move |_, status| {
-            if active {
-                style::selected(&self.tokens, status)
-            } else {
-                button_ghost(&self.tokens, status)
-            }
-        })
-        .into()
-    }
-
-    pub(super) fn icon_tooltip<'a>(
-        &'a self,
-        content: impl Into<Element<'a, Message>>,
-        label: impl Into<String>,
-    ) -> Element<'a, Message> {
-        let scale = self.tokens.ui_scale;
-        let tokens = self.tokens.clone();
-        let label = label.into();
-        let tip = container(
-            text(label)
-                .size(style::FONT_HUD * scale)
-                .font(fonts::GEIST_MONO)
-                .color(tokens.ui.text_primary.to_iced()),
-        )
-        .padding([3.0 * scale, 6.0 * scale])
-        .style(move |_| style::tooltip_box(&tokens));
-        iced::widget::tooltip(content, tip, iced::widget::tooltip::Position::Bottom)
-            .delay(Duration::from_millis(400))
-            .gap(4.0 * scale)
-            .into()
-    }
-
     pub(super) fn headers_width(&self) -> f32 {
         HEADERS_WIDTH * self.tokens.ui_scale
     }

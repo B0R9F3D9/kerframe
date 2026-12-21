@@ -1201,7 +1201,7 @@ mod tests {
         t.toggle_loop();
         t.play();
         assert_eq!(t.anchor_us(), 10000);
-        std::thread::sleep(Duration::from_millis(4));
+        crate::test_support::pause(Duration::from_millis(4));
         assert_eq!(t.playhead_us(), 10000);
         assert!(t.is_playing());
     }
@@ -1247,7 +1247,7 @@ mod tests {
             .store(Some(std::sync::Arc::new((10_000, 30_000))));
         transport.toggle_loop();
         transport.play();
-        std::thread::sleep(Duration::from_millis(35));
+        crate::test_support::pause(Duration::from_millis(35));
         assert_eq!(transport.player_position(), 10_000);
         let wrapped_command = transport.expected_command_id.load(Ordering::Acquire);
         assert_eq!(
@@ -1298,7 +1298,7 @@ mod tests {
         assert!(transport.is_playing());
         let sample = transport.snapshot();
         assert!(sample.is_some_and(|sample| sample.playing));
-        std::thread::sleep(Duration::from_millis(12));
+        crate::test_support::pause(Duration::from_millis(12));
         transport.pause();
         assert!(!transport.is_playing());
         assert!(transport.anchor_us() >= 500_000);
@@ -1326,13 +1326,13 @@ mod tests {
         let transport = Transport::new(None, None, 2_000);
         transport.play();
         assert!(transport.is_playing());
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         while transport.is_playing() {
             let _ = transport.playhead_us();
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            crate::test_support::pause(Duration::from_millis(2));
         }
         assert!(!transport.is_playing());
         assert_eq!(transport.anchor_us(), 2_000);
@@ -1383,7 +1383,7 @@ mod tests {
         // Playback starts a silent clock from the new anchor and current Instant.
         transport.play();
         assert!(transport.is_playing());
-        std::thread::sleep(Duration::from_millis(25));
+        crate::test_support::pause(Duration::from_millis(25));
         let before_waiting = transport.playhead_us();
         assert!(before_waiting >= 300_000);
         // Repeated Waiting does not reset or rewind the silent timeline.
@@ -1393,7 +1393,7 @@ mod tests {
             after_waiting >= before_waiting,
             "repeated Waiting must not reset silent time"
         );
-        std::thread::sleep(Duration::from_millis(15));
+        crate::test_support::pause(Duration::from_millis(15));
         assert!(transport.playhead_us() > after_waiting);
         // Device becoming available while playing updates status without jumping time backwards
         // or clearing playback.
@@ -1504,7 +1504,7 @@ mod tests {
         let transport = Transport::new(None, None, 2_000_000);
         transport.seek(100_000);
         transport.play();
-        std::thread::sleep(Duration::from_millis(20));
+        crate::test_support::pause(Duration::from_millis(20));
         let before = transport.playhead_us();
         let command = transport
             .expected_command_id
@@ -1529,7 +1529,7 @@ mod tests {
             after >= before,
             "disconnect must not rewind silent playback"
         );
-        std::thread::sleep(Duration::from_millis(15));
+        crate::test_support::pause(Duration::from_millis(15));
         assert!(transport.playhead_us() > after);
     }
 
@@ -1541,7 +1541,7 @@ mod tests {
         let deadline = transport.silent_end_deadline_ns();
         assert!(deadline.is_some());
         // Drive the same code path the event stream timer uses; no playhead polling occurs.
-        let start = std::time::Instant::now();
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         loop {
             let now = super::transport_monotonic_ns();
             if transport
@@ -1551,10 +1551,10 @@ mod tests {
                 let _ = transport.finish_silent_end_if_due();
                 break;
             }
-            if start.elapsed() > Duration::from_secs(2) {
+            if deadline.expired() {
                 return Err("silent end deadline did not fire".into());
             }
-            std::thread::sleep(Duration::from_millis(1));
+            crate::test_support::pause(Duration::from_millis(1));
         }
         assert!(!transport.is_playing());
         let event = transport
@@ -1581,17 +1581,17 @@ mod tests {
         let session_id = playback.session_id();
         let transport = Transport::new(Some(playback), None, 1_000_000);
         transport.seek(375_000);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         let fault = loop {
             if let Some(envelope) = transport.try_tagged_playback_event()
                 && let PlaybackEvent::Fault(_) = envelope.event
             {
                 break envelope;
             }
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired() {
                 return Err("source failure Fault event was not delivered".into());
             }
-            std::thread::sleep(Duration::from_millis(2));
+            crate::test_support::pause(Duration::from_millis(2));
         };
         assert_eq!(fault.session_id, session_id);
         let item = TransportPlaybackEvent::from_envelope(fault);
@@ -1600,7 +1600,7 @@ mod tests {
         assert!(transport.status_text().contains("Audio fault:"));
         assert!(transport.status_text().contains("test source failure"));
         assert_eq!(transport.playhead_us(), 375_000);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         // Stale synthetic silent/worker-stop events from another session or command must not
         // mutate this session's status/playback state.
         let stale_silent = TransportPlaybackEvent {
@@ -1625,10 +1625,10 @@ mod tests {
             if let Some(event) = transport.take_worker_stopped_event() {
                 break event;
             }
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired() {
                 return Err("worker-stopped event was not produced".into());
             }
-            std::thread::sleep(Duration::from_millis(2));
+            crate::test_support::pause(Duration::from_millis(2));
         };
         assert!(stopped.worker_stopped);
         assert!(!transport.apply_transport_event(stopped));
@@ -1755,7 +1755,7 @@ mod tests {
         let stopped_id = transport.expected_command_id.load(Ordering::Acquire);
         release.send(())?;
         assert_ne!(playing_id, stopped_id);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         loop {
             if let Some(snapshot) = sync.try_clock_snapshot()
                 && snapshot.command_id == stopped_id
@@ -1764,10 +1764,10 @@ mod tests {
                 assert_eq!(snapshot.state.anchor_timeline_us, 250_000);
                 break;
             }
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired() {
                 return Err("worker did not acknowledge silent EOF".into());
             }
-            std::thread::sleep(Duration::from_millis(2));
+            crate::test_support::pause(Duration::from_millis(2));
         }
         transport.apply_transport_event(TransportPlaybackEvent {
             event: PlaybackEvent::Device {

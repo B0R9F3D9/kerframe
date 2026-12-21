@@ -2,8 +2,8 @@
 //! atomic I/O, recent-project history, settings persistence and Project Settings.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::persist::LatestFileWriter;
@@ -180,7 +180,7 @@ impl App {
     /// Entry point for destructive intents; prompts `Save / Don't Save / Cancel` when dirty.
     pub(super) fn request_destructive(&mut self, intent: DestructiveIntent) -> Task<Message> {
         self.panel_menu = None;
-        self.browser.options = false;
+        self.browser.set_options_closed();
         if self.is_project_dirty() {
             self.unsaved_prompt = Some(intent);
             Task::none()
@@ -326,7 +326,7 @@ impl App {
     }
 
     pub(super) fn request_save(&mut self) -> Task<Message> {
-        self.browser.options = false;
+        self.browser.set_options_closed();
         if let Some(path) = self.project_path.clone() {
             self.start_save_to_path(path, None)
         } else {
@@ -335,7 +335,7 @@ impl App {
     }
 
     pub(super) fn request_save_as(&mut self) -> Task<Message> {
-        self.browser.options = false;
+        self.browser.set_options_closed();
         self.begin_save_as_dialog(None)
     }
 
@@ -484,7 +484,7 @@ impl App {
     // ----- Project Settings dialog -----
 
     pub(super) fn open_project_settings(&mut self) {
-        self.browser.options = false;
+        self.browser.set_options_closed();
         self.action_error = None;
         let canvas = &self.snapshot.project().canvas;
         self.project_settings = Some(ProjectSettingsDraft {
@@ -619,6 +619,33 @@ impl App {
         let height = self.viewport_size.height / scale;
         self.layout.clamp_for_viewport(width, height);
         self.schedule_layout_save();
+    }
+}
+
+impl App {
+    pub(super) fn start_preview_init_task(&mut self) -> Task<Message> {
+        if self.preview_init_started {
+            return Task::none();
+        }
+        self.preview_init_started = true;
+        let slot = Arc::clone(&self.preview_slot);
+        let transport = Arc::clone(&self.transport);
+        let project_dir = self.project_dir.clone();
+        let gpu_slot = Arc::clone(&self.gpu_slot);
+        Task::perform(
+            async move {
+                let result = match gpu_slot.wait().await {
+                    Ok(gpu) => tokio::task::spawn_blocking(move || {
+                        super::build_preview_renderer(gpu, project_dir, transport)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("Preview init task failed: {error}"))),
+                    Err(error) => Err(format!("Preview GPU unavailable: {error}")),
+                };
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+            },
+            |()| Message::PreviewInitialized,
+        )
     }
 }
 

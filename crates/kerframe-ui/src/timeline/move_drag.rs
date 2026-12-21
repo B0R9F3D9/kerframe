@@ -257,7 +257,7 @@ pub(super) fn compute_clip_move(
     };
     let unchanged = target_track.id == drag.source_track_id && proposed == drag.source_start;
     let (timeline_start, snap) =
-        if viewport.track_heights.snap_enabled && validity.is_valid() && !unchanged {
+        if viewport.track_heights.snap_enabled() && validity.is_valid() && !unchanged {
             snap_clip_move_start(
                 project,
                 target_track,

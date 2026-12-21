@@ -1,0 +1,139 @@
+//! Shared compact buttons, segmented controls and tooltips.
+
+use std::time::Duration;
+
+use iced::widget::{button, container, text};
+use iced::{Element, Length};
+
+use super::*;
+use crate::fonts;
+use crate::style;
+
+pub(super) const FOOTER_HEIGHT: f32 = style::COMPACT_HEIGHT + 8.0;
+
+impl App {
+    pub(super) fn compact_button<'a>(
+        &'a self,
+        label: &'a str,
+        active: bool,
+        msg: Message,
+    ) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        button(style::button_label(
+            label,
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(style::COMPACT_HEIGHT * s))
+        .padding([0., 5. * s])
+        .on_press(msg)
+        .style(move |_, status| {
+            if active {
+                style::selected(&self.tokens, status)
+            } else {
+                button_ghost(&self.tokens, status)
+            }
+        })
+        .into()
+    }
+
+    pub(super) fn icon_tooltip<'a>(
+        &'a self,
+        content: impl Into<Element<'a, Message>>,
+        label: impl Into<String>,
+    ) -> Element<'a, Message> {
+        let scale = self.tokens.ui_scale;
+        let tokens = self.tokens.clone();
+        let label = label.into();
+        let tip = container(
+            text(label)
+                .size(style::FONT_HUD * scale)
+                .font(fonts::GEIST_MONO)
+                .color(tokens.ui.text_primary.to_iced()),
+        )
+        .padding([3.0 * scale, 6.0 * scale])
+        .style(move |_| style::tooltip_box(&tokens));
+        iced::widget::tooltip(content, tip, iced::widget::tooltip::Position::Bottom)
+            .delay(Duration::from_millis(400))
+            .gap(4.0 * scale)
+            .into()
+    }
+
+    pub(super) fn segment_button<'a>(
+        &'a self,
+        label: &'a str,
+        active: bool,
+        msg: Message,
+    ) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        button(style::button_label(
+            label,
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(style::CONTROL_HEIGHT * s))
+        .padding([0., 6. * s])
+        .on_press(msg)
+        .style(move |_, status| style::button_segment(&self.tokens, active, status))
+        .into()
+    }
+    pub(super) fn control_button<'a>(
+        &'a self,
+        label: &'a str,
+        active: bool,
+        enabled: bool,
+        msg: Message,
+    ) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let modal = matches!(
+            label,
+            "Cancel"
+                | "Apply"
+                | "Open…"
+                | "New Project"
+                | "Save"
+                | "Don't Save"
+                | "Whole Timeline"
+                | "Close"
+        );
+        button(style::button_label(
+            label,
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(
+            if modal {
+                style::MODAL_HEIGHT
+            } else {
+                style::CONTROL_HEIGHT
+            } * s,
+        ))
+        .padding([0., 10. * s])
+        .on_press_maybe(enabled.then_some(msg))
+        .style(move |_, status| {
+            if active && matches!(label, "New Project" | "Save" | "Apply" | "Export") {
+                button_primary(&self.tokens, status)
+            } else if modal {
+                style::button_secondary(&self.tokens, status)
+            } else if active {
+                style::button_segment(&self.tokens, true, status)
+            } else {
+                button_ghost(&self.tokens, status)
+            }
+        })
+        .into()
+    }
+
+    pub(super) fn segment<'a>(&'a self, items: Element<'a, Message>) -> Element<'a, Message> {
+        container(items)
+            .padding(2. * self.tokens.ui_scale)
+            .style(|_| container::Style {
+                background: Some(self.tokens.ui.bg_base.to_iced().into()),
+                ..style::card_surface(&self.tokens)
+            })
+            .into()
+    }
+}

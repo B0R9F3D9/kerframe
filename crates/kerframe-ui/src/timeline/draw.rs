@@ -1,0 +1,298 @@
+//! Timeline canvas decoration drawing shared by the program and overlay passes.
+
+use std::collections::BTreeSet;
+
+use iced::widget::canvas;
+use iced::{Point, Rectangle, Size};
+use kerframe_core::{ClipId, Project, TrackKind};
+
+use super::move_drag;
+use super::move_drag::{ClipDrag, ClipMoveCandidate};
+use crate::fonts;
+use crate::theme::ThemeTokens;
+use crate::timeline_geometry::{TimelineGeometry, TimelineViewport};
+
+// Canvas text wraps vertically with no height limit. Reserve a single line of
+// Geist Mono, including padding, even when a split leaves a very short clip.
+pub(crate) fn timeline_label(text: &str, width: f32, scale: f32) -> Option<String> {
+    let mut remaining = width / scale - 8.0;
+    let mut label = String::new();
+    for ch in text.chars() {
+        let advance = if ch.is_ascii() { 7.0 } else { 12.0 };
+        if remaining < advance || ch.is_control() {
+            if label.chars().count() < 2 {
+                return None;
+            }
+            label.pop();
+            label.push('…');
+            break;
+        }
+        remaining -= advance;
+        label.push(ch);
+    }
+    (!label.is_empty()).then_some(label)
+}
+
+pub(super) fn draw_overlap_hatch(frame: &mut canvas::Frame, rect: Rectangle, tokens: &ThemeTokens) {
+    if !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return;
+    }
+    let color = tokens.ui.warning.to_iced();
+    frame.fill_rectangle(rect.position(), rect.size(), color.scale_alpha(0.18));
+    frame.stroke_rectangle(
+        rect.position(),
+        rect.size(),
+        canvas::Stroke::default()
+            .with_color(color)
+            .with_width(tokens.metrics.border_width),
+    );
+    let spacing = (7.0 * tokens.ui_scale.max(0.25)).max(3.0);
+    let height = rect.height;
+    let mut start_x = rect.x - height;
+    let end_x = rect.x + rect.width;
+    while start_x < end_x {
+        let t0 = (rect.x - start_x).max(0.0);
+        let t1 = (end_x - start_x).min(height);
+        if t1 > t0 {
+            let line = canvas::Path::line(
+                Point::new(start_x + t0, rect.y + height - t0),
+                Point::new(start_x + t1, rect.y + height - t1),
+            );
+            frame.stroke(
+                &line,
+                canvas::Stroke::default()
+                    .with_color(color.scale_alpha(0.8))
+                    .with_width(tokens.metrics.border_width),
+            );
+        }
+        start_x += spacing;
+    }
+}
+
+pub(super) fn draw_move_overlay(
+    frame: &mut canvas::Frame,
+    size: Size,
+    viewport: &TimelineViewport,
+    tokens: &ThemeTokens,
+    project: &Project,
+    drag: &ClipDrag,
+    candidate: &ClipMoveCandidate,
+    selected: &BTreeSet<ClipId>,
+) {
+    let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
+    let scale = geometry.scale;
+    if let Some(kind) = candidate.new_track_kind {
+        let tracks = &project.timeline.tracks;
+        let (min_top, max_bottom) = if tracks.is_empty() {
+            (geometry.ruler_height, geometry.ruler_height)
+        } else {
+            let mut top = f32::INFINITY;
+            let mut bottom = f32::NEG_INFINITY;
+            for index in 0..tracks.len() {
+                top = top.min(geometry.track_top(index));
+                bottom = bottom.max(geometry.track_top(index) + geometry.track_height_at(index));
+            }
+            (top, bottom)
+        };
+        let row_top = if kind == TrackKind::Audio {
+            max_bottom
+        } else {
+            min_top
+        };
+        let row_height = geometry.track_height;
+        frame.fill_rectangle(
+            Point::new(0.0, row_top),
+            Size::new(size.width, row_height),
+            tokens.ui.bg_hover.to_iced().scale_alpha(0.55),
+        );
+        frame.stroke_rectangle(
+            Point::new(0.0, row_top),
+            Size::new(size.width, row_height),
+            canvas::Stroke::default()
+                .with_color(tokens.nle.selection_ring.to_iced())
+                .with_width(tokens.metrics.border_width),
+        );
+        let prefix = match kind {
+            TrackKind::Video => "V",
+            TrackKind::Audio => "A",
+            TrackKind::OverlayText => "T",
+        };
+        let next_number = tracks.iter().filter(|track| track.kind == kind).count() + 1;
+        let mut row_label = canvas::Text::from(format!("+ {prefix}{next_number}"));
+        row_label.position = Point::new(8.0 * scale, row_top + 4.0 * scale);
+        row_label.color = tokens.ui.text_primary.to_iced();
+        row_label.size = (11.0 * scale).into();
+        row_label.font = fonts::GEIST_MONO;
+        frame.fill_text(row_label);
+        let clip_top = row_top + geometry.clip_inset;
+        let clip_bottom = row_top + row_height - geometry.clip_inset;
+        let start_us = candidate.timeline_start.max(0);
+        let end_us = start_us.saturating_add(drag.duration);
+        let visible_x0 = viewport.time_to_x(start_us).max(0.0);
+        let visible_x1 = viewport.time_to_x(end_us).min(size.width);
+        if visible_x1 > visible_x0 && clip_bottom > clip_top {
+            let rect = Rectangle {
+                x: visible_x0,
+                y: clip_top,
+                width: visible_x1 - visible_x0,
+                height: clip_bottom - clip_top,
+            };
+            let (fill, border) = move_drag::ghost_colors(tokens, drag.clip_is_text, kind, true);
+            frame.fill_rectangle(rect.position(), rect.size(), fill);
+            frame.stroke_rectangle(
+                rect.position(),
+                rect.size(),
+                canvas::Stroke::default()
+                    .with_color(border)
+                    .with_width(2.0 * tokens.metrics.border_width),
+            );
+            if let Some(label) = timeline_label(drag.clip_id.as_str(), rect.width, scale) {
+                let mut text = canvas::Text::from(label);
+                text.position = Point::new(rect.x + 4.0 * scale, rect.y + 4.0 * scale);
+                text.color = tokens.ui.text_primary.to_iced();
+                text.size = (11.0 * scale).into();
+                text.font = fonts::GEIST_MONO;
+                frame.fill_text(text);
+            }
+        }
+        return;
+    }
+    let target_index = candidate
+        .target_track_index
+        .unwrap_or(drag.source_track_index);
+    let offset = target_index as i64 - drag.source_track_index as i64;
+    let delta = candidate.timeline_start.saturating_sub(drag.source_start);
+    let mut placements = Vec::new();
+    if selected.contains(&drag.clip_id) && selected.len() > 1 {
+        for id in selected {
+            let Some((source_track, _, clip)) = project.find_clip(id) else {
+                continue;
+            };
+            let Some(source_index) = project
+                .timeline
+                .tracks
+                .iter()
+                .position(|track| track.id == source_track.id)
+            else {
+                continue;
+            };
+            let Ok(lane_index) = usize::try_from(source_index as i64 + offset) else {
+                continue;
+            };
+            let Some(lane) = project.timeline.tracks.get(lane_index) else {
+                continue;
+            };
+            let Some(start_us) = clip.timeline_start.checked_add(delta) else {
+                continue;
+            };
+            placements.push((
+                clip.id.clone(),
+                clip.is_text(),
+                clip.duration,
+                lane.kind,
+                lane_index,
+                start_us,
+            ));
+        }
+    }
+    if placements.is_empty() {
+        let track_kind = project
+            .timeline
+            .tracks
+            .get(target_index)
+            .map_or(drag.source_track_kind, |track| track.kind);
+        placements.push((
+            drag.clip_id.clone(),
+            drag.clip_is_text,
+            drag.duration,
+            track_kind,
+            target_index,
+            candidate.timeline_start,
+        ));
+    }
+    let overwrite = candidate.validity == move_drag::ClipMoveValidity::Overwrite;
+    let moved_selected: BTreeSet<ClipId> =
+        if !drag.is_duplicate() && selected.contains(&drag.clip_id) && selected.len() > 1 {
+            selected.clone()
+        } else {
+            BTreeSet::from([drag.clip_id.clone()])
+        };
+    for (clip_id, clip_is_text, duration, track_kind, lane_index, start_us) in placements {
+        let (clip_top, clip_bottom) = geometry.clip_vertical_range(lane_index);
+        let start_us = start_us.max(0);
+        let end_us = start_us.saturating_add(duration);
+        let x0 = viewport.time_to_x(start_us);
+        let x1 = viewport.time_to_x(end_us);
+        let visible_x0 = x0.max(0.0);
+        let visible_x1 = x1.min(size.width);
+        if visible_x1 <= visible_x0 {
+            continue;
+        }
+        let rect = Rectangle {
+            x: visible_x0,
+            y: clip_top,
+            width: visible_x1 - visible_x0,
+            height: (clip_bottom - clip_top).max(0.0),
+        };
+        let (fill, border) =
+            move_drag::ghost_colors(tokens, clip_is_text, track_kind, candidate.is_valid());
+        frame.fill_rectangle(rect.position(), rect.size(), fill);
+        frame.stroke_rectangle(
+            rect.position(),
+            rect.size(),
+            canvas::Stroke::default()
+                .with_color(border)
+                .with_width(2.0 * tokens.metrics.border_width),
+        );
+        if overwrite && let Some(lane) = project.timeline.tracks.get(lane_index) {
+            for existing in &lane.clips {
+                if moved_selected.contains(&existing.id) {
+                    continue;
+                }
+                let overlap_start = start_us.max(existing.timeline_start);
+                let overlap_end = end_us.min(existing.timeline_end());
+                if overlap_end <= overlap_start {
+                    continue;
+                }
+                let overlap_x0 = viewport.time_to_x(overlap_start).max(0.0);
+                let overlap_x1 = viewport.time_to_x(overlap_end).min(size.width);
+                if overlap_x1 > overlap_x0 {
+                    let (lane_top, lane_bottom) = geometry.clip_vertical_range(lane_index);
+                    draw_overlap_hatch(
+                        frame,
+                        Rectangle {
+                            x: overlap_x0,
+                            y: lane_top,
+                            width: overlap_x1 - overlap_x0,
+                            height: (lane_bottom - lane_top).max(0.0),
+                        },
+                        tokens,
+                    );
+                }
+            }
+        }
+        if let Some(label) = timeline_label(clip_id.as_str(), rect.width, scale) {
+            let mut text = canvas::Text::from(label);
+            text.position = Point::new(rect.x + 4.0 * scale, rect.y + 4.0 * scale);
+            text.color = tokens.ui.text_primary.to_iced();
+            text.size = (11.0 * scale).into();
+            text.font = fonts::GEIST_MONO;
+            frame.fill_text(text);
+        }
+    }
+    if let Some(snap) = candidate.snap {
+        let guide_x = viewport.time_to_x(snap.time_us);
+        if (0.0..=size.width).contains(&guide_x) {
+            let guide_width = tokens.metrics.border_width * scale;
+            frame.fill_rectangle(
+                Point::new(guide_x - guide_width * 0.5, 0.0),
+                Size::new(guide_width, size.height),
+                tokens.nle.snap_guide.to_iced(),
+            );
+        }
+    }
+}

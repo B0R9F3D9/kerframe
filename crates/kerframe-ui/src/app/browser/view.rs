@@ -1,0 +1,545 @@
+//! Explorer, Media Pool and source-monitor widget rendering.
+
+use super::*;
+use iced::widget::column;
+
+impl App {
+    pub(crate) fn source_controls<'a>(&'a self, src: &'a Source) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let btn = |label: &'static str, tip: &'static str, event| -> Element<'a, Message> {
+            self.icon_tooltip(
+                self.compact_button(label, false, Message::Browser(event)),
+                tip,
+            )
+        };
+        let scope_label = match src.scope {
+            RippleScope::TrackOnly => "Track",
+            RippleScope::LinkedTracks => "Linked",
+            RippleScope::AllUnlockedTracks => "All",
+        };
+        let scope = self.icon_tooltip(
+            self.compact_button(scope_label, false, Message::Browser(Event::Scope)),
+            format!("Ripple scope: {scope_label}"),
+        );
+        let insert = btn("Insert", "Insert into timeline", Event::Place(true));
+        let overwrite = btn("Overwrite", "Overwrite on timeline", Event::Place(false));
+        if src.still() {
+            let a = &src.asset;
+            let path = list::asset_path(a, self.project_dir.as_deref());
+            let ext = path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_uppercase();
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            use std::fmt::Write as _;
+            let mut summary = format!("{}×{} · {ext}", a.metadata.width, a.metadata.height);
+            if let Some((bytes, mtime)) = self.browser.card_stats(&path) {
+                let _ = write!(summary, " · {}", list::file_size(bytes));
+                if mtime != 0 {
+                    let _ = write!(summary, " · {}", list::date(mtime));
+                }
+            }
+            let info = column![
+                ElidedText::new(
+                    name,
+                    style::FONT_CONTROL * s,
+                    fonts::GEIST,
+                    self.tokens.ui.text_primary.to_iced()
+                ),
+                ElidedText::new(
+                    summary,
+                    style::FONT_HUD * s,
+                    fonts::GEIST_MONO,
+                    self.tokens.ui.text_secondary.to_iced()
+                )
+            ]
+            .width(Fill);
+            let tokens = self.tokens.clone();
+            return container(
+                row![info, scope, insert, overwrite]
+                    .spacing(3. * s)
+                    .align_y(Alignment::Center),
+            )
+            .width(Fill)
+            .height(Length::Shrink)
+            .padding([5.0 * s, 8.0 * s])
+            .clip(true)
+            .style(move |_| panel_container(&tokens))
+            .into();
+        }
+        let tokens = self.tokens.clone();
+        let scrubber = Element::new(monitor::SourceScrubber(self, src));
+        let timecode = Element::new(monitor::SourceTimecode(self, src));
+        #[cfg(test)]
+        let scrubber: Element<'a, Message> =
+            Element::new(Tagged::<SourceScrubberTag>::new(scrubber));
+        #[cfg(test)]
+        let timecode: Element<'a, Message> =
+            Element::new(Tagged::<SourceTimecodeTag>::new(timecode));
+        let playing = self.transport.is_playing();
+        let buttons = row![
+            btn("◀|", "Previous frame", Event::StepSource(-1)),
+            self.compact_button(
+                if playing { "Pause" } else { "Play" },
+                playing,
+                Message::TogglePlayback
+            ),
+            btn("|▶", "Next frame", Event::StepSource(1)),
+            self.icon_tooltip(
+                self.compact_button("I", false, Message::Action(Action::In)),
+                "Set In point (I)"
+            ),
+            self.icon_tooltip(
+                self.compact_button("O", false, Message::Action(Action::Out)),
+                "Set Out point (O)"
+            ),
+            scope,
+            insert,
+            overwrite
+        ]
+        .spacing(3.0 * s)
+        .align_y(Alignment::Center);
+        #[cfg(test)]
+        let buttons: Element<'a, Message> = Element::new(Tagged::<SourceButtonsTag>::new(buttons));
+        container(
+            column![scrubber, timecode, buttons]
+                .spacing(4.0 * s)
+                .width(Fill),
+        )
+        .width(Fill)
+        .height(Length::Shrink)
+        .padding([5.0 * s, 8.0 * s])
+        .clip(true)
+        .style(move |_| panel_container(&tokens))
+        .into()
+    }
+    pub(crate) fn density(&self) -> Element<'_, Message> {
+        let n = self.layout.grid_columns.clamp(2, 5);
+        row![
+            self.icon_tooltip(
+                self.compact_button("−", false, Message::Browser(Event::Columns(n - 1))),
+                "Fewer columns"
+            ),
+            text(n.to_string()).size(style::FONT_HUD * self.tokens.ui_scale),
+            self.icon_tooltip(
+                self.compact_button("+", false, Message::Browser(Event::Columns(n + 1))),
+                "More columns"
+            )
+        ]
+        .align_y(Alignment::Center)
+        .into()
+    }
+    pub(crate) fn list_tools<'a>(&'a self, query: &'a str, media: bool) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let ui = &self.tokens.ui;
+        let view = if media {
+            self.browser.media_mode()
+        } else {
+            self.browser.explorer_mode()
+        };
+        let edit = move |value| {
+            Message::Browser(if media {
+                Event::Search(value)
+            } else {
+                Event::Query(value)
+            })
+        };
+        let input = iced::widget::text_input("Search", query)
+            .padding(iced::Padding {
+                top: 3. * s,
+                bottom: 3. * s,
+                left: 5. * s,
+                right: if query.is_empty() { 5. * s } else { 22. * s },
+            })
+            .size(style::FONT_CONTROL * s)
+            .on_input(edit)
+            .style(move |_, status| {
+                let mut field = style::input_text(&self.tokens, false);
+                field.border.color = if matches!(
+                    status,
+                    iced::widget::text_input::Status::Hovered
+                        | iced::widget::text_input::Status::Focused { .. }
+                ) {
+                    ui.border_strong
+                } else {
+                    ui.border_subtle
+                }
+                .to_iced();
+                field
+            });
+        let mut search = iced::widget::stack![input].width(Fill);
+        if !query.is_empty() {
+            search = search.push(
+                container(self.icon_tooltip(
+                    self.compact_button("×", false, edit(String::new())),
+                    "Clear search",
+                ))
+                .align_right(Fill),
+            );
+        }
+        let mut tools = row![search].spacing(2. * s).align_y(Alignment::Center);
+        if !media {
+            tools = tools.push(
+                iced::widget::pick_list(
+                    ["All", "Video", "Audio", "Images", "LUTs", "Subtitles"],
+                    Some(self.browser.filter_label()),
+                    |f| Message::Browser(Event::Filter(f)),
+                )
+                .width(74. * s)
+                .padding(3. * s)
+                .text_size(style::FONT_HUD * s)
+                .style(move |_, status| {
+                    style::pick_list_style(
+                        &self.tokens,
+                        matches!(status, iced::widget::pick_list::Status::Hovered),
+                    )
+                })
+                .menu_style(move |_| iced::overlay::menu::Style {
+                    background: ui.bg_panel.to_iced().into(),
+                    border: style::pick_list_style(&self.tokens, false).border,
+                    text_color: ui.text_primary.to_iced(),
+                    selected_text_color: ui.text_primary.to_iced(),
+                    selected_background: ui.bg_hover.to_iced().into(),
+                    shadow: Default::default(),
+                }),
+            );
+        }
+        for (glyph, mode, label) in [
+            (list::ViewIcon::List, ViewMode::List, "List view"),
+            (list::ViewIcon::Grid, ViewMode::Grid, "Grid view"),
+            (list::ViewIcon::Table, ViewMode::Table, "Table view"),
+        ] {
+            let active = view == mode;
+            let control = button(
+                canvas(list::ViewGlyph(&self.tokens, glyph))
+                    .width(22. * s)
+                    .height(22. * s),
+            )
+            .padding(0)
+            .width(22. * s)
+            .height(22. * s)
+            .on_press(Message::Browser(if media {
+                Event::MediaView(mode)
+            } else {
+                Event::ExplorerView(mode)
+            }))
+            .style(move |_, status| style::button_segment(&self.tokens, active, status));
+            tools = tools.push(self.icon_tooltip(control, label));
+        }
+        if !media {
+            let options = button(
+                canvas(list::ViewGlyph(&self.tokens, list::ViewIcon::Options))
+                    .width(22. * s)
+                    .height(22. * s),
+            )
+            .padding(0)
+            .on_press(Message::Browser(Event::Options))
+            .style(move |_, status| {
+                style::button_segment(&self.tokens, self.browser.options_open(), status)
+            });
+            tools = tools.push(self.icon_tooltip(options, "View & sort options"));
+        } else if view == ViewMode::Grid {
+            tools = tools.push(self.density());
+        }
+        tools.height(24. * s).into()
+    }
+    pub(crate) fn list_rule(&self) -> Element<'_, Message> {
+        container(space::horizontal())
+            .height(self.tokens.metrics.border_width)
+            .width(Fill)
+            .style(|_| container::Style {
+                background: Some(self.tokens.ui.border_subtle.to_iced().into()),
+                ..Default::default()
+            })
+            .into()
+    }
+    pub(crate) fn explorer(&self) -> Element<'_, Message> {
+        let b = &self.browser;
+        let dir = b.dir_ref();
+        let query = b.explorer_query_ref();
+        let error = b.explorer_error();
+        let filter_active = b.explorer_filter_active();
+        let explorer_mode = b.explorer_mode();
+        let hide_favorites = b.hide_favorites();
+        let expanded = b.is_expanded();
+        let selected = b.explorer_selected();
+        let snapshot = b.explorer_snapshot();
+        let indices = b.explorer_indices();
+        let scroll_epoch = b.columns_epoch();
+        let filter_revision = b.filter_revision();
+        let cards = b.cards_handle();
+        let drag = b.drag_handle();
+        let options_open = b.options_open();
+        let hidden = b.show_hidden();
+        let sort_index = b.sort_index();
+        let s = self.tokens.ui_scale;
+        let favorites = &self.layout.explorer_favorites;
+        let h = style::COMPACT_HEIGHT * s;
+        let btn = |label, tip, event| -> Element<'_, Message> {
+            let control = button(text(label).size(style::FONT_CONTROL * s).center())
+                .width(h)
+                .height(h)
+                .padding(0)
+                .on_press(Message::Browser(event))
+                .style(|_, status| button_ghost(&self.tokens, status));
+            self.icon_tooltip(control, tip)
+        };
+        let mut crumbs =
+            row![btn("…", "Computer & Drives", Event::Browse(PathBuf::new()))].spacing(4. * s);
+        let parts = dir.ancestors().take(2).collect::<Vec<_>>();
+        for path in parts.into_iter().rev() {
+            let name = path.file_name().map_or_else(
+                || {
+                    if path.as_os_str().is_empty() {
+                        "Computer".into()
+                    } else {
+                        path.display().to_string()
+                    }
+                },
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let label = if name.chars().count() > 13 {
+                format!("{}…", name.chars().take(12).collect::<String>())
+            } else {
+                name
+            };
+            let color = if path == dir {
+                self.tokens.ui.text_primary
+            } else {
+                self.tokens.ui.text_secondary
+            };
+            crumbs = crumbs
+                .push(text("›").color(self.tokens.ui.text_muted.to_iced()))
+                .push(
+                    button(text(label).size(style::FONT_HUD * s).color(color.to_iced()))
+                        .padding([0., 3. * s])
+                        .on_press(Message::Browser(Event::Browse(path.into())))
+                        .style(|_, status| button_ghost(&self.tokens, status)),
+                );
+        }
+        let path = container(crumbs.align_y(Alignment::Center))
+            .padding([0., 5. * s])
+            .width(Fill)
+            .center_y(h)
+            .clip(true)
+            .style(|_| style::segmented_item(&self.tokens, false));
+        let nav = row![
+            btn("‹", "Back", Event::Back(false)),
+            btn("›", "Forward", Event::Back(true)),
+            btn(
+                "↑",
+                "Parent folder",
+                Event::Browse(dir.parent().unwrap_or(Path::new("")).into())
+            ),
+            path,
+            btn(
+                if favorites.contains(&dir.to_path_buf()) {
+                    "★"
+                } else {
+                    "☆"
+                },
+                "Toggle favorite",
+                Event::Favorite
+            )
+        ]
+        .height(24. * s)
+        .spacing(2. * s)
+        .align_y(Alignment::Center);
+        let mut body = column![nav, self.list_tools(query, false), self.list_rule()];
+        if !favorites.is_empty() && !hide_favorites {
+            let mut chips = row![].spacing(2. * s);
+            for path in favorites {
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy();
+                chips = chips.push(self.owned_compact_button(
+                    format!("★ {name}"),
+                    false,
+                    Message::Browser(Event::Browse(path.clone())),
+                ));
+            }
+            body = body
+                .push(
+                    iced::widget::scrollable(chips)
+                        .direction(iced::widget::scrollable::Direction::Horizontal(
+                            Default::default(),
+                        ))
+                        .height(h),
+                )
+                .push(self.list_rule());
+        }
+        if error.is_some() || indices.is_empty() {
+            let denied = b
+                .error
+                .as_ref()
+                .is_some_and(|e| e.contains("permitted") || e.contains("denied"));
+            let (title, hint) = if denied {
+                ("Access denied", "Check folder permissions and try again.")
+            } else if error.is_some() {
+                ("Cannot open folder", "Check the location and try again.")
+            } else if !query.is_empty() || filter_active {
+                ("No matches", "Try another search or filter.")
+            } else {
+                ("Folder is empty", "Choose another folder.")
+            };
+            body = body.push(
+                container(
+                    column![
+                        canvas(list::EmptyIcon(&self.tokens, denied))
+                            .width(36. * s)
+                            .height(36. * s),
+                        text(title).size(14. * s),
+                        text(hint).size(style::FONT_HUD * s),
+                        row![
+                            self.compact_button(
+                                "Go Back",
+                                false,
+                                Message::Browser(Event::Back(false))
+                            ),
+                            self.compact_button(
+                                "Retry",
+                                false,
+                                Message::Browser(Event::Refresh(dir.to_path_buf()))
+                            )
+                        ]
+                    ]
+                    .spacing(6. * s)
+                    .align_x(Alignment::Center),
+                )
+                .center(Fill),
+            );
+        } else {
+            if explorer_mode == ViewMode::Table {
+                let mut header = row![];
+                for (i, label) in ["Name", "Size", "Type", "Modified"].into_iter().enumerate() {
+                    header = header.push(
+                        button(
+                            text(b.sort_label(i, label)).size(10. * s).color(
+                                if sort_index == i {
+                                    self.tokens.ui.text_primary
+                                } else {
+                                    self.tokens.ui.text_muted
+                                }
+                                .to_iced(),
+                            ),
+                        )
+                        .padding(2.)
+                        .width(Length::FillPortion([35, 19, 17, 29][i]))
+                        .style(|_, status| button_ghost(&self.tokens, status))
+                        .on_press(Message::Browser(Event::Sort(i))),
+                    );
+                }
+                body = body.push(header);
+            }
+
+            {
+                let columns = if explorer_mode == ViewMode::Grid {
+                    self.layout.grid_columns.clamp(2, 5) as usize
+                } else {
+                    1
+                };
+                let model = ExplorerListModel {
+                    cards: Arc::clone(&cards),
+                    snapshot: Arc::clone(&snapshot),
+                    indices: Arc::clone(&indices),
+                    selected_index: selected
+                        .as_deref()
+                        .and_then(|path| snapshot.index_of_path(path)),
+                    expanded,
+                    epoch: scroll_epoch,
+                    content_revision: filter_revision,
+                    tokens: &self.tokens,
+                    view: explorer_mode,
+                    columns,
+                    row_height: 30. * s,
+                };
+                let widget = CardListWidget::new(
+                    model,
+                    cards,
+                    Arc::clone(&self.snapshot),
+                    self.project_dir.clone(),
+                    drag,
+                );
+                body = body.push(widget);
+            }
+        }
+        let panel = container(body.height(Fill).width(Fill).spacing(2. * s))
+            .padding([6. * s, 8. * s])
+            .height(Fill)
+            .width(Fill);
+        let layers = iced::widget::stack![panel];
+        if !options_open {
+            return layers.into();
+        }
+        let item = |label: String, active: bool, event| {
+            button(
+                text(label)
+                    .size(style::FONT_CONTROL * s)
+                    .align_y(Alignment::Center)
+                    .height(h),
+            )
+            .width(Fill)
+            .padding([0., 6. * s])
+            .on_press(Message::Browser(event))
+            .style(move |_, status| {
+                if active {
+                    style::selected(&self.tokens, status)
+                } else {
+                    button_ghost(&self.tokens, status)
+                }
+            })
+        };
+        let mut options = column![
+            item("Show hidden".into(), hidden, Event::Hidden),
+            item("Group sequences".into(), !expanded, Event::Sequences),
+            item("Favorites".into(), !hide_favorites, Event::FavoritesBar),
+            self.list_rule()
+        ];
+        for (i, label) in [
+            "Sort by name",
+            "Sort by size",
+            "Sort by type",
+            "Sort by modified",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            options = options.push(item(
+                b.sort_label(i, label),
+                sort_index == i,
+                Event::Sort(i),
+            ));
+        }
+        options = options.push(self.list_rule()).push(
+            row![
+                text("Columns").size(style::FONT_HUD * s),
+                space::horizontal(),
+                self.density()
+            ]
+            .padding([2. * s, 6. * s])
+            .width(Fill)
+            .align_y(Alignment::Center),
+        );
+        let menu = container(options)
+            .padding(5. * s)
+            .width(158. * s)
+            .style(|_| style::segmented_item(&self.tokens, false));
+        layers
+            .push(
+                iced::widget::mouse_area(space::horizontal().height(Fill))
+                    .on_press(Message::Browser(Event::Options)),
+            )
+            .push(
+                container(iced::widget::opaque(menu))
+                    .padding([58. * s, 8. * s])
+                    .align_right(Fill),
+            )
+            .into()
+    }
+}

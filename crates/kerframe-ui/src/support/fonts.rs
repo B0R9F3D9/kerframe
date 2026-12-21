@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced::Font;
 
-pub const GEIST_BYTES: &[u8] = include_bytes!("../../../assets/fonts/Geist-Regular.ttf");
-pub const GEIST_MONO_BYTES: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Regular.ttf");
-pub const INTER_BYTES: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+pub const GEIST_BYTES: &[u8] = include_bytes!("../../../../assets/fonts/Geist-Regular.ttf");
+pub const GEIST_MONO_BYTES: &[u8] =
+    include_bytes!("../../../../assets/fonts/GeistMono-Regular.ttf");
+pub const INTER_BYTES: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
 pub const JETBRAINS_MONO_BYTES: &[u8] =
-    include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+    include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf");
 
 pub const GEIST: Font = Font::with_name("Geist");
 pub const GEIST_MONO: Font = Font::with_name("Geist Mono");
@@ -114,7 +115,7 @@ impl SystemFontLoader {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::{
         EMBEDDED_FONTS, FALLBACK_MONO, FALLBACK_SANS, GEIST, GEIST_MONO, SystemFontLoader,
@@ -249,16 +250,13 @@ mod tests {
             "repeated start must not spawn a second worker"
         );
         release_tx.send(()).expect("release controlled scan");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = crate::test_support::deadline(Duration::from_secs(2));
         loop {
             if loader.take_done() {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "controlled scan did not complete"
-            );
-            std::thread::sleep(Duration::from_millis(1));
+            assert!(!deadline.expired(), "controlled scan did not complete");
+            crate::test_support::pause(Duration::from_millis(1));
         }
         assert_eq!(runs.load(Ordering::Acquire), 1);
     }

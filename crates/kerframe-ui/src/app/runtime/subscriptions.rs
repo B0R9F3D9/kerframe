@@ -1,0 +1,539 @@
+//! Iced subscription streams and window/application entry points.
+
+use super::*;
+
+pub(crate) fn runtime_event_message(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    if let iced::Event::Window(iced::window::Event::FileDropped(path)) = &event {
+        return Some(Message::FileDropped(path.clone()));
+    }
+    if status == iced::event::Status::Ignored {
+        actions::shortcut(event)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TransportSubscriptionKey(pub(crate) Arc<Transport>);
+
+impl std::hash::Hash for TransportSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TransportStreamEvent {
+    Playback(TransportPlaybackEvent),
+    Status,
+}
+
+pub(crate) type TransportEventStream =
+    std::pin::Pin<Box<dyn iced::futures::Stream<Item = TransportStreamEvent> + Send + 'static>>;
+
+pub(crate) fn transport_event_stream(key: &TransportSubscriptionKey) -> TransportEventStream {
+    let weak = Arc::downgrade(&key.0);
+    let initial_generation = key.0.status_generation();
+    Box::pin(iced::futures::stream::unfold(
+        (weak, initial_generation),
+        |(weak, seen_generation)| async move {
+            loop {
+                let transport = weak.upgrade()?;
+                if let Some(envelope) = transport.try_tagged_playback_event() {
+                    let item = TransportPlaybackEvent::from_envelope(envelope);
+                    drop(transport);
+                    return Some((
+                        TransportStreamEvent::Playback(item),
+                        (weak, seen_generation),
+                    ));
+                }
+                if let Some(item) = transport.take_silent_end_event() {
+                    drop(transport);
+                    return Some((
+                        TransportStreamEvent::Playback(item),
+                        (weak, seen_generation),
+                    ));
+                }
+                if let Some(item) = transport.take_worker_stopped_event() {
+                    drop(transport);
+                    return Some((
+                        TransportStreamEvent::Playback(item),
+                        (weak, seen_generation),
+                    ));
+                }
+                let generation = transport.status_generation();
+                if generation != seen_generation {
+                    drop(transport);
+                    return Some((TransportStreamEvent::Status, (weak, generation)));
+                }
+                let deadline = transport.silent_end_deadline_ns();
+                let now = transport_monotonic_ns();
+                if let Some(deadline) = deadline
+                    && deadline <= now
+                {
+                    let _ = transport.finish_silent_end_if_due();
+                    drop(transport);
+                    continue;
+                }
+                let notify = transport.subscribe_notify();
+                let notified = notify.notified();
+                drop(transport);
+                tokio::pin!(notified);
+                if let Some(deadline) = deadline {
+                    let wait = Duration::from_nanos(deadline.saturating_sub(now));
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                } else {
+                    notified.await;
+                }
+            }
+        },
+    ))
+}
+
+pub(crate) fn transport_event_subscription(transport: Arc<Transport>) -> Subscription<Message> {
+    Subscription::run_with(TransportSubscriptionKey(transport), transport_event_stream).map(
+        |event| match event {
+            TransportStreamEvent::Playback(event) => Message::TransportEvent(event),
+            TransportStreamEvent::Status => Message::TransportStatus,
+        },
+    )
+}
+
+#[derive(Clone)]
+pub(crate) struct TimelineMediaSubscriptionKey(pub(crate) Arc<TimelineMediaService>);
+
+impl std::hash::Hash for TimelineMediaSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+pub(crate) type TimelineMediaEventStream =
+    std::pin::Pin<Box<dyn iced::futures::Stream<Item = ()> + Send + 'static>>;
+
+pub(crate) fn timeline_media_event_stream(
+    key: &TimelineMediaSubscriptionKey,
+) -> TimelineMediaEventStream {
+    let weak = Arc::downgrade(&key.0);
+    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
+        loop {
+            let service = weak.upgrade()?;
+            let notify = service.subscribe_notify();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if service.take_wake() {
+                drop(service);
+                return Some(((), weak));
+            }
+            drop(service);
+            notified.await;
+        }
+    }))
+}
+
+pub(crate) fn timeline_media_event_subscription(
+    service: Arc<TimelineMediaService>,
+) -> Subscription<Message> {
+    Subscription::run_with(
+        TimelineMediaSubscriptionKey(service),
+        timeline_media_event_stream,
+    )
+    .map(|()| Message::TimelineMediaReady)
+}
+
+#[derive(Clone)]
+pub(crate) struct BrowserCardsSubscriptionKey(pub(crate) Arc<browser::BrowserCardsService>);
+
+impl std::hash::Hash for BrowserCardsSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+pub(crate) fn browser_cards_event_stream(
+    key: &BrowserCardsSubscriptionKey,
+) -> TimelineMediaEventStream {
+    let weak = Arc::downgrade(&key.0);
+    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
+        loop {
+            let service = weak.upgrade()?;
+            let notify = service.subscribe_notify();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if service.take_wake() {
+                drop(service);
+                return Some(((), weak));
+            }
+            drop(service);
+            notified.await;
+        }
+    }))
+}
+
+pub(crate) fn browser_cards_event_subscription(
+    service: Arc<browser::BrowserCardsService>,
+) -> Subscription<Message> {
+    Subscription::run_with(
+        BrowserCardsSubscriptionKey(service),
+        browser_cards_event_stream,
+    )
+    .map(|()| Message::Browser(browser::Event::CardsReady))
+}
+
+#[derive(Clone)]
+pub(crate) struct SystemFontsSubscriptionKey(pub(crate) Arc<fonts::SystemFontLoader>);
+
+impl std::hash::Hash for SystemFontsSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+pub(crate) type SystemFontsEventStream =
+    std::pin::Pin<Box<dyn iced::futures::Stream<Item = ()> + Send + 'static>>;
+
+pub(crate) fn system_fonts_event_stream(
+    key: &SystemFontsSubscriptionKey,
+) -> SystemFontsEventStream {
+    let weak = Arc::downgrade(&key.0);
+    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
+        loop {
+            let loader = weak.upgrade()?;
+            let notify = loader.subscribe_notify();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if loader.take_done() {
+                drop(loader);
+                return Some(((), weak));
+            }
+            drop(loader);
+            notified.await;
+        }
+    }))
+}
+
+pub(crate) fn system_fonts_event_subscription(
+    loader: Arc<fonts::SystemFontLoader>,
+) -> Subscription<Message> {
+    Subscription::run_with(
+        SystemFontsSubscriptionKey(loader),
+        system_fonts_event_stream,
+    )
+    .map(|()| Message::SystemFontsLoaded)
+}
+
+#[derive(Clone)]
+pub(crate) struct DeviceLostSubscriptionKey(pub(crate) Arc<DeviceLostMonitor>);
+
+impl std::hash::Hash for DeviceLostSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+pub(crate) type DeviceLostEventStream =
+    std::pin::Pin<Box<dyn iced::futures::Stream<Item = DeviceLostInfo> + Send + 'static>>;
+
+pub(crate) fn device_lost_event_stream(key: &DeviceLostSubscriptionKey) -> DeviceLostEventStream {
+    let weak = Arc::downgrade(&key.0);
+    Box::pin(iced::futures::stream::unfold(
+        (weak, None::<u64>),
+        |(weak, last_seen)| async move {
+            let monitor = weak.upgrade()?;
+            let (id, info) = monitor.wait_event_after(last_seen).await;
+            drop(monitor);
+            Some((info, (weak, Some(id))))
+        },
+    ))
+}
+
+pub(crate) fn device_lost_subscription(monitor: Arc<DeviceLostMonitor>) -> Subscription<Message> {
+    Subscription::run_with(DeviceLostSubscriptionKey(monitor), device_lost_event_stream)
+        .map(Message::DeviceLost)
+}
+
+pub(crate) fn finish_application_run(
+    gpu_slot: &GpuContextSlot,
+    monitor: &DeviceLostMonitor,
+    handler: Option<&DeviceLostHandler>,
+) {
+    if let Some(info) = monitor.take_pending()
+        && let Some(handler) = handler
+    {
+        // The event loop exited before the subscription message was handled (for example a
+        // window/render error); the stored report is still processed once on the main thread.
+        handler(&info);
+    }
+    if let Some(context) = gpu_slot.current() {
+        context.begin_shutdown();
+    }
+}
+
+pub(crate) fn run_application(
+    boot: impl Fn(Arc<GpuContextSlot>, Arc<DeviceLostMonitor>, Option<DeviceLostHandler>) -> App
+    + 'static,
+    adapter_policy: GpuAdapterPolicy,
+    device_lost_handler: Option<DeviceLostHandler>,
+) -> iced::Result {
+    let gpu_slot = Arc::new(GpuContextSlot::new());
+    let device_lost_monitor = Arc::new(DeviceLostMonitor::new());
+    let hooks_guard = install_gpu_hooks(
+        &adapter_policy,
+        Arc::clone(&gpu_slot),
+        Arc::clone(&device_lost_monitor),
+    );
+    let handler_for_boot = device_lost_handler.clone();
+    let boot_gpu_slot = Arc::clone(&gpu_slot);
+    let boot_monitor = Arc::clone(&device_lost_monitor);
+    let mut application = iced::application(
+        move || {
+            let mut app = boot(
+                Arc::clone(&boot_gpu_slot),
+                Arc::clone(&boot_monitor),
+                handler_for_boot.clone(),
+            );
+            app.enable_default_persistence();
+            let task = app.background_init_task();
+            (app, task)
+        },
+        |state: &mut App, message: Message| state.update(message),
+        App::view,
+    )
+    .theme(|state: &App| state.theme())
+    .subscription(|state: &App| state.subscription())
+    // MSAAx4 allocates and resolves a full 4x attachment over the Retina viewport on every
+    // presented frame, pushing UI passes past the frame budget; Kerframe's GPU primitives
+    // antialias in their shaders and the editor renders UI triangles single-sample.
+    .antialiasing(false)
+    .exit_on_close_request(false)
+    .default_font(fonts::GEIST)
+    .title("Kerframe");
+    for bytes in fonts::EMBEDDED_FONTS {
+        application = application.font(bytes);
+    }
+    let result = application.run();
+    finish_application_run(
+        &gpu_slot,
+        &device_lost_monitor,
+        device_lost_handler.as_ref(),
+    );
+    drop(hooks_guard);
+    result
+}
+
+pub(crate) fn load_boot_assets() -> (Settings, ThemeRegistry) {
+    let settings = crate::settings::load_or_default();
+    let mut registry = ThemeRegistry::builtin();
+    if let Some(dir) = crate::theme::user_themes_dir() {
+        registry.load_user_dir(&dir);
+    }
+    (settings, registry)
+}
+
+/// Runs the native Kerframe editor window on the `iced_wgpu` backend.
+pub fn run() -> iced::Result {
+    let (settings, registry) = load_boot_assets();
+    let policy = settings.hardware.gpu_adapter.clone();
+    let init = Arc::new(Mutex::new(Some((settings, registry))));
+    run_application(
+        move |gpu_slot, monitor, handler| {
+            let parts = init.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let Some((settings, registry)) = parts else {
+                return App::from_settings_with_runtime(
+                    Settings::default(),
+                    ThemeRegistry::builtin(),
+                    gpu_slot,
+                    monitor,
+                    handler,
+                );
+            };
+            App::from_settings_with_runtime(settings, registry, gpu_slot, monitor, handler)
+        },
+        policy,
+        None,
+    )
+}
+
+/// Runs the editor with a loaded project and CLI-wired audio transport.
+pub fn run_editor(options: EditorOptions) -> iced::Result {
+    run_editor_with_init(options, None, None)
+}
+
+/// Runs the editor, deferring audio worker creation and wiring the panic-hook recovery slot to
+/// the live `ProjectEngine`.
+pub fn run_editor_with_init(
+    options: EditorOptions,
+    playback_factory: Option<PlaybackFactory>,
+    recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+) -> iced::Result {
+    run_editor_with_init_and_handler(options, playback_factory, recovery_snapshot, None)
+}
+
+pub(crate) fn boot_editor_or_fallback(
+    options: EditorOptions,
+    playback_factory: Option<PlaybackFactory>,
+    recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    settings: Settings,
+    registry: ThemeRegistry,
+    gpu_slot: Arc<GpuContextSlot>,
+    monitor: Arc<DeviceLostMonitor>,
+    handler: Option<DeviceLostHandler>,
+) -> App {
+    let try_gpu_slot = Arc::clone(&gpu_slot);
+    let try_monitor = Arc::clone(&monitor);
+    let try_handler = handler.clone();
+    let try_recovery = recovery_snapshot.clone();
+    match App::try_from_editor_options_with_runtime(
+        options,
+        settings,
+        registry,
+        playback_factory,
+        try_recovery,
+        try_gpu_slot,
+        try_monitor,
+        try_handler,
+    ) {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(%error, "failed to initialize editor project; starting blank");
+            App::from_settings_with_runtime_and_recovery(
+                Settings::default(),
+                ThemeRegistry::builtin(),
+                gpu_slot,
+                monitor,
+                handler,
+                recovery_snapshot,
+            )
+        }
+    }
+}
+
+/// Runs the editor with an optional composition-root handler invoked on UI `DeviceLost`.
+pub fn run_editor_with_init_and_handler(
+    options: EditorOptions,
+    playback_factory: Option<PlaybackFactory>,
+    recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    device_lost_handler: Option<DeviceLostHandler>,
+) -> iced::Result {
+    let (settings, registry) = load_boot_assets();
+    let policy = settings.hardware.gpu_adapter.clone();
+    let slot = Arc::new(Mutex::new(Some((
+        options,
+        playback_factory,
+        recovery_snapshot,
+        settings,
+        registry,
+    ))));
+    run_application(
+        move |gpu_slot, monitor, handler| {
+            let init = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let Some((options, playback_factory, recovery_snapshot, settings, registry)) = init
+            else {
+                return App::from_settings_with_runtime(
+                    Settings::default(),
+                    ThemeRegistry::builtin(),
+                    gpu_slot,
+                    monitor,
+                    handler,
+                );
+            };
+            boot_editor_or_fallback(
+                options,
+                playback_factory,
+                recovery_snapshot,
+                settings,
+                registry,
+                gpu_slot,
+                monitor,
+                handler,
+            )
+        },
+        policy,
+        device_lost_handler,
+    )
+}
+
+impl App {
+    pub(super) fn subscription(&self) -> Subscription<Message> {
+        let window_open = iced::window::open_events().map(Message::WindowOpened);
+        let window_close = iced::window::close_requests().map(|_| Message::CloseRequested);
+        let window_resize =
+            iced::window::resize_events().map(|(_, size)| Message::WindowResized(size));
+        let color_space = if cfg!(target_os = "macos")
+            && !self.srgb_configured
+            && self.color_space_attempts < MAX_COLOR_SPACE_ATTEMPTS
+        {
+            iced::window::frames().map(|_| Message::Frame)
+        } else {
+            Subscription::none()
+        };
+        let transport_events = transport_event_subscription(Arc::clone(&self.transport));
+        let media_events = timeline_media_event_subscription(Arc::clone(&self.timeline_media));
+        let cards_events = if matches!(
+            self.layout.active_left_tab,
+            LeftTab::Explorer | LeftTab::Media
+        ) || self.browser.is_active()
+        {
+            browser_cards_event_subscription(self.browser.cards_handle())
+        } else {
+            Subscription::none()
+        };
+        let system_fonts_scan = if self.system_fonts_scan_started {
+            Subscription::none()
+        } else {
+            // Start the system-font scan only after the first presented frame.
+            iced::window::frames().map(|_| Message::SystemFontsScan)
+        };
+        let system_fonts_events = if self.system_fonts_scan_started && !self.system_fonts_reloaded {
+            system_fonts_event_subscription(Arc::clone(&self.system_fonts))
+        } else {
+            Subscription::none()
+        };
+        let device_lost = device_lost_subscription(Arc::clone(&self.device_lost_monitor));
+        let top_menu_cursor = if self.active_menu.is_some() {
+            iced::event::listen_with(|event, _, _| {
+                if let iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) = event {
+                    Some(Message::TopMenuCursor(position))
+                } else {
+                    None
+                }
+            })
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([
+            if self.layout.active_left_tab == LeftTab::Explorer {
+                self.browser.watcher()
+            } else {
+                Subscription::none()
+            },
+            if self.toast_ticks > 0 && !self.toast_hover {
+                iced::time::every(Duration::from_millis(100)).map(|_| Message::ToastTick)
+            } else {
+                Subscription::none()
+            },
+            iced::event::listen_with(runtime_event_message),
+            window_open,
+            window_close,
+            window_resize,
+            color_space,
+            transport_events,
+            media_events,
+            cards_events,
+            system_fonts_scan,
+            system_fonts_events,
+            device_lost,
+            top_menu_cursor,
+        ])
+    }
+}

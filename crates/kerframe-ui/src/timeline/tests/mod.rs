@@ -1,0 +1,390 @@
+//! Tests for the parent module.
+
+pub(crate) use super::*;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use iced::widget::canvas::{self};
+use iced::{Point, Rectangle};
+use kerframe_core::{
+    Animated, Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, Clip, ClipId,
+    Interpolation, Keyframe, Project, Rational, TextClipData, TimeUs, Track, TrackId, TrackKind,
+    Vec2,
+};
+use kerframe_render::{PreviewOverride, PreviewScale};
+
+use crate::preview_control::PreviewController;
+use crate::transport::Transport;
+
+use super::{
+    DEFAULT_TIMELINE_SPAN_US, DEFAULT_TRACK_HEIGHT, MIN_VIEW_SPAN_US, TimecodeProgram,
+    TimelineGeometry, TimelineHit, TimelineMarker, TimelineMessage, TimelineProgram, TimelineTool,
+    TimelineView, TimelineViewport, format_timecode_us, hit_test_timeline,
+    nearest_frame_boundary_us, scrub_time_us, snap_time_us, timeline_bound_us, timeline_end_us,
+    visible_clips,
+};
+use crate::theme::{ThemeOverrides, ThemeRegistry};
+
+fn track_with_clips(count: usize) -> Track {
+    let mut track = Track::new(TrackId::from("t"), TrackKind::Video, "Video");
+    for index in 0..count {
+        let start = index as TimeUs * 1_000_000;
+        let clip = Clip::new_media(
+            ClipId::from(format!("clip-{index}")),
+            AssetId::from("a"),
+            start,
+            0,
+            500_000,
+        );
+        track.clips.push(Arc::new(clip));
+    }
+    track
+}
+
+fn text_clip(id: &str, start_us: TimeUs, duration_us: TimeUs) -> Arc<Clip> {
+    Arc::new(Clip::new_text(
+        ClipId::from(id),
+        TextClipData::plain(id),
+        start_us,
+        duration_us,
+    ))
+}
+
+fn text_track(id: &str, clips: &[(&str, TimeUs, TimeUs)]) -> Track {
+    let mut track = Track::new(TrackId::from(id), TrackKind::OverlayText, id);
+    for (clip_id, start_us, duration_us) in clips {
+        track
+            .clips
+            .push(text_clip(clip_id, *start_us, *duration_us));
+    }
+    track
+}
+
+fn hit_project(fps: Rational) -> Project {
+    let mut project = Project::new(CanvasSettings {
+        fps,
+        ..CanvasSettings::default()
+    });
+    project.push_track(text_track(
+        "t1",
+        &[
+            ("a", 0, 1_000_000),
+            ("b", 1_000_000, 2_000_000),
+            ("d", 4_000_000, 1_000_000),
+        ],
+    ));
+    project.push_track(text_track("t2", &[("second", 0, 2_000_000)]));
+    project
+}
+
+fn razor_split_target(
+    project: &Project,
+    viewport: impl ViewportArg,
+    scale: f32,
+    x: f32,
+    y: f32,
+    height: f32,
+    locked: &BTreeSet<TrackId>,
+) -> Option<(ClipId, TimeUs)> {
+    hit_test_timeline(project, viewport, scale, x, y, height, locked)
+        .split_target(project.canvas.fps)
+        .map(|(id, at)| (id.clone(), at))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum TestAction {
+    Wheel {
+        delta: ScrollDelta,
+        x: f32,
+        width: f32,
+    },
+    Split {
+        clip_id: ClipId,
+        at_us: TimeUs,
+    },
+    Move {
+        clip_id: ClipId,
+        target_track_id: TrackId,
+        timeline_start: TimeUs,
+    },
+    MoveClips(Vec<kerframe_core::EditCommand>),
+    MoveToNewTrack {
+        clip_id: ClipId,
+        kind: TrackKind,
+        timeline_start: TimeUs,
+    },
+}
+
+impl TimelineMessage for TestAction {
+    fn timeline_wheel(delta: ScrollDelta, x: f32, width: f32) -> Option<Self> {
+        Some(Self::Wheel { delta, x, width })
+    }
+
+    fn split_clip(clip_id: ClipId, at_us: TimeUs) -> Option<Self> {
+        Some(Self::Split { clip_id, at_us })
+    }
+
+    fn move_clip(
+        _snapshot_id: u64,
+        clip_id: ClipId,
+        target_track_id: TrackId,
+        timeline_start: TimeUs,
+    ) -> Option<Self> {
+        Some(Self::Move {
+            clip_id,
+            target_track_id,
+            timeline_start,
+        })
+    }
+
+    fn move_clips(
+        _snapshot_id: u64,
+        _revision: u64,
+        commands: Vec<kerframe_core::EditCommand>,
+    ) -> Option<Self> {
+        Some(Self::MoveClips(commands))
+    }
+
+    fn move_clip_to_new_track(
+        _snapshot_id: u64,
+        _revision: u64,
+        clip_id: ClipId,
+        kind: TrackKind,
+        timeline_start: TimeUs,
+    ) -> Option<Self> {
+        Some(Self::MoveToNewTrack {
+            clip_id,
+            kind,
+            timeline_start,
+        })
+    }
+}
+
+fn tokens_for_timeline() -> Result<ThemeTokens, Box<dyn std::error::Error>> {
+    let registry = ThemeRegistry::builtin();
+    Ok(registry.resolve("shadcn-zinc", &ThemeOverrides::default())?)
+}
+
+fn move_bounds() -> Rectangle {
+    Rectangle {
+        x: 40.0,
+        y: 30.0,
+        width: 1000.0,
+        height: 300.0,
+    }
+}
+
+fn point_at(bounds: Rectangle, rel_x: f32, rel_y: f32) -> Point {
+    Point::new(bounds.x + rel_x, bounds.y + rel_y)
+}
+
+fn move_project() -> Project {
+    let mut project = Project::new(CanvasSettings {
+        fps: Rational::new(30, 1),
+        ..CanvasSettings::default()
+    });
+    project.push_track(text_track("t1", &[("a", 1_000_000, 2_000_000)]));
+    project.push_track(text_track("t2", &[]));
+    project
+}
+
+fn move_program<'a>(
+    snapshot: Arc<ProjectSnapshot>,
+    tokens: &ThemeTokens,
+    viewport: impl ViewportArg,
+    cache: &'a canvas::Cache,
+    locked: &BTreeSet<TrackId>,
+    markers: Vec<TimelineMarker>,
+    playhead_us: TimeUs,
+) -> TimelineProgram<'a> {
+    let controller = PreviewController::new(
+        Arc::clone(&snapshot),
+        PreviewScale::Full,
+        Arc::new(Transport::new(
+            None,
+            None,
+            timeline_end_us(snapshot.project()),
+        )),
+    );
+    move_program_with_controller(
+        snapshot,
+        tokens,
+        viewport,
+        cache,
+        locked,
+        markers,
+        playhead_us,
+        controller,
+    )
+}
+
+fn move_program_with_controller<'a>(
+    snapshot: Arc<ProjectSnapshot>,
+    tokens: &ThemeTokens,
+    viewport: impl ViewportArg,
+    cache: &'a canvas::Cache,
+    locked: &BTreeSet<TrackId>,
+    markers: Vec<TimelineMarker>,
+    playhead_us: TimeUs,
+    controller: Arc<PreviewController>,
+) -> TimelineProgram<'a> {
+    let mut program = TimelineProgram::new(
+        snapshot,
+        tokens.clone(),
+        viewport,
+        Arc::new(move || playhead_us),
+        Arc::new(|| false),
+        cache,
+    )
+    .with_tool(TimelineTool::Move)
+    .with_locked_tracks(locked)
+    .with_preview_controller(controller);
+    program.set_markers(markers);
+    program
+}
+
+fn program_preview(program: &TimelineProgram<'_>) -> Option<PreviewOverride> {
+    program
+        .preview_controller
+        .as_ref()
+        .and_then(|controller| controller.preview_override())
+}
+
+fn assert_move_preview(program: &TimelineProgram<'_>, expected: &PreviewOverride) {
+    assert_eq!(program_preview(program).as_ref(), Some(expected));
+}
+
+fn assert_no_move_preview(program: &TimelineProgram<'_>) {
+    assert_eq!(program_preview(program), None);
+}
+
+fn test_update(
+    program: &TimelineProgram<'_>,
+    state: &mut TimelineState,
+    event: &canvas::Event,
+    bounds: Rectangle,
+    cursor: iced::mouse::Cursor,
+) -> Option<(Option<TestAction>, iced::event::Status)> {
+    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+        program, state, event, bounds, cursor,
+    )?;
+    let (message, _, status) = action.into_inner();
+    Some((message, status))
+}
+
+fn move_mouse(
+    program: &TimelineProgram<'_>,
+    state: &mut TimelineState,
+    event: iced::mouse::Event,
+    bounds: Rectangle,
+    point: Point,
+) -> Option<(Option<TestAction>, iced::event::Status)> {
+    test_update(
+        program,
+        state,
+        &canvas::Event::Mouse(event),
+        bounds,
+        iced::mouse::Cursor::Available(point),
+    )
+}
+
+fn move_press(
+    program: &TimelineProgram<'_>,
+    state: &mut TimelineState,
+    bounds: Rectangle,
+    point: Point,
+) -> Option<(Option<TestAction>, iced::event::Status)> {
+    move_mouse(
+        program,
+        state,
+        iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
+        bounds,
+        point,
+    )
+}
+
+fn move_move(
+    program: &TimelineProgram<'_>,
+    state: &mut TimelineState,
+    bounds: Rectangle,
+    point: Point,
+) -> Option<(Option<TestAction>, iced::event::Status)> {
+    let cursor_action = move_mouse(
+        program,
+        state,
+        iced::mouse::Event::CursorMoved { position: point },
+        bounds,
+        point,
+    )?;
+    assert_eq!(
+        cursor_action.0, None,
+        "CursorMoved must not publish drag/snap messages before RedrawRequested"
+    );
+    if cursor_action.1 != iced::event::Status::Captured {
+        return Some(cursor_action);
+    }
+    let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now(),
+    ));
+    test_update(
+        program,
+        state,
+        &redraw,
+        bounds,
+        iced::mouse::Cursor::Available(point),
+    )
+    .or(Some((None, iced::event::Status::Ignored)))
+}
+
+fn move_release(
+    program: &TimelineProgram<'_>,
+    state: &mut TimelineState,
+    bounds: Rectangle,
+    point: Point,
+) -> Option<(Option<TestAction>, iced::event::Status)> {
+    move_mouse(
+        program,
+        state,
+        iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
+        bounds,
+        point,
+    )
+}
+
+fn snap_project() -> Project {
+    let mut project = Project::new(CanvasSettings {
+        fps: Rational::new(30, 1),
+        ..CanvasSettings::default()
+    });
+    project.push_track(text_track(
+        "t1",
+        &[("drag", 0, 2_000_000), ("other", 4_000_000, 1_000_000)],
+    ));
+    project
+}
+
+fn keyed_project() -> Result<Project, Box<dyn std::error::Error>> {
+    let mut project = snap_project();
+    let mut keyed = Clip::new_text(
+        ClipId::from("keyed"),
+        TextClipData::plain("keyed"),
+        6_000_000,
+        2_000_000,
+    );
+    keyed.transform.position = Animated::Keyframed(vec![
+        Keyframe::new(500_000, Vec2::new(0.0, 0.0), Interpolation::Linear),
+        Keyframe::new(1_500_000, Vec2::new(1.0, 0.0), Interpolation::Linear),
+    ]);
+    let mut track = Track::new(TrackId::from("t2"), TrackKind::OverlayText, "t2");
+    track.clips.push(Arc::new(keyed));
+    project.timeline.tracks.push(Arc::new(track));
+    Ok(project)
+}
+
+#[cfg(test)]
+mod part1;
+#[cfg(test)]
+mod part2;
+#[cfg(test)]
+mod part3;
