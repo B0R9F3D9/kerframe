@@ -635,10 +635,7 @@ impl RgbaScaler {
                 "decoded frame has invalid dimensions".to_owned(),
             ));
         }
-        if !crate::util::within_frame_budget(
-            i64::from(source.width),
-            i64::from(source.height),
-        ) {
+        if !crate::util::within_frame_budget(i64::from(source.width), i64::from(source.height)) {
             return Err(MediaError::Decode(
                 "decoded frame dimensions exceed the frame budget".to_owned(),
             ));

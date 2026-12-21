@@ -15,13 +15,13 @@ use kerframe_core::{
     us_to_sample,
 };
 
-use crate::audio::{PcmFrame, decode_audio_chunk_in};
-use crate::contract::MediaError;
-use crate::paths::{SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_file_in};
 use crate::audio::peaks::{
     compute_peaks_from_file_observed, load_or_compute_peaks_in_cache_dir,
     peaks_cache_path_in_cache_dir, peaks_path_hash, submit_audio_job, write_binary_peaks_file,
 };
+use crate::audio::{PcmFrame, decode_audio_chunk_in};
+use crate::contract::MediaError;
+use crate::paths::{SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_file_in};
 
 const MAGIC: [u8; 4] = *b"KFCF";
 const VERSION: u16 = 1;

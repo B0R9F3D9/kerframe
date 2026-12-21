@@ -20,9 +20,9 @@ use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 
 use crate::MediaError;
-use crate::util::within_frame_budget;
 use crate::audio::packet_spool::{DEFAULT_PACKET_MEMORY, PacketReader, PacketSpool};
 use crate::paths::media_file_url;
+use crate::util::within_frame_budget;
 
 #[derive(Debug, Clone)]
 pub struct VideoEncodeSpec {

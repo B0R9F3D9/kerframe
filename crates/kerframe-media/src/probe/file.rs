@@ -1621,12 +1621,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use super::{ProbeResult, asset_from_probe};
         use kerframe_core::{AssetId, AssetKind, AssetMetadata, AssetStatus};
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!(
-            "kerframe-media-probe-asset-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos())
+            "kerframe-media-probe-asset-{}-{sequence}",
+            std::process::id()
         ));
         let project = base.join("project");
         let sub = project.join("media");

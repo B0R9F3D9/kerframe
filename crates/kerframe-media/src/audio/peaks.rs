@@ -37,11 +37,11 @@ use kerframe_core::{
 
 use crate::audio::decode_audio_frames;
 use crate::contract::MediaError;
-use crate::util::panic_message;
 use crate::paths::{
     AssetFingerprint, SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_file_in,
     source_fingerprint_id,
 };
+use crate::util::panic_message;
 
 /// Four-byte file magic identifying binary `.peaks` v1 files.
 pub const PEAKS_MAGIC: [u8; 4] = *b"KFPK";
@@ -1352,12 +1352,11 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "kerframe-media-peaks-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            "kerframe-media-peaks-{name}-{}-{sequence}",
+            std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;

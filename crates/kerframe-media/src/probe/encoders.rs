@@ -405,9 +405,9 @@ fn isolated(
 ) -> EncoderInfo {
     let start = Instant::now();
     if candidate.id.ends_with("_vaapi") {
-        return isolated_vaapi(executable, candidate, timeout, cancel, start);
+        return isolated_vaapi(executable, candidate, timeout, cancel, Some(start));
     }
-    isolated_worker(executable, candidate, timeout, cancel, start)
+    isolated_worker(executable, candidate, timeout, cancel, Some(start))
 }
 
 fn isolated_worker(
@@ -415,7 +415,7 @@ fn isolated_worker(
     candidate: Candidate,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-    start: Instant,
+    start: Option<Instant>,
 ) -> EncoderInfo {
     let reply: Result<Vec<EncoderInfo>, _> = isolated_reply_cancellable(
         executable,
@@ -423,7 +423,7 @@ fn isolated_worker(
         timeout,
         cancel,
     );
-    let elapsed = Some(start.elapsed().as_secs_f32() * 1000.0);
+    let elapsed = start.map(|start| start.elapsed().as_secs_f32() * 1000.0);
     match reply {
         Ok(mut values) if values.len() == 1 && values[0].id == candidate.id => values.remove(0),
         Ok(_) => unavailable(
@@ -440,7 +440,7 @@ fn isolated_vaapi(
     candidate: Candidate,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-    start: Instant,
+    start: Option<Instant>,
 ) -> EncoderInfo {
     isolated_vaapi_with_nodes(
         executable,
@@ -457,7 +457,7 @@ fn isolated_vaapi_with_nodes(
     candidate: Candidate,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-    start: Instant,
+    start: Option<Instant>,
     nodes: Vec<PathBuf>,
 ) -> EncoderInfo {
     if nodes.is_empty() {
@@ -469,7 +469,7 @@ fn isolated_vaapi_with_nodes(
             return unavailable(
                 candidate,
                 "codec worker cancelled".to_owned(),
-                Some(start.elapsed().as_secs_f32() * 1000.0),
+                start.map(|start| start.elapsed().as_secs_f32() * 1000.0),
             );
         }
         let args: [OsString; 5] = [
@@ -508,7 +508,7 @@ fn isolated_vaapi_with_nodes(
     unavailable(
         candidate,
         last_reason,
-        Some(start.elapsed().as_secs_f32() * 1000.0),
+        start.map(|start| start.elapsed().as_secs_f32() * 1000.0),
     )
 }
 
@@ -876,7 +876,7 @@ mod tests {
                 candidate,
                 Duration::from_secs(2),
                 None,
-                std::time::Instant::now(),
+                None,
                 nodes,
             );
             assert!(info.available, "second node must be tried: {info:?}");

@@ -6,11 +6,14 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::MediaError;
 use crate::paths::{SourceFingerprint, fingerprint_file};
 
-use super::table::{FramePtsIndex, IndexStream, cache_path, index_error, read_packets, write_cache};
+use super::table::{
+    FramePtsIndex, IndexStream, cache_path, index_error, read_packets, write_cache,
+};
 
 const MAX_PTS_INDEX_WORKERS: usize = 4;
 static NEXT_INDEX_JOB_ID: AtomicU64 = AtomicU64::new(1);
@@ -53,6 +56,23 @@ impl IndexJobShared {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
+
+    fn wait_done_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut done = lock_mutex(&self.done);
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = self
+                .done_cv
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            done = guard;
+        }
+        true
+    }
 }
 
 struct PendingIndexJob {
@@ -83,6 +103,10 @@ impl PtsIndexJob {
         &self,
     ) -> Result<Result<FramePtsIndex, MediaError>, crossbeam_channel::TryRecvError> {
         self.receiver.try_recv()
+    }
+
+    pub(crate) fn wait_done_timeout(&self, timeout: Duration) -> bool {
+        self.shared.wait_done_timeout(timeout)
     }
 }
 
@@ -193,7 +217,6 @@ fn run_pts_index_job(job: &PendingIndexJob) -> Result<FramePtsIndex, MediaError>
     Ok(index)
 }
 
-
 impl PtsIndexPool {
     fn spawn_packet_index(
         &self,
@@ -229,7 +252,6 @@ impl PtsIndexPool {
             id,
             shared,
         }
-    
     }
 }
 

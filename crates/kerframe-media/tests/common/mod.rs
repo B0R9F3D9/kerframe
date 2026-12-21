@@ -6,7 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -17,10 +16,9 @@ pub struct TestDir {
 
 impl TestDir {
     pub fn new(label: &str) -> Result<Self, Box<dyn Error>> {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let sequence = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "kerframe-media-{label}-{}-{nanos}-{sequence}",
+            "kerframe-media-{label}-{}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&path)?;

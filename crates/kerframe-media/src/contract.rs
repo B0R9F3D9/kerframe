@@ -24,7 +24,9 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use kerframe_core::{Asset, AssetId, ColorMetadata, CoreError, PixelFormat, Rational, TimeUs, TrackId};
+use kerframe_core::{
+    Asset, AssetId, ColorMetadata, CoreError, PixelFormat, Rational, TimeUs, TrackId,
+};
 use thiserror::Error;
 
 /// Maximum number of relative frame offsets allowed in one [`FrameRequest`].
@@ -930,7 +932,6 @@ impl Default for DecodeStats {
         }
     }
 }
-
 
 use std::ops::DerefMut;
 use std::sync::{Mutex, Weak};

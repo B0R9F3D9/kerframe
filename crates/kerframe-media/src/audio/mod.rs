@@ -11,9 +11,7 @@ pub use conform::{
     spawn_audio_prepare,
 };
 pub use decoder::{AudioChunk, MixerAudioDecoder, decode_audio_chunk, decode_audio_chunk_in};
-pub(crate) use decoder::{
-    PcmFrame, decode_audio_chunk_in_with_stats, decode_audio_frames,
-};
+pub(crate) use decoder::{PcmFrame, decode_audio_chunk_in_with_stats, decode_audio_frames};
 pub use peaks::{
     PEAKS_HEADER_SIZE, PEAKS_MAGIC, PEAKS_VERSION, PeakBlock, PeaksHeader, PeaksLevel,
     PeaksLevelRequest, block_samples, compute_peaks, compute_peaks_in, dequantize_peak_sample,

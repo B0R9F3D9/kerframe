@@ -378,10 +378,7 @@ fn base_context(
 ) -> Result<AVCodecContext, MediaError> {
     if codecpar.width > 0
         && codecpar.height > 0
-        && !crate::util::within_frame_budget(
-            i64::from(codecpar.width),
-            i64::from(codecpar.height),
-        )
+        && !crate::util::within_frame_budget(i64::from(codecpar.width), i64::from(codecpar.height))
     {
         return Err(MediaError::Decode(
             "codec dimensions exceed the frame budget".to_owned(),
@@ -630,7 +627,6 @@ pub(crate) fn h264_reference() -> Result<(AVCodecParameters, AVPacket, AVRationa
     }
     Ok((params, packet, AVRational { num: 1, den: 30 }))
 }
-
 
 /// Probe a genuine hardware decode of a synthetic H.264 reference packet in
 /// the disposable process. The CPU fallback during setup is not a success.

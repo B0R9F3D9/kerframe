@@ -602,137 +602,139 @@ impl KeyframeDecoder {
         max_height: u32,
         cancel: &AtomicBool,
     ) -> Result<(u32, u32, Vec<u8>), MediaError> {
-            self.scaler.set_fast_filter();
-            if target > 0 {
-                let seek_ts = seek_target_ts(self.stream.base_us, self.stream.time_base, target);
-                let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
-                self.format
-                    .seek(self.stream.index, seek_ts, flags)
-                    .map_err(|error| MediaError::Decode(format!("preview seek failed: {error}")))?;
-                self.decoder.flush_buffers();
+        self.scaler.set_fast_filter();
+        if target > 0 {
+            let seek_ts = seek_target_ts(self.stream.base_us, self.stream.time_base, target);
+            let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
+            self.format
+                .seek(self.stream.index, seek_ts, flags)
+                .map_err(|error| MediaError::Decode(format!("preview seek failed: {error}")))?;
+            self.decoder.flush_buffers();
+        }
+        let mut best: Option<AVFrame> = None;
+        let mut consecutive_packet_errors = 0u8;
+        'decode: loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(cancelled_error());
             }
-            let mut best: Option<AVFrame> = None;
-            let mut consecutive_packet_errors = 0u8;
-            'decode: loop {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(cancelled_error());
+            let packet = match self.format.read_packet() {
+                Ok(Some(packet)) => Some(packet),
+                Ok(None) => None,
+                Err(error) => {
+                    return Err(MediaError::Decode(format!(
+                        "preview packet read failed: {error}"
+                    )));
                 }
-                let packet = match self.format.read_packet() {
-                    Ok(Some(packet)) => Some(packet),
-                    Ok(None) => None,
-                    Err(error) => {
-                        return Err(MediaError::Decode(format!(
-                            "preview packet read failed: {error}"
-                        )));
-                    }
-                };
-                let Some(packet) = packet else {
-                    let _ = self.decoder.send_packet(None);
-                    let (_, done) = self.drain_preview_frames(target, fast, cancel, &mut best)?;
-                    if done {
-                        break 'decode;
-                    }
-                    break;
-                };
-                if packet.stream_index != self.stream.index {
-                    continue;
-                }
-                if fast && i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) == 0 {
-                    continue;
-                }
-                let mut retries = 0u8;
-                loop {
-                    match self.decoder.send_packet(Some(&packet)) {
-                        Ok(()) => {
-                            consecutive_packet_errors = 0;
-                            break;
-                        }
-                        Err(RsmpegError::DecoderFullError) => {
-                            let (_, done) =
-                                self.drain_preview_frames(target, fast, cancel, &mut best)?;
-                            if done {
-                                break 'decode;
-                            }
-                            retries = retries.saturating_add(1);
-                            if retries > 64 {
-                                return Err(MediaError::Decode(
-                                    "preview decoder stayed full while resending packet".to_owned(),
-                                ));
-                            }
-                        }
-                        Err(error) => {
-                            consecutive_packet_errors = consecutive_packet_errors.saturating_add(1);
-                            if consecutive_packet_errors >= 16 {
-                                return Err(MediaError::Decode(format!(
-                                    "preview packet rejected 16 times in a row: {error}"
-                                )));
-                            }
-                            continue 'decode;
-                        }
-                    }
-                }
-                let (valid, done) = self.drain_preview_frames(target, fast, cancel, &mut best)?;
+            };
+            let Some(packet) = packet else {
+                let _ = self.decoder.send_packet(None);
+                let (_, done) = self.drain_preview_frames(target, fast, cancel, &mut best)?;
                 if done {
                     break 'decode;
                 }
-                if fast && !valid {
-                    let _ = self.decoder.send_packet(None);
-                    let (valid_after_drain, done) =
-                        self.drain_preview_frames(target, fast, cancel, &mut best)?;
-                    if done {
-                        break 'decode;
+                break;
+            };
+            if packet.stream_index != self.stream.index {
+                continue;
+            }
+            if fast && i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) == 0 {
+                continue;
+            }
+            let mut retries = 0u8;
+            loop {
+                match self.decoder.send_packet(Some(&packet)) {
+                    Ok(()) => {
+                        consecutive_packet_errors = 0;
+                        break;
                     }
-                    if !valid_after_drain {
-                        // Corrupt or empty keyframe: reset decoder state and continue scanning for the
-                        // next keyframe packet without walking through the rest of this GOP.
-                        self.decoder.flush_buffers();
+                    Err(RsmpegError::DecoderFullError) => {
+                        let (_, done) =
+                            self.drain_preview_frames(target, fast, cancel, &mut best)?;
+                        if done {
+                            break 'decode;
+                        }
+                        retries = retries.saturating_add(1);
+                        if retries > 64 {
+                            return Err(MediaError::Decode(
+                                "preview decoder stayed full while resending packet".to_owned(),
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        consecutive_packet_errors = consecutive_packet_errors.saturating_add(1);
+                        if consecutive_packet_errors >= 16 {
+                            return Err(MediaError::Decode(format!(
+                                "preview packet rejected 16 times in a row: {error}"
+                            )));
+                        }
+                        continue 'decode;
                     }
                 }
             }
-            let frame = best.ok_or_else(|| MediaError::Decode("no preview frame decoded".to_owned()))?;
-            if frame.width <= 0 || frame.height <= 0 || cancel.load(Ordering::Acquire) {
-                return if cancel.load(Ordering::Acquire) {
-                    Err(cancelled_error())
-                } else {
-                    Err(MediaError::Decode(
-                        "preview frame has invalid dimensions".to_owned(),
-                    ))
-                };
+            let (valid, done) = self.drain_preview_frames(target, fast, cancel, &mut best)?;
+            if done {
+                break 'decode;
             }
-            let quarters = rotation_quarters(metadata.rotation_deg);
-            let (mut width, mut height) = (frame.width as u32, frame.height as u32);
-            if quarters % 2 == 1 {
-                std::mem::swap(&mut width, &mut height);
+            if fast && !valid {
+                let _ = self.decoder.send_packet(None);
+                let (valid_after_drain, done) =
+                    self.drain_preview_frames(target, fast, cancel, &mut best)?;
+                if done {
+                    break 'decode;
+                }
+                if !valid_after_drain {
+                    // Corrupt or empty keyframe: reset decoder state and continue scanning for the
+                    // next keyframe packet without walking through the rest of this GOP.
+                    self.decoder.flush_buffers();
+                }
             }
-            let max_width = f64::from(max_width.max(1));
-            let max_height = f64::from(max_height.max(1));
-            let scale = (max_width / f64::from(width))
-                .min(max_height / f64::from(height))
-                .min(1.0);
-            let (width, height) = (
-                ((f64::from(width) * scale).round() as u32).max(1),
-                ((f64::from(height) * scale).round() as u32).max(1),
-            );
-            let (scaled_width, scaled_height) = if quarters % 2 == 1 {
-                (height, width)
+        }
+        let frame =
+            best.ok_or_else(|| MediaError::Decode("no preview frame decoded".to_owned()))?;
+        if frame.width <= 0 || frame.height <= 0 || cancel.load(Ordering::Acquire) {
+            return if cancel.load(Ordering::Acquire) {
+                Err(cancelled_error())
             } else {
-                (width, height)
+                Err(MediaError::Decode(
+                    "preview frame has invalid dimensions".to_owned(),
+                ))
             };
-            let mut bytes = self.scaler
-                .scale(&frame, scaled_width, scaled_height, metadata.color)?;
-            composite_rgba_over_black(&mut bytes);
-            let rotated = rotate_rgba_quarter_turns(bytes, scaled_width, scaled_height, quarters)?;
-            let expected = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|pixels| pixels.checked_mul(4))
-                .ok_or_else(|| MediaError::Decode("preview dimensions overflow".to_owned()))?;
-            if width == 0 || height == 0 || rotated.len() != expected {
-                return Err(MediaError::Decode(format!(
-                    "preview frame buffer has {} bytes, expected {expected}",
-                    rotated.len()
-                )));
-            }
-            Ok((width, height, rotated))
+        }
+        let quarters = rotation_quarters(metadata.rotation_deg);
+        let (mut width, mut height) = (frame.width as u32, frame.height as u32);
+        if quarters % 2 == 1 {
+            std::mem::swap(&mut width, &mut height);
+        }
+        let max_width = f64::from(max_width.max(1));
+        let max_height = f64::from(max_height.max(1));
+        let scale = (max_width / f64::from(width))
+            .min(max_height / f64::from(height))
+            .min(1.0);
+        let (width, height) = (
+            ((f64::from(width) * scale).round() as u32).max(1),
+            ((f64::from(height) * scale).round() as u32).max(1),
+        );
+        let (scaled_width, scaled_height) = if quarters % 2 == 1 {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let mut bytes = self
+            .scaler
+            .scale(&frame, scaled_width, scaled_height, metadata.color)?;
+        composite_rgba_over_black(&mut bytes);
+        let rotated = rotate_rgba_quarter_turns(bytes, scaled_width, scaled_height, quarters)?;
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| MediaError::Decode("preview dimensions overflow".to_owned()))?;
+        if width == 0 || height == 0 || rotated.len() != expected {
+            return Err(MediaError::Decode(format!(
+                "preview frame buffer has {} bytes, expected {expected}",
+                rotated.len()
+            )));
+        }
+        Ok((width, height, rotated))
     }
 
     fn drain_preview_frames(
@@ -742,22 +744,22 @@ impl KeyframeDecoder {
         cancel: &AtomicBool,
         best: &mut Option<AVFrame>,
     ) -> Result<(bool, bool), MediaError> {
-            let mut valid = false;
-            while let Some(frame) = self.receive_frame(cancel)? {
-                if corrupt_frame(&frame) {
-                    continue;
-                }
-                valid = true;
-                let pts = frame_timestamp_us(&frame, &self.stream, target);
-                if pts > target && best.is_some() {
-                    return Ok((valid, true));
-                }
-                *best = Some(frame);
-                if fast || pts >= target {
-                    return Ok((valid, true));
-                }
+        let mut valid = false;
+        while let Some(frame) = self.receive_frame(cancel)? {
+            if corrupt_frame(&frame) {
+                continue;
             }
-            Ok((valid, false))
+            valid = true;
+            let pts = frame_timestamp_us(&frame, &self.stream, target);
+            if pts > target && best.is_some() {
+                return Ok((valid, true));
+            }
+            *best = Some(frame);
+            if fast || pts >= target {
+                return Ok((valid, true));
+            }
+        }
+        Ok((valid, false))
     }
 }
 
@@ -767,9 +769,7 @@ fn corrupt_frame(frame: &AVFrame) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        composite_rgba_over_black, rotate_rgba_quarter_turns, rotation_quarters,
-    };
+    use super::{composite_rgba_over_black, rotate_rgba_quarter_turns, rotation_quarters};
 
     #[test]
     fn thumbnail_rotation_quarters_and_composite_over_black() {

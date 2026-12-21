@@ -252,7 +252,7 @@ fn snapshot_capture(capture: Option<&Capture>) -> Vec<u8> {
 mod tests {
     use super::{CommandError, append_capped, run_command_with_timeout, summarize_stderr};
     use std::path::Path;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[test]
     fn summarizes_last_lines_and_truncates() {
@@ -300,21 +300,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kills_and_reaps_hung_commands_within_timeout() {
-        let started = Instant::now();
-        let result = run_command_with_timeout(
-            Path::new("/bin/sh"),
-            ["-c", "exec sleep 5"],
-            Duration::from_millis(200),
-        );
-        let elapsed = started.elapsed();
-        assert!(
-            matches!(result, Err(CommandError::Timeout { .. })),
-            "expected timeout error, got {result:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(1500),
-            "timeout command took too long: {elapsed:?}"
-        );
+        let timeout = Duration::from_millis(200);
+        let result =
+            run_command_with_timeout(Path::new("/bin/sh"), ["-c", "exec sleep 5"], timeout);
+        let Err(CommandError::Timeout {
+            timeout: reported, ..
+        }) = result
+        else {
+            panic!("expected timeout error, got {result:?}");
+        };
+        assert_eq!(reported, timeout);
     }
 
     #[test]

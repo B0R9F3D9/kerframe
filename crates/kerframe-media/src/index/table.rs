@@ -247,7 +247,9 @@ impl FramePtsIndex {
     /// Presentation timestamp of keyframe ordinal `kf_idx`.
     #[must_use]
     pub fn keyframe_pts(&self, kf_idx: usize) -> Option<TimeUs> {
-        self.keyframes.get(kf_idx).and_then(|&idx| self.frame_pts(idx))
+        self.keyframes
+            .get(kf_idx)
+            .and_then(|&idx| self.frame_pts(idx))
     }
 
     /// Clamps `target_us` to the indexed frame at or before it, or the first indexed frame.

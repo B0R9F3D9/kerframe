@@ -37,6 +37,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use directories::ProjectDirs;
 use kerframe_core::{
@@ -46,20 +47,17 @@ use kerframe_core::{
 use rustc_hash::FxHashMap;
 
 use crate::contract::{BufferPoolStats, ByteBufferPool};
-use crate::video::cache::{FrameCache, FrameCacheConfig, FrameCacheKey};
 use crate::contract::{
     CacheStats, DEFAULT_IMAGE_SEQUENCE_FPS, DecodeStats, FrameProvider, FrameRequest, FrameSet,
     MAX_FRAME_OFFSETS, MediaError, VideoFrame,
 };
-use crate::video::hwaccel::HwDeviceCache;
+use crate::index::{FramePtsIndex, IndexStream, PtsIndexJob, resolve_stream, spawn_packet_index};
 use crate::paths::{
     SourceFingerprint, ensure_online, fingerprint_file, is_image_path, parse_printf_pattern,
     resolve_asset_file_in, sequence_frame_paths, split_trailing_number,
 };
-use crate::index::{
-    FramePtsIndex, IndexStream, PtsIndexJob, resolve_stream, spawn_packet_index,
-};
-
+use crate::video::cache::{FrameCache, FrameCacheConfig, FrameCacheKey};
+use crate::video::hwaccel::HwDeviceCache;
 
 use super::session::{VideoSession, decode_first_frame, frame_period_us};
 
@@ -277,6 +275,18 @@ impl MediaEngine {
         self.project_dir.as_deref()
     }
 
+    /// Waits for background packet-header index jobs to finish and adopts their results.
+    /// Returns `false` if `timeout` expires before every job completes.
+    #[must_use]
+    pub fn wait_for_background_indexes(&mut self, timeout: Duration) -> bool {
+        let all_done = self
+            .pts_index_jobs
+            .values()
+            .all(|job| job.wait_done_timeout(timeout));
+        self.poll_pts_index_jobs();
+        all_done
+    }
+
     /// Returns accumulated decode diagnostics (seeks and decoded video frames).
     pub fn decode_stats(&self) -> DecodeStats {
         self.stats.get()
@@ -315,7 +325,12 @@ impl MediaEngine {
         stream_index: u32,
         step_ms: u32,
     ) -> Result<kerframe_core::AudioPeaks, MediaError> {
-        crate::audio::peaks::compute_peaks_in(asset, self.project_dir.as_deref(), stream_index, step_ms)
+        crate::audio::peaks::compute_peaks_in(
+            asset,
+            self.project_dir.as_deref(),
+            stream_index,
+            step_ms,
+        )
     }
 
     /// Loads or computes waveform peaks using this engine's project and optional cache directory.

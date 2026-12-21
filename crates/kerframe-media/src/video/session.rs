@@ -748,4 +748,3 @@ fn sane_time_base(time_base: AVRational) -> AVRational {
         time_base
     }
 }
-

@@ -170,14 +170,8 @@ fn mp4_tables_match_every_display_pts_and_keyframe_then_resolve_frame_offsets() 
     let path = dir.join("vfr.mp4");
     short_mp4(&path)?;
     let (reference, keys) = oracle(&path)?;
-    let began = std::time::Instant::now();
     let index =
         FramePtsIndex::from_mp4_track(&path, 1, 0)?.ok_or("expected direct MP4 sample tables")?;
-    eprintln!(
-        "direct moov index: {} frames in {:?}",
-        index.pts_us().len(),
-        began.elapsed()
-    );
     assert_eq!(index.source(), PtsIndexSource::Mp4SampleTables);
     assert_eq!(index.pts_us(), reference);
     assert_eq!(index.keyframe_indices(), keys);
@@ -416,21 +410,16 @@ fn engine_builds_packet_index_in_background_and_persists_cache() -> TestResult {
         .with_pts_index_cache_dir(cache.clone());
     let frame = engine.decode_frame_at(&asset, 100_000)?;
     frame.validate_layout()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     // The .ptsidx rename precedes delivery to the decoder. Only an adopted index
     // maps a time between frames back to the cached frame's exact PTS.
+    assert!(
+        engine.wait_for_background_indexes(std::time::Duration::from_secs(5)),
+        "background packet index timed out"
+    );
     let hits = engine.cache_stats().hits;
-    loop {
-        let probe = engine.decode_frame_at(&asset, frame.meta.pts_us + 1)?;
-        if engine.cache_stats().hits > hits {
-            assert_eq!(probe.meta.pts_us, frame.meta.pts_us);
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err("engine did not adopt the background packet index".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let probe = engine.decode_frame_at(&asset, frame.meta.pts_us + 1)?;
+    assert!(engine.cache_stats().hits > hits);
+    assert_eq!(probe.meta.pts_us, frame.meta.pts_us);
     let cached = FramePtsIndex::open(&mkv, Some(0), Some(&cache))?;
     assert_eq!(cached.source(), PtsIndexSource::CachedPacketHeaders);
     let pts = cached.pts_us();

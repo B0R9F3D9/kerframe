@@ -470,13 +470,9 @@ fn hub_evicts_lru_sessions_and_keeps_live_ones_usable() -> Result<(), Box<dyn st
             0,
         )?);
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while sessions
-        .iter()
-        .all(kerframe_media::AudioStreamSession::is_active)
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    let first_seen = sessions[0].ready_version();
+    if sessions[0].is_active() {
+        sessions[0].wait_ready(first_seen, std::time::Duration::from_secs(3));
     }
     assert!(sessions.iter().any(|session| !session.is_active()));
     let live = sessions
@@ -486,16 +482,19 @@ fn hub_evicts_lru_sessions_and_keeps_live_ones_usable() -> Result<(), Box<dyn st
     let serial = sessions[live]
         .try_request(400_000)
         .ok_or("live session rejected request")?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
+        let seen = sessions[live].ready_version();
         if let Some(ready) = sessions[live].try_ready() {
             assert_eq!(ready.serial, serial);
             let window = ready.window?;
             assert_eq!((window.start_us, window.end_us), (0, 3_400_000));
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "worker timed out");
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        assert_ne!(
+            sessions[live].wait_ready(seen, std::time::Duration::from_secs(3)),
+            seen,
+            "worker timed out"
+        );
     }
     Ok(())
 }
@@ -506,7 +505,7 @@ fn sessions_prefetch_conformed_and_raw_pcm_on_the_worker() -> Result<(), Box<dyn
     use kerframe_core::TrackId;
     use kerframe_media::AudioStreamHub;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let fixture = Fixture::new()?;
     let asset = Arc::new(fixture.media(24, 1_000_000)?);
@@ -519,16 +518,15 @@ fn sessions_prefetch_conformed_and_raw_pcm_on_the_worker() -> Result<(), Box<dyn
         let hub = AudioStreamHub::new(cache, Some(fixture.0.clone()))?;
         let mut session = hub.session(Arc::clone(&asset), TrackId::from("playback"), 0)?;
         let serial = session.try_request(400_000).ok_or("rejected PCM request")?;
-        let deadline = Instant::now() + Duration::from_secs(3);
         let prepared = loop {
+            let seen = session.ready_version();
             if let Some(result) = session.try_ready() {
                 assert_eq!(result.serial, serial);
                 break result.window?;
             }
-            if Instant::now() >= deadline {
+            if session.wait_ready(seen, Duration::from_secs(3)) == seen {
                 return Err("PCM worker exceeded deadline".into());
             }
-            std::thread::sleep(Duration::from_millis(1));
         };
         assert_eq!((prepared.start_us, prepared.end_us), (0, 3_400_000));
         assert_eq!(prepared.conformed, conformed);
