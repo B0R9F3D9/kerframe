@@ -268,7 +268,7 @@ pub fn modal_backdrop(tokens: &ThemeTokens) -> container::Style {
 pub fn tooltip_box(tokens: &ThemeTokens) -> container::Style {
     container_style(
         tokens,
-        tokens.ui.bg_surface.to_iced(),
+        tokens.ui.context_menu_bg.to_iced(),
         tokens.ui.border_strong.to_iced(),
         tokens.metrics.radius_sm,
         tokens.ui.text_primary.to_iced(),

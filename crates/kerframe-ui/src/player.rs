@@ -45,7 +45,7 @@ pub struct PlayerPipeline {
     active_session: Option<u64>,
     bind_group_count: u64,
     sampled_size: (u32, u32),
-    last_bounds: Option<(u32, u32, Option<(u32, u32)>, u32)>,
+    last_bounds: Option<(u32, u32, Option<(u32, u32, bool)>, u32)>,
     last_background: Option<Color>,
     linear_background: [f32; 4],
     srgb_target: bool,
@@ -291,7 +291,7 @@ pub enum PlayerFrameState {
 /// over the neutral viewport background.
 #[derive(Debug, Clone)]
 pub struct PlayerPrimitive {
-    native_size: Option<(u32, u32)>,
+    canvas_size: Option<(u32, u32, bool)>,
     state: PlayerFrameState,
     session: u64,
     background: Color,
@@ -307,7 +307,7 @@ impl PlayerPrimitive {
         Self {
             state,
             session: 0,
-            native_size: None,
+            canvas_size: None,
             background,
         }
     }
@@ -317,7 +317,7 @@ impl PlayerPrimitive {
         Self {
             state,
             session: 0,
-            native_size: None,
+            canvas_size: None,
             background,
         }
     }
@@ -372,12 +372,13 @@ impl Primitive for PlayerPrimitive {
         let bounds_key = (
             bounds.width.to_bits(),
             bounds.height.to_bits(),
-            self.native_size,
+            self.canvas_size,
             dpi.to_bits(),
         );
         let vertices_for = |width, height| {
-            let mut vertices = fit_vertices(width, height, bounds, pipeline.linear_background);
-            if let Some((w, h)) = self.native_size {
+            let (w, h, native) = self.canvas_size.unwrap_or((width, height, false));
+            let mut vertices = fit_vertices(w, h, bounds, pipeline.linear_background);
+            if native {
                 for v in &mut vertices {
                     v.position[0] =
                         v.position[0].signum() * w as f32 / (bounds.width * dpi).max(1.);
@@ -488,7 +489,7 @@ struct LivePlayerSource {
 /// `App::view`, and requests redraws only while playing or waiting for a paused frame.
 #[derive(Clone)]
 pub struct PlayerProgram {
-    native_size: Option<(u32, u32)>,
+    canvas_size: Option<(u32, u32, bool)>,
     frame: Option<Arc<PreviewFrame>>,
     live: Option<Arc<LivePlayerSource>>,
     background: Color,
@@ -506,8 +507,8 @@ impl std::fmt::Debug for PlayerProgram {
 }
 
 impl PlayerProgram {
-    pub(crate) fn with_native_size(mut self, size: Option<(u32, u32)>) -> Self {
-        self.native_size = size;
+    pub(crate) fn with_canvas(mut self, (width, height): (u32, u32), native: bool) -> Self {
+        self.canvas_size = Some((width, height, native));
         self
     }
 
@@ -516,7 +517,7 @@ impl PlayerProgram {
         Self {
             frame,
             live: None,
-            native_size: None,
+            canvas_size: None,
             background,
         }
     }
@@ -547,7 +548,7 @@ impl PlayerProgram {
     ) -> Self {
         Self {
             frame: None,
-            native_size: None,
+            canvas_size: None,
             live: Some(Arc::new(LivePlayerSource {
                 state,
                 playhead,
@@ -613,7 +614,7 @@ impl<Message> shader::Program<Message> for PlayerProgram {
                 PlayerPrimitive::from_state(state, self.background)
             }
         };
-        primitive.native_size = self.native_size;
+        primitive.canvas_size = self.canvas_size;
         primitive
     }
 }
@@ -1107,6 +1108,17 @@ mod tests {
         })
     }
 
+    #[test]
+    fn square_source_in_widescreen_viewport() {
+        let (w, h) = crate::preview_control::fit_viewport((1280, 720), (540, 540));
+        assert_eq!((w, h), (720, 720));
+        let bounds = iced::Rectangle::with_size(iced::Size::new(1280., 720.));
+        let v = fit_vertices(w, h, &bounds, Color::BLACK.into_linear());
+        assert_eq!(
+            v[0].position[0].abs() * 1280.,
+            v[0].position[1].abs() * 720.
+        );
+    }
     #[test]
     fn player_layout_preserves_aspect_ratio_and_updates_frame()
     -> Result<(), Box<dyn std::error::Error>> {

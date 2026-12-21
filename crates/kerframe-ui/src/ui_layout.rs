@@ -124,6 +124,7 @@ pub struct UiLayout {
     pub timeline_collapsed: bool,
     pub active_left_tab: LeftTab,
     pub active_inspector_tab: InspectorTab,
+    pub grid_columns: u8,
     pub explorer_favorites: Vec<PathBuf>,
 }
 
@@ -156,6 +157,7 @@ impl Default for UiLayout {
             timeline_collapsed: false,
             active_left_tab: LeftTab::Explorer,
             active_inspector_tab: InspectorTab::Video,
+            grid_columns: 2,
             explorer_favorites: Vec::new(),
         }
     }
@@ -389,6 +391,7 @@ mod tests {
 
     fn sample_layout(dir: &Path) -> UiLayout {
         UiLayout {
+            grid_columns: 4,
             schema_version: UI_LAYOUT_SCHEMA_VERSION,
             left_width_px: 412.5,
             inspector_width_px: 356.0,
@@ -712,6 +715,12 @@ mod tests {
         );
     }
 
+    #[test]
+    fn old_layout_defaults_to_two_columns() -> Result<(), serde_json::Error> {
+        let layout: UiLayout = serde_json::from_str("{}")?;
+        assert_eq!(layout.grid_columns, 2);
+        Ok(())
+    }
     #[test]
     fn layout_is_send_sync() {
         fn assert_send_sync<T: Send + Sync + 'static>() {}

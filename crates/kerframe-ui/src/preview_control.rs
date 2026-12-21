@@ -141,20 +141,16 @@ impl ControllerInner {
 
     fn base_request(state: &ControlState, playhead_us: TimeUs) -> PreviewRequest {
         let project = state.snapshot.project();
+        let (viewport_width, viewport_height) = fit_viewport(
+            (state.viewport_width, state.viewport_height),
+            (project.canvas.width, project.canvas.height),
+        );
         PreviewRequest {
             snapshot: Arc::clone(&state.snapshot),
             playhead_us,
             preview_scale: state.preview_scale,
-            viewport_width: if state.viewport_width > 0 {
-                state.viewport_width
-            } else {
-                project.canvas.width
-            },
-            viewport_height: if state.viewport_height > 0 {
-                state.viewport_height
-            } else {
-                project.canvas.height
-            },
+            viewport_width,
+            viewport_height,
             preview_override: None,
             interactive_scrub: state.interactive_scrub,
         }
@@ -257,6 +253,17 @@ impl ControllerInner {
 pub struct PreviewController {
     inner: Arc<ControllerInner>,
     timer: Mutex<Option<JoinHandle<()>>>,
+}
+
+pub(crate) fn fit_viewport((w, h): (u32, u32), (cw, ch): (u32, u32)) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (cw, ch);
+    }
+    let scale = (w as f64 / cw.max(1) as f64).min(h as f64 / ch.max(1) as f64);
+    (
+        (cw as f64 * scale).round().max(1.) as u32,
+        (ch as f64 * scale).round().max(1.) as u32,
+    )
 }
 
 impl PreviewController {

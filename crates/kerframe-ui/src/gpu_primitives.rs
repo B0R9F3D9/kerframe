@@ -22,8 +22,8 @@ fn next_primitive_id() -> u64 {
 struct SlotBuffers {
     buffers: Vec<wgpu::Buffer>,
     capacities: Vec<usize>,
-    current: BTreeMap<u64, (usize, u32)>,
-    previous: BTreeMap<u64, (usize, u32)>,
+    current: BTreeMap<u64, (usize, u32, u64)>,
+    previous: BTreeMap<u64, (usize, u32, u64)>,
     used_slots: BTreeSet<usize>,
 }
 
@@ -38,27 +38,37 @@ impl SlotBuffers {
         }
     }
 
-    fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u64, data: &[T]) {
-        if self.current.contains_key(&id) {
-            return;
-        }
+    fn write<T: Pod>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u64,
+        revision: u64,
+        data: &[T],
+    ) {
         let visible_len = data.len().min(u32::MAX as usize);
-        let count = u32::try_from(visible_len).unwrap_or(u32::MAX);
-        if let Some(&(slot, prior_count)) = self.previous.get(&id)
-            && prior_count == count
-            && !self.used_slots.contains(&slot)
-            && self
-                .capacities
-                .get(slot)
-                .is_some_and(|cap| *cap >= visible_len)
+        let count = visible_len as u32;
+        if let Some(&(_, existing_count, existing_revision)) = self.current.get(&id)
+            && existing_count == count
+            && existing_revision == revision
         {
-            self.used_slots.insert(slot);
-            self.current.insert(id, (slot, count));
             return;
         }
-        let preferred = self.previous.get(&id).map(|(slot, _)| *slot);
-        let slot = preferred
-            .filter(|slot| !self.used_slots.contains(slot))
+        let previous = self.previous.get(&id).copied();
+        let reusable_previous = previous.filter(|(slot, _, _)| !self.used_slots.contains(slot));
+        let skip_write = reusable_previous.is_some_and(|(slot, old_count, old_revision)| {
+            old_count == count
+                && old_revision == revision
+                && self
+                    .capacities
+                    .get(slot)
+                    .is_some_and(|capacity| *capacity >= visible_len)
+        });
+        let slot = self
+            .current
+            .get(&id)
+            .map(|value| value.0)
+            .or_else(|| reusable_previous.map(|value| value.0))
             .or_else(|| (0..self.buffers.len()).find(|slot| !self.used_slots.contains(slot)))
             .unwrap_or(self.buffers.len());
         self.used_slots.insert(slot);
@@ -72,18 +82,18 @@ impl SlotBuffers {
             self.buffers[slot] = create_vertex_buffer::<T>(device, capacity);
             self.capacities[slot] = capacity;
         }
-        if visible_len > 0 {
+        if visible_len > 0 && !skip_write {
             queue.write_buffer(
                 &self.buffers[slot],
                 0,
                 bytemuck::cast_slice(&data[..visible_len]),
             );
         }
-        self.current.insert(id, (slot, count));
+        self.current.insert(id, (slot, count, revision));
     }
 
     fn allocation(&self, id: u64) -> Option<(&wgpu::Buffer, u32)> {
-        let (slot, count) = *self.current.get(&id)?;
+        let (slot, count, _) = *self.current.get(&id)?;
         self.buffers
             .get(slot)
             .map(|buffer| (buffer, count))
@@ -100,7 +110,13 @@ fn create_vertex_buffer<T>(device: &wgpu::Device, capacity: usize) -> wgpu::Buff
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("kerframe-instanced-vertices"),
         size: (capacity * size_of::<T>()).max(1) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::COPY_DST
+            | if cfg!(test) {
+                wgpu::BufferUsages::COPY_SRC
+            } else {
+                wgpu::BufferUsages::empty()
+            },
         mapped_at_creation: false,
     })
 }
@@ -260,7 +276,7 @@ impl Primitive for PeaksPrimitive {
     ) {
         pipeline
             .slots
-            .write(device, queue, self.id, &self.bars[..self.count as usize]);
+            .write(device, queue, self.id, 0, &self.bars[..self.count as usize]);
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -989,6 +1005,7 @@ impl Primitive for FilmstripPrimitive {
             &self.tiles,
             self.count,
             self.id,
+            0,
             pipeline,
             device,
             queue,
@@ -1009,6 +1026,7 @@ pub struct BrowserFilmstripPrimitive {
     atlas: Option<FilmstripAtlas>,
     count: u32,
     id: u64,
+    revision: u64,
 }
 
 impl Clone for BrowserFilmstripPrimitive {
@@ -1018,11 +1036,26 @@ impl Clone for BrowserFilmstripPrimitive {
             atlas: self.atlas.clone(),
             count: self.count,
             id: self.id,
+            revision: self.revision,
         }
     }
 }
 
 impl BrowserFilmstripPrimitive {
+    pub(crate) fn replace_contents(&mut self, mut next: Self) {
+        next.id = self.id;
+        next.revision = self.revision.wrapping_add(1);
+        *self = next;
+    }
+    #[cfg(test)]
+    pub(crate) fn slot_id(&self) -> u64 {
+        self.id
+    }
+    #[cfg(test)]
+    pub(crate) fn revision_for_test(&self) -> u64 {
+        self.revision
+    }
+
     #[must_use]
     pub fn new(tiles: Vec<FilmstripInstance>, atlas: Option<FilmstripAtlas>) -> Self {
         let count = u32::try_from(tiles.len()).unwrap_or(u32::MAX);
@@ -1031,6 +1064,7 @@ impl BrowserFilmstripPrimitive {
             atlas,
             count,
             id: next_primitive_id(),
+            revision: 0,
         }
     }
 
@@ -1056,6 +1090,7 @@ impl Primitive for BrowserFilmstripPrimitive {
             &self.tiles,
             self.count,
             self.id,
+            self.revision,
             pipeline,
             device,
             queue,
@@ -1074,6 +1109,7 @@ fn prepare_filmstrip<const ATLAS: u8>(
     tiles: &Arc<[FilmstripInstance]>,
     count: u32,
     id: u64,
+    revision: u64,
     pipeline: &mut FilmstripPipeline<ATLAS>,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1121,7 +1157,7 @@ fn prepare_filmstrip<const ATLAS: u8>(
     }
     pipeline
         .slots
-        .write(device, queue, id, &tiles[..count as usize]);
+        .write(device, queue, id, revision, &tiles[..count as usize]);
 }
 
 fn draw_filmstrip<const ATLAS: u8>(
@@ -1772,6 +1808,81 @@ mod tests {
         });
         assert!(next.generation > floor);
         assert_eq!(next.slot, 0);
+    }
+
+    #[test]
+    fn browser_slot_rewrites_instances_and_clears_count() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use super::{BrowserFilmstripPrimitive, FilmstripInstance, SlotBuffers};
+        let Ok(gpu) = kerframe_render::GpuContext::new() else {
+            return Ok(());
+        };
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let tile = |v| FilmstripInstance {
+            rect: [v; 4],
+            uv: [v; 4],
+        };
+        let mut slots = SlotBuffers::new();
+        let mut primitive = BrowserFilmstripPrimitive::new(vec![], None);
+        let id = primitive.slot_id();
+        for (index, data) in [
+            vec![tile(1.), tile(2.)],
+            vec![tile(3.)],
+            vec![tile(4.)],
+            vec![tile(5.); 4],
+            vec![],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 2 {
+                slots.trim();
+            }
+            primitive.replace_contents(BrowserFilmstripPrimitive::new(data, None));
+            assert_eq!(id, primitive.slot_id());
+            slots.write(
+                device,
+                queue,
+                id,
+                primitive.revision_for_test(),
+                primitive.tiles(),
+            );
+            let count = primitive.tiles().len();
+            assert_eq!(
+                slots.current[&id],
+                (0, count as u32, primitive.revision_for_test())
+            );
+            if count == 0 {
+                assert!(slots.allocation(id).is_none());
+                continue;
+            }
+            let (source, _) = slots.allocation(id).ok_or("missing slot")?;
+            let expected: &[u8] = bytemuck::cast_slice(primitive.tiles());
+            let size = expected.len() as u64;
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(source, 0, &buffer, 0, size);
+            let submission = queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let timeout = std::time::Duration::from_secs(10);
+            device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(timeout),
+            })?;
+            rx.recv_timeout(timeout)??;
+            assert_eq!(&*buffer.slice(..).get_mapped_range(), expected);
+            buffer.unmap();
+        }
+        Ok(())
     }
 
     #[test]

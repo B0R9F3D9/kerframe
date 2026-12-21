@@ -442,6 +442,21 @@ impl TimelineMediaService {
     }
 
     #[must_use]
+    pub(crate) fn cached_waveform(
+        &self,
+        id: &AssetId,
+        target_blocks: usize,
+    ) -> Option<Arc<PeaksLevel>> {
+        let state = self.inner.state.try_lock().ok()?;
+        let target = target_blocks.max(1);
+        state
+            .states
+            .get(id)?
+            .peaks
+            .values()
+            .min_by_key(|level| level.blocks.len().abs_diff(target))
+            .cloned()
+    }
     pub fn pending_counts(&self) -> (usize, usize) {
         let state = self
             .inner
