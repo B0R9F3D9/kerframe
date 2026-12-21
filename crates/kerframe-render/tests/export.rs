@@ -10,7 +10,7 @@ mod mp4;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
 use common::{
@@ -1104,7 +1104,8 @@ fn cancel_during_prefetched_export_keeps_existing_destination_intact() {
 }
 
 struct SlowAudio {
-    polls_remaining: Option<u32>,
+    polls_remaining: u32,
+    polls: Arc<AtomicUsize>,
 }
 
 impl AudioSampleSource for SlowAudio {
@@ -1117,16 +1118,12 @@ impl AudioSampleSource for SlowAudio {
     }
 
     fn is_ready(&mut self) -> Result<bool, RenderError> {
-        match self.polls_remaining {
-            None => Ok(true),
-            Some(0) => {
-                self.polls_remaining = Some(0);
-                Ok(true)
-            }
-            Some(remaining) => {
-                self.polls_remaining = Some(remaining - 1);
-                Ok(false)
-            }
+        self.polls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if self.polls_remaining == 0 {
+            Ok(true)
+        } else {
+            self.polls_remaining -= 1;
+            Ok(false)
         }
     }
 
@@ -1214,8 +1211,10 @@ fn slow_audio_pass_spools_video_reports_audio_mix_and_muxes_audio() {
             ..ExportConfig::default()
         };
         let mut provider = export_provider(160, 90);
+        let polls = Arc::new(AtomicUsize::new(0));
         let source = SlowAudio {
-            polls_remaining: Some(30),
+            polls_remaining: 30,
+            polls: Arc::clone(&polls),
         };
         let mut statuses: Vec<ExportStatus> = Vec::new();
         let report = export_video(
@@ -1239,7 +1238,10 @@ fn slow_audio_pass_spools_video_reports_audio_mix_and_muxes_audio() {
             assert!(statuses.iter().any(|status| status.audio_pass == Some(1)));
             assert!(statuses.iter().any(|status| status.audio_pass == Some(2)));
         }
-        assert!(report.timings.audio_total >= Duration::from_millis(80));
+        assert!(
+            polls.load(std::sync::atomic::Ordering::Acquire) >= 31,
+            "slow audio source must be polled until it reports ready"
+        );
         let probe = kerframe_media::probe_file(&path).expect("probe slow audio output");
         assert_eq!(probe.kind, AssetKind::Video);
         assert_eq!(probe.metadata.audio_streams.len(), 1);
