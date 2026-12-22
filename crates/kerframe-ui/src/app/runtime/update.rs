@@ -1119,7 +1119,6 @@ impl App {
             Message::CloseRequested => self.request_destructive(DestructiveIntent::CloseWindow),
             Message::WindowResized(size) => {
                 self.viewport_size = size;
-                self.clamp_layout_to_viewport();
                 Task::none()
             }
             Message::TogglePanel(kind) => {

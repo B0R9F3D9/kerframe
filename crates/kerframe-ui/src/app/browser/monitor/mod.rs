@@ -305,7 +305,7 @@ impl canvas::Program<Message> for Wave<'_> {
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let scale = self.tokens.ui_scale;
+        let scale = self.tokens.ui_scale.min(bounds.height / 96.);
         let color = self.tokens.ui.accent.to_iced();
         let icon = canvas::Path::new(|builder| {
             let x = bounds.width / 2.0;
@@ -338,7 +338,7 @@ impl canvas::Program<Message> for Wave<'_> {
                     .with_color(color),
             );
         }
-        let target_blocks = (280.0 * scale).round().max(1.0) as usize;
+        let target_blocks = bounds.width.round().max(1.0) as usize;
         if let Some(level) = self.source.peaks.load_full().or_else(|| {
             self.timeline_media
                 .cached_waveform(&self.source.asset.id, target_blocks)

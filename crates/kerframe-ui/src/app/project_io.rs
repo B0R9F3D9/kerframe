@@ -574,13 +574,6 @@ impl App {
 
     // ----- Layout helpers -----
 
-    pub(super) fn clamp_layout_to_viewport(&mut self) {
-        let scale = self.tokens.ui_scale.max(0.01);
-        let width = self.viewport_size.width / scale;
-        let height = self.viewport_size.height / scale;
-        self.layout.clamp_for_viewport(width, height);
-    }
-
     pub(super) fn commit_splitter(&mut self, kind: SplitterKind, size: f32) {
         if !size.is_finite() {
             return;
@@ -588,24 +581,21 @@ impl App {
         let scale = self.tokens.ui_scale.max(0.01);
         let width = self.viewport_size.width / scale;
         let height = self.viewport_size.height / scale;
-        // Clamp the existing layout first so the proposed size is clamped against the exact
-        // same other-panel dimensions used to bound the splitter drag guide.
-        self.layout.clamp_for_viewport(width, height);
-        match kind {
-            SplitterKind::LeftWidth => self.layout.left_width_px = size,
-            SplitterKind::InspectorWidth => self.layout.inspector_width_px = size,
-            SplitterKind::TimelineHeight => self.layout.timeline_height_px = size,
-        }
-        self.layout.clamp_for_viewport(width, height);
+        // A temporary viewport constraint must not overwrite the other saved sizes.
+        let field: fn(&mut UiLayout) -> &mut f32 = match kind {
+            SplitterKind::LeftWidth => |layout| &mut layout.left_width_px,
+            SplitterKind::InspectorWidth => |layout| &mut layout.inspector_width_px,
+            SplitterKind::TimelineHeight => |layout| &mut layout.timeline_height_px,
+        };
+        let mut layout = self.layout.clone().clamped_for_viewport(width, height);
+        *field(&mut layout) = size;
+        layout.clamp_for_viewport(width, height);
+        *field(&mut self.layout) = *field(&mut layout);
         self.schedule_layout_save();
     }
 
     pub(super) fn reset_layout(&mut self) {
         self.layout = UiLayout::default();
-        let scale = self.tokens.ui_scale.max(0.01);
-        let width = self.viewport_size.width / scale;
-        let height = self.viewport_size.height / scale;
-        self.layout.clamp_for_viewport(width, height);
         self.schedule_layout_save();
     }
 }

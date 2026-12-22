@@ -93,7 +93,7 @@ pub fn run_explorer_large_directory() -> Result<ExplorerLargeDirectoryReport, St
     assert_eq!(app.browser.explorer_indices().len(), BENCH_ENTRIES);
     app.browser.benchmark_seed_visible_covers();
 
-    let mut element = app.explorer();
+    let mut element = app.explorer(320.);
     let mut tree = Tree::new(&element);
     let limits = Limits::new(iced::Size::ZERO, iced::Size::new(320., 720.));
     let started = Instant::now();

@@ -273,15 +273,15 @@ impl App {
         let meters_widget = canvas(meters).width(Fill).height(Fill);
         let playing = self.transport.is_playing();
         let transport_group = row![
-            self.toolbar_button("|‹", Message::Seek(0)),
-            self.toolbar_button("-1f", Message::StepFrame(-1)),
-            self.toolbar_toggle(
+            self.compact_button("|‹", false, Message::Seek(0)),
+            self.compact_button("-1f", false, Message::StepFrame(-1)),
+            self.compact_button(
                 if playing { "Pause" } else { "Play" },
                 playing,
                 Message::TogglePlayback,
             ),
-            self.toolbar_button("+1f", Message::StepFrame(1)),
-            self.toolbar_toggle("Loop", self.transport.loop_enabled(), Message::ToggleLoop),
+            self.compact_button("+1f", false, Message::StepFrame(1)),
+            self.compact_button("Loop", self.transport.loop_enabled(), Message::ToggleLoop),
         ]
         .spacing(2. * scale)
         .align_y(Alignment::Center);
@@ -291,9 +291,9 @@ impl App {
             canvas(timecode)
                 .width(Length::Fixed(109.0 * scale))
                 .height(Length::Fixed(style::CONTROL_HEIGHT * scale)),
-            self.toolbar_button("Still", Message::Action(Action::ExportStill)),
+            self.compact_button("Still", false, Message::Action(Action::ExportStill)),
         ]
-        .spacing(8. * scale)
+        .spacing(5. * scale)
         .align_y(Alignment::Center);
         let transport_panel = container(transport_row)
             .center_x(Fill)
@@ -742,24 +742,6 @@ impl App {
         .padding(0)
         .on_press_maybe(enabled.then_some(msg))
         .style(|_, st| button_ghost(&self.tokens, st))
-        .into()
-    }
-    pub(crate) fn toolbar_button<'a>(
-        &'a self,
-        label: &'a str,
-        msg: Message,
-    ) -> Element<'a, Message> {
-        let s = self.tokens.ui_scale;
-        button(style::button_label(
-            label,
-            style::FONT_CONTROL * s,
-            None,
-            false,
-        ))
-        .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-        .padding([0., 7. * s])
-        .on_press(msg)
-        .style(|_, status| button_ghost(&self.tokens, status))
         .into()
     }
     pub(crate) fn top_menu_button(&self, menu: TopMenu) -> Element<'_, Message> {

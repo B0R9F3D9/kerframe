@@ -36,11 +36,11 @@ fn options_keep_scroll_and_widget_state() -> Result<(), Box<dyn std::error::Erro
     let snapshot = directory::scan_arc(dir.path(), &app.browser.generation, 0)?;
     app.browser
         .apply_snapshot(dir.path().to_owned(), snapshot, false);
-    let mut tree = Tree::new(app.explorer());
+    let mut tree = Tree::new(app.explorer(320.));
     find(&mut tree).ok_or("list")?.scroll = 220.;
     for open in [true, false] {
         app.browser.options = open;
-        tree.diff(app.explorer());
+        tree.diff(app.explorer(320.));
         assert_eq!(find(&mut tree).ok_or("list")?.scroll, 220.);
     }
     Ok(())

@@ -136,6 +136,35 @@ impl App {
         .into()
     }
 
+    pub(super) fn context_menu_panel<'a>(
+        &'a self,
+        choices: iced::widget::Column<'a, Message>,
+        preferred_width: f32,
+        item_count: usize,
+        rule_count: usize,
+        size: iced::Size,
+        pos: Point,
+    ) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let margin = 6. * s;
+        let padding = 4. * s;
+        let width = preferred_width.min((size.width - 2. * margin).max(0.));
+        let rule_height = 8. * s + self.tokens.metrics.border_width;
+        let height = item_count as f32 * style::CONTROL_HEIGHT * s
+            + rule_count as f32 * rule_height
+            + 2. * padding;
+        let panel = container(iced::widget::scrollable(choices).spacing(0.))
+            .max_height((size.height - 2. * margin).max(0.))
+            .width(width)
+            .padding(padding)
+            .clip(true)
+            .style(|_| self.menu_style());
+        pin(opaque(panel))
+            .x(pos.x.min(size.width - width - margin).max(margin))
+            .y(pos.y.min(size.height - height - margin).max(margin))
+            .into()
+    }
+
     pub(crate) fn overlay<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
         if self.menu.is_none() && self.gap_menu.is_none() && self.export.is_none() {
             // Keep the same root widget so opening or closing a menu never resets
@@ -186,7 +215,7 @@ impl App {
             let mut items = Vec::new();
             let mut widths = MenuWidth::new(s);
             let mut pos = Point::new(size.width * 0.4, size.height * 0.4);
-            let mut extra_height = 0.0;
+            let mut rule_count = 0;
             if let Some((point, clip, track, time)) = &self.menu {
                 pos = *point;
                 let prop = |p| Message::Property(Box::new(p));
@@ -366,30 +395,13 @@ impl App {
                     )
                 {
                     choices = choices.push(self.menu_rule());
-                    extra_height += 9. * s;
+                    rule_count += 1;
                 }
                 let hint = Self::menu_hint(label, None);
                 widths.add(label, Some(&hint), false);
                 choices = choices.push(self.menu_entry(label, msg));
             }
-            let panel_width = widths.width().min((size.width - 12. * s).max(0.));
-            let panel_height =
-                extra_height + item_count as f32 * style::CONTROL_HEIGHT * s + 8. * s;
-            let panel = container(choices)
-                .width(panel_width)
-                .padding(4. * s)
-                .clip(true)
-                .style(|_| self.menu_style());
-            pin(opaque(panel))
-                .x(pos
-                    .x
-                    .min((size.width - panel_width - 6. * s).max(0.))
-                    .max(6. * s))
-                .y(pos
-                    .y
-                    .min((size.height - panel_height - 6. * s).max(0.))
-                    .max(6. * s))
-                .into()
+            self.context_menu_panel(choices, widths.width(), item_count, rule_count, size, pos)
         });
         stack![base, backdrop, layer]
             .width(Fill)

@@ -28,6 +28,7 @@ const TOOLS_HEIGHT: f32 = 24.;
 const PANEL_INSET_X: f32 = 8.;
 const PANEL_INSET_Y: f32 = 6.;
 const ROW_GAP: f32 = 2.;
+const EXPLORER_INLINE_WIDTH: f32 = 260.;
 
 impl App {
     pub(crate) fn source_controls<'a>(&'a self, src: &'a Source) -> Element<'a, Message> {
@@ -170,7 +171,12 @@ impl App {
         .align_y(Alignment::Center)
         .into()
     }
-    pub(crate) fn list_tools<'a>(&'a self, query: &'a str, media: bool) -> Element<'a, Message> {
+    pub(crate) fn list_tools<'a>(
+        &'a self,
+        query: &'a str,
+        explorer_width: Option<f32>,
+    ) -> Element<'a, Message> {
+        let media = explorer_width.is_none();
         let s = self.tokens.ui_scale;
         let ui = &self.tokens.ui;
         let view = if media {
@@ -218,7 +224,7 @@ impl App {
                 .align_right(Fill),
             );
         }
-        let mut tools = row![search].spacing(2. * s).align_y(Alignment::Center);
+        let mut tools = row![].spacing(2. * s).align_y(Alignment::Center);
         if !media {
             tools = tools.push(
                 iced::widget::pick_list(
@@ -286,8 +292,56 @@ impl App {
         } else if view == ViewMode::Grid {
             tools = tools.push(self.density());
         }
-        tools.height(TOOLS_HEIGHT * s).into()
+        let tools = tools.height(TOOLS_HEIGHT * s);
+        if explorer_width.is_some_and(|width| width < EXPLORER_INLINE_WIDTH) {
+            column![
+                search.height(TOOLS_HEIGHT * s),
+                container(tools).align_right(Fill)
+            ]
+            .spacing(ROW_GAP * s)
+            .into()
+        } else {
+            row![search, tools]
+                .align_y(Alignment::Center)
+                .spacing(ROW_GAP * s)
+                .into()
+        }
     }
+    pub(in crate::app) fn table_heading(
+        &self,
+        label: &'static str,
+        portion: u16,
+        reverse: Option<bool>,
+        event: Event,
+    ) -> Element<'_, Message> {
+        let s = self.tokens.ui_scale;
+        let color = if reverse.is_some() {
+            self.tokens.ui.text_primary
+        } else {
+            self.tokens.ui.text_muted
+        }
+        .to_iced();
+        let size = 10. * s;
+        let mut content =
+            row![container(ElidedText::new(label, size, fonts::GEIST, color)).width(Fill)]
+                .align_y(Alignment::Center);
+        if let Some(descending) = reverse {
+            content = content.push(
+                text(if descending { "▼" } else { "▲" })
+                    .size(size)
+                    .color(color),
+            );
+        }
+        self.icon_tooltip(
+            button(content)
+                .padding(2. * s)
+                .width(Length::FillPortion(portion))
+                .style(|_, status| button_ghost(&self.tokens, status))
+                .on_press(Message::Browser(event)),
+            label,
+        )
+    }
+
     pub(crate) fn list_rule(&self) -> Element<'_, Message> {
         container(space::horizontal())
             .height(self.tokens.metrics.border_width)
@@ -298,7 +352,7 @@ impl App {
             })
             .into()
     }
-    pub(crate) fn explorer(&self) -> Element<'_, Message> {
+    pub(crate) fn explorer(&self, width: f32) -> Element<'_, Message> {
         let b = &self.browser;
         let dir = b.dir_ref();
         let query = b.explorer_query_ref();
@@ -330,7 +384,8 @@ impl App {
         };
         let mut crumbs =
             row![btn("…", "Computer & Drives", Event::Browse(PathBuf::new()))].spacing(4. * s);
-        let parts = dir.ancestors().take(2).collect::<Vec<_>>();
+        let depth = if width < EXPLORER_INLINE_WIDTH { 1 } else { 2 };
+        let parts = dir.ancestors().take(depth).collect::<Vec<_>>();
         for path in parts.into_iter().rev() {
             let name = path.file_name().map_or_else(
                 || {
@@ -342,23 +397,28 @@ impl App {
                 },
                 |n| n.to_string_lossy().into_owned(),
             );
-            let label = if name.chars().count() > 13 {
-                format!("{}…", name.chars().take(12).collect::<String>())
-            } else {
-                name
-            };
-            let color = if path == dir {
+            let current = path == dir;
+            let color = if current {
                 self.tokens.ui.text_primary
             } else {
                 self.tokens.ui.text_secondary
             };
+            let label = ElidedText::new(name, style::FONT_HUD * s, fonts::GEIST, color.to_iced());
+            let mut crumb = container(label);
+            if !current {
+                // Leave room for the current directory and navigation controls.
+                crumb = crumb.max_width((width - 224.).clamp(0., 85.) * s);
+            }
             crumbs = crumbs
                 .push(text("›").color(self.tokens.ui.text_muted.to_iced()))
                 .push(
-                    button(text(label).size(style::FONT_HUD * s).color(color.to_iced()))
-                        .padding([0., 3. * s])
-                        .on_press(Message::Browser(Event::Browse(path.into())))
-                        .style(|_, status| button_ghost(&self.tokens, status)),
+                    self.icon_tooltip(
+                        button(crumb)
+                            .padding([0., 3. * s])
+                            .on_press(Message::Browser(Event::Browse(path.into())))
+                            .style(|_, status| button_ghost(&self.tokens, status)),
+                        path.display().to_string(),
+                    ),
                 );
         }
         let path = container(crumbs.align_y(Alignment::Center))
@@ -389,7 +449,7 @@ impl App {
         .height(TOOLS_HEIGHT * s)
         .spacing(2. * s)
         .align_y(Alignment::Center);
-        let mut body = column![nav, self.list_tools(query, false), self.list_rule()];
+        let mut body = column![nav, self.list_tools(query, Some(width)), self.list_rule()];
         if !favorites.is_empty() && !hide_favorites {
             let mut chips = row![].spacing(2. * s);
             for path in favorites {
@@ -457,22 +517,12 @@ impl App {
             if explorer_mode == ViewMode::Table {
                 let mut header = row![];
                 for (i, label) in ["Name", "Size", "Type", "Modified"].into_iter().enumerate() {
-                    header = header.push(
-                        button(
-                            text(b.sort_label(i, label)).size(10. * s).color(
-                                if sort_index == i {
-                                    self.tokens.ui.text_primary
-                                } else {
-                                    self.tokens.ui.text_muted
-                                }
-                                .to_iced(),
-                            ),
-                        )
-                        .padding(2.)
-                        .width(Length::FillPortion([35, 19, 17, 29][i]))
-                        .style(|_, status| button_ghost(&self.tokens, status))
-                        .on_press(Message::Browser(Event::Sort(i))),
-                    );
+                    header = header.push(self.table_heading(
+                        label,
+                        [35, 19, 17, 29][i],
+                        (sort_index == i).then_some(b.reverse),
+                        Event::Sort(i),
+                    ));
                 }
                 body = body.push(header.padding(iced::Padding::ZERO.right(list::GUTTER_WIDTH)));
             }
@@ -591,7 +641,12 @@ impl App {
         let width = 158. * s;
         let rule = self.tokens.metrics.border_width;
         let height = 8. * h + 4. * s + 2. * rule + 2. * padding;
-        let top = anchor.y + (PANEL_INSET_Y + 2. * (TOOLS_HEIGHT + ROW_GAP)) * s;
+        let rows = if anchor.x < EXPLORER_INLINE_WIDTH * s {
+            3.
+        } else {
+            2.
+        };
+        let top = anchor.y + (PANEL_INSET_Y + rows * (TOOLS_HEIGHT + ROW_GAP)) * s;
         let right = anchor.x - PANEL_INSET_X * s;
         let x = (right.min(size.width) - width).max(0.);
         let y = top.min((size.height - height).max(0.));
@@ -631,26 +686,31 @@ impl App {
             })
             .unwrap_or_else(|| "Audio".into());
         let scale = self.tokens.ui_scale;
+        let content = column![
+            canvas(monitor::Wave::new(src, &self.tokens, &self.timeline_media))
+                .width(280. * scale)
+                .height(Fill),
+            ElidedText::new(
+                name,
+                style::FONT_CONTROL * scale,
+                fonts::GEIST,
+                self.tokens.ui.text_primary.to_iced()
+            ),
+            ElidedText::new(
+                format!("{info} • {:.3} s", src.len as f64 / 1e6),
+                style::FONT_HUD * scale,
+                fonts::GEIST_MONO,
+                self.tokens.ui.text_secondary.to_iced()
+            ),
+        ]
+        .height(Fill)
+        .spacing(6. * scale)
+        .align_x(Alignment::Center);
         Some(
-            container(
-                iced::widget::column![
-                    canvas(monitor::Wave::new(src, &self.tokens, &self.timeline_media))
-                        .width(280.0 * scale)
-                        .height(96.0 * scale),
-                    text(name)
-                        .size(style::FONT_CONTROL * scale)
-                        .color(self.tokens.ui.text_primary.to_iced()),
-                    text(format!("{info} • {:.3} s", src.len as f64 / 1e6))
-                        .size(style::FONT_HUD * scale)
-                        .font(fonts::GEIST_MONO)
-                        .color(self.tokens.ui.text_secondary.to_iced())
-                ]
-                .spacing(6.0 * scale)
-                .align_x(Alignment::Center),
-            )
-            .center(Fill)
-            .style(|_| panel_container(&self.tokens))
-            .into(),
+            container(container(content).max_height(136. * scale))
+                .center(Fill)
+                .style(|_| panel_container(&self.tokens))
+                .into(),
         )
     }
 }

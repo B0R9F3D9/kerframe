@@ -54,7 +54,6 @@ use crate::persist::LatestFileWriter;
 use crate::preview_control::{ActiveInteractiveEdit, PreviewController};
 use crate::settings::Settings;
 use crate::style;
-use crate::style::button_ghost;
 use crate::theme::{
     DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc,
 };

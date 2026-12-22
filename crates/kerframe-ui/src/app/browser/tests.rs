@@ -945,3 +945,35 @@ fn options_menu_uses_window_height_and_keeps_rows_full_size()
     }
     Ok(())
 }
+
+#[test]
+fn explorer_search_gets_its_own_row_at_minimum_width() -> Result<(), Box<dyn std::error::Error>> {
+    use iced::Size;
+    use iced::advanced::{layout, widget::Tree};
+    let renderer = crate::app::tests::test_renderer()?;
+    let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+    for scale in [1., 1.5] {
+        app.tokens.ui_scale = scale;
+        for width in [crate::MIN_LEFT_WIDTH_PX, 280.] {
+            let size = Size::new((width - 16.) * scale, 120. * scale);
+            let mut tools = app.list_tools("clip", Some(width));
+            let mut tree = Tree::new(&tools);
+            let node = tools.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let [search, controls] = node.children() else {
+                return Err("missing search or view controls".into());
+            };
+            assert!(search.size().width >= 72. * scale);
+            if width == crate::MIN_LEFT_WIDTH_PX {
+                assert_eq!(search.size().width, size.width);
+                assert!(search.bounds().y + search.size().height <= controls.bounds().y);
+            } else {
+                assert!(search.bounds().x + search.size().width <= controls.bounds().x);
+            }
+        }
+    }
+    Ok(())
+}

@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use iced::widget::{button, column, container, row, stack, text, text_input};
-use iced::{Alignment, Element, Fill, Length, Point, Rectangle, Task};
+use iced::widget::{column, container, row, stack, text, text_input};
+use iced::{Alignment, Element, Fill, Point, Rectangle, Task};
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, EditCommand, EditSource, MediaBinId, Project,
     Transaction,
@@ -23,11 +23,11 @@ pub(super) use super::media_model::{
 };
 
 pub(super) const MEDIA_TABLE_COLUMNS: [(f32, &str); 5] = [
-    (0.34, "Name"),
-    (0.19, "Size"),
-    (0.15, "Type"),
+    (0.32, "Name"),
+    (0.17, "Size"),
+    (0.17, "Type"),
     (0.18, "Duration"),
-    (0.14, "Used"),
+    (0.16, "Used"),
 ];
 
 impl App {
@@ -193,27 +193,15 @@ impl App {
     }
 
     fn media_table_header(&self) -> Element<'_, Message> {
-        let scale = self.tokens.ui_scale;
         let (active, reverse) = self.browser.media_sort_state();
-        let mut header = row![].spacing(0.0);
+        let mut header = row![];
         for (index, (portion, label)) in MEDIA_TABLE_COLUMNS.into_iter().enumerate() {
-            let text_label = if active == index {
-                format!("{label} {}", if reverse { "▼" } else { "▲" })
-            } else {
-                label.to_owned()
-            };
-            let color = if active == index {
-                self.tokens.ui.text_primary
-            } else {
-                self.tokens.ui.text_muted
-            };
-            header = header.push(
-                button(text(text_label).size(10.0 * scale).color(color.to_iced()))
-                    .padding([2.0 * scale, 4.0 * scale])
-                    .width(Length::FillPortion((portion * 100.0).round() as u16))
-                    .style(move |_, status| super::button_ghost(&self.tokens, status))
-                    .on_press(Message::Browser(super::browser::Event::MediaSort(index))),
-            );
+            header = header.push(self.table_heading(
+                label,
+                (portion * 100.0).round() as u16,
+                (active == index).then_some(reverse),
+                super::browser::Event::MediaSort(index),
+            ));
         }
         header
             .padding(iced::Padding::ZERO.right(super::browser::list::GUTTER_WIDTH))
@@ -246,7 +234,7 @@ impl App {
         let mut body: iced::widget::Column<'a, Message> = column![].spacing(2.0 * s);
         body = body
             .push(header)
-            .push(self.list_tools(self.browser.search_ref(), true))
+            .push(self.list_tools(self.browser.search_ref(), None))
             .push(self.list_rule());
         if let Some((bin_id, value)) = &self.bin_rename {
             let input = text_input("Bin name", value)

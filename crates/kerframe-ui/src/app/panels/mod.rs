@@ -569,7 +569,7 @@ impl App {
         let body: Element<'a, Message> = match layout.active_left_tab {
             LeftTab::Media => self.media_panel_body(),
             LeftTab::History => self.history_panel_body(),
-            LeftTab::Explorer => self.explorer(),
+            LeftTab::Explorer => self.explorer(layout.left_width_px),
             LeftTab::Effects => container(
                 text("No effects available")
                     .size(style::FONT_CONTROL * s)
@@ -1174,6 +1174,9 @@ impl App {
                     ..Default::default()
                 })
         };
+        let header_height = 36. * s;
+        let footer_padding = 10. * s;
+        let rule_height = self.tokens.metrics.border_width;
         let head = container(
             row![
                 text(title)
@@ -1188,15 +1191,18 @@ impl App {
             ]
             .align_y(Alignment::Center),
         )
-        .height(Length::Fixed(
-            (36. * s - self.tokens.metrics.border_width).max(0.0),
-        ))
+        .height(Length::Fixed((header_height - rule_height).max(0.0)))
         .padding([0., 12. * s])
         .width(Fill)
         .align_y(Alignment::Center);
-        let body = container(body).padding(16. * s).width(Fill).clip(true);
+        let footer_height = style::MODAL_HEIGHT * s + 2. * footer_padding;
+        let body_height = self.viewport_size.height - header_height - rule_height - footer_height;
+        let body = container(
+            iced::widget::scrollable(container(body).padding(16. * s).width(Fill)).spacing(0.),
+        )
+        .max_height(body_height.max(0.));
         let footer = container(row![space::horizontal(), footer])
-            .padding([10. * s, 16. * s])
+            .padding([footer_padding, 16. * s])
             .width(Fill)
             .align_y(Alignment::Center);
         let card = container(column![head, rule(), body, rule(), footer])
@@ -1671,24 +1677,7 @@ impl App {
                     choices = choices.push(self.menu_entry_owned(label, msg));
                 }
             }
-            let panel_width = widths.width().min((size.width - 12. * scale).max(0.));
-            let panel_height =
-                (item_count as f32 * style::CONTROL_HEIGHT + rule_count as f32 * 9.0 + 8.0) * scale;
-            let panel = container(choices)
-                .width(panel_width)
-                .padding(4. * scale)
-                .clip(true)
-                .style(|_| self.menu_style());
-            pin(opaque(panel))
-                .x(point
-                    .x
-                    .min((size.width - panel_width - 6. * scale).max(6. * scale))
-                    .max(6. * scale))
-                .y(point
-                    .y
-                    .min((size.height - panel_height - 6. * scale).max(6. * scale))
-                    .max(6. * scale))
-                .into()
+            self.context_menu_panel(choices, widths.width(), item_count, rule_count, size, point)
         });
         stacked(stacked(base, backdrop), layer.into())
     }
@@ -1754,24 +1743,7 @@ impl App {
                     choices = choices.push(self.menu_entry(label, msg));
                 }
             }
-            let panel_width = widths.width().min((size.width - 12. * scale).max(0.));
-            let panel_height =
-                (item_count as f32 * style::CONTROL_HEIGHT + rule_count as f32 * 9.0 + 8.0) * scale;
-            let panel = container(choices)
-                .width(panel_width)
-                .padding(4. * scale)
-                .clip(true)
-                .style(|_| self.menu_style());
-            pin(opaque(panel))
-                .x(point
-                    .x
-                    .min((size.width - panel_width - 6. * scale).max(6. * scale))
-                    .max(6. * scale))
-                .y(point
-                    .y
-                    .min((size.height - panel_height - 6. * scale).max(6. * scale))
-                    .max(6. * scale))
-                .into()
+            self.context_menu_panel(choices, widths.width(), item_count, rule_count, size, point)
         });
         stacked(stacked(base, backdrop), layer.into())
     }

@@ -225,3 +225,102 @@ fn horizontal_timeline_splitter_drags_up_to_increase_height() {
     );
     assert_eq!(commits.borrow().as_slice(), &[280.0]);
 }
+
+#[test]
+fn resizing_preserves_preferred_sizes_and_commits_only_the_dragged_panel()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = crate::app::tests::test_app_with_project(kerframe_core::Project::new(
+        kerframe_core::CanvasSettings::default(),
+    ))?;
+    app.tokens.ui_scale = 1.;
+    app.layout.left_width_px = 283.;
+    app.layout.timeline_height_px = 275.;
+    let preferred = app.layout.clone();
+    let large = Size::new(1280., 720.);
+    let small = Size::new(780., 425.);
+    let _ = app.update(Message::WindowResized(small));
+    let constrained = app.effective_layout(small);
+    assert!(constrained.left_width_px < preferred.left_width_px);
+    assert!(constrained.timeline_height_px < preferred.timeline_height_px);
+    let _ = app.update(Message::WindowResized(large));
+    assert_eq!(app.effective_layout(large), preferred);
+
+    let _ = app.update(Message::WindowResized(small));
+    let _ = app.update(Message::SplitterCommitted(
+        SplitterKind::TimelineHeight,
+        140.,
+    ));
+    let _ = app.update(Message::WindowResized(large));
+    assert_eq!(app.layout.timeline_height_px, 140.);
+    assert_eq!(app.layout.left_width_px, preferred.left_width_px);
+    assert_eq!(app.layout.inspector_width_px, preferred.inspector_width_px);
+    Ok(())
+}
+
+#[test]
+fn project_settings_scrolls_only_the_body_in_short_windows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = crate::app::tests::test_app_with_project(kerframe_core::Project::new(
+        kerframe_core::CanvasSettings::default(),
+    ))?;
+    let renderer = renderer();
+    let _ = app.update(Message::OpenProjectSettings);
+    for scale in [1., 1.5] {
+        app.tokens.ui_scale = scale;
+        for height in [310., 720.] {
+            let size = Size::new(600. * scale, height * scale);
+            let _ = app.update(Message::WindowResized(size));
+            let mut view = app.project_settings_overlay(iced::widget::space().into());
+            let mut tree = Tree::new(&view);
+            let root = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let card = &root.children()[1].children()[1].children()[0];
+            let column = &card.children()[0];
+            let [_, _, body, _, footer] = column.children() else {
+                return Err("missing modal sections".into());
+            };
+            let footer_height = (crate::style::MODAL_HEIGHT + 20.) * scale;
+            assert!((footer.size().height - footer_height).abs() < 0.01);
+            assert!(footer.bounds().y + footer_height <= size.height + 0.01);
+            let content = &body.children()[0].children()[0];
+            assert_eq!(content.size().height > body.size().height, height == 310.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_context_menu_keeps_full_height_rows_inside_a_scrollable()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::app::widgets::menu::MenuWidth;
+    let app = crate::app::tests::test_app_with_project(kerframe_core::Project::new(
+        kerframe_core::CanvasSettings::default(),
+    ))?;
+    let renderer = renderer();
+    let scale = app.tokens.ui_scale;
+    let mut widths = MenuWidth::new(scale);
+    widths.add("Unlink", None, false);
+    let mut choices = iced::widget::column![];
+    for _ in 0..12 {
+        choices = choices.push(app.menu_entry("Unlink", Message::DismissActionError));
+    }
+    let size = Size::new(840. * scale, 240. * scale);
+    let mut menu =
+        app.context_menu_panel(choices, widths.width(), 12, 0, size, Point::new(800., 200.));
+    let mut tree = Tree::new(&menu);
+    let node =
+        menu.as_widget_mut()
+            .layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+    let panel = &node.children()[0];
+    assert!(panel.bounds().y + panel.size().height <= size.height);
+    let scroll = &panel.children()[0];
+    let entries = &scroll.children()[0];
+    assert!(entries.size().height > scroll.size().height);
+    for entry in entries.children() {
+        assert!((entry.size().height - crate::style::CONTROL_HEIGHT * scale).abs() < 0.01);
+    }
+    Ok(())
+}
