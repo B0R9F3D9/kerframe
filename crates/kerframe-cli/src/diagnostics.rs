@@ -813,9 +813,12 @@ fn unix_millis_stamp() -> String {
     format!("{millis:016x}{sequence:04x}")
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "queries the platform sysctl utility for total RAM in diagnostics"
+#[cfg_attr(
+    target_os = "macos",
+    expect(
+        clippy::disallowed_methods,
+        reason = "queries the platform sysctl utility for total RAM in diagnostics"
+    )
 )]
 fn query_total_ram_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
