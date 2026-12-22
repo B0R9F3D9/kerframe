@@ -400,13 +400,13 @@ impl<'a> TimelineProgram<'a> {
 
     pub fn set_selection(&mut self, selection: Option<ClipId>) {
         self.selected = selection.into_iter().collect();
-        self.cache.clear();
+        self.invalidate_cache();
     }
 
     pub fn set_markers(&mut self, mut markers: Vec<TimelineMarker>) {
         markers.sort_by_key(|marker| marker.time_us);
         self.markers = markers;
-        self.cache.clear();
+        self.invalidate_cache();
     }
 
     pub fn update_view(
@@ -526,11 +526,11 @@ impl<'a> TimelineProgram<'a> {
         let viewport = self.viewport_for_bounds(bounds);
         if let Some(cache) = self.label_cache {
             cache.draw(renderer, bounds.size(), |frame| {
-                self.draw_clip_labels(frame, &viewport)
+                self.draw_clip_foreground(frame, &viewport)
             })
         } else {
             let mut frame = canvas::Frame::new(renderer, bounds.size());
-            self.draw_clip_labels(&mut frame, &viewport);
+            self.draw_clip_foreground(&mut frame, &viewport);
             frame.into_geometry()
         }
     }
@@ -550,13 +550,19 @@ impl<'a> TimelineProgram<'a> {
         ))
     }
 
-    fn draw_clip_labels(&self, frame: &mut canvas::Frame, viewport: &TimelineViewport) {
+    fn draw_clip_foreground(&self, frame: &mut canvas::Frame, viewport: &TimelineViewport) {
         if self.mode == TimelineMode::RulerOnly {
             return;
         }
         let size = frame.size();
         let tokens = &self.tokens;
         let project = self.snapshot.project();
+        let selected_link_groups: BTreeSet<_> = self
+            .selected
+            .iter()
+            .filter_map(|id| project.find_clip(id))
+            .filter_map(|(_, _, clip)| clip.link_group.clone())
+            .collect();
         let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
         let scale = geometry.scale;
         for (track_index, track) in project.timeline.tracks.iter().enumerate() {
@@ -573,6 +579,21 @@ impl<'a> TimelineProgram<'a> {
                 if rect_width <= 0.0 {
                     continue;
                 }
+                let rect = Rectangle {
+                    x: visible_x0,
+                    y: clip_top,
+                    width: rect_width,
+                    height: (clip_bottom - clip_top).max(0.0),
+                };
+                draw::draw_clip_frame(
+                    frame,
+                    rect,
+                    tokens,
+                    track,
+                    clip,
+                    &self.selected,
+                    &selected_link_groups,
+                );
                 let plate_height = geometry
                     .clip_header_height()
                     .min((clip_bottom - clip_top).max(0.0));
@@ -615,6 +636,22 @@ impl<'a> TimelineProgram<'a> {
                 frame.fill_text(label);
             }
         }
+        for marker in &self.markers {
+            let x = viewport.time_to_x(marker.time_us);
+            if x < 0.0 || x > size.width {
+                continue;
+            }
+            let marker_top = if self.mode == TimelineMode::TracksOnly {
+                0.0
+            } else {
+                geometry.ruler_height
+            };
+            frame.fill_rectangle(
+                Point::new(x, marker_top),
+                Size::new(1.0, (size.height - marker_top).max(0.0)),
+                tokens.nle.keyframe_diamond.to_iced().scale_alpha(0.7),
+            );
+        }
     }
 
     fn draw_static(&self, frame: &mut canvas::Frame, viewport: &TimelineViewport) {
@@ -624,12 +661,6 @@ impl<'a> TimelineProgram<'a> {
         frame.fill_rectangle(Point::ORIGIN, size, background);
 
         let project = self.snapshot.project();
-        let selected_link_groups: BTreeSet<_> = self
-            .selected
-            .iter()
-            .filter_map(|id| project.find_clip(id))
-            .filter_map(|(_, _, clip)| clip.link_group.clone())
-            .collect();
         let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
         let scale = geometry.scale;
         let ruler_height = geometry.ruler_height;
@@ -704,12 +735,12 @@ impl<'a> TimelineProgram<'a> {
                     continue;
                 }
                 let is_text = clip.is_text();
-                let (fill_hex, border_hex) = if is_text {
-                    (&tokens.nle.clip_text_bg, &tokens.nle.clip_text_border)
+                let fill_hex = if is_text {
+                    tokens.nle.clip_text_bg
                 } else if track.kind == TrackKind::Audio {
-                    (&tokens.nle.clip_audio_bg, &tokens.nle.clip_audio_border)
+                    tokens.nle.clip_audio_bg
                 } else {
-                    (&tokens.nle.clip_video_bg, &tokens.nle.clip_video_border)
+                    tokens.nle.clip_video_bg
                 };
                 let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
                 let rect = Rectangle {
@@ -724,44 +755,6 @@ impl<'a> TimelineProgram<'a> {
                     fill_hex.to_iced().scale_alpha(0.4)
                 };
                 frame.fill_rectangle(rect.position(), rect.size(), fill);
-                if track.hidden || track.locked {
-                    let dim = if track.locked && track.hidden {
-                        0.62
-                    } else if track.locked {
-                        0.48
-                    } else {
-                        0.34
-                    };
-                    frame.fill_rectangle(
-                        rect.position(),
-                        rect.size(),
-                        tokens.ui.bg_base.to_iced().scale_alpha(dim),
-                    );
-                }
-                let border_color = if self.selected.contains(&clip.id) {
-                    tokens.nle.selection_ring.to_iced()
-                } else if clip
-                    .link_group
-                    .as_ref()
-                    .is_some_and(|group| selected_link_groups.contains(group))
-                {
-                    tokens.nle.linked_ring.to_iced()
-                } else if track.locked {
-                    tokens.ui.text_muted.to_iced()
-                } else {
-                    border_hex.to_iced()
-                };
-                frame.stroke_rectangle(
-                    rect.position(),
-                    rect.size(),
-                    canvas::Stroke::default()
-                        .with_color(border_color)
-                        .with_width(if self.selected.contains(&clip.id) {
-                            2.0 * tokens.metrics.border_width
-                        } else {
-                            tokens.metrics.border_width
-                        }),
-                );
             }
             if geometry.track_heights.divider(track_index) {
                 frame.fill_rectangle(
@@ -770,23 +763,6 @@ impl<'a> TimelineProgram<'a> {
                     tokens.ui.border_strong.to_iced(),
                 );
             }
-        }
-
-        for marker in &self.markers {
-            let x = viewport.time_to_x(marker.time_us);
-            if x < 0.0 || x > size.width {
-                continue;
-            }
-            let marker_top = if self.mode == TimelineMode::TracksOnly {
-                0.0
-            } else {
-                ruler_height
-            };
-            frame.fill_rectangle(
-                Point::new(x, marker_top),
-                Size::new(1.0, (size.height - marker_top).max(0.0)),
-                tokens.nle.keyframe_diamond.to_iced().scale_alpha(0.7),
-            );
         }
     }
 }

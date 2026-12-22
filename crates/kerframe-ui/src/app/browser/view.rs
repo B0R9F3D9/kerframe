@@ -24,6 +24,11 @@ use kerframe_core::RippleScope;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const TOOLS_HEIGHT: f32 = 24.;
+const PANEL_INSET_X: f32 = 8.;
+const PANEL_INSET_Y: f32 = 6.;
+const ROW_GAP: f32 = 2.;
+
 impl App {
     pub(crate) fn source_controls<'a>(&'a self, src: &'a Source) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
@@ -273,11 +278,15 @@ impl App {
             .style(move |_, status| {
                 style::button_segment(&self.tokens, self.browser.options_open(), status)
             });
-            tools = tools.push(self.icon_tooltip(options, "View & sort options"));
+            tools = if self.browser.options_open() {
+                tools.push(options)
+            } else {
+                tools.push(self.icon_tooltip(options, "View & sort options"))
+            };
         } else if view == ViewMode::Grid {
             tools = tools.push(self.density());
         }
-        tools.height(24. * s).into()
+        tools.height(TOOLS_HEIGHT * s).into()
     }
     pub(crate) fn list_rule(&self) -> Element<'_, Message> {
         container(space::horizontal())
@@ -306,7 +315,6 @@ impl App {
         let cards = b.cards_handle();
         let drag = b.drag_handle();
         let options_open = b.options_open();
-        let hidden = b.show_hidden();
         let sort_index = b.sort_index();
         let s = self.tokens.ui_scale;
         let favorites = &self.layout.explorer_favorites;
@@ -378,7 +386,7 @@ impl App {
                 Event::Favorite
             )
         ]
-        .height(24. * s)
+        .height(TOOLS_HEIGHT * s)
         .spacing(2. * s)
         .align_y(Alignment::Center);
         let mut body = column![nav, self.list_tools(query, false), self.list_rule()];
@@ -466,7 +474,7 @@ impl App {
                         .on_press(Message::Browser(Event::Sort(i))),
                     );
                 }
-                body = body.push(header);
+                body = body.push(header.padding(iced::Padding::ZERO.right(list::GUTTER_WIDTH)));
             }
 
             {
@@ -500,14 +508,36 @@ impl App {
                 body = body.push(widget);
             }
         }
-        let panel = container(body.height(Fill).width(Fill).spacing(2. * s))
-            .padding([6. * s, 8. * s])
+        let panel = container(body.height(Fill).width(Fill).spacing(ROW_GAP * s))
+            .padding([PANEL_INSET_Y * s, PANEL_INSET_X * s])
             .height(Fill)
             .width(Fill);
         let layers = iced::widget::stack![panel];
         if !options_open {
             return layers.into();
         }
+        layers
+            .push(
+                iced::widget::mouse_area(space::horizontal().height(Fill))
+                    .on_press(Message::Browser(Event::Options)),
+            )
+            .into()
+    }
+
+    pub(in crate::app) fn explorer_options_layer<'a>(
+        &'a self,
+        editor: Element<'a, Message>,
+        size: iced::Size,
+        panel_top_right: Option<iced::Point>,
+    ) -> Element<'a, Message> {
+        let layers = iced::widget::stack![editor].width(Fill).height(Fill);
+        let b = &self.browser;
+        let Some(anchor) = panel_top_right.filter(|_| b.options_open()) else {
+            return layers.into();
+        };
+        let s = self.tokens.ui_scale;
+        let h = style::COMPACT_HEIGHT * s;
+        let sort_index = b.sort_index();
         let item = |label: String, active: bool, event| {
             button(
                 text(label)
@@ -527,9 +557,9 @@ impl App {
             })
         };
         let mut options = column![
-            item("Show hidden".into(), hidden, Event::Hidden),
-            item("Group sequences".into(), !expanded, Event::Sequences),
-            item("Favorites".into(), !hide_favorites, Event::FavoritesBar),
+            item("Show hidden".into(), b.show_hidden(), Event::Hidden),
+            item("Group sequences".into(), !b.is_expanded(), Event::Sequences),
+            item("Favorites".into(), !b.hide_favorites(), Event::FavoritesBar),
             self.list_rule()
         ];
         for (i, label) in [
@@ -557,20 +587,20 @@ impl App {
             .width(Fill)
             .align_y(Alignment::Center),
         );
-        let menu = container(options)
-            .padding(5. * s)
-            .width(158. * s)
+        let padding = 5. * s;
+        let width = 158. * s;
+        let rule = self.tokens.metrics.border_width;
+        let height = 8. * h + 4. * s + 2. * rule + 2. * padding;
+        let top = anchor.y + (PANEL_INSET_Y + 2. * (TOOLS_HEIGHT + ROW_GAP)) * s;
+        let right = anchor.x - PANEL_INSET_X * s;
+        let x = (right.min(size.width) - width).max(0.);
+        let y = top.min((size.height - height).max(0.));
+        let menu = container(iced::widget::scrollable(options).spacing(0.))
+            .padding(padding)
+            .width(width)
             .style(|_| style::segmented_item(&self.tokens, false));
         layers
-            .push(
-                iced::widget::mouse_area(space::horizontal().height(Fill))
-                    .on_press(Message::Browser(Event::Options)),
-            )
-            .push(
-                container(iced::widget::opaque(menu))
-                    .padding([58. * s, 8. * s])
-                    .align_right(Fill),
-            )
+            .push(iced::widget::pin(iced::widget::opaque(menu)).x(x).y(y))
             .into()
     }
 }

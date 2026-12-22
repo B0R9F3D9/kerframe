@@ -37,6 +37,8 @@ use kerframe_render::PreviewScale;
 mod menu_entries;
 use super::menu::{self, MenuWidth};
 
+pub(super) const PANEL_HEADER_HEIGHT: f32 = 28.;
+
 fn media_asset_name(asset: &kerframe_core::Asset) -> String {
     std::path::Path::new(&asset.relative_path)
         .file_name()
@@ -523,7 +525,7 @@ impl App {
         )
         .clip(true)
         .width(Fill)
-        .height(28. * self.tokens.ui_scale)
+        .height(PANEL_HEADER_HEIGHT * self.tokens.ui_scale)
         .style(|_| container::Style {
             background: Some(self.tokens.ui.bg_surface.to_iced().into()),
             ..Default::default()

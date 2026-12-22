@@ -649,7 +649,7 @@ impl App {
                 .push(seam())
                 .push(timeline_area);
         }
-        container(content.push(seam()).push(self.status_bar()))
+        let editor = container(content.push(seam()).push(self.status_bar()))
             .clip(true)
             .width(Fill)
             .height(Fill)
@@ -657,7 +657,18 @@ impl App {
                 background: Some(self.tokens.ui.border_subtle.to_iced().into()),
                 ..Default::default()
             })
-            .into()
+            .into();
+        let explorer = (!layout.left_collapsed
+            && layout.active_left_tab == crate::LeftTab::Explorer)
+            .then(|| {
+                iced::Point::new(
+                    layout.left_width_px * scale,
+                    (crate::app::top_menu::TOP_MENU_BAR_HEIGHT + panels::PANEL_HEADER_HEIGHT)
+                        * scale
+                        + self.tokens.metrics.border_width,
+                )
+            });
+        self.explorer_options_layer(editor, size, explorer)
     }
     pub(crate) fn preview_failure(&self) -> Option<String> {
         if let Some(error) = self
@@ -930,7 +941,7 @@ impl App {
             ]
             .align_y(Alignment::Center),
         )
-        .center_y(36. * scale)
+        .center_y(crate::app::top_menu::TOP_MENU_BAR_HEIGHT * scale)
         .padding([0., 6. * scale])
         .width(Fill)
         .clip(true)

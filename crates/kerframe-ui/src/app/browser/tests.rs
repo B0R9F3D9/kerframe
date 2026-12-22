@@ -905,3 +905,43 @@ fn folders_never_open_explorer_tooltip_in_any_view_mode() -> Result<(), Box<dyn 
     }
     Ok(())
 }
+
+#[test]
+fn options_menu_uses_window_height_and_keeps_rows_full_size()
+-> Result<(), Box<dyn std::error::Error>> {
+    use iced::Size;
+    use iced::advanced::{layout, widget::Tree};
+    let renderer = crate::app::tests::test_renderer()?;
+    let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+    app.layout.active_left_tab = crate::LeftTab::Explorer;
+    app.layout.left_collapsed = false;
+    app.browser.options = true;
+    for scale in [1., 1.5] {
+        app.tokens.ui_scale = scale;
+        let mut menu_height = None;
+        for height in [900., 420., 250., 150.] {
+            let size = Size::new(1000. * scale, height * scale);
+            let mut view = app.editor_view(size);
+            let mut tree = Tree::new(&view);
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let popup = node
+                .children()
+                .get(1)
+                .and_then(|pin| pin.children().first())
+                .ok_or("missing options popup")?;
+            let bounds = popup.bounds();
+            assert!(bounds.y >= 0. && bounds.y + bounds.height <= size.height + 0.01);
+            assert!((bounds.width - 158. * scale).abs() < 0.01);
+            let full = *menu_height.get_or_insert(bounds.height);
+            assert!(full >= 8. * crate::style::COMPACT_HEIGHT * scale);
+            assert!((bounds.height - full.min(size.height)).abs() < 0.01);
+            let content = &popup.children()[0].children()[0];
+            assert!((content.size().height + 10. * scale - full).abs() < 0.01);
+        }
+    }
+    Ok(())
+}

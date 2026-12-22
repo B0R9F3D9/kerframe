@@ -215,7 +215,9 @@ impl App {
                     .on_press(Message::Browser(super::browser::Event::MediaSort(index))),
             );
         }
-        header.into()
+        header
+            .padding(iced::Padding::ZERO.right(super::browser::list::GUTTER_WIDTH))
+            .into()
     }
 
     pub(super) fn media_panel_body<'a>(&'a self) -> Element<'a, Message> {

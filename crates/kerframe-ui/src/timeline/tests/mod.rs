@@ -388,3 +388,58 @@ mod part1;
 mod part2;
 #[cfg(test)]
 mod part3;
+
+#[test]
+fn foreground_shades_locked_media_and_refreshes_markers_and_selection()
+-> Result<(), Box<dyn std::error::Error>> {
+    use iced::advanced::graphics::geometry::Renderer as _;
+    use iced::advanced::renderer::{Headless, Renderer as _};
+    let mut renderer = pollster::block_on(iced::Renderer::new(
+        fonts::GEIST,
+        iced::Pixels(16.),
+        Some("tiny-skia"),
+    ))
+    .ok_or("missing renderer")?;
+    let mut project = Project::new(CanvasSettings::default());
+    let mut track = track_with_clips(1);
+    track.locked = true;
+    project.push_track(track);
+    let tokens = ThemeRegistry::builtin()
+        .resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+    let viewport = TimelineViewport::new(0, 1_000_000, 240.)?;
+    let base = canvas::Cache::new();
+    let foreground = canvas::Cache::new();
+    let mut program = TimelineProgram::new(
+        Arc::new(ProjectSnapshot::new(1, project)),
+        tokens,
+        &viewport,
+        Arc::new(|| 0),
+        Arc::new(|| false),
+        &base,
+    )
+    .with_mode(TimelineMode::TracksOnly)
+    .with_label_cache(&foreground);
+    let mut render = |program: &TimelineProgram<'_>| {
+        let bounds = Rectangle::with_size(Size::new(240., 60.));
+        renderer.reset(bounds);
+        let layer = program.label_geometry(&renderer, bounds);
+        renderer.draw_geometry(layer);
+        renderer.screenshot(Size::new(240, 60), 1., iced::Color::WHITE)
+    };
+    let pixel = |data: &[u8], x: usize| {
+        let i = (36 * 240 + x) * 4;
+        [data[i], data[i + 1], data[i + 2]]
+    };
+    let initial = render(&program);
+    assert_ne!(pixel(&initial, 60), pixel(&initial, 180));
+    program.set_markers(vec![TimelineMarker {
+        time_us: 250_000,
+        label: "cut".into(),
+    }]);
+    let marked = render(&program);
+    assert_ne!(pixel(&initial, 60), pixel(&marked, 60));
+    program.set_selection(Some(ClipId::from("clip-0")));
+    let selected = render(&program);
+    assert_ne!(pixel(&marked, 119), pixel(&selected, 119));
+    Ok(())
+}

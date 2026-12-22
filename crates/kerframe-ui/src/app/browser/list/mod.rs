@@ -43,6 +43,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod scrollbar;
+pub(crate) use scrollbar::GUTTER_WIDTH;
+use scrollbar::ListLayout;
+
 const DRAG_THRESHOLD: f32 = 6.0;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 const WHEEL_LINE_PX: f32 = 60.0;
@@ -262,11 +266,7 @@ impl<'a, M: CardListModel + 'a> From<CardListWidget<'a, M>> for Element<'a, Mess
     }
 }
 
-fn max_scroll<M: CardListModel>(model: &M, width: f32, height: f32) -> f32 {
-    (model.total_height(width) - height).max(0.0)
-}
-
-fn scroll_offset<M: CardListModel>(model: &M, state: &mut ListState, width: f32, height: f32) {
+fn scroll_offset<M: CardListModel>(model: &M, state: &mut ListState, max: f32) {
     let epoch = model.scroll_epoch();
     if state.epoch != epoch {
         state.epoch = epoch;
@@ -277,7 +277,6 @@ fn scroll_offset<M: CardListModel>(model: &M, state: &mut ListState, width: f32,
         state.visible_due = None;
         state.visible_dirty = true;
     }
-    let max = max_scroll(model, width, height);
     if !state.scroll.is_finite() {
         state.scroll = 0.0;
     }
@@ -322,6 +321,9 @@ fn hover_at<M: CardListModel>(
     bounds: Rectangle,
     pos: Point,
 ) -> Option<(usize, usize, u8)> {
+    if !bounds.contains(pos) {
+        return None;
+    }
     let local = local_point(bounds, pos);
     let content_y = local.y + state.scroll;
     let row = model.row_at(content_y, bounds.width)?;
@@ -685,14 +687,15 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
         limits: &layout::Limits,
     ) -> layout::Node {
         let node = layout::atomic(limits, self.width, self.height);
-        let b = node.bounds();
+        let list = ListLayout::new(node.bounds(), &self.model);
+        let b = list.content;
         let state = _tree.state.downcast_mut::<ListState>();
         if state.render.get_mut().visual_key.is_none_or(|key| {
             key.width_bits != b.width.to_bits() || key.height_bits != b.height.to_bits()
         }) {
             state.visible_dirty = true;
         }
-        scroll_offset(&self.model, state, b.width, b.height);
+        scroll_offset(&self.model, state, list.max_scroll);
         node
     }
 
@@ -707,14 +710,15 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
-        let bounds = layout.bounds();
+        let list = ListLayout::new(layout.bounds(), &self.model);
+        let bounds = list.content;
         if bounds.width < 1.0 || bounds.height < 1.0 {
             return;
         }
         let state = tree.state.downcast_mut::<ListState>();
         let pos = cursor.position();
         let inside = pos.is_some_and(|point| bounds.contains(point));
-        scroll_offset(&self.model, state, bounds.width, bounds.height);
+        scroll_offset(&self.model, state, list.max_scroll);
         let content_revision = self.revision;
         if state.render.borrow().visual_key.is_none_or(|k| {
             k.width_bits != bounds.width.to_bits() || k.height_bits != bounds.height.to_bits()
@@ -733,11 +737,6 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
                 self.service.clear_hover();
             }
         }
-        let max = max_scroll(&self.model, bounds.width, bounds.height);
-        let thumb = (bounds.height * bounds.height / self.model.total_height(bounds.width).max(1.))
-            .max(18.)
-            .min(bounds.height);
-        let travel = bounds.height - thumb;
         match event {
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { position })
                 if inside && state.grab.is_none() && state.press.is_none() && !state.dragging =>
@@ -775,17 +774,10 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
         let mut scrollbar = false;
         match event {
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
-                if inside && max > 0. && travel > 0. && !state.dragging =>
+                if !state.dragging =>
             {
-                if let Some(p) = pos
-                    && p.x >= bounds.x + bounds.width - 12.
-                {
-                    let offset = p.y - bounds.y - state.scroll / max * travel;
-                    state.grab = Some(if (0. ..=thumb).contains(&offset) {
-                        offset
-                    } else {
-                        thumb / 2.
-                    });
+                if let Some(offset) = pos.and_then(|p| list.grab_offset(p, state.scroll)) {
+                    state.grab = Some(offset);
                     scrollbar = true;
                 }
             }
@@ -802,7 +794,7 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
             _ => (),
         }
         if scrollbar
-            || (inside
+            || (cursor.is_over(layout.bounds())
                 && matches!(
                     event,
                     iced::Event::Mouse(iced::mouse::Event::WheelScrolled { .. })
@@ -818,7 +810,9 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
             shell.request_redraw();
             if scrollbar {
                 if let (Some(p), Some(offset)) = (pos, state.grab) {
-                    state.scroll = ((p.y - bounds.y - offset) / travel.max(1.)).clamp(0., 1.) * max;
+                    state.scroll = ((p.y - bounds.y - offset) / list.travel().max(1.))
+                        .clamp(0., 1.)
+                        * list.max_scroll;
                 }
                 state.visible_dirty = true;
                 state.visible_due = Some(Instant::now() + BrowserCardsService::visible_debounce());
@@ -911,7 +905,11 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => {
                 let pos = cursor.position();
                 let inside = pos.is_some_and(|point| bounds.contains(point));
-                if inside || state.hover.is_some() || state.press.is_some() {
+                if inside
+                    || state.pending_cursor.is_some()
+                    || state.hover.is_some()
+                    || state.press.is_some()
+                {
                     state.pending_cursor = Some(pos);
                     if inside {
                         shell.capture_event();
@@ -929,7 +927,7 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
                 let Some(point) = cursor.position() else {
                     return;
                 };
-                if !bounds.contains(point) {
+                if !layout.bounds().contains(point) {
                     return;
                 }
                 let dy = match delta {
@@ -937,8 +935,7 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
                     iced::mouse::ScrollDelta::Pixels { y, .. } => *y,
                 };
                 let old = state.scroll;
-                let max = max_scroll(&self.model, bounds.width, bounds.height);
-                state.scroll = (state.scroll - dy).clamp(0.0, max);
+                state.scroll = (state.scroll - dy).clamp(0.0, list.max_scroll);
                 if state.scroll != old {
                     state.visible_dirty = true;
                     state.visible_due =
@@ -995,7 +992,7 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
                     state.dragging = false;
                     state.press = None;
                     state.last_drag = None;
-                    if inside {
+                    if cursor.is_over(layout.bounds()) {
                         // Release over the list cancels the drag; outside targets are handled
                         // by DropTarget and the global DragEnded subscription.
                         self.drag_slot.store(None);
@@ -1105,7 +1102,8 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
         if now < due || self.drag_slot.load().is_some() || state.press.is_some() {
             return None;
         }
-        let (row, col, zone) = self.visual_hover(state, layout.bounds())?;
+        let list = ListLayout::new(layout.bounds(), &self.model);
+        let (row, col, zone) = self.visual_hover(state, list.content)?;
         if item != (row, col)
             || state.content_revision != self.revision
             || !self.model.cell_inspectable(row, col)
@@ -1135,7 +1133,7 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
                     .filter(|(displayed_source, _)| displayed_source == &source)
                     .map(|(_, picture)| picture.clone())
             });
-        self.sync_render(state, layout.bounds());
+        self.sync_render(state, list.content);
         let bounds = layout.bounds();
         let tokens = self.model.inspection_theme()?;
         let cache_key = (row, col, zone, self.service.version());
@@ -1196,11 +1194,16 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
         _cursor: iced::mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let bounds = layout.bounds();
+        let list = ListLayout::new(layout.bounds(), &self.model);
+        let bounds = list.content;
         if bounds.width < 1.0 || bounds.height < 1.0 {
             return;
         }
         let state = tree.state.downcast_ref::<ListState>();
+        list.draw_scrollbar(renderer, viewport, &self.model, state.scroll);
+        let Some(clipped) = bounds.intersection(viewport) else {
+            return;
+        };
         self.sync_render(state, bounds);
         let visual_hover = self.visual_hover(state, bounds);
         let geometry = state.geometry_cache.draw(renderer, bounds.size(), |frame| {
@@ -1221,26 +1224,7 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
                         .draw_row(frame, row, row_top, bounds.width, hover);
                 }
             }
-            let total = self.model.total_height(bounds.width);
-            if total > bounds.height && bounds.height > 0.0 {
-                let track_height = bounds.height;
-                let thumb_height = (bounds.height * (bounds.height / total))
-                    .max(18.0)
-                    .min(track_height);
-                let max = total - bounds.height;
-                let thumb_y = if max > 0.0 {
-                    (state.scroll / max) * (track_height - thumb_height)
-                } else {
-                    0.0
-                };
-                frame.fill_rectangle(
-                    Point::new(bounds.width - 7.0, thumb_y),
-                    Size::new(5.0, thumb_height),
-                    self.model.scroll_bar_color(),
-                );
-            }
         });
-        let clipped = bounds.intersection(viewport).unwrap_or(bounds);
         renderer.with_layer(clipped, |renderer| {
             renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
                 GeometryRenderer::draw_geometry(renderer, geometry);

@@ -712,3 +712,66 @@ fn drag_overlay_only_redraws_on_cursor_moves_and_outside_cursor_stays_idle()
     assert!(messages.is_empty());
     Ok(())
 }
+
+#[test]
+fn grid_textures_leave_the_scrollbar_visible() -> Result<(), Box<dyn std::error::Error>> {
+    use iced::advanced::renderer::Headless;
+    let Some(mut renderer) = pollster::block_on(iced::Renderer::new(
+        fonts::GEIST,
+        iced::Pixels(16.),
+        Some("wgpu"),
+    )) else {
+        return Ok(());
+    };
+    let app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+    let dir = tempfile::tempdir()?;
+    for index in 0..20 {
+        std::fs::write(dir.path().join(format!("{index}.mp4")), [])?;
+    }
+    let snapshot = directory::scan_arc(dir.path(), &app.browser.generation, 0)?;
+    let cards = Arc::new(BrowserCardsService::new());
+    let model = ExplorerListModel {
+        cards: Arc::clone(&cards),
+        snapshot,
+        indices: (0..20).collect(),
+        selected_index: None,
+        expanded: false,
+        epoch: 1,
+        content_revision: 1,
+        tokens: &app.tokens,
+        view: ViewMode::Grid,
+        columns: 2,
+        row_height: 30.,
+    };
+    cards.seed_test_cover(&model.cell_ref(0, 1).ok_or("last cell")?);
+    let mut widget = CardListWidget::new(model, cards, app.snapshot(), None, Arc::default());
+    let view: &dyn Widget<Message, Theme, iced::Renderer> = &widget;
+    let mut tree = Tree::new(view);
+    let node = widget.layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(280., 240.)),
+    );
+    renderer.reset(node.bounds());
+    widget.draw(
+        &tree,
+        &mut renderer,
+        &Theme::Dark,
+        &Default::default(),
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &node.bounds(),
+    );
+    let state = tree.state.downcast_ref::<ListState>();
+    assert!(state.render.borrow().primitive.has_tiles());
+    let data = renderer.screenshot(Size::new(280, 240), 1.0, iced::Color::BLACK);
+    let pixel = |x: usize, y: usize| &data[4 * (y * 280 + x)..][..4];
+    let thumb = pixel(275, 2);
+    assert_ne!(thumb, pixel(275, 220));
+    assert_ne!(pixel(225, 15), thumb);
+    for y in 5..20 {
+        assert_eq!(pixel(274, y), thumb);
+        assert_eq!(pixel(275, y), thumb);
+    }
+    Ok(())
+}

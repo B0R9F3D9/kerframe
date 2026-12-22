@@ -120,7 +120,7 @@ struct CardEntry {
 }
 
 impl CardEntry {
-    #[cfg(feature = "bench")]
+    #[cfg(any(test, feature = "bench"))]
     fn seed_cover(&mut self) {
         self.fingerprint = Some(1);
         self.duration_us = Some(1_000_000);
@@ -321,7 +321,7 @@ struct CardsState {
 }
 
 impl CardsState {
-    #[cfg(feature = "bench")]
+    #[cfg(any(test, feature = "bench"))]
     fn seed_cover(&mut self, card: &CardRef) {
         let source = card.source();
         self.entries.entry(source).or_default().seed_cover();
@@ -1213,7 +1213,7 @@ impl BrowserCardsService {
     }
 }
 
-#[cfg(feature = "bench")]
+#[cfg(any(test, feature = "bench"))]
 impl BrowserCardsService {
     pub(crate) fn seed_test_cover(&self, card: &CardRef) {
         let mut state = self

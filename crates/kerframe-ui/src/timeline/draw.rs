@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use iced::mouse::ScrollDelta;
 use iced::widget::canvas;
 use iced::{Point, Rectangle, Size};
-use kerframe_core::{AssetId, Clip, ClipId, Project, TimeRemap, TimeUs, TrackKind};
+use kerframe_core::{
+    AssetId, Clip, ClipId, LinkGroupId, Project, TimeRemap, TimeUs, Track, TrackKind,
+};
 
 use super::move_drag;
 use super::move_drag::{ClipDrag, ClipMoveCandidate};
@@ -36,6 +38,60 @@ pub(crate) fn timeline_label(text: &str, width: f32, scale: f32) -> Option<Strin
         label.push(ch);
     }
     (!label.is_empty()).then_some(label)
+}
+
+pub(super) fn draw_clip_frame(
+    frame: &mut canvas::Frame,
+    rect: Rectangle,
+    tokens: &ThemeTokens,
+    track: &Track,
+    clip: &Clip,
+    selected: &BTreeSet<ClipId>,
+    selected_link_groups: &BTreeSet<LinkGroupId>,
+) {
+    if track.hidden || track.locked {
+        let dim = if track.locked && track.hidden {
+            0.62
+        } else if track.locked {
+            0.48
+        } else {
+            0.34
+        };
+        frame.fill_rectangle(
+            rect.position(),
+            rect.size(),
+            tokens.ui.bg_base.to_iced().scale_alpha(dim),
+        );
+    }
+    let is_selected = selected.contains(&clip.id);
+    let border_color = if is_selected {
+        tokens.nle.selection_ring.to_iced()
+    } else if clip
+        .link_group
+        .as_ref()
+        .is_some_and(|group| selected_link_groups.contains(group))
+    {
+        tokens.nle.linked_ring.to_iced()
+    } else if track.locked {
+        tokens.ui.text_muted.to_iced()
+    } else if clip.is_text() {
+        tokens.nle.clip_text_border.to_iced()
+    } else if track.kind == TrackKind::Audio {
+        tokens.nle.clip_audio_border.to_iced()
+    } else {
+        tokens.nle.clip_video_border.to_iced()
+    };
+    frame.stroke_rectangle(
+        rect.position(),
+        rect.size(),
+        canvas::Stroke::default()
+            .with_color(border_color)
+            .with_width(if is_selected {
+                2.0 * tokens.metrics.border_width
+            } else {
+                tokens.metrics.border_width
+            }),
+    );
 }
 
 pub(super) fn draw_overlap_hatch(frame: &mut canvas::Frame, rect: Rectangle, tokens: &ThemeTokens) {
