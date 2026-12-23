@@ -686,6 +686,13 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle_message(message);
+        #[cfg(target_os = "macos")]
+        macos::set_dirty(self.is_project_dirty());
+        task
+    }
+
+    fn handle_message(&mut self, message: Message) -> Task<Message> {
         if !matches!(
             message,
             Message::Browser(..)

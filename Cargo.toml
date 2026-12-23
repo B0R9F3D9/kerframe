@@ -55,7 +55,10 @@ iced = { version = "0.14", features = ["canvas", "tokio", "advanced", "image-wit
 iced_runtime = "0.14"
 iced_wgpu = "0.14"
 notify = "8.2"
-objc = "0.2"
+objc2 = { version = "0.6", default-features = false, features = ["std", "exception"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "tokio"] }
 

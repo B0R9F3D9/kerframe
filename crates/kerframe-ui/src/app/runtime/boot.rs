@@ -437,6 +437,8 @@ impl App {
     ) -> (Self, Task<Message>) {
         self.diagnostics = diagnostics;
         self.enable_default_persistence();
+        #[cfg(target_os = "macos")]
+        crate::macos::set_dirty(self.is_project_dirty());
         let task = self.background_init_task();
         (self, task)
     }

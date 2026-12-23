@@ -40,6 +40,7 @@ jobs:
               - 'shaders/**'
               - 'scripts/**'
               - 'vendor/bindgen/**'
+              - 'vendor/iced_wgpu/**'
               - '.cargo/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -48,6 +49,7 @@ jobs:
               - 'deny.toml'
               - '.github/**'
             gpu:
+              - 'crates/kerframe-ui/**'
               - 'crates/kerframe-render/**'
               - 'crates/kerframe-media/**'
               - 'crates/kerframe-cli/**'
@@ -55,6 +57,7 @@ jobs:
               - 'shaders/**'
               - 'scripts/**'
               - 'vendor/bindgen/**'
+              - 'vendor/iced_wgpu/**'
               - '.cargo/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -156,12 +159,17 @@ jobs:
       - uses: ./.github/actions/setup-ffmpeg
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: taiki-e/install-action@nextest
 
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+
+      - name: Check platform UI bindings
+        run: cargo clippy -p kerframe-ui --all-targets -- -D warnings
 
       - name: Validate kerframe-render (Tier 1, Tier 3 & atomic fallback)
         env:

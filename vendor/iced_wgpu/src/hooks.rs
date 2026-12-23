@@ -60,6 +60,9 @@ pub struct CompositorHooks {
     pub device_factory: Option<DeviceFactory>,
     /// Callback executed after each successful `SurfaceTexture::present`.
     pub post_present: Option<PostPresentHook>,
+    /// Runs on the window thread after surface creation, before first presentation.
+    #[cfg(target_os = "macos")]
+    pub surface_ready: Option<fn(&dyn wgpu::rwh::HasWindowHandle)>,
 }
 
 struct HookState {

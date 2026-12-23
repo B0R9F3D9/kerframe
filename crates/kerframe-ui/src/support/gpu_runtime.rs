@@ -284,6 +284,8 @@ pub fn install_gpu_hooks(
         adapter_policy,
         device_factory: Some(factory),
         post_present: Some(post_present),
+        #[cfg(target_os = "macos")]
+        surface_ready: Some(crate::macos::surface_ready),
     })
 }
 

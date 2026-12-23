@@ -325,7 +325,22 @@ pub(crate) fn run_application(
                 Arc::clone(&boot_monitor),
                 handler_for_boot.clone(),
             );
-            app.start_session(diagnostics.clone())
+            let session = app.start_session(diagnostics.clone());
+            #[cfg(target_os = "macos")]
+            {
+                let app = &session.0;
+                let layout = app.layout_writer.clone();
+                let settings = app.settings_writer.clone();
+                let slot = Arc::clone(&boot_gpu_slot);
+                crate::macos::install_shutdown(move || {
+                    // A user-requested exit must never dispatch a pending recovery restart.
+                    if let Some(context) = slot.current() {
+                        context.begin_shutdown();
+                    }
+                    App::flush_writers(layout.as_ref(), settings.as_ref());
+                });
+            }
+            session
         },
         |state: &mut App, message: Message| state.update(message),
         App::view,
@@ -343,6 +358,8 @@ pub(crate) fn run_application(
         application = application.font(bytes);
     }
     let result = application.run();
+    #[cfg(target_os = "macos")]
+    crate::macos::clear_shutdown();
     finish_application_run(&gpu_slot, &device_lost_monitor, device_lost_handler);
     drop(hooks_guard);
     result
@@ -551,6 +568,8 @@ impl App {
             Subscription::none()
         };
         Subscription::batch([
+            #[cfg(target_os = "macos")]
+            Subscription::run(crate::macos::quit_events).map(|()| Message::CloseRequested),
             if self.layout.active_left_tab == LeftTab::Explorer {
                 self.browser.watcher()
             } else {

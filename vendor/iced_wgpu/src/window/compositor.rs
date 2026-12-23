@@ -447,12 +447,14 @@ impl graphics::Compositor for Compositor {
         )
     }
 
-    fn create_surface<W: compositor::Window>(
+    fn create_surface<W: compositor::Window + Clone>(
         &mut self,
         window: W,
         width: u32,
         height: u32,
     ) -> Self::Surface {
+        #[cfg(target_os = "macos")]
+        let handle = window.clone();
         let mut surface = self
             .instance
             .create_surface(window)
@@ -460,6 +462,11 @@ impl graphics::Compositor for Compositor {
 
         if width > 0 && height > 0 {
             self.configure_surface(&mut surface, width, height);
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(ready) = crate::hooks::current_hooks().surface_ready {
+            ready(&handle);
         }
 
         surface

@@ -406,6 +406,8 @@ fn close_requested_uses_guard_and_cancel_keeps_window_project()
     assert!(app.unsaved_prompt().is_none());
     assert!(app.is_project_dirty());
     assert_eq!(app.snapshot().project().timeline.tracks.len(), 1);
+    let _ = app.update(Message::CloseRequested);
+    assert_eq!(app.unsaved_prompt(), Some(&DestructiveIntent::CloseWindow));
     Ok(())
 }
 

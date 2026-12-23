@@ -114,12 +114,19 @@ impl App {
 
     /// Flushes pending layout and settings writes synchronously (window close / shutdown).
     pub fn flush_persistence(&self) {
-        if let Some(writer) = &self.layout_writer
+        Self::flush_writers(self.layout_writer.as_ref(), self.settings_writer.as_ref());
+    }
+
+    pub(super) fn flush_writers(
+        layout: Option<&LatestFileWriter<UiLayout>>,
+        settings: Option<&LatestFileWriter<crate::settings::Settings>>,
+    ) {
+        if let Some(writer) = layout
             && let Err(error) = writer.flush_blocking()
         {
             tracing::warn!(%error, "failed to persist ui layout on close");
         }
-        if let Some(writer) = &self.settings_writer
+        if let Some(writer) = settings
             && let Err(error) = writer.flush_blocking()
         {
             tracing::warn!(%error, "failed to persist settings on close");

@@ -1,156 +1,360 @@
-//! Native editor menu and preview color space on macOS.
-
-use iced::window::Window;
-
-/// Schedules the sRGB layer configuration through Iced's window handle hook.
-pub fn configure_window_task(window: iced::window::Id) -> iced::Task<bool> {
-    iced::window::run(window, |window| configure_window_colorspace(window))
-}
+//! AppKit termination and preview color management.
 
 #[cfg(target_os = "macos")]
-pub fn configure_window_colorspace(window: &dyn Window) -> bool {
-    imp::configure(window)
+pub(crate) use imp::{clear_shutdown, install_shutdown, quit_events, set_dirty, surface_ready};
+
+pub fn configure_window_task(window: iced::window::Id) -> iced::Task<bool> {
+    iced::window::run(window, |window| {
+        #[cfg(target_os = "macos")]
+        imp::ensure_quit_guard(window);
+        configure_window_colorspace(window)
+    })
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn configure_window_colorspace(_window: &dyn Window) -> bool {
-    true
+pub fn configure_window_colorspace(window: &dyn iced::window::Window) -> bool {
+    #[cfg(target_os = "macos")]
+    return imp::with_view(window, imp::configure_srgb);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        true
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
     #![expect(
         unsafe_code,
-        unexpected_cfgs,
-        reason = "macOS AppKit and CAMetalLayer Objective-C interop and objc macro cfgs"
+        reason = "AppKit window handle and Objective-C delegate method ABI"
     )]
 
-    use iced::window::Window;
+    use std::cell::RefCell;
+    use std::panic::AssertUnwindSafe;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
 
-    const MAX_LAYER_DEPTH: u8 = 8;
+    use objc2::rc::{Weak, autoreleasepool};
+    use objc2::runtime::{AnyObject, Imp, Sel};
+    use objc2::{MainThreadMarker, sel};
+    use objc2_app_kit::{NSApplication, NSApplicationTerminateReply as Reply, NSView, NSWindow};
+    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+    use objc2_quartz_core::{CALayer, CAMetalLayer};
+    use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 
-    // The single editor window owns the unsaved-project prompt. AppKit's
-    // terminate: bypasses windowShouldClose: and the iced close subscription.
-    fn route_quit_to_window() {
-        use objc::runtime::Object;
-        use objc::{class, msg_send, sel, sel_impl};
+    thread_local! {
+        static EDITOR: RefCell<Option<Weak<NSWindow>>> = const { RefCell::new(None) };
+    }
 
-        // SAFETY: Called on the AppKit main thread during window setup. The
-        // application owns the menu hierarchy throughout these synchronous calls.
-        unsafe {
-            let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
-            let bar: *mut Object = msg_send![app, mainMenu];
-            let count: isize = msg_send![bar, numberOfItems];
-            if count == 0 {
-                return;
-            }
-            let root: *mut Object = msg_send![bar, itemAtIndex: 0_isize];
-            let menu: *mut Object = msg_send![root, submenu];
-            if menu.is_null() {
-                return;
-            }
-            let target = std::ptr::null_mut::<Object>();
-            let index: isize =
-                msg_send![menu, indexOfItemWithTarget: target andAction: sel!(terminate:)];
-            if index >= 0 {
-                let quit: *mut Object = msg_send![menu, itemAtIndex: index];
-                let _: () = msg_send![quit, setAction: sel!(performClose:)];
-            }
+    pub(crate) fn surface_ready(window: &dyn HasWindowHandle) {
+        ensure_quit_guard(window);
+        if with_view(window, configure_srgb) {
+            tracing::debug!("Configured sRGB on editor Metal layer");
         }
     }
 
-    pub(super) fn configure(window: &dyn Window) -> bool {
-        use iced::window::raw_window_handle::RawWindowHandle;
-
-        let Ok(handle) = window.window_handle() else {
-            return false;
-        };
-        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-            return false;
-        };
-        use objc::runtime::{Object, YES};
-        use objc::{msg_send, sel, sel_impl};
-
-        route_quit_to_window();
-        let ns_view = appkit.ns_view.as_ptr().cast::<Object>();
-        // SAFETY: `ns_view` comes from a valid AppKit window handle supplied by Iced,
-        // and the message runs on the UI thread.
-        let _: () = unsafe { msg_send![ns_view, setWantsLayer: YES] };
-        // SAFETY: `ns_view` is a live AppKit view on the UI thread; `layer` is its optional backing layer.
-        let layer: *mut Object = unsafe { msg_send![ns_view, layer] };
-        if layer.is_null() {
-            return false;
-        }
-        // SAFETY: CoreGraphics returns a +1 retained sRGB color-space reference or null.
-        let space = unsafe { cg::create_srgb() };
-        if space.is_null() {
-            return false;
-        }
-        // SAFETY: `layer` and `space` are live on the UI thread for the duration of the call.
-        let applied = unsafe { apply_colorspace(layer, space, 0) };
-        // SAFETY: `space` was created by `cg::create_srgb` and has not been released yet.
-        unsafe { cg::release(space) };
-        applied
+    pub(super) fn ensure_quit_guard(window: &dyn HasWindowHandle) {
+        with_view(window, |view| {
+            install_quit_guard(view);
+            true
+        });
     }
 
-    unsafe fn apply_colorspace(
-        layer: *mut objc::runtime::Object,
-        space: *mut std::ffi::c_void,
-        depth: u8,
+    pub(super) fn with_view(
+        window: &dyn HasWindowHandle,
+        action: impl FnOnce(&NSView) -> bool,
     ) -> bool {
-        use objc::runtime::{BOOL, Object, YES};
-        use objc::{msg_send, sel, sel_impl};
-
-        if layer.is_null() || depth > MAX_LAYER_DEPTH {
+        let Some(_main) = MainThreadMarker::new() else {
+            tracing::warn!("AppKit setup requires the main thread");
             return false;
+        };
+        let Ok(handle) = window.window_handle() else {
+            tracing::warn!("Window handle unavailable during AppKit setup");
+            return false;
+        };
+        let RawWindowHandle::AppKit(raw) = handle.as_raw() else {
+            tracing::warn!("Expected an AppKit window handle");
+            return false;
+        };
+        // SAFETY: The borrowed AppKit handle keeps the NSView live on the main thread.
+        let view = unsafe { raw.ns_view.cast::<NSView>().as_ref() };
+        objc2::exception::catch(AssertUnwindSafe(|| autoreleasepool(|_| action(view))))
+            .unwrap_or_else(|_| {
+                tracing::warn!("Objective-C exception during AppKit setup");
+                false
+            })
+    }
+
+    fn install_quit_guard(view: &NSView) {
+        use objc2::MainThreadOnly;
+        let Some(window) = view.window() else {
+            tracing::warn!("Editor view has no window for termination handling");
+            return;
+        };
+        EDITOR.with_borrow_mut(|slot| {
+            if slot.as_ref().and_then(Weak::load).is_none() {
+                *slot = Some(Weak::new(&window));
+            }
+        });
+        let app = NSApplication::sharedApplication(view.mtm());
+        let Some(delegate) = app.delegate() else {
+            tracing::warn!("Missing application delegate");
+            return;
+        };
+        let object: &AnyObject = (*delegate).as_ref();
+        let class = object.class();
+        let selector = sel!(applicationShouldTerminate:);
+        if class.name() != c"WinitApplicationDelegate" {
+            tracing::warn!(delegate = ?class.name(), "Unexpected AppKit delegate, quit guard unavailable");
+            return;
         }
+        // SAFETY: The Objective-C runtime erases IMP signatures. On 64-bit macOS
+        // NSUInteger is Q, followed by self, _cmd and the NSApplication argument.
+        let imp = unsafe {
+            std::mem::transmute::<
+                extern "C-unwind" fn(&AnyObject, Sel, Option<&NSApplication>) -> Reply,
+                Imp,
+            >(should_terminate)
+        };
+        if let Some(method) = class.instance_method(selector) {
+            if !std::ptr::fn_addr_eq(method.implementation(), imp) {
+                tracing::warn!("Application delegate already handles termination");
+            }
+            return;
+        }
+        // SAFETY: The registered class lives for the process. Adding a method preserves
+        // winit's delegate identity and never replaces an existing implementation.
+        if unsafe {
+            objc2::ffi::class_addMethod(
+                std::ptr::from_ref(class).cast_mut(),
+                selector,
+                imp,
+                c"Q@:@".as_ptr(),
+            )
+        }
+        .as_bool()
+        {
+            // AppKit caches optional delegate selectors when assigning the delegate.
+            app.setDelegate(None);
+            app.setDelegate(Some(&delegate));
+            tracing::debug!("Installed AppKit termination guard");
+        } else {
+            tracing::warn!("Could not install AppKit termination guard");
+        }
+    }
+
+    thread_local! {
+        static DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        static SHUTDOWN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static QUIT: RefCell<Arc<Notify>> = RefCell::new(Arc::new(Notify::new()));
+    }
+
+    pub(crate) fn quit_events() -> impl iced::futures::Stream<Item = ()> {
+        let quit = QUIT.with_borrow(Arc::clone);
+        iced::futures::stream::unfold(quit, |quit| async move {
+            quit.notified().await;
+            Some(((), quit))
+        })
+    }
+
+    pub(crate) fn set_dirty(dirty: bool) {
+        DIRTY.set(dirty);
+    }
+
+    pub(crate) fn install_shutdown(shutdown: impl FnOnce() + 'static) {
+        SHUTDOWN.set(Some(Box::new(shutdown)));
+    }
+
+    pub(crate) fn clear_shutdown() {
+        SHUTDOWN.set(None);
+        QUIT.set(Arc::new(Notify::new()));
+        EDITOR.set(None);
+        DIRTY.set(true);
+    }
+
+    extern "C-unwind" fn should_terminate(
+        _: &AnyObject,
+        _: Sel,
+        app: Option<&NSApplication>,
+    ) -> Reply {
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            objc2::exception::catch(AssertUnwindSafe(|| {
+                autoreleasepool(|_| {
+                    let Some(main) = MainThreadMarker::new() else {
+                        return Reply::TerminateCancel;
+                    };
+                    let shared;
+                    let app = match app {
+                        Some(app) => app,
+                        None => {
+                            shared = NSApplication::sharedApplication(main);
+                            &shared
+                        }
+                    };
+                    request_quit(app)
+                })
+            }))
+            .unwrap_or_else(|_| {
+                tracing::warn!("AppKit exception during termination");
+                Reply::TerminateCancel
+            })
+        }))
+        .unwrap_or(Reply::TerminateCancel)
+    }
+
+    fn request_quit(app: &NSApplication) -> Reply {
+        use objc2::runtime::NSObjectProtocol;
+        let window = EDITOR.with_borrow(|slot| slot.as_ref().and_then(Weak::load));
+        let blocked = app.modalWindow().is_some()
+            || window.as_ref().is_some_and(|w| w.attachedSheet().is_some())
+            || app
+                .windows()
+                .iter()
+                .any(|w| w.isVisible() && w.isKindOfClass(objc2::class!(NSSavePanel)));
+        if blocked {
+            activate_app(app);
+        }
+        route_quit(blocked, || {
+            QUIT.with_borrow(|quit| quit.notify_one());
+            reveal_editor(app, window.as_deref());
+        })
+    }
+
+    fn route_quit(blocked: bool, prompt: impl FnOnce()) -> Reply {
+        if blocked {
+            return Reply::TerminateCancel;
+        }
+        if !DIRTY.get() {
+            // AppKit can exit without returning from the iced event loop.
+            if let Some(finish) = SHUTDOWN.take() {
+                finish();
+                return Reply::TerminateNow;
+            }
+            QUIT.with_borrow(|quit| quit.notify_one());
+            return Reply::TerminateCancel;
+        }
+        prompt();
+        Reply::TerminateCancel
+    }
+
+    fn activate_app(app: &NSApplication) {
+        use objc2::runtime::NSObjectProtocol;
+        app.unhide(None);
+        if app.respondsToSelector(sel!(activate)) {
+            app.activate();
+        } else {
+            #[expect(deprecated, reason = "macOS before 14 lacks activate")]
+            app.activateIgnoringOtherApps(true);
+        }
+    }
+
+    fn reveal_editor(app: &NSApplication, window: Option<&NSWindow>) {
+        activate_app(app);
+        if let Some(window) = window {
+            if window.isMiniaturized() {
+                window.deminiaturize(None);
+            }
+            window.makeKeyAndOrderFront(None);
+        }
+    }
+
+    pub(super) fn configure_srgb(view: &NSView) -> bool {
+        let Some(layer) = view.layer() else {
+            tracing::warn!("Editor view has no backing layer");
+            return false;
+        };
+        // SAFETY: CoreGraphics exports the immutable sRGB name for the process lifetime.
+        let Some(space) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })) else {
+            tracing::warn!("CoreGraphics could not create sRGB");
+            return false;
+        };
+        if apply_srgb(&layer, &space, 8) {
+            true
+        } else {
+            tracing::warn!("No Metal layer found in editor view");
+            false
+        }
+    }
+
+    fn apply_srgb(layer: &CALayer, space: &CGColorSpace, remaining: u8) -> bool {
         let mut applied = false;
-        // SAFETY: `layer` is a live Objective-C object from an AppKit view hierarchy on the UI thread.
-        let responds: BOOL = unsafe { msg_send![layer, respondsToSelector: sel!(setColorspace:)] };
-        if responds == YES {
-            // SAFETY: `respondsToSelector:` confirmed this is a CAMetalLayer-compatible object;
-            // `space` is a live CGColorSpaceRef retained by the property until `cg::release`.
-            let _: () = unsafe { msg_send![layer, setColorspace: space] };
+        if let Some(metal) = layer.downcast_ref::<CAMetalLayer>() {
+            metal.setColorspace(Some(space));
             applied = true;
         }
-        // SAFETY: querying `sublayers` is valid for any CALayer instance.
-        let sublayers: *mut Object = unsafe { msg_send![layer, sublayers] };
-        if !sublayers.is_null() {
-            // SAFETY: `sublayers` is nil or an NSArray of CALayer objects.
-            let count: usize = unsafe { msg_send![sublayers, count] };
-            for index in 0..count {
-                // SAFETY: `index` is within `[0, count)` reported by the same NSArray.
-                let sublayer: *mut Object = unsafe { msg_send![sublayers, objectAtIndex: index] };
-                // SAFETY: `sublayer` is a valid element of the NSArray owned by the layer on the UI thread.
-                if unsafe { apply_colorspace(sublayer, space, depth.saturating_add(1)) } {
-                    applied = true;
-                }
-            }
+        if remaining == 0 {
+            return applied;
+        }
+        // SAFETY: View layers are confined to the main thread. Detached test trees
+        // are owned exclusively by the calling thread during traversal.
+        let Some(children) = (unsafe { layer.sublayers() }) else {
+            return applied;
+        };
+        for child in children.iter() {
+            applied |= apply_srgb(&child, space, remaining - 1);
         }
         applied
     }
 
-    mod cg {
-        use std::ffi::c_void;
+    #[cfg(test)]
+    mod tests {
+        use super::*;
 
-        #[link(name = "CoreGraphics", kind = "framework")]
-        unsafe extern "C" {
-            static kCGColorSpaceSRGB: *const c_void;
-            fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
-            fn CGColorSpaceRelease(space: *mut c_void);
-        }
-
-        pub(super) unsafe fn create_srgb() -> *mut c_void {
-            // SAFETY: CoreGraphics exports the immutable `kCGColorSpaceSRGB` CFString
-            // symbol and returns a +1 retained color-space reference.
-            unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) }
-        }
-
-        pub(super) unsafe fn release(space: *mut c_void) {
-            if !space.is_null() {
-                // SAFETY: `space` is an owned CGColorSpaceRef returned by `create_srgb`.
-                unsafe { CGColorSpaceRelease(space) };
+        #[test]
+        fn native_quit_respects_panels_and_finishes_only_clean_sessions() {
+            use std::cell::Cell;
+            use std::rc::Rc;
+            let finished = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&finished);
+            install_shutdown(move || {
+                assert!(SHUTDOWN.take().is_none());
+                flag.set(true);
+            });
+            let prompted = Cell::new(false);
+            let prompt = || prompted.set(true);
+            for dirty in [false, true] {
+                set_dirty(dirty);
+                assert_eq!(route_quit(true, prompt), Reply::TerminateCancel);
+                assert!(!prompted.get() && !finished.get());
             }
+            assert_eq!(route_quit(false, prompt), Reply::TerminateCancel);
+            assert!(prompted.replace(false) && !finished.get());
+            set_dirty(false);
+            assert_eq!(route_quit(false, prompt), Reply::TerminateNow);
+            assert!(!prompted.get() && finished.get());
+            clear_shutdown();
+        }
+
+        #[test]
+        fn pending_quit_does_not_cross_sessions() {
+            use iced::futures::{FutureExt, StreamExt};
+            QUIT.with_borrow(|quit| quit.notify_one());
+            clear_shutdown();
+            let mut events = std::pin::pin!(quit_events());
+            assert!(events.next().now_or_never().is_none());
+            QUIT.with_borrow(|quit| quit.notify_one());
+            assert_eq!(events.next().now_or_never(), Some(Some(())));
+        }
+
+        #[test]
+        fn srgb_reaches_nested_metal_layers_only() -> Result<(), &'static str> {
+            // SAFETY: CoreGraphics exports the immutable name for the process lifetime.
+            let name = unsafe { kCGColorSpaceSRGB };
+            let space = CGColorSpace::with_name(Some(name)).ok_or("sRGB unavailable")?;
+            let root = CALayer::new();
+            let child = CALayer::new();
+            root.addSublayer(&child);
+            assert!(!apply_srgb(&root, &space, 8));
+            let first = CAMetalLayer::new();
+            let second = CAMetalLayer::new();
+            child.addSublayer(&first);
+            first.addSublayer(&second);
+            assert!(!apply_srgb(&root, &space, 0));
+            assert!(apply_srgb(&root, &space, 8));
+            for layer in [first, second] {
+                let actual = layer.colorspace().ok_or("missing Metal colorspace")?;
+                assert_eq!(CGColorSpace::name(Some(&actual)).as_deref(), Some(name));
+            }
+            Ok(())
         }
     }
 }
