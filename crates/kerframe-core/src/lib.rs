@@ -74,6 +74,7 @@ pub use command::{
     AnimatedProperty, EditCommand, EditSource, PropertyChange, Transaction, TrimEdge,
 };
 pub use effects::{Effect, EffectKind, EffectParam};
+pub use engine::import_layout::{MediaLayoutPlan, MediaLayoutRequest};
 pub use engine::{
     ApplyOutcome, ChangedEntities, EngineNotification, HistoryEntry, HistoryState, MAX_UNDO_STEPS,
     ProjectEngine, ProjectEvent, ProjectSnapshot, UNDO_COALESCE_IDLE_WINDOW,

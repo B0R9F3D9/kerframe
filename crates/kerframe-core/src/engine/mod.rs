@@ -42,6 +42,8 @@ use crate::error::CoreError;
 use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, MarkerId, MediaBinId, TrackId};
 use crate::model::{Clip, Project, Track};
 
+pub mod import_layout;
+
 /// Maximum number of Undo snapshots retained in history (`CORE_SCHEMA.md` 4.3).
 pub const MAX_UNDO_STEPS: usize = 200;
 
@@ -356,6 +358,14 @@ impl ProjectEngine {
         })
     }
 
+    pub(crate) fn fresh_clip_id_avoiding(&self, base: &str, pending: &BTreeSet<String>) -> ClipId {
+        fresh_id::<ClipId>(base, |candidate| {
+            pending.contains(candidate.as_str())
+                || self.project.clip_id_exists(candidate)
+                || self.retired.clips.contains(candidate)
+        })
+    }
+
     /// Returns a project- and history-unique effect identifier derived from `base`.
     #[must_use]
     pub fn fresh_effect_id(&self, base: &str) -> EffectId {
@@ -369,6 +379,18 @@ impl ProjectEngine {
     pub fn fresh_track_id(&self, base: &str) -> TrackId {
         fresh_id(base, |candidate| {
             self.project.track_id_exists(candidate) || self.retired.tracks.contains(candidate)
+        })
+    }
+
+    pub(crate) fn fresh_track_id_avoiding(
+        &self,
+        base: &str,
+        pending: &BTreeSet<String>,
+    ) -> TrackId {
+        fresh_id::<TrackId>(base, |candidate| {
+            pending.contains(candidate.as_str())
+                || self.project.track_id_exists(candidate)
+                || self.retired.tracks.contains(candidate)
         })
     }
 

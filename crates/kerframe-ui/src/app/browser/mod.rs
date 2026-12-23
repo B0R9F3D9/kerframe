@@ -1129,4 +1129,6 @@ impl Source {
 }
 
 #[cfg(test)]
+mod source_tests;
+#[cfg(test)]
 mod tests;

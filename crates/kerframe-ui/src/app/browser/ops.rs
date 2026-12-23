@@ -333,6 +333,25 @@ impl App {
                     && a.fallback_absolute_path == asset.fallback_absolute_path)
                     || (a.id == asset.id && a.relative_path == asset.relative_path))
         }) {
+            let (relative_path, fallback_absolute_path) =
+                import_contract::merge_existing_asset_paths(
+                    &existing.relative_path,
+                    &existing.fallback_absolute_path,
+                    &asset.relative_path,
+                    &asset.fallback_absolute_path,
+                );
+            if existing.metadata != asset.metadata
+                || existing.relative_path != relative_path
+                || existing.fallback_absolute_path != fallback_absolute_path
+                || existing.status != AssetStatus::Online
+            {
+                commands.push(EditCommand::RelinkAsset {
+                    asset_id: existing.id.clone(),
+                    relative_path,
+                    fallback_absolute_path,
+                    metadata: asset.metadata.clone(),
+                });
+            }
             asset.id = existing.id.clone();
         } else {
             asset.id = self.engine.fresh_asset_id("source");
@@ -366,6 +385,7 @@ impl App {
         } else {
             Vec::new()
         };
+        let first_audio_stream = audio_streams.first().copied();
         let clip_count = usize::from(has_visual) + audio_streams.len();
         let link_group: Option<LinkGroupId> =
             (clip_count > 1).then(|| self.engine.fresh_link_group_id("source"));
@@ -394,6 +414,9 @@ impl App {
                 source_in,
                 duration,
             );
+            if let Some(stream_index) = first_audio_stream {
+                clip.audio.stream_index = stream_index;
+            }
             clip.link_group = link_group.clone();
             commands.push(if insert {
                 if first_insert {

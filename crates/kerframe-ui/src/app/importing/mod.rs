@@ -1,18 +1,22 @@
 //! OS drag-and-drop import: background probe/parsing and one atomic import transaction.
 
+#[cfg(test)]
+mod tests;
+
 use std::path::{Path, PathBuf};
 
 use iced::Task;
 use kerframe_core::{
-    Asset, AssetKind, AssetMetadata, CanvasSettings, Clip, EditCommand, EditSource, LinkGroupId,
-    MatchFirstClipPolicy, Project, TextClipData, TimeUs, Track, TrackId, TrackKind, Transaction,
+    Asset, AssetKind, AssetMetadata, CanvasSettings, Clip, EditCommand, EditSource,
+    MatchFirstClipPolicy, MediaLayoutRequest, Project, TextClipData, TimeUs, Track, TrackKind,
+    Transaction,
 };
 use kerframe_media::{ProbeResult, probe_file};
 
 use super::{App, Message};
 
 pub(super) use super::import_contract::{
-    Destination, PreparedImport, STILL_IMPORT_DURATION_US, SubtitleCue,
+    Destination, PreparedImport, STILL_IMPORT_DURATION_US, SubtitleCue, merge_existing_asset_paths,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -285,13 +289,6 @@ pub(super) fn prepare_import(
     }
 }
 
-fn clip_overlaps(track: &Track, start: TimeUs, end: TimeUs) -> bool {
-    track
-        .clips
-        .iter()
-        .any(|clip| clip.timeline_start < end && start < clip.timeline_end())
-}
-
 fn asset_base_name(path: &Path) -> String {
     path.file_stem()
         .and_then(|stem| stem.to_str())
@@ -362,7 +359,6 @@ impl App {
             self.record_action_error("Dropped asset is no longer in the media pool".to_owned());
             return Task::none();
         };
-        let project = self.snapshot.project();
         let (playhead, target) = destination;
         let kind = asset.kind;
         let metadata = asset.metadata.clone();
@@ -372,91 +368,25 @@ impl App {
         }
         .max(1);
         let start = playhead.max(0);
-        let end = start.saturating_add(duration);
-        let has_visual = kind.is_visual();
-        let audio_streams = if matches!(kind, AssetKind::Video | AssetKind::Audio) {
-            metadata.audio_streams
-        } else {
-            Vec::new()
-        };
-        let needs_link =
-            has_visual && !audio_streams.is_empty() || (!has_visual && audio_streams.len() > 1);
-        let link_group: Option<LinkGroupId> = needs_link.then(|| {
-            self.engine
-                .fresh_link_group_id(&format!("drop_{}", asset.id))
+        let plan = self.engine.plan_media_layout(MediaLayoutRequest {
+            asset_id: &asset.id,
+            kind,
+            metadata: &metadata,
+            start_us: start,
+            duration_us: duration,
+            target_track: target.as_ref(),
+            asset_base: "asset",
+            link_base: &format!("drop_{}", asset.id),
+            audio_default_micro_fade_us: self.settings.hardware.audio_default_micro_fade_us,
         });
-        let mut commands: Vec<EditCommand> = Vec::new();
-        let mut used_track_ids: Vec<TrackId> = Vec::new();
-        if has_visual {
-            let existing_track = project
-                .timeline
-                .tracks
-                .iter()
-                .filter(|track| {
-                    track.kind == TrackKind::Video
-                        && !track.locked
-                        && !clip_overlaps(track, start, end)
-                })
-                .min_by_key(|track| Some(&track.id) != target.as_ref())
-                .map(|track| track.id.clone());
-            let track_id = if let Some(id) = existing_track {
-                id
-            } else {
-                let id = self.engine.fresh_track_id("track_video");
-                commands.push(EditCommand::AddTrack {
-                    track: Track::new(id.clone(), TrackKind::Video, "Video"),
-                });
-                id
-            };
-            used_track_ids.push(track_id.clone());
-            let clip_id = self.engine.fresh_clip_id("asset_video");
-            let mut clip = Clip::new_media(clip_id, asset.id.clone(), start, 0, duration);
-            clip.link_group = link_group.clone();
-            commands.push(EditCommand::AddClip {
-                track_id,
-                clip: Box::new(clip),
-            });
-        }
-        for stream in &audio_streams {
-            let existing_track = project
-                .timeline
-                .tracks
-                .iter()
-                .filter(|track| {
-                    track.kind == TrackKind::Audio
-                        && !track.locked
-                        && !used_track_ids.contains(&track.id)
-                        && !clip_overlaps(track, start, end)
-                })
-                .min_by_key(|track| Some(&track.id) != target.as_ref())
-                .map(|track| track.id.clone());
-            let track_id = if let Some(id) = existing_track {
-                id
-            } else {
-                let id = self.engine.fresh_track_id("track_audio");
-                commands.push(EditCommand::AddTrack {
-                    track: Track::new(id.clone(), TrackKind::Audio, "Audio"),
-                });
-                id
-            };
-            used_track_ids.push(track_id.clone());
-            let clip_id = self.engine.fresh_clip_id("asset_audio");
-            let mut clip = Clip::new_media(clip_id, asset.id.clone(), start, 0, duration);
-            clip.audio.stream_index = stream.stream_index;
-            clip.link_group = link_group.clone();
-            commands.push(EditCommand::AddClip {
-                track_id,
-                clip: Box::new(clip),
-            });
-        }
-        if commands.is_empty() {
+        if plan.clip_count == 0 {
             self.record_action_error("Dropped asset has no compatible stream".to_owned());
             return Task::none();
         }
         match self.apply_transaction(Transaction::new(
             "Add media to timeline",
             EditSource::Human,
-            commands,
+            plan.commands,
         )) {
             Ok(_) => {
                 self.action_error = None;
@@ -634,6 +564,7 @@ impl App {
                 relative_path,
                 fallback_absolute_path,
             } => {
+                let asset_base = asset_base_name(&media_path);
                 let existing_asset = project
                     .assets
                     .values()
@@ -643,12 +574,29 @@ impl App {
                                 || (!relative_path.is_empty()
                                     && asset.relative_path == relative_path))
                     })
-                    .map(|asset| asset.id.clone());
-                let asset_id = if let Some(id) = existing_asset {
-                    id
+                    .cloned();
+                let asset_id = if let Some(existing) = existing_asset {
+                    let (relative_path, fallback_absolute_path) = merge_existing_asset_paths(
+                        &existing.relative_path,
+                        &existing.fallback_absolute_path,
+                        &relative_path,
+                        &fallback_absolute_path,
+                    );
+                    if existing.metadata != metadata
+                        || existing.relative_path != relative_path
+                        || existing.fallback_absolute_path != fallback_absolute_path
+                        || existing.status != kerframe_core::AssetStatus::Online
+                    {
+                        commands.push(EditCommand::RelinkAsset {
+                            asset_id: existing.id.clone(),
+                            relative_path,
+                            fallback_absolute_path,
+                            metadata: metadata.clone(),
+                        });
+                    }
+                    existing.id.clone()
                 } else {
-                    let base = asset_base_name(&media_path);
-                    let id = self.engine.fresh_asset_id(&format!("media_{base}"));
+                    let id = self.engine.fresh_asset_id(&format!("media_{asset_base}"));
                     commands.push(EditCommand::AddAsset {
                         asset: Asset {
                             id: id.clone(),
@@ -681,93 +629,24 @@ impl App {
                 }
                 .max(1);
                 let start = playhead.max(0);
-                let end = start.saturating_add(duration);
                 let has_visual = kind.is_visual();
-                let audio_streams = metadata.audio_streams.clone();
-                let needs_link_group = has_visual && !audio_streams.is_empty()
-                    || (!has_visual && audio_streams.len() > 1);
-                let link_group: Option<LinkGroupId> = needs_link_group.then(|| {
-                    self.engine
-                        .fresh_link_group_id(&format!("import_{}", asset_base_name(&media_path)))
+                let plan = self.engine.plan_media_layout(MediaLayoutRequest {
+                    asset_id: &asset_id,
+                    kind,
+                    metadata: &metadata,
+                    start_us: start,
+                    duration_us: duration,
+                    target_track: target,
+                    asset_base: &asset_base,
+                    link_base: &format!("import_{asset_base}"),
+                    audio_default_micro_fade_us: self.settings.hardware.audio_default_micro_fade_us,
                 });
-                let mut used_track_ids: Vec<TrackId> = Vec::new();
-                if has_visual {
-                    let existing_track = project
-                        .timeline
-                        .tracks
-                        .iter()
-                        .filter(|track| {
-                            track.kind == TrackKind::Video
-                                && !track.locked
-                                && !clip_overlaps(track, start, end)
-                        })
-                        .min_by_key(|track| Some(&track.id) != target)
-                        .map(|track| track.id.clone());
-                    let track_id = if let Some(id) = existing_track {
-                        id
-                    } else {
-                        let id = self.engine.fresh_track_id("track_video");
-                        commands.push(EditCommand::AddTrack {
-                            track: Track::new(id.clone(), TrackKind::Video, "Video"),
-                        });
-                        id
-                    };
-                    used_track_ids.push(track_id.clone());
-                    let clip_id = self
-                        .engine
-                        .fresh_clip_id(&format!("{}_video", asset_base_name(&media_path)));
-                    let mut clip = Clip::new_media(clip_id, asset_id.clone(), start, 0, duration);
-                    clip.link_group = link_group.clone();
-                    commands.push(EditCommand::AddClip {
-                        track_id,
-                        clip: Box::new(clip),
-                    });
-                }
-                for stream in &audio_streams {
-                    let existing_track = project
-                        .timeline
-                        .tracks
-                        .iter()
-                        .filter(|track| {
-                            track.kind == TrackKind::Audio
-                                && !track.locked
-                                && !used_track_ids.contains(&track.id)
-                                && !clip_overlaps(track, start, end)
-                        })
-                        .min_by_key(|track| Some(&track.id) != target)
-                        .map(|track| track.id.clone());
-                    let clip_id = self.engine.fresh_clip_id(&format!(
-                        "{}_audio_{}",
-                        asset_base_name(&media_path),
-                        stream.stream_index
-                    ));
-                    let track_id = if let Some(id) = existing_track {
-                        id
-                    } else {
-                        let id = self.engine.fresh_track_id(&format!(
-                            "track_audio_{}_{}",
-                            asset_base_name(&media_path),
-                            stream.stream_index
-                        ));
-                        commands.push(EditCommand::AddTrack {
-                            track: Track::new(id.clone(), TrackKind::Audio, "Audio"),
-                        });
-                        id
-                    };
-                    used_track_ids.push(track_id.clone());
-                    let mut clip = Clip::new_media(clip_id, asset_id.clone(), start, 0, duration);
-                    clip.audio.stream_index = stream.stream_index;
-                    clip.link_group = link_group.clone();
-                    commands.push(EditCommand::AddClip {
-                        track_id,
-                        clip: Box::new(clip),
-                    });
-                }
-                if !has_visual && audio_streams.is_empty() {
+                if plan.clip_count == 0 {
                     return Err(kerframe_core::CoreError::validation(
                         "imported asset has no compatible video or audio stream",
                     ));
                 }
+                commands.extend(plan.commands);
                 let first_visual_in_empty = has_visual && !project_has_visual_clip(project);
                 let candidate_canvas = matched_canvas(&project.canvas, &metadata);
                 let mut banner_canvas = None;

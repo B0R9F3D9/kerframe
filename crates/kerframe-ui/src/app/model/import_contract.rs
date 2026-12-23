@@ -6,6 +6,26 @@ use kerframe_core::{AssetKind, AssetMetadata, TimeUs, TrackId};
 
 pub(crate) const STILL_IMPORT_DURATION_US: TimeUs = 5_000_000;
 
+/// Merges incoming import paths into an existing asset without clearing known non-empty paths.
+pub(crate) fn merge_existing_asset_paths(
+    existing_relative: &str,
+    existing_fallback: &str,
+    incoming_relative: &str,
+    incoming_fallback: &str,
+) -> (String, String) {
+    let relative = if incoming_relative.is_empty() {
+        existing_relative
+    } else {
+        incoming_relative
+    };
+    let fallback = if incoming_fallback.is_empty() {
+        existing_fallback
+    } else {
+        incoming_fallback
+    };
+    (relative.to_owned(), fallback.to_owned())
+}
+
 /// Timeline placement target for dropped or opened media imports.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Destination {
