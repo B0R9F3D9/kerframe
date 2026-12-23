@@ -298,27 +298,19 @@ fn gpu_preview_progresses_during_playback_while_ui_holds_one_slot_and_present_ep
     gpu.record_presented();
     drop(initial_frame);
 
-    let deadline = crate::test_support::deadline(Duration::from_secs(4));
-    let mut time_us = 0_i64;
-    let mut reached = 0_i64;
-    while reached < 500_000 {
-        time_us += 33_333;
+    // A playback worker can coalesce clock ticks. Advance only after it has
+    // published the current tick so scheduler latency cannot skip slot reuse.
+    for time_us in [100_000, 200_000, 300_000, 400_000, 500_000] {
+        let next = renderer.rendered_count() + 1;
         clock.set(time_us, true);
         renderer.wake();
-        if let Some(frame) = renderer.frame_for_current(time_us) {
-            reached = reached.max(frame.pts_us);
-        }
-        if reached >= 500_000 {
-            break;
-        }
-        if deadline.expired() {
-            return Err(format!(
-                "GPU playback stalled with held slot lease (rendered={}, reached={reached})",
-                renderer.rendered_count()
-            )
-            .into());
-        }
-        crate::test_support::pause(Duration::from_millis(2));
+        renderer
+            .wait_rendered(next, Duration::from_secs(4))
+            .ok_or("GPU playback stalled with held slot lease")?;
+        let frame = renderer
+            .frame_for_current(time_us)
+            .ok_or("missing playback frame with held slot lease")?;
+        assert_eq!(frame.pts_us, time_us);
     }
     assert!(
         renderer.rendered_count() >= 4,
