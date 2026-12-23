@@ -146,6 +146,38 @@ pub fn button_toggle(tokens: &ThemeTokens, active: bool, status: button::Status)
         snap: true,
     }
 }
+/// Warning/accent toggle used by preview-only `Bypass All FX`.
+#[must_use]
+pub fn button_warning_toggle(
+    tokens: &ThemeTokens,
+    active: bool,
+    status: button::Status,
+) -> button::Style {
+    if !active {
+        return button_toggle(tokens, false, status);
+    }
+    let ui = &tokens.ui;
+    let (background, text) = match status {
+        button::Status::Hovered => (ui.warning.to_iced().scale_alpha(0.9), ui.bg_base.to_iced()),
+        button::Status::Disabled => (ui.bg_surface.to_iced(), ui.text_muted.to_iced()),
+        button::Status::Active | button::Status::Pressed => {
+            (ui.warning.to_iced(), ui.bg_base.to_iced())
+        }
+    };
+    let border = Border {
+        color: ui.warning.to_iced(),
+        width: tokens.metrics.border_width,
+        radius: tokens.metrics.radius_sm.into(),
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: text,
+        border,
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 #[must_use]
 pub fn button_secondary(tokens: &ThemeTokens, status: button::Status) -> button::Style {
     let ui = &tokens.ui;

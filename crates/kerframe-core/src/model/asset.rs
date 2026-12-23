@@ -202,6 +202,12 @@ pub struct AssetMetadata {
     pub audio_streams: Vec<AudioStreamInfo>,
     #[serde(default)]
     pub rotation_deg: i32,
+    #[serde(default = "default_sar")]
+    pub sar: Rational,
+}
+
+fn default_sar() -> Rational {
+    Rational::new(1, 1)
 }
 
 impl AssetMetadata {
@@ -222,6 +228,11 @@ impl AssetMetadata {
         {
             return Err(CoreError::validation(
                 "asset fps must be a positive rational with den > 0",
+            ));
+        }
+        if !self.sar.is_valid() {
+            return Err(CoreError::validation(
+                "asset sar must be a positive rational with den > 0",
             ));
         }
         let mut seen_streams = Vec::with_capacity(self.audio_streams.len());

@@ -13,6 +13,11 @@ fn preview_override_changes_view_and_frame_hash_without_touching_snapshot()
         source_start: 0,
         target_track_id: TrackId::from("t2"),
         timeline_start: 100_000,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
     let mut moved = base.clone();
     moved.preview_override = Some(moved_override.clone());
@@ -52,18 +57,33 @@ fn nested_group_override_changes_view_and_frame_hash() {
                 source_start: 0,
                 target_track_id: TrackId::from("t3"),
                 timeline_start: 100_000,
+                position: None,
+                scale: None,
+                rotation: None,
+                crop: None,
+                fit: None,
             }],
             trim: None,
             clip_id: ClipId::from("sibling"),
             source_start: 0,
             target_track_id: TrackId::from("t2"),
             timeline_start: 100_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         }],
         trim: None,
         clip_id: ClipId::from("root"),
         source_start: 0,
         target_track_id: TrackId::from("t1"),
         timeline_start: 100_000,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
     let mut nested = base.clone();
     nested.preview_override = Some(nested_override.clone());
@@ -82,6 +102,46 @@ fn nested_group_override_changes_view_and_frame_hash() {
     assert_ne!(base.root_node_hash(), nested.root_node_hash());
     assert_ne!(nested.view_key(), changed.view_key());
     assert_ne!(nested.root_node_hash(), changed.root_node_hash());
+}
+
+#[test]
+fn bypass_all_fx_and_geometry_override_enter_view_and_root_hashes() {
+    let snapshot = snapshot(project_with_canvas(16, 16));
+    let base = request(&snapshot, 0, PreviewScale::Full);
+    let bypass = PreviewRequest {
+        bypass_all_fx: true,
+        ..base.clone()
+    };
+    assert_ne!(base.view_key(), bypass.view_key());
+    assert_ne!(base.root_node_hash(), bypass.root_node_hash());
+
+    let mut with_geometry = base.clone();
+    with_geometry.preview_override = Some(PreviewOverride {
+        trim: None,
+        clip_id: ClipId::from("c1"),
+        source_start: 0,
+        target_track_id: TrackId::from("t1"),
+        timeline_start: 0,
+        video_fade: None,
+        group: Vec::new(),
+        position: Some(kerframe_core::Vec2::new(0.25, -0.5)),
+        scale: Some(1.5),
+        rotation: Some(30.0),
+        crop: Some(kerframe_core::Crop {
+            left: 0.1,
+            right: 0.2,
+            top: 0.0,
+            bottom: 0.1,
+        }),
+        fit: Some(kerframe_core::FitMode::Cover),
+    });
+    assert_ne!(base.view_key(), with_geometry.view_key());
+    assert_ne!(base.root_node_hash(), with_geometry.root_node_hash());
+    let mut moved = with_geometry.clone();
+    if let Some(override_value) = moved.preview_override.as_mut() {
+        override_value.rotation = Some(31.0);
+    }
+    assert_ne!(with_geometry.root_node_hash(), moved.root_node_hash());
 }
 
 #[test]

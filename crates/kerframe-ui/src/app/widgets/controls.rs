@@ -69,18 +69,77 @@ impl App {
         active: bool,
         msg: Message,
     ) -> Element<'a, Message> {
+        self.segment_button_enabled(label, active, true, msg, "")
+    }
+
+    pub(crate) fn segment_button_enabled<'a>(
+        &'a self,
+        label: &'a str,
+        active: bool,
+        enabled: bool,
+        msg: Message,
+        tip: impl Into<String>,
+    ) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
-        button(style::button_label(
+        let tokens = self.tokens.clone();
+        let control = button(style::button_label(
             label,
             style::FONT_CONTROL * s,
             None,
             false,
         ))
-        .height(Length::Fixed(style::CONTROL_HEIGHT * s))
+        .height(Length::Fixed(style::COMPACT_HEIGHT * s))
         .padding([0., 6. * s])
-        .on_press(msg)
-        .style(move |_, status| style::button_segment(&self.tokens, active, status))
-        .into()
+        .on_press_maybe(enabled.then_some(msg))
+        .style(move |_, status| {
+            let status = if enabled {
+                status
+            } else {
+                button::Status::Disabled
+            };
+            style::button_segment(&tokens, active, status)
+        });
+        let tip = tip.into();
+        if tip.is_empty() {
+            control.into()
+        } else {
+            self.icon_tooltip(control, tip)
+        }
+    }
+
+    pub(crate) fn bypass_fx_button<'a>(
+        &'a self,
+        active: bool,
+        enabled: bool,
+    ) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let tokens = self.tokens.clone();
+        let label = if active { "Bypass FX" } else { "FX" };
+        let control = button(style::button_label(
+            label,
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(style::COMPACT_HEIGHT * s))
+        .padding([0., 7. * s])
+        .on_press_maybe(enabled.then_some(Message::ToggleBypassAllFx))
+        .style(move |_, status| {
+            let status = if enabled {
+                status
+            } else {
+                button::Status::Disabled
+            };
+            style::button_warning_toggle(&tokens, active, status)
+        });
+        self.icon_tooltip(
+            control,
+            if active {
+                "Bypass All FX: on (preview only)"
+            } else {
+                "Bypass All FX: off (preview only)"
+            },
+        )
     }
     pub(crate) fn control_button<'a>(
         &'a self,

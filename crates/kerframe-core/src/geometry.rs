@@ -269,6 +269,17 @@ pub struct SampledLayerParams {
     pub border_color: Rgba,
 }
 
+/// How the logical source layer is fitted into the logical canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FitMode {
+    /// Fit the whole source inside the canvas without distortion (letterbox/pillarbox).
+    #[default]
+    Contain,
+    /// Fill the canvas without distortion, cropping overflow at the canvas edges.
+    Cover,
+}
+
 /// Animated transform of a clip. `rotation` is in degrees clockwise.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transform {
@@ -285,6 +296,12 @@ pub struct Transform {
     pub opacity: Animated<f32>,
     #[serde(default)]
     pub blend_mode: BlendMode,
+    #[serde(default)]
+    pub fit: FitMode,
+    #[serde(default)]
+    pub flip_x: bool,
+    #[serde(default)]
+    pub flip_y: bool,
 }
 
 fn default_position() -> Animated<Vec2> {
@@ -312,6 +329,9 @@ impl Default for Transform {
             anchor: default_anchor(),
             opacity: default_opacity(),
             blend_mode: BlendMode::Normal,
+            fit: FitMode::Contain,
+            flip_x: false,
+            flip_y: false,
         }
     }
 }
@@ -325,6 +345,9 @@ pub struct SampledTransform {
     pub anchor: Vec2,
     pub opacity: f32,
     pub blend_mode: BlendMode,
+    pub fit: FitMode,
+    pub flip_x: bool,
+    pub flip_y: bool,
 }
 
 impl Transform {
@@ -341,6 +364,9 @@ impl Transform {
                 value.clamp(0.0, 1.0)
             }),
             blend_mode: self.blend_mode,
+            fit: self.fit,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
         }
     }
 
@@ -382,6 +408,9 @@ impl Transform {
             anchor: self.anchor,
             opacity: self.opacity.sample(local_time_us),
             blend_mode: self.blend_mode,
+            fit: self.fit,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
         }
     }
 }

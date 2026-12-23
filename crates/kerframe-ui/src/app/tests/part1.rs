@@ -424,6 +424,7 @@ fn deferred_preview_ready_uses_current_snapshot_and_playhead_without_gpu_workers
         viewport_height: app.snapshot().project().canvas.height,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     let frame = preview_for_wait
         .wait_for_request(&expected, Duration::from_secs(2))
@@ -474,6 +475,7 @@ fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     let exact_frame = renderer
         .wait_for_request(&exact_request, Duration::from_secs(2))
@@ -494,6 +496,7 @@ fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: true,
+        bypass_all_fx: false,
     };
     let scrub_frame = renderer
         .wait_for_request(&scrub_request, Duration::from_secs(2))
@@ -517,6 +520,7 @@ fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     let final_frame = renderer
         .wait_for_request(&final_request, Duration::from_secs(2))
@@ -575,6 +579,7 @@ fn preview_controller_debounce_runs_without_app_messages_and_cancels_on_reset()
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     assert!(
         renderer
@@ -596,6 +601,7 @@ fn preview_controller_debounce_runs_without_app_messages_and_cancels_on_reset()
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: true,
+        bypass_all_fx: false,
     };
     assert!(
         renderer
@@ -737,6 +743,11 @@ fn drag_preview_override_survives_scrub_and_final_debounce()
         source_start: 1_000_000,
         target_track_id: TrackId::from("t2"),
         timeline_start: 2_200_000,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
     let snapshot = app.snapshot();
     let token = app.preview_controller.begin_interactive_edit(
@@ -761,6 +772,7 @@ fn drag_preview_override_survives_scrub_and_final_debounce()
         viewport_height: 36,
         preview_override: Some(placement),
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     assert!(
         renderer

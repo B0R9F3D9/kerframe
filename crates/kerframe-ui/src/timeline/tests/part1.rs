@@ -1368,6 +1368,11 @@ fn move_tool_threshold_grab_offset_and_release_emit_single_move_action()
             source_start: 1_000_000,
             target_track_id: TrackId::from("t1"),
             timeline_start: 2_900_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         },
     );
     let drag = state.clip_drag.as_ref().ok_or("active drag state")?;
@@ -1454,6 +1459,11 @@ fn move_tool_handles_zoom_pan_origin_ui_scale_and_track_switching()
             source_start: 1_000_000,
             target_track_id: TrackId::from("t2"),
             timeline_start: 3_000_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         },
     );
     let drag = state.clip_drag.as_ref().ok_or("scaled drag state")?;

@@ -423,6 +423,16 @@ fn native_stream(stream: &AVStreamRef<'_>) -> Option<Value> {
     let attached =
         (i64::from(stream.disposition) & i64::from(ffi::AV_DISPOSITION_ATTACHED_PIC)) != 0;
     let rate = |rate: ffi::AVRational| format!("{}/{}", rate.num, rate.den);
+    let valid_sar = |rate: ffi::AVRational| rate.num > 0 && rate.den > 0;
+    let stream_sar = stream.sample_aspect_ratio;
+    let codec_sar = params.sample_aspect_ratio;
+    let sar = if valid_sar(stream_sar) {
+        stream_sar
+    } else if valid_sar(codec_sar) {
+        codec_sar
+    } else {
+        ffi::AVRational { num: 1, den: 1 }
+    };
     let side = native_display_rotation(&params).map(|rotation| json!([{ "rotation": rotation }]));
     let duration_ts = valid_stream_duration_ts(stream.duration);
     let nb_frames = (stream.nb_frames > 0).then_some(stream.nb_frames);
@@ -443,6 +453,7 @@ fn native_stream(stream: &AVStreamRef<'_>) -> Option<Value> {
         "bits_per_sample": bits_per_sample,
         "avg_frame_rate": rate(stream.avg_frame_rate),
         "r_frame_rate": rate(stream.r_frame_rate),
+        "sample_aspect_ratio": rate(sar),
         "time_base": rate(stream.time_base),
         "duration_ts": duration_ts,
         "nb_frames": nb_frames,
@@ -554,6 +565,7 @@ fn parse_probe_json(
                 is_vfr: false,
                 audio_streams: Vec::new(),
                 rotation_deg: fields.rotation_deg,
+                sar: fields.sar,
             }
         }
         AssetKind::ImageSequence => {
@@ -576,6 +588,7 @@ fn parse_probe_json(
                 is_vfr: false,
                 audio_streams: Vec::new(),
                 rotation_deg: 0,
+                sar: fields.sar,
             }
         }
         AssetKind::Video => {
@@ -597,6 +610,7 @@ fn parse_probe_json(
                 is_vfr: fields.is_vfr,
                 audio_streams,
                 rotation_deg: fields.rotation_deg,
+                sar: fields.sar,
             }
         }
         AssetKind::Audio => {
@@ -615,6 +629,7 @@ fn parse_probe_json(
                 is_vfr: false,
                 audio_streams,
                 rotation_deg: 0,
+                sar: Rational::new(1, 1),
             }
         }
         AssetKind::Lut => {
@@ -714,6 +729,7 @@ struct VisualFields {
     fps: Option<Rational>,
     is_vfr: bool,
     rotation_deg: i32,
+    sar: Rational,
 }
 
 fn parse_visual(stream: &Value) -> VisualFields {
@@ -742,6 +758,10 @@ fn parse_visual(stream: &Value) -> VisualFields {
                 .unwrap_or(false),
         color,
         rotation_deg: parse_rotation(stream),
+        sar: field_str(stream, "sample_aspect_ratio")
+            .and_then(Rational::parse)
+            .filter(|sar| sar.num > 0 && sar.den > 0)
+            .unwrap_or_else(|| Rational::new(1, 1)),
         pix,
     }
 }

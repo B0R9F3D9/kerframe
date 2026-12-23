@@ -12,6 +12,19 @@ use crate::ids::ClipId;
 use crate::model::{Clip, Project};
 use crate::time::TimeUs;
 
+fn ensure_track_writable(project: &Project, track_index: usize) -> Result<(), CoreError> {
+    let Some(track) = project.timeline.tracks.get(track_index) else {
+        return Err(CoreError::validation("track index out of bounds"));
+    };
+    if track.locked {
+        return Err(CoreError::validation(format!(
+            "track {} is locked",
+            track.id
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn apply_add_keyframe(
     project: &mut Project,
     clip_id: &ClipId,
@@ -19,6 +32,7 @@ pub(super) fn apply_add_keyframe(
     keyframe: &Keyframe<AnimatedValue>,
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
+    ensure_track_writable(project, track_index)?;
     let clip = project
         .track_mut(track_index)
         .and_then(|track| track.clip_mut(clip_index))
@@ -63,6 +77,7 @@ pub(super) fn apply_remove_keyframe(
     time_us: TimeUs,
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
+    ensure_track_writable(project, track_index)?;
     let clip = project
         .track_mut(track_index)
         .and_then(|track| track.clip_mut(clip_index))
@@ -189,5 +204,69 @@ fn animated_color_mut<'a>(
         _ => Err(CoreError::validation(format!(
             "property {property:?} requires a color keyframe"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::animation::Interpolation;
+    use crate::command::{EditCommand, EditSource, Transaction};
+    use crate::engine::ProjectEngine;
+    use crate::geometry::Vec2;
+    use crate::ids::TrackId;
+    use crate::model::{CanvasSettings, Project, Track, TrackKind};
+
+    #[test]
+    fn locked_track_rejects_add_and_remove_keyframe() -> Result<(), CoreError> {
+        let mut project = Project::new(CanvasSettings::default());
+        let mut clip = Clip::new_text(
+            ClipId::from("c1"),
+            crate::model::TextClipData::plain("title"),
+            0,
+            1_000_000,
+        );
+        clip.transform.position = Animated::Keyframed(vec![
+            Keyframe::new(0, Vec2::ZERO, Interpolation::Linear),
+            Keyframe::new(1_000_000, Vec2::new(1.0, 0.0), Interpolation::Linear),
+        ]);
+        let mut track = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
+        track.clips.push(Arc::new(clip));
+        track.locked = true;
+        project.push_track(track);
+        let mut engine = ProjectEngine::new(project)?;
+        let before = engine.project().clone();
+        let revision = engine.revision();
+        let add = EditCommand::AddKeyframe {
+            clip_id: ClipId::from("c1"),
+            property: AnimatedProperty::TransformPosition,
+            keyframe: Keyframe::new(
+                500_000,
+                AnimatedValue::Vec2(Vec2::new(0.5, 0.5)),
+                Interpolation::Linear,
+            ),
+        };
+        assert!(
+            engine
+                .apply(Transaction::new("add", EditSource::Human, vec![add]))
+                .is_err()
+        );
+        assert_eq!(engine.project(), &before);
+        assert_eq!(engine.revision(), revision);
+        let remove = EditCommand::RemoveKeyframe {
+            clip_id: ClipId::from("c1"),
+            property: AnimatedProperty::TransformPosition,
+            time_us: 0,
+        };
+        assert!(
+            engine
+                .apply(Transaction::new("remove", EditSource::Human, vec![remove]))
+                .is_err()
+        );
+        assert_eq!(engine.project(), &before);
+        assert_eq!(engine.revision(), revision);
+        Ok(())
     }
 }

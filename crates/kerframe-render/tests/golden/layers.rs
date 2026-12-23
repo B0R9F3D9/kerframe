@@ -923,6 +923,11 @@ fn preview_video_fade_override_matches_committed_fade_and_does_not_mutate_projec
         timeline_start: 0,
         video_fade: Some((TrimEdge::Start, 1_000_000)),
         group: Vec::new(),
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
     let transient = compositor
         .render_rgba8_frame_with_override(
@@ -1043,7 +1048,17 @@ fn preview_group_move_matches_committed_group_move_with_second_participant_visib
             timeline_start: 2_000_000,
             video_fade: None,
             group: Vec::new(),
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         }],
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
     let transient_late = compositor
         .render_rgba8_frame_with_override(

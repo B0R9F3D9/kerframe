@@ -41,6 +41,7 @@ pub(super) fn request(
         viewport_height: 16,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     }
 }
 

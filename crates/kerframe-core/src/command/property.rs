@@ -100,6 +100,17 @@ fn apply_clip_property(project: &mut Project, change: &PropertyChange) -> Result
         _ => {}
     }
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
+    if project
+        .timeline
+        .tracks
+        .get(track_index)
+        .is_some_and(|track| track.locked)
+    {
+        return Err(CoreError::validation(format!(
+            "track {} is locked",
+            project.timeline.tracks[track_index].id
+        )));
+    }
     let track = project
         .track_mut(track_index)
         .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
@@ -151,6 +162,11 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
         }
         PropertyChange::TransformRotation { value, .. } => {
             clip.transform.rotation = Animated::Static(*value);
+        }
+        PropertyChange::TransformFit { value, .. } => clip.transform.fit = *value,
+        PropertyChange::TransformFlip { flip_x, flip_y, .. } => {
+            clip.transform.flip_x = *flip_x;
+            clip.transform.flip_y = *flip_y;
         }
         PropertyChange::TransformAnchor { value, .. } => clip.transform.anchor = *value,
         PropertyChange::Opacity { value, .. } => {

@@ -46,6 +46,9 @@
 //!     anchor: Vec2::new(0.5, 0.5),
 //!     opacity: 1.0,
 //!     blend_mode: kerframe_core::BlendMode::Normal,
+//!     fit: kerframe_core::FitMode::Contain,
+//!     flip_x: false,
+//!     flip_y: false,
 //! };
 //! let geometry = compute_geometry(320.0, 180.0, 320.0, 180.0, &transform, &Crop::NONE).unwrap();
 //! assert!((geometry.quad_size[0] - 320.0).abs() < 1e-4);
@@ -61,16 +64,36 @@ use std::time::{Duration, Instant};
 
 use kerframe_core::{
     AssetId, AssetKind, AssetStatus, BlendMode, Clip, ClipId, ColorMatrix, ColorMetadata,
-    ColorPrimaries, ColorRange, Crop, PixelFormat, Project, SampledTransform, TimeUs, TrackId,
-    TrackKind, TransferFunction,
+    ColorPrimaries, ColorRange, Crop, EffectKind, FitMode, PixelFormat, Project, Rational,
+    SampledTransform, TimeUs, TrackId, TrackKind, TransferFunction, Vec2,
 };
 
 use kerframe_media::{FrameOffsets, FramePayload, FrameProvider, FrameRequest, VideoFrame};
 
 use crate::color::linear_premultiplied;
 
-/// Transient placement of a clip for the preview compositor.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Options controlling scene preparation independently of the project model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneRenderOptions {
+    /// Temporarily disable all clip effects/color grading in preview scenes only.
+    pub bypass_all_fx: bool,
+}
+
+/// Sampled ColorGrade parameters applied by the layer shader.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampledColorGrade {
+    pub exposure: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub temperature: f32,
+    pub tint: f32,
+    pub lift: [f32; 3],
+    pub gamma: [f32; 3],
+    pub gain: [f32; 3],
+}
+
+/// Transient placement/geometry of a clip for the preview compositor.
+#[derive(Clone, Debug, PartialEq)]
 pub struct PreviewOverride {
     pub trim: Option<(kerframe_core::TrimEdge, TimeUs)>,
     pub clip_id: ClipId,
@@ -82,6 +105,12 @@ pub struct PreviewOverride {
     pub video_fade: Option<(kerframe_core::TrimEdge, TimeUs)>,
     /// Additional selected clips moved together with the primary placement.
     pub group: Vec<PreviewOverride>,
+    /// Transient sampled transform overrides for on-canvas gizmo drags.
+    pub position: Option<Vec2>,
+    pub scale: Option<f32>,
+    pub rotation: Option<f32>,
+    pub crop: Option<Crop>,
+    pub fit: Option<FitMode>,
 }
 
 impl PreviewOverride {
@@ -90,7 +119,7 @@ impl PreviewOverride {
     /// The preview renderer quantizes `playhead_us` to `frame_to_us_round`, so the returned
     /// timestamp is already on that grid: the first frame at or after a start boundary and the
     /// last frame strictly before an end boundary.
-    pub fn boundary_frame(&self, fps: kerframe_core::Rational) -> Option<TimeUs> {
+    pub fn boundary_frame(&self, fps: Rational) -> Option<TimeUs> {
         self.trim.map(|(edge, t)| {
             if edge == kerframe_core::TrimEdge::End {
                 let frame = fps.us_to_rounded_frame_floor(t.saturating_sub(1).max(0));
@@ -187,6 +216,131 @@ fn video_fade_factor_with_override(
     }
     factor
 }
+/// Canvas-pixel screen geometry of one transformed layer (SSOT shared by the compositor and
+/// on-canvas gizmos). Coordinates are logical canvas pixels with origin at top-left, `+x` right,
+/// `+y` down. Corners are ordered `TL, TR, BR, BL` of the visible cropped quad after transform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerScreenGeometry {
+    pub corners: [Vec2; 4],
+    pub uncropped_corners: [Vec2; 4],
+    pub anchor_canvas: Vec2,
+    pub local_x_axis: Vec2,
+    pub local_y_axis: Vec2,
+    pub pre_crop_size_px: Vec2,
+}
+
+impl LayerScreenGeometry {
+    /// Computes the complete screen-space layer geometry from canvas/source dimensions, SAR,
+    /// sampled transform and crop using the canonical contract order: crop → flip (in local
+    /// cropped bounds) → anchor → scale → clockwise rotation → normalized position.
+    #[must_use]
+    pub fn compute(
+        canvas_w: f32,
+        canvas_h: f32,
+        source_w: f32,
+        source_h: f32,
+        sar: Rational,
+        transform: &SampledTransform,
+        crop: &Crop,
+    ) -> Option<Self> {
+        if !(canvas_w > 0.0 && canvas_h > 0.0 && source_w > 0.0 && source_h > 0.0) {
+            return None;
+        }
+        if !canvas_w.is_finite()
+            || !canvas_h.is_finite()
+            || !source_w.is_finite()
+            || !source_h.is_finite()
+        {
+            return None;
+        }
+        if !transform.position.is_finite()
+            || !transform.scale.is_finite()
+            || !transform.rotation.is_finite()
+            || transform.scale <= 0.0
+        {
+            return None;
+        }
+        let left = crop.left.clamp(0.0, 1.0);
+        let right = crop.right.clamp(0.0, 1.0);
+        let top = crop.top.clamp(0.0, 1.0);
+        let bottom = crop.bottom.clamp(0.0, 1.0);
+        let visible_w = 1.0 - left - right;
+        let visible_h = 1.0 - top - bottom;
+        if visible_w <= 1.0e-6 || visible_h <= 1.0e-6 {
+            return None;
+        }
+        let sar_x = if sar.is_valid() {
+            sar.num as f32 / sar.den as f32
+        } else {
+            1.0
+        };
+        let display_w = source_w * sar_x;
+        let display_h = source_h;
+        let fit_x = canvas_w / display_w;
+        let fit_y = canvas_h / display_h;
+        let fit_scale = match transform.fit {
+            FitMode::Contain => fit_x.min(fit_y),
+            FitMode::Cover => fit_x.max(fit_y),
+        };
+        let layer_w = display_w * fit_scale;
+        let layer_h = display_h * fit_scale;
+        if !layer_w.is_finite() || !layer_h.is_finite() || layer_w <= 0.0 || layer_h <= 0.0 {
+            return None;
+        }
+        let anchor_x = transform.anchor.x.clamp(0.0, 1.0) * layer_w;
+        let anchor_y = transform.anchor.y.clamp(0.0, 1.0) * layer_h;
+        let position_x = canvas_w * 0.5 + transform.position.x * canvas_w * 0.5;
+        let position_y = canvas_h * 0.5 + transform.position.y * canvas_h * 0.5;
+        let radians = transform.rotation.to_radians();
+        let (sin_r, cos_r) = (radians.sin(), radians.cos());
+        let to_canvas = |lx: f32, ly: f32| -> Vec2 {
+            let dx = (lx - anchor_x) * transform.scale;
+            let dy = (ly - anchor_y) * transform.scale;
+            let rx = cos_r * dx - sin_r * dy;
+            let ry = sin_r * dx + cos_r * dy;
+            Vec2::new(position_x + rx, position_y + ry)
+        };
+        let x0 = left * layer_w;
+        let y0 = top * layer_h;
+        let x1 = (1.0 - right) * layer_w;
+        let y1 = (1.0 - bottom) * layer_h;
+        let corners = [
+            to_canvas(x0, y0),
+            to_canvas(x1, y0),
+            to_canvas(x1, y1),
+            to_canvas(x0, y1),
+        ];
+        let uncropped_corners = [
+            to_canvas(0.0, 0.0),
+            to_canvas(layer_w, 0.0),
+            to_canvas(layer_w, layer_h),
+            to_canvas(0.0, layer_h),
+        ];
+        Some(Self {
+            corners,
+            uncropped_corners,
+            anchor_canvas: Vec2::new(position_x, position_y),
+            local_x_axis: Vec2::new(cos_r, sin_r),
+            local_y_axis: Vec2::new(-sin_r, cos_r),
+            pre_crop_size_px: Vec2::new(layer_w, layer_h),
+        })
+    }
+}
+
+/// Computes the canonical canvas-pixel geometry for a layer. See [`LayerScreenGeometry`].
+#[must_use]
+pub fn compute_layer_screen_geometry(
+    canvas_w: f32,
+    canvas_h: f32,
+    source_w: f32,
+    source_h: f32,
+    sar: Rational,
+    transform: &SampledTransform,
+    crop: &Crop,
+) -> Option<LayerScreenGeometry> {
+    LayerScreenGeometry::compute(canvas_w, canvas_h, source_w, source_h, sar, transform, crop)
+}
+
 /// CPU-computed clip-space affine and fragment parameters of one layer quad.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerGeometry {
@@ -413,6 +567,8 @@ pub struct PreparedLayer {
     pub uv_rotation: u32,
     /// VRAM cache key for converted layer textures; `None` for placeholders (no input texture).
     pub cache_key: Option<LayerFrameKey>,
+    /// Sampled first enabled ColorGrade effect, or `None` when absent/bypassed.
+    pub color_grade: Option<SampledColorGrade>,
 }
 
 /// Result of CPU scene preparation: draw-ordered layers plus total provider decode time.
@@ -435,23 +591,38 @@ pub fn compute_geometry(
     transform: &SampledTransform,
     crop: &Crop,
 ) -> Option<LayerGeometry> {
-    if !(canvas_w > 0.0 && canvas_h > 0.0 && source_w > 0.0 && source_h > 0.0) {
-        return None;
-    }
-    if !canvas_w.is_finite()
-        || !canvas_h.is_finite()
-        || !source_w.is_finite()
-        || !source_h.is_finite()
-    {
-        return None;
-    }
-    if !transform.position.is_finite()
-        || !transform.scale.is_finite()
-        || !transform.rotation.is_finite()
-        || transform.scale <= 0.0
-    {
-        return None;
-    }
+    compute_geometry_with_sar(
+        canvas_w,
+        canvas_h,
+        source_w,
+        source_h,
+        Rational::new(1, 1),
+        transform,
+        crop,
+    )
+}
+
+/// Computes clip-space layer affine geometry with explicit source sample aspect ratio.
+pub fn compute_geometry_with_sar(
+    canvas_w: f32,
+    canvas_h: f32,
+    source_w: f32,
+    source_h: f32,
+    sar: Rational,
+    transform: &SampledTransform,
+    crop: &Crop,
+) -> Option<LayerGeometry> {
+    let screen =
+        LayerScreenGeometry::compute(canvas_w, canvas_h, source_w, source_h, sar, transform, crop)?;
+    let to_clip = |point: Vec2| -> [f32; 2] {
+        [
+            point.x / canvas_w * 2.0 - 1.0,
+            1.0 - point.y / canvas_h * 2.0,
+        ]
+    };
+    let origin = to_clip(screen.corners[0]);
+    let right_corner = to_clip(screen.corners[1]);
+    let bottom_corner = to_clip(screen.corners[3]);
     let left = crop.left.clamp(0.0, 1.0);
     let right = crop.right.clamp(0.0, 1.0);
     let top = crop.top.clamp(0.0, 1.0);
@@ -461,47 +632,27 @@ pub fn compute_geometry(
     if visible_w <= 1.0e-6 || visible_h <= 1.0e-6 {
         return None;
     }
-
-    let fit = (canvas_w / source_w).min(canvas_h / source_h);
-    let layer_w = source_w * fit;
-    let layer_h = source_h * fit;
-    if !layer_w.is_finite() || !layer_h.is_finite() || layer_w <= 0.0 || layer_h <= 0.0 {
-        return None;
-    }
-
-    let local_x = left * layer_w;
-    let local_y = top * layer_h;
-    let quad_w = visible_w * layer_w;
-    let quad_h = visible_h * layer_h;
-
-    let anchor_x = transform.anchor.x.clamp(0.0, 1.0) * layer_w;
-    let anchor_y = transform.anchor.y.clamp(0.0, 1.0) * layer_h;
-    let position_x = canvas_w * 0.5 + transform.position.x * canvas_w * 0.5;
-    let position_y = canvas_h * 0.5 + transform.position.y * canvas_h * 0.5;
-    let radians = transform.rotation.to_radians();
-    let (sin_r, cos_r) = (radians.sin(), radians.cos());
-
-    let to_clip = |lx: f32, ly: f32| -> [f32; 2] {
-        let dx = (lx - anchor_x) * transform.scale;
-        let dy = (ly - anchor_y) * transform.scale;
-        let rx = cos_r * dx - sin_r * dy;
-        let ry = sin_r * dx + cos_r * dy;
-        [
-            (position_x + rx) / canvas_w * 2.0 - 1.0,
-            1.0 - (position_y + ry) / canvas_h * 2.0,
-        ]
+    let quad_w = visible_w * screen.pre_crop_size_px.x;
+    let quad_h = visible_h * screen.pre_crop_size_px.y;
+    // Flip mirrors the selected crop rectangle inside its own local bounds before anchor/
+    // rotation/scale; represent it by reversing the displayed UV direction.
+    let (uv_min_x, uv_size_x) = if transform.flip_x {
+        (1.0 - right, -visible_w)
+    } else {
+        (left, visible_w)
     };
-
-    let origin = to_clip(local_x, local_y);
-    let right_corner = to_clip(local_x + quad_w, local_y);
-    let bottom_corner = to_clip(local_x, local_y + quad_h);
+    let (uv_min_y, uv_size_y) = if transform.flip_y {
+        (1.0 - bottom, -visible_h)
+    } else {
+        (top, visible_h)
+    };
     Some(LayerGeometry {
         origin,
         x_axis: [right_corner[0] - origin[0], right_corner[1] - origin[1]],
         y_axis: [bottom_corner[0] - origin[0], bottom_corner[1] - origin[1]],
         quad_size: [quad_w, quad_h],
-        uv_min: [left, top],
-        uv_size: [visible_w, visible_h],
+        uv_min: [uv_min_x, uv_min_y],
+        uv_size: [uv_size_x, uv_size_y],
     })
 }
 
@@ -564,6 +715,30 @@ pub fn prepare_scene_with_override(
     max_texture_dimension_2d: u32,
     preview_override: Option<&PreviewOverride>,
 ) -> PreparedScene {
+    prepare_scene_with_override_and_options(
+        project,
+        time_us,
+        provider,
+        output_w,
+        output_h,
+        max_texture_dimension_2d,
+        preview_override,
+        SceneRenderOptions::default(),
+    )
+}
+
+/// Prepares visible layers with both a transient preview override and scene render options
+/// (preview-only `bypass_all_fx`). Export/MCP/still paths keep options at their defaults.
+pub fn prepare_scene_with_override_and_options(
+    project: &Project,
+    time_us: TimeUs,
+    provider: &mut dyn FrameProvider,
+    output_w: u32,
+    output_h: u32,
+    max_texture_dimension_2d: u32,
+    preview_override: Option<&PreviewOverride>,
+    options: SceneRenderOptions,
+) -> PreparedScene {
     let placements: Vec<(&PreviewOverride, &Clip, Option<std::sync::Arc<Clip>>)> = preview_override
         .into_iter()
         .flat_map(PreviewOverride::placements)
@@ -619,7 +794,7 @@ pub fn prepare_scene_with_override(
                 )
             });
         let mut active_slot: u8 = 0;
-        for (clip, timeline_start, fade_override) in original.chain(inserted) {
+        for (clip, timeline_start, placement_override) in original.chain(inserted) {
             if !clip.enabled {
                 continue;
             }
@@ -630,11 +805,29 @@ pub fn prepare_scene_with_override(
             let lane_slot = active_slot;
             active_slot = active_slot.saturating_add(1);
             let local_time = time_us.saturating_sub(timeline_start);
-            let sampled = clip.transform.sample(local_time);
+            let mut sampled = clip.transform.sample(local_time);
+            let mut crop = clip.crop;
+            if let Some(placement) = placement_override {
+                if let Some(position) = placement.position {
+                    sampled.position = position;
+                }
+                if let Some(scale) = placement.scale {
+                    sampled.scale = scale;
+                }
+                if let Some(rotation) = placement.rotation {
+                    sampled.rotation = rotation;
+                }
+                if let Some(override_crop) = placement.crop {
+                    crop = override_crop;
+                }
+                if let Some(fit) = placement.fit {
+                    sampled.fit = fit;
+                }
+            }
             let fade = video_fade_factor_with_override(
                 clip,
                 local_time,
-                fade_override.and_then(|placement| placement.video_fade),
+                placement_override.and_then(|placement| placement.video_fade),
             );
             let opacity = (sampled.opacity.clamp(0.0, 1.0) * fade).clamp(0.0, 1.0);
             if opacity <= 0.0 || !opacity.is_finite() {
@@ -642,7 +835,7 @@ pub fn prepare_scene_with_override(
             }
             let sampled_layer = clip.layer_params.sample(local_time);
 
-            let (content, source_w, source_h, uv_rotation, cache_key) = resolve_content(
+            let (content, source_w, source_h, sar, uv_rotation, cache_key) = resolve_content(
                 project,
                 clip,
                 &track.id,
@@ -654,8 +847,14 @@ pub fn prepare_scene_with_override(
                 canvas_hf,
                 max_texture_dimension_2d,
             );
-            let Some(geometry) = compute_geometry(
-                canvas_wf, canvas_hf, source_w, source_h, &sampled, &clip.crop,
+            let color_grade =
+                if options.bypass_all_fx || matches!(content, LayerContent::Placeholder) {
+                    None
+                } else {
+                    sample_color_grade(clip, local_time)
+                };
+            let Some(geometry) = compute_geometry_with_sar(
+                canvas_wf, canvas_hf, source_w, source_h, sar, &sampled, &crop,
             ) else {
                 continue;
             };
@@ -674,6 +873,7 @@ pub fn prepare_scene_with_override(
                 local_to_output_scale,
                 uv_rotation,
                 cache_key,
+                color_grade,
             });
         }
     }
@@ -682,6 +882,35 @@ pub fn prepare_scene_with_override(
         layers,
         decode_time,
     }
+}
+
+fn sample_color_grade(clip: &Clip, local_time: TimeUs) -> Option<SampledColorGrade> {
+    clip.effects
+        .iter()
+        .filter(|effect| effect.enabled)
+        .find_map(|effect| match &effect.kind {
+            EffectKind::ColorGrade {
+                exposure,
+                contrast,
+                saturation,
+                temperature,
+                tint,
+                lift,
+                gamma,
+                gain,
+                ..
+            } => Some(SampledColorGrade {
+                exposure: exposure.sample(local_time),
+                contrast: contrast.sample(local_time),
+                saturation: saturation.sample(local_time),
+                temperature: temperature.sample(local_time),
+                tint: tint.sample(local_time),
+                lift: lift.sample(local_time),
+                gamma: gamma.sample(local_time),
+                gain: gain.sample(local_time),
+            }),
+            _ => None,
+        })
 }
 
 /// Normalizes `rotation_deg` modulo 360 into counter-clockwise quarter turns (`0..=3`).
@@ -706,6 +935,30 @@ fn displayed_dimensions(width: u32, height: u32, quarters: u32) -> (u32, u32) {
     }
 }
 
+/// Returns the upright displayed logical dimensions (in pixels) after applying the asset's
+/// display rotation and sample aspect ratio. SAR scales coded width, which maps to upright
+/// displayed height for 90/270° quarter turns. Shared SSOT between compositor and gizmos.
+#[must_use]
+pub fn displayed_source_dimensions(
+    width: u32,
+    height: u32,
+    rotation_deg: i32,
+    sar: Rational,
+) -> (f32, f32) {
+    let quarters = rotation_quarters(rotation_deg);
+    let sar_x = if sar.is_valid() {
+        sar.num as f32 / sar.den as f32
+    } else {
+        1.0
+    };
+    let (display_w, display_h) = displayed_dimensions(width, height, quarters);
+    if quarters.is_multiple_of(2) {
+        (display_w as f32 * sar_x, display_h as f32)
+    } else {
+        (display_w as f32, display_h as f32 * sar_x)
+    }
+}
+
 fn resolve_content(
     project: &Project,
     clip: &Clip,
@@ -717,20 +970,43 @@ fn resolve_content(
     canvas_w: f32,
     canvas_h: f32,
     max_texture_dimension_2d: u32,
-) -> (LayerContent, f32, f32, u32, Option<LayerFrameKey>) {
+) -> (LayerContent, f32, f32, Rational, u32, Option<LayerFrameKey>) {
+    let sar_default = Rational::new(1, 1);
     let Some(asset_id) = clip.asset_id() else {
         // Text clips are rasterized in a later phase; Phase 1 draws the deterministic placeholder.
-        return (LayerContent::Placeholder, canvas_w, canvas_h, 0, None);
+        return (
+            LayerContent::Placeholder,
+            canvas_w,
+            canvas_h,
+            sar_default,
+            0,
+            None,
+        );
     };
     let Some(asset) = project.assets.get(asset_id) else {
-        return (LayerContent::Placeholder, canvas_w, canvas_h, 0, None);
+        return (
+            LayerContent::Placeholder,
+            canvas_w,
+            canvas_h,
+            sar_default,
+            0,
+            None,
+        );
     };
+    // SAR is baked into the upright displayed dimensions here (including the swapped axis for
+    // 90/270° display rotation), so geometry receives already-aspect-correct source dimensions.
+    let sar_unit = Rational::new(1, 1);
+    let asset_sar = asset.metadata.sar;
     let quarters = rotation_quarters(asset.metadata.rotation_deg);
     let meta_dims = (asset.metadata.width, asset.metadata.height);
     let has_meta_dims = meta_dims.0 > 0 && meta_dims.1 > 0;
     let fallback_dims = if has_meta_dims {
-        let (w, h) = displayed_dimensions(meta_dims.0, meta_dims.1, quarters);
-        (w as f32, h as f32)
+        displayed_source_dimensions(
+            meta_dims.0,
+            meta_dims.1,
+            asset.metadata.rotation_deg,
+            asset_sar,
+        )
     } else {
         (canvas_w, canvas_h)
     };
@@ -740,6 +1016,7 @@ fn resolve_content(
             LayerContent::Placeholder,
             fallback_dims.0,
             fallback_dims.1,
+            sar_unit,
             quarters,
             None,
         );
@@ -755,6 +1032,7 @@ fn resolve_content(
             LayerContent::Placeholder,
             fallback_dims.0,
             fallback_dims.1,
+            sar_unit,
             quarters,
             None,
         );
@@ -771,14 +1049,19 @@ fn resolve_content(
             let dims = if has_meta_dims {
                 fallback_dims
             } else {
-                let (w, h) = displayed_dimensions(frame.meta.width, frame.meta.height, quarters);
-                (w as f32, h as f32)
+                displayed_source_dimensions(
+                    frame.meta.width,
+                    frame.meta.height,
+                    asset.metadata.rotation_deg,
+                    asset_sar,
+                )
             };
             let cache_key = Some(LayerFrameKey::new(asset.id.clone(), source_time, &frame));
             (
                 LayerContent::Frame(frame),
                 dims.0,
                 dims.1,
+                sar_unit,
                 quarters,
                 cache_key,
             )
@@ -796,6 +1079,7 @@ fn resolve_content(
                 LayerContent::Placeholder,
                 fallback_dims.0,
                 fallback_dims.1,
+                sar_unit,
                 quarters,
                 None,
             )
@@ -810,6 +1094,7 @@ fn resolve_content(
                 LayerContent::Placeholder,
                 fallback_dims.0,
                 fallback_dims.1,
+                sar_unit,
                 quarters,
                 None,
             )
@@ -842,6 +1127,9 @@ mod tests {
             anchor: Vec2::new(0.5, 0.5),
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
+            fit: FitMode::Contain,
+            flip_x: false,
+            flip_y: false,
         }
     }
 
@@ -1102,6 +1390,11 @@ mod tests {
             source_start: 0,
             target_track_id: TrackId::from("titles"),
             timeline_start: 2_000_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         };
         Arc::make_mut(&mut project.timeline.tracks[0]).hidden = true;
         let mut provider = FailingProvider;
@@ -1152,9 +1445,14 @@ mod tests {
             source_start: 1_000_000,
             target_track_id: TrackId::from("t1"),
             timeline_start: 2_000_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         };
         assert_eq!(
-            trim_start.boundary_frame(kerframe_core::Rational::new(30, 1)),
+            trim_start.boundary_frame(Rational::new(30, 1)),
             Some(2_000_000)
         );
         assert!(
@@ -1192,8 +1490,13 @@ mod tests {
             source_start: 1_000_000,
             target_track_id: TrackId::from("t1"),
             timeline_start: 1_000_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         };
-        let fps = kerframe_core::Rational::new(30, 1);
+        let fps = Rational::new(30, 1);
         let end_boundary = trim_end.boundary_frame(fps);
         assert_eq!(end_boundary, Some(2_466_667));
         assert_eq!(
@@ -1265,6 +1568,11 @@ mod tests {
             source_start: 0,
             target_track_id: TrackId::from("t2"),
             timeline_start: 1_000_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         };
         let scene = prepare_scene_with_override(
             &project,
@@ -1314,6 +1622,11 @@ mod tests {
             source_start: 0,
             target_track_id: TrackId::from("t2"),
             timeline_start: 5_000_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         };
         let fallback =
             prepare_scene_with_override(&project, 0, &mut provider, 64, 36, 4096, Some(&unknown));
@@ -1370,6 +1683,11 @@ mod tests {
             source_start: 0,
             target_track_id: TrackId::from(track_id),
             timeline_start: start,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         };
         let nested = placement("n", "t3", 5_000_000, Vec::new());
         let sibling = placement("s", "t2", 5_000_000, vec![nested]);
@@ -1419,6 +1737,210 @@ mod tests {
     }
 
     #[test]
+    fn layer_screen_geometry_matches_fit_sar_crop_flip_rotation_and_compositor_quad() {
+        let mut transform = identity_transform();
+        // 16:9 source into 9:16 canvas: Contain letterboxes vertically.
+        let contain = LayerScreenGeometry::compute(
+            180.0,
+            320.0,
+            320.0,
+            180.0,
+            Rational::new(1, 1),
+            &transform,
+            &Crop::NONE,
+        )
+        .expect("contain geometry");
+        assert!((contain.pre_crop_size_px.x - 180.0).abs() < 1e-4);
+        assert!((contain.pre_crop_size_px.y - 101.25).abs() < 1e-4);
+        assert!((contain.corners[0].x - 0.0).abs() < 1e-4);
+        assert!((contain.corners[0].y - 109.375).abs() < 1e-4);
+        assert!((contain.corners[2].x - 180.0).abs() < 1e-4);
+        assert!((contain.corners[2].y - 210.625).abs() < 1e-4);
+
+        // Cover fills the height and crops horizontally.
+        transform.fit = FitMode::Cover;
+        let cover = LayerScreenGeometry::compute(
+            180.0,
+            320.0,
+            320.0,
+            180.0,
+            Rational::new(1, 1),
+            &transform,
+            &Crop::NONE,
+        )
+        .expect("cover geometry");
+        assert!((cover.pre_crop_size_px.y - 320.0).abs() < 1e-3);
+        assert!((cover.pre_crop_size_px.x - 568.8889).abs() < 1e-2);
+        assert!((cover.corners[0].x - (-194.4444)).abs() < 1e-2);
+        assert!((cover.corners[1].x - 374.4444).abs() < 1e-2);
+
+        // SAR scales the displayed source width before fitting.
+        transform = identity_transform();
+        let sar_geom = LayerScreenGeometry::compute(
+            320.0,
+            180.0,
+            160.0,
+            90.0,
+            Rational::new(2, 1),
+            &transform,
+            &Crop::NONE,
+        )
+        .expect("sar geometry");
+        assert!((sar_geom.pre_crop_size_px.x - 320.0).abs() < 1e-4);
+        assert!((sar_geom.pre_crop_size_px.y - 90.0).abs() < 1e-4);
+        assert!((sar_geom.corners[0].y - 45.0).abs() < 1e-4);
+
+        // 16:9 source into 16:9 canvas, 9:16 source into 16:9 canvas.
+        let vertical_contain = LayerScreenGeometry::compute(
+            320.0,
+            180.0,
+            90.0,
+            160.0,
+            Rational::new(1, 1),
+            &identity_transform(),
+            &Crop::NONE,
+        )
+        .expect("vertical contain");
+        assert!((vertical_contain.pre_crop_size_px.x - 101.25).abs() < 1e-4);
+        assert!((vertical_contain.pre_crop_size_px.y - 180.0).abs() < 1e-4);
+
+        // Rotation, non-center anchor and crop keep the anchor fixed and respect order.
+        transform = identity_transform();
+        transform.anchor = Vec2::new(0.25, 0.75);
+        transform.rotation = 90.0;
+        transform.scale = 0.5;
+        transform.position = Vec2::new(0.25, -0.5);
+        let crop = Crop {
+            left: 0.1,
+            right: 0.2,
+            top: 0.05,
+            bottom: 0.15,
+        };
+        let rotated = LayerScreenGeometry::compute(
+            320.0,
+            180.0,
+            320.0,
+            180.0,
+            Rational::new(1, 1),
+            &transform,
+            &crop,
+        )
+        .expect("rotated geometry");
+        let expected_anchor = Vec2::new(320.0 * 0.5 + 0.25 * 160.0, 180.0 * 0.5 - 0.5 * 90.0);
+        assert!((rotated.anchor_canvas.x - expected_anchor.x).abs() < 1e-4);
+        assert!((rotated.anchor_canvas.y - expected_anchor.y).abs() < 1e-4);
+        assert!((rotated.local_x_axis.x - 0.0).abs() < 1e-6);
+        assert!((rotated.local_x_axis.y - 1.0).abs() < 1e-6);
+        assert!((rotated.local_y_axis.x + 1.0).abs() < 1e-6);
+        // Visible quad dimensions: 0.7 * 320 = 224 wide, 0.8 * 180 = 144 tall before scale.
+        let quad_geom = compute_geometry_with_sar(
+            320.0,
+            180.0,
+            320.0,
+            180.0,
+            Rational::new(1, 1),
+            &transform,
+            &crop,
+        )
+        .expect("clip geometry");
+        assert!((quad_geom.quad_size[0] - 224.0).abs() < 1e-4);
+        assert!((quad_geom.quad_size[1] - 144.0).abs() < 1e-4);
+        // Failed corners map back to canvas pixels matching the compositor affine quad.
+        for (index, clip_corner) in [
+            quad_geom.origin,
+            [
+                quad_geom.origin[0] + quad_geom.x_axis[0],
+                quad_geom.origin[1] + quad_geom.x_axis[1],
+            ],
+            [
+                quad_geom.origin[0] + quad_geom.x_axis[0] + quad_geom.y_axis[0],
+                quad_geom.origin[1] + quad_geom.x_axis[1] + quad_geom.y_axis[1],
+            ],
+            [
+                quad_geom.origin[0] + quad_geom.y_axis[0],
+                quad_geom.origin[1] + quad_geom.y_axis[1],
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let canvas_x = (clip_corner[0] + 1.0) * 0.5 * 320.0;
+            let canvas_y = (1.0 - clip_corner[1]) * 0.5 * 180.0;
+            assert!((rotated.corners[index].x - canvas_x).abs() < 1e-3);
+            assert!((rotated.corners[index].y - canvas_y).abs() < 1e-3);
+        }
+
+        // Flips reverse the displayed UV direction without moving cropped corners.
+        transform = identity_transform();
+        transform.flip_x = true;
+        transform.flip_y = true;
+        let flipped = compute_geometry_with_sar(
+            320.0,
+            180.0,
+            320.0,
+            180.0,
+            Rational::new(1, 1),
+            &transform,
+            &crop,
+        )
+        .expect("flipped geometry");
+        assert!((flipped.uv_min[0] - 0.8).abs() < 1e-6);
+        assert!((flipped.uv_size[0] + 0.7).abs() < 1e-6);
+        assert!((flipped.uv_min[1] - 0.85).abs() < 1e-6);
+        assert!((flipped.uv_size[1] + 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sar_is_applied_before_display_rotation_swap() {
+        let (width, height) = displayed_source_dimensions(160, 90, 90, Rational::new(2, 1));
+        assert!((width - 90.0).abs() < 1e-6);
+        assert!((height - 320.0).abs() < 1e-6);
+        let (width, height) = displayed_source_dimensions(160, 90, 270, Rational::new(2, 1));
+        assert!((width - 90.0).abs() < 1e-6);
+        assert!((height - 320.0).abs() < 1e-6);
+        let (width, height) = displayed_source_dimensions(160, 90, 0, Rational::new(2, 1));
+        assert!((width - 320.0).abs() < 1e-6);
+        assert!((height - 90.0).abs() < 1e-6);
+        let (width, height) = displayed_source_dimensions(160, 90, 180, Rational::new(2, 1));
+        assert!((width - 320.0).abs() < 1e-6);
+        assert!((height - 90.0).abs() < 1e-6);
+
+        let mut project = Project::new(kerframe_core::CanvasSettings {
+            width: 180,
+            height: 320,
+            ..kerframe_core::CanvasSettings::default()
+        });
+        let asset = kerframe_core::online_asset(kerframe_core::Asset::new(
+            AssetId::from("a1"),
+            AssetKind::Image,
+            "img.png",
+            "",
+            kerframe_core::AssetMetadata {
+                width: 160,
+                height: 90,
+                rotation_deg: 90,
+                sar: Rational::new(2, 1),
+                ..kerframe_core::AssetMetadata::default()
+            },
+        ));
+        project.assets.insert(asset.id.clone(), Arc::new(asset));
+        let mut track = Track::new(TrackId::from("t1"), TrackKind::Video, "Video");
+        track.clips.push(Arc::new(Clip::new_media(
+            ClipId::from("c1"),
+            AssetId::from("a1"),
+            0,
+            0,
+            1_000_000,
+        )));
+        project.push_track(track);
+        let mut provider = FailingProvider;
+        let scene = prepare_scene(&project, 0, &mut provider, 180, 320, 4096);
+        assert_eq!(scene.layers.len(), 1);
+        assert!((scene.layers[0].geometry.quad_size[0] - 90.0).abs() < 1e-3);
+        assert!((scene.layers[0].geometry.quad_size[1] - 320.0).abs() < 1e-3);
+    }
+
+    #[test]
     fn ripple_trim_start_preview_keeps_original_start_and_shortened_end() {
         let mut project = Project::new(kerframe_core::CanvasSettings::default());
         let mut track = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
@@ -1437,6 +1959,11 @@ mod tests {
             source_start: 1_000_000,
             target_track_id: TrackId::from("t1"),
             timeline_start: 1_000_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         };
         let mut provider = FailingProvider;
         let mut visible = |time_us| {

@@ -139,6 +139,9 @@ fn export_project(width: u32, height: u32, duration_us: i64) -> Project {
         anchor: Vec2::new(0.5, 0.5),
         opacity: kerframe_core::Animated::Static(0.85),
         blend_mode: BlendMode::Normal,
+        fit: kerframe_core::FitMode::Contain,
+        flip_x: false,
+        flip_y: false,
     };
     fg_clip.crop = Crop {
         left: 0.1,

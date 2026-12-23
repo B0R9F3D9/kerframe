@@ -1,5 +1,13 @@
 //! Preview player shader widget and lock-free VU/LUFS meter widget.
 
+pub mod overlay;
+
+pub use overlay::{
+    CanvasMapping, GizmoEdit, GizmoEditValue, GizmoHandle, OverlayInstance, OverlayState,
+    PlayerOverlayPipeline, PlayerOverlayPrimitive, PlayerOverlayProgram, SafeZoneMode,
+    ViewportDisplayOptions,
+};
+
 use std::mem::size_of;
 use std::sync::Arc;
 

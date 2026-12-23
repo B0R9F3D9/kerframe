@@ -101,8 +101,8 @@ use kerframe_media::FrameProvider;
 use crate::error::RenderError;
 use crate::frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
 use crate::scene::{
-    LayerContent, PreparedLayer, PreparedScene, PreviewOverride, prepare_scene,
-    prepare_scene_with_override,
+    LayerContent, PreparedLayer, PreparedScene, PreviewOverride, SceneRenderOptions, prepare_scene,
+    prepare_scene_with_override_and_options,
 };
 use std::sync::Arc;
 
@@ -462,7 +462,7 @@ impl Compositor {
         height: u32,
         preview_override: Option<&PreviewOverride>,
     ) -> Result<RgbaFrame, RenderError> {
-        let (frame, _timings) = self.render_rgba8_timed_with_override(
+        self.render_rgba8_frame_with_override_and_options(
             device,
             queue,
             project,
@@ -471,6 +471,38 @@ impl Compositor {
             width,
             height,
             preview_override,
+            SceneRenderOptions::default(),
+        )
+    }
+
+    /// Renders RGBA8 with a transient preview override and scene render options (preview-only
+    /// effects bypass). Export/render_frame callers keep the default options.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public preview render API mirrors the existing override variant"
+    )]
+    pub fn render_rgba8_frame_with_override_and_options(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+        preview_override: Option<&PreviewOverride>,
+        options: SceneRenderOptions,
+    ) -> Result<RgbaFrame, RenderError> {
+        let (frame, _timings) = self.render_rgba8_timed_with_override_and_options(
+            device,
+            queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+            preview_override,
+            options,
         )?;
         Ok(frame)
     }
@@ -583,10 +615,24 @@ impl Compositor {
         gpu_timing: bool,
     ) -> Result<PendingFrame, RenderError> {
         self.submit_output_timed_with_override(
-            device, queue, project, time_us, provider, width, height, format, None, gpu_timing,
+            device,
+            queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+            format,
+            None,
+            gpu_timing,
+            SceneRenderOptions::default(),
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal shared render path threads format, override, timing and options"
+    )]
     fn submit_output_timed_with_override(
         &self,
         device: &wgpu::Device,
@@ -599,6 +645,7 @@ impl Compositor {
         format: OutputFormat,
         preview_override: Option<&PreviewOverride>,
         gpu_timing: bool,
+        options: SceneRenderOptions,
     ) -> Result<PendingFrame, RenderError> {
         self.submit_scene_timed(
             device,
@@ -609,7 +656,7 @@ impl Compositor {
             format,
             gpu_timing,
             |limit| {
-                prepare_scene_with_override(
+                prepare_scene_with_override_and_options(
                     project,
                     time_us,
                     provider,
@@ -617,6 +664,7 @@ impl Compositor {
                     height,
                     limit,
                     preview_override,
+                    options,
                 )
             },
         )
@@ -905,6 +953,35 @@ impl Compositor {
         height: u32,
         preview_override: Option<&PreviewOverride>,
     ) -> Result<(RgbaFrame, FrameTimings), RenderError> {
+        self.render_rgba8_timed_with_override_and_options(
+            device,
+            queue,
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+            preview_override,
+            SceneRenderOptions::default(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal RGBA8 path threads override and scene options"
+    )]
+    pub(crate) fn render_rgba8_timed_with_override_and_options(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+        preview_override: Option<&PreviewOverride>,
+        options: SceneRenderOptions,
+    ) -> Result<(RgbaFrame, FrameTimings), RenderError> {
         let pending = self.submit_output_timed_with_override(
             device,
             queue,
@@ -916,6 +993,7 @@ impl Compositor {
             OutputFormat::Rgba8,
             preview_override,
             false,
+            options,
         )?;
         let (output, timings) = self.finish_pending(device, pending)?;
         match output {

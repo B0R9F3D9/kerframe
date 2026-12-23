@@ -867,6 +867,11 @@ pub(super) fn preview_override_for(
                 timeline_start,
                 video_fade: None,
                 group: Vec::new(),
+                position: None,
+                scale: None,
+                rotation: None,
+                crop: None,
+                fit: None,
             });
         }
     }
@@ -880,6 +885,11 @@ pub(super) fn preview_override_for(
         timeline_start: candidate.timeline_start,
         video_fade: None,
         group,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     })
 }
 

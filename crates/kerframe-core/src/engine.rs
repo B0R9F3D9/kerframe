@@ -232,6 +232,8 @@ enum MergeProperty {
     TransformPosition,
     TransformScale,
     TransformRotation,
+    TransformFit,
+    TransformFlip,
     TransformAnchor,
     Opacity,
     VideoFade,
@@ -805,6 +807,16 @@ fn derive_merge_key(
         PropertyChange::TransformRotation { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
             MergeProperty::TransformRotation,
+            MergeOperation::Set,
+        ),
+        PropertyChange::TransformFit { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            MergeProperty::TransformFit,
+            MergeOperation::Set,
+        ),
+        PropertyChange::TransformFlip { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            MergeProperty::TransformFlip,
             MergeOperation::Set,
         ),
         PropertyChange::TransformAnchor { clip_id, .. } => (

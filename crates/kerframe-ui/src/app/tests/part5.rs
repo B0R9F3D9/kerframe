@@ -366,6 +366,11 @@ fn rejected_move_clips_cancels_transient_preview_override() -> Result<(), Box<dy
         source_start: 1_000_000,
         target_track_id: TrackId::from("t2"),
         timeline_start: 5_000_000,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
     let _ = begin_move_preview(&app, placement);
     assert!(app.preview_override().is_some());

@@ -22,6 +22,7 @@ use crate::fonts;
 use crate::player::MetersProgram;
 use crate::player::PlayerFrameState;
 use crate::player::PlayerProgram;
+use crate::player::overlay::{PlayerOverlayProgram, SafeZoneMode};
 use crate::style;
 use crate::style::button_ghost;
 use crate::style::panel_container;
@@ -178,33 +179,26 @@ impl App {
         let player_widget = shader(player.with_canvas(dimensions, self.native_zoom))
             .width(Fill)
             .height(Fill);
-        let mut player_widget = iced::widget::stack![player_widget].width(Fill).height(Fill);
-        if self.safe_zones {
-            let ratio = c.width as f32 / c.height.max(1) as f32;
-            player_widget = player_widget.push(iced::widget::responsive(move |bounds| {
-                let width = bounds.width.min(bounds.height * ratio);
-                let height = width / ratio;
-                let guide = |factor: f32| {
-                    container(space())
-                        .width(width * factor)
-                        .height(height * factor)
-                        .style(|_| container::Style {
-                            border: iced::Border {
-                                color: self.tokens.ui.text_primary.to_iced().scale_alpha(0.55),
-                                width: self.tokens.metrics.border_width,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        })
-                };
-                container(iced::widget::stack![
-                    container(guide(0.9)).center(Fill),
-                    container(guide(0.8)).center(Fill)
-                ])
-                .center(Fill)
-                .into()
-            }));
-        }
+        let on_gizmo_commit: Arc<dyn Fn(crate::player::GizmoEdit) -> Message + Send + Sync> =
+            Arc::new(|edit| Message::CommitGizmoEdit(Box::new(edit)));
+        let overlay_program = PlayerOverlayProgram::new(
+            self.tokens.clone(),
+            Arc::clone(&self.snapshot),
+            Arc::clone(&self.preview_controller),
+            Arc::clone(&playhead),
+            Arc::clone(&is_playing),
+            on_gizmo_commit,
+        )
+        .with_selection(&self.selected_clips)
+        .with_display(self.viewport_display)
+        .with_source_active(self.browser.is_active())
+        .with_native_zoom(self.native_zoom)
+        .with_scale_factor(self.window_scale_factor)
+        .with_primitive_id(self.overlay_primitive_id);
+        let overlay_widget = shader(overlay_program).width(Fill).height(Fill);
+        let mut player_widget = iced::widget::stack![player_widget, overlay_widget]
+            .width(Fill)
+            .height(Fill);
         if let Some(error) = preview_failure {
             let tokens = self.tokens.clone();
             let card_tokens = self.tokens.clone();
@@ -395,6 +389,42 @@ impl App {
         let timeline_controls = menu::right_click_area(0.0, timeline_controls_inner, |point| {
             Message::PanelMenu(point, PanelKind::Timeline)
         });
+        let source_active = self.browser.is_active();
+        let fit_target = self.fit_control_target();
+        let fit_enabled = fit_target.is_some();
+        let current_fit = fit_target.map(|(_, fit)| fit);
+        let fit_controls = row![
+            self.segment_button_enabled(
+                "Contain",
+                current_fit == Some(kerframe_core::FitMode::Contain),
+                fit_enabled,
+                Message::SetClipFit(kerframe_core::FitMode::Contain),
+                "Contain — fit the clip inside the canvas",
+            ),
+            self.segment_button_enabled(
+                "Cover",
+                current_fit == Some(kerframe_core::FitMode::Cover),
+                fit_enabled,
+                Message::SetClipFit(kerframe_core::FitMode::Cover),
+                "Cover — fill the frame (Заполнить кадр)",
+            ),
+        ]
+        .spacing(scale)
+        .align_y(Alignment::Center);
+        let mut safe_controls = row![].spacing(scale).align_y(Alignment::Center);
+        for (mode, label) in [
+            (SafeZoneMode::Off, "Off"),
+            (SafeZoneMode::Broadcast16x9, "16:9"),
+            (SafeZoneMode::VerticalShorts9x16, "9:16"),
+        ] {
+            safe_controls = safe_controls.push(self.segment_button_enabled(
+                label,
+                self.viewport_display.safe_zones == mode,
+                !source_active,
+                Message::SetSafeZoneMode(mode),
+                mode.full_name(),
+            ));
+        }
         let program_bar = container(
             row![
                 self.toolbar_toggle(
@@ -407,8 +437,13 @@ impl App {
                     !self.browser.is_active(),
                     Message::Browser(browser::Event::Program(false))
                 ),
+                self.divider(),
+                fit_controls,
+                self.divider(),
+                safe_controls,
+                self.divider(),
+                self.bypass_fx_button(self.viewport_display.bypass_all_fx, !source_active),
                 space::horizontal(),
-                self.toolbar_toggle("Safe zones", self.safe_zones, Message::ToggleSafe),
                 self.toolbar_toggle(
                     if self.native_zoom {
                         "100%"

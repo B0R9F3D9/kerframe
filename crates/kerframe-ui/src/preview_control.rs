@@ -34,6 +34,7 @@ pub enum InteractiveEditKind {
     FadeDrag,
     MarkerDrag,
     Scrub,
+    Gizmo,
 }
 
 /// Active interactive edit identity exposed for a future `BusyInteractiveEdit` guard.
@@ -46,7 +47,7 @@ pub struct ActiveInteractiveEdit {
 }
 
 /// Transient clip placement published by a move drag into the shared lock-free slot.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActivePreviewOverride {
     pub identity: u64,
     pub revision: u64,
@@ -69,6 +70,7 @@ struct ControlState {
     active_edit: Option<ActiveInteractiveEdit>,
     next_generation: u64,
     interactive_scrub: bool,
+    bypass_all_fx: bool,
     scrub_generation: u64,
     scrub_last_seek_at: Option<Instant>,
     deadline: Option<(u64, Instant)>,
@@ -154,6 +156,7 @@ impl ControllerInner {
             viewport_height,
             preview_override: None,
             interactive_scrub: state.interactive_scrub,
+            bypass_all_fx: state.bypass_all_fx,
         }
     }
 
@@ -290,6 +293,7 @@ impl PreviewController {
                 active_edit: None,
                 next_generation: 0,
                 interactive_scrub: false,
+                bypass_all_fx: false,
                 scrub_generation: 0,
                 scrub_last_seek_at: None,
                 deadline: None,
@@ -322,6 +326,21 @@ impl PreviewController {
 
     pub(crate) fn set_preview_scale(&self, scale: PreviewScale) {
         self.inner.lock_state().preview_scale = scale;
+    }
+
+    /// Preview-only FX bypass flag; never mutates the project or creates an interactive edit.
+    pub fn set_bypass_all_fx(&self, bypass: bool) {
+        let mut state = self.inner.lock_state();
+        if state.bypass_all_fx == bypass {
+            return;
+        }
+        state.bypass_all_fx = bypass;
+        self.inner.submit_locked(&mut state);
+    }
+
+    #[must_use]
+    pub fn bypass_all_fx(&self) -> bool {
+        self.inner.lock_state().bypass_all_fx
     }
 
     pub(crate) fn set_viewport_size(&self, width: u32, height: u32) {
@@ -957,6 +976,11 @@ mod tests {
             source_start: 0,
             target_track_id: "t".into(),
             timeline_start: 100_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         };
         controller.move_preview(second, Some(placement.clone()));
         assert_eq!(controller.preview_override().as_ref(), Some(&placement));

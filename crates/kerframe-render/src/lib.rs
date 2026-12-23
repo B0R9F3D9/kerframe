@@ -157,7 +157,10 @@ pub use preview::{
     PREVIEW_RING_SLOTS, PreviewBackend, PreviewFrame, PreviewImage, PreviewRenderer,
     PreviewRendererConfig, PreviewRequest, PreviewScale,
 };
-pub use scene::PreviewOverride;
+pub use scene::{
+    LayerScreenGeometry, PreviewOverride, SampledColorGrade, SceneRenderOptions,
+    compute_layer_screen_geometry, displayed_source_dimensions,
+};
 pub use still::{
     StillFormat, StillFrameResult, encode_still, export_still_frame, resolve_still_format,
 };

@@ -2,6 +2,7 @@
 
 mod diagnostics;
 pub use diagnostics::GpuDiagnosticDetails;
+mod background;
 pub mod gpu_context;
 mod init;
 pub mod present;

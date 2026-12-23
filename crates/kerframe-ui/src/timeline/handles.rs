@@ -514,6 +514,11 @@ impl TimelineProgram<'_> {
                                         source_start: target_clip.timeline_start,
                                         target_track_id: target_track.id.clone(),
                                         timeline_start: target_clip.timeline_start,
+                                        position: None,
+                                        scale: None,
+                                        rotation: None,
+                                        crop: None,
+                                        fit: None,
                                     });
                                 }
                                 if delta != 0 {
@@ -548,6 +553,11 @@ impl TimelineProgram<'_> {
                                                 source_start: other.timeline_start,
                                                 target_track_id: track.id.clone(),
                                                 timeline_start: new_start,
+                                                position: None,
+                                                scale: None,
+                                                rotation: None,
+                                                crop: None,
+                                                fit: None,
                                             });
                                         }
                                     }
@@ -561,6 +571,11 @@ impl TimelineProgram<'_> {
                                     target_track_id: t.id.clone(),
                                     timeline_start: c.timeline_start,
                                     trim: Some((*edge, clamped)),
+                                    position: None,
+                                    scale: None,
+                                    rotation: None,
+                                    crop: None,
+                                    fit: None,
                                 });
                                 Some(if targets.len() == 1 {
                                     Cmd::RippleTrimClip {
@@ -619,6 +634,11 @@ impl TimelineProgram<'_> {
                                         source_start: partner_clip.timeline_start,
                                         target_track_id: partner_track.id.clone(),
                                         timeline_start: partner_trimmed.timeline_start,
+                                        position: None,
+                                        scale: None,
+                                        rotation: None,
+                                        crop: None,
+                                        fit: None,
                                     });
                                     commands.push(Cmd::TrimClip {
                                         clip_id: target.clone(),
@@ -634,6 +654,11 @@ impl TimelineProgram<'_> {
                                     target_track_id: t.id.clone(),
                                     timeline_start: trimmed.timeline_start,
                                     trim: Some((*edge, clamped)),
+                                    position: None,
+                                    scale: None,
+                                    rotation: None,
+                                    crop: None,
+                                    fit: None,
                                 });
                                 d.extra_commands = commands.into_iter().skip(1).collect();
                                 Some(Cmd::TrimClip {
@@ -708,6 +733,11 @@ impl TimelineProgram<'_> {
                                 source_start: c.timeline_start,
                                 target_track_id: track.id.clone(),
                                 timeline_start: c.timeline_start,
+                                position: None,
+                                scale: None,
+                                rotation: None,
+                                crop: None,
+                                fit: None,
                             });
                         }
                         let current = fade_duration(c, *kind);

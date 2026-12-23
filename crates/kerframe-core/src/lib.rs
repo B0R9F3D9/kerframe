@@ -81,7 +81,7 @@ pub use engine::{
 pub use error::CoreError;
 pub use export::*;
 pub use geometry::{
-    AnimatedValue, BlendMode, Crop, LayerParam, LayerParams, Mask, MaskKind, Rgba,
+    AnimatedValue, BlendMode, Crop, FitMode, LayerParam, LayerParams, Mask, MaskKind, Rgba,
     SampledLayerParams, SampledTransform, Transform, Vec2,
 };
 pub use ids::{

@@ -80,6 +80,10 @@
 //   row4: border_color linear premultiplied RGBA
 //   row5: canvas_size.xy (output pixels), local_to_output_scale, uv_rotation (0/1/2/3)
 //   row6: backdrop_aabb_origin.xy (output pixels; only used when BACKDROP_MULTIPLY), 0, 0
+//   row7: exposure, contrast, saturation, temperature
+//   row8: tint, lift.rgb
+//   row9: gamma.rgb, gain.r
+//   row10: gain.gb, has_color_grade flag, 0
 
 override FAST_PATH: bool = false;
 override IS_PLACEHOLDER: bool = false;
@@ -93,6 +97,10 @@ struct LayerUniforms {
     row4: vec4<f32>,
     row5: vec4<f32>,
     row6: vec4<f32>,
+    row7: vec4<f32>,
+    row8: vec4<f32>,
+    row9: vec4<f32>,
+    row10: vec4<f32>,
 };
 
 @group(0) @binding(0) var<storage, read> layers: array<LayerUniforms>;
@@ -144,8 +152,14 @@ fn sample_layer(
     // the coded texture dimensions for the half-texel inset.
     let disp_dims = select(tex_dims, tex_dims.yx, (q & 1) == 1);
     let half_texel = 0.5 / disp_dims;
-    let lo = layer.row2.xy + half_texel;
-    let hi = layer.row2.xy + layer.row2.zw - half_texel;
+    // Flips reverse the displayed UV direction by carrying a negative uv_size; inset each
+    // endpoint toward the interior along that direction before clamping.
+    let direction = vec2<f32>(
+        select(-1.0, 1.0, layer.row2.z >= 0.0),
+        select(-1.0, 1.0, layer.row2.w >= 0.0),
+    );
+    let lo = layer.row2.xy + half_texel * direction;
+    let hi = layer.row2.xy + layer.row2.zw - half_texel * direction;
     let clamped_uv = clamp(display_uv, min(lo, hi), max(lo, hi));
     let uv = rotate_display_uv(clamped_uv, layer.row5.w);
     let grad_x = rotate_grad(d_uv_dx, q);
@@ -188,6 +202,57 @@ fn placeholder_color(canvas_px: vec2<f32>, canvas_size: vec2<f32>) -> vec4<f32> 
     let dark_color = vec3<f32>(0.055, 0.055, 0.065);
     let light_color = vec3<f32>(0.14, 0.14, 0.17);
     return vec4<f32>(mix(dark_color, light_color, stripe), 1.0);
+}
+
+fn color_grade_srgb_oetf(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let low = 12.92 * x;
+    let high = fma(
+        exp2(log2(max(x, vec3<f32>(0.0031308))) * vec3<f32>(1.0 / 2.4)),
+        vec3<f32>(1.055),
+        vec3<f32>(-0.055),
+    );
+    return select(high, low, x <= vec3<f32>(0.0031308));
+}
+
+fn color_grade_srgb_eotf(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let low = x / 12.92;
+    let high = exp2(log2((max(x, vec3<f32>(0.04045)) + 0.055) / 1.055) * 2.4);
+    return select(high, low, x <= vec3<f32>(0.04045));
+}
+
+fn apply_color_grade(layer: LayerUniforms, source: vec4<f32>) -> vec4<f32> {
+    if (layer.row10.z < 0.5) {
+        return source;
+    }
+    let a = clamp(source.a, 0.0, 1.0);
+    var rgb = select(
+        vec3<f32>(0.0, 0.0, 0.0),
+        source.rgb / max(a, 1.0e-5),
+        a > 1.0e-5,
+    );
+    // Exposure and white balance operate in linear light.
+    rgb = rgb * exp2(clamp(layer.row7.x, -10.0, 10.0));
+    let temperature = clamp(layer.row7.w, -1.0, 1.0);
+    let tint = clamp(layer.row8.x, -1.0, 1.0);
+    let wb = vec3<f32>(
+        1.0 + 0.20 * temperature + 0.10 * tint,
+        1.0 - 0.20 * tint,
+        1.0 - 0.20 * temperature + 0.10 * tint,
+    );
+    rgb = clamp(max(rgb * wb, vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(65000.0));
+    // Contrast, LGG and saturation operate in display-referred working gamma.
+    var g = color_grade_srgb_oetf(rgb);
+    g = (g - vec3<f32>(0.5)) * clamp(layer.row7.y, 0.0, 4.0) + vec3<f32>(0.5);
+    let lift = vec3<f32>(layer.row8.y, layer.row8.z, layer.row8.w);
+    let gamma = max(vec3<f32>(layer.row9.x, layer.row9.y, layer.row9.z), vec3<f32>(0.1));
+    let gain = vec3<f32>(layer.row9.w, layer.row10.x, layer.row10.y);
+    g = pow(max(g * gain + lift, vec3<f32>(0.0)), vec3<f32>(1.0) / gamma);
+    let luma = dot(g, vec3<f32>(0.2126, 0.7152, 0.0722));
+    g = mix(vec3<f32>(luma), g, clamp(layer.row7.z, 0.0, 4.0));
+    let linear = color_grade_srgb_eotf(g);
+    return vec4<f32>(linear * a, a);
 }
 
 @vertex
@@ -242,10 +307,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (FAST_PATH) {
         // Fast variants are only selected for non-placeholder layers.
         source = sample_layer(layer, in.display_uv, d_uv_dx, d_uv_dy);
+        source = apply_color_grade(layer, source);
     } else if (IS_PLACEHOLDER) {
         source = placeholder_color(in.position.xy, layer.row5.xy);
     } else {
         source = sample_layer(layer, in.display_uv, d_uv_dx, d_uv_dy);
+        source = apply_color_grade(layer, source);
     }
 
     // Screen-space local-position derivatives are exact for the affine quad transform. Combined

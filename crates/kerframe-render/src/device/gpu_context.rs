@@ -1,104 +1,15 @@
 //! Unified render context shared by preview, export, MCP renders and headless tests.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::device::DeviceLostHandler;
+use crate::device::background::BackgroundPacer;
 use crate::device::present::PreviewPresentTracker;
-use crate::scene::{PreparedScene, prepare_scene_with_override};
+use crate::scene::PreparedScene;
 use crate::{Compositor, FrameTimings, PreviewOverride, RenderDevice, RenderError, RgbaFrame};
 use kerframe_core::{Project, TimeUs};
 use kerframe_media::FrameProvider;
-
-struct BackgroundState {
-    credit: bool,
-    running: bool,
-    foreground_active: bool,
-    closed: bool,
-}
-
-struct RunningGuard<'a> {
-    pacer: &'a BackgroundPacer,
-}
-
-impl Drop for RunningGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = self
-            .pacer
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.running = false;
-        self.pacer.ready.notify_all();
-    }
-}
-
-/// Serializes optional background GPU work: paced to one submission per foreground frame
-/// while foreground is active, and serialized only by `running` during idle.
-struct BackgroundPacer {
-    state: Mutex<BackgroundState>,
-    ready: Condvar,
-}
-
-impl BackgroundPacer {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(BackgroundState {
-                credit: true,
-                running: false,
-                foreground_active: false,
-                closed: false,
-            }),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn run<R>(&self, job: impl FnOnce() -> R) -> Option<R> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if state.closed {
-                return None;
-            }
-            if !state.running && (!state.foreground_active || state.credit) {
-                break;
-            }
-            state = self
-                .ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        if state.foreground_active {
-            state.credit = false;
-        }
-        state.running = true;
-        drop(state);
-        let guard = RunningGuard { pacer: self };
-        let result = job();
-        drop(guard);
-        Some(result)
-    }
-
-    fn foreground_frame(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.credit = true;
-        self.ready.notify_all();
-    }
-
-    fn set_foreground_active(&self, active: bool) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.foreground_active != active {
-            state.foreground_active = active;
-            state.credit = false;
-            self.ready.notify_all();
-        }
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.closed = true;
-        self.ready.notify_all();
-    }
-}
 
 /// Tier-2 GPU planar output format (`R8`/`RG8` for NV12, `R16`/`RG16` for P010).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,12 +217,7 @@ impl GpuContext {
 
     #[cfg(test)]
     pub(crate) fn background_pacing_state_for_test(&self) -> (bool, bool) {
-        let state = self
-            .background
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        (state.foreground_active, state.credit)
+        self.background.pacing_state()
     }
 
     #[cfg(test)]
@@ -350,6 +256,7 @@ impl GpuContext {
         width: u32,
         height: u32,
         preview_override: Option<&PreviewOverride>,
+        options: crate::SceneRenderOptions,
         target_view: &wgpu::TextureView,
     ) -> Result<(u64, FrameTimings), RenderError> {
         if self.is_lost() {
@@ -362,7 +269,7 @@ impl GpuContext {
         let PreparedScene {
             layers,
             decode_time,
-        } = prepare_scene_with_override(
+        } = crate::scene::prepare_scene_with_override_and_options(
             project,
             time_us,
             provider,
@@ -370,6 +277,7 @@ impl GpuContext {
             height,
             limits.max_texture_dimension_2d,
             preview_override,
+            options,
         );
         let result = {
             let compositor = self
@@ -593,11 +501,33 @@ impl GpuContext {
         height: u32,
         preview_override: Option<&PreviewOverride>,
     ) -> Result<RgbaFrame, RenderError> {
+        self.render_rgba8_with_override_and_options(
+            project,
+            time_us,
+            provider,
+            width,
+            height,
+            preview_override,
+            crate::SceneRenderOptions::default(),
+        )
+    }
+
+    /// Renders RGBA8 with preview override and scene render options (preview-only FX bypass).
+    pub fn render_rgba8_with_override_and_options(
+        &self,
+        project: &Project,
+        time_us: TimeUs,
+        provider: &mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+        preview_override: Option<&PreviewOverride>,
+        options: crate::SceneRenderOptions,
+    ) -> Result<RgbaFrame, RenderError> {
         let compositor = self
             .compositor
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        compositor.render_rgba8_frame_with_override(
+        compositor.render_rgba8_frame_with_override_and_options(
             &self.device,
             &self.queue,
             project,
@@ -606,6 +536,7 @@ impl GpuContext {
             width,
             height,
             preview_override,
+            options,
         )
     }
 
@@ -1169,16 +1100,43 @@ mod tests {
         let (_large_tex, large_view) =
             create_preview_target(&context, 8, 8, wgpu::TextureFormat::Rgba8UnormSrgb);
         assert_eq!(context.preview_output_cache_stats(), (0, 0));
-        context.render_preview_to_view(&project, 0, &mut provider, 4, 4, None, &small_view)?;
+        context.render_preview_to_view(
+            &project,
+            0,
+            &mut provider,
+            4,
+            4,
+            None,
+            crate::SceneRenderOptions::default(),
+            &small_view,
+        )?;
         assert_eq!(context.preview_output_cache_stats(), (1, 1));
-        context.render_preview_to_view(&project, 0, &mut provider, 4, 4, None, &small_view)?;
+        context.render_preview_to_view(
+            &project,
+            0,
+            &mut provider,
+            4,
+            4,
+            None,
+            crate::SceneRenderOptions::default(),
+            &small_view,
+        )?;
         assert_eq!(
             context.preview_output_cache_stats(),
             (1, 1),
             "stable work view must reuse the cached preview bind group"
         );
         // Resize recreates the work texture/view and invalidates the old bind group.
-        context.render_preview_to_view(&project, 0, &mut provider, 8, 8, None, &large_view)?;
+        context.render_preview_to_view(
+            &project,
+            0,
+            &mut provider,
+            8,
+            8,
+            None,
+            crate::SceneRenderOptions::default(),
+            &large_view,
+        )?;
         assert_eq!(context.preview_output_cache_stats(), (2, 1));
         context
             .compositor
@@ -1186,7 +1144,16 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_output_buffer_pool();
         assert_eq!(context.preview_output_cache_stats(), (2, 0));
-        context.render_preview_to_view(&project, 0, &mut provider, 8, 8, None, &large_view)?;
+        context.render_preview_to_view(
+            &project,
+            0,
+            &mut provider,
+            8,
+            8,
+            None,
+            crate::SceneRenderOptions::default(),
+            &large_view,
+        )?;
         assert_eq!(context.preview_output_cache_stats(), (3, 1));
         Ok(())
     }
@@ -1209,6 +1176,7 @@ mod tests {
                 4,
                 4,
                 None,
+                crate::SceneRenderOptions::default(),
                 &wrong_size_view
             ),
             Err(RenderError::InvalidConfig(_))
@@ -1223,6 +1191,7 @@ mod tests {
                 4,
                 4,
                 None,
+                crate::SceneRenderOptions::default(),
                 &wrong_format_view
             ),
             Err(RenderError::InvalidConfig(_))
@@ -1278,6 +1247,7 @@ mod tests {
                 16,
                 16,
                 None,
+                crate::SceneRenderOptions::default(),
                 &target_view,
             );
             let _ = preview_tx.send(result);
@@ -1339,7 +1309,16 @@ mod tests {
         let (_target_tex, target_view) =
             create_preview_target(&context, 8, 8, wgpu::TextureFormat::Rgba8UnormSrgb);
         context.set_foreground_active(true);
-        context.render_preview_to_view(&project, 0, &mut provider, 8, 8, None, &target_view)?;
+        context.render_preview_to_view(
+            &project,
+            0,
+            &mut provider,
+            8,
+            8,
+            None,
+            crate::SceneRenderOptions::default(),
+            &target_view,
+        )?;
         let (first_tx, first_rx) = mpsc::channel();
         let first_context = Arc::clone(&context);
         let first = std::thread::spawn(move || {
@@ -1363,7 +1342,16 @@ mod tests {
             second_rx.recv_timeout(Duration::from_millis(30)).is_err(),
             "one foreground frame must not grant duplicate background credits"
         );
-        context.render_preview_to_view(&project, 0, &mut provider, 8, 8, None, &target_view)?;
+        context.render_preview_to_view(
+            &project,
+            0,
+            &mut provider,
+            8,
+            8,
+            None,
+            crate::SceneRenderOptions::default(),
+            &target_view,
+        )?;
         second_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| "second foreground frame did not grant credit")?;
@@ -1386,7 +1374,16 @@ mod tests {
         );
         assert!(
             context
-                .render_preview_to_view(&project, 0, &mut provider, 8, 8, None, &bad_view)
+                .render_preview_to_view(
+                    &project,
+                    0,
+                    &mut provider,
+                    8,
+                    8,
+                    None,
+                    crate::SceneRenderOptions::default(),
+                    &bad_view
+                )
                 .is_err()
         );
         assert!(
@@ -1455,6 +1452,7 @@ mod tests {
             viewport_height: 18,
             preview_override: None,
             interactive_scrub: false,
+            bypass_all_fx: false,
         };
         renderer.request(req);
         if renderer.wait_rendered(1, Duration::from_secs(5)).is_none() {
@@ -1489,6 +1487,7 @@ mod tests {
             viewport_height: 18,
             preview_override: None,
             interactive_scrub: false,
+            bypass_all_fx: false,
         };
         renderer.request(bad_req);
         let deadline = crate::test_support::deadline(Duration::from_secs(3));
@@ -1573,6 +1572,7 @@ mod tests {
             viewport_height: 18,
             preview_override: None,
             interactive_scrub: false,
+            bypass_all_fx: false,
         }
     }
 

@@ -12,6 +12,7 @@ use crate::app::browser;
 use crate::app::headers;
 use crate::app::panels;
 use crate::macos;
+use crate::player::overlay::{GizmoEdit, GizmoEditValue};
 use crate::timeline::TimelineTool;
 use crate::timeline::ZOOM_BUTTON_FACTOR;
 use crate::timeline::timeline_bound_us;
@@ -23,12 +24,36 @@ use iced::keyboard::{
 };
 use kerframe_audio::ShuttleRate;
 use kerframe_core::{
-    ClipId, EditCommand, EditSource, Marker, Project, PropertyChange, RippleScope, Track,
-    TrackKind, Transaction,
+    Animated, AnimatedProperty, AnimatedValue, ClipId, EditCommand, EditSource, Interpolation,
+    Keyframe, Marker, Project, PropertyChange, RippleScope, TimeUs, Track, TrackKind, Transaction,
 };
 use kerframe_render::PreviewScale;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+
+fn keyframe_commands(
+    clip_id: &ClipId,
+    property: AnimatedProperty,
+    existing_interpolation: Option<Interpolation>,
+    local_time: TimeUs,
+    value: AnimatedValue,
+) -> Vec<EditCommand> {
+    let interpolation = existing_interpolation.unwrap_or(Interpolation::Linear);
+    let mut commands = Vec::new();
+    if existing_interpolation.is_some() {
+        commands.push(EditCommand::RemoveKeyframe {
+            clip_id: clip_id.clone(),
+            property: property.clone(),
+            time_us: local_time,
+        });
+    }
+    commands.push(EditCommand::AddKeyframe {
+        clip_id: clip_id.clone(),
+        property,
+        keyframe: Keyframe::new(local_time, value, interpolation),
+    });
+    commands
+}
 
 pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
     const NONE: Modifiers = Modifiers::empty();
@@ -539,6 +564,127 @@ impl App {
 }
 
 impl App {
+    fn commit_gizmo_edit(&mut self, edit: &GizmoEdit) -> bool {
+        if edit.snapshot_id != self.snapshot.identity() || edit.revision != self.snapshot.revision()
+        {
+            return false;
+        }
+        let project = self.snapshot.project();
+        let Some((track, _, clip)) = project.find_clip(&edit.clip_id) else {
+            return false;
+        };
+        if track.locked {
+            return false;
+        }
+        let global_time = clip
+            .timeline_start
+            .saturating_add(edit.local_time_us)
+            .max(0);
+        let snapped_global = crate::player::overlay::canonical_playhead_us(project, global_time);
+        let local_time = (snapped_global - clip.timeline_start).clamp(0, clip.duration);
+        let clip_id = edit.clip_id.clone();
+        let (commands, label) = match &edit.value {
+            GizmoEditValue::Crop(value) => (
+                vec![EditCommand::SetProperty {
+                    change: PropertyChange::Crop {
+                        clip_id,
+                        value: *value,
+                    },
+                }],
+                "Crop clip",
+            ),
+            GizmoEditValue::Position(value) => {
+                let animation = &clip.transform.position;
+                if animation.sample(local_time) == *value && !animation.is_keyframed() {
+                    return false;
+                }
+                let commands = match animation {
+                    Animated::Static(_) => vec![EditCommand::SetProperty {
+                        change: PropertyChange::TransformPosition {
+                            clip_id,
+                            value: *value,
+                        },
+                    }],
+                    Animated::Keyframed(keyframes) => {
+                        let existing = keyframes
+                            .iter()
+                            .find(|key| key.time_us == local_time)
+                            .map(|key| key.interpolation);
+                        keyframe_commands(
+                            &clip_id,
+                            AnimatedProperty::TransformPosition,
+                            existing,
+                            local_time,
+                            AnimatedValue::Vec2(*value),
+                        )
+                    }
+                };
+                (commands, "Move clip")
+            }
+            GizmoEditValue::Scale(value) => {
+                let animation = &clip.transform.scale;
+                if !animation.is_keyframed() && animation.sample(local_time) == *value {
+                    return false;
+                }
+                let commands = match animation {
+                    Animated::Static(_) => vec![EditCommand::SetProperty {
+                        change: PropertyChange::TransformScale {
+                            clip_id,
+                            value: *value,
+                        },
+                    }],
+                    Animated::Keyframed(keyframes) => {
+                        let existing = keyframes
+                            .iter()
+                            .find(|key| key.time_us == local_time)
+                            .map(|key| key.interpolation);
+                        keyframe_commands(
+                            &clip_id,
+                            AnimatedProperty::TransformScale,
+                            existing,
+                            local_time,
+                            AnimatedValue::Float(*value),
+                        )
+                    }
+                };
+                (commands, "Scale clip")
+            }
+            GizmoEditValue::Rotation(value) => {
+                let animation = &clip.transform.rotation;
+                if !animation.is_keyframed() && animation.sample(local_time) == *value {
+                    return false;
+                }
+                let commands = match animation {
+                    Animated::Static(_) => vec![EditCommand::SetProperty {
+                        change: PropertyChange::TransformRotation {
+                            clip_id,
+                            value: *value,
+                        },
+                    }],
+                    Animated::Keyframed(keyframes) => {
+                        let existing = keyframes
+                            .iter()
+                            .find(|key| key.time_us == local_time)
+                            .map(|key| key.interpolation);
+                        keyframe_commands(
+                            &clip_id,
+                            AnimatedProperty::TransformRotation,
+                            existing,
+                            local_time,
+                            AnimatedValue::Float(*value),
+                        )
+                    }
+                };
+                (commands, "Rotate clip")
+            }
+        };
+        if commands.is_empty() {
+            return false;
+        }
+        self.apply_gesture_transaction(Transaction::new(label, EditSource::Human, commands))
+            .is_ok()
+    }
+
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         if !matches!(
             message,
@@ -557,12 +703,21 @@ impl App {
                 | Message::ColorSpaceChecked { .. }
                 | Message::WindowOpened(_)
                 | Message::WindowResized(_)
+                | Message::WindowScaleFactor(_)
                 | Message::SystemFontsScan
                 | Message::SystemFontsLoaded
                 | Message::TopMenuCursor(_)
                 | Message::SubmenuGraceElapsed { .. }
         ) {
             self.browser.set_options_closed();
+        }
+        if matches!(message, Message::Action(Action::Close))
+            && self
+                .active_interactive_edit()
+                .is_some_and(|edit| edit.kind == crate::preview_control::InteractiveEditKind::Gizmo)
+        {
+            self.preview_controller.cancel_interactions(true);
+            return Task::none();
         }
         if matches!(message, Message::Action(Action::Close)) && self.active_menu.is_some() {
             self.dismiss_top_menu();
@@ -967,19 +1122,18 @@ impl App {
 
             Message::WindowOpened(window) => {
                 let since_start_ms = crate::gpu_runtime::since_start_ms();
-                let metrics = iced::window::size(window)
-                    .then(move |size| {
-                        iced::window::scale_factor(window).map(move |scale_factor| {
-                            tracing::info!(
-                                since_start_ms,
-                                width = size.width,
-                                height = size.height,
-                                scale_factor,
-                                "window_opened"
-                            );
-                        })
+                let metrics = iced::window::size(window).then(move |size| {
+                    iced::window::scale_factor(window).map(move |scale_factor| {
+                        tracing::info!(
+                            since_start_ms,
+                            width = size.width,
+                            height = size.height,
+                            scale_factor,
+                            "window_opened"
+                        );
+                        Message::WindowScaleFactor(scale_factor)
                     })
-                    .discard();
+                });
                 self.window = Some(window);
                 self.color_space_attempts = 0;
                 if !cfg!(target_os = "macos") {
@@ -1026,6 +1180,12 @@ impl App {
                 Task::none()
             }
             Message::TogglePlayback => {
+                if self.active_interactive_edit().is_some_and(|edit| {
+                    edit.kind == crate::preview_control::InteractiveEditKind::Gizmo
+                }) && !self.transport.is_playing()
+                {
+                    self.preview_controller.cancel_interactions(true);
+                }
                 self.reset_scrub();
                 self.preview_controller.toggle_playback();
                 self.browser.wake_cards_workers();
@@ -1398,6 +1558,17 @@ impl App {
             Message::CloseRequested => self.request_destructive(DestructiveIntent::CloseWindow),
             Message::WindowResized(size) => {
                 self.viewport_size = size;
+                match self.window {
+                    Some(window) => {
+                        iced::window::scale_factor(window).map(Message::WindowScaleFactor)
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::WindowScaleFactor(scale_factor) => {
+                if scale_factor.is_finite() && scale_factor > 0.0 {
+                    self.window_scale_factor = scale_factor;
+                }
                 Task::none()
             }
             Message::TogglePanel(kind) => {
@@ -1476,13 +1647,36 @@ impl App {
                 Task::none()
             }
             Message::ToggleSafe => {
-                self.safe_zones = !self.safe_zones;
-                self.native_zoom = false;
+                if !self.browser.is_active() {
+                    let next = self.viewport_display.safe_zones.next();
+                    self.set_safe_zone_mode(next);
+                }
+                Task::none()
+            }
+            Message::SetSafeZoneMode(mode) => {
+                if !self.browser.is_active() {
+                    self.set_safe_zone_mode(mode);
+                }
+                Task::none()
+            }
+            Message::ToggleBypassAllFx => {
+                if !self.browser.is_active() {
+                    self.toggle_bypass_all_fx();
+                }
+                Task::none()
+            }
+            Message::SetClipFit(mode) => {
+                if !self.browser.is_active() {
+                    let _ = self.set_clip_fit(mode);
+                }
+                Task::none()
+            }
+            Message::CommitGizmoEdit(edit) => {
+                let _ = self.commit_gizmo_edit(&edit);
                 Task::none()
             }
             Message::ToggleZoom => {
                 self.native_zoom = !self.native_zoom;
-                self.safe_zones = false;
                 Task::none()
             }
             Message::ToggleSnap => {

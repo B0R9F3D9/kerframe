@@ -216,7 +216,14 @@ impl App {
                 .browser
                 .program_transition(on, self.transport.playhead_us())
             {
-                ProgramTransition::Enter => self.enter_source_monitor(),
+                ProgramTransition::Enter => {
+                    if self.active_interactive_edit().is_some_and(|edit| {
+                        edit.kind == crate::preview_control::InteractiveEditKind::Gizmo
+                    }) {
+                        self.preview_controller.cancel_interactions(true);
+                    }
+                    self.enter_source_monitor()
+                }
                 ProgramTransition::Leave => self.restore_program_monitor(),
                 ProgramTransition::None => {}
             },

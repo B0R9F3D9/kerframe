@@ -98,6 +98,15 @@ pub enum PropertyChange {
         clip_id: ClipId,
         value: f32,
     },
+    TransformFit {
+        clip_id: ClipId,
+        value: crate::geometry::FitMode,
+    },
+    TransformFlip {
+        clip_id: ClipId,
+        flip_x: bool,
+        flip_y: bool,
+    },
     TransformAnchor {
         clip_id: ClipId,
         value: Vec2,
@@ -259,6 +268,8 @@ impl PropertyChange {
             | Self::TransformPosition { clip_id, .. }
             | Self::TransformScale { clip_id, .. }
             | Self::TransformRotation { clip_id, .. }
+            | Self::TransformFit { clip_id, .. }
+            | Self::TransformFlip { clip_id, .. }
             | Self::TransformAnchor { clip_id, .. }
             | Self::Opacity { clip_id, .. }
             | Self::VideoFade { clip_id, .. }

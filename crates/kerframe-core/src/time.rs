@@ -21,6 +21,12 @@ pub struct Rational {
     pub den: i64,
 }
 
+impl Default for Rational {
+    fn default() -> Self {
+        Self::new(1, 1)
+    }
+}
+
 impl Rational {
     pub const fn new(num: i64, den: i64) -> Self {
         Self { num, den }

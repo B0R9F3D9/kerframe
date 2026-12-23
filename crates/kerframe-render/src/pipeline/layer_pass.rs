@@ -2,7 +2,7 @@
 //! storage buffer and records draws into the `Rgba16Float` work texture.
 //!
 //! Uniform storage: all layers of a frame are packed as a contiguous `array<LayerUniforms>`
-//! (112-byte elements, 16-byte aligned) uploaded once with `queue.write_buffer`; `layer.wgsl`
+//! (176-byte elements, 16-byte aligned) uploaded once with `queue.write_buffer`; `layer.wgsl`
 //! indexes `layers[@builtin(instance_index)]`, and each draw uses `draw(0..4, layer_index..+1)`
 //! with a 4-vertex triangle strip. There is no per-layer uniform buffer allocation.
 //!
@@ -54,6 +54,7 @@
 //!     local_to_output_scale: 1.0,
 //!     uv_rotation: 0,
 //!     cache_key: None,
+//!     color_grade: None,
 //! };
 //! assert_eq!(layer.geometry.quad_size, [320.0, 180.0]);
 //! ```
@@ -540,6 +541,18 @@ pub(crate) fn build_layer_uniforms(
             0.0,
             0.0,
         ],
+        row7: layer.color_grade.map_or([0.0, 1.0, 1.0, 0.0], |cg| {
+            [cg.exposure, cg.contrast, cg.saturation, cg.temperature]
+        }),
+        row8: layer.color_grade.map_or([0.0, 0.0, 0.0, 0.0], |cg| {
+            [cg.tint, cg.lift[0], cg.lift[1], cg.lift[2]]
+        }),
+        row9: layer.color_grade.map_or([1.0, 1.0, 1.0, 1.0], |cg| {
+            [cg.gamma[0], cg.gamma[1], cg.gamma[2], cg.gain[0]]
+        }),
+        row10: layer.color_grade.map_or([1.0, 1.0, 0.0, 0.0], |cg| {
+            [cg.gain[1], cg.gain[2], 1.0, 0.0]
+        }),
     }
 }
 
@@ -675,6 +688,7 @@ mod tests {
             local_to_output_scale: 1.0,
             uv_rotation: 0,
             cache_key: None,
+            color_grade: None,
         }
     }
 
@@ -868,6 +882,7 @@ mod tests {
             local_to_output_scale: 1.0,
             uv_rotation: 0,
             cache_key: None,
+            color_grade: None,
         }
     }
 

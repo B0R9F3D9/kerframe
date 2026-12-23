@@ -196,6 +196,8 @@ pub struct PreviewRequest {
     pub viewport_height: u32,
     pub preview_override: Option<PreviewOverride>,
     pub interactive_scrub: bool,
+    /// Preview-only bypass of all clip effects/color grading (never affects export/MCP).
+    pub bypass_all_fx: bool,
 }
 
 fn hash_preview_override_placement(
@@ -219,6 +221,34 @@ fn hash_preview_override_placement(
     }
     hasher.update(&preview_override.source_start.to_le_bytes());
     hasher.update(&preview_override.timeline_start.to_le_bytes());
+    if let Some(position) = preview_override.position {
+        hasher.update(&[1]);
+        hasher.update(&position.x.to_bits().to_le_bytes());
+        hasher.update(&position.y.to_bits().to_le_bytes());
+    } else {
+        hasher.update(&[0]);
+    }
+    for value in [preview_override.scale, preview_override.rotation] {
+        if let Some(value) = value {
+            hasher.update(&[1]);
+            hasher.update(&value.to_bits().to_le_bytes());
+        } else {
+            hasher.update(&[0]);
+        }
+    }
+    if let Some(crop) = preview_override.crop {
+        hasher.update(&[1]);
+        for value in [crop.left, crop.right, crop.top, crop.bottom] {
+            hasher.update(&value.to_bits().to_le_bytes());
+        }
+    } else {
+        hasher.update(&[0]);
+    }
+    if let Some(fit) = preview_override.fit {
+        hasher.update(&[1, fit as u8]);
+    } else {
+        hasher.update(&[0]);
+    }
 }
 
 fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&PreviewOverride>) {
@@ -279,13 +309,16 @@ impl PreviewRequest {
     pub fn view_key(&self) -> [u8; 32] {
         let (width, height) = self.render_dimensions();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"kerframe-preview-view-v4");
+        hasher.update(b"kerframe-preview-view-v5");
         hasher.update(&self.snapshot.identity().to_le_bytes());
         hasher.update(&self.snapshot.revision().to_le_bytes());
         hasher.update(&width.to_le_bytes());
         hasher.update(&height.to_le_bytes());
         hasher.update(&self.effective_scale().factor().to_bits().to_le_bytes());
-        hasher.update(&[u8::from(self.interactive_scrub)]);
+        hasher.update(&[
+            u8::from(self.interactive_scrub),
+            u8::from(self.bypass_all_fx),
+        ]);
         hash_preview_override(&mut hasher, self.preview_override.as_ref());
         *hasher.finalize().as_bytes()
     }
@@ -295,14 +328,17 @@ impl PreviewRequest {
         let (width, height) = self.render_dimensions();
         let playhead = self.render_playhead_us();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"kerframe-preview-v4");
+        hasher.update(b"kerframe-preview-v5");
         hasher.update(&self.snapshot.identity().to_le_bytes());
         hasher.update(&self.snapshot.revision().to_le_bytes());
         hasher.update(&playhead.to_le_bytes());
         hasher.update(&width.to_le_bytes());
         hasher.update(&height.to_le_bytes());
         hasher.update(&self.effective_scale().factor().to_bits().to_le_bytes());
-        hasher.update(&[u8::from(self.interactive_scrub)]);
+        hasher.update(&[
+            u8::from(self.interactive_scrub),
+            u8::from(self.bypass_all_fx),
+        ]);
         hash_preview_override(&mut hasher, self.preview_override.as_ref());
         *hasher.finalize().as_bytes()
     }
@@ -1046,6 +1082,9 @@ impl GpuPreviewWorker {
             width,
             height,
             request.preview_override.as_ref(),
+            crate::SceneRenderOptions {
+                bypass_all_fx: request.bypass_all_fx,
+            },
             &view,
         )?;
         self.slots[slot_index].render_ticket = ticket;

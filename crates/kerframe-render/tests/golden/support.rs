@@ -173,6 +173,9 @@ pub(crate) fn two_layer_project() -> Project {
             anchor: Vec2::new(0.5, 0.5),
             opacity: Animated::Static(0.8),
             blend_mode: BlendMode::Normal,
+            fit: kerframe_core::FitMode::Contain,
+            flip_x: false,
+            flip_y: false,
         },
         ..Clip::new_media(
             ClipId::from("fg-clip"),

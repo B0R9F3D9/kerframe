@@ -31,6 +31,7 @@ fn zoom_scroll_wheel_and_fit_do_not_rerender_preview_or_change_playhead()
         viewport_height: app.snapshot().project().canvas.height,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     let frame = renderer
         .wait_for_request(&expected, Duration::from_secs(2))
@@ -134,6 +135,11 @@ fn stale_move_preview_and_commit_before_switching_tools_are_ignored()
         source_start: 1_000_000,
         target_track_id: TrackId::from("t2"),
         timeline_start: 3_000_000,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
     let token = begin_move_preview(&app, placement.clone());
     assert_eq!(app.preview_override(), Some(placement.clone()));
@@ -198,6 +204,11 @@ fn move_preview_skips_audio_and_offscreen_moves_and_restores_base_frame()
         source_start: 1_000_000,
         target_track_id: TrackId::from("t2"),
         timeline_start: start,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
     let audio_override = PreviewOverride {
         video_fade: None,
@@ -207,6 +218,11 @@ fn move_preview_skips_audio_and_offscreen_moves_and_restores_base_frame()
         source_start: 0,
         target_track_id: TrackId::from("audio"),
         timeline_start: 10_000,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
     assert!(!audio_override.affects_preview(app.snapshot.project(), Some(33_333)));
     assert!(movement(4_000_000).affects_preview(app.snapshot.project(), None));
@@ -330,6 +346,11 @@ fn move_tool_drag_commits_single_transaction_and_preview_override_without_engine
         source_start: 1_000_000,
         target_track_id: TrackId::from("t1"),
         timeline_start: 2_900_000,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
 
     let snapshot_before = app.snapshot();
@@ -350,6 +371,7 @@ fn move_tool_drag_commits_single_transaction_and_preview_override_without_engine
         viewport_height: app.snapshot().project().canvas.height,
         preview_override: Some(preview_override),
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     assert!(
         renderer
@@ -447,6 +469,11 @@ fn move_commit_guards_ignore_locked_noop_and_surface_invalid_transactions()
         source_start: 1_000_000,
         target_track_id: TrackId::from("t2"),
         timeline_start: 5_000_000,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
     };
 
     app.set_track_locked(TrackId::from("t2"), true);
@@ -946,6 +973,7 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     let quiet_redraw = widget_event(
         &widget,
@@ -1029,6 +1057,7 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     let release_frame = renderer
         .wait_for_request(&release_request, Duration::from_secs(2))
@@ -1097,6 +1126,7 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     let cancel_frame = renderer
         .wait_for_request(&cancel_request, Duration::from_secs(2))
@@ -1153,6 +1183,7 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     let razor_frame = renderer
         .wait_for_request(&razor_request, Duration::from_secs(2))

@@ -29,6 +29,7 @@ pub mod transport;
 #[path = "support/ui_layout.rs"]
 pub mod ui_layout;
 
+pub use player::overlay::{SafeZoneMode, ViewportDisplayOptions};
 pub use preview_control::{ActiveInteractiveEdit, ActivePreviewOverride, InteractiveEditKind};
 pub use ui_layout::{
     DEFAULT_INSPECTOR_WIDTH_PX, DEFAULT_LEFT_WIDTH_PX, DEFAULT_TIMELINE_HEIGHT_PX, InspectorTab,

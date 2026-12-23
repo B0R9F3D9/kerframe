@@ -238,6 +238,11 @@ fn move_tool_snaps_to_marker_shows_candidate_and_clears_on_noop()
             source_start: 1_000_000,
             target_track_id: TrackId::from("t1"),
             timeline_start: 2_000_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         },
     );
     let drag = state.clip_drag.as_ref().ok_or("marker drag")?;
@@ -717,6 +722,11 @@ fn move_tool_rejects_incompatible_and_overlapping_tracks_and_checks_media_compat
             source_start: 1_000_000,
             target_track_id: TrackId::from("t2"),
             timeline_start: 2_900_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         },
     );
     assert_eq!(
@@ -754,6 +764,11 @@ fn move_tool_rejects_incompatible_and_overlapping_tracks_and_checks_media_compat
             source_start: 1_000_000,
             target_track_id: TrackId::from("t1"),
             timeline_start: 4_500_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         },
     );
     assert_eq!(

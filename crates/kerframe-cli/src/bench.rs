@@ -1829,6 +1829,9 @@ fn build_synthetic_scene(
         anchor: Vec2::new(0.5, 0.5),
         opacity: Animated::Static(0.9),
         blend_mode: BlendMode::Normal,
+        fit: kerframe_core::FitMode::Contain,
+        flip_x: false,
+        flip_y: false,
     };
 
     let mut bg_track = Track::new(TrackId::from("t-bg"), TrackKind::Video, "BG");
@@ -1901,6 +1904,9 @@ fn build_synthetic_scene(
                 anchor: Vec2::new(0.5, 0.5),
                 opacity: Animated::Static(opacity),
                 blend_mode,
+                fit: kerframe_core::FitMode::Contain,
+                flip_x: false,
+                flip_y: false,
             };
             clip.layer_params.corner_radius = Animated::Static(corner_radius);
             clip.layer_params.border_width = Animated::Static(border_width);

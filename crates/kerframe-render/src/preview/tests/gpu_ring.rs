@@ -34,6 +34,7 @@ fn real_gpu_preview_applies_override_without_mutating_snapshot()
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     renderer.request(base.clone());
     let base_frame = renderer
@@ -59,6 +60,11 @@ fn real_gpu_preview_applies_override_without_mutating_snapshot()
             source_start: 0,
             target_track_id: TrackId::from("text"),
             timeline_start: 1_000_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         }),
         ..base
     };
@@ -354,6 +360,7 @@ fn gpu_preview_texture_matches_reference_render_colors_on_metal()
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     renderer.request(base.clone());
     let frame = renderer
@@ -406,6 +413,11 @@ fn gpu_preview_texture_matches_reference_render_colors_on_metal()
             source_start: 0,
             target_track_id: TrackId::from("text"),
             timeline_start: 2_000_000,
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
         }),
         ..base
     };
@@ -460,6 +472,7 @@ fn real_gpu_compositor_preview_connects_when_device_is_available()
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     renderer.request(full.clone());
     let frame = renderer
@@ -491,6 +504,7 @@ fn real_gpu_compositor_preview_connects_when_device_is_available()
         viewport_height: 36,
         preview_override: None,
         interactive_scrub: false,
+        bypass_all_fx: false,
     };
     renderer.request(half.clone());
     assert!(
@@ -529,7 +543,16 @@ fn gpu_preview_stores_premultiplied_srgb_and_matches_reference_golden()
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    gpu.render_preview_to_view(&project, 0, &mut provider, 3, 1, None, &view)?;
+    gpu.render_preview_to_view(
+        &project,
+        0,
+        &mut provider,
+        3,
+        1,
+        None,
+        crate::SceneRenderOptions::default(),
+        &view,
+    )?;
     gpu.device().poll(wgpu::PollType::Wait {
         submission_index: None,
         timeout: Some(Duration::from_secs(10)),
@@ -607,6 +630,7 @@ fn real_gpu_preview_renders_all_scales_and_scrub_sizes_including_odd_rgba()
                     viewport_height: canvas_h,
                     preview_override: None,
                     interactive_scrub,
+                    bypass_all_fx: false,
                 };
                 let expected = if interactive_scrub {
                     match scale {

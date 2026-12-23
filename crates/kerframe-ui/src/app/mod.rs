@@ -48,8 +48,9 @@ use iced::Theme;
 use iced::widget::canvas;
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
-    ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, MarkerColor,
-    MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId, Transaction,
+    ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, FitMode,
+    MarkerColor, MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId,
+    Transaction,
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
@@ -59,6 +60,7 @@ use kerframe_render::{
 use crate::fonts;
 use crate::gpu_runtime::{DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot};
 use crate::persist::LatestFileWriter;
+use crate::player::overlay::{GizmoEdit, SafeZoneMode, ViewportDisplayOptions, fit_control_target};
 use crate::preview_control::{ActiveInteractiveEdit, PreviewController};
 use crate::settings::Settings;
 use crate::style;
@@ -403,6 +405,11 @@ pub enum Message {
         path: PathBuf,
         result: Result<kerframe_render::StillFrameResult, String>,
     },
+    SetSafeZoneMode(SafeZoneMode),
+    ToggleBypassAllFx,
+    SetClipFit(FitMode),
+    CommitGizmoEdit(Box<GizmoEdit>),
+    WindowScaleFactor(f32),
 }
 
 impl TimelineMessage for Message {
@@ -598,8 +605,10 @@ pub struct App {
     submenu_timer_pending: bool,
     snap_enabled: bool,
     link_selection: bool,
-    safe_zones: bool,
+    viewport_display: ViewportDisplayOptions,
     native_zoom: bool,
+    window_scale_factor: f32,
+    overlay_primitive_id: u64,
     match_banner: Option<CanvasSettings>,
     asset_selection: Option<AssetId>,
     bin_rename: Option<(MediaBinId, String)>,
@@ -791,6 +800,87 @@ impl App {
     #[must_use]
     pub fn preview_override(&self) -> Option<PreviewOverride> {
         self.preview_controller.preview_override()
+    }
+
+    /// Session-only viewport display flags (never mutate `Project`, `Undo/Redo` or export).
+    #[must_use]
+    pub fn viewport_display_options(&self) -> ViewportDisplayOptions {
+        self.viewport_display
+    }
+
+    #[must_use]
+    pub fn bypass_all_fx(&self) -> bool {
+        self.viewport_display.bypass_all_fx
+    }
+
+    #[must_use]
+    pub fn safe_zone_mode(&self) -> SafeZoneMode {
+        self.viewport_display.safe_zones
+    }
+
+    pub fn set_bypass_all_fx(&mut self, enabled: bool) -> bool {
+        if self.viewport_display.bypass_all_fx == enabled {
+            return false;
+        }
+        self.viewport_display.bypass_all_fx = enabled;
+        self.preview_controller.set_bypass_all_fx(enabled);
+        true
+    }
+
+    pub fn toggle_bypass_all_fx(&mut self) -> bool {
+        let next = !self.viewport_display.bypass_all_fx;
+        self.set_bypass_all_fx(next);
+        next
+    }
+
+    pub fn set_safe_zone_mode(&mut self, mode: SafeZoneMode) -> bool {
+        if self.viewport_display.safe_zones == mode {
+            return false;
+        }
+        self.viewport_display.safe_zones = mode;
+        true
+    }
+
+    /// Applies `PropertyChange::TransformFit` for the selected visual clip as one transaction.
+    pub fn set_clip_fit(&mut self, mode: FitMode) -> bool {
+        let project = self.snapshot.project();
+        let primary = self.primary_selected_clip();
+        let Some((clip_id, current)) = fit_control_target(
+            project,
+            &self.selected_clips,
+            primary.as_ref(),
+            self.browser.is_active(),
+        ) else {
+            return false;
+        };
+        if current == mode {
+            return false;
+        }
+        let label = match mode {
+            FitMode::Contain => "Set Fit: Contain",
+            FitMode::Cover => "Set Fit: Cover",
+        };
+        self.apply_transaction(Transaction::new(
+            label,
+            EditSource::Human,
+            vec![EditCommand::SetProperty {
+                change: PropertyChange::TransformFit {
+                    clip_id,
+                    value: mode,
+                },
+            }],
+        ))
+        .is_ok()
+    }
+
+    fn fit_control_target(&self) -> Option<(ClipId, FitMode)> {
+        let primary = self.primary_selected_clip();
+        fit_control_target(
+            self.snapshot.project(),
+            &self.selected_clips,
+            primary.as_ref(),
+            self.browser.is_active(),
+        )
     }
 
     /// Active pointer edit for a future MCP `BusyInteractiveEdit` guard.

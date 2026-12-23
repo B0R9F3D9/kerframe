@@ -6,8 +6,8 @@
 //! and storage address space alignment rules exactly; unit tests below pin the byte sizes.
 //!
 //! `layer.wgsl` reads its per-frame layer parameters from a single read-only storage buffer
-//! (`array<LayerUniforms>`) indexed by `@builtin(instance_index)`; each element is seven
-//! 16-byte-aligned `vec4<f32>` rows (112 bytes), matching the natural storage array stride.
+//! (`array<LayerUniforms>`) indexed by `@builtin(instance_index)`; each element is eleven
+//! 16-byte-aligned `vec4<f32>` rows (176 bytes), matching the natural storage array stride.
 //!
 //! ```
 //! use kerframe_render::shaders::{
@@ -17,8 +17,8 @@
 //!
 //! assert_eq!(YUV_PARAMS_SIZE, 80);
 //! assert_eq!(P010_PARAMS_SIZE, 80);
-//! assert_eq!(LAYER_UNIFORMS_SIZE, 112);
-//! assert_eq!(LAYER_UNIFORMS_STRIDE, 112);
+//! assert_eq!(LAYER_UNIFORMS_SIZE, 176);
+//! assert_eq!(LAYER_UNIFORMS_STRIDE, 176);
 //! assert_eq!(OUTPUT_PARAMS_SIZE, 64);
 //! ```
 
@@ -139,8 +139,8 @@ pub struct OutputParams {
 /// Per-layer parameters for `layer.wgsl`.
 ///
 /// Stored as an array element in a read-only storage buffer (one buffer per frame, indexed by
-/// `@builtin(instance_index)`). `#[repr(C)]` with seven `vec4<f32>` rows gives a 16-byte-aligned
-/// 112-byte struct, matching the WGSL storage array stride.
+/// `@builtin(instance_index)`). `#[repr(C)]` with eleven `vec4<f32>` rows gives a 16-byte-aligned
+/// 176-byte struct, matching the WGSL storage array stride.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LayerUniforms {
@@ -158,6 +158,14 @@ pub struct LayerUniforms {
     pub row5: RowF32,
     /// `backdrop_aabb_origin.xy` (output pixels, `BACKDROP_MULTIPLY` only), `0, 0`.
     pub row6: RowF32,
+    /// ColorGrade: `exposure, contrast, saturation, temperature`.
+    pub row7: RowF32,
+    /// ColorGrade: `tint, lift.r, lift.g, lift.b`.
+    pub row8: RowF32,
+    /// ColorGrade: `gamma.r, gamma.g, gamma.b, gain.r`.
+    pub row9: RowF32,
+    /// ColorGrade: `gain.g, gain.b, has_color_grade_flag, 0`.
+    pub row10: RowF32,
 }
 
 const fn size_of<T>() -> usize {
@@ -186,8 +194,8 @@ mod tests {
         assert_eq!(YUV_PARAMS_SIZE, 80);
         assert_eq!(P010_PARAMS_SIZE, 80);
         assert_eq!(RGBA_PARAMS_SIZE, 16);
-        assert_eq!(LAYER_UNIFORMS_SIZE, 112);
-        assert_eq!(LAYER_UNIFORMS_STRIDE, 112);
+        assert_eq!(LAYER_UNIFORMS_SIZE, 176);
+        assert_eq!(LAYER_UNIFORMS_STRIDE, 176);
         assert_eq!(OUTPUT_PARAMS_SIZE, 64);
         for size in [
             YUV_PARAMS_SIZE,

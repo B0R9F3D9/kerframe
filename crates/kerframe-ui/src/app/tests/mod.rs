@@ -93,6 +93,7 @@ fn paused_preview_request(
         preview_scale: app.preview_scale(),
         preview_override,
         interactive_scrub: false,
+        bypass_all_fx: false,
     }
 }
 
@@ -790,3 +791,4 @@ mod part6;
 mod tests_34b;
 mod tests_35;
 mod tests_36;
+mod tests_37;
