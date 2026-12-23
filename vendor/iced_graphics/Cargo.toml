@@ -42,6 +42,7 @@ rustdoc-args = [
 all-features = true
 
 [features]
+kamadak-exif = ["dep:exif"]
 fira-sans = []
 geometry = ["lyon_path"]
 image = [
@@ -79,7 +80,8 @@ version = "0.25"
 optional = true
 default-features = false
 
-[dependencies.kamadak-exif]
+[dependencies.exif]
+package = "kamadak-exif"
 version = "0.6"
 optional = true
 

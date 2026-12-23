@@ -1850,11 +1850,8 @@ dependencies = [
 name = "iced_wgpu"
 version = "0.14.0"
 dependencies = [
- "bitflags 2.13.2",
  "bytemuck",
  "cryoglyph",
- "futures",
- "glam",
  "guillotiere",
  "iced_debug",
  "iced_graphics",
