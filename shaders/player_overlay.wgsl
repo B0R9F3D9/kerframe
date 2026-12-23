@@ -1,48 +1,45 @@
-// Player on-canvas overlay: analytic SDF primitives with pixel anti-aliasing (no MSAA).
-// Instance buffer holds 64-byte records (geometry, shape, fill, border). The vertex stage
-// expands each instance to a tight screen-space AABB; the fragment stage evaluates analytic
-// segment/rounded-box/circle SDFs in physical pixels for 1px smoothstep AA.
-//
-// Instance shape.w encodes the primitive kind:
-//   >= 0.0 : Segment (dash period in pixels; 0 = solid)
-//   -1.0   : Filled rounded rectangle (geometry = center.xy, half_size.xy; shape = angle_rad,
-//            corner_radius_px, border_px, -1)
-//   -2.0   : Circle (geometry = center.xy, radius, 0, 0; shape = 0, 0, border_px, -2)
-// Fill/border colors are linear-premultiplied RGBA uploaded by the CPU from ThemeTokens.
-// On sRGB targets the linear premultiplied color goes straight to hardware blending; on UNORM
-// targets RGB receives the safe sRGB OETF (alpha stays linear).
+// Oriented quads bound rasterization to each primitive plus its AA margin.
+// Local physical pixels keep the linear coverage ramp one pixel wide at any UI scale.
+// shape.w encodes a segment's logical dash period (0 = solid), -1 for a rounded
+// rectangle or -2 for a circle. Both colors are linear premultiplied RGBA.
 
 override SRGB_TARGET: bool = false;
 
 struct ViewportUniform {
     // logical widget width, logical widget height, device scale factor, 0
     row0: vec4<f32>,
-};
+}
 
 struct OverlayInstance {
     geometry: vec4<f32>,
     shape: vec4<f32>,
     fill: vec4<f32>,
     border: vec4<f32>,
-};
+}
 
-@group(0) @binding(0) var<uniform> viewport: ViewportUniform;
-@group(0) @binding(1) var<storage, read> instances: array<OverlayInstance>;
+@group(0) @binding(0)
+var<uniform> viewport: ViewportUniform;
+@group(0) @binding(1)
+var<storage, read> instances: array<OverlayInstance>;
 
 struct VsOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) local: vec2<f32>,
-    @location(1) @interpolate(flat) instance_index: u32,
-};
+    @location(0) local_px: vec2<f32>,
+    // Rounded-box core half-extents, rounding radius and inset border width.
+    @interpolate(flat)
+    @location(1) sdf_params: vec4<f32>,
+    @interpolate(flat)
+    @location(2) dash_params: vec2<f32>,
+    @interpolate(flat)
+    @location(3) fill: vec4<f32>,
+    @interpolate(flat)
+    @location(4) border: vec4<f32>,
+}
 
-fn shape_kind(shape_w: f32) -> u32 {
-    if (shape_w < -1.5) {
-        return 2u;
-    }
-    if (shape_w < -0.5) {
-        return 1u;
-    }
-    return 0u;
+fn culled_vertex() -> VsOutput {
+    var out: VsOutput;
+    out.position = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+    return out;
 }
 
 @vertex
@@ -51,141 +48,126 @@ fn vs_main(
     @builtin(instance_index) instance_index: u32,
 ) -> VsOutput {
     let inst = instances[instance_index];
-    let kind = shape_kind(inst.shape.w);
+    let shape_w = inst.shape.w;
     let scale = max(viewport.row0.z, 0.01);
-    let margin = 2.0 / scale;
-    let corner = vec2<f32>(
-        select(0.0, 1.0, (vertex_index & 1u) == 1u),
-        select(0.0, 1.0, (vertex_index & 2u) == 2u),
-    );
-    var min_p: vec2<f32>;
-    var max_p: vec2<f32>;
-    if (kind == 0u) {
-        let p0 = inst.geometry.xy;
-        let p1 = inst.geometry.zw;
-        let half_thick = inst.shape.x * 0.5;
-        min_p = min(p0, p1) - vec2<f32>(half_thick + margin, half_thick + margin);
-        max_p = max(p0, p1) + vec2<f32>(half_thick + margin, half_thick + margin);
-    } else if (kind == 1u) {
-        let center = inst.geometry.xy;
-        let half = inst.geometry.zw;
-        let angle = inst.shape.x;
-        let c = abs(cos(angle));
-        let s = abs(sin(angle));
-        let extent = vec2<f32>(
-            c * half.x + s * half.y,
-            s * half.x + c * half.y,
-        );
-        min_p = center - extent - vec2<f32>(margin, margin);
-        max_p = center + extent + vec2<f32>(margin, margin);
-    } else {
-        let center = inst.geometry.xy;
-        let radius = inst.geometry.z + margin;
-        min_p = center - vec2<f32>(radius, radius);
-        max_p = center + vec2<f32>(radius, radius);
-    }
-    let local = mix(min_p, max_p, corner);
-    let size = max(viewport.row0.xy, vec2<f32>(1.0, 1.0));
-    let clip = vec2<f32>(
-        local.x / size.x * 2.0 - 1.0,
-        1.0 - local.y / size.y * 2.0,
-    );
-    var out: VsOutput;
-    out.position = vec4<f32>(clip, 0.0, 1.0);
-    out.local = local;
-    out.instance_index = instance_index;
-    return out;
-}
+    var center_px: vec2<f32>;
+    var dir = vec2<f32>(1.0, 0.0);
+    var box_half_px: vec2<f32>;
+    var sdf_params: vec4<f32>;
+    var dash_params = vec2<f32>(0.0);
 
-fn shade_shape(
-    dist_px: f32,
-    border_px: f32,
-    fill: vec4<f32>,
-    border: vec4<f32>,
-) -> vec4<f32> {
-    let outer = 1.0 - smoothstep(-0.5, 0.5, dist_px);
-    if (border_px <= 0.0) {
-        return fill * outer;
+    if shape_w < -0.5 {
+        let border_px = max(inst.shape.z * scale, 0.0);
+        if inst.fill.a <= 1.0e-5 && (border_px <= 0.0 || inst.border.a <= 1.0e-5) {
+            return culled_vertex();
+        }
+        center_px = inst.geometry.xy * scale;
+        if shape_w < -1.5 {
+            let radius = inst.geometry.z * scale;
+            if radius <= 0.0 {
+                return culled_vertex();
+            }
+            box_half_px = vec2<f32>(radius + 2.0);
+            sdf_params = vec4<f32>(0.0, 0.0, radius, border_px);
+        } else {
+            let half = inst.geometry.zw * scale;
+            if half.x <= 0.0 || half.y <= 0.0 {
+                return culled_vertex();
+            }
+            let angle = inst.shape.x;
+            dir = vec2<f32>(cos(angle), sin(angle));
+            let radius = clamp(inst.shape.y * scale, 0.0, min(half.x, half.y));
+            box_half_px = half + vec2<f32>(2.0);
+            sdf_params = vec4<f32>(half - vec2<f32>(radius), radius, border_px);
+        }
+    } else {
+        if inst.fill.a <= 1.0e-5 {
+            return culled_vertex();
+        }
+        let p0 = inst.geometry.xy * scale;
+        let p1 = inst.geometry.zw * scale;
+        let ab = p1 - p0;
+        let len_sq = dot(ab, ab);
+        let is_dashed = shape_w > 0.0;
+        var half_len = 0.0;
+        if len_sq > 1.0e-6 {
+            let inv_len = inverseSqrt(len_sq);
+            dir = ab * inv_len;
+            half_len = 0.5 * (len_sq * inv_len);
+        } else if is_dashed {
+            return culled_vertex();
+        }
+        let half_thick = max(inst.shape.x * scale, 0.25) * 0.5;
+        center_px = (p0 + p1) * 0.5;
+        let x_pad = select(half_thick, 0.0, is_dashed);
+        box_half_px = vec2<f32>(half_len + x_pad + 2.0, half_thick + 2.0);
+        sdf_params = vec4<f32>(half_len, 0.0, half_thick, 0.0);
+        if is_dashed {
+            let period = max(shape_w * scale, 1.0);
+            dash_params = vec2<f32>(period, 1.0 / period);
+        }
     }
-    let inner = 1.0 - smoothstep(-0.5, 0.5, dist_px + border_px);
-    let border_cov = max(outer - inner, 0.0);
-    return fill * inner + border * border_cov;
+
+    let corner = vec2<f32>(
+            select(-1.0, 1.0, (vertex_index & 1u) == 1u),
+            select(-1.0, 1.0, (vertex_index & 2u) == 2u),
+        );
+    let local_px = corner * box_half_px;
+    let perp = vec2<f32>(-dir.y, dir.x);
+    let world_px = center_px + dir * local_px.x + perp * local_px.y;
+    let size_px = max(viewport.row0.xy, vec2<f32>(1.0)) * scale;
+    var out: VsOutput;
+    out.position = vec4<f32>(
+            world_px.x / size_px.x * 2.0 - 1.0,
+            1.0 - world_px.y / size_px.y * 2.0,
+            0.0,
+            1.0,
+        );
+    out.local_px = local_px;
+    out.sdf_params = sdf_params;
+    out.dash_params = dash_params;
+    out.fill = inst.fill;
+    out.border = inst.border;
+    return out;
 }
 
 fn srgb_oetf(c: vec3<f32>) -> vec3<f32> {
     let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     let low = 12.92 * x;
     let high = fma(
-        exp2(log2(max(x, vec3<f32>(0.0031308))) * vec3<f32>(1.0 / 2.4)),
-        vec3<f32>(1.055),
-        vec3<f32>(-0.055),
-    );
+            exp2(log2(max(x, vec3<f32>(0.0031308))) * vec3<f32>(1.0 / 2.4)),
+            vec3<f32>(1.055),
+            vec3<f32>(-0.055),
+        );
     return select(high, low, x <= vec3<f32>(0.0031308));
 }
 
 @fragment
 fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
-    let inst = instances[in.instance_index];
-    let kind = shape_kind(inst.shape.w);
-    let scale = max(viewport.row0.z, 0.01);
-    let p = in.local * scale;
-    var color: vec4<f32>;
-    if (kind == 0u) {
-        let p0 = inst.geometry.xy * scale;
-        let p1 = inst.geometry.zw * scale;
-        let ab = p1 - p0;
-        let len_sq = max(dot(ab, ab), 1.0e-6);
-        let len = sqrt(len_sq);
-        let dir = ab / len;
-        let t = clamp(dot(p - p0, ab) / len_sq, 0.0, 1.0);
-        let closest = p0 + ab * t;
-        let thickness = max(inst.shape.x * scale, 0.25);
-        let dash = inst.shape.w;
-        var dist: f32;
-        if (dash > 0.0) {
-            let period = max(dash * scale, 1.0);
-            let along = dot(p - p0, dir);
-            let within = along - floor(along / period) * period;
-            let half_dash = period * 0.5;
-            let dx = select(
-                min(within - half_dash, period - within),
-                0.0,
-                within <= half_dash,
-            );
-            let perp = abs(dot(p - p0, vec2<f32>(-dir.y, dir.x)));
-            let dash_dist = length(vec2<f32>(dx, perp));
-            let end_dist = length(p - closest);
-            // Intersect the periodic dash mask with the finite segment: both SDFs use the same
-            // capsule half-thickness, so max() keeps dash gaps empty past segment ends.
-            dist = max(dash_dist, end_dist);
-        } else {
-            dist = length(p - closest);
-        }
-        let cov = 1.0 - smoothstep(thickness * 0.5 - 0.5, thickness * 0.5 + 0.5, dist);
-        color = inst.fill * cov;
-    } else if (kind == 1u) {
-        let center = inst.geometry.xy * scale;
-        let half = max(inst.geometry.zw * scale, vec2<f32>(0.0, 0.0));
-        let angle = inst.shape.x;
-        let cs = cos(angle);
-        let sn = sin(angle);
-        let rel = p - center;
-        let local = vec2<f32>(cs * rel.x + sn * rel.y, -sn * rel.x + cs * rel.y);
-        let radius = clamp(inst.shape.y * scale, 0.0, min(half.x, half.y));
-        let d = abs(local) - (half - vec2<f32>(radius, radius));
-        let dist = length(max(d, vec2<f32>(0.0, 0.0))) + min(max(d.x, d.y), 0.0) - radius;
-        color = shade_shape(dist, inst.shape.z * scale, inst.fill, inst.border);
-    } else {
-        let center = inst.geometry.xy * scale;
-        let radius = max(inst.geometry.z * scale, 0.0);
-        let dist = length(p - center) - radius;
-        color = shade_shape(dist, inst.shape.z * scale, inst.fill, inst.border);
+    let d = abs(in.local_px) - in.sdf_params.xy;
+    var dist = length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0) - in.sdf_params.z;
+    if in.dash_params.x > 0.0 {
+        let along = in.local_px.x + in.sdf_params.x;
+        let u = (abs(fract(along * in.dash_params.y + 0.25) - 0.5) - 0.25) * in.dash_params.x;
+        // Intersect the periodic half-duty mask with the finite interval for flat end caps.
+        dist = max(dist, max(u, d.x));
     }
+
+    let outer = clamp(0.5 - dist, 0.0, 1.0);
+    let border_px = in.sdf_params.w;
+    var color: vec4<f32>;
+    if border_px <= 0.0 {
+        color = in.fill * outer;
+    } else {
+        let inner = clamp(0.5 - (dist + border_px), 0.0, 1.0);
+        color = in.fill * inner + in.border * (outer - inner);
+    }
+
     let alpha = clamp(color.a, 0.0, 1.0);
-    if (SRGB_TARGET) {
+    if SRGB_TARGET {
         return vec4<f32>(color.rgb, alpha);
     }
-    if (alpha <= 1.0e-5) {
+    if alpha <= 1.0e-5 {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     // color.rgb is linear premultiplied; encode straight colour then re-premultiply so

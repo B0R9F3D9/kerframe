@@ -263,6 +263,86 @@ fn dashed_segment_keeps_dash_centers_and_clears_gaps_and_ends()
 }
 
 #[test]
+fn thick_dashes_stop_at_both_segment_ends() -> Result<(), Box<dyn std::error::Error>> {
+    let line = OverlayInstance::segment(
+        Vec2::new(3.0, 8.0),
+        Vec2::new(13.0, 8.0),
+        12.0,
+        8.0,
+        Color::WHITE,
+    );
+    let pixels = render_frame(wgpu::TextureFormat::Rgba8Unorm, vec![line])?;
+    for x in 0..16 {
+        let expected = if matches!(x, 3..=6 | 11..=12) { 255 } else { 0 };
+        assert!(pixel_at(&pixels, x, 8)[0].abs_diff(expected) <= 1, "x={x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_length_segments_keep_only_solid_caps() -> Result<(), Box<dyn std::error::Error>> {
+    let point = |x, period| {
+        let p = Vec2::new(x, 8.5);
+        OverlayInstance::segment(p, p, 4.0, period, Color::WHITE)
+    };
+    let pixels = render_frame(
+        wgpu::TextureFormat::Rgba8Unorm,
+        vec![point(4.5, 8.0), point(12.5, 0.0)],
+    )?;
+    assert_eq!(pixel_at(&pixels, 4, 8)[0], 0);
+    assert_eq!(pixel_at(&pixels, 12, 8)[0], 255);
+    Ok(())
+}
+
+#[test]
+fn rotated_rect_preserves_long_axis_and_corners() -> Result<(), Box<dyn std::error::Error>> {
+    let rect = OverlayInstance::filled_rect(
+        Vec2::new(8.5, 8.5),
+        Vec2::new(6.0, 2.0),
+        std::f32::consts::FRAC_PI_4,
+        0.0,
+        0.0,
+        Color::WHITE,
+        Color::TRANSPARENT,
+    );
+    let pixels = render_frame(wgpu::TextureFormat::Rgba8Unorm, vec![rect])?;
+    assert_eq!(pixel_at(&pixels, 11, 11)[0], 255);
+    assert_eq!(pixel_at(&pixels, 11, 5)[0], 0);
+    assert!(pixel_at(&pixels, 13, 11)[0].abs_diff(215) <= 2);
+    Ok(())
+}
+
+#[test]
+fn empty_shapes_and_subpixel_border_coverage() -> Result<(), Box<dyn std::error::Error>> {
+    let instances = vec![
+        OverlayInstance::circle(Vec2::new(1.5, 1.5), 0.0, 0.0, Color::WHITE, Color::BLACK),
+        OverlayInstance::filled_rect(
+            Vec2::new(3.5, 3.5),
+            Vec2::new(0.0, 2.0),
+            0.0,
+            0.0,
+            0.0,
+            Color::WHITE,
+            Color::BLACK,
+        ),
+        OverlayInstance::filled_rect(
+            Vec2::new(10.25, 8.5),
+            Vec2::new(4.0, 4.0),
+            0.0,
+            0.0,
+            0.5,
+            Color::TRANSPARENT,
+            Color::WHITE,
+        ),
+    ];
+    let pixels = render_frame(wgpu::TextureFormat::Rgba8Unorm, instances)?;
+    assert_eq!(pixel_at(&pixels, 1, 1)[0], 0);
+    assert_eq!(pixel_at(&pixels, 3, 3)[0], 0);
+    assert!(pixel_at(&pixels, 6, 8)[0].abs_diff(128) <= 1);
+    Ok(())
+}
+
+#[test]
 fn translucent_overlay_on_unorm_encodes_straight_color_not_premultiplied()
 -> Result<(), Box<dyn std::error::Error>> {
     let white_half = Color::from_rgba(1.0, 1.0, 1.0, 0.5);
