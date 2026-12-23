@@ -282,6 +282,31 @@ impl SessionTrackHeights {
     pub fn is_empty(&self) -> bool {
         self.heights.is_empty()
     }
+
+    /// Stable digest of the vertical layout for GPU frame cache invalidation.
+    pub(crate) fn cache_key(&self) -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = OFFSET;
+        let mut mix = |value: u64| {
+            hash ^= value;
+            hash = hash.wrapping_mul(PRIME);
+        };
+        mix(self.heights.len() as u64);
+        for height in self.heights.iter() {
+            mix(u64::from(height.to_bits()));
+        }
+        mix(self.order.len() as u64);
+        for &index in self.order.iter() {
+            mix(index as u64);
+        }
+        mix(self.tops.len() as u64);
+        for top in self.tops.iter() {
+            mix(u64::from(top.to_bits()));
+        }
+        mix(self.audio_start.map_or(u64::MAX, |index| index as u64));
+        hash
+    }
 }
 
 /// Horizontal time viewport in microseconds plus pixel geometry.

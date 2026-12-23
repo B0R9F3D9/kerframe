@@ -72,6 +72,7 @@ pub(crate) fn track_with(id: &str, kind: TrackKind, clips: Vec<Clip>) -> Track {
 pub(crate) fn timeline_with(track_id: &str, clips: Vec<Clip>) -> Timeline {
     Timeline {
         work_area: None,
+        markers: Vec::new(),
         tracks: vec![Arc::new(track_with(track_id, TrackKind::Video, clips))],
     }
 }

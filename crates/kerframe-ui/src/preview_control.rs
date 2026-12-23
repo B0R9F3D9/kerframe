@@ -32,6 +32,7 @@ pub enum InteractiveEditKind {
     WorkAreaDrag,
     TrackGainDrag,
     FadeDrag,
+    MarkerDrag,
     Scrub,
 }
 
@@ -221,13 +222,17 @@ impl ControllerInner {
     /// Arms audio at the current playhead and asks for the exact preroll frame. The waiting
     /// gate opens as soon as that frame completes or the bounded timeout expires.
     fn begin_preroll_locked(&self, state: &mut ControlState) -> bool {
+        self.begin_preroll_with_rate_locked(state, ShuttleRate::NORMAL)
+    }
+
+    fn begin_preroll_with_rate_locked(&self, state: &mut ControlState, rate: ShuttleRate) -> bool {
         state.preroll = None;
         state.interactive_scrub = false;
         state.deadline = None;
         state.scrub_last_seek_at = None;
         let _ = state.next_scrub_generation();
         let token = state.next_preroll_token();
-        let Some(target) = self.transport.arm_preroll(ShuttleRate::NORMAL, token) else {
+        let Some(target) = self.transport.arm_preroll(rate, token) else {
             return false;
         };
         self.override_slot.store(None);
@@ -519,6 +524,7 @@ impl PreviewController {
                     | InteractiveEditKind::VolumeDrag
                     | InteractiveEditKind::WorkAreaDrag
                     | InteractiveEditKind::TrackGainDrag
+                    | InteractiveEditKind::MarkerDrag
             )
         {
             return;
@@ -709,6 +715,31 @@ impl PreviewController {
         } else {
             let mut state = self.inner.lock_state();
             let _ = self.inner.begin_preroll_locked(&mut state);
+        }
+    }
+
+    /// Applies a J/K/L shuttle rate. Paused forward starts through the bounded preroll gate;
+    /// changing speed during playback re-anchors the shared clock without stopping the worker.
+    pub fn shuttle(&self, rate: ShuttleRate) {
+        if rate == ShuttleRate::PAUSED {
+            if self.inner.transport.is_playing() {
+                self.inner.transport.pause();
+            }
+            let mut state = self.inner.lock_state();
+            state.preroll = None;
+            self.inner.wake.notify_all();
+            self.inner.submit_locked(&mut state);
+            return;
+        }
+        if self.inner.transport.is_playing() {
+            self.inner.transport.shuttle(rate);
+            let mut state = self.inner.lock_state();
+            state.preroll = None;
+            self.inner.wake.notify_all();
+            self.inner.submit_locked(&mut state);
+        } else {
+            let mut state = self.inner.lock_state();
+            let _ = self.inner.begin_preroll_with_rate_locked(&mut state, rate);
         }
     }
 
@@ -1226,6 +1257,60 @@ mod tests {
             kerframe_audio::PlaybackCommand::StartArmed { .. }
         ));
         assert!(transport.is_playing());
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_shuttle_at_zero_requests_and_arms_normalized_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let transport = Arc::new(Transport::new(None, None, 1_000_000));
+        transport.seek(0);
+        let snapshot = snapshot();
+        let controller =
+            PreviewController::new(snapshot, PreviewScale::Full, Arc::clone(&transport));
+        let renders = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&renders);
+        let renderer = Arc::new(
+            PreviewRenderer::spawn(move |request: &PreviewRequest| {
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(request.playhead_us);
+                Ok(RgbaFrame {
+                    width: 1,
+                    height: 1,
+                    data: vec![0; 4],
+                })
+            })
+            .expect("preview worker"),
+        );
+        controller.set_backend(Some(Arc::new(TestBackend {
+            renderer: Arc::clone(&renderer),
+        })));
+        let _ = transport.take_test_command_log();
+        controller.shuttle(ShuttleRate::new(-1, 1).unwrap_or(ShuttleRate::PAUSED));
+        assert!(transport.is_playing());
+        assert_eq!(transport.anchor_us(), 1_000_000);
+        let commands = transport.take_test_command_log();
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [kerframe_audio::PlaybackCommand::Arm {
+                    timeline_us: 1_000_000,
+                    ..
+                }]
+            ),
+            "reverse preroll at zero must arm at the normalized end: {commands:?}"
+        );
+        assert!(
+            crate::test_support::wait_until(
+                || renders
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&1_000_000),
+                Duration::from_secs(2)
+            ),
+            "preroll preview request must target the normalized end"
+        );
         Ok(())
     }
 

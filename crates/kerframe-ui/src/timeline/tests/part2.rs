@@ -61,7 +61,7 @@ fn clip_move_snaps_both_edges_playhead_markers_keyframes_and_pixel_radius()
     let threshold_radius = move_drag::SNAP_RADIUS_PX;
     let target = text_track("empty", &[]);
     let snap = |project: &Project,
-                markers: &[TimelineMarker],
+                markers: &[Marker],
                 playhead: TimeUs,
                 proposed: TimeUs,
                 duration: TimeUs,
@@ -105,10 +105,7 @@ fn clip_move_snaps_both_edges_playhead_markers_keyframes_and_pixel_radius()
     assert_eq!(start, 1_000_000, "start edge snaps to playhead");
     assert_eq!(snap_info.map(|snap| snap.time_us), Some(1_000_000));
 
-    let markers = vec![TimelineMarker {
-        time_us: 2_500_000,
-        label: "marker".to_owned(),
-    }];
+    let markers = vec![Marker::new(MarkerId::from("m1"), 2_500_000, "marker")];
     let (start, snap_info) = snap(
         &project,
         &markers,
@@ -221,10 +218,7 @@ fn move_tool_snaps_to_marker_shows_candidate_and_clears_on_noop()
         &viewport,
         &cache,
         &locked,
-        vec![TimelineMarker {
-            time_us: 2_000_000,
-            label: "marker".to_owned(),
-        }],
+        vec![Marker::new(MarkerId::from("m1"), 2_000_000, "marker")],
         0,
     );
     let bounds = move_bounds();
@@ -283,7 +277,6 @@ fn release_preserves_displayed_snap_when_clock_and_window_change()
         &viewport,
         &cache,
         &BTreeSet::new(),
-        Vec::new(),
         3_300_000,
         Arc::clone(&controller),
     );
@@ -293,7 +286,6 @@ fn release_preserves_displayed_snap_when_clock_and_window_change()
         &viewport,
         &cache,
         &BTreeSet::new(),
-        Vec::new(),
         4_100_000,
         controller,
     );
@@ -521,7 +513,6 @@ fn move_tool_cancels_on_escape_unfocus_outside_and_stale_snapshot()
         &viewport,
         &cache,
         &locked,
-        Vec::new(),
         0,
         Arc::clone(&shared_controller),
     );
@@ -550,7 +541,6 @@ fn move_tool_cancels_on_escape_unfocus_outside_and_stale_snapshot()
         &viewport,
         &cache,
         &locked,
-        Vec::new(),
         0,
         shared_controller,
     );
@@ -1383,6 +1373,16 @@ fn session_track_heights_support_more_than_32_tracks_and_guard_index_queries()
         .collect();
     let viewport = TimelineViewport::new(0, 10_000_000, 800.0)?.with_track_heights(heights.clone());
     assert_eq!(viewport.track_heights.len(), 40);
+    let empty_project = Project::new(CanvasSettings::default());
+    let mut snap_on = viewport.clone();
+    snap_on.track_heights.arrange(&empty_project, true);
+    let mut snap_off = viewport.clone();
+    snap_off.track_heights.arrange(&empty_project, false);
+    assert_eq!(
+        snap_on.track_heights.cache_key(),
+        snap_off.track_heights.cache_key(),
+        "snap toggling must not invalidate the GPU track layout frame"
+    );
     let geometry = TrackLayout::new(&viewport, 1.0);
     assert_eq!(geometry.track_height_at(39), heights[39]);
     let expected_top: f32 = 22.0 + heights[..39].iter().sum::<f32>();

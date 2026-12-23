@@ -2,6 +2,7 @@
 //! scheduling, stale-frame invalidation, a 4-slot GPU ring (queue depth 2) and CPU queue
 //! depth 3.
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,6 +157,20 @@ impl PreviewScale {
 pub struct ClockSample {
     pub playhead_us: TimeUs,
     pub playing: bool,
+    pub speed_num: i32,
+    pub speed_den: u32,
+}
+
+impl ClockSample {
+    /// Signed playhead lead for one display refresh at the current shuttle speed.
+    #[must_use]
+    pub fn lookahead_delta_us(self, vsync_us: TimeUs) -> TimeUs {
+        if self.speed_num == 0 || self.speed_den == 0 {
+            return 0;
+        }
+        let delta = i128::from(vsync_us) * i128::from(self.speed_num) / i128::from(self.speed_den);
+        delta.clamp(i128::from(TimeUs::MIN), i128::from(TimeUs::MAX)) as TimeUs
+    }
 }
 
 /// The preview crate does not depend on `kerframe-audio`; the composition root adapts the
@@ -341,6 +356,9 @@ struct SharedState<I: PreviewImage> {
     /// Last displayed frame retained across a playback revision change until the new epoch
     /// publishes its first frame.
     fallback_frame: Option<Arc<PreviewFrame<I>>>,
+    /// Playback direction from the master clock; reverse playback evicts the highest PTS frame
+    /// first so the newest reverse look-ahead stays queued.
+    reverse: bool,
 }
 
 impl<I: PreviewImage> SharedState<I> {
@@ -361,6 +379,7 @@ impl<I: PreviewImage> SharedState<I> {
             error_epoch: 0,
             error_hash: None,
             fallback_frame: None,
+            reverse: false,
         }
     }
 
@@ -373,6 +392,7 @@ impl<I: PreviewImage> SharedState<I> {
         self.completed_hash = None;
         self.error_epoch = 0;
         self.error_hash = None;
+        self.reverse = false;
     }
 
     fn has_current_frame(&self, epoch: u64, view_key: [u8; 32], hash: [u8; 32]) -> bool {
@@ -433,6 +453,22 @@ impl<I: PreviewImage> SharedState<I> {
             .max_by_key(|(index, queued)| (queued.frame.pts_us, *index))
             .map(|(_, queued)| Arc::clone(&queued.frame))
             .or_else(|| self.fallback_frame.clone())
+    }
+
+    fn eviction_index(&self) -> Option<usize> {
+        if self.reverse {
+            self.frames
+                .iter()
+                .enumerate()
+                .max_by_key(|(index, queued)| (queued.frame.pts_us, Reverse(*index)))
+                .map(|(index, _)| index)
+        } else {
+            self.frames
+                .iter()
+                .enumerate()
+                .min_by_key(|(index, queued)| (queued.frame.pts_us, *index))
+                .map(|(index, _)| index)
+        }
     }
 }
 
@@ -769,8 +805,10 @@ impl<I: PreviewImage> PreviewRenderer<I> {
         ready.notify_all();
     }
 
-    /// Returns the latest ready frame of the current epoch with `pts_us <= playhead_us`.
-    /// Frames from an older epoch or with a future PTS are never returned.
+    /// Returns the ready frame of the current epoch for `playhead_us`: the latest frame with
+    /// `pts_us <= playhead_us` in forward playback, or the nearest frame with
+    /// `pts_us >= playhead_us` in reverse playback. Frames from an older epoch are never
+    /// returned.
     #[must_use]
     pub fn frame_for(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame<I>>> {
         let (lock, _) = &*self.shared;
@@ -778,8 +816,9 @@ impl<I: PreviewImage> PreviewRenderer<I> {
         state.find_current(playhead_us)
     }
 
-    /// Returns the nearest ready frame with `pts_us <= playhead_us` that belongs to the
-    /// current view/epoch. Stale frames from before a seek or scale change are never returned.
+    /// Returns the ready frame for `playhead_us` in the current view/epoch using the playback
+    /// direction selection of [`Self::frame_for`]. Stale frames from before a seek or scale
+    /// change are never returned.
     #[must_use]
     pub fn frame_for_current(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame<I>>> {
         self.frame_for(playhead_us)
@@ -1209,7 +1248,10 @@ where
             // errors and stale results keep the previously ready frames intact.
             state.fallback_frame = None;
             while state.frames.len() >= I::MAX_QUEUED_FRAMES {
-                state.frames.pop_front();
+                let Some(evict) = state.eviction_index() else {
+                    break;
+                };
+                state.frames.remove(evict);
             }
             state.frames.push_back(QueuedFrame {
                 frame,
@@ -1297,6 +1339,13 @@ fn run_worker<I, F>(
             state.begin_epoch(active.view_key, hash, None);
             active.epoch = state.current_epoch;
         }
+        {
+            let (lock, _) = shared.as_ref();
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.current_epoch == active.epoch {
+                state.reverse = sample.is_some_and(|sample| sample.speed_num < 0);
+            }
+        }
         last_clock_playhead = playing_at;
         let mut submit = |request, key| {
             render_and_publish(
@@ -1319,9 +1368,11 @@ fn run_worker<I, F>(
         }
         if playing_at.is_some() && result != RenderOutcome::Failed {
             // Use the same clock sample for both frames even if rendering N took a full vsync.
-            let ahead = active
-                .request
-                .with_playhead(playhead.saturating_add(vsync_us));
+            let ahead_playhead = sample.map_or(playhead.saturating_add(vsync_us), |sample| {
+                let target = i128::from(playhead) + i128::from(sample.lookahead_delta_us(vsync_us));
+                target.clamp(0, i128::from(TimeUs::MAX)) as TimeUs
+            });
+            let ahead = active.request.with_playhead(ahead_playhead);
             let ahead = ahead.with_playhead(ahead.render_playhead_us());
             let ahead_hash = ahead.root_node_hash();
             if ahead_hash != hash {

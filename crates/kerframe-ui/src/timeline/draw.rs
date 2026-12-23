@@ -6,7 +6,7 @@ use iced::mouse::ScrollDelta;
 use iced::widget::canvas;
 use iced::{Point, Rectangle, Size};
 use kerframe_core::{
-    AssetId, Clip, ClipId, LinkGroupId, Project, TimeRemap, TimeUs, Track, TrackKind,
+    AssetId, Clip, ClipId, LinkGroupId, MarkerColor, Project, TimeRemap, TimeUs, Track, TrackKind,
 };
 
 use super::move_drag;
@@ -16,7 +16,7 @@ use super::{
     WHEEL_ZOOM_MAX_FACTOR, WHEEL_ZOOM_MIN_FACTOR,
 };
 use crate::fonts;
-use crate::theme::ThemeTokens;
+use crate::theme::{HexColor, ThemeTokens};
 use crate::timeline_geometry::{TimelineGeometry, TimelineViewport};
 
 // Canvas text wraps vertically with no height limit. Reserve a single line of
@@ -354,6 +354,98 @@ pub(super) fn draw_move_overlay(
                 Size::new(guide_width, size.height),
                 tokens.nle.snap_guide.to_iced(),
             );
+        }
+    }
+}
+
+pub(crate) fn marker_color(tokens: &ThemeTokens, color: Option<MarkerColor>) -> HexColor {
+    let nle = &tokens.nle;
+    match color {
+        Some(MarkerColor::Blue) => nle.marker_color_blue,
+        Some(MarkerColor::Teal) => nle.marker_color_teal,
+        Some(MarkerColor::Green) => nle.marker_color_green,
+        Some(MarkerColor::Yellow) => nle.marker_color_yellow,
+        Some(MarkerColor::Orange) => nle.marker_color_orange,
+        Some(MarkerColor::Purple) => nle.marker_color_purple,
+        Some(MarkerColor::Red) => nle.marker_color_red,
+        Some(MarkerColor::Gray) => nle.marker_color_gray,
+        None => nle.keyframe_diamond,
+    }
+}
+
+pub(super) fn marker_flag_geometry(tokens: &ThemeTokens) -> (f32, f32, f32) {
+    let scale = tokens.ui_scale.max(0.25);
+    (2.0 * scale, 7.0 * scale, 10.0 * scale)
+}
+
+pub(super) fn draw_markers(
+    frame: &mut canvas::Frame,
+    viewport: &TimelineViewport,
+    tokens: &ThemeTokens,
+    project: &Project,
+    mode: super::TimelineMode,
+    ruler_height: f32,
+    size: Size,
+) {
+    let markers = &project.timeline.markers;
+    if markers.is_empty() {
+        return;
+    }
+    let show_ruler = mode != super::TimelineMode::TracksOnly;
+    let scale = tokens.ui_scale.max(0.25);
+    let width = tokens.metrics.border_width.max(0.5);
+    let (ruler_top, flag_width, flag_height) = marker_flag_geometry(tokens);
+    let top = if show_ruler { ruler_top } else { 0.0 };
+    let first = markers.partition_point(|marker| marker.time_us < viewport.start_us);
+    for (offset, marker) in markers[first..].iter().enumerate() {
+        if marker.time_us > viewport.end_us {
+            break;
+        }
+        let x = viewport.time_to_x(marker.time_us);
+        if x < -flag_width || x > size.width {
+            continue;
+        }
+        let color = marker_color(tokens, marker.color);
+        frame.fill_rectangle(
+            Point::new(x, top),
+            Size::new(width, (size.height - top).max(0.0)),
+            color.to_iced().scale_alpha(0.75),
+        );
+        if show_ruler {
+            let path = canvas::Path::new(|builder| {
+                builder.move_to(Point::new(x, top));
+                builder.line_to(Point::new(x + flag_width, top));
+                builder.line_to(Point::new(x, top + flag_height));
+                builder.close();
+            });
+            frame.fill(&path, color.to_iced());
+        }
+        if show_ruler && !marker.name.trim().is_empty() && ruler_height > 0.0 {
+            let label_left = x + flag_width + 3.0 * scale;
+            let next_x = markers
+                .iter()
+                .skip(first + offset + 1)
+                .map(|next| viewport.time_to_x(next.time_us))
+                .find(|candidate| *candidate > x + 0.01);
+            let right_limit = next_x.map_or(size.width, |next| next - 3.0 * scale);
+            let available = (right_limit.min(size.width) - label_left).max(0.0);
+            if available > 8.0 * scale
+                && let Some(text) =
+                    timeline_label(&marker.name, available.min(140.0 * scale), scale)
+            {
+                let box_width = badge_background_width(&text, available + 4.0 * scale, scale);
+                frame.fill_rectangle(
+                    Point::new(label_left, top),
+                    Size::new(box_width, flag_height + 2.0 * scale),
+                    tokens.nle.badge_bg.to_iced().scale_alpha(0.9),
+                );
+                let mut label = canvas::Text::from(text);
+                label.position = Point::new(label_left + 2.0 * scale, top + 1.0 * scale);
+                label.color = tokens.ui.text_primary.to_iced();
+                label.size = (10.0 * scale).into();
+                label.font = fonts::GEIST_MONO;
+                frame.fill_text(label);
+            }
         }
     }
 }

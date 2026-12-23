@@ -648,9 +648,7 @@ impl App {
                 .iter()
                 .position(|(c, _)| Some(c) == t.color.as_ref());
             let marker = index.map_or(self.tokens.ui.text_muted, |i| palette[i].1);
-            let next = palette
-                .get(index.map_or(0, |i| i + 1))
-                .map(|(c, _)| c.clone());
+            let next = palette.get(index.map_or(0, |i| i + 1)).map(|(c, _)| *c);
             let change = |change| Message::Property(Box::new(change));
             let id = t.id.clone();
             let name = self

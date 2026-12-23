@@ -9,8 +9,8 @@ use iced::widget::canvas::{self};
 use iced::{Point, Rectangle};
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, Clip, ClipId,
-    Interpolation, Keyframe, Project, Rational, TextClipData, TimeUs, Track, TrackId, TrackKind,
-    Vec2,
+    Interpolation, Keyframe, Marker, MarkerId, Project, Rational, TextClipData, TimeUs, Track,
+    TrackId, TrackKind, Vec2,
 };
 use kerframe_render::{PreviewOverride, PreviewScale};
 
@@ -19,10 +19,9 @@ use crate::transport::Transport;
 
 use super::{
     DEFAULT_TIMELINE_SPAN_US, DEFAULT_TRACK_HEIGHT, MIN_VIEW_SPAN_US, TimecodeProgram,
-    TimelineGeometry, TimelineHit, TimelineMarker, TimelineMessage, TimelineProgram, TimelineTool,
-    TimelineView, TimelineViewport, format_timecode_us, hit_test_timeline,
-    nearest_frame_boundary_us, scrub_time_us, snap_time_us, timeline_bound_us, timeline_end_us,
-    visible_clips,
+    TimelineGeometry, TimelineHit, TimelineMessage, TimelineProgram, TimelineTool, TimelineView,
+    TimelineViewport, format_timecode_us, hit_test_timeline, nearest_frame_boundary_us,
+    scrub_time_us, snap_time_us, timeline_bound_us, timeline_end_us, visible_clips,
 };
 use crate::theme::{ThemeOverrides, ThemeRegistry};
 
@@ -195,9 +194,16 @@ fn move_program<'a>(
     viewport: &TimelineViewport,
     cache: &'a canvas::Cache,
     locked: &BTreeSet<TrackId>,
-    markers: Vec<TimelineMarker>,
+    markers: Vec<Marker>,
     playhead_us: TimeUs,
 ) -> TimelineProgram<'a> {
+    let snapshot = if markers.is_empty() {
+        snapshot
+    } else {
+        let mut project = snapshot.project().clone();
+        project.timeline.markers = markers;
+        Arc::new(ProjectSnapshot::new(snapshot.revision(), project))
+    };
     let controller = PreviewController::new(
         Arc::clone(&snapshot),
         PreviewScale::Full,
@@ -213,7 +219,6 @@ fn move_program<'a>(
         viewport,
         cache,
         locked,
-        markers,
         playhead_us,
         controller,
     )
@@ -225,11 +230,10 @@ fn move_program_with_controller<'a>(
     viewport: &TimelineViewport,
     cache: &'a canvas::Cache,
     locked: &BTreeSet<TrackId>,
-    markers: Vec<TimelineMarker>,
     playhead_us: TimeUs,
     controller: Arc<PreviewController>,
 ) -> TimelineProgram<'a> {
-    let mut program = TimelineProgram::new(
+    TimelineProgram::new(
         snapshot,
         tokens.clone(),
         viewport,
@@ -239,9 +243,7 @@ fn move_program_with_controller<'a>(
     )
     .with_tool(TimelineTool::Move)
     .with_locked_tracks(locked)
-    .with_preview_controller(controller);
-    program.set_markers(markers);
-    program
+    .with_preview_controller(controller)
 }
 
 fn program_preview(program: &TimelineProgram<'_>) -> Option<PreviewOverride> {
@@ -432,10 +434,19 @@ fn foreground_shades_locked_media_and_refreshes_markers_and_selection()
     };
     let initial = render(&program);
     assert_ne!(pixel(&initial, 60), pixel(&initial, 180));
-    program.set_markers(vec![TimelineMarker {
-        time_us: 250_000,
-        label: "cut".into(),
-    }]);
+    let marked_project = {
+        let mut project = program.snapshot.project().clone();
+        project
+            .timeline
+            .markers
+            .push(Marker::new(MarkerId::from("cut"), 250_000, "cut"));
+        project
+    };
+    program.update_view(
+        Arc::new(ProjectSnapshot::new(2, marked_project)),
+        program.tokens.clone(),
+        &viewport,
+    );
     let marked = render(&program);
     assert_ne!(pixel(&initial, 60), pixel(&marked, 60));
     program.set_selection(Some(ClipId::from("clip-0")));

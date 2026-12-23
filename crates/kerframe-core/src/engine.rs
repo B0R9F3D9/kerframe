@@ -39,7 +39,7 @@ use crate::command::{
     apply_move_clips_group,
 };
 use crate::error::CoreError;
-use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, MediaBinId, TrackId};
+use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, MarkerId, MediaBinId, TrackId};
 use crate::model::{Clip, Project, Track};
 
 /// Maximum number of Undo snapshots retained in history (`CORE_SCHEMA.md` 4.3).
@@ -64,6 +64,8 @@ pub struct ChangedEntities {
     pub effects: Vec<EffectId>,
     #[serde(default)]
     pub bins: Vec<MediaBinId>,
+    #[serde(default)]
+    pub markers: Vec<MarkerId>,
 }
 
 /// Events published after every committed state change.
@@ -213,6 +215,7 @@ struct ActiveIds {
     clips: BTreeSet<ClipId>,
     effects: BTreeSet<EffectId>,
     bins: BTreeSet<MediaBinId>,
+    markers: BTreeSet<MarkerId>,
 }
 
 /// Single owner of `Project`, revision counter and `Undo/Redo` history.
@@ -364,6 +367,14 @@ impl ProjectEngine {
     pub fn fresh_track_id(&self, base: &str) -> TrackId {
         fresh_id(base, |candidate| {
             self.project.track_id_exists(candidate) || self.retired.tracks.contains(candidate)
+        })
+    }
+
+    /// Returns a project- and history-unique marker identifier derived from `base`.
+    #[must_use]
+    pub fn fresh_marker_id(&self, base: &str) -> MarkerId {
+        fresh_id(base, |candidate| {
+            self.project.marker_id_exists(candidate) || self.retired.markers.contains(candidate)
         })
     }
 
@@ -940,6 +951,14 @@ fn merge_changed_entities(existing: &ChangedEntities, next: &ChangedEntities) ->
             .into_iter()
             .collect()
     };
+    let union_marker = |left: &[MarkerId], right: &[MarkerId]| {
+        left.iter()
+            .chain(right.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
     ChangedEntities {
         work_area_changed: existing.work_area_changed || next.work_area_changed,
         assets: union(&existing.assets, &next.assets),
@@ -947,6 +966,7 @@ fn merge_changed_entities(existing: &ChangedEntities, next: &ChangedEntities) ->
         clips: union_clip(&existing.clips, &next.clips),
         effects: union_effect(&existing.effects, &next.effects),
         bins: union_bin(&existing.bins, &next.bins),
+        markers: union_marker(&existing.markers, &next.markers),
     }
 }
 
@@ -1171,6 +1191,8 @@ fn collect_active_ids(project: &Project) -> ActiveIds {
         ..ActiveIds::default()
     };
     for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+        ids.markers
+            .extend(timeline.markers.iter().map(|marker| marker.id.clone()));
         for track in &timeline.tracks {
             ids.tracks.insert(track.id.clone());
             for clip in &track.clips {
@@ -1231,6 +1253,14 @@ fn ensure_no_retired_ids_introduced(
             });
         }
     }
+    for id in new.markers.difference(&old.markers) {
+        if retired.markers.contains(id) {
+            return Err(CoreError::DuplicateId {
+                kind: "marker",
+                id: id.to_string(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1250,6 +1280,9 @@ fn update_retired(retired: &mut RetiredIds, before: &Project, after: &Project) {
         .effects
         .extend(old.effects.difference(&new.effects).cloned());
     retired.bins.extend(old.bins.difference(&new.bins).cloned());
+    retired
+        .markers
+        .extend(old.markers.difference(&new.markers).cloned());
     unretire_active(retired, after);
 }
 
@@ -1271,6 +1304,9 @@ fn unretire_active(retired: &mut RetiredIds, project: &Project) {
     }
     for id in &active.bins {
         retired.bins.remove(id);
+    }
+    for id in &active.markers {
+        retired.markers.remove(id);
     }
 }
 
@@ -1309,6 +1345,29 @@ fn diff_entities(before: &Project, after: &Project) -> ChangedEntities {
         }
     }
     bins.sort();
+    let mut markers = Vec::new();
+    for marker_id in before
+        .timeline
+        .markers
+        .iter()
+        .map(|marker| &marker.id)
+        .chain(after.timeline.markers.iter().map(|marker| &marker.id))
+    {
+        let old = before
+            .timeline
+            .markers
+            .iter()
+            .find(|marker| &marker.id == marker_id);
+        let new = after
+            .timeline
+            .markers
+            .iter()
+            .find(|marker| &marker.id == marker_id);
+        if old != new && !markers.contains(marker_id) {
+            markers.push(marker_id.clone());
+        }
+    }
+    markers.sort();
     ChangedEntities {
         work_area_changed: before.timeline.work_area != after.timeline.work_area,
         assets,
@@ -1316,6 +1375,7 @@ fn diff_entities(before: &Project, after: &Project) -> ChangedEntities {
         clips,
         effects,
         bins,
+        markers,
     }
 }
 

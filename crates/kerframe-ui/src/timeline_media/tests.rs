@@ -620,6 +620,26 @@ fn ten_zoomed_audio_tracks_emit_one_bounded_instanced_peak_frame()
             .map(crate::gpu_primitives::PeaksPrimitive::count),
         Some(1000)
     );
+    // Track height changes must invalidate the GPU frame even when canvas bounds, zoom and
+    // project revision stay identical.
+    let taller = zoomed.with_track_heights(vec![84.0; 10]);
+    let taller_frame = service.build_gpu_frame(&snapshot, &tokens, &taller, 1200.0, 600.0);
+    assert!(
+        !Arc::ptr_eq(&frame, &taller_frame),
+        "changed per-track heights must rebuild the cached peaks/filmstrip frame"
+    );
+    let taller_cached = service.build_gpu_frame(&snapshot, &tokens, &taller, 1200.0, 600.0);
+    assert!(
+        Arc::ptr_eq(&taller_frame, &taller_cached),
+        "unchanged per-track heights must reuse the cached frame"
+    );
+    let even_taller = zoomed.with_track_heights(vec![140.0; 10]);
+    let even_taller_frame =
+        service.build_gpu_frame(&snapshot, &tokens, &even_taller, 1200.0, 600.0);
+    assert!(
+        !Arc::ptr_eq(&taller_frame, &even_taller_frame),
+        "different per-track heights at the same bounds must not reuse the cached frame"
+    );
     Ok(())
 }
 

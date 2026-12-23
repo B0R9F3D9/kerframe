@@ -109,6 +109,8 @@ fn paused_worker_sleeps_without_vsync_polling_but_honors_wake()
         sample: Mutex::new(ClockSample {
             playhead_us: 0,
             playing: false,
+            speed_num: 1,
+            speed_den: 1,
         }),
         calls: AtomicUsize::new(0),
     });
@@ -478,6 +480,171 @@ fn clock_jitter_and_reverse_decreasing_steps_keep_epoch_while_big_jump_resets()
         "large jump must purge old epoch frames"
     );
     Ok(())
+}
+
+#[test]
+fn reverse_playback_uses_floor_frame_evicts_high_pts_and_clears_on_pause()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut project = project_with_canvas(16, 16);
+    project.canvas.fps = Rational::new(30, 1);
+    let project = snapshot(project);
+    let clock = Arc::new(TestClock::new(1_000_000, true));
+    clock.set_with_speed(1_000_000, true, -1, 1);
+    let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
+    let renderer = PreviewRenderer::spawn_with_config(
+        raster,
+        PreviewRendererConfig {
+            clock: Some(clock_trait),
+            vsync_interval: Duration::from_nanos(16_666_667),
+        },
+    )?;
+    renderer.request(request(&project, 1_000_000, PreviewScale::Full));
+    if renderer.wait_rendered(2, Duration::from_secs(2)).is_none() {
+        return Err("reverse current + lookahead frames did not publish".into());
+    }
+    {
+        let state = renderer
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pts: Vec<_> = state.frames.iter().map(|q| q.frame.pts_us).collect();
+        assert_eq!(pts, vec![1_000_000, 966_667]);
+        assert!(state.reverse);
+    }
+    // Reverse playback uses the same floor frame as a paused seek at the same playhead.
+    assert_eq!(
+        renderer
+            .frame_for_current(983_334)
+            .ok_or("reverse stepped frame")?
+            .pts_us,
+        966_667
+    );
+    assert_eq!(
+        renderer
+            .frame_for_current(966_667)
+            .ok_or("reverse boundary frame")?
+            .pts_us,
+        966_667
+    );
+
+    clock.set_with_speed(966_667, true, -1, 1);
+    renderer.wake();
+    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    loop {
+        if renderer
+            .frame_for_current(933_333)
+            .is_some_and(|frame| frame.pts_us == 933_333)
+        {
+            break;
+        }
+        if deadline.expired() {
+            return Err("reverse next lookahead frame was not published".into());
+        }
+        crate::test_support::pause(Duration::from_millis(2));
+    }
+    {
+        let state = renderer
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pts: Vec<_> = state.frames.iter().map(|q| q.frame.pts_us).collect();
+        assert_eq!(pts, vec![1_000_000, 966_667, 933_333]);
+    }
+    clock.set_with_speed(933_333, true, -1, 1);
+    renderer.wake();
+    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    loop {
+        if renderer
+            .frame_for_current(900_000)
+            .is_some_and(|frame| frame.pts_us == 900_000)
+        {
+            break;
+        }
+        if deadline.expired() {
+            return Err("reverse third lookahead frame was not published".into());
+        }
+        crate::test_support::pause(Duration::from_millis(2));
+    }
+    {
+        let state = renderer
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pts: Vec<_> = state.frames.iter().map(|q| q.frame.pts_us).collect();
+        assert_eq!(
+            pts,
+            vec![966_667, 933_333, 900_000],
+            "reverse eviction must drop the highest PTS frame first"
+        );
+    }
+    assert_eq!(
+        renderer
+            .frame_for_current(983_334)
+            .ok_or("reverse fallback frame")?
+            .pts_us,
+        966_667
+    );
+
+    clock.set_with_speed(983_334, false, 0, 1);
+    renderer.wake();
+    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    loop {
+        let reverse = renderer
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reverse;
+        if !reverse {
+            break;
+        }
+        if deadline.expired() {
+            return Err("pause did not clear the stale reverse flag".into());
+        }
+        crate::test_support::pause(Duration::from_millis(2));
+    }
+    assert_eq!(
+        renderer
+            .frame_for_current(983_334)
+            .ok_or("paused floor frame")?
+            .pts_us,
+        966_667,
+        "paused frame selection must not keep the reverse direction"
+    );
+    Ok(())
+}
+
+#[test]
+fn reverse_eviction_tie_breaker_drops_the_older_entry() {
+    use super::super::{PreviewFrame, QueuedFrame, SharedState};
+    let queued = |hash: u8| QueuedFrame {
+        frame: Arc::new(PreviewFrame {
+            pts_us: 100,
+            root_node_hash: [hash; 32],
+            slot: usize::from(hash),
+            image: RgbaFrame {
+                width: 1,
+                height: 1,
+                data: vec![0; 4],
+            },
+        }),
+        view_key: [0; 32],
+        epoch: 1,
+    };
+    let mut state = SharedState::<RgbaFrame>::new();
+    state.frames.push_back(queued(1));
+    state.frames.push_back(queued(2));
+    state.reverse = true;
+    assert_eq!(
+        state.eviction_index(),
+        Some(0),
+        "equal PTS tie must evict the older reverse entry, not the newer one"
+    );
+    state.reverse = false;
+    assert_eq!(state.eviction_index(), Some(0));
 }
 
 #[test]

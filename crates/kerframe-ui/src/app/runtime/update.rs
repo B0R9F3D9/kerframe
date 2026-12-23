@@ -21,8 +21,10 @@ use iced::keyboard::{
     Event, Key, Modifiers,
     key::{Code, Named, Physical},
 };
+use kerframe_audio::ShuttleRate;
 use kerframe_core::{
-    ClipId, EditCommand, EditSource, PropertyChange, RippleScope, Track, TrackKind, Transaction,
+    ClipId, EditCommand, EditSource, Marker, Project, PropertyChange, RippleScope, Track,
+    TrackKind, Transaction,
 };
 use kerframe_render::PreviewScale;
 use std::collections::BTreeMap;
@@ -91,6 +93,12 @@ pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
         (Code::Digit2, CMD) => Message::SetPreviewScale(PreviewScale::Half),
         (Code::Digit3, CMD) => Message::SetPreviewScale(PreviewScale::Quarter),
         (Code::Digit4, CMD) => Message::SetPreviewScale(PreviewScale::Eighth),
+        (Code::KeyJ, NONE) => Message::ShuttleReverse,
+        (Code::KeyK, NONE) => Message::ShuttleStop,
+        (Code::KeyL, NONE) => Message::ShuttleForward,
+        (Code::KeyM, NONE) => Message::Action(Action::AddMarker),
+        (Code::KeyM, SHIFT) => Message::Action(Action::NextMarker),
+        (Code::KeyM, CMD_SHIFT) => Message::Action(Action::PreviousMarker),
         (Code::Digit1, SHIFT) => Message::TogglePanel(PanelKind::Left),
         (Code::Digit2, SHIFT) => Message::TogglePanel(PanelKind::Inspector),
         (Code::Digit3, SHIFT) => Message::TogglePanel(PanelKind::Timeline),
@@ -100,8 +108,76 @@ pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
     Some(msg)
 }
 
+pub(crate) fn next_shuttle_rate(current: ShuttleRate, playing: bool, forward: bool) -> ShuttleRate {
+    let rate = |numerator| ShuttleRate::new(numerator, 1).unwrap_or(ShuttleRate::PAUSED);
+    if !playing || current.numerator() == 0 {
+        return if forward {
+            ShuttleRate::NORMAL
+        } else {
+            rate(-1)
+        };
+    }
+    if forward {
+        if current.numerator() < 0 {
+            return ShuttleRate::NORMAL;
+        }
+        match (current.numerator(), current.denominator()) {
+            (1, 1) => rate(2),
+            (2, 1) => rate(4),
+            (4, 1) => rate(8),
+            _ => rate(8),
+        }
+    } else {
+        if current.numerator() > 0 {
+            return rate(-1);
+        }
+        match (-current.numerator(), current.denominator()) {
+            (1, 1) => rate(-2),
+            (2, 1) => rate(-4),
+            (4, 1) => rate(-8),
+            _ => rate(-8),
+        }
+    }
+}
+
+fn next_marker_name(project: &Project) -> String {
+    let mut number = project.timeline.markers.len() + 1;
+    loop {
+        let candidate = format!("Marker {number}");
+        if !project
+            .timeline
+            .markers
+            .iter()
+            .any(|marker| marker.name == candidate)
+        {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+fn marker_command_is_noop(project: &Project, command: &EditCommand) -> bool {
+    match command {
+        EditCommand::MoveMarker { marker_id, time_us } => project
+            .find_marker(marker_id)
+            .is_some_and(|(_, marker)| marker.time_us == *time_us),
+        EditCommand::SetMarkerLabel { marker_id, name } => project
+            .find_marker(marker_id)
+            .is_some_and(|(_, marker)| marker.name == *name),
+        EditCommand::SetMarkerColor { marker_id, color } => project
+            .find_marker(marker_id)
+            .is_some_and(|(_, marker)| marker.color == *color),
+        _ => false,
+    }
+}
+
 fn edit_command_label(command: &EditCommand) -> &'static str {
     match command {
+        EditCommand::AddMarker { .. } => "Add marker",
+        EditCommand::RemoveMarker { .. } => "Remove marker",
+        EditCommand::MoveMarker { .. } => "Move marker",
+        EditCommand::SetMarkerLabel { .. } => "Rename marker",
+        EditCommand::SetMarkerColor { .. } => "Marker color",
         EditCommand::TrimClip { .. } => "Trim clip",
         EditCommand::RippleTrimClip { .. } | EditCommand::RippleTrimClips { .. } => "Ripple trim",
         EditCommand::RippleDelete { .. }
@@ -136,6 +212,8 @@ impl App {
                 self.gap_menu = None;
                 self.panel_menu = None;
                 self.media_menu = None;
+                self.marker_menu = None;
+                self.marker_rename = None;
                 self.browser.set_options_closed();
                 self.close_top_menu();
                 self.project_settings = None;
@@ -201,6 +279,47 @@ impl App {
                 }
                 commands.push(EditCommand::SetWorkArea { range });
                 "Work area"
+            }
+            Action::AddMarker => {
+                let marker = Marker {
+                    id: self.engine.fresh_marker_id("marker"),
+                    time_us: now,
+                    name: next_marker_name(project),
+                    color: None,
+                };
+                commands.push(EditCommand::AddMarker { marker });
+                "Add marker"
+            }
+            Action::NextMarker => {
+                let end_us = self.transport.end_us();
+                if let Some(marker) = project
+                    .timeline
+                    .markers
+                    .iter()
+                    .find(|marker| marker.time_us > now && marker.time_us <= end_us)
+                {
+                    let time_us = marker.time_us;
+                    self.reset_scrub();
+                    self.preview_controller.programmatic_seek(time_us);
+                    self.browser.wake_cards_workers();
+                }
+                return;
+            }
+            Action::PreviousMarker => {
+                let end_us = self.transport.end_us();
+                if let Some(marker) = project
+                    .timeline
+                    .markers
+                    .iter()
+                    .rev()
+                    .find(|marker| marker.time_us < now && marker.time_us <= end_us)
+                {
+                    let time_us = marker.time_us;
+                    self.reset_scrub();
+                    self.preview_controller.programmatic_seek(time_us);
+                    self.browser.wake_cards_workers();
+                }
+                return;
             }
             Action::Copy | Action::Cut => {
                 let Some(anchor_us) = selected().map(|(_, _, c)| c.timeline_start).min() else {
@@ -478,9 +597,13 @@ impl App {
                 | Message::SplitClip { .. }
                 | Message::SplitClipSingle { .. }
                 | Message::Property(_)
+                | Message::AddMarkerAt(_)
+                | Message::MarkerMenu(..)
+                | Message::SetMarkerColor(..)
         ) {
             self.menu = None;
             self.gap_menu = None;
+            self.marker_menu = None;
         }
         let was_renaming = self.rename_active();
         let keep_rename = match &message {
@@ -531,7 +654,7 @@ impl App {
                             iced::advanced::widget::operation::focusable::unfocus::<Message>(),
                         );
                     }
-                } else if !self.rename_active() && self.active_interactive_edit().is_none() {
+                } else if !self.edit_input_blocked() {
                     self.action(a);
                 }
                 Task::none()
@@ -539,6 +662,7 @@ impl App {
             Message::Menu(point, c, t, time) => {
                 self.clear_rename_state();
                 self.gap_menu = None;
+                self.marker_menu = None;
                 if let Some(id) = &c
                     && !self.selected_clips.contains(id)
                 {
@@ -559,11 +683,133 @@ impl App {
             Message::GapMenu(point, track, time) => {
                 self.clear_rename_state();
                 self.menu = None;
+                self.marker_menu = None;
                 self.gap_menu = Some((point, track, time));
                 if was_renaming {
                     return iced::advanced::widget::operate(
                         iced::advanced::widget::operation::focusable::unfocus::<Message>(),
                     );
+                }
+                Task::none()
+            }
+            Message::AddMarkerAt(time_us) => {
+                self.menu = None;
+                self.gap_menu = None;
+                self.marker_menu = None;
+                let marker = Marker {
+                    id: self.engine.fresh_marker_id("marker"),
+                    time_us: time_us.max(0),
+                    name: next_marker_name(self.snapshot.project()),
+                    color: None,
+                };
+                let _ = self.apply_transaction(Transaction::new(
+                    "Add marker",
+                    EditSource::Human,
+                    vec![EditCommand::AddMarker { marker }],
+                ));
+                Task::none()
+            }
+            Message::MarkerMenu(point, marker_id) => {
+                let had_rename_focus = was_renaming || self.marker_rename.is_some();
+                self.clear_rename_state();
+                self.marker_rename = None;
+                self.menu = None;
+                self.gap_menu = None;
+                self.media_menu = None;
+                self.panel_menu = None;
+                self.close_top_menu();
+                self.marker_menu = Some((point, marker_id));
+                if had_rename_focus {
+                    return iced::advanced::widget::operate(
+                        iced::advanced::widget::operation::focusable::unfocus::<Message>(),
+                    );
+                }
+                Task::none()
+            }
+            Message::BeginRenameMarker(marker_id) => {
+                self.marker_menu = None;
+                self.marker_rename = self
+                    .snapshot
+                    .project()
+                    .find_marker(&marker_id)
+                    .map(|(_, marker)| (marker_id, marker.name.clone()));
+                self.menu = None;
+                if self.marker_rename.is_some() {
+                    let id = iced::widget::Id::from("marker-rename");
+                    return Task::batch([
+                        iced::widget::operation::focus(id.clone()),
+                        iced::widget::operation::select_all(id),
+                    ]);
+                }
+                Task::none()
+            }
+            Message::MarkerRenameInput(value) => {
+                if let Some((_, current)) = self.marker_rename.as_mut() {
+                    *current = value;
+                }
+                Task::none()
+            }
+            Message::CommitMarkerRename => {
+                if let Some((marker_id, name)) = self.marker_rename.take() {
+                    let unchanged = self
+                        .snapshot
+                        .project()
+                        .find_marker(&marker_id)
+                        .is_some_and(|(_, marker)| marker.name == name);
+                    if !unchanged {
+                        let _ = self.apply_transaction(Transaction::new(
+                            "Rename marker",
+                            EditSource::Human,
+                            vec![EditCommand::SetMarkerLabel { marker_id, name }],
+                        ));
+                    }
+                }
+                Task::none()
+            }
+            Message::CancelMarkerRename => {
+                self.marker_rename = None;
+                Task::none()
+            }
+            Message::SetMarkerColor(marker_id, color) => {
+                self.marker_menu = None;
+                let unchanged = self
+                    .snapshot
+                    .project()
+                    .find_marker(&marker_id)
+                    .is_some_and(|(_, marker)| marker.color == color);
+                if !unchanged {
+                    let _ = self.apply_transaction(Transaction::new(
+                        "Marker color",
+                        EditSource::Human,
+                        vec![EditCommand::SetMarkerColor { marker_id, color }],
+                    ));
+                }
+                Task::none()
+            }
+            Message::ShuttleForward | Message::ShuttleReverse => {
+                if self.edit_input_blocked() || self.browser.active_source_is_still() {
+                    return Task::none();
+                }
+                let forward = matches!(message, Message::ShuttleForward);
+                self.reset_scrub();
+                let rate = next_shuttle_rate(
+                    self.transport.playback_rate(),
+                    self.transport.is_playing(),
+                    forward,
+                );
+                self.preview_controller.shuttle(rate);
+                self.browser.wake_cards_workers();
+                Task::none()
+            }
+            Message::ShuttleStop => {
+                if self.edit_input_blocked() {
+                    return Task::none();
+                }
+                self.reset_scrub();
+                self.preview_controller.shuttle(ShuttleRate::PAUSED);
+                if !self.transport.is_playing() {
+                    self.browser
+                        .sync_active_source_to_playhead(self.transport.playhead_us());
                 }
                 Task::none()
             }
@@ -585,7 +831,10 @@ impl App {
                 Task::none()
             }
             Message::Edit(i, r, c) => {
-                if self.snapshot.identity() == i && self.snapshot.revision() == r {
+                if self.snapshot.identity() == i
+                    && self.snapshot.revision() == r
+                    && !marker_command_is_noop(self.snapshot.project(), &c)
+                {
                     let label = edit_command_label(&c);
                     let _ = self.apply_gesture_transaction(Transaction::new(
                         label,

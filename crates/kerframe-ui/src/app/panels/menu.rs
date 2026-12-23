@@ -166,7 +166,11 @@ impl App {
     }
 
     pub(crate) fn overlay<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
-        if self.menu.is_none() && self.gap_menu.is_none() && self.export.is_none() {
+        if self.menu.is_none()
+            && self.gap_menu.is_none()
+            && self.marker_menu.is_none()
+            && self.export.is_none()
+        {
             // Keep the same root widget so opening or closing a menu never resets
             // the scrollable tree below it.
             return stack![base].width(Fill).height(Fill).into();
@@ -213,6 +217,7 @@ impl App {
             let s = self.tokens.ui_scale;
             let mut choices = column![];
             let mut items = Vec::new();
+            let mut marker_entries: Vec<(String, Message, Option<bool>)> = Vec::new();
             let mut widths = MenuWidth::new(s);
             let mut pos = Point::new(size.width * 0.4, size.height * 0.4);
             let mut rule_count = 0;
@@ -308,6 +313,7 @@ impl App {
                     ));
                 } else {
                     items.extend([
+                        ("Add Marker", Message::AddMarkerAt(*time)),
                         ("Paste", Message::Action(Action::Paste)),
                         ("Set In", Message::Action(Action::In)),
                         ("Set Out", Message::Action(Action::Out)),
@@ -370,6 +376,7 @@ impl App {
                     }
                 }
                 items.extend([
+                    ("Add Marker", Message::AddMarkerAt(*time)),
                     ("Paste", Message::Action(Action::Paste)),
                     ("Set In", Message::Action(Action::In)),
                     ("Set Out", Message::Action(Action::Out)),
@@ -380,6 +387,63 @@ impl App {
                 ]);
             }
             let mut item_count = 0usize;
+            if let Some((point, marker_id)) = &self.marker_menu {
+                pos = *point;
+                if let Some((_, marker)) = self.snapshot.project().find_marker(marker_id) {
+                    marker_entries.extend([
+                        (
+                            "Rename Marker…".to_owned(),
+                            Message::BeginRenameMarker(marker_id.clone()),
+                            Some(false),
+                        ),
+                        (
+                            "Move to Playhead".to_owned(),
+                            Message::Edit(
+                                self.snapshot.identity(),
+                                self.snapshot.revision(),
+                                Box::new(EditCommand::MoveMarker {
+                                    marker_id: marker_id.clone(),
+                                    time_us: self.transport.playhead_us(),
+                                }),
+                            ),
+                            Some(false),
+                        ),
+                        (
+                            "Remove Marker".to_owned(),
+                            Message::Edit(
+                                self.snapshot.identity(),
+                                self.snapshot.revision(),
+                                Box::new(EditCommand::RemoveMarker {
+                                    marker_id: marker_id.clone(),
+                                }),
+                            ),
+                            Some(false),
+                        ),
+                    ]);
+                    let colors: [(&str, Option<kerframe_core::MarkerColor>); 9] = [
+                        ("Default", None),
+                        ("Blue", Some(kerframe_core::MarkerColor::Blue)),
+                        ("Teal", Some(kerframe_core::MarkerColor::Teal)),
+                        ("Green", Some(kerframe_core::MarkerColor::Green)),
+                        ("Yellow", Some(kerframe_core::MarkerColor::Yellow)),
+                        ("Orange", Some(kerframe_core::MarkerColor::Orange)),
+                        ("Red", Some(kerframe_core::MarkerColor::Red)),
+                        ("Purple", Some(kerframe_core::MarkerColor::Purple)),
+                        ("Gray", Some(kerframe_core::MarkerColor::Gray)),
+                    ];
+                    for (name, color) in colors {
+                        let label = match name {
+                            "Default" => "Color: Default".to_owned(),
+                            other => format!("Color: {other}"),
+                        };
+                        marker_entries.push((
+                            label,
+                            Message::SetMarkerColor(marker_id.clone(), color),
+                            Some(marker.color == color),
+                        ));
+                    }
+                }
+            }
             for (label, msg) in items {
                 item_count += 1;
                 if item_count > 1
@@ -390,6 +454,7 @@ impl App {
                             | "Enable / Disable"
                             | "Delete"
                             | "Ripple Delete"
+                            | "Add Marker"
                             | "Set In"
                             | "+ Video"
                     )
@@ -400,6 +465,16 @@ impl App {
                 let hint = Self::menu_hint(label, None);
                 widths.add(label, Some(&hint), false);
                 choices = choices.push(self.menu_entry(label, msg));
+            }
+            for (index, (label, msg, checked)) in marker_entries.into_iter().enumerate() {
+                item_count += 1;
+                if index == 3 || index == 4 {
+                    choices = choices.push(self.menu_rule());
+                    rule_count += 1;
+                }
+                let resolved_hint = Self::menu_hint(&label, None);
+                widths.add(&label, Some(&resolved_hint), true);
+                choices = choices.push(self.menu_entry_stated(label, msg, checked, None));
             }
             self.context_menu_panel(choices, widths.width(), item_count, rule_count, size, pos)
         });

@@ -98,6 +98,14 @@
         "track_color_red": { "$ref": "#/$defs/color" },
         "track_color_purple": { "$ref": "#/$defs/color" },
         "track_color_gray": { "$ref": "#/$defs/color" },
+        "marker_color_blue": { "$ref": "#/$defs/color" },
+        "marker_color_teal": { "$ref": "#/$defs/color" },
+        "marker_color_green": { "$ref": "#/$defs/color" },
+        "marker_color_yellow": { "$ref": "#/$defs/color" },
+        "marker_color_orange": { "$ref": "#/$defs/color" },
+        "marker_color_red": { "$ref": "#/$defs/color" },
+        "marker_color_purple": { "$ref": "#/$defs/color" },
+        "marker_color_gray": { "$ref": "#/$defs/color" },
         "meter_clip": { "$ref": "#/$defs/color" },
         "agent_highlight": { "$ref": "#/$defs/color" }
       }

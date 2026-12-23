@@ -405,6 +405,8 @@ fn worker_wakes_for_request_submitted_between_take_and_wait()
         ClockSample {
             playhead_us: 0,
             playing: false,
+            speed_num: 1,
+            speed_den: 1,
         },
         &[1],
     ));
@@ -441,6 +443,8 @@ fn seek_same_view_request_taken_before_epoch_change_is_discarded()
         ClockSample {
             playhead_us: 0,
             playing: false,
+            speed_num: 1,
+            speed_den: 1,
         },
         &[1, 2],
     ));

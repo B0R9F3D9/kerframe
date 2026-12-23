@@ -1144,6 +1144,9 @@ impl App {
         if self.media_menu.is_some() {
             result = self.media_menu_overlay(result);
         }
+        if self.marker_rename.is_some() {
+            result = self.marker_rename_overlay(result);
+        }
         if self.project_settings.is_some() {
             result = self.project_settings_overlay(result);
         }
@@ -1344,6 +1347,47 @@ impl App {
                 body.into(),
                 footer.into(),
                 Message::UnsavedDecision(UnsavedDecision::Cancel),
+            ),
+        )
+    }
+    fn marker_rename_overlay<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let Some((_, value)) = self.marker_rename.as_ref() else {
+            return base;
+        };
+        let input = text_input("Marker name", value)
+            .id(iced::widget::Id::from("marker-rename"))
+            .size(style::FONT_CONTROL * s)
+            .width(Fill)
+            .padding([4.0 * s, 6.0 * s])
+            .on_input(Message::MarkerRenameInput)
+            .on_submit(Message::CommitMarkerRename)
+            .style(|_, status| {
+                style::input_text(
+                    &self.tokens,
+                    matches!(status, text_input::Status::Focused { .. }),
+                )
+            });
+        let body = column![
+            text("Marker name")
+                .size(style::FONT_HUD * s)
+                .color(self.tokens.ui.text_secondary.to_iced()),
+            input,
+        ]
+        .spacing(4.0 * s)
+        .width(Fill);
+        let footer = row![
+            self.control_button("Cancel", false, true, Message::CancelMarkerRename),
+            self.control_button("Save", true, true, Message::CommitMarkerRename)
+        ]
+        .spacing(8. * s);
+        stacked(
+            base,
+            self.modal_shell(
+                "Rename Marker",
+                body.into(),
+                footer.into(),
+                Message::CancelMarkerRename,
             ),
         )
     }

@@ -11,7 +11,8 @@ use kerframe_render::PreviewOverride;
 
 use crate::preview_control::ActiveInteractiveEdit;
 use crate::theme::ThemeTokens;
-use crate::timeline::{TimelineGeometry, TimelineMarker, TimelineViewport};
+use crate::timeline::{TimelineGeometry, TimelineViewport};
+use kerframe_core::Marker;
 
 pub(super) const MOVE_DRAG_THRESHOLD_PX: f32 = 4.0;
 pub(super) const SNAP_RADIUS_PX: f32 = 8.0;
@@ -172,7 +173,7 @@ pub(super) fn compute_clip_move(
     viewport: &TimelineViewport,
     ui_scale: f32,
     locked_tracks: &BTreeSet<TrackId>,
-    markers: &[TimelineMarker],
+    markers: &[Marker],
     playhead_us: TimeUs,
     drag: &ClipDrag,
     source_clip: &Clip,
@@ -585,7 +586,7 @@ fn snap_is_better(candidate: &SnapChoice, current: Option<&SnapChoice>) -> bool 
 pub(super) fn snap_clip_move_start(
     project: &Project,
     target_track: &Track,
-    markers: &[TimelineMarker],
+    markers: &[Marker],
     playhead_us: TimeUs,
     dragged_clip_id: &ClipId,
     proposed_start: i128,
@@ -673,7 +674,7 @@ pub(super) fn snap_clip_move_start(
 
 fn visit_snap_targets(
     project: &Project,
-    markers: &[TimelineMarker],
+    markers: &[Marker],
     playhead_us: TimeUs,
     dragged_clip_id: &ClipId,
     low: TimeUs,

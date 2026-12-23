@@ -11,7 +11,9 @@ use std::time::Duration;
 use iced::mouse::ScrollDelta;
 use iced::widget::canvas;
 use iced::{Point, Rectangle, Size, Theme, Vector};
-use kerframe_core::{AssetId, ClipId, Project, ProjectSnapshot, TimeUs, TrackId, TrackKind};
+use kerframe_core::{
+    AssetId, ClipId, MarkerId, Project, ProjectSnapshot, TimeUs, TrackId, TrackKind,
+};
 
 use crate::fonts;
 use crate::preview_control::{ActiveInteractiveEdit, InteractiveEditKind, PreviewController};
@@ -20,6 +22,7 @@ use crate::timeline_media::{TimelineGpuFrame, TimelineMediaService};
 use move_drag::ClipDrag;
 
 mod draw;
+mod markers;
 mod widget;
 pub(crate) use crate::timeline_geometry::display_order;
 pub use crate::timeline_geometry::{
@@ -29,6 +32,8 @@ pub use crate::timeline_geometry::{
 };
 use draw::{badge_background_width, clip_badge_text, draw_move_overlay, timeline_label};
 pub(crate) use draw::{ruler_step_us, wheel_parameters};
+pub(crate) use markers::snap_marker_time;
+pub use markers::{snap_time_us, snap_time_us_with_context};
 pub use widget::{TimecodeProgram, TimecodeState, TimelineWidget};
 
 pub const DEFAULT_TIMELINE_SPAN_US: TimeUs = 10_000_000;
@@ -129,6 +134,14 @@ pub trait TimelineMessage: Sized {
     fn timeline_bounds_changed(_width: f32, _height: f32) -> Option<Self> {
         None
     }
+
+    fn seek(_time_us: TimeUs) -> Option<Self> {
+        None
+    }
+
+    fn marker_menu(_p: Point, _marker_id: MarkerId) -> Option<Self> {
+        None
+    }
 }
 
 impl TimelineMessage for () {}
@@ -151,67 +164,6 @@ pub enum TimelineMode {
     RulerOnly,
     /// Vertically scrollable tracks: no ruler and no top ruler inset.
     TracksOnly,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TimelineMarker {
-    pub time_us: TimeUs,
-    pub label: String,
-}
-
-/// Snaps a candidate time to clip edges, marker times or frame boundaries within `threshold_us`.
-#[must_use]
-pub fn snap_time_us(
-    project: &Project,
-    markers: &[TimelineMarker],
-    candidate_us: TimeUs,
-    threshold_us: TimeUs,
-) -> TimeUs {
-    snap_time_us_with_context(project, markers, None, None, candidate_us, threshold_us)
-}
-
-/// Snapping variant for timeline gestures: includes the playhead and frame grid, and can
-/// exclude the clip being trimmed so it never snaps to its own stale boundaries.
-#[must_use]
-pub fn snap_time_us_with_context(
-    project: &Project,
-    markers: &[TimelineMarker],
-    playhead_us: Option<TimeUs>,
-    exclude_clip: Option<&ClipId>,
-    candidate_us: TimeUs,
-    threshold_us: TimeUs,
-) -> TimeUs {
-    let mut best = candidate_us;
-    let mut best_distance = threshold_us.saturating_add(1);
-    let mut consider = |time: TimeUs| {
-        let distance = (time - candidate_us).abs();
-        if distance <= threshold_us && distance < best_distance {
-            best = time;
-            best_distance = distance;
-        }
-    };
-    let fps = project.canvas.fps;
-    let frame = fps.us_to_rounded_frame_floor(candidate_us.max(0));
-    consider(fps.frame_to_us_round(frame));
-    if frame < i64::MAX {
-        consider(fps.frame_to_us_round(frame.saturating_add(1)));
-    }
-    if let Some(playhead) = playhead_us {
-        consider(playhead);
-    }
-    for marker in markers {
-        consider(marker.time_us);
-    }
-    for track in &project.timeline.tracks {
-        for clip in &track.clips {
-            if exclude_clip == Some(&clip.id) {
-                continue;
-            }
-            consider(clip.timeline_start);
-            consider(clip.timeline_end());
-        }
-    }
-    best
 }
 
 fn clamp_point_to_bounds(position: Point, bounds: Rectangle) -> Point {
@@ -254,7 +206,6 @@ pub struct TimelineProgram<'a> {
     tokens: ThemeTokens,
     viewport: TimelineViewport,
     selected: BTreeSet<ClipId>,
-    markers: Vec<TimelineMarker>,
     tool: TimelineTool,
     locked_tracks: BTreeSet<TrackId>,
     proxy_assets: BTreeSet<AssetId>,
@@ -295,7 +246,6 @@ impl<'a> TimelineProgram<'a> {
             tokens,
             viewport,
             selected: BTreeSet::new(),
-            markers: Vec::new(),
             tool: TimelineTool::Move,
             proxy_assets: BTreeSet::new(),
             link_selection: true,
@@ -403,12 +353,6 @@ impl<'a> TimelineProgram<'a> {
         self.invalidate_cache();
     }
 
-    pub fn set_markers(&mut self, mut markers: Vec<TimelineMarker>) {
-        markers.sort_by_key(|marker| marker.time_us);
-        self.markers = markers;
-        self.invalidate_cache();
-    }
-
     pub fn update_view(
         &mut self,
         snapshot: Arc<ProjectSnapshot>,
@@ -507,6 +451,30 @@ impl<'a> TimelineProgram<'a> {
                 );
             }
         }
+        if let Some(drag) = &state.handle
+            && let handles::Handle::Marker(id) = &drag.handle
+            && let Some(kerframe_core::EditCommand::MoveMarker { time_us, .. }) = &drag.command
+            && let Some((_, marker)) = self.snapshot.project().find_marker(id)
+        {
+            let x = viewport.time_to_x(*time_us);
+            let color = draw::marker_color(&self.tokens, marker.color).to_iced();
+            let (top, flag_width, flag_height) = draw::marker_flag_geometry(&self.tokens);
+            overlay.fill_rectangle(
+                Point::new(x, top),
+                Size::new(
+                    self.tokens.metrics.border_width.max(0.5),
+                    (bounds.height - top).max(0.0),
+                ),
+                color.scale_alpha(0.85),
+            );
+            let path = canvas::Path::new(|builder| {
+                builder.move_to(Point::new(x, top));
+                builder.line_to(Point::new(x + flag_width, top));
+                builder.line_to(Point::new(x, top + flag_height));
+                builder.close();
+            });
+            overlay.fill(&path, color);
+        }
         let playhead_x = viewport.time_to_x((self.playhead)());
         if (0.0..=bounds.width).contains(&playhead_x) {
             overlay.fill_rectangle(
@@ -551,107 +519,103 @@ impl<'a> TimelineProgram<'a> {
     }
 
     fn draw_clip_foreground(&self, frame: &mut canvas::Frame, viewport: &TimelineViewport) {
-        if self.mode == TimelineMode::RulerOnly {
-            return;
-        }
         let size = frame.size();
         let tokens = &self.tokens;
         let project = self.snapshot.project();
-        let selected_link_groups: BTreeSet<_> = self
-            .selected
-            .iter()
-            .filter_map(|id| project.find_clip(id))
-            .filter_map(|(_, _, clip)| clip.link_group.clone())
-            .collect();
         let geometry = TimelineGeometry::new(viewport, tokens.ui_scale);
         let scale = geometry.scale;
-        for (track_index, track) in project.timeline.tracks.iter().enumerate() {
-            let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
-            if clip_bottom <= 0.0 || clip_top >= size.height {
-                continue;
-            }
-            for clip in visible_clips(track, viewport.start_us, viewport.end_us) {
-                let x0 = viewport.time_to_x(clip.timeline_start);
-                let x1 = viewport.time_to_x(clip.timeline_end());
-                let visible_x0 = x0.max(0.0);
-                let visible_x1 = x1.min(size.width);
-                let rect_width = (visible_x1 - visible_x0).max(0.0);
-                if rect_width <= 0.0 {
+        if self.mode != TimelineMode::RulerOnly {
+            let selected_link_groups: BTreeSet<_> = self
+                .selected
+                .iter()
+                .filter_map(|id| project.find_clip(id))
+                .filter_map(|(_, _, clip)| clip.link_group.clone())
+                .collect();
+            for (track_index, track) in project.timeline.tracks.iter().enumerate() {
+                let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
+                if clip_bottom <= 0.0 || clip_top >= size.height {
                     continue;
                 }
-                let rect = Rectangle {
-                    x: visible_x0,
-                    y: clip_top,
-                    width: rect_width,
-                    height: (clip_bottom - clip_top).max(0.0),
-                };
-                draw::draw_clip_frame(
-                    frame,
-                    rect,
-                    tokens,
-                    track,
-                    clip,
-                    &self.selected,
-                    &selected_link_groups,
-                );
-                let plate_height = geometry
-                    .clip_header_height()
-                    .min((clip_bottom - clip_top).max(0.0));
-                frame.fill_rectangle(
-                    Point::new(visible_x0, clip_top),
-                    Size::new(rect_width, plate_height),
-                    tokens.ui.bg_base.to_iced().scale_alpha(0.72),
-                );
-                if self.show_clip_badges {
-                    let badge_text = clip_badge_text(project, clip, &self.proxy_assets);
-                    let badge_area = (rect_width - 8.0 * scale).max(0.0);
-                    let badge_height = 14.0 * scale;
-                    let badge_y = (clip_bottom - badge_height - 4.0 * scale).max(clip_top);
-                    if let Some(s) = timeline_label(&badge_text, badge_area, scale) {
-                        let mut badge = canvas::Text::from(s);
-                        let badge_x = visible_x0 + 4.0 * scale;
-                        let badge_width = badge_background_width(&badge.content, rect_width, scale);
-                        badge.position = Point::new(badge_x + 2.0 * scale, badge_y + 2.0 * scale);
-                        badge.size = (10.0 * scale).into();
-                        badge.color = tokens.ui.text_primary.to_iced();
-                        badge.font = fonts::GEIST_MONO;
-                        frame.fill_rectangle(
-                            Point::new(badge_x, badge_y),
-                            Size::new(badge_width, badge_height),
-                            tokens.nle.badge_bg.to_iced(),
-                        );
-                        frame.fill_text(badge);
+                for clip in visible_clips(track, viewport.start_us, viewport.end_us) {
+                    let x0 = viewport.time_to_x(clip.timeline_start);
+                    let x1 = viewport.time_to_x(clip.timeline_end());
+                    let visible_x0 = x0.max(0.0);
+                    let visible_x1 = x1.min(size.width);
+                    let rect_width = (visible_x1 - visible_x0).max(0.0);
+                    if rect_width <= 0.0 {
+                        continue;
                     }
+                    let rect = Rectangle {
+                        x: visible_x0,
+                        y: clip_top,
+                        width: rect_width,
+                        height: (clip_bottom - clip_top).max(0.0),
+                    };
+                    draw::draw_clip_frame(
+                        frame,
+                        rect,
+                        tokens,
+                        track,
+                        clip,
+                        &self.selected,
+                        &selected_link_groups,
+                    );
+                    let plate_height = geometry
+                        .clip_header_height()
+                        .min((clip_bottom - clip_top).max(0.0));
+                    frame.fill_rectangle(
+                        Point::new(visible_x0, clip_top),
+                        Size::new(rect_width, plate_height),
+                        tokens.ui.bg_base.to_iced().scale_alpha(0.72),
+                    );
+                    if self.show_clip_badges {
+                        let badge_text = clip_badge_text(project, clip, &self.proxy_assets);
+                        let badge_area = (rect_width - 8.0 * scale).max(0.0);
+                        let badge_height = 14.0 * scale;
+                        let badge_y = (clip_bottom - badge_height - 4.0 * scale).max(clip_top);
+                        if let Some(s) = timeline_label(&badge_text, badge_area, scale) {
+                            let mut badge = canvas::Text::from(s);
+                            let badge_x = visible_x0 + 4.0 * scale;
+                            let badge_width =
+                                badge_background_width(&badge.content, rect_width, scale);
+                            badge.position =
+                                Point::new(badge_x + 2.0 * scale, badge_y + 2.0 * scale);
+                            badge.size = (10.0 * scale).into();
+                            badge.color = tokens.ui.text_primary.to_iced();
+                            badge.font = fonts::GEIST_MONO;
+                            frame.fill_rectangle(
+                                Point::new(badge_x, badge_y),
+                                Size::new(badge_width, badge_height),
+                                tokens.nle.badge_bg.to_iced(),
+                            );
+                            frame.fill_text(badge);
+                        }
+                    }
+                    let Some(name) = timeline_label(
+                        clip.id.as_str(),
+                        (rect_width - 8.0 * scale).max(0.0),
+                        scale,
+                    ) else {
+                        continue;
+                    };
+                    let mut label = canvas::Text::from(name);
+                    label.position = Point::new(visible_x0 + 12.0 * scale, clip_top + 1.5 * scale);
+                    label.color = tokens.ui.text_primary.to_iced();
+                    label.size = (11.0 * scale).into();
+                    label.font = fonts::GEIST_MONO;
+                    frame.fill_text(label);
                 }
-                let Some(name) =
-                    timeline_label(clip.id.as_str(), (rect_width - 8.0 * scale).max(0.0), scale)
-                else {
-                    continue;
-                };
-                let mut label = canvas::Text::from(name);
-                label.position = Point::new(visible_x0 + 12.0 * scale, clip_top + 1.5 * scale);
-                label.color = tokens.ui.text_primary.to_iced();
-                label.size = (11.0 * scale).into();
-                label.font = fonts::GEIST_MONO;
-                frame.fill_text(label);
             }
         }
-        for marker in &self.markers {
-            let x = viewport.time_to_x(marker.time_us);
-            if x < 0.0 || x > size.width {
-                continue;
-            }
-            let marker_top = if self.mode == TimelineMode::TracksOnly {
-                0.0
-            } else {
-                geometry.ruler_height
-            };
-            frame.fill_rectangle(
-                Point::new(x, marker_top),
-                Size::new(1.0, (size.height - marker_top).max(0.0)),
-                tokens.nle.keyframe_diamond.to_iced().scale_alpha(0.7),
-            );
-        }
+        draw::draw_markers(
+            frame,
+            viewport,
+            tokens,
+            project,
+            self.mode,
+            geometry.ruler_height,
+            size,
+        );
     }
 
     fn draw_static(&self, frame: &mut canvas::Frame, viewport: &TimelineViewport) {
@@ -1033,7 +997,7 @@ impl<'a> TimelineProgram<'a> {
             &viewport,
             self.tokens.ui_scale,
             &self.locked_tracks,
-            &self.markers,
+            &project.timeline.markers,
             (self.playhead)(),
             &drag,
             source_clip,
@@ -1164,7 +1128,7 @@ impl<'a> TimelineProgram<'a> {
                 &self.viewport_for_bounds(bounds),
                 self.tokens.ui_scale,
                 &self.locked_tracks,
-                &self.markers,
+                &project.timeline.markers,
                 (self.playhead)(),
                 &drag,
                 source_clip,
@@ -1397,6 +1361,15 @@ impl<'a> TimelineProgram<'a> {
                     bounds.height,
                     &BTreeSet::new(),
                 );
+                let geometry = TimelineGeometry::new(&v, self.tokens.ui_scale);
+                if self.mode != TimelineMode::TracksOnly
+                    && rel_y < geometry.ruler_height
+                    && let Some(marker) = self.marker_at(&v, Point::new(rel_x, rel_y))
+                    && let Some(message) =
+                        Message::marker_menu(p - state.scroll_offset, marker.id.clone())
+                {
+                    return Some(canvas::Action::publish(message).and_capture());
+                }
                 let raw_time = v.x_to_time(rel_x);
                 let clip_time = nearest_frame_boundary_us(project.canvas.fps, raw_time);
                 if let TimelineHit::Clip { clip, .. } = hit {
@@ -1407,7 +1380,6 @@ impl<'a> TimelineProgram<'a> {
                     )
                     .map(|m| canvas::Action::publish(m).and_capture());
                 }
-                let geometry = TimelineGeometry::new(&v, self.tokens.ui_scale);
                 let track = (rel_y >= geometry.ruler_height && rel_x >= 0.0 && rel_x < v.width)
                     .then(|| {
                         project
@@ -1533,6 +1505,10 @@ impl<'a> TimelineProgram<'a> {
                         handles::Handle::Volume(id, ..) => Some(id.clone()),
                         _ => None,
                     };
+                    let marker_origin_us = match &d.handle {
+                        handles::Handle::Marker(_) => d.marker_origin_us,
+                        _ => None,
+                    };
                     if controller.is_edit_active(d.token) {
                         let p = match cursor.position() {
                             Some(raw) => {
@@ -1550,7 +1526,13 @@ impl<'a> TimelineProgram<'a> {
                             commands.push(cmd);
                         }
                         commands.extend(d.extra_commands);
-                        if commands.len() == 1 {
+                        if commands.is_empty() {
+                            if let Some(time_us) = marker_origin_us
+                                && let Some(m) = Message::seek(time_us)
+                            {
+                                return Some(canvas::Action::publish(m).and_capture());
+                            }
+                        } else if commands.len() == 1 {
                             if let Some(m) = Message::edit(
                                 d.token.identity,
                                 d.token.revision,
@@ -1558,9 +1540,8 @@ impl<'a> TimelineProgram<'a> {
                             ) {
                                 return Some(canvas::Action::publish(m).and_capture());
                             }
-                        } else if commands.len() > 1
-                            && let Some(m) =
-                                Message::move_clips(d.token.identity, d.token.revision, commands)
+                        } else if let Some(m) =
+                            Message::move_clips(d.token.identity, d.token.revision, commands)
                         {
                             return Some(canvas::Action::publish(m).and_capture());
                         }

@@ -6,6 +6,7 @@ use crate::timeline::TimelineProgram;
 use crate::timeline::TimelineState;
 use crate::timeline::TimelineTool;
 use crate::timeline::move_drag;
+use crate::timeline::snap_marker_time;
 use crate::timeline::snap_time_us_with_context;
 use crate::timeline_geometry::TimelineViewport;
 use crate::timeline_geometry::TrackLayout;
@@ -13,7 +14,7 @@ use crate::timeline_geometry::visible_clips;
 use iced::widget::canvas;
 use iced::{Point, Rectangle, Size};
 use kerframe_core::{Animated, EditCommand as Cmd, PropertyChange, RippleScope, TrimEdge};
-use kerframe_core::{Clip, ClipId, Project, TimeUs, TrackKind};
+use kerframe_core::{Clip, ClipId, MarkerId, Project, TimeUs, TrackKind};
 use kerframe_render::PreviewOverride;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +27,7 @@ pub(super) enum FadeKind {
 
 pub(super) enum Handle {
     Range(bool),
+    Marker(MarkerId),
     Trim(ClipId, TrimEdge),
     Volume(ClipId, f32, f32),
     Fade(ClipId, FadeKind),
@@ -40,8 +42,10 @@ pub(super) struct Drag {
     pub origin: Point,
     pub ripple: bool,
     pub independent: bool,
+    activated: bool,
     fade_origin_us: Option<TimeUs>,
     fade_value_us: Option<TimeUs>,
+    pub(super) marker_origin_us: Option<TimeUs>,
 }
 
 pub(super) fn volume_y(clip: &Clip, top: f32, bottom: f32) -> f32 {
@@ -171,7 +175,10 @@ impl TimelineProgram<'_> {
         let g = TrackLayout::new(&view, self.tokens.ui_scale);
         let project = self.snapshot.project();
         let r = 6. * g.scale;
-        if p.y < g.ruler_height {
+        if self.mode != TimelineMode::TracksOnly && p.y < g.ruler_height {
+            if let Some(marker) = self.marker_at(&view, p) {
+                return Some(Handle::Marker(marker.id.clone()));
+            }
             let (a, b) = project.timeline.work_area?;
             let da = (view.time_to_x(a) - p.x).abs();
             let db = (view.time_to_x(b) - p.x).abs();
@@ -255,9 +262,30 @@ impl TimelineProgram<'_> {
         None
     }
 
+    pub(super) fn marker_at(
+        &self,
+        view: &TimelineViewport,
+        p: Point,
+    ) -> Option<&kerframe_core::Marker> {
+        let scale = self.tokens.ui_scale.max(0.25);
+        let radius = 7.0 * scale;
+        let project = self.snapshot.project();
+        let markers = &project.timeline.markers;
+        let mut best: Option<(&kerframe_core::Marker, f32)> = None;
+        for marker in markers {
+            let distance = (view.time_to_x(marker.time_us) - p.x).abs();
+            if distance <= radius && best.is_none_or(|(_, best_distance)| distance < best_distance)
+            {
+                best = Some((marker, distance));
+            }
+        }
+        best.map(|(marker, _)| marker)
+    }
+
     pub(super) fn begin_handle(&self, h: Handle, p: Point) -> Option<Drag> {
         let kind = match h {
             Handle::Range(_) => InteractiveEditKind::WorkAreaDrag,
+            Handle::Marker(_) => InteractiveEditKind::MarkerDrag,
             Handle::Trim(..) => InteractiveEditKind::TrimClip,
             Handle::Volume(..) => InteractiveEditKind::VolumeDrag,
             Handle::Fade(..) => InteractiveEditKind::FadeDrag,
@@ -275,6 +303,14 @@ impl TimelineProgram<'_> {
                 .map(|(_, _, clip)| fade_duration(clip, *fade_kind)),
             _ => None,
         };
+        let marker_origin_us = match &h {
+            Handle::Marker(id) => self
+                .snapshot
+                .project()
+                .find_marker(id)
+                .map(|(_, marker)| marker.time_us),
+            _ => None,
+        };
         Some(Drag {
             token,
             handle: h,
@@ -284,8 +320,10 @@ impl TimelineProgram<'_> {
             origin: p,
             ripple: false,
             independent: false,
+            activated: false,
             fade_origin_us,
             fade_value_us: fade_origin_us,
+            marker_origin_us,
         })
     }
 
@@ -386,15 +424,38 @@ impl TimelineProgram<'_> {
             }
             snap_time_us_with_context(
                 project,
-                &self.markers,
+                &project.timeline.markers,
                 Some(playhead),
                 exclude,
                 v.x_to_time(p.x).max(0),
                 threshold,
             )
         };
-        if p.distance(d.origin) > 1. || matches!(d.handle, Handle::Fade(..)) {
+        let drag_threshold = if matches!(d.handle, Handle::Marker(_)) {
+            move_drag::MOVE_DRAG_THRESHOLD_PX * self.tokens.ui_scale.max(0.25)
+        } else {
+            1.0
+        };
+        if d.activated
+            || p.distance(d.origin) > drag_threshold
+            || matches!(d.handle, Handle::Fade(..))
+        {
+            d.activated = true;
             d.command = match &d.handle {
+                Handle::Marker(id) => {
+                    let raw = v.x_to_time(p.x).max(0);
+                    let target = if v.track_heights.snap_enabled() {
+                        snap_marker_time(project, id, Some(playhead), raw, threshold)
+                    } else {
+                        raw
+                    };
+                    d.marker_origin_us.and_then(|origin| {
+                        (target != origin).then_some(Cmd::MoveMarker {
+                            marker_id: id.clone(),
+                            time_us: target,
+                        })
+                    })
+                }
                 Handle::Range(left) => project.timeline.work_area.and_then(|(a, b)| {
                     let boundary = time(None);
                     let range = if *left {

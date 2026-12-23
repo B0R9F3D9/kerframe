@@ -11,11 +11,11 @@ use crate::audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking};
 use crate::effects::{Effect, EffectParam};
 use crate::error::CoreError;
 use crate::geometry::{BlendMode, Crop, LayerParam, Rgba, Vec2};
-use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, MediaBinId, TrackId};
+use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, MarkerId, MediaBinId, TrackId};
 pub use crate::model::TrimEdge;
 use crate::model::{
-    Asset, AssetMetadata, AudioChannelMode, AudioCrossfade, CanvasSettings, Clip, ProjectMetadata,
-    TextClipData, TimeRemap,
+    Asset, AssetMetadata, AudioChannelMode, AudioCrossfade, CanvasSettings, Clip, Marker,
+    MarkerColor, ProjectMetadata, TextClipData, TimeRemap,
 };
 use crate::time::TimeUs;
 
@@ -24,6 +24,7 @@ mod bins;
 mod clip;
 mod keyframe;
 mod links;
+mod markers;
 mod property;
 mod ripple;
 
@@ -313,6 +314,24 @@ pub enum EditCommand {
     SetWorkArea {
         range: Option<(TimeUs, TimeUs)>,
     },
+    AddMarker {
+        marker: Marker,
+    },
+    RemoveMarker {
+        marker_id: MarkerId,
+    },
+    MoveMarker {
+        marker_id: MarkerId,
+        time_us: TimeUs,
+    },
+    SetMarkerLabel {
+        marker_id: MarkerId,
+        name: String,
+    },
+    SetMarkerColor {
+        marker_id: MarkerId,
+        color: Option<MarkerColor>,
+    },
     DuplicateClips {
         clip_ids: Vec<ClipId>,
         delta_us: TimeUs,
@@ -450,6 +469,7 @@ pub(crate) struct RetiredIds {
     pub(crate) clips: BTreeSet<ClipId>,
     pub(crate) effects: BTreeSet<EffectId>,
     pub(crate) bins: BTreeSet<MediaBinId>,
+    pub(crate) markers: BTreeSet<MarkerId>,
 }
 
 impl RetiredIds {
@@ -547,6 +567,17 @@ pub(crate) fn apply_command(
         EditCommand::SetWorkArea { range } => {
             project.timeline.work_area = *range;
             Ok(())
+        }
+        EditCommand::AddMarker { marker } => markers::apply_add_marker(project, marker),
+        EditCommand::RemoveMarker { marker_id } => markers::apply_remove_marker(project, marker_id),
+        EditCommand::MoveMarker { marker_id, time_us } => {
+            markers::apply_move_marker(project, marker_id, *time_us)
+        }
+        EditCommand::SetMarkerLabel { marker_id, name } => {
+            markers::apply_set_marker_label(project, marker_id, name)
+        }
+        EditCommand::SetMarkerColor { marker_id, color } => {
+            markers::apply_set_marker_color(project, marker_id, *color)
         }
         EditCommand::DuplicateClips {
             clip_ids,

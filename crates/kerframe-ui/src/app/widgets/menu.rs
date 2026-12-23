@@ -274,6 +274,7 @@ impl App {
             match label {
                 "Set In" => "I",
                 "Set Out" => "O",
+                "Add Marker" => "M",
                 "Enable / Disable" => "D",
                 "Delete" => "Del",
                 _ => "",

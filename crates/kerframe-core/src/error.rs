@@ -2,7 +2,7 @@
 //! engine, JSON persistence and parsing helpers.
 use thiserror::Error;
 
-use crate::ids::{AssetId, ClipId, EffectId, TrackId};
+use crate::ids::{AssetId, ClipId, EffectId, MarkerId, TrackId};
 
 /// Errors returned by the core model, commands, persistence and engine.
 #[derive(Debug, Error)]
@@ -36,6 +36,9 @@ pub enum CoreError {
 
     #[error("unknown effect {0}")]
     UnknownEffect(EffectId),
+
+    #[error("unknown marker {0}")]
+    UnknownMarker(MarkerId),
 
     #[error("nothing to undo")]
     NothingToUndo,

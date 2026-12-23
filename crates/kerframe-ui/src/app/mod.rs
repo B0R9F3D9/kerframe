@@ -40,8 +40,8 @@ use iced::Theme;
 use iced::widget::canvas;
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
-    ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, MediaBinId,
-    Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId, Transaction,
+    ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, MarkerColor,
+    MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId, Transaction,
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
@@ -231,6 +231,16 @@ pub enum Message {
     },
     AddTrack(TrackKind),
     ToggleLoop,
+    AddMarkerAt(TimeUs),
+    MarkerMenu(iced::Point, MarkerId),
+    BeginRenameMarker(MarkerId),
+    MarkerRenameInput(String),
+    CommitMarkerRename,
+    CancelMarkerRename,
+    SetMarkerColor(MarkerId, Option<MarkerColor>),
+    ShuttleForward,
+    ShuttleReverse,
+    ShuttleStop,
     WindowOpened(iced::window::Id),
     DeviceLost(DeviceLostInfo),
     Frame,
@@ -460,6 +470,14 @@ impl TimelineMessage for Message {
     fn timeline_bounds_changed(width: f32, height: f32) -> Option<Self> {
         Some(Self::TimelineBounds { width, height })
     }
+
+    fn seek(time_us: TimeUs) -> Option<Self> {
+        Some(Self::Seek(time_us))
+    }
+
+    fn marker_menu(p: iced::Point, marker_id: MarkerId) -> Option<Self> {
+        Some(Self::MarkerMenu(p, marker_id))
+    }
 }
 
 /// Inputs wired by the composition root (`kerframe-cli`) into the GUI.
@@ -509,6 +527,8 @@ pub struct App {
     clipboard: TimelineClipboard,
     menu: Option<MenuTarget>,
     gap_menu: Option<(iced::Point, Option<TrackId>, TimeUs)>,
+    marker_menu: Option<(iced::Point, MarkerId)>,
+    marker_rename: Option<(MarkerId, String)>,
     track_heights: std::collections::BTreeMap<TrackId, f32>,
     export: Option<kerframe_core::ExportConfig>,
     rename: Option<(TrackId, String)>,
@@ -815,8 +835,9 @@ impl App {
             return false;
         }
         self.track_heights.insert(track_id, height);
+        *self.timeline_key.borrow_mut() = None;
+        self.clear_timeline_caches();
         if self.timeline_bounds.0 > 0.0 && self.timeline_bounds.1 > 0.0 {
-            self.clear_timeline_caches();
             self.sync_timeline_media();
         }
         true
@@ -1226,6 +1247,14 @@ impl App {
     fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
         self.menu = None;
         self.gap_menu = None;
+        self.marker_menu = None;
+        if self
+            .marker_rename
+            .as_ref()
+            .is_some_and(|(id, _)| snapshot.project().find_marker(id).is_none())
+        {
+            self.marker_rename = None;
+        }
         self.selected_clips.retain(|id| {
             snapshot
                 .project()
@@ -1390,6 +1419,16 @@ impl App {
 
     fn rename_active(&self) -> bool {
         self.rename_focus.is_some() || self.rename.is_some()
+    }
+
+    fn edit_input_blocked(&self) -> bool {
+        self.rename_active()
+            || self.marker_rename.is_some()
+            || self.project_settings.is_some()
+            || self.export.is_some()
+            || self.unsaved_prompt.is_some()
+            || self.show_welcome
+            || self.active_interactive_edit().is_some()
     }
 
     fn clear_rename_state(&mut self) {

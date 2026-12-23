@@ -115,12 +115,10 @@ fn snapping_and_timecode_and_program_cache_clear() -> Result<(), Box<dyn std::er
     let track = track_with_clips(2);
     let mut project = Project::new(CanvasSettings::default());
     project.timeline.tracks.push(Arc::new(track));
-    let markers = vec![TimelineMarker {
-        time_us: 250_000,
-        label: "marker".to_owned(),
-    }];
+    let markers = vec![Marker::new(MarkerId::from("m1"), 250_000, "marker")];
     assert_eq!(snap_time_us(&project, &markers, 505_000, 10_000), 500_000);
     assert_eq!(snap_time_us(&project, &markers, 245_000, 10_000), 250_000);
+    project.timeline.markers = markers;
     assert_eq!(format_timecode_us(3_723_004_000), "01:02:03.004");
     let registry = ThemeRegistry::builtin();
     let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
@@ -135,7 +133,6 @@ fn snapping_and_timecode_and_program_cache_clear() -> Result<(), Box<dyn std::er
         &cache,
     );
     program.set_selection(Some(ClipId::from("clip-0")));
-    program.set_markers(markers);
     program.update_view(
         Arc::new(ProjectSnapshot::new(
             1,
@@ -1489,10 +1486,7 @@ fn move_snap_keeps_zero_with_playhead_and_end_marker_nearby()
         &TimelineViewport::new(0, 10_000_000, bounds.width)?,
         &cache,
         &BTreeSet::new(),
-        vec![TimelineMarker {
-            time_us: 2_040_000,
-            label: "end".into(),
-        }],
+        vec![Marker::new(MarkerId::from("end"), 2_040_000, "end")],
         50_000,
     );
     for x in [1.0, 80.0, 81.0] {

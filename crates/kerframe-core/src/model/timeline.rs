@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio_dsp::{AudioEffect, Ducking};
 use crate::error::CoreError;
-use crate::ids::TrackId;
+use crate::ids::{MarkerId, TrackId};
 use crate::time::{Rational, TimeUs};
 
 use super::clip::Clip;
@@ -91,7 +91,7 @@ pub enum RippleScope {
     LinkedTracks,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackColor {
     Blue,
@@ -102,6 +102,32 @@ pub enum TrackColor {
     Purple,
     Red,
     Gray,
+}
+
+/// Marker colors share the NLE palette with track color labels.
+pub type MarkerColor = TrackColor;
+
+/// Timeline marker bound to an absolute timeline time. Markers never affect rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: MarkerId,
+    pub time_us: TimeUs,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<MarkerColor>,
+}
+
+impl Marker {
+    #[must_use]
+    pub fn new(id: MarkerId, time_us: TimeUs, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            time_us,
+            name: name.into(),
+            color: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,6 +192,8 @@ impl Track {
 pub struct Timeline {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_area: Option<(TimeUs, TimeUs)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
     #[serde(default)]
     pub tracks: Vec<Arc<Track>>,
 }

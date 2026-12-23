@@ -71,6 +71,7 @@ fn crossfade_speed_curve_head_and_compound_clips() {
     // Compound audio clips keep valid crossfades across TrimClip repairs.
     let inner_timeline = Timeline {
         work_area: None,
+        markers: Vec::new(),
         tracks: vec![Arc::new(track_with(
             "inner-audio",
             TrackKind::Audio,

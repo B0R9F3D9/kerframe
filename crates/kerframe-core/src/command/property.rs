@@ -43,7 +43,7 @@ pub(super) fn apply_set_property(
         }
         PropertyChange::TrackColor { track_id, color } => {
             let i = locate_track(project, track_id)?;
-            std::sync::Arc::make_mut(&mut project.timeline.tracks[i]).color = color.clone();
+            std::sync::Arc::make_mut(&mut project.timeline.tracks[i]).color = *color;
             Ok(())
         }
         PropertyChange::TrackGain { track_id, gain_db } => {

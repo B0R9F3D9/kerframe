@@ -162,6 +162,14 @@ pub struct NleTokens {
     pub track_color_red: HexColor,
     pub track_color_purple: HexColor,
     pub track_color_gray: HexColor,
+    pub marker_color_blue: HexColor,
+    pub marker_color_teal: HexColor,
+    pub marker_color_green: HexColor,
+    pub marker_color_yellow: HexColor,
+    pub marker_color_orange: HexColor,
+    pub marker_color_red: HexColor,
+    pub marker_color_purple: HexColor,
+    pub marker_color_gray: HexColor,
     pub meter_clip: HexColor,
     pub agent_highlight: HexColor,
 }
@@ -258,6 +266,14 @@ struct RawNle {
     track_color_red: Option<HexColor>,
     track_color_purple: Option<HexColor>,
     track_color_gray: Option<HexColor>,
+    marker_color_blue: Option<HexColor>,
+    marker_color_teal: Option<HexColor>,
+    marker_color_green: Option<HexColor>,
+    marker_color_yellow: Option<HexColor>,
+    marker_color_orange: Option<HexColor>,
+    marker_color_red: Option<HexColor>,
+    marker_color_purple: Option<HexColor>,
+    marker_color_gray: Option<HexColor>,
     meter_clip: Option<HexColor>,
     agent_highlight: Option<HexColor>,
 }
@@ -320,6 +336,38 @@ impl RawTheme {
             .unwrap_or_else(|| mix(ui.bg_surface, ui.warning, 0.16));
         let meter_red = self.nle.meter_red.unwrap_or(ui.danger);
         let selection_ring = self.nle.selection_ring.unwrap_or(ui.text_primary);
+        let track_color_blue = self
+            .nle
+            .track_color_blue
+            .unwrap_or(HexColor::new(59, 130, 246));
+        let track_color_teal = self
+            .nle
+            .track_color_teal
+            .unwrap_or(HexColor::new(45, 212, 191));
+        let track_color_green = self
+            .nle
+            .track_color_green
+            .unwrap_or(HexColor::new(34, 197, 94));
+        let track_color_yellow = self
+            .nle
+            .track_color_yellow
+            .unwrap_or(HexColor::new(234, 179, 8));
+        let track_color_orange = self
+            .nle
+            .track_color_orange
+            .unwrap_or(HexColor::new(249, 115, 22));
+        let track_color_red = self
+            .nle
+            .track_color_red
+            .unwrap_or(HexColor::new(239, 68, 68));
+        let track_color_purple = self
+            .nle
+            .track_color_purple
+            .unwrap_or(HexColor::new(168, 85, 247));
+        let track_color_gray = self
+            .nle
+            .track_color_gray
+            .unwrap_or(HexColor::new(161, 161, 170));
         let nle = NleTokens {
             viewport_bg: self.nle.viewport_bg.unwrap_or(ui.bg_base),
             playhead: self.nle.playhead.unwrap_or(ui.danger),
@@ -361,38 +409,22 @@ impl RawTheme {
                 .nle
                 .safe_zone_guide
                 .unwrap_or_else(|| with_alpha(ui.text_secondary, 0x99)),
-            track_color_blue: self
-                .nle
-                .track_color_blue
-                .unwrap_or(HexColor::new(59, 130, 246)),
-            track_color_teal: self
-                .nle
-                .track_color_teal
-                .unwrap_or(HexColor::new(45, 212, 191)),
-            track_color_green: self
-                .nle
-                .track_color_green
-                .unwrap_or(HexColor::new(34, 197, 94)),
-            track_color_yellow: self
-                .nle
-                .track_color_yellow
-                .unwrap_or(HexColor::new(234, 179, 8)),
-            track_color_orange: self
-                .nle
-                .track_color_orange
-                .unwrap_or(HexColor::new(249, 115, 22)),
-            track_color_red: self
-                .nle
-                .track_color_red
-                .unwrap_or(HexColor::new(239, 68, 68)),
-            track_color_purple: self
-                .nle
-                .track_color_purple
-                .unwrap_or(HexColor::new(168, 85, 247)),
-            track_color_gray: self
-                .nle
-                .track_color_gray
-                .unwrap_or(HexColor::new(161, 161, 170)),
+            track_color_blue,
+            track_color_teal,
+            track_color_green,
+            track_color_yellow,
+            track_color_orange,
+            track_color_red,
+            track_color_purple,
+            track_color_gray,
+            marker_color_blue: self.nle.marker_color_blue.unwrap_or(track_color_blue),
+            marker_color_teal: self.nle.marker_color_teal.unwrap_or(track_color_teal),
+            marker_color_green: self.nle.marker_color_green.unwrap_or(track_color_green),
+            marker_color_yellow: self.nle.marker_color_yellow.unwrap_or(track_color_yellow),
+            marker_color_orange: self.nle.marker_color_orange.unwrap_or(track_color_orange),
+            marker_color_red: self.nle.marker_color_red.unwrap_or(track_color_red),
+            marker_color_purple: self.nle.marker_color_purple.unwrap_or(track_color_purple),
+            marker_color_gray: self.nle.marker_color_gray.unwrap_or(track_color_gray),
             meter_clip: self.nle.meter_clip.unwrap_or(meter_red),
             agent_highlight: self.nle.agent_highlight.unwrap_or(ui.accent),
         };
@@ -561,6 +593,14 @@ fn apply_override(tokens: &mut ThemeTokens, key: &str, value: &str) -> Result<()
         ("nle", "track_color_red") => set_color(&mut tokens.nle.track_color_red, value),
         ("nle", "track_color_purple") => set_color(&mut tokens.nle.track_color_purple, value),
         ("nle", "track_color_gray") => set_color(&mut tokens.nle.track_color_gray, value),
+        ("nle", "marker_color_blue") => set_color(&mut tokens.nle.marker_color_blue, value),
+        ("nle", "marker_color_teal") => set_color(&mut tokens.nle.marker_color_teal, value),
+        ("nle", "marker_color_green") => set_color(&mut tokens.nle.marker_color_green, value),
+        ("nle", "marker_color_yellow") => set_color(&mut tokens.nle.marker_color_yellow, value),
+        ("nle", "marker_color_orange") => set_color(&mut tokens.nle.marker_color_orange, value),
+        ("nle", "marker_color_red") => set_color(&mut tokens.nle.marker_color_red, value),
+        ("nle", "marker_color_purple") => set_color(&mut tokens.nle.marker_color_purple, value),
+        ("nle", "marker_color_gray") => set_color(&mut tokens.nle.marker_color_gray, value),
         ("nle", "meter_clip") => set_color(&mut tokens.nle.meter_clip, value),
         ("nle", "agent_highlight") => set_color(&mut tokens.nle.agent_highlight, value),
         _ => Err(ThemeError::UnknownOverride(key.to_owned())),
@@ -630,6 +670,14 @@ pub fn fallback_shadcn_zinc() -> ThemeTokens {
             track_color_red: color(239, 68, 68),
             track_color_purple: color(168, 85, 247),
             track_color_gray: color(161, 161, 170),
+            marker_color_blue: color(59, 130, 246),
+            marker_color_teal: color(45, 212, 191),
+            marker_color_green: color(34, 197, 94),
+            marker_color_yellow: color(234, 179, 8),
+            marker_color_orange: color(249, 115, 22),
+            marker_color_red: color(239, 68, 68),
+            marker_color_purple: color(168, 85, 247),
+            marker_color_gray: color(161, 161, 170),
             meter_clip: color(239, 68, 68),
             agent_highlight: color(129, 140, 248),
         },
@@ -716,6 +764,31 @@ mod tests {
         assert_eq!(tokens.nle.playhead, tokens.ui.danger);
         assert_eq!(tokens.nle.meter_green, tokens.ui.success);
         assert_eq!(tokens.nle.meter_clip, tokens.ui.danger);
+        assert_eq!(tokens.nle.marker_color_blue, tokens.nle.track_color_blue);
+        assert_eq!(tokens.nle.marker_color_teal, tokens.nle.track_color_teal);
+        assert_eq!(tokens.nle.marker_color_green, tokens.nle.track_color_green);
+        assert_eq!(
+            tokens.nle.marker_color_yellow,
+            tokens.nle.track_color_yellow
+        );
+        assert_eq!(
+            tokens.nle.marker_color_orange,
+            tokens.nle.track_color_orange
+        );
+        assert_eq!(tokens.nle.marker_color_red, tokens.nle.track_color_red);
+        assert_eq!(
+            tokens.nle.marker_color_purple,
+            tokens.nle.track_color_purple
+        );
+        assert_eq!(tokens.nle.marker_color_gray, tokens.nle.track_color_gray);
+        let mut custom: serde_json::Value = serde_json::from_str(minimal).unwrap();
+        custom["nle"] = serde_json::json!({"track_color_blue": "#123456"});
+        let custom: ThemeTokens = serde_json::from_value(custom).unwrap();
+        assert_eq!(
+            custom.nle.marker_color_blue,
+            HexColor::new(0x12, 0x34, 0x56),
+            "omitted marker colors fall back to the theme's resolved track palette"
+        );
         assert_eq!(tokens.nle.work_area_fill.a, 0x40);
         assert_eq!(tokens.metrics.radius_sm, 4.0);
         assert_eq!(tokens.ui_scale, 1.0);

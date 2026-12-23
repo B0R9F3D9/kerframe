@@ -87,3 +87,7 @@ define_id!(
     /// Stable opaque media-bin identifier, never reused after removal.
     MediaBinId
 );
+define_id!(
+    /// Stable opaque timeline marker identifier, never reused after removal.
+    MarkerId
+);

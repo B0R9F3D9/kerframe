@@ -81,27 +81,64 @@
   "name": "Shadcn Zinc",
   "appearance": "dark",
   "ui": {
-    "bg_base": "#09090b", "bg_panel": "#111113", "bg_surface": "#18181b", "bg_hover": "#27272a",
-    "border_subtle": "#27272a", "border_strong": "#3f3f46",
-    "text_primary": "#fafafa", "text_secondary": "#a1a1aa", "text_muted": "#71717a",
-    "accent": "#fafafa", "accent_foreground": "#09090b",
-    "danger": "#ef4444", "warning": "#eab308", "success": "#22c55e",
+    "bg_base": "#09090b",
+    "bg_panel": "#111113",
+    "bg_surface": "#18181b",
+    "bg_hover": "#27272a",
+    "border_subtle": "#27272a",
+    "border_strong": "#3f3f46",
+    "text_primary": "#fafafa",
+    "text_secondary": "#a1a1aa",
+    "text_muted": "#71717a",
+    "accent": "#fafafa",
+    "accent_foreground": "#09090b",
+    "danger": "#ef4444",
+    "warning": "#eab308",
+    "success": "#22c55e",
     "context_menu_bg": "#18181b"
   },
   "metrics": { "radius_sm": 4.0, "radius_md": 6.0, "border_width": 1.0, "panel_gap": 1.0 },
   "nle": {
-    "viewport_bg": "#050505", "playhead": "#ef4444", "selection_ring": "#fafafa", "linked_ring": "#fafafa8c", "snap_guide": "#eab308",
-    "ruler_text": "#71717a", "ruler_tick": "#27272a",
-    "clip_video_bg": "#1e293b", "clip_video_border": "#334155",
-    "clip_audio_bg": "#142e25", "clip_audio_border": "#1f4d3d",
-    "clip_text_bg": "#2e241b", "clip_text_border": "#4f3c2b",
-    "waveform_fill": "#4ade80", "keyframe_diamond": "#fbbf24", "agent_highlight": "#818cf8",
-    "work_area_fill": "#243b5399", "clip_volume_line": "#fbbf24",
-    "meter_green": "#22c55e", "meter_yellow": "#eab308", "meter_red": "#ef4444",
-    "meter_clip": "#ef4444", "badge_bg": "#27272a", "safe_zone_guide": "#a1a1aa99",
-    "track_color_blue": "#3b82f6", "track_color_teal": "#2dd4bf", "track_color_green": "#22c55e",
-    "track_color_yellow": "#eab308", "track_color_orange": "#f97316", "track_color_red": "#ef4444",
-    "track_color_purple": "#a855f7", "track_color_gray": "#a1a1aa"
+    "viewport_bg": "#050505",
+    "playhead": "#ef4444",
+    "selection_ring": "#fafafa",
+    "linked_ring": "#fafafa8c",
+    "snap_guide": "#eab308",
+    "ruler_text": "#71717a",
+    "ruler_tick": "#27272a",
+    "clip_video_bg": "#1e293b",
+    "clip_video_border": "#334155",
+    "clip_audio_bg": "#142e25",
+    "clip_audio_border": "#1f4d3d",
+    "clip_text_bg": "#2e241b",
+    "clip_text_border": "#4f3c2b",
+    "waveform_fill": "#4ade80",
+    "keyframe_diamond": "#fbbf24",
+    "agent_highlight": "#818cf8",
+    "work_area_fill": "#243b5399",
+    "clip_volume_line": "#fbbf24",
+    "meter_green": "#22c55e",
+    "meter_yellow": "#eab308",
+    "meter_red": "#ef4444",
+    "meter_clip": "#ef4444",
+    "badge_bg": "#27272a",
+    "safe_zone_guide": "#a1a1aa99",
+    "track_color_blue": "#3b82f6",
+    "track_color_teal": "#2dd4bf",
+    "track_color_green": "#22c55e",
+    "track_color_yellow": "#eab308",
+    "track_color_orange": "#f97316",
+    "track_color_red": "#ef4444",
+    "track_color_purple": "#a855f7",
+    "track_color_gray": "#a1a1aa",
+    "marker_color_blue": "#3b82f6",
+    "marker_color_teal": "#2dd4bf",
+    "marker_color_green": "#22c55e",
+    "marker_color_yellow": "#eab308",
+    "marker_color_orange": "#f97316",
+    "marker_color_red": "#ef4444",
+    "marker_color_purple": "#a855f7",
+    "marker_color_gray": "#a1a1aa"
   }
 }
 ```
@@ -114,7 +151,7 @@
 - **Overrides:** `settings.json` переопределяет отдельные токены поверх активной темы (`ui.*`, `nle.*`, `metrics.radius_* / border_width / panel_gap`) и хранит `lock_viewport_neutral`; hot-reload темы (`notify`) опционален.
 - **Валидация:** `"schema_version": 1`, непустые `id`/`name`, корректные hex-цвета (включая альфу) и числовые диапазоны (`radius_*` `[0; 32]`, `border_width` `[0.5; 8]`, `panel_gap` `[0; 32]`); ошибки не роняют приложение.
 - **Реализация:** `kerframe-ui/src/theme/{tokens,registry,iced_adapter}.rs` (`RawTheme → ThemeTokens → iced::Theme::custom`), `kerframe-ui/src/style/` — чистые стилевые функции (`button_primary`, `button_secondary`, `button_ghost`, `button_toggle`, `button_segment`, `button_danger`, `panel_container`, `card_surface`, `modal_card`, `input_text`, `input_numeric`, `pick_list_style`, `segmented_item`, `modal_backdrop`, `tooltip_box`) и общая сетка `CONTROL_HEIGHT = 24px`, `COMPACT_HEIGHT = 22px`, `MODAL_HEIGHT = 28px`, шрифты `11/12/13px`, принимающие `&ThemeTokens`.
-- **Zero Hardcoded UI Styles:** хардкод цветов/радиусов/границ запрещён во всех виджетах и `Canvas`; для новых элементов (маркеры, linked-обводка, переходы, adjustment layer, audio FX/gain reduction, `work_area_fill`, линия громкости, сегменты стерео-метра `meter_green/yellow/red`, бейджи на клипах `badge_bg`, безопасные зоны `safe_zone_guide`, цветовые маркеры дорожек `track_color_*`) токены добавляются в `ui`/`nle` как опциональные с дефолтами, валидируются и обновляются во всех встроенных темах. При смене/hot-reload темы `timeline_cache`, `timeline_label_cache`, `ruler_cache` и кэши waveform/ruler/графиков очищаются, чтобы `Canvas` перерисовался за кадр; `lock_viewport_neutral` соблюдается.
+- **Zero Hardcoded UI Styles:** хардкод цветов/радиусов/границ запрещён во всех виджетах и `Canvas`; для новых элементов (маркеры и их палитра `marker_color_*`, linked-обводка, переходы, adjustment layer, audio FX/gain reduction, `work_area_fill`, линия громкости, сегменты стерео-метра `meter_green/yellow/red`, бейджи на клипах `badge_bg`, безопасные зоны `safe_zone_guide`, цветовые маркеры дорожек `track_color_*`) токены добавляются в `ui`/`nle` как опциональные с дефолтами, валидируются и обновляются во всех встроенных темах. При смене/hot-reload темы `timeline_cache`, `timeline_label_cache`, `ruler_cache` и кэши waveform/ruler/графиков очищаются, чтобы `Canvas` перерисовался за кадр; `lock_viewport_neutral` соблюдается.
 
 ### `settings.json`, `ui_layout.json`, пресеты и `ThemeTokens`
 
@@ -157,19 +194,19 @@ GPU: M3 (Metal · Zero-Copy) │ Preview: 1/2 (960×540) │ 3.4 ms (Dec 1.8 / C
 
 Модальное окно (`Ctrl+,`, кнопка `Settings` в тулбаре, Command Palette) с вкладками; все стили — из `ThemeTokens`, без хардкодов. Значения хранятся в `AppSettings` (`CORE_SCHEMA.md` 3.7.2), сохраняются атомарно в `settings.json`; невалидный ввод отклоняется inline с причиной. Изменения применяются: «Сразу» — в текущую сессию/hot-reload, «Перезапуск/новые задачи» — с предупреждением и/или переоткрытием потока.
 
-| Вкладка | Что внутри | Применение |
-| :--- | :--- | :--- |
-| **General** | Автосохранение (`autosave_interval_s`, `autosave_depth`), дефолтный шаблон нового проекта (`default_canvas`: разрешение, FPS, `48 kHz`, цвет. пространство), поведение `Match First Clip` (`Ask/Always/Never`), язык интерфейса (`ui_language`), старт (`startup: Welcome/LastProject`) | Сразу / следующий автосейв |
-| **Appearance & Typography** | Выбор темы (встроенные/пользовательские), `lock_viewport_neutral`, `ui_scale` (`appearance.ui_scale`), UI и Mono шрифты, базовый размер, показ миниатюр/бейджей на таймлайне, стиль вейвформ таймлайна `Bipolar \| Rectified` (как в Vegas; настройка появится в `3.10`), избранные эффекты `effect_favorites` | Сразу (hot-reload, сброс кэшей `Canvas`) |
-| **Keymaps** | Пресет (`PremiereResolve`/`Vegas`), поиск по действиям, переназначение `keymap_overrides`, предупреждение о конфликтах | Сразу |
-| **GPU & Render** | Карточка адаптера (Vendor/Device ID, Backend DX12/Vulkan/Metal, VRAM, `TEXTURE_FORMAT_16BIT_NORM`, статус Zero-Copy), `gpu_adapter`, `zero_copy_policy` (`Auto/ForceZeroCopy/ForceRamStaging`), `PresentMode` (FIFO) как инфо, `scrub_downscale_enabled`/`scrub_debounce_ms`/`scrub_min_scale`, кнопка сброса `wgpu::PipelineCache` | Новое устройство/сессия; смена адаптера/zero-copy — предупреждение о перезапуске окна |
-| **Hardware Decode & Encode** | Политика `hw_decode` (`Auto/Backend/CpuOnly`), покодековый выбор `hw_decode_by_codec` (`h264`/`hevc`/`av1`), `hw_decode_sessions`, `cpu_decode_threads`, `cpu_export_threads`, таблица результатов самопроверки `EncoderInfo` (доступность, `measured_ms`, причина отказа/краша драйвера) и кнопка `Re-run Codec Probes` | Через `ResourceBroker` для новых задач; пробы — фоновый self-spawn |
-| **Cache & Storage** | Ползунки/поля `l1_vram_limit`, `l2_ram_limit`, `l3_total_limit` (`Auto` или `MiB`), раздельные квоты `l3_quotas` (`Audio Conform`, `Proxies`, `Thumbnails`), выбор `l3_cache_dir` со свободным местом, текущее заполнение по категориям и кнопки `Purge L1`, `Purge L2`, `Clear Thumbnails`, `Clear Conform`, `Clear All L3` | Сразу через `ResourceBroker::purge_caches` для очистки; лимиты — новые задачи/сжатие бюджета |
-| **Proxies** | `auto_proxy_policy` (`Off/Above4K/HeavyLongGop/Always`), `proxy_codec`, `proxy_scale`, `proxy_dir` (по умолчанию `cache_dir/proxies`) с индикатором свободного места | Новые задачи; текущие прокси не пересоздаются |
-| **Audio Hardware** | Выбор хоста (`audio_host`: WASAPI/CoreAudio/ALSA/PipeWire), устройства вывода (`audio_device`), частоты (`audio_sample_rate`), `audio_buffer_frames` с расчётом задержки в мс, тест-тон (синтезируется существующим `DevicePlayback` на том же `cpal::Stream` с паузой таймлайна; второй поток не открывается; headless недоступен), `audio_default_micro_fade_us`, `audio_reconnect` (поведение при отключении устройства) | `ReconfigureAudio` существующего `DevicePlayback`/переоткрытие `cpal::Stream` без потери проекта/позиции; `audio_reconnect = false` — пауза и `WaitingForDevice` до ручного применения |
-| **Export Defaults** | Дефолтный пресет (`default_preset`), папка экспорта (`output_dir`), `target_lufs`, `progressive_download`, `encoder_speed`, управление пользовательскими шаблонами (`export_presets/*.json`) | Сразу для новых задач экспорта |
-| **MCP & Agent** | `mcp.enabled`, транспорт (`Socket` Unix Socket/Named Pipe или `LoopbackTcp`), `loopback_port`, копирование per-session Bearer-токена и готового JSON-сниппета для Claude Code/Cursor, журнал последних MCP-команд (в памяти: инструмент, статус, время) | Перезапуск MCP-моста; токен в `settings.json` не пишется |
-| **Diagnostics** | Краткий startup banner (GPU/FFmpeg/аудио), `Open Logs Folder`, `Export Diagnostic Bundle (.zip)`, запуск встроенного `kerframe bench` (`1080p/4K`) прямо из GUI (v1.1, `ROADMAP.md` 4.22; в v1.0 кнопка скрыта/задизейблена с пометкой) | Сразу |
+| Вкладка                      | Что внутри                                                                                                                                                                                                                                                                                                                                                                                                                  | Применение                                                                                                                                                                             |
+| :--------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **General**                  | Автосохранение (`autosave_interval_s`, `autosave_depth`), дефолтный шаблон нового проекта (`default_canvas`: разрешение, FPS, `48 kHz`, цвет. пространство), поведение `Match First Clip` (`Ask/Always/Never`), язык интерфейса (`ui_language`), старт (`startup: Welcome/LastProject`)                                                                                                                                     | Сразу / следующий автосейв                                                                                                                                                             |
+| **Appearance & Typography**  | Выбор темы (встроенные/пользовательские), `lock_viewport_neutral`, `ui_scale` (`appearance.ui_scale`), UI и Mono шрифты, базовый размер, показ миниатюр/бейджей на таймлайне, стиль вейвформ таймлайна `Bipolar \| Rectified` (как в Vegas; настройка появится в `3.10`), избранные эффекты `effect_favorites`                                                                                                              | Сразу (hot-reload, сброс кэшей `Canvas`)                                                                                                                                               |
+| **Keymaps**                  | Пресет (`PremiereResolve`/`Vegas`), поиск по действиям, переназначение `keymap_overrides`, предупреждение о конфликтах                                                                                                                                                                                                                                                                                                      | Сразу                                                                                                                                                                                  |
+| **GPU & Render**             | Карточка адаптера (Vendor/Device ID, Backend DX12/Vulkan/Metal, VRAM, `TEXTURE_FORMAT_16BIT_NORM`, статус Zero-Copy), `gpu_adapter`, `zero_copy_policy` (`Auto/ForceZeroCopy/ForceRamStaging`), `PresentMode` (FIFO) как инфо, `scrub_downscale_enabled`/`scrub_debounce_ms`/`scrub_min_scale`, кнопка сброса `wgpu::PipelineCache`                                                                                         | Новое устройство/сессия; смена адаптера/zero-copy — предупреждение о перезапуске окна                                                                                                  |
+| **Hardware Decode & Encode** | Политика `hw_decode` (`Auto/Backend/CpuOnly`), покодековый выбор `hw_decode_by_codec` (`h264`/`hevc`/`av1`), `hw_decode_sessions`, `cpu_decode_threads`, `cpu_export_threads`, таблица результатов самопроверки `EncoderInfo` (доступность, `measured_ms`, причина отказа/краша драйвера) и кнопка `Re-run Codec Probes`                                                                                                    | Через `ResourceBroker` для новых задач; пробы — фоновый self-spawn                                                                                                                     |
+| **Cache & Storage**          | Ползунки/поля `l1_vram_limit`, `l2_ram_limit`, `l3_total_limit` (`Auto` или `MiB`), раздельные квоты `l3_quotas` (`Audio Conform`, `Proxies`, `Thumbnails`), выбор `l3_cache_dir` со свободным местом, текущее заполнение по категориям и кнопки `Purge L1`, `Purge L2`, `Clear Thumbnails`, `Clear Conform`, `Clear All L3`                                                                                                | Сразу через `ResourceBroker::purge_caches` для очистки; лимиты — новые задачи/сжатие бюджета                                                                                           |
+| **Proxies**                  | `auto_proxy_policy` (`Off/Above4K/HeavyLongGop/Always`), `proxy_codec`, `proxy_scale`, `proxy_dir` (по умолчанию `cache_dir/proxies`) с индикатором свободного места                                                                                                                                                                                                                                                        | Новые задачи; текущие прокси не пересоздаются                                                                                                                                          |
+| **Audio Hardware**           | Выбор хоста (`audio_host`: WASAPI/CoreAudio/ALSA/PipeWire), устройства вывода (`audio_device`), частоты (`audio_sample_rate`), `audio_buffer_frames` с расчётом задержки в мс, тест-тон (синтезируется существующим `DevicePlayback` на том же `cpal::Stream` с паузой таймлайна; второй поток не открывается; headless недоступен), `audio_default_micro_fade_us`, `audio_reconnect` (поведение при отключении устройства) | `ReconfigureAudio` существующего `DevicePlayback`/переоткрытие `cpal::Stream` без потери проекта/позиции; `audio_reconnect = false` — пауза и `WaitingForDevice` до ручного применения |
+| **Export Defaults**          | Дефолтный пресет (`default_preset`), папка экспорта (`output_dir`), `target_lufs`, `progressive_download`, `encoder_speed`, управление пользовательскими шаблонами (`export_presets/*.json`)                                                                                                                                                                                                                                | Сразу для новых задач экспорта                                                                                                                                                         |
+| **MCP & Agent**              | `mcp.enabled`, транспорт (`Socket` Unix Socket/Named Pipe или `LoopbackTcp`), `loopback_port`, копирование per-session Bearer-токена и готового JSON-сниппета для Claude Code/Cursor, журнал последних MCP-команд (в памяти: инструмент, статус, время)                                                                                                                                                                     | Перезапуск MCP-моста; токен в `settings.json` не пишется                                                                                                                               |
+| **Diagnostics**              | Краткий startup banner (GPU/FFmpeg/аудио), `Open Logs Folder`, `Export Diagnostic Bundle (.zip)`, запуск встроенного `kerframe bench` (`1080p/4K`) прямо из GUI (v1.1, `ROADMAP.md` 4.22; в v1.0 кнопка скрыта/задизейблена с пометкой)                                                                                                                                                                                     | Сразу                                                                                                                                                                                  |
 
 ### Окно экспорта
 

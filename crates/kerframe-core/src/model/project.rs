@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 use crate::animation::Animated;
 use crate::audio_dsp::AudioMaster;
 use crate::geometry::Vec2;
-use crate::ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId, TrackId};
+use crate::ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId, MarkerId, TrackId};
 use crate::time::{Rational, TimeUs};
 
 use super::asset::{Asset, MediaBin};
 use super::clip::Clip;
-use super::timeline::{CanvasSettings, ColorSpace, Timeline, Track, TrackKind};
+use super::timeline::{CanvasSettings, ColorSpace, Marker, Timeline, Track, TrackKind};
 
 /// Project-wide metadata that never affects rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +149,14 @@ impl Project {
             .map(|(index, track)| (index, track.as_ref()))
     }
 
+    pub fn find_marker(&self, marker_id: &MarkerId) -> Option<(usize, &Marker)> {
+        self.timeline
+            .markers
+            .iter()
+            .enumerate()
+            .find(|(_, marker)| &marker.id == marker_id)
+    }
+
     pub fn find_clip(&self, clip_id: &ClipId) -> Option<(&Track, usize, &Clip)> {
         self.timeline.tracks.iter().find_map(|track| {
             track
@@ -181,6 +189,13 @@ impl Project {
             .chain(self.compounds.values())
             .flat_map(|timeline| &timeline.tracks)
             .any(|track| &track.id == track_id)
+    }
+
+    pub(crate) fn marker_id_exists(&self, marker_id: &MarkerId) -> bool {
+        std::iter::once(&self.timeline)
+            .chain(self.compounds.values())
+            .flat_map(|timeline| &timeline.markers)
+            .any(|marker| &marker.id == marker_id)
     }
 
     pub(crate) fn link_group_exists(&self, group: &LinkGroupId) -> bool {
@@ -291,6 +306,7 @@ fn audio_project_view(
         assets,
         timeline: Timeline {
             work_area: None,
+            markers: Vec::new(),
             tracks,
         },
         compounds: BTreeMap::new(),

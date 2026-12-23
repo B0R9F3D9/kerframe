@@ -187,16 +187,30 @@ impl TestClock {
             state: Mutex::new(ClockSample {
                 playhead_us,
                 playing,
+                speed_num: 1,
+                speed_den: 1,
             }),
             changed: Condvar::new(),
         }
     }
 
     pub(super) fn set(&self, playhead_us: i64, playing: bool) {
+        self.set_with_speed(playhead_us, playing, 1, 1);
+    }
+
+    pub(super) fn set_with_speed(
+        &self,
+        playhead_us: i64,
+        playing: bool,
+        speed_num: i32,
+        speed_den: u32,
+    ) {
         if let Ok(mut state) = self.state.lock() {
             *state = ClockSample {
                 playhead_us,
                 playing,
+                speed_num,
+                speed_den,
             };
             self.changed.notify_all();
         }

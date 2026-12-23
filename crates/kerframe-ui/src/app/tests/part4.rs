@@ -1256,7 +1256,17 @@ fn track_height_resize_is_session_only_and_clamped() -> Result<(), Box<dyn std::
         app.track_height(&TrackId::from("t1")),
         crate::timeline::DEFAULT_TRACK_HEIGHT
     );
+    *app.timeline_key.borrow_mut() = Some(TimelineKey {
+        identity: app.snapshot().identity(),
+        revision,
+        view: app.timeline_view(),
+        theme_generation: app.theme_generation,
+    });
     assert!(app.set_track_height(TrackId::from("t1"), 84.0));
+    assert!(
+        app.timeline_key.borrow().is_none(),
+        "track height changes must invalidate the cached timeline view key"
+    );
     assert_eq!(app.track_height(&TrackId::from("t1")), 84.0);
     assert_eq!(app.track_height(&TrackId::from("t2")), 56.0);
     assert_eq!(app.snapshot().revision(), revision);

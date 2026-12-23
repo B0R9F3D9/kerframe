@@ -40,6 +40,7 @@ impl Project {
             if timeline.work_area.is_some_and(|(a, b)| a < 0 || a >= b) {
                 return Err(CoreError::validation("invalid work area"));
             }
+            validate_markers(&timeline.markers)?;
         }
         self.validate_compounds()?;
         self.validate_unique_ids()?;
@@ -814,7 +815,16 @@ impl Project {
         let mut clip_ids = BTreeSet::new();
         let mut effect_ids = BTreeSet::new();
         let mut transition_ids = BTreeSet::new();
+        let mut marker_ids = BTreeSet::new();
         for timeline in std::iter::once(&self.timeline).chain(self.compounds.values()) {
+            for marker in &timeline.markers {
+                if !marker_ids.insert(marker.id.clone()) {
+                    return Err(CoreError::DuplicateId {
+                        kind: "marker",
+                        id: marker.id.to_string(),
+                    });
+                }
+            }
             for track in &timeline.tracks {
                 if !track_ids.insert(track.id.clone()) {
                     return Err(CoreError::DuplicateId {
@@ -854,6 +864,27 @@ impl Project {
     fn audio_dsp_levels(&self) -> Result<Vec<Vec<usize>>, CoreError> {
         audio_dsp_levels_in_tracks(&self.timeline.tracks)
     }
+}
+
+fn validate_markers(markers: &[super::timeline::Marker]) -> Result<(), CoreError> {
+    let mut previous_time: Option<TimeUs> = None;
+    for marker in markers {
+        if marker.id.as_str().trim().is_empty() {
+            return Err(CoreError::validation("marker id must not be empty"));
+        }
+        if marker.time_us < 0 {
+            return Err(CoreError::validation("marker time_us must be non-negative"));
+        }
+        if let Some(previous) = previous_time
+            && marker.time_us < previous
+        {
+            return Err(CoreError::validation(
+                "timeline markers must be ordered by time_us",
+            ));
+        }
+        previous_time = Some(marker.time_us);
+    }
+    Ok(())
 }
 
 const MAX_COMPOUND_DEPTH: usize = 8;

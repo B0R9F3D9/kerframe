@@ -41,7 +41,8 @@ pub use project::{
     projects_equivalent_ignoring_audio_mix_params, vec2,
 };
 pub use timeline::{
-    CanvasSettings, ColorSpace, RippleScope, Timeline, Track, TrackColor, TrackKind,
+    CanvasSettings, ColorSpace, Marker, MarkerColor, RippleScope, Timeline, Track, TrackColor,
+    TrackKind,
 };
 pub use transition::{
     SlideDirection, Transition, TransitionAlignment, TransitionKind, TransitionParams,

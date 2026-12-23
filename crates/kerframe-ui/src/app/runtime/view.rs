@@ -272,6 +272,28 @@ impl App {
         .into();
         let meters_widget = canvas(meters).width(Fill).height(Fill);
         let playing = self.transport.is_playing();
+        let shuttle = self.transport.playback_rate();
+        let shuttle_label = if shuttle.numerator() == 0 {
+            "1×".to_owned()
+        } else if shuttle.denominator() == 1 {
+            format!("{}×", shuttle.numerator())
+        } else {
+            format!(
+                "{:.2}×",
+                shuttle.numerator() as f32 / shuttle.denominator() as f32
+            )
+        };
+        let speed_label = container(
+            text(shuttle_label)
+                .size(style::FONT_HUD * scale)
+                .font(fonts::GEIST_MONO)
+                .color(self.tokens.ui.text_secondary.to_iced()),
+        )
+        .width(Length::Fixed(34.0 * scale))
+        .height(Fill)
+        .padding([0., 3. * scale])
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
         let transport_group = row![
             self.compact_button("|‹", false, Message::Seek(0)),
             self.compact_button("-1f", false, Message::StepFrame(-1)),
@@ -282,6 +304,10 @@ impl App {
             ),
             self.compact_button("+1f", false, Message::StepFrame(1)),
             self.compact_button("Loop", self.transport.loop_enabled(), Message::ToggleLoop),
+            self.compact_button("J", shuttle.numerator() < 0, Message::ShuttleReverse),
+            self.compact_button("K", false, Message::ShuttleStop),
+            self.compact_button("L", shuttle.numerator() > 0, Message::ShuttleForward),
+            speed_label,
         ]
         .spacing(2. * scale)
         .align_y(Alignment::Center);

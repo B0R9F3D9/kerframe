@@ -58,6 +58,14 @@
     "track_color_red": "#d20f39",
     "track_color_purple": "#8839ef",
     "track_color_gray": "#6c6f85",
+    "marker_color_blue": "#1e66f5",
+    "marker_color_teal": "#179299",
+    "marker_color_green": "#40a02b",
+    "marker_color_yellow": "#df8e1d",
+    "marker_color_orange": "#fe640b",
+    "marker_color_red": "#d20f39",
+    "marker_color_purple": "#8839ef",
+    "marker_color_gray": "#6c6f85",
     "meter_clip": "#d20f39"
   }
 }

@@ -1527,6 +1527,8 @@ mod tests {
             Some(crate::ClockSample {
                 playhead_us: self.playhead.load(Ordering::Acquire),
                 playing: self.playing.load(Ordering::Acquire),
+                speed_num: 1,
+                speed_den: 1,
             })
         }
     }
