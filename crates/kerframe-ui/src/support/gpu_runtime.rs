@@ -202,10 +202,14 @@ pub fn install_gpu_hooks(
     let adapter_policy = map_adapter_policy(policy);
     let factory_slot = Arc::clone(&slot);
     let factory_monitor = Arc::clone(monitor);
-    let factory: iced_wgpu::DeviceFactory =
-        Arc::new(move |instance, adapter, ui_features, ui_limits| {
+    let factory: iced_wgpu::DeviceFactory = Arc::new(
+        move |instance, adapter, ui_features, ui_limits| {
             let info = adapter.get_info();
             let _ = instance;
+            if info.device_type == wgpu::DeviceType::Cpu {
+                tracing::warn!(adapter = %info.name, backend = ?info.backend,
+                    "CPU rendering selected; preview may be slow. Check GPU drivers and adapter settings");
+            }
             tracing::info!(
                 adapter = %info.name,
                 vendor = %info.vendor,
@@ -226,27 +230,58 @@ pub fn install_gpu_hooks(
                     factory_slot.publish(Ok(Arc::clone(&context)));
                     Ok((context.device().clone(), context.queue().clone()))
                 }
-                Err(error) => {
-                    let message = error.to_string();
-                    factory_slot.publish(Err(message.clone()));
-                    Err(message)
-                }
+                Err(error) => Err(error.to_string()),
             }
-        });
+        },
+    );
+    let error_slot = Arc::clone(&slot);
     let post_present: iced_wgpu::PostPresentHook = Arc::new(move || {
         if let Some(context) = slot.current() {
             context.record_presented();
         }
     });
     iced_wgpu::hooks::set_hooks(iced_wgpu::CompositorHooks {
+        default_backends: Some(editor_backends()),
+        fallback_backend: cfg!(target_os = "windows").then_some(wgpu::Backends::VULKAN),
+        on_init_error: Some(Arc::new(move |message| {
+            if cfg!(target_os = "linux") && std::env::var_os("WGPU_BACKEND").is_none() {
+                tracing::error!(%message, "Vulkan initialization failed. Check your Vulkan driver or try WGPU_BACKEND=gl. NVIDIA EGL may crash on Wayland during shutdown");
+            }
+            error_slot.publish(Err(message));
+        })),
         adapter_policy,
         device_factory: Some(factory),
         post_present: Some(post_present),
     })
 }
 
+// Each enabled backend initializes native driver state even when another adapter wins.
+fn editor_backends() -> wgpu::Backends {
+    if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else if cfg!(target_os = "windows") {
+        wgpu::Backends::DX12
+    } else if cfg!(target_os = "linux") {
+        wgpu::Backends::VULKAN
+    } else {
+        wgpu::Backends::PRIMARY
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn editor_uses_native_backend_only() {
+        let backends = super::editor_backends();
+        #[cfg(target_os = "linux")]
+        assert_eq!(backends, wgpu::Backends::VULKAN);
+        #[cfg(target_os = "windows")]
+        assert_eq!(backends, wgpu::Backends::DX12);
+        #[cfg(target_os = "macos")]
+        assert_eq!(backends, wgpu::Backends::METAL);
+        assert!(!backends.is_empty());
+    }
+
     use std::sync::Arc;
     use std::time::Duration;
 

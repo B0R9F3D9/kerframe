@@ -48,6 +48,12 @@ pub type PostPresentHook = Arc<dyn Fn() + Send + Sync>;
 /// Optional hooks installed by the host before running an iced application.
 #[derive(Clone, Default)]
 pub struct CompositorHooks {
+    /// Instance backends used when WGPU_BACKEND is unset.
+    pub default_backends: Option<wgpu::Backends>,
+    /// Separate instance to try if the default backend fails.
+    pub fallback_backend: Option<wgpu::Backends>,
+    /// Notify waiters only after all initialization attempts fail.
+    pub on_init_error: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// Adapter selection policy.
     pub adapter_policy: AdapterPolicy,
     /// Custom shared-device factory; `None` keeps the standard `iced_wgpu` device request path.

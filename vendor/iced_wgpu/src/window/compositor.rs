@@ -402,7 +402,10 @@ impl graphics::Compositor for Compositor {
             None | Some("wgpu") => {
                 let mut settings = Settings::from(settings);
 
-                if let Some(backends) = wgpu::Backends::from_env() {
+                let hooks = crate::hooks::current_hooks();
+                let explicit = wgpu::Backends::from_env();
+                if let Some(backends) = explicit.or(hooks.default_backends)
+                {
                     settings.backends = backends;
                 }
 
@@ -410,7 +413,22 @@ impl graphics::Compositor for Compositor {
                     settings.present_mode = present_mode;
                 }
 
-                Ok(new(settings, compatible_window, shell).await?)
+                let window = std::sync::Arc::new(compatible_window);
+                let mut result = new(settings, window.clone(), shell.clone()).await;
+                if let (Err(error), None, Some(fallback)) =
+                    (&result, explicit, hooks.fallback_backend)
+                {
+                    log::warn!(
+                        "{:?} initialization failed: {error}; retrying with {fallback:?}",
+                        settings.backends
+                    );
+                    settings.backends = fallback;
+                    result = new(settings, window, shell).await;
+                }
+                if let (Err(error), Some(report)) = (&result, hooks.on_init_error) {
+                    report(error.to_string());
+                }
+                Ok(result?)
             }
             Some(backend) => Err(graphics::Error::GraphicsAdapterNotFound {
                 backend: "wgpu",

@@ -1,4 +1,4 @@
-//! Window-level color-space hardening for WYSIWYG preview on macOS.
+//! Native editor menu and preview color space on macOS.
 
 use iced::window::Window;
 
@@ -22,12 +22,42 @@ mod imp {
     #![expect(
         unsafe_code,
         unexpected_cfgs,
-        reason = "macOS CAMetalLayer Objective-C interop and objc macro cfgs"
+        reason = "macOS AppKit and CAMetalLayer Objective-C interop and objc macro cfgs"
     )]
 
     use iced::window::Window;
 
     const MAX_LAYER_DEPTH: u8 = 8;
+
+    // The single editor window owns the unsaved-project prompt. AppKit's
+    // terminate: bypasses windowShouldClose: and the iced close subscription.
+    fn route_quit_to_window() {
+        use objc::runtime::Object;
+        use objc::{class, msg_send, sel, sel_impl};
+
+        // SAFETY: Called on the AppKit main thread during window setup. The
+        // application owns the menu hierarchy throughout these synchronous calls.
+        unsafe {
+            let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+            let bar: *mut Object = msg_send![app, mainMenu];
+            let count: isize = msg_send![bar, numberOfItems];
+            if count == 0 {
+                return;
+            }
+            let root: *mut Object = msg_send![bar, itemAtIndex: 0_isize];
+            let menu: *mut Object = msg_send![root, submenu];
+            if menu.is_null() {
+                return;
+            }
+            let target = std::ptr::null_mut::<Object>();
+            let index: isize =
+                msg_send![menu, indexOfItemWithTarget: target andAction: sel!(terminate:)];
+            if index >= 0 {
+                let quit: *mut Object = msg_send![menu, itemAtIndex: index];
+                let _: () = msg_send![quit, setAction: sel!(performClose:)];
+            }
+        }
+    }
 
     pub(super) fn configure(window: &dyn Window) -> bool {
         use iced::window::raw_window_handle::RawWindowHandle;
@@ -41,6 +71,7 @@ mod imp {
         use objc::runtime::{Object, YES};
         use objc::{msg_send, sel, sel_impl};
 
+        route_quit_to_window();
         let ns_view = appkit.ns_view.as_ptr().cast::<Object>();
         // SAFETY: `ns_view` comes from a valid AppKit window handle supplied by Iced,
         // and the message runs on the UI thread.

@@ -28,7 +28,7 @@
 
 ## 2. Платформы и железо
 
-- **Направление:** современные потребительские ПК и ноутбуки с аппаратным GPU, без компромиссов под устаревшее железо; Windows (DX12/Vulkan), macOS (Metal), Linux (Vulkan).
+- **Направление:** современные потребительские ПК и ноутбуки с аппаратным GPU под Windows, macOS и Linux. Выбор графического API описан в разделе [«GPU-бэкенды редактора»](#gpu-бэкенды-редактора).
 - **Fallback:** software-адаптеры `wgpu` (`WARP` на Windows, `llvmpipe` на Linux) и software-кодеки LGPL-сборки (`libopenh264`/`libsvtav1`) для совместимости и CI.
 - **Целевые форматы:** 8/10-bit H.264, HEVC, AV1, ProRes/DNxHR; многодорожечные записи OBS и VFR-клипы.
 
@@ -40,7 +40,7 @@
 | :--- | :--- | :--- |
 | Язык | Rust (Edition 2024, stable) | Вся кодовая база |
 | GUI | `iced` 0.14+ (`vendor/iced_wgpu` через `[patch.crates-io]`, `DeviceFactory` единого устройства) | Интерфейс, двухслойный `Canvas` таймлайна, `shader::Primitive` плеера с `wgpu::TextureView` без копий и GPU-`Primitive` вейвформ/filmstrip |
-| GPU | `wgpu` + WGSL (чистый WGSL, build-time склейка общих модулей; все исходники в `shaders/*.wgsl`, `include_str!`) | Композитинг, конвертация цвета, эффекты, текст, превью и экспорт |
+| GPU | `wgpu` 27 + WGSL (чистый WGSL, build-time склейка общих модулей; все исходники в `shaders/*.wgsl`, `include_str!`) | Композитинг, конвертация цвета, эффекты, текст, превью и экспорт |
 | Медиа | `rsmpeg` (FFmpeg 8.x C API) | Декод, probe, HW-декод, аудио → `f32` PCM, `.peaks`, энкодер/муксер, прокси, remux; весь FFI/`unsafe` — в `kerframe-media` |
 | Аудио | `rubato`, `signalsmith-stretch`/WSOLA, `cpal`, `rtrb` | DSP-микшер `f32`, ресемплинг/varispeed, pitch-preserved stretch, живой LUFS-метр и 2-pass нормализация, ducking, lock-free вывод |
 | Текст | `cosmic-text` + `tiny-skia` (или `vello`) | Растеризация субтитров/плашек в `wgpu::Texture` |
@@ -50,6 +50,18 @@
 | Асинхронность | `tokio`, `rayon`, OS-треды | Фоновые задачи, IPC/MCP, декод, DSP, экспорт |
 | Диагностика | `tracing`, `tracing-appender`, `directories` | Ротация логов по сессиям, стартовый баннер, `kerframe doctor`, crash-recovery |
 | Аллокатор | `mimalloc` (в `kerframe-cli`) | Снижение фрагментации/page-fault на 4K-потоках |
+
+### GPU-бэкенды редактора
+
+Для окна и превью редактор по умолчанию создаёт `wgpu::Instance` с одним бэкендом. Так Vulkan на Linux работает без инициализации EGL, а DX12 на Windows — без загрузки Vulkan-слоёв.
+
+| Платформа | Основной бэкенд | При ошибке инициализации |
+| :--- | :--- | :--- |
+| macOS | Metal | Редактор сообщает об ошибке без повторной попытки. |
+| Windows | DX12 | Редактор создаёт отдельный `wgpu::Instance` с Vulkan и заново выбирает совместимый с окном адаптер. |
+| Linux (Wayland и X11) | Vulkan | Редактор пишет диагностику в лог. Для ручной проверки OpenGL ES доступен запуск `WGPU_BACKEND=gl make editor`. На NVIDIA под Wayland освобождение EGL при выходе может вызвать SIGSEGV. |
+
+Переменная `WGPU_BACKEND` задаёт список бэкендов вместо платформенных настроек и отключает автоматическую повторную попытку. Если выбран программный адаптер (`wgpu::DeviceType::Cpu`), редактор пишет в лог предупреждение `WARN` с именем адаптера и бэкендом.
 
 ---
 
