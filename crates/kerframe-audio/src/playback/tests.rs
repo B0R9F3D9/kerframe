@@ -509,3 +509,32 @@ fn source_error_publishes_tagged_fault_closes_events_and_marks_worker_exited()
     assert!(playback.is_worker_exited());
     Ok(())
 }
+
+#[test]
+fn stream_reports_drain_partial_callbacks_across_reopens() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut diagnostics = super::StreamDiagnostics::default();
+    let clock = crate::ClockSeqlock::new(crate::ClockState::STOPPED);
+    let timing = crate::DeviceTiming {
+        device_rate: 48000,
+        callback_monotonic_ns: 0,
+        output_latency_samples: 0,
+    };
+    for (index, reason) in ["pause", "end_of_input", "reconnect"]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut writer, mut reader) = crate::device_audio_ring(8)?;
+        let mut out = [0.0; 8];
+        reader.render(&mut out, 2, timing, &clock, |v| v);
+        assert_eq!(writer.take_underruns(), 0);
+        assert!(writer.try_set_anchor(0, ShuttleRate::NORMAL));
+        assert_eq!(writer.push_planar(&[0.0], &[0.0]), 1);
+        reader.render(&mut out, 2, timing, &clock, |v| v);
+        drop(reader);
+        diagnostics.report(&writer, reason);
+        diagnostics.report(&writer, "interval");
+        assert_eq!(diagnostics.underruns, index as u64 + 1);
+    }
+    Ok(())
+}

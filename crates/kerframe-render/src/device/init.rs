@@ -132,7 +132,7 @@ impl RenderDevice {
             None,
         )?;
         tracing::info!(
-            adapter = %info.name,
+            adapter = ?info.name,
             backend = ?info.backend,
             device_type = ?info.device_type,
             p010_unorm = render_device
@@ -168,13 +168,13 @@ impl RenderDevice {
         let desired_features = desired_features(info.backend);
         let missing_optional = desired_features - available_features;
         if !missing_optional.is_empty() {
-            tracing::info!(
+            tracing::debug!(
                 missing = ?missing_optional,
                 "optional wgpu render features unavailable; using documented fallbacks"
             );
         }
         if !available_features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
-            tracing::info!(
+            tracing::warn!(
                 "TEXTURE_FORMAT_16BIT_NORM unavailable; P010 uses R16Uint/Rg16Uint shader fallback"
             );
         }
@@ -183,7 +183,7 @@ impl RenderDevice {
                 | wgpu::Features::TEXTURE_FORMAT_NV12
                 | wgpu::Features::TEXTURE_FORMAT_P010,
         ) {
-            tracing::info!(
+            tracing::warn!(
                 "external texture/multiplanar video features unavailable; zero-copy video input falls back to RAM frames"
             );
         }
@@ -204,7 +204,7 @@ impl RenderDevice {
         let adapter_limits = adapter.limits();
         if !ui_limits.check_limits(&adapter_limits) {
             tracing::warn!(
-                adapter = %info.name,
+                adapter = ?info.name,
                 "ui_limits exceed adapter limits; using adapter-supported device limits"
             );
         }
@@ -283,8 +283,8 @@ impl RenderDevice {
             }
         });
 
-        tracing::info!(
-            adapter = %info.name,
+        tracing::debug!(
+            adapter = ?info.name,
             backend = ?info.backend,
             device_type = ?info.device_type,
             external_texture = device.features().contains(wgpu::Features::EXTERNAL_TEXTURE),
@@ -293,7 +293,7 @@ impl RenderDevice {
             p010_unorm = device
                 .features()
                 .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
-            pipeline_cache = device.features().contains(wgpu::Features::PIPELINE_CACHE),
+            pipeline_cache_supported = device.features().contains(wgpu::Features::PIPELINE_CACHE),
             nv12_storage_supported,
             p010_storage_supported,
             tier2_nv12_supported,

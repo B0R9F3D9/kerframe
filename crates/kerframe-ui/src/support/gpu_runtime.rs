@@ -192,6 +192,18 @@ pub fn map_adapter_policy(policy: &GpuAdapterPolicy) -> iced_wgpu::hooks::Adapte
     }
 }
 
+static BOOT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub fn start_boot_timer() {
+    BOOT.get_or_init(std::time::Instant::now);
+}
+
+pub fn since_start_ms() -> u128 {
+    BOOT.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+}
+
 /// Installs the GUI hooks for one editor run; dropping the guard clears them.
 #[must_use]
 pub fn install_gpu_hooks(
@@ -204,16 +216,17 @@ pub fn install_gpu_hooks(
     let factory_monitor = Arc::clone(monitor);
     let factory: iced_wgpu::DeviceFactory = Arc::new(
         move |instance, adapter, ui_features, ui_limits| {
+            let started = std::time::Instant::now();
             let info = adapter.get_info();
             let _ = instance;
             if info.device_type == wgpu::DeviceType::Cpu {
-                tracing::warn!(adapter = %info.name, backend = ?info.backend,
+                tracing::warn!(adapter = ?info.name, backend = ?info.backend,
                     "CPU rendering selected; preview may be slow. Check GPU drivers and adapter settings");
             }
-            tracing::info!(
-                adapter = %info.name,
-                vendor = %info.vendor,
-                device = %info.device,
+            tracing::debug!(
+                adapter = ?info.name,
+                vendor = %format_args!("{:#06x}",info.vendor),
+                device = %format_args!("{:#06x}",info.device),
                 backend = ?info.backend,
                 device_type = ?info.device_type,
                 "iced_wgpu selected surface-compatible adapter; creating shared GpuContext"
@@ -226,6 +239,16 @@ pub fn install_gpu_hooks(
             let result = GpuContext::from_adapter(adapter, ui_features, &ui_limits, Some(on_lost));
             match result {
                 Ok(context) => {
+                    tracing::info!(
+                        adapter = ?info.name,
+                        vendor = %format_args!("{:#06x}",info.vendor),
+                        device = %format_args!("{:#06x}",info.device),
+                        backend = ?info.backend,
+                        driver = ?info.driver_info,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        since_start_ms = since_start_ms(),
+                        "gpu_ready"
+                    );
                     let context = Arc::new(context);
                     factory_slot.publish(Ok(Arc::clone(&context)));
                     Ok((context.device().clone(), context.queue().clone()))
@@ -235,7 +258,16 @@ pub fn install_gpu_hooks(
         },
     );
     let error_slot = Arc::clone(&slot);
+    let first = std::sync::atomic::AtomicBool::new(true);
     let post_present: iced_wgpu::PostPresentHook = Arc::new(move || {
+        if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let since_start_ms = since_start_ms();
+            if since_start_ms > 500 {
+                tracing::warn!(since_start_ms, slow_boot = true, "first_frame_presented");
+            } else {
+                tracing::info!(since_start_ms, "first_frame_presented");
+            }
+        }
         if let Some(context) = slot.current() {
             context.record_presented();
         }

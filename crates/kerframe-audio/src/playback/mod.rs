@@ -749,7 +749,7 @@ impl Drop for DevicePlayback {
 
 struct Outlet {
     // Drop the stream (and its consumer) before the producer.
-    _stream: cpal::Stream,
+    stream: cpal::Stream,
     writer: AudioDeviceWriter,
     failed: Arc<AtomicBool>,
     id: Option<cpal::DeviceId>,
@@ -769,10 +769,67 @@ struct Drain {
     token: AnchorToken,
 }
 
+#[derive(Clone, PartialEq)]
 struct DeviceInfo {
+    host: cpal::HostId,
+    buffer: cpal::BufferSize,
+    ring_frames: usize,
     name: String,
     sample_rate: u32,
     channels: u16,
+}
+
+#[derive(Default)]
+struct StreamDiagnostics {
+    previous: Option<DeviceInfo>,
+    underruns: u64,
+}
+
+impl StreamDiagnostics {
+    fn opened(&mut self, info: &DeviceInfo) {
+        if self.previous.as_ref() == Some(info) {
+            tracing::debug!(device = ?info.name, "audio_stream_resumed");
+            return;
+        }
+        tracing::info!(
+            host = ?info.host, device = ?info.name, rate_hz = info.sample_rate,
+            channels = info.channels, buffer = ?info.buffer, ring_frames = info.ring_frames,
+            "audio_stream_opened"
+        );
+        self.previous = Some(info.clone());
+    }
+
+    fn report(&mut self, writer: &AudioDeviceWriter, reason: &'static str) {
+        let delta = writer.take_underruns();
+        if delta > 0 {
+            self.underruns = self.underruns.saturating_add(delta);
+            tracing::warn!(
+                delta,
+                total = self.underruns,
+                reason,
+                source = "pcm_ring",
+                "audio_underruns"
+            );
+        }
+    }
+
+    fn close(&mut self, outlet: &mut Option<Outlet>, reason: &'static str) {
+        if let Some(output) = outlet.take() {
+            // Stop the callback before draining its final counter.
+            drop(output.stream);
+            self.report(&output.writer, reason);
+        }
+    }
+}
+
+fn close_outlet(
+    diagnostics: &mut StreamDiagnostics,
+    outlet: &mut Option<Outlet>,
+    end_of_stream_pending: &mut bool,
+    reason: &'static str,
+) {
+    *end_of_stream_pending = false;
+    diagnostics.close(outlet, reason);
 }
 
 fn reset_meters(meters: &MeterSeqlock, state: &mut PlaybackMeters) {
@@ -873,8 +930,11 @@ fn run(
     };
     let mut rendered_frames: i64 = 0;
     let mut draining: Option<Drain> = None;
+    let mut end_of_stream_pending = false;
     let mut probe_due = Instant::now();
     let mut retry_due = Instant::now();
+    let mut audio_report_due = retry_due + Duration::from_secs(3);
+    let mut diagnostics = StreamDiagnostics::default();
     let mut retry = FIRST_RETRY;
     let mut awaiting_notice = false;
     let mut pending_arm: Option<u64> = None;
@@ -888,9 +948,20 @@ fn run(
 
     while !shutdown.load(Ordering::Acquire) {
         refresh_awaiting(&mut awaiting, session_id);
+        if end_of_stream_pending
+            && let Some(output) = outlet.as_mut()
+            && output.writer.try_end_of_stream()
+        {
+            end_of_stream_pending = false;
+        }
         if pause_drop_due.is_some_and(|due| Instant::now() >= due) {
             pause_drop_due = None;
-            drop(outlet.take());
+            close_outlet(
+                &mut diagnostics,
+                &mut outlet,
+                &mut end_of_stream_pending,
+                "pause",
+            );
         }
         if let Some(drain) = draining
             && let Some(snapshot) = CLOCK.try_snapshot_full()
@@ -907,7 +978,12 @@ fn run(
             };
             if reached {
                 draining = None;
-                drop(outlet.take());
+                close_outlet(
+                    &mut diagnostics,
+                    &mut outlet,
+                    &mut end_of_stream_pending,
+                    "end_of_input",
+                );
                 renderer = None;
                 pending = None;
                 awaiting = None;
@@ -958,9 +1034,17 @@ fn run(
                     }
                     if fading {
                         pause_drop_due = Some(Instant::now() + PAUSE_DROP_DELAY);
+                        end_of_stream_pending = !outlet
+                            .as_mut()
+                            .is_some_and(|output| output.writer.try_end_of_stream());
                     } else {
                         pause_drop_due = None;
-                        drop(outlet.take());
+                        close_outlet(
+                            &mut diagnostics,
+                            &mut outlet,
+                            &mut end_of_stream_pending,
+                            "pause",
+                        );
                     }
                     renderer = None;
                     meter = None;
@@ -988,6 +1072,7 @@ fn run(
                     speed = rate;
                     renderer = None;
                     draining = None;
+                    end_of_stream_pending = false;
                     awaiting = None;
                     pending_arm = None;
                     deferred_start_armed = None;
@@ -1014,9 +1099,17 @@ fn run(
                         }
                         if fading {
                             pause_drop_due = Some(Instant::now() + PAUSE_DROP_DELAY);
+                            end_of_stream_pending = !outlet
+                                .as_mut()
+                                .is_some_and(|output| output.writer.try_end_of_stream());
                         } else {
                             pause_drop_due = None;
-                            drop(outlet.take());
+                            close_outlet(
+                                &mut diagnostics,
+                                &mut outlet,
+                                &mut end_of_stream_pending,
+                                "pause",
+                            );
                         }
                         meter = None;
                         reset_meters(&shared.meters, &mut meter_state);
@@ -1041,6 +1134,7 @@ fn run(
                     speed = rate;
                     renderer = None;
                     draining = None;
+                    end_of_stream_pending = false;
                     awaiting = None;
                     active_generation = AnchorToken {
                         writer_id: 0,
@@ -1055,7 +1149,12 @@ fn run(
                         pending_arm = None;
                         pending = None;
                         speed = ShuttleRate::PAUSED;
-                        drop(outlet.take());
+                        close_outlet(
+                            &mut diagnostics,
+                            &mut outlet,
+                            &mut end_of_stream_pending,
+                            "disarm",
+                        );
                         meter = None;
                         reset_meters(&shared.meters, &mut meter_state);
                         shared.publish_paused(retired, command_id);
@@ -1108,7 +1207,12 @@ fn run(
                                 command_id,
                                 PlaybackEvent::Fault(error.to_string()),
                             );
-                            drop(outlet.take());
+                            close_outlet(
+                                &mut diagnostics,
+                                &mut outlet,
+                                &mut end_of_stream_pending,
+                                "fault",
+                            );
                             renderer = None;
                             draining = None;
                             pending = None;
@@ -1131,7 +1235,12 @@ fn run(
                                 command_id,
                                 PlaybackEvent::Fault(error.to_string()),
                             );
-                            drop(outlet.take());
+                            close_outlet(
+                                &mut diagnostics,
+                                &mut outlet,
+                                &mut end_of_stream_pending,
+                                "fault",
+                            );
                             renderer = None;
                             draining = None;
                             pending = None;
@@ -1195,6 +1304,7 @@ fn run(
                                                     rendered_frames = 0;
                                                     awaiting = Some(token);
                                                     draining = None;
+                                                    end_of_stream_pending = false;
                                                     pending = None;
                                                     applied_snapshot = Some(snapshot);
                                                 }
@@ -1205,7 +1315,12 @@ fn run(
                                                         command_id,
                                                         PlaybackEvent::Fault(error.to_string()),
                                                     );
-                                                    drop(outlet.take());
+                                                    close_outlet(
+                                                        &mut diagnostics,
+                                                        &mut outlet,
+                                                        &mut end_of_stream_pending,
+                                                        "fault",
+                                                    );
                                                     renderer = None;
                                                     draining = None;
                                                     pending = None;
@@ -1225,7 +1340,12 @@ fn run(
                                             command_id,
                                             PlaybackEvent::Fault(error.to_string()),
                                         );
-                                        drop(outlet.take());
+                                        close_outlet(
+                                            &mut diagnostics,
+                                            &mut outlet,
+                                            &mut end_of_stream_pending,
+                                            "fault",
+                                        );
                                         renderer = None;
                                         draining = None;
                                         pending = None;
@@ -1244,7 +1364,12 @@ fn run(
                                 command_id,
                                 PlaybackEvent::Fault(error.to_string()),
                             );
-                            drop(outlet.take());
+                            close_outlet(
+                                &mut diagnostics,
+                                &mut outlet,
+                                &mut end_of_stream_pending,
+                                "fault",
+                            );
                             renderer = None;
                             draining = None;
                             pending = None;
@@ -1267,7 +1392,12 @@ fn run(
                                 command_id,
                                 PlaybackEvent::Fault(error.to_string()),
                             );
-                            drop(outlet.take());
+                            close_outlet(
+                                &mut diagnostics,
+                                &mut outlet,
+                                &mut end_of_stream_pending,
+                                "fault",
+                            );
                             renderer = None;
                             draining = None;
                             pending = None;
@@ -1284,6 +1414,12 @@ fn run(
             continue;
         }
         let now = Instant::now();
+        if now >= audio_report_due {
+            audio_report_due = now + Duration::from_secs(3);
+            if let Some(output) = outlet.as_ref() {
+                diagnostics.report(&output.writer, "interval");
+            }
+        }
         let device_changed = if now >= probe_due {
             probe_due = now + DEVICE_POLL;
             outlet
@@ -1297,8 +1433,15 @@ fn run(
                 .as_ref()
                 .is_some_and(|output| output.failed.load(Ordering::Acquire))
         {
+            diagnostics.previous = None;
+            tracing::warn!(device_changed, "audio_device_reconnect");
             let position = paused_position(pending, &mut awaiting, retired, session_id);
-            drop(outlet.take());
+            close_outlet(
+                &mut diagnostics,
+                &mut outlet,
+                &mut end_of_stream_pending,
+                "reconnect",
+            );
             renderer = None;
             draining = None;
             awaiting = None;
@@ -1318,6 +1461,7 @@ fn run(
         if outlet.is_none() && now >= retry_due {
             match open_output(&host, retired, session_id, command_id) {
                 Ok((open, info)) => {
+                    diagnostics.opened(&info);
                     outlet = Some(open);
                     if pending.is_none() {
                         pending = Some(StartMode::Exact);
@@ -1340,7 +1484,12 @@ fn run(
                         command_id,
                         PlaybackEvent::Fault(error.to_string()),
                     );
-                    drop(outlet.take());
+                    close_outlet(
+                        &mut diagnostics,
+                        &mut outlet,
+                        &mut end_of_stream_pending,
+                        "fault",
+                    );
                     renderer = None;
                     draining = None;
                     pending = None;
@@ -1356,8 +1505,10 @@ fn run(
                     shared.publish_paused(retired, command_id);
                     continue;
                 }
-                Err(_) => {
+                Err(error) => {
+                    diagnostics.previous = None;
                     if !awaiting_notice {
+                        tracing::warn!(%error,retry_ms=retry.as_millis(),"audio_waiting_for_device");
                         sink.send(session_id, command_id, PlaybackEvent::WaitingForDevice);
                         awaiting_notice = true;
                     }
@@ -1435,7 +1586,12 @@ fn run(
                     command_id,
                     PlaybackEvent::Fault(error.to_string()),
                 );
-                drop(outlet.take());
+                close_outlet(
+                    &mut diagnostics,
+                    &mut outlet,
+                    &mut end_of_stream_pending,
+                    "fault",
+                );
                 renderer = None;
                 draining = None;
                 pending = None;
@@ -1500,6 +1656,7 @@ fn run(
                     forward: speed.numerator() > 0,
                     token: active_generation,
                 });
+                end_of_stream_pending = !output.writer.try_end_of_stream();
                 renderer = None;
                 break;
             }
@@ -1544,7 +1701,12 @@ fn run(
                 command_id,
                 PlaybackEvent::Fault(error.to_string()),
             );
-            drop(outlet.take());
+            close_outlet(
+                &mut diagnostics,
+                &mut outlet,
+                &mut end_of_stream_pending,
+                "fault",
+            );
             renderer = None;
             draining = None;
             pending = None;
@@ -1560,7 +1722,12 @@ fn run(
         }
     }
     let position = paused_position(pending, &mut awaiting, retired, session_id);
-    drop(outlet.take());
+    close_outlet(
+        &mut diagnostics,
+        &mut outlet,
+        &mut end_of_stream_pending,
+        "shutdown",
+    );
     shared.publish_paused(position, command_id);
     Ok(())
 }
@@ -1612,13 +1779,16 @@ fn open_output(
         .map_or_else(|_| "Default output".to_owned(), |d| d.name().to_owned());
     Ok((
         Outlet {
-            _stream: stream,
+            stream,
             writer,
             failed,
             id,
             rate: sample_rate,
         },
         DeviceInfo {
+            host: host.id(),
+            buffer: preferred.config().buffer_size,
+            ring_frames,
             name,
             sample_rate,
             channels,

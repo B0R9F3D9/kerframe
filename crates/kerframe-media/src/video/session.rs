@@ -53,6 +53,7 @@ pub(super) struct VideoSession {
     pub(super) held_first_pts: Option<TimeUs>,
     pub(super) flush_sent: bool,
     pub(super) eof: bool,
+    warned_corrupt_packet: bool,
 }
 
 impl VideoSession {
@@ -182,6 +183,7 @@ impl VideoSession {
             held_first_pts: None,
             flush_sent: false,
             eof: false,
+            warned_corrupt_packet: false,
         })
     }
 
@@ -294,7 +296,10 @@ impl VideoSession {
                         continue;
                     }
                     if let Err(err) = self.decoder.send_packet(Some(&packet)) {
-                        tracing::warn!(error = %err, "corrupt video packet skipped");
+                        if !self.warned_corrupt_packet {
+                            self.warned_corrupt_packet = true;
+                            tracing::warn!(error = %err, "corrupt video packet skipped");
+                        }
                         continue;
                     }
                     match self.drain_frames(target, fps_fallback_us, &mut candidate, stats) {
@@ -397,7 +402,10 @@ impl VideoSession {
                     continue;
                 }
                 if let Err(err) = self.decoder.send_packet(Some(&packet)) {
-                    tracing::warn!(error = %err, "corrupt video packet skipped");
+                    if !self.warned_corrupt_packet {
+                        self.warned_corrupt_packet = true;
+                        tracing::warn!(error = %err, "corrupt video packet skipped");
+                    }
                     continue;
                 }
                 match self.drain_frames(target, fps_fallback_us, &mut candidate, stats) {
@@ -597,8 +605,11 @@ impl VideoSession {
                 Err(RsmpegError::DecoderFlushedError) => return Ok(DrainOutcome::Flushed),
                 Err(err) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
-                    tracing::warn!(error = %err, "error while receiving decoded video frame");
+                    if consecutive_errors == 1 {
+                        tracing::warn!(error = %err, "error while receiving decoded video frame");
+                    }
                     if consecutive_errors >= 16 {
+                        tracing::error!(consecutive_errors,error=%err,"decode_failed");
                         return Err(MediaError::Decode(format!(
                             "error while receiving decoded video frame: {err}"
                         )));

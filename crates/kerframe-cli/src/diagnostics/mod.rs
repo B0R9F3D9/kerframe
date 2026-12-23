@@ -16,12 +16,11 @@ use kerframe_core::{
     ProjectSnapshot, save_project_atomic, to_json_string,
 };
 use kerframe_media::{FfmpegRuntimeInfo, detect_encoders, ffmpeg_runtime_info};
-use kerframe_render::{RenderDevice, wgpu};
+use kerframe_render::{RenderDevice, device::GpuDiagnosticDetails};
 use serde::Serialize;
-use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
+mod session;
+pub(crate) use session::init_session_logging;
+
 use zip::CompressionMethod;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -36,12 +35,24 @@ pub(crate) const BUNDLE_RECENT_LOGS: usize = 2;
 pub(crate) struct DiagnosticPaths {
     pub logs_dir: PathBuf,
     pub crash_dir: PathBuf,
+    settings: Option<PathBuf>,
+    layout: Option<PathBuf>,
+    codec_cache: Option<PathBuf>,
 }
 
 impl DiagnosticPaths {
     /// Resolves OS-standard application directories via `ProjectDirs` (or `KERFRAME_DIAGNOSTICS_DIR`),
     /// falling back to `temp_dir`.
     pub(crate) fn system() -> Self {
+        Self {
+            settings: kerframe_ui::settings::settings_path(),
+            layout: kerframe_ui::ui_layout_path(),
+            codec_cache: Some(codec_cache_path()),
+            ..Self::system_directories()
+        }
+    }
+
+    fn system_directories() -> Self {
         if let Some(custom) = std::env::var_os("KERFRAME_DIAGNOSTICS_DIR")
             && !custom.is_empty()
         {
@@ -56,6 +67,9 @@ impl DiagnosticPaths {
     /// Creates isolated log/crash directories beneath `base_dir` (used by tests and sandboxes).
     pub(crate) fn from_base_dir(base_dir: &Path) -> Self {
         Self {
+            settings: None,
+            layout: None,
+            codec_cache: None,
             logs_dir: base_dir.join("logs"),
             crash_dir: base_dir.join("crash"),
         }
@@ -74,12 +88,6 @@ pub(crate) fn codec_cache_path() -> PathBuf {
             |dirs| dirs.cache_dir().to_path_buf(),
         )
         .join("encoder_cache.json")
-}
-
-/// Active tracing file logging session; keep alive until process exit so buffered logs flush.
-pub(crate) struct LogSession {
-    pub path: PathBuf,
-    _guard: WorkerGuard,
 }
 
 /// Hardware/OS/FFmpeg environment summary recorded at startup and inside Diagnostic Bundles.
@@ -105,29 +113,17 @@ pub(crate) enum GpuDiagnosticStatus {
     Unavailable { reason: String },
 }
 
-/// Detailed `wgpu` adapter properties and required limits.
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct GpuDiagnosticDetails {
-    pub name: String,
-    pub vendor: u32,
-    pub device: u32,
-    pub device_type: String,
-    pub backend: String,
-    pub driver: String,
-    pub driver_info: String,
-    pub max_texture_dimension_2d: u32,
-    pub max_buffer_size: u64,
-    pub max_storage_buffer_binding_size: u32,
-    pub texture_format_16bit_norm: bool,
-    pub nv12_storage_supported: bool,
-    pub p010_storage_supported: bool,
+pub(crate) enum BundleSource<'a> {
+    Editor(Option<&'a kerframe_render::GpuContext>),
+    Doctor { run_encoder_probe: bool },
 }
 
 /// Optional artifacts included when exporting a Diagnostic Bundle `.zip`.
 pub(crate) struct DoctorBundleOptions<'a> {
+    pub current_log: Option<&'a Path>,
+    pub source: BundleSource<'a>,
     pub project: Option<&'a Project>,
     pub export_config: Option<&'a ExportConfig>,
-    pub run_encoder_probe: bool,
 }
 
 /// Summary of the generated Diagnostic Bundle archive.
@@ -141,108 +137,14 @@ pub(crate) struct DiagnosticBundleReport {
     pub included_export_config: bool,
 }
 
-fn file_log_filter_spec(rust_log: Option<&str>) -> String {
-    let Some(raw) = rust_log.map(str::trim).filter(|s| !s.is_empty()) else {
-        return "debug".to_owned();
-    };
-    if raw.to_ascii_lowercase().contains("trace") {
-        if raw.eq_ignore_ascii_case("trace") {
-            "trace".to_owned()
-        } else {
-            // Keep file logging at DEBUG minimum even when selective trace directives are passed.
-            format!("debug,{raw}")
-        }
-    } else {
-        "debug".to_owned()
-    }
-}
-
-fn stderr_log_filter_spec(rust_log: Option<&str>) -> String {
-    let Some(raw) = rust_log.map(str::trim).filter(|s| !s.is_empty()) else {
-        return "info".to_owned();
-    };
-    let clamped: Vec<String> = raw
-        .split(',')
-        .filter_map(|part| {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            if let Some((target, level)) = trimmed.split_once('=') {
-                let lower = level.trim().to_ascii_lowercase();
-                if lower == "trace" || lower == "debug" {
-                    Some(format!("{}=info", target.trim()))
-                } else {
-                    Some(trimmed.to_owned())
-                }
-            } else {
-                let lower = trimmed.to_ascii_lowercase();
-                if lower == "trace" || lower == "debug" {
-                    Some("info".to_owned())
-                } else {
-                    Some(trimmed.to_owned())
-                }
-            }
-        })
-        .collect();
-    if clamped.is_empty() {
-        "info".to_owned()
-    } else {
-        clamped.join(",")
-    }
-}
-
-/// Initializes session logging (`DEBUG` minimum in rotating log files, `INFO/WARN` on stderr) and
-/// keeps at most [`MAX_RETAINED_LOGS`] recent session log files.
-pub(crate) fn init_session_logging(paths: &DiagnosticPaths) -> Result<LogSession> {
-    fs::create_dir_all(&paths.logs_dir).with_context(|| {
-        format!(
-            "failed to create log directory {}",
-            paths.logs_dir.display()
-        )
-    })?;
-    rotate_logs(&paths.logs_dir, MAX_RETAINED_LOGS.saturating_sub(1))?;
-
-    let stamp = unix_millis_stamp();
-    let pid = std::process::id();
-    let log_path = paths.logs_dir.join(format!("kerframe-{stamp}-{pid}.log"));
-    let file = File::create(&log_path)
-        .with_context(|| format!("failed to create session log {}", log_path.display()))?;
-    let (non_blocking, guard) = tracing_appender::non_blocking(file);
-
-    let rust_log = std::env::var("RUST_LOG").ok();
-    let file_spec = file_log_filter_spec(rust_log.as_deref());
-    let stderr_spec = stderr_log_filter_spec(rust_log.as_deref());
-    let file_filter = EnvFilter::try_new(&file_spec).unwrap_or_else(|_| EnvFilter::new("debug"));
-    let stderr_filter = EnvFilter::try_new(&stderr_spec).unwrap_or_else(|_| EnvFilter::new("info"));
-
-    let file_layer = tracing_subscriber::fmt::layer()
-        .with_writer(non_blocking)
-        .with_ansi(false);
-    let stderr_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
-
-    use tracing_subscriber::Layer;
-    let _ = tracing_subscriber::registry()
-        .with(file_layer.with_filter(file_filter))
-        .with(stderr_layer.with_filter(stderr_filter))
-        .try_init();
-
-    Ok(LogSession {
-        path: log_path,
-        _guard: guard,
-    })
-}
-
 /// Deletes the oldest `kerframe-*.log` files in `logs_dir` until at most `max_keep` remain.
 pub(crate) fn rotate_logs(logs_dir: &Path, max_keep: usize) -> Result<usize> {
-    let mut entries = list_matching_files(logs_dir, "kerframe-", ".log")?;
-    if entries.len() <= max_keep {
-        return Ok(0);
-    }
-    let remove_count = entries.len() - max_keep;
-    let mut removed = 0_usize;
-    for path in entries.drain(..remove_count) {
-        if fs::remove_file(&path).is_ok() {
+    let entries = list_matching_files(logs_dir, "kerframe-", ".log")?;
+    let mut bytes = 0u64;
+    let mut removed = 0;
+    for (index, path) in entries.into_iter().rev().enumerate() {
+        bytes = bytes.saturating_add(path.metadata().map_or(0, |m| m.len()));
+        if (index >= max_keep || bytes > 100 * 1024 * 1024) && fs::remove_file(path).is_ok() {
             removed += 1;
         }
     }
@@ -256,18 +158,20 @@ pub(crate) fn collect_startup_banner(
     run_encoder_probe: bool,
     existing_device: Option<&RenderDevice>,
 ) -> StartupBanner {
-    let cpu_cores = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1);
     let gpu = match existing_device {
-        Some(device) => GpuDiagnosticStatus::Available(Box::new(collect_gpu_details(device))),
+        Some(device) => GpuDiagnosticStatus::Available(Box::new(device.diagnostics())),
         None => match RenderDevice::new_headless() {
-            Ok(device) => GpuDiagnosticStatus::Available(Box::new(collect_gpu_details(&device))),
+            Ok(device) => GpuDiagnosticStatus::Available(Box::new(device.diagnostics())),
             Err(error) => GpuDiagnosticStatus::Unavailable {
                 reason: error.to_string(),
             },
         },
     };
+    banner_with_gpu(gpu, run_encoder_probe)
+}
+
+fn banner_with_gpu(gpu: GpuDiagnosticStatus, run_encoder_probe: bool) -> StartupBanner {
+    let cpu_cores = std::thread::available_parallelism().map_or(1, usize::from);
     let encoders = if run_encoder_probe {
         detect_encoders()
     } else {
@@ -284,26 +188,6 @@ pub(crate) fn collect_startup_banner(
         ffmpeg: ffmpeg_runtime_info(),
         encoders,
         audio_device: "uninitialized".to_owned(),
-    }
-}
-
-fn collect_gpu_details(render_device: &RenderDevice) -> GpuDiagnosticDetails {
-    let limits = render_device.device.limits();
-    let features = render_device.device.features();
-    GpuDiagnosticDetails {
-        name: render_device.info.name.clone(),
-        vendor: render_device.info.vendor,
-        device: render_device.info.device,
-        device_type: format!("{:?}", render_device.info.device_type),
-        backend: format!("{:?}", render_device.info.backend),
-        driver: render_device.info.driver.clone(),
-        driver_info: render_device.info.driver_info.clone(),
-        max_texture_dimension_2d: limits.max_texture_dimension_2d,
-        max_buffer_size: limits.max_buffer_size,
-        max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
-        texture_format_16bit_norm: features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
-        nv12_storage_supported: render_device.nv12_storage_supported,
-        p010_storage_supported: render_device.p010_storage_supported,
     }
 }
 
@@ -444,6 +328,7 @@ pub(crate) fn sanitize_export_config(config: &ExportConfig) -> ExportConfig {
         .filter(|ext| !ext.is_empty() && ext.len() <= 16)
         .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
         .unwrap_or_default();
+    sanitized.encoder_options.clear();
     sanitized.output_path = format!("redacted://export{ext}");
     sanitized
 }
@@ -482,6 +367,118 @@ pub(crate) fn sanitize_text(
         }
     }
     text
+}
+
+fn scrub_paths(line: &str, output: &mut String) {
+    let mut copied = 0;
+    for (i, ch) in line.char_indices() {
+        if i < copied {
+            continue;
+        }
+        let prefix = &line[..i];
+        let tail = &line[i..];
+        let prev = prefix.chars().next_back();
+        if !prev.is_none_or(|c| c.is_whitespace() || "=:\"'([".contains(c)) {
+            continue;
+        }
+        let quoted = prev.filter(|c| matches!(c, '\'' | '"'));
+        let field = prefix
+            .strip_suffix("\\\"")
+            .unwrap_or_else(|| prefix.trim_end_matches(['"', '\'']))
+            .ends_with("path=");
+        let bytes = tail.as_bytes();
+        let drive = ch.is_ascii_alphabetic()
+            && bytes.get(1) == Some(&b':')
+            && matches!(bytes.get(2), Some(b'/' | b'\\'));
+        let absolute = drive
+            || tail.starts_with("\\\\")
+            || tail.starts_with("<HOME>/")
+            || tail.starts_with("<HOME>\\")
+            || (ch == '/' && bytes.get(1).is_some_and(|b| !b.is_ascii_whitespace()));
+        if !absolute
+            && !tail.starts_with("file:")
+            && (!field || quoted.is_none() && matches!(ch, '\'' | '"' | '\\'))
+        {
+            continue;
+        }
+        let end = if let Some(quote) = quoted {
+            if prefix.ends_with("\\\"") {
+                tail.find("\\\"").unwrap_or(tail.len())
+            } else {
+                tail.match_indices(quote)
+                    .find_map(|(end, _)| {
+                        let escapes = tail.as_bytes()[..end]
+                            .iter()
+                            .rev()
+                            .take_while(|&&b| b == b'\\')
+                            .count();
+                        escapes.is_multiple_of(2).then_some(end)
+                    })
+                    .unwrap_or(tail.len())
+            }
+        } else {
+            // Unquoted paths may contain spaces. A new logfmt key ends the value.
+            tail.char_indices()
+                .find_map(|(idx, c)| {
+                    if c == ':' && tail[idx + 1..].starts_with(' ') {
+                        return Some(idx);
+                    }
+                    if c == '"' {
+                        let escapes = tail.as_bytes()[..idx]
+                            .iter()
+                            .rev()
+                            .take_while(|&&b| b == b'\\')
+                            .count();
+                        if escapes.is_multiple_of(2) {
+                            return Some(idx);
+                        }
+                    }
+                    if !field && matches!((prev, c), (Some('('), ')') | (Some('['), ']')) {
+                        return Some(idx);
+                    }
+                    if !c.is_whitespace() {
+                        return None;
+                    }
+                    let next = &bytes[idx + c.len_utf8()..];
+                    let key = next
+                        .iter()
+                        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                        .count();
+                    (key > 0 && next.get(key) == Some(&b'=')).then_some(idx)
+                })
+                .unwrap_or(tail.len())
+        };
+        if end == 0 {
+            continue;
+        }
+        output.push_str(&line[copied..i]);
+        output.push_str("<PATH>");
+        copied = i + end;
+    }
+    output.push_str(&line[copied..]);
+}
+
+fn scrub_log(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    for line in input.lines() {
+        let lower = line.to_ascii_lowercase();
+        if [
+            "bearer ",
+            "bearer\t",
+            "authorization:",
+            "token=",
+            "password=",
+        ]
+        .iter()
+        .any(|key| lower.contains(key))
+        {
+            output.push_str("<REDACTED>\n");
+            continue;
+        }
+        scrub_paths(line, &mut output);
+        output.push('\n');
+    }
+    output
 }
 
 fn match_case_insensitive_end(slice: &str, needle: &str) -> Option<usize> {
@@ -600,7 +597,21 @@ fn build_diagnostic_bundle_with_env(
     home_dir: Option<&Path>,
     username: Option<&str>,
 ) -> Result<DiagnosticBundleReport> {
-    let banner = collect_startup_banner(options.run_encoder_probe, None);
+    let banner = match options.source {
+        BundleSource::Editor(Some(gpu)) if !gpu.is_lost() => banner_with_gpu(
+            GpuDiagnosticStatus::Available(Box::new(gpu.diagnostics())),
+            false,
+        ),
+        BundleSource::Editor(_) => banner_with_gpu(
+            GpuDiagnosticStatus::Unavailable {
+                reason: "Editor GPU unavailable or lost".to_owned(),
+            },
+            false,
+        ),
+        BundleSource::Doctor { run_encoder_probe } => {
+            collect_startup_banner(run_encoder_probe, None)
+        }
+    };
     let scrub = |raw: &str| sanitize_text(raw, home_dir, username);
 
     let parent = output_zip
@@ -641,11 +652,56 @@ fn build_diagnostic_bundle_with_env(
         let summary = format_doctor_summary(&banner);
         write_zip_text(&mut zip, "doctor_summary.txt", &scrub(&summary), opts)?;
 
-        let recent_logs = recent_files(&paths.logs_dir, "kerframe-", ".log", BUNDLE_RECENT_LOGS)?;
+        if let Some(cache) = paths
+            .codec_cache
+            .as_deref()
+            .and_then(kerframe_media::probe::codecs::diagnostic_cache_json)
+        {
+            write_zip_text(&mut zip, "encoder_cache.json", &scrub(&cache), opts)?;
+        }
+        if let Some(mut settings) = paths
+            .settings
+            .as_deref()
+            .and_then(|path| kerframe_core::AppSettings::load_from(path).ok())
+        {
+            settings.recent_projects.clear();
+            settings.hardware.l3_cache_dir = None;
+            settings.hardware.proxy_dir = None;
+            settings.export_defaults.output_dir = None;
+            write_zip_text(
+                &mut zip,
+                "settings.sanitized.json",
+                &scrub(&serde_json::to_string_pretty(&settings)?),
+                opts,
+            )?;
+        }
+        if let Some(mut layout) = paths
+            .layout
+            .as_deref()
+            .and_then(|path| kerframe_ui::UiLayout::load_from(path).ok())
+        {
+            layout.explorer_favorites.clear();
+            write_zip_text(
+                &mut zip,
+                "ui_layout.json",
+                &scrub(&serde_json::to_string_pretty(&layout)?),
+                opts,
+            )?;
+        }
+        let mut recent_logs = list_matching_files(&paths.logs_dir, "kerframe-", ".log")?;
+        if let Some(current) = options.current_log {
+            recent_logs.retain(|path| path.as_path() <= current);
+        }
+        recent_logs.drain(..recent_logs.len().saturating_sub(BUNDLE_RECENT_LOGS));
         for log_path in recent_logs {
             if let Some(name) = log_path.file_name().and_then(|s| s.to_str()) {
                 let content = fs::read_to_string(&log_path).unwrap_or_default();
-                write_zip_text(&mut zip, &format!("logs/{name}"), &scrub(&content), opts)?;
+                write_zip_text(
+                    &mut zip,
+                    &format!("logs/{name}"),
+                    &scrub_log(&scrub(&content)),
+                    opts,
+                )?;
                 report.logs_included.push(name.to_owned());
             }
         }
@@ -790,7 +846,7 @@ fn list_matching_files(dir: &Path, prefix: &str, suffix: &str) -> Result<Vec<Pat
     {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type()?.is_file() {
             continue;
         }
         if let Some(name) = path.file_name().and_then(|s| s.to_str())
@@ -895,273 +951,4 @@ fn query_windows_total_ram_bytes() -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, online_asset};
-    use std::io::Read;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use zip::ZipArchive;
-
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("kerframe_cli_{prefix}_{}_{id}", std::process::id()));
-            fs::create_dir_all(&path).expect("create temp test dir");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn rotate_logs_retains_most_recent_files() {
-        let dir = TempDir::new("rotate");
-        let logs = dir.path().join("logs");
-        fs::create_dir_all(&logs).unwrap();
-        for index in 0..14_u32 {
-            fs::write(logs.join(format!("kerframe-{index:04}-1.log")), "entry").unwrap();
-        }
-        fs::write(logs.join("unrelated.txt"), "keep").unwrap();
-
-        let removed = rotate_logs(&logs, MAX_RETAINED_LOGS).unwrap();
-        assert_eq!(removed, 4);
-        let remaining = list_matching_files(&logs, "kerframe-", ".log").unwrap();
-        assert_eq!(remaining.len(), 10);
-        assert!(remaining[0].ends_with("kerframe-0004-1.log"));
-        assert!(logs.join("unrelated.txt").exists());
-    }
-
-    #[test]
-    fn crash_report_writes_lock_free_recovery_snapshot_and_trace() {
-        let dir = TempDir::new("crash");
-        let paths = DiagnosticPaths::from_base_dir(dir.path());
-        let project = Project::new(CanvasSettings::default());
-        let snapshot = Arc::new(ArcSwapOption::from(Some(Arc::new(ProjectSnapshot::new(
-            7, project,
-        )))));
-
-        let (crash_path, recovery_path) = write_crash_report(
-            &paths,
-            &snapshot,
-            "simulated panic",
-            Some("src/main.rs:10:5"),
-            "frame 0: test_fn",
-        )
-        .unwrap();
-        assert!(crash_path.exists());
-        let crash_text = fs::read_to_string(&crash_path).unwrap();
-        assert!(crash_text.contains("simulated panic"));
-        assert!(crash_text.contains("frame 0: test_fn"));
-
-        let recovery_path = recovery_path.expect("recovery snapshot must be written");
-        let loaded = kerframe_core::load_project_file(&recovery_path).unwrap();
-        assert_eq!(loaded.canvas, CanvasSettings::default());
-    }
-
-    #[test]
-    fn diagnostic_bundle_sanitizes_user_paths_and_omits_media() {
-        let dir = TempDir::new("bundle");
-        let paths = DiagnosticPaths::from_base_dir(dir.path());
-        fs::create_dir_all(&paths.logs_dir).unwrap();
-        fs::create_dir_all(&paths.crash_dir).unwrap();
-        for i in 0..3_u32 {
-            fs::write(
-                paths.logs_dir.join(format!("kerframe-{i:04}-1.log")),
-                format!("log {i} from /Users/alice_secret/Movies/clip.mp4"),
-            )
-            .unwrap();
-        }
-        fs::write(
-            paths.crash_dir.join("crash-0001-1.txt"),
-            "panic at /Users/alice_secret/Desktop/file",
-        )
-        .unwrap();
-
-        let mut project = Project::new(CanvasSettings::default());
-        project.metadata.name = "Secret Client Shoot".to_owned();
-        project.metadata.author = Some("alice_secret".to_owned());
-        let mut asset = online_asset(Asset::new(
-            AssetId::from("v1"),
-            AssetKind::Video,
-            "footage/alice_secret_raw.mp4",
-            "/Users/alice_secret/Movies/alice_secret_raw.mp4",
-            AssetMetadata {
-                width: 1920,
-                height: 1080,
-                duration_us: 1_000_000,
-                ..AssetMetadata::default()
-            },
-        ));
-        asset.relative_path = "/Users/alice_secret/Movies/alice_secret_raw.mp4".to_owned();
-        project.assets.insert(asset.id.clone(), Arc::new(asset));
-        assert!(project.validate().is_ok());
-
-        let sanitized = sanitize_project_for_bundle(&project);
-        assert!(sanitized.validate().is_ok());
-        assert_eq!(sanitized.metadata.name, "<redacted>");
-        assert_eq!(sanitized.metadata.author, None);
-        let safe_asset = sanitized.assets.get(&AssetId::from("v1")).unwrap();
-        assert_eq!(safe_asset.relative_path, "redacted://v1.mp4");
-        assert!(safe_asset.fallback_absolute_path.is_empty());
-
-        let export_config = ExportConfig {
-            output_path: "/Users/alice_secret/Desktop/final_export.mp4".to_owned(),
-            ..ExportConfig::default()
-        };
-        let bundle_zip = dir.path().join("doctor-bundle.zip");
-        let report = build_diagnostic_bundle_with_env(
-            &bundle_zip,
-            &paths,
-            &DoctorBundleOptions {
-                project: Some(&project),
-                export_config: Some(&export_config),
-                run_encoder_probe: false,
-            },
-            Some(Path::new("/Users/alice_secret")),
-            Some("alice_secret"),
-        )
-        .unwrap();
-
-        assert!(bundle_zip.exists());
-        assert_eq!(report.logs_included.len(), 2);
-        assert_eq!(
-            report.logs_included,
-            vec!["kerframe-0001-1.log", "kerframe-0002-1.log"]
-        );
-        assert_eq!(
-            report.crash_dump_included.as_deref(),
-            Some("crash-0001-1.txt")
-        );
-
-        let reader = File::open(&bundle_zip).unwrap();
-        let mut archive = ZipArchive::new(reader).unwrap();
-
-        let mut banner_json = String::new();
-        archive
-            .by_name("banner.json")
-            .unwrap()
-            .read_to_string(&mut banner_json)
-            .unwrap();
-        let banner_val: serde_json::Value = serde_json::from_str(&banner_json).unwrap();
-        assert_eq!(
-            banner_val["kerframe_version"].as_str(),
-            Some(env!("CARGO_PKG_VERSION"))
-        );
-
-        let mut summary_txt = String::new();
-        archive
-            .by_name("doctor_summary.txt")
-            .unwrap()
-            .read_to_string(&mut summary_txt)
-            .unwrap();
-        assert!(summary_txt.contains("Kerframe "));
-        assert!(summary_txt.contains("FFmpeg ("));
-
-        for log_name in &report.logs_included {
-            let mut log_content = String::new();
-            archive
-                .by_name(&format!("logs/{log_name}"))
-                .unwrap()
-                .read_to_string(&mut log_content)
-                .unwrap();
-            assert!(
-                !log_content.to_ascii_lowercase().contains("alice_secret"),
-                "username leaked in logs/{log_name}: {log_content}"
-            );
-            assert!(log_content.contains("<HOME>/Movies/clip.mp4"));
-        }
-
-        let mut crash_content = String::new();
-        archive
-            .by_name("crash/crash-0001-1.txt")
-            .unwrap()
-            .read_to_string(&mut crash_content)
-            .unwrap();
-        assert!(!crash_content.to_ascii_lowercase().contains("alice_secret"));
-        assert!(crash_content.contains("<HOME>/Desktop/file"));
-
-        let mut proj_json = String::new();
-        archive
-            .by_name("project.sanitized.kerframe.json")
-            .unwrap()
-            .read_to_string(&mut proj_json)
-            .unwrap();
-        assert!(!proj_json.contains("alice_secret"));
-        assert!(proj_json.contains("redacted://v1.mp4"));
-        assert!(!proj_json.contains(".mp4\"") || proj_json.contains("redacted://v1.mp4"));
-
-        let mut cfg_json = String::new();
-        archive
-            .by_name("export_config.json")
-            .unwrap()
-            .read_to_string(&mut cfg_json)
-            .unwrap();
-        assert!(!cfg_json.contains("alice_secret"));
-        assert!(cfg_json.contains("redacted://export.mp4"));
-
-        assert_eq!(
-            sanitize_text(
-                "err in /HOME/DevUser/proj",
-                Some(Path::new("/home/devuser")),
-                Some("devuser")
-            ),
-            "err in <HOME>/proj"
-        );
-    }
-
-    #[test]
-    fn sanitize_text_preserves_json_keys_with_short_usernames_and_redacts_paths_case_insensitively()
-    {
-        let input = r#"{"id": "v1", "dev": "/dev/dri/renderD128", "path": "C:\\Users\\Id\\Desktop\\clip.mp4", "alt": "/Volumes/alice_work/clip.mp4", "other": "/Users/ALICE/Movies"}"#;
-        let out_short = sanitize_text(input, Some(Path::new(r"C:\users\id")), Some("id"));
-        let parsed: serde_json::Value = serde_json::from_str(&out_short).expect("valid JSON");
-        assert_eq!(parsed["id"], "v1");
-        assert_eq!(parsed["dev"], "/dev/dri/renderD128");
-        assert_eq!(parsed["path"], r"<HOME>\Desktop\clip.mp4");
-
-        let plain_win = sanitize_text(
-            r"panic in C:\Users\Id\AppData",
-            Some(Path::new(r"C:\users\id")),
-            Some("id"),
-        );
-        assert_eq!(plain_win, r"panic in <HOME>\AppData");
-
-        let out_alice = sanitize_text(input, Some(Path::new("/Users/alice")), Some("alice"));
-        assert!(out_alice.contains("<HOME>/Movies"));
-        let out_alice_root = sanitize_text(
-            r#"{"id": "v1", "path": "/Volumes/Alice/file.mov"}"#,
-            Some(Path::new("/Users/alice")),
-            Some("alice"),
-        );
-        let parsed_alice: serde_json::Value = serde_json::from_str(&out_alice_root).unwrap();
-        assert_eq!(parsed_alice["id"], "v1");
-        assert_eq!(parsed_alice["path"], "/Volumes/<USER>/file.mov");
-
-        assert_eq!(file_log_filter_spec(Some("info")), "debug");
-        assert_eq!(file_log_filter_spec(Some("trace")), "trace");
-        assert_eq!(
-            file_log_filter_spec(Some("kerframe_render=trace")),
-            "debug,kerframe_render=trace"
-        );
-        assert_eq!(stderr_log_filter_spec(None), "info");
-        assert_eq!(stderr_log_filter_spec(Some("warn")), "warn");
-        assert_eq!(stderr_log_filter_spec(Some("trace")), "info");
-        assert_eq!(
-            stderr_log_filter_spec(Some("warn,kerframe=debug")),
-            "warn,kerframe=info"
-        );
-    }
-}
+mod tests;

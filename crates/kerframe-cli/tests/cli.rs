@@ -485,7 +485,7 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
     let diagnostics = String::from_utf8_lossy(&render_output.stderr);
     for field in [
         "kerframe startup banner",
-        "export completed",
+        "export_completed",
         "decode_total_ms",
         "composite_total_ms",
         "encode_total_ms",

@@ -84,9 +84,17 @@ impl SystemFontLoader {
         let spawned = std::thread::Builder::new()
             .name("kerframe-system-fonts".to_owned())
             .spawn(move || {
+                let started = std::time::Instant::now();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (scan)()));
                 if result.is_err() {
                     tracing::warn!("system font scan failed");
+                } else {
+                    tracing::info!(
+                        background = true,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        since_start_ms = crate::gpu_runtime::since_start_ms(),
+                        "system_fonts_loaded"
+                    );
                 }
                 loader.complete();
             });

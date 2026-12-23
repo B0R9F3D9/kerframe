@@ -204,6 +204,17 @@ pub fn asset_from_probe(
     project_dir: &Path,
     probe: &ProbeResult,
 ) -> Asset {
+    let meta = &probe.metadata;
+    tracing::info!(
+        codec = meta.video_codec.as_deref(),
+        width = meta.width,
+        height = meta.height,
+        fps = meta.fps.map(|fps|format!("{}/{}",fps.num,fps.den)),
+        is_vfr = meta.is_vfr,
+        pix_fmt = ?meta.pixel_format,
+        audio_streams = meta.audio_streams.len(),
+        "asset_imported"
+    );
     let abs_path = canonical_or_absolute(path);
     let abs_dir = canonical_or_absolute(project_dir);
     let relative = match abs_path.strip_prefix(&abs_dir) {

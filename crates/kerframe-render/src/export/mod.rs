@@ -16,6 +16,7 @@
 //! ```
 
 mod args;
+mod diagnostics;
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -398,8 +399,26 @@ fn export_with_source(
         ..ExportStatus::default()
     };
     let result = {
+        let mut pulse = Instant::now();
         let mut tracked = |mut status: ExportStatus| {
             status.job_id = options.job_id.clone();
+            if last_status.stage != status.stage {
+                tracing::info!(
+                    stage = ?status.stage,
+                    frames = status.frames_rendered,
+                    total = status.total_frames,
+                    "export_stage"
+                );
+            } else if pulse.elapsed() >= Duration::from_secs(5) {
+                tracing::debug!(
+                    stage = ?status.stage,
+                    frames = status.frames_rendered,
+                    total = status.total_frames,
+                    fps = %format_args!("{:.1}",status.current_fps),
+                    "export_progress"
+                );
+                pulse = Instant::now();
+            }
             last_status = status.clone();
             on_status(status);
         };
@@ -448,7 +467,10 @@ fn export_with_source(
                 ExportStage::Failed
             };
             if !cancelled {
+                tracing::error!(%error,"export_failed");
                 status.error = Some(error.to_string());
+            } else {
+                tracing::info!("export_cancelled");
             }
             if status.output_path.is_none() && !config.output_path.is_empty() {
                 status.output_path = Some(config.output_path.clone());
@@ -476,6 +498,7 @@ fn run_export(
     }
     let plan = plan_export(project, config)?;
     let total_frames = plan.total_frames;
+    tracing::info!(encoder=%plan.encoder,width=plan.width,height=plan.height,total_frames,audio=config.include_audio,"export_started");
     let output_path = plan.output_path.clone();
     let started = Instant::now();
     let audio = audio
@@ -602,25 +625,30 @@ fn run_export(
     timings.encode_total = encoded.encode_total;
     timings.finalize_total = encoded.finalize_total;
     timings.audio_total = encoded.audio_total;
-    if options.collect_frame_samples && encode_samples.len() == frame_samples.len() {
+    let elapsed = started.elapsed();
+
+    diagnostics::completed(
+        &plan,
+        &timings,
+        elapsed,
+        &frame_samples,
+        &encode_samples,
+        source_stats.as_ref(),
+    );
+    if options.collect_frame_samples {
+        if frame_samples.len() != encode_samples.len() {
+            tracing::warn!(
+                rendered = frame_samples.len(),
+                encoded = encode_samples.len(),
+                "export_sample_count_mismatch"
+            );
+        }
         for (sample, encode) in frame_samples.iter_mut().zip(encode_samples) {
             sample.encode = encode;
         }
+    } else {
+        frame_samples = Vec::new();
     }
-    let elapsed = started.elapsed();
-
-    tracing::info!(
-        output = %output_path, encoder = %plan.encoder, width = plan.width, height = plan.height,
-        frames = timings.frames, elapsed_ms = elapsed.as_secs_f64() * 1000.0,
-        decode_total_ms = timings.decode_total.as_secs_f64() * 1000.0,
-        decode_avg_ms = timings.decode_average().as_secs_f64() * 1000.0,
-        composite_total_ms = timings.composite_total.as_secs_f64() * 1000.0,
-        composite_avg_ms = timings.composite_average().as_secs_f64() * 1000.0,
-        encode_total_ms = timings.encode_total.as_secs_f64() * 1000.0,
-        encode_avg_ms = timings.encode_average().as_secs_f64() * 1000.0,
-        audio_total_ms = timings.audio_total.as_secs_f64() * 1000.0,
-        bottleneck = ?timings.bottleneck(), "native export completed"
-    );
 
     Ok(ExportReport {
         paths: crate::FramePaths::default(),
@@ -655,6 +683,7 @@ fn render_frames(
 ) -> Result<(Option<SourceStats>, Vec<Duration>, Vec<ExportFrameSample>), RenderError> {
     let total_frames = plan.total_frames;
     let mut frame_intervals = Vec::with_capacity(usize::try_from(total_frames).unwrap_or(0));
+    let sample_stride = diagnostics::stride(total_frames, options.collect_frame_samples);
     let mut frame_samples = if options.collect_frame_samples {
         Vec::with_capacity(usize::try_from(total_frames).unwrap_or(0))
     } else {
@@ -738,7 +767,7 @@ fn render_frames(
             .saturating_add(u64::from(stage.readback_copies));
         timings.upload_bytes = timings.upload_bytes.saturating_add(stage.upload_bytes);
         timings.readback_bytes = timings.readback_bytes.saturating_add(stage.readback_bytes);
-        if options.collect_frame_samples {
+        if timings.frames.is_multiple_of(sample_stride) {
             frame_samples.push(ExportFrameSample {
                 decode: stage.decode,
                 composite: stage.composite,
@@ -1075,6 +1104,10 @@ fn encode_loop(
     state: &EncodeProgress,
 ) -> Result<EncodeOutput, RenderError> {
     let mut timings = ExportTimings::default();
+    let sample_stride = diagnostics::stride(
+        video.as_ref().map_or(0, |v| v.expected_frames),
+        options.collect_frame_samples,
+    );
     let mut encode_samples = if options.collect_frame_samples {
         Vec::with_capacity(
             video
@@ -1098,7 +1131,7 @@ fn encode_loop(
         let encode_elapsed = begin.elapsed();
         timings.encode_total += encode_elapsed;
         add_progress_ns(&state.encode_ns, encode_elapsed);
-        if options.collect_frame_samples {
+        if timings.frames.is_multiple_of(sample_stride) {
             encode_samples.push(encode_elapsed);
         }
         timings.frames += 1;
@@ -1178,6 +1211,7 @@ fn encode_loop(
     if cancel_encode(options, &state.stop) {
         return Err(RenderError::ExportCancelled);
     }
+    tracing::debug!("mux_finalize");
     let finalize_started = Instant::now();
     encoder.finish()?;
     timings.finalize_total = timings

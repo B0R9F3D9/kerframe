@@ -272,17 +272,13 @@ impl UiLayout {
         Self::load_or_default_from(&path)
     }
 
-    /// Loads a layout from an explicit path, logging a warning and returning defaults on any
-    /// missing or invalid file.
+    /// Missing layouts use defaults. Invalid layouts also emit a warning.
     #[must_use]
     pub fn load_or_default_from(path: &Path) -> Self {
         match Self::load_from(path) {
             Ok(layout) => layout,
             Err(UiLayoutError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                tracing::warn!(
-                    path = %path.display(),
-                    "ui layout file missing; using default layout"
-                );
+                tracing::debug!("ui layout file missing; using default layout");
                 Self::default()
             }
             Err(error) => {

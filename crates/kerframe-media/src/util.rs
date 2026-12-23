@@ -344,6 +344,7 @@ where
         Ok(reply) if reply.status.success() => parse_isolated_json(&reply.stdout),
         Ok(reply) => {
             let failure = child_failure(reply.status);
+            tracing::error!(status=%reply.status,"codec_worker_failed");
             let stderr = summarize_stderr(&String::from_utf8_lossy(&reply.stderr), "");
             if stderr.is_empty() {
                 Err(failure)

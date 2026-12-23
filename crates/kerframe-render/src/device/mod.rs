@@ -1,5 +1,7 @@
 //! Render device creation, shared GPU context and preview present scheduling.
 
+mod diagnostics;
+pub use diagnostics::GpuDiagnosticDetails;
 pub mod gpu_context;
 mod init;
 pub mod present;

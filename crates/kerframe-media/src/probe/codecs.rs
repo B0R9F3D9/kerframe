@@ -322,6 +322,7 @@ pub fn spawn_codec_probe_with_refresh(
     let worker = thread::Builder::new()
         .name("kerframe-codec-probes".to_owned())
         .spawn(move || {
+            let started = Instant::now();
             let Some(_probe_slot) = lock_probe_slot(thread_cancel.as_ref()) else {
                 return;
             };
@@ -369,6 +370,13 @@ pub fn spawn_codec_probe_with_refresh(
                 decoders = ?report.decoders,
                 "native codec probe complete"
             );
+            tracing::info!(
+                cache_hit = report.from_cache,
+                encoders = report.encoders.len(),
+                decoders = report.decoders.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "codecs_ready"
+            );
             let _ = send.send(report);
         })?;
     Ok(CodecProbeTask {
@@ -409,6 +417,21 @@ fn cached_or_probe_cancellable(
 }
 
 fn read_cache(path: &Path, identity: &CodecProbeIdentity) -> Option<CodecProbeReport> {
+    let entry = read_entry(path)?;
+    if entry.identity != *identity {
+        return None;
+    }
+    let mut report = entry.report;
+    report.from_cache = true;
+    Some(report)
+}
+
+/// Only include known, validated codec fields in diagnostic archives.
+pub fn diagnostic_cache_json(path: &Path) -> Option<String> {
+    serde_json::to_string_pretty(&read_entry(path)?).ok()
+}
+
+fn read_entry(path: &Path) -> Option<CacheEntry> {
     let info = path.metadata().ok()?;
     if !info.is_file() || info.len() > CACHE_LIMIT_BYTES {
         return None;
@@ -417,15 +440,10 @@ fn read_cache(path: &Path, identity: &CodecProbeIdentity) -> Option<CodecProbeRe
     let entry: CacheEntry =
         serde_json::from_reader(BufReader::new(std::io::Read::take(file, CACHE_LIMIT_BYTES)))
             .ok()?;
-    if entry.schema != CACHE_SCHEMA
-        || entry.identity != *identity
-        || !report_matches_catalog(&entry.report)
-    {
+    if entry.schema != CACHE_SCHEMA || !report_matches_catalog(&entry.report) {
         return None;
     }
-    let mut report = entry.report;
-    report.from_cache = true;
-    Some(report)
+    Some(entry)
 }
 
 fn report_matches_catalog(report: &CodecProbeReport) -> bool {

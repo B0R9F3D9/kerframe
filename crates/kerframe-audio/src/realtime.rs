@@ -1,5 +1,6 @@
 //! Wait-free handoff from the audio worker to a device callback.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kerframe_core::TimeUs;
@@ -42,6 +43,7 @@ struct Anchor {
 enum Control {
     Anchor(Anchor),
     StartArmed { generation: u64, token: u64 },
+    EndOfStream,
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +54,7 @@ struct Frame {
 
 /// Producer used by the mixing thread; payload remains stereo until device output.
 pub struct AudioDeviceWriter {
+    underruns: Arc<AtomicU64>,
     controls: Producer<Control>,
     samples: Producer<Frame>,
     generation: u64,
@@ -61,6 +64,7 @@ pub struct AudioDeviceWriter {
 
 /// Callback-owned endpoints; work per invocation is bounded.
 pub struct AudioDeviceReader {
+    underruns: Arc<AtomicU64>,
     controls: Consumer<Control>,
     samples: Consumer<Frame>,
     writer_id: u64,
@@ -79,6 +83,7 @@ pub struct AudioDeviceReader {
     fade_in_remaining: u32,
     fade_in_total: u32,
     last_output: [f32; 2],
+    end_of_stream: bool,
 }
 
 /// Allocates the bounded SPSC queues before device playback starts.
@@ -90,9 +95,11 @@ pub fn device_audio_ring(
     }
     let (control_tx, control_rx) = RingBuffer::new(CONTROL_SLOTS);
     let (sample_tx, sample_rx) = RingBuffer::new(capacity_frames);
+    let underruns = Arc::new(AtomicU64::new(0));
     let writer_id = NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
     Ok((
         AudioDeviceWriter {
+            underruns: Arc::clone(&underruns),
             controls: control_tx,
             samples: sample_tx,
             generation: 0,
@@ -100,6 +107,7 @@ pub fn device_audio_ring(
             armed_token: None,
         },
         AudioDeviceReader {
+            underruns,
             controls: control_rx,
             samples: sample_rx,
             writer_id,
@@ -126,11 +134,17 @@ pub fn device_audio_ring(
             fade_in_remaining: 0,
             fade_in_total: 0,
             last_output: [0.0; 2],
+            end_of_stream: false,
         },
     ))
 }
 
 impl AudioDeviceWriter {
+    /// Drains the callback counter once per reporting interval.
+    pub fn take_underruns(&self) -> u64 {
+        self.underruns.swap(0, Ordering::Relaxed)
+    }
+
     /// Queue the transport boundary before the first sample of its generation.
     /// The caller retries or coalesces the command if the queue is full.
     pub fn try_set_anchor(&mut self, time_us: TimeUs, speed: ShuttleRate) -> bool {
@@ -180,6 +194,12 @@ impl AudioDeviceWriter {
         }
         self.armed_token = None;
         true
+    }
+
+    /// Marks the current generation as fully supplied; later callbacks drain queued frames
+    /// as authored silence instead of counting an underrun. The next anchor clears the mark.
+    pub(crate) fn try_end_of_stream(&mut self) -> bool {
+        self.controls.push(Control::EndOfStream).is_ok()
     }
 
     fn push_anchor(
@@ -274,6 +294,7 @@ impl AudioDeviceReader {
             };
             match control {
                 Control::Anchor(anchor) => {
+                    self.end_of_stream = false;
                     let new_is_gated = anchor.armed || anchor.speed == ShuttleRate::PAUSED;
                     if previous_was_active && new_is_gated {
                         let frames = fade_frames(timing.device_rate);
@@ -295,6 +316,7 @@ impl AudioDeviceReader {
                     self.last_published = None;
                     previous_was_active = false;
                 }
+                Control::EndOfStream => self.end_of_stream = true,
                 Control::StartArmed { generation, token } => {
                     if self.armed
                         && self.anchor.generation == generation
@@ -361,6 +383,9 @@ impl AudioDeviceReader {
                 let mut completed = true;
                 for samples in output.chunks_exact_mut(channels) {
                     let Some(frame) = self.next_frame() else {
+                        if !self.end_of_stream {
+                            self.underruns.fetch_add(1, Ordering::Relaxed);
+                        }
                         completed = false;
                         break;
                     };
@@ -508,6 +533,8 @@ mod tests {
         assert_eq!(first.callback_period_ns, 2_000_000);
         assert_eq!(first.playhead_us(1_100_000_000), 1_002_000);
         reader.render(&mut out, 2, timing, &clock, |x| x);
+        assert_eq!(writer.take_underruns(), 2);
+        assert_eq!(writer.take_underruns(), 0);
         let stalled = clock.try_snapshot().ok_or("stalled snapshot")?;
         assert_eq!(stalled.played_samples, 2);
         assert_eq!(stalled.callback_period_ns, 0);
@@ -879,6 +906,60 @@ mod tests {
         assert!(writer.try_arm_tagged(9_000_000, ShuttleRate::NORMAL, 7, 5, 12));
         assert!(!writer.try_start_armed(11));
         assert!(writer.try_start_armed(12));
+        Ok(())
+    }
+
+    #[test]
+    fn end_of_stream_drains_queued_tail_without_counting_underruns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut writer, mut reader) = device_audio_ring(8)?;
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        let timing = DeviceTiming {
+            device_rate: 1000,
+            callback_monotonic_ns: 1_000_000_000,
+            output_latency_samples: 0,
+        };
+        assert!(writer.try_set_anchor(1_000_000, ShuttleRate::NORMAL));
+        assert_eq!(writer.push_planar(&[0.5, 0.5], &[0.25, 0.25]), 2);
+        assert!(writer.try_end_of_stream());
+        let mut out = [9.0_f32; 8];
+        reader.render(&mut out, 2, timing, &clock, |x| x);
+        assert_eq!(out[..4], [0.5, 0.25, 0.5, 0.25]);
+        assert_eq!(out[4..], [0.0; 4]);
+        assert_eq!(writer.take_underruns(), 0);
+
+        assert!(writer.try_set_anchor(2_000_000, ShuttleRate::NORMAL));
+        reader.render(&mut out, 2, timing, &clock, |x| x);
+        assert_eq!(out, [0.0; 8]);
+        assert_eq!(writer.take_underruns(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn pause_anchor_followed_by_end_marker_drains_without_underruns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut writer, mut reader) = device_audio_ring(16)?;
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        let timing = DeviceTiming {
+            device_rate: 1000,
+            callback_monotonic_ns: 1_000_000_000,
+            output_latency_samples: 0,
+        };
+        assert!(writer.try_set_anchor(1_000_000, ShuttleRate::NORMAL));
+        assert_eq!(writer.push_planar(&[0.5; 4], &[0.25; 4]), 4);
+        let mut out = [9.0_f32; 8];
+        reader.render(&mut out, 2, timing, &clock, |x| x);
+        assert_eq!(writer.take_underruns(), 0);
+
+        assert!(writer.try_set_anchor(1_000_000, ShuttleRate::PAUSED));
+        assert!(writer.try_end_of_stream());
+        reader.render(&mut out, 2, timing, &clock, |x| x);
+        reader.render(&mut out, 2, timing, &clock, |x| x);
+        assert_eq!(writer.take_underruns(), 0);
+
+        assert!(writer.try_set_anchor(1_000_000, ShuttleRate::NORMAL));
+        reader.render(&mut out, 2, timing, &clock, |x| x);
+        assert_eq!(writer.take_underruns(), 1);
         Ok(())
     }
 }

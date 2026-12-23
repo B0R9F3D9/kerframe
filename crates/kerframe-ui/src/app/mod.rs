@@ -16,10 +16,18 @@ mod widgets;
 #[doc(hidden)]
 pub mod bench_support;
 
+pub struct EditorDiagnostics {
+    pub current_log: PathBuf,
+    pub export: Box<DiagnosticExporter>,
+}
+type DiagnosticExporter =
+    dyn Fn(&std::path::Path, &Project, Option<&GpuContext>) -> Result<(), String> + Send + Sync;
+
 pub use model::Action;
 pub use model::view_mode::ViewMode;
 pub use runtime::subscriptions::{
-    run, run_editor, run_editor_with_init, run_editor_with_init_and_handler,
+    run, run_editor, run_editor_with_diagnostics, run_editor_with_init,
+    run_editor_with_init_and_handler,
 };
 pub use top_menu::TopMenu;
 
@@ -299,6 +307,9 @@ pub enum Message {
     OpenRecent(PathBuf),
     RequestSave,
     RequestSaveAs,
+    OpenLogs,
+    ExportDiagnostics,
+    DiagnosticsFinished(Result<Option<PathBuf>, String>),
     OpenProjectSettings,
     ProjectSettingsInput(ProjectSettingsField, String),
     Fps(&'static str),
@@ -554,7 +565,8 @@ pub struct App {
     preview_slot: PreviewInitSlot,
     playback_slot: PlaybackInitSlot,
     preview_init_started: bool,
-    startup_started: Option<Instant>,
+
+    diagnostics: Option<Arc<EditorDiagnostics>>,
     gpu_slot: Arc<GpuContextSlot>,
     device_lost_monitor: Arc<DeviceLostMonitor>,
     device_lost_handler: Option<DeviceLostHandler>,
@@ -707,6 +719,7 @@ fn project_is_empty(project: &Project) -> bool {
 }
 
 fn build_preview_renderer(
+    reason: &'static str,
     gpu: &Arc<GpuContext>,
     project_dir: Option<PathBuf>,
     transport: Arc<Transport>,
@@ -720,8 +733,10 @@ fn build_preview_renderer(
     let renderer = PreviewRenderer::spawn_gpu(gpu, project_dir, config)
         .map_err(|error| format!("Preview renderer failed: {error}"))?;
     tracing::info!(
-        elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
-        "preview initialization finished"
+        reason,
+        elapsed_us = started.elapsed().as_micros(),
+        since_start_ms = (reason == "boot").then(crate::gpu_runtime::since_start_ms),
+        "preview_ready"
     );
     Ok(Arc::new(renderer))
 }

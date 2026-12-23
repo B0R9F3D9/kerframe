@@ -163,6 +163,15 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
+    pub fn diagnostics(&self) -> super::GpuDiagnosticDetails {
+        super::diagnostics::gpu_details(
+            &self.device,
+            &self.info,
+            self.nv12_storage_supported,
+            self.p010_storage_supported,
+        )
+    }
+
     /// Creates the unified headless render device and compiles the shared compositor pipelines.
     pub fn new() -> Result<Self, RenderError> {
         let device = RenderDevice::new_headless()?;

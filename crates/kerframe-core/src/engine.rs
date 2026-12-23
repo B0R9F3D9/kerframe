@@ -430,7 +430,31 @@ impl ProjectEngine {
     /// Atomically validates and applies a transaction using the engine monotonic clock.
     pub fn apply(&mut self, transaction: Transaction) -> Result<ApplyOutcome, CoreError> {
         let elapsed = self.epoch.elapsed();
-        self.apply_at_elapsed(transaction, elapsed)
+        let source = transaction.source;
+        let cmds = transaction.commands.len();
+        let result = self.apply_at_elapsed(transaction, elapsed);
+        match &result {
+            Ok(outcome) => {
+                if let ProjectEvent::TransactionApplied {
+                    revision,
+                    label,
+                    source,
+                    ..
+                } = &outcome.event
+                {
+                    tracing::debug!(
+                        rev = revision,
+                        ?source,
+                        ?label,
+                        cmds,
+                        elapsed_us = self.epoch.elapsed().saturating_sub(elapsed).as_micros(),
+                        "transaction_applied"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(%error, ?source, cmds,"transaction_rejected"),
+        }
+        result
     }
 
     /// Deterministic clock seam for the coalescing window (`CORE_SCHEMA.md` 4.2-4.3).
@@ -530,6 +554,7 @@ impl ProjectEngine {
         unretire_active(&mut self.retired, &entry.snapshot);
         let after_snapshot = std::mem::replace(&mut self.project, entry.snapshot);
         self.revision = self.revision.saturating_add(1);
+        tracing::debug!(rev = self.revision, "project_undone");
         let event = ProjectEvent::Undone {
             revision: self.revision,
             label: entry.label.clone(),
@@ -567,6 +592,7 @@ impl ProjectEngine {
         self.merge_series = None;
         let before_snapshot = std::mem::replace(&mut self.project, entry.snapshot);
         self.revision = self.revision.saturating_add(1);
+        tracing::debug!(rev = self.revision, "project_redone");
         let event = ProjectEvent::Redone {
             revision: self.revision,
             label: entry.label.clone(),
@@ -695,6 +721,12 @@ impl ProjectEngine {
 
         self.merge_series = None;
         self.revision = self.revision.saturating_add(1);
+        tracing::debug!(
+            rev = self.revision,
+            from_index,
+            to_index = index,
+            "history_jumped"
+        );
         let event = ProjectEvent::HistoryJumped {
             revision: self.revision,
             from_index,

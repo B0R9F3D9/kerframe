@@ -187,7 +187,7 @@ kerframe/
 ### 5.7 Ошибки, диагностика, линты и тесты
 
 - **Ошибки:** `thiserror` во всех библиотечных крейтах, `anyhow` только в `kerframe-cli`; `unwrap()`/`expect()` запрещены в парсинге, декодере, медиа-путях и пользовательских JSON/темах.
-- **Логи и устойчивость:** `tracing` + `tracing-appender` с ротацией `kerframe-<timestamp>.log` (последние 10 запусков) в `directories::ProjectDirs`; в файл `DEBUG` (по `RUST_LOG` — `TRACE`), в stderr `WARN/INFO`. Startup banner (версия/commit, OS/CPU/RAM, GPU/backend/limits, версии FFmpeg, кэшированные результаты HW-проб, аудиоустройство), `kerframe doctor`/Diagnostic Bundle, panic hook с recovery-дампом из lock-free `ArcSwapOption<ProjectSnapshot>` и обработка `DeviceLost`/ошибок `cpal` обязательны (контракт — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 4). Автодетект HW-проб запускается в фоне после открытия окна и не задерживает холодный старт; режим `--internal-*` не создаёт логи и не трогает recovery-файлы.
+- **Логи и устойчивость:** настройка сессии, диагностика и восстановление описаны в [MEDIA_AND_RENDER.md, §4](MEDIA_AND_RENDER.md).
 - **Линты и гейты:** `clippy::all` как ошибки; обязательны `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - **Тесты:** `kerframe-core` — транзакции, `Undo/Redo`, кейфреймы, сериализация; `kerframe-render` — golden-frame тесты и экспортный конвейер; `kerframe-media` — VFR/PTS, probe/декодер; `kerframe-audio` — детерминированные offline PCM/DSP. Кросс-платформенная валидация `kerframe-render` (Tier 1 `texture_storage_2d`, Tier 2 GPU planar copy где доступен, Tier 3 `array<u32>` readback) выполняется в CI на DX12 (`WARP`), Vulkan (`llvmpipe`) и Metal.
 

@@ -575,6 +575,8 @@ impl App {
                     | Message::OpenProject
                     | Message::RequestSave
                     | Message::RequestSaveAs
+                    | Message::OpenLogs
+                    | Message::ExportDiagnostics
                     | Message::OpenProjectSettings
                     | Message::OpenRecent(_)
                     | Message::Action(_)
@@ -964,16 +966,33 @@ impl App {
             }
 
             Message::WindowOpened(window) => {
+                let since_start_ms = crate::gpu_runtime::since_start_ms();
+                let metrics = iced::window::size(window)
+                    .then(move |size| {
+                        iced::window::scale_factor(window).map(move |scale_factor| {
+                            tracing::info!(
+                                since_start_ms,
+                                width = size.width,
+                                height = size.height,
+                                scale_factor,
+                                "window_opened"
+                            );
+                        })
+                    })
+                    .discard();
                 self.window = Some(window);
                 self.color_space_attempts = 0;
                 if !cfg!(target_os = "macos") {
                     self.srgb_configured = true;
-                    return Task::none();
+                    return metrics;
                 }
                 self.srgb_configured = false;
                 self.color_space_attempts = 1;
-                macos::configure_window_task(window)
-                    .map(move |applied| Message::ColorSpaceChecked { window, applied })
+                Task::batch([
+                    metrics,
+                    macos::configure_window_task(window)
+                        .map(move |applied| Message::ColorSpaceChecked { window, applied }),
+                ])
             }
             Message::Frame => {
                 if !cfg!(target_os = "macos") || self.srgb_configured {
@@ -1317,6 +1336,17 @@ impl App {
             }
             Message::RequestSave => self.request_save(),
             Message::RequestSaveAs => self.request_save_as(),
+            Message::OpenLogs | Message::ExportDiagnostics => {
+                self.begin_diagnostics(matches!(message, Message::OpenLogs))
+            }
+            Message::DiagnosticsFinished(result) => {
+                match result {
+                    Ok(Some(path)) => self.notify("Diagnostic bundle saved".to_owned(), Some(path)),
+                    Ok(None) => {}
+                    Err(error) => self.record_action_error(error),
+                }
+                Task::none()
+            }
             Message::OpenProjectSettings => {
                 self.open_project_settings();
                 Task::none()

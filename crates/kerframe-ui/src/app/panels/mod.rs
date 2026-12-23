@@ -1009,12 +1009,21 @@ impl App {
                             None,
                             None,
                         )],
-                        vec![(
-                            "Export Still Frame…",
-                            Message::Action(Action::ExportStill),
-                            None,
-                            None,
-                        )],
+                        vec![
+                            (
+                                "Export Still Frame…",
+                                Message::Action(Action::ExportStill),
+                                None,
+                                None,
+                            ),
+                            ("Open Logs Folder", Message::OpenLogs, None, None),
+                            (
+                                "Export Diagnostic Bundle…",
+                                Message::ExportDiagnostics,
+                                None,
+                                None,
+                            ),
+                        ],
                     ],
                     TopMenu::Edit => vec![
                         vec![

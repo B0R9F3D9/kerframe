@@ -108,6 +108,7 @@ impl App {
     ) -> Task<Message> {
         match result {
             Ok(result) => {
+                tracing::info!("export_still_frame_completed");
                 self.action_error = None;
                 let file_name = result.path.file_name().map_or_else(
                     || result.path.display().to_string(),
@@ -116,6 +117,7 @@ impl App {
                 self.notify(format!("Still saved: {file_name}"), Some(result.path));
             }
             Err(error) => {
+                tracing::error!(%error,"export_still_frame_failed");
                 self.record_action_error(format!(
                     "Export Still Frame failed ({}): {error}",
                     path.display()

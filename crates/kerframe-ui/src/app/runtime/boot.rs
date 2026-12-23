@@ -173,7 +173,8 @@ impl App {
             preview_slot: Arc::new(Mutex::new(None)),
             playback_slot: Arc::new(Mutex::new(None)),
             preview_init_started: false,
-            startup_started: None,
+
+            diagnostics: None,
             gpu_slot,
             device_lost_monitor,
             device_lost_handler,
@@ -372,7 +373,8 @@ impl App {
             preview_slot: Arc::new(Mutex::new(None)),
             playback_slot: Arc::new(Mutex::new(None)),
             preview_init_started: false,
-            startup_started: Some(Instant::now()),
+
+            diagnostics: None,
             gpu_slot,
             device_lost_monitor,
             device_lost_handler,
@@ -425,33 +427,57 @@ impl App {
         Ok(app)
     }
 
-    /// Schedules heavy GPU preview initialization and deferred audio worker startup after the
-    /// first window frame is presented. Errors and readiness arrive as iced tasks; the latest
-    /// project snapshot and playhead are used when initialization finishes.
+    pub(crate) fn start_session(
+        mut self,
+        diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
+    ) -> (Self, Task<Message>) {
+        self.diagnostics = diagnostics;
+        self.enable_default_persistence();
+        let task = self.background_init_task();
+        (self, task)
+    }
+
     pub(crate) fn background_init_task(&mut self) -> Task<Message> {
         let mut tasks = vec![self.browse_home()];
         if self.startup_project_path.is_some() {
             if let Some(path) = self.startup_project_path.take() {
-                tasks.push(self.begin_open_path(&path));
+                tasks.push(self.begin_open_path(&path, true));
             }
         } else if !self.preview_init_started {
-            tasks.push(self.start_preview_init_task());
+            tasks.push(self.start_preview_init_task("boot"));
         }
         if let Some(factory) = self.playback_factory.take() {
             let slot = Arc::clone(&self.playback_slot);
-            let started = self.startup_started;
+            let queued = Instant::now();
             tasks.push(Task::perform(
                 async move {
-                    let result = tokio::task::spawn_blocking(factory)
-                        .await
-                        .unwrap_or_else(|error| Err(format!("Audio init task failed: {error}")));
+                    let result = tokio::task::spawn_blocking(move || {
+                        let queue_ms = queued.elapsed().as_millis();
+                        let started = Instant::now();
+                        let result = factory();
+                        let elapsed_us = started.elapsed().as_micros();
+                        let since_start_ms = crate::gpu_runtime::since_start_ms();
+                        match &result {
+                            Ok(_) => tracing::info!(
+                                queue_ms,
+                                elapsed_us,
+                                since_start_ms,
+                                background = true,
+                                "audio_ready"
+                            ),
+                            Err(error) => tracing::warn!(
+                                queue_ms, elapsed_us, since_start_ms,
+                                background = true, %error, "audio_init_failed"
+                            ),
+                        }
+                        result
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::error!(%error, "audio_init_task_failed");
+                        Err(format!("Audio init task failed: {error}"))
+                    });
                     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
-                    if let Some(started) = started {
-                        tracing::info!(
-                            elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
-                            "audio initialization finished"
-                        );
-                    }
                 },
                 |()| Message::PlaybackInitialized,
             ));

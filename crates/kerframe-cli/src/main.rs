@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kerframe_core::{
     ArcSwapOption, AudioCodec, EncoderSelection, EncoderSpeed, ExportConfig, ExportContainer,
-    ExportPixelFormat, ExportStage, ExportStatus, ProjectSnapshot, RateControl,
+    ExportPixelFormat, ExportStatus, ProjectSnapshot, RateControl,
 };
 use kerframe_media::{
     CodecProbeIdentity, CodecProbeTask, INTERNAL_WORKER_JSON_PREFIX, MediaEngine,
@@ -236,6 +236,7 @@ impl Cli {
 }
 
 fn main() -> Result<()> {
+    kerframe_ui::gpu_runtime::start_boot_timer();
     let cli = Cli::parse();
 
     // Isolated guard mode never creates log files, recovery artifacts, audio streams or UI state.
@@ -249,8 +250,22 @@ fn main() -> Result<()> {
     };
 
     let diag_paths = diagnostics::DiagnosticPaths::system();
-    let log_session = diagnostics::init_session_logging(&diag_paths)?;
-    tracing::debug!(log_path = %log_session.path.display(), "session log initialized");
+    let log_session =
+        diagnostics::init_session_logging(&diag_paths, matches!(command, Command::Editor(_)))?;
+    kerframe_media::install_ffmpeg_logging();
+    let mode = match &command {
+        Command::Editor(_) => "editor",
+        Command::Probe(_) => "probe",
+        Command::Encoders(_) => "encoders",
+        Command::Doctor(_) => "doctor",
+        Command::Bench(_) => "bench",
+        Command::Render(_) => "render",
+    };
+    let has_project = match &command {
+        Command::Editor(args) => Some(args.project.is_some()),
+        _ => None,
+    };
+    tracing::info!(target:"kerframe::boot",mode,has_project,"starting");
     let recovery_snapshot = Arc::new(ArcSwapOption::<ProjectSnapshot>::empty());
     diagnostics::install_panic_hook(diag_paths.clone(), Arc::clone(&recovery_snapshot));
 
@@ -260,7 +275,9 @@ fn main() -> Result<()> {
         Command::Encoders(args) => run_encoders(&args),
         Command::Doctor(args) => run_doctor(&args, &diag_paths),
         Command::Bench(args) => bench::run_bench(&args),
-        Command::Editor(args) => run_editor(args, &recovery_snapshot, &diag_paths),
+        Command::Editor(args) => {
+            run_editor(args, &recovery_snapshot, &diag_paths, &log_session.path)
+        }
     }
 }
 
@@ -318,7 +335,9 @@ fn run_editor(
     args: EditorArgs,
     recovery_snapshot: &Arc<ArcSwapOption<ProjectSnapshot>>,
     diag_paths: &diagnostics::DiagnosticPaths,
+    current_log: &Path,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
     let (project, project_dir) = match &args.project {
         Some(path) => {
             let project = kerframe_core::load_project_file(path)
@@ -337,6 +356,16 @@ fn run_editor(
             None,
         ),
     };
+    if args.project.is_some() {
+        tracing::info!(
+            background = false,
+            since_start_ms = kerframe_ui::gpu_runtime::since_start_ms(),
+            assets = project.assets.len(),
+            tracks = project.timeline.tracks.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "project_loaded"
+        );
+    }
     let recovery_project_dir = project_dir.clone();
     let audio_project = project.clone();
     let audio_dir = project_dir.clone();
@@ -352,10 +381,7 @@ fn run_editor(
             Err("audio playback feature is disabled".to_owned())
         }
     });
-    tracing::info!(
-        project = ?args.project,
-        "opening native editor window"
-    );
+
     let options = kerframe_ui::app::EditorOptions {
         project,
         project_dir,
@@ -380,11 +406,31 @@ fn run_editor(
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
     });
-    let result = kerframe_ui::app::run_editor_with_init_and_handler(
+    let bundle_paths = diag_paths.clone();
+    let session_path = current_log.to_owned();
+    let service = kerframe_ui::app::EditorDiagnostics {
+        current_log: current_log.to_path_buf(),
+        export: Box::new(move |path, project, gpu| {
+            diagnostics::build_diagnostic_bundle(
+                path,
+                &bundle_paths,
+                &diagnostics::DoctorBundleOptions {
+                    current_log: Some(&session_path),
+                    source: diagnostics::BundleSource::Editor(gpu),
+                    project: Some(project),
+                    export_config: None,
+                },
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        }),
+    };
+    let result = kerframe_ui::app::run_editor_with_diagnostics(
         options,
         Some(playback_factory),
         Some(Arc::clone(recovery_snapshot)),
-        Some(device_lost_handler),
+        Some(&device_lost_handler),
+        Some(Arc::new(service)),
     );
     let outcome = device_lost_outcome
         .lock()
@@ -542,9 +588,12 @@ fn run_doctor(args: &DoctorArgs, diag_paths: &diagnostics::DiagnosticPaths) -> R
         &args.output,
         diag_paths,
         &diagnostics::DoctorBundleOptions {
+            current_log: None,
+            source: diagnostics::BundleSource::Doctor {
+                run_encoder_probe: !args.skip_encoder_probe,
+            },
             project: project.as_ref(),
             export_config: None,
-            run_encoder_probe: !args.skip_encoder_probe,
         },
     )?;
     if args.json {
@@ -668,11 +717,11 @@ fn run_render(
     }
 
     tracing::info!(
-        adapter = %gpu.info.name,
+        adapter = ?gpu.info.name,
         backend = ?gpu.info.backend,
         device_type = ?gpu.info.device_type,
         driver = %gpu.info.driver,
-        driver_info = %gpu.info.driver_info,
+        driver_info = ?gpu.info.driver_info,
         "initialized headless GPU device"
     );
     let compositor = Compositor::new(&gpu.device).context("failed to initialize GPU compositor")?;
@@ -683,38 +732,7 @@ fn run_render(
             .with_hardware_decode(allow_hw)
     };
 
-    let mut last_logged_stage = ExportStage::Idle;
-    let mut next_log_percent = 10_u32;
-    let mut on_status = |status: ExportStatus| {
-        if status.stage != last_logged_stage {
-            last_logged_stage = status.stage;
-            tracing::info!(
-                stage = ?status.stage,
-                frames = status.frames_rendered,
-                total_frames = status.total_frames,
-                bottleneck = ?status.bottleneck,
-                "export stage changed"
-            );
-        }
-        if status.stage == ExportStage::Rendering {
-            let percent = ((status.progress * 100.0).floor() as u32).min(100);
-            if percent >= next_log_percent {
-                tracing::info!(
-                    progress_pct = percent,
-                    frames = status.frames_rendered,
-                    total_frames = status.total_frames,
-                    fps = status.current_fps,
-                    speed = status.speed,
-                    eta_us = ?status.eta_us,
-                    "export progress"
-                );
-                while next_log_percent <= percent {
-                    next_log_percent = next_log_percent.saturating_add(10);
-                }
-            }
-        }
-    };
-
+    let mut on_status = |_: ExportStatus| {};
     let export_result = export_video_prefetched(
         &gpu,
         &compositor,
@@ -728,15 +746,8 @@ fn run_render(
     compositor.clear_output_buffer_pool();
     let report = export_result.context("video render failed")?;
     // On success let the background probe finish so its cache survives short renders.
-    if let Some(probe) = codec_probe
-        && let Ok(codec_report) = probe.recv()
-    {
-        tracing::debug!(
-            cache_hit = codec_report.from_cache,
-            encoders = ?codec_report.encoders,
-            decoders = ?codec_report.decoders,
-            "native codec probe complete"
-        );
+    if let Some(probe) = codec_probe {
+        let _ = probe.recv();
     }
     let (cache, decode) = report.source_stats.unwrap_or_default();
 

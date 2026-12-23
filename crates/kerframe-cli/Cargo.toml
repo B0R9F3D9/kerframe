@@ -20,6 +20,7 @@ playback = ["kerframe-audio/playback"]
 
 [dependencies]
 anyhow.workspace = true
+time.workspace = true
 clap.workspace = true
 directories.workspace = true
 kerframe-audio.workspace = true

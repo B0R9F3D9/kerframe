@@ -27,3 +27,6 @@ lz4_flex.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+cc.workspace = true

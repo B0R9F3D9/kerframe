@@ -307,6 +307,7 @@ pub(crate) fn finish_application_run(
 pub(crate) fn run_application(
     boot: impl Fn(Arc<GpuContextSlot>, Arc<DeviceLostMonitor>, Option<DeviceLostHandler>) -> App
     + 'static,
+    diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
     adapter_policy: &GpuAdapterPolicy,
     device_lost_handler: Option<&DeviceLostHandler>,
 ) -> iced::Result {
@@ -319,14 +320,12 @@ pub(crate) fn run_application(
     let boot_monitor = Arc::clone(&device_lost_monitor);
     let mut application = iced::application(
         move || {
-            let mut app = boot(
+            let app = boot(
                 Arc::clone(&boot_gpu_slot),
                 Arc::clone(&boot_monitor),
                 handler_for_boot.clone(),
             );
-            app.enable_default_persistence();
-            let task = app.background_init_task();
-            (app, task)
+            app.start_session(diagnostics.clone())
         },
         |state: &mut App, message: Message| state.update(message),
         App::view,
@@ -377,6 +376,7 @@ pub fn run() -> iced::Result {
             };
             App::from_settings_with_runtime(settings, registry, gpu_slot, monitor, handler)
         },
+        None,
         &policy,
         None,
     )
@@ -447,6 +447,22 @@ pub fn run_editor_with_init_and_handler(
     recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
     device_lost_handler: Option<DeviceLostHandler>,
 ) -> iced::Result {
+    run_editor_with_diagnostics(
+        options,
+        playback_factory,
+        recovery_snapshot,
+        device_lost_handler.as_ref(),
+        None,
+    )
+}
+
+pub fn run_editor_with_diagnostics(
+    options: EditorOptions,
+    playback_factory: Option<PlaybackFactory>,
+    recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    device_lost_handler: Option<&DeviceLostHandler>,
+    diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
+) -> iced::Result {
     let (settings, registry) = load_boot_assets();
     let policy = settings.hardware.gpu_adapter.clone();
     let slot = Arc::new(Mutex::new(Some((
@@ -480,8 +496,9 @@ pub fn run_editor_with_init_and_handler(
                 handler,
             )
         },
+        diagnostics,
         &policy,
-        device_lost_handler.as_ref(),
+        device_lost_handler,
     )
 }
 

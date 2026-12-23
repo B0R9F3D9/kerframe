@@ -91,3 +91,6 @@ pub use thumbnails::{
 };
 pub use video::cache;
 pub use video::{FrameCache, FrameCacheConfig, FrameCacheKey, MediaEngine};
+
+mod logging;
+pub use logging::install_ffmpeg_logging;

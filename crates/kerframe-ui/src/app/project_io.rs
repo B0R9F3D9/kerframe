@@ -49,15 +49,25 @@ fn ensure_project_extension(mut path: PathBuf) -> PathBuf {
     path
 }
 
-fn load_task(token: u64, path: PathBuf) -> Task<Message> {
+fn load_task(token: u64, path: PathBuf, startup: bool) -> Task<Message> {
     Task::perform(
         async move {
+            let started = std::time::Instant::now();
             let load_path = path.clone();
             let result = tokio::task::spawn_blocking(move || load_project_file(&load_path))
                 .await
                 .map_err(|error| format!("open task failed: {error}"))
                 .and_then(|result| result.map_err(|error| error.to_string()))
                 .map(Box::new);
+            if let Ok(project) = &result {
+                tracing::info!(
+                    assets = project.assets.len(),
+                    tracks = project.timeline.tracks.len(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    since_start_ms = startup.then(crate::gpu_runtime::since_start_ms),
+                    "project_loaded"
+                );
+            }
             Message::OpenFinished {
                 token,
                 path,
@@ -98,6 +108,7 @@ impl App {
             crate::settings::settings_path(),
             crate::ui_layout::ui_layout_path(),
         );
+        tracing::info!(since_start_ms=crate::gpu_runtime::since_start_ms(),theme=%self.settings.theme,"config_loaded");
         self.schedule_settings_save();
     }
 
@@ -181,7 +192,7 @@ impl App {
         match intent {
             DestructiveIntent::NewProject => self.new_project_now(),
             DestructiveIntent::Open => self.begin_open_dialog(),
-            DestructiveIntent::OpenRecent(path) => self.begin_open_path(&path),
+            DestructiveIntent::OpenRecent(path) => self.begin_open_path(&path, false),
             DestructiveIntent::CloseWindow => self.close_window_now(),
         }
     }
@@ -201,7 +212,7 @@ impl App {
             self.saved_project = Some(snapshot.project().clone());
             self.show_welcome = false;
             self.notify("New project".to_owned(), None);
-            return self.restart_preview_for_project();
+            return self.restart_preview_for_project("new_project");
         }
         Task::none()
     }
@@ -232,10 +243,10 @@ impl App {
         )
     }
 
-    pub(super) fn begin_open_path(&mut self, path: &Path) -> Task<Message> {
+    pub(super) fn begin_open_path(&mut self, path: &Path, startup: bool) -> Task<Message> {
         self.open_generation = self.open_generation.wrapping_add(1);
         let token = self.open_generation;
-        load_task(token, path.to_path_buf())
+        load_task(token, path.to_path_buf(), startup)
     }
 
     pub(super) fn begin_save_as_dialog(
@@ -296,7 +307,16 @@ impl App {
                 let write_path = path.clone();
                 let write_snapshot = Arc::clone(&snapshot);
                 let result = tokio::task::spawn_blocking(move || {
+                    let started = std::time::Instant::now();
                     save_project_atomic(write_snapshot.project(), &write_path)
+                        .inspect(|()| {
+                            tracing::info!(
+                                assets = write_snapshot.project().assets.len(),
+                                tracks = write_snapshot.project().timeline.tracks.len(),
+                                elapsed_ms = started.elapsed().as_millis(),
+                                "project_save"
+                            )
+                        })
                         .map_err(|error| error.to_string())
                 })
                 .await
@@ -399,7 +419,7 @@ impl App {
             return Task::none();
         }
         match path {
-            Some(path) => load_task(token, path),
+            Some(path) => load_task(token, path, false),
             None => {
                 // Cancelling the Open dialog never discards the current project.
                 self.pending_destructive = None;
@@ -438,7 +458,7 @@ impl App {
                         self.invalidate_in_flight_saves();
                         self.record_recent(path);
                         self.sync_timeline_media();
-                        self.restart_preview_for_project()
+                        self.restart_preview_for_project("project_loaded")
                     }
                     Err(error) => {
                         self.record_action_error(format!("Open failed: {error}"));
@@ -454,15 +474,16 @@ impl App {
         }
     }
 
-    fn restart_preview_for_project(&mut self) -> Task<Message> {
+    fn restart_preview_for_project(&mut self, reason: &'static str) -> Task<Message> {
         self.preview = None;
         self.preview_controller.set_backend(None);
         self.preview_init_started = false;
         self.preview_error = None;
-        self.start_preview_init_task()
+        self.start_preview_init_task(reason)
     }
 
     pub(super) fn close_window_now(&mut self) -> Task<Message> {
+        tracing::info!("window_closing");
         self.unsaved_prompt = None;
         self.pending_destructive = None;
         self.flush_persistence();
@@ -601,7 +622,51 @@ impl App {
 }
 
 impl App {
-    pub(super) fn start_preview_init_task(&mut self) -> Task<Message> {
+    pub(super) fn begin_diagnostics(&mut self, reveal: bool) -> Task<Message> {
+        let Some(service) = self.diagnostics.clone() else {
+            self.record_action_error("Diagnostics unavailable".to_owned());
+            return Task::none();
+        };
+        let snapshot = self.snapshot();
+        let gpu = self.gpu_slot.current();
+        Task::perform(
+            async move {
+                if reveal {
+                    return tokio::task::spawn_blocking(move || {
+                        super::panels::reveal(&service.current_log)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map(|()| None)
+                    .map_err(|e| e.to_string());
+                }
+                let stamp = time::OffsetDateTime::now_utc()
+                    .format(time::macros::format_description!(
+                        "[year][month][day]-[hour][minute][second]"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .set_title("Export Diagnostic Bundle")
+                    .set_file_name(format!("kerframe-diagnostic-{stamp}.zip"))
+                    .add_filter("ZIP", &["zip"])
+                    .save_file()
+                    .await
+                else {
+                    return Ok(None);
+                };
+                let path = file.path().to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    (service.export)(&path, snapshot.project(), gpu.as_deref())?;
+                    Ok(Some(path))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            },
+            Message::DiagnosticsFinished,
+        )
+    }
+
+    pub(super) fn start_preview_init_task(&mut self, reason: &'static str) -> Task<Message> {
         if self.preview_init_started {
             return Task::none();
         }
@@ -614,7 +679,7 @@ impl App {
             async move {
                 let result = match gpu_slot.wait().await {
                     Ok(gpu) => tokio::task::spawn_blocking(move || {
-                        super::build_preview_renderer(&gpu, project_dir, transport)
+                        super::build_preview_renderer(reason, &gpu, project_dir, transport)
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("Preview init task failed: {error}"))),
