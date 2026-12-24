@@ -35,6 +35,7 @@ fn real_gpu_preview_applies_override_without_mutating_snapshot()
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     renderer.request(base.clone());
     let base_frame = renderer
@@ -361,6 +362,7 @@ fn gpu_preview_texture_matches_reference_render_colors_on_metal()
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     renderer.request(base.clone());
     let frame = renderer
@@ -473,6 +475,7 @@ fn real_gpu_compositor_preview_connects_when_device_is_available()
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     renderer.request(full.clone());
     let frame = renderer
@@ -505,6 +508,7 @@ fn real_gpu_compositor_preview_connects_when_device_is_available()
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     renderer.request(half.clone());
     assert!(
@@ -631,6 +635,7 @@ fn real_gpu_preview_renders_all_scales_and_scrub_sizes_including_odd_rgba()
                     preview_override: None,
                     interactive_scrub,
                     bypass_all_fx: false,
+                    scrub_min_scale: PreviewScale::Eighth,
                 };
                 let expected = if interactive_scrub {
                     match scale {

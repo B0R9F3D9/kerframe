@@ -19,7 +19,10 @@
 )]
 
 use std::ffi::CStr;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+
+use kerframe_core::{HardwareSettings, HwDecodeBackend, HwDecodePolicy};
 
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters, AVPacket};
 use rsmpeg::avutil::{AVHWDeviceContext, AVRational};
@@ -52,6 +55,75 @@ pub(crate) struct OpenedDecoder {
     pub context: AVCodecContext,
     pub hw_name: Option<&'static str>,
     pub fallback_reason: Option<&'static str>,
+}
+
+/// Process-wide bounded hardware decoder session limiter.
+///
+/// The full `ResourceBroker` arrives in ROADMAP 6.6/6.8; this concrete atomic limiter
+/// already enforces `hardware.hw_decode_sessions` and returns `None` to spill secondary
+/// streams onto the CPU decoder without blocking the UI. A lease is released when its
+/// decoder session is dropped or when a hardware attempt fails and the session is removed.
+#[derive(Debug)]
+pub struct HwDecodeLimiter {
+    limit: usize,
+    active: AtomicUsize,
+}
+
+/// RAII hardware decode session lease.
+#[derive(Debug)]
+pub struct HwDecodeLease {
+    limiter: Arc<HwDecodeLimiter>,
+}
+
+impl Drop for HwDecodeLease {
+    fn drop(&mut self) {
+        self.limiter.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl HwDecodeLimiter {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn from_settings(settings: &HardwareSettings) -> Self {
+        let limit = match settings.hw_decode_sessions {
+            kerframe_core::SessionLimit::Limit(limit) => {
+                usize::try_from(limit).unwrap_or(usize::MAX).max(1)
+            }
+            kerframe_core::SessionLimit::Auto => 4,
+        };
+        Self::new(limit)
+    }
+
+    pub fn try_acquire(self: &Arc<Self>) -> Option<HwDecodeLease> {
+        loop {
+            let active = self.active.load(Ordering::Acquire);
+            if active >= self.limit {
+                return None;
+            }
+            if self
+                .active
+                .compare_exchange_weak(active, active + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(HwDecodeLease {
+                    limiter: Arc::clone(self),
+                });
+            }
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
 }
 
 /// Shared hardware device contexts cached per device type for one `MediaEngine`.
@@ -226,9 +298,57 @@ fn shared_library_loadable(soname: &CStr) -> bool {
     true
 }
 
+fn backend_matches(backend: HwDecodeBackend, name: &str) -> bool {
+    matches!(
+        (backend, name),
+        (HwDecodeBackend::D3d12va, "d3d12va")
+            | (HwDecodeBackend::D3d11va, "d3d11va")
+            | (HwDecodeBackend::Cuda, "cuda")
+            | (HwDecodeBackend::VideoToolbox, "videotoolbox")
+            | (HwDecodeBackend::Vulkan, "vulkan")
+            | (HwDecodeBackend::Vaapi, "vaapi")
+    )
+}
+
+/// Maps a codec id to the `hardware.hw_decode_by_codec` key.
+pub(crate) fn codec_family_key(codec_id: ffi::AVCodecID) -> Option<&'static str> {
+    match codec_id {
+        ffi::AV_CODEC_ID_H264 => Some("h264"),
+        ffi::AV_CODEC_ID_HEVC => Some("hevc"),
+        ffi::AV_CODEC_ID_AV1 => Some("av1"),
+        _ => None,
+    }
+}
+
+/// Resolves the effective hardware policy for one codec: per-codec overrides take precedence
+/// over the global `hardware.hw_decode`, and `allow_hw == false` or alpha video forces CPU.
+pub(crate) fn resolve_hw_policy(
+    hardware: &HardwareSettings,
+    codec_id: ffi::AVCodecID,
+    allow_hw: bool,
+    has_alpha: bool,
+) -> HwDecodePolicy {
+    if !allow_hw || has_alpha {
+        return HwDecodePolicy::CpuOnly;
+    }
+    codec_family_key(codec_id)
+        .and_then(|family| hardware.hw_decode_by_codec.get(family).copied())
+        .unwrap_or(hardware.hw_decode)
+}
+
+/// CPU decoder thread budget: explicit manual setting or adaptive 2–4.
+pub(crate) fn cpu_decoder_threads(manual: Option<u16>) -> i32 {
+    if let Some(threads) = manual {
+        return i32::from(threads.max(1));
+    }
+    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    i32::try_from((cpus / 2).clamp(2, 4)).unwrap_or(2)
+}
+
 fn fallback_priority(reason: &'static str) -> u8 {
     match reason {
         "hardware decode failed; software fallback" => 9,
+        "hardware decode session limit reached" => 8,
         "hardware decoder previously failed" => 7,
         "hardware decoder open failed" => 6,
         "hardware device creation failed" => 5,
@@ -264,6 +384,8 @@ pub(crate) fn open_video_decoder(
     codecpar: &AVCodecParameters,
     time_base: AVRational,
     allow_hw: bool,
+    backend_filter: Option<HwDecodeBackend>,
+    cpu_threads: i32,
     devices: &mut HwDeviceCache,
     excluded: &[&str],
 ) -> Result<OpenedDecoder, MediaError> {
@@ -273,16 +395,56 @@ pub(crate) fn open_video_decoder(
         Some("hardware decode disabled")
     };
     if allow_hw {
+        let codec_name = codec.name().to_string_lossy().into_owned();
+        let mut matched_backend_candidate = backend_filter.is_none();
         for candidate in HW_CANDIDATES {
+            if let Some(backend) = backend_filter
+                && !backend_matches(backend, candidate.name)
+            {
+                continue;
+            }
+            if backend_filter.is_some() {
+                matched_backend_candidate = true;
+            }
             if excluded.contains(&candidate.name) {
+                if let Some(backend) = backend_filter
+                    && backend_matches(backend, candidate.name)
+                {
+                    tracing::warn!(
+                        codec = %codec_name,
+                        ?backend,
+                        candidate = candidate.name,
+                        "requested hardware decode backend previously failed; falling back to CPU"
+                    );
+                }
                 record_fallback(&mut fallback_reason, "hardware decoder previously failed");
                 continue;
             }
             if decoder_was_rejected(candidate.name) {
+                if let Some(backend) = backend_filter
+                    && backend_matches(backend, candidate.name)
+                {
+                    tracing::warn!(
+                        codec = %codec_name,
+                        ?backend,
+                        candidate = candidate.name,
+                        "requested hardware decode backend was rejected by probe; falling back to CPU"
+                    );
+                }
                 record_fallback(&mut fallback_reason, "hardware decoder rejected by probe");
                 continue;
             }
             if !candidate_runtime_available(candidate.name) {
+                if let Some(backend) = backend_filter
+                    && backend_matches(backend, candidate.name)
+                {
+                    tracing::warn!(
+                        codec = %codec_name,
+                        ?backend,
+                        candidate = candidate.name,
+                        "requested hardware decode backend runtime is unavailable; falling back to CPU"
+                    );
+                }
                 record_fallback(&mut fallback_reason, "hardware decoder runtime unavailable");
                 continue;
             }
@@ -321,7 +483,7 @@ pub(crate) fn open_video_decoder(
                     continue;
                 }
             };
-            let mut context = base_context(codec, codecpar, time_base)?;
+            let mut context = base_context(codec, codecpar, time_base, 1)?;
             context.set_hw_device_ctx(device);
             context.set_get_format(Some(candidate.select));
             match context.open(None) {
@@ -342,8 +504,16 @@ pub(crate) fn open_video_decoder(
                 }
             }
         }
+        if !matched_backend_candidate && let Some(backend) = backend_filter {
+            record_fallback(&mut fallback_reason, "hardware decoder backend unavailable");
+            tracing::warn!(
+                codec = %codec_name,
+                ?backend,
+                "requested hardware decode backend is unavailable on this platform; falling back to CPU"
+            );
+        }
     }
-    let mut context = base_context(codec, codecpar, time_base)?;
+    let mut context = base_context(codec, codecpar, time_base, cpu_threads)?;
     context
         .open(None)
         .map_err(|err| MediaError::Decode(format!("failed to open video decoder: {err}")))?;
@@ -360,7 +530,7 @@ pub(crate) fn open_cpu_video_decoder_single_thread(
     codecpar: &AVCodecParameters,
     time_base: AVRational,
 ) -> Result<AVCodecContext, MediaError> {
-    let mut context = base_context(codec, codecpar, time_base)?;
+    let mut context = base_context(codec, codecpar, time_base, 1)?;
     // SAFETY: context is owned, not yet opened and not shared; avcodec_open2 reads thread_count.
     unsafe {
         (*context.as_mut_ptr()).thread_count = 1;
@@ -375,6 +545,7 @@ fn base_context(
     codec: &AVCodec,
     codecpar: &AVCodecParameters,
     time_base: AVRational,
+    thread_count: i32,
 ) -> Result<AVCodecContext, MediaError> {
     if codecpar.width > 0
         && codecpar.height > 0
@@ -391,9 +562,9 @@ fn base_context(
     context.set_pkt_timebase(time_base);
     // SAFETY: context is an owned, initialized AVCodecContext and has not
     // been opened or shared. The limit is checked by FFmpeg before frame allocation.
-    unsafe {
-        (*context.as_mut_ptr()).max_pixels = crate::util::MAX_VIDEO_PIXELS;
-    }
+    let raw = unsafe { &mut *context.as_mut_ptr() };
+    raw.max_pixels = crate::util::MAX_VIDEO_PIXELS;
+    raw.thread_count = thread_count.max(1);
     Ok(context)
 }
 
@@ -507,10 +678,12 @@ fn is_hwaccel_format(format: ffi::AVPixelFormat) -> bool {
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
 mod tests {
-    use super::{base_context, pick_format};
+    use super::{HwDecodeLimiter, base_context, pick_format, resolve_hw_policy};
+    use kerframe_core::{HardwareSettings, HwDecodeBackend, HwDecodePolicy};
     use rsmpeg::avcodec::{AVCodec, AVCodecParameters};
     use rsmpeg::avutil::AVRational;
     use rsmpeg::ffi;
+    use std::sync::Arc;
 
     #[test]
     fn pick_format_skips_hwaccel_formats_in_software_fallback() {
@@ -543,6 +716,59 @@ mod tests {
     }
 
     #[test]
+    fn limiter_spills_over_when_hw_sessions_are_full_and_releases_on_drop() {
+        let limiter = Arc::new(HwDecodeLimiter::new(2));
+        let first = limiter.try_acquire().expect("first session");
+        let second = limiter.try_acquire().expect("second session");
+        assert_eq!(limiter.active(), 2);
+        assert!(limiter.try_acquire().is_none(), "limit was not enforced");
+        drop(first);
+        assert_eq!(limiter.active(), 1);
+        let third = limiter.try_acquire().expect("released lease");
+        assert!(limiter.try_acquire().is_none());
+        drop(second);
+        drop(third);
+        assert_eq!(limiter.active(), 0);
+    }
+
+    #[test]
+    fn per_codec_hw_override_applies_when_global_policy_is_cpu_only() {
+        let hardware = HardwareSettings {
+            hw_decode: HwDecodePolicy::CpuOnly,
+            hw_decode_by_codec: [
+                ("h264".to_owned(), HwDecodePolicy::Auto),
+                (
+                    "hevc".to_owned(),
+                    HwDecodePolicy::Backend(HwDecodeBackend::Vaapi),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..HardwareSettings::default()
+        };
+        assert_eq!(
+            resolve_hw_policy(&hardware, ffi::AV_CODEC_ID_H264, true, false),
+            HwDecodePolicy::Auto
+        );
+        assert_eq!(
+            resolve_hw_policy(&hardware, ffi::AV_CODEC_ID_HEVC, true, false),
+            HwDecodePolicy::Backend(HwDecodeBackend::Vaapi)
+        );
+        assert_eq!(
+            resolve_hw_policy(&hardware, ffi::AV_CODEC_ID_VP9, true, false),
+            HwDecodePolicy::CpuOnly
+        );
+        assert_eq!(
+            resolve_hw_policy(&hardware, ffi::AV_CODEC_ID_H264, false, false),
+            HwDecodePolicy::CpuOnly
+        );
+        assert_eq!(
+            resolve_hw_policy(&hardware, ffi::AV_CODEC_ID_H264, true, true),
+            HwDecodePolicy::CpuOnly
+        );
+    }
+
+    #[test]
     fn base_context_rejects_codec_dimensions_over_frame_budget() {
         let Some(codec) = AVCodec::find_decoder(ffi::AV_CODEC_ID_H264) else {
             return;
@@ -554,7 +780,7 @@ mod tests {
         raw.codec_id = ffi::AV_CODEC_ID_H264;
         raw.width = 16_385;
         raw.height = 1;
-        let result = base_context(&codec, &params, AVRational { num: 1, den: 30 });
+        let result = base_context(&codec, &params, AVRational { num: 1, den: 30 }, 1);
         assert!(result.is_err());
     }
 }
@@ -652,8 +878,17 @@ pub(crate) fn probe_hardware_decoder(name: &str) -> Result<(), String> {
         .map(|candidate| candidate.name)
         .filter(|&other| other != name)
         .collect();
-    let mut opened = open_video_decoder(&codec, &params, time_base, true, &mut devices, &excluded)
-        .map_err(|error| error.to_string())?;
+    let mut opened = open_video_decoder(
+        &codec,
+        &params,
+        time_base,
+        true,
+        None,
+        1,
+        &mut devices,
+        &excluded,
+    )
+    .map_err(|error| error.to_string())?;
     if opened.hw_name != Some(candidate.name) {
         return Err(format!(
             "{name} hardware decode setup failed; only the software decoder opened"

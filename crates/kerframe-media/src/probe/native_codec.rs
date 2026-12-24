@@ -292,8 +292,17 @@ mod tests {
         let codec = AVCodec::find_decoder(ffi::AV_CODEC_ID_H264)
             .ok_or_else(|| std::io::Error::other("no H.264 decoder"))?;
         let mut devices = HwDeviceCache::new();
-        let mut opened = open_video_decoder(&codec, &params, time_base, false, &mut devices, &[])
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let mut opened = open_video_decoder(
+            &codec,
+            &params,
+            time_base,
+            false,
+            None,
+            1,
+            &mut devices,
+            &[],
+        )
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
         opened
             .context
             .send_packet(Some(&packet))

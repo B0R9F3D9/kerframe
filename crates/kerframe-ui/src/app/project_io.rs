@@ -682,11 +682,20 @@ impl App {
         let transport = Arc::clone(&self.transport);
         let project_dir = self.project_dir.clone();
         let gpu_slot = Arc::clone(&self.gpu_slot);
+        let hardware = self.settings.hardware.clone();
+        let shared_packet_rings = Arc::clone(&self.shared_packet_rings);
         Task::perform(
             async move {
                 let result = match gpu_slot.wait().await {
                     Ok(gpu) => tokio::task::spawn_blocking(move || {
-                        super::build_preview_renderer(reason, &gpu, project_dir, transport)
+                        super::build_preview_renderer(
+                            reason,
+                            &gpu,
+                            project_dir,
+                            transport,
+                            hardware,
+                            shared_packet_rings,
+                        )
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("Preview init task failed: {error}"))),

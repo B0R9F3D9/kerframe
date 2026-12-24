@@ -10,8 +10,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kerframe_core::{ProjectSnapshot, TimeUs};
-use kerframe_media::MediaEngine;
+use kerframe_core::{HardwareSettings, ProjectSnapshot, TimeUs};
+use kerframe_media::{
+    FrameProvider, FrameRequest, FrameSet, MediaDecodeMode, MediaError, MediaPriority,
+    MediaScheduler, MediaSchedulerConfig, SharedPacketRingCache,
+};
 
 use crate::device::present::{PreviewSlotLease, SlotShared};
 use crate::{GpuContext, PreviewOverride, RenderError, RgbaFrame};
@@ -126,6 +129,27 @@ pub enum PreviewScale {
 }
 
 impl PreviewScale {
+    /// Quality rank where larger means higher resolution (`Full = 4`, `Eighth = 1`).
+    #[must_use]
+    pub const fn quality_rank(self) -> u8 {
+        match self {
+            Self::Full => 4,
+            Self::Half => 3,
+            Self::Quarter => 2,
+            Self::Eighth => 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_quality_rank(rank: u8) -> Self {
+        match rank {
+            4 => Self::Full,
+            3 => Self::Half,
+            2 => Self::Quarter,
+            _ => Self::Eighth,
+        }
+    }
+
     #[must_use]
     pub const fn factor(self) -> f32 {
         match self {
@@ -196,6 +220,8 @@ pub struct PreviewRequest {
     pub viewport_height: u32,
     pub preview_override: Option<PreviewOverride>,
     pub interactive_scrub: bool,
+    /// Minimum effective preview scale allowed during Dynamic Scrub Downscale.
+    pub scrub_min_scale: PreviewScale,
     /// Preview-only bypass of all clip effects/color grading (never affects export/MCP).
     pub bypass_all_fx: bool,
 }
@@ -270,19 +296,23 @@ fn hash_preview_override(hasher: &mut blake3::Hasher, preview_override: Option<&
 
 impl PreviewRequest {
     /// Effective scale for this request: active scrubbing lowers the render resolution by 1–2
-    /// steps (Full -> Quarter, otherwise one step, never below 1/8) until the 60 ms debounce
-    /// sends the final full-quality request.
+    /// steps (Full -> Quarter, otherwise one step) clamped by `scrub_min_scale`, until the
+    /// debounce sends the final full-quality request.
     #[must_use]
     pub fn effective_scale(&self) -> PreviewScale {
         if !self.interactive_scrub {
             return self.preview_scale;
         }
-        match self.preview_scale {
-            PreviewScale::Full => PreviewScale::Quarter,
-            PreviewScale::Half => PreviewScale::Quarter,
-            PreviewScale::Quarter => PreviewScale::Eighth,
-            PreviewScale::Eighth => PreviewScale::Eighth,
-        }
+        let base = self.preview_scale.quality_rank();
+        let down = match self.preview_scale {
+            PreviewScale::Full => 2,
+            PreviewScale::Half => 1,
+            PreviewScale::Quarter => 1,
+            PreviewScale::Eighth => 0,
+        };
+        let computed = base.saturating_sub(down).max(1);
+        let floor = self.scrub_min_scale.quality_rank();
+        PreviewScale::from_quality_rank(base.min(computed.max(floor)))
     }
 
     #[must_use]
@@ -987,17 +1017,51 @@ struct GpuSlot {
     render_ticket: u64,
 }
 
+struct PreviewFrameProvider<'a> {
+    scheduler: &'a MediaScheduler,
+    interactive_scrub: bool,
+}
+
+impl FrameProvider for PreviewFrameProvider<'_> {
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+        if self.interactive_scrub {
+            self.scheduler.decode_frame(
+                request,
+                MediaPriority::ScrubCurrent,
+                MediaDecodeMode::ScrubKeyframe,
+            )
+        } else {
+            // Foreground exact frame (playback / post-scrub stop) outranks background
+            // PlaybackPrefetch requests and supersedes stale foreground work.
+            self.scheduler.decode_frame(
+                request,
+                MediaPriority::ScrubCurrent,
+                MediaDecodeMode::Exact,
+            )
+        }
+    }
+}
+
 struct GpuPreviewWorker {
     gpu: Arc<GpuContext>,
     project_dir: Option<PathBuf>,
-    engine: Option<MediaEngine>,
+    hardware: HardwareSettings,
+    shared_packet_rings: Arc<SharedPacketRingCache>,
+    scheduler: Option<MediaScheduler>,
+    last_prefetch: Option<(u64, u64, TimeUs)>,
     slots: Vec<GpuSlot>,
     next_frame_id: u64,
     shutdown: Arc<AtomicBool>,
 }
 
 impl GpuPreviewWorker {
-    fn new(gpu: Arc<GpuContext>, project_dir: Option<PathBuf>, shutdown: Arc<AtomicBool>) -> Self {
+    fn new(
+        gpu: Arc<GpuContext>,
+        project_dir: Option<PathBuf>,
+        hardware: HardwareSettings,
+        shared_packet_rings: Arc<SharedPacketRingCache>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
         let tracker = gpu.present_tracker();
         let slots = (0..PREVIEW_RING_SLOTS)
             .map(|_| GpuSlot {
@@ -1011,11 +1075,31 @@ impl GpuPreviewWorker {
         Self {
             gpu,
             project_dir,
-            engine: None,
+            hardware,
+            shared_packet_rings,
+            scheduler: None,
+            last_prefetch: None,
             slots,
             next_frame_id: 1,
             shutdown,
         }
+    }
+
+    fn scheduler(&mut self) -> MediaScheduler {
+        let project_dir = self.project_dir.clone();
+        let hardware = self.hardware.clone();
+        let shared_packet_rings = Arc::clone(&self.shared_packet_rings);
+        self.scheduler
+            .get_or_insert_with(|| {
+                let config = MediaSchedulerConfig {
+                    hardware,
+                    project_dir: project_dir.clone(),
+                    hardware_decode_enabled: true,
+                    ..MediaSchedulerConfig::default()
+                };
+                MediaScheduler::with_config_and_shared_rings(config, shared_packet_rings)
+            })
+            .clone()
     }
 
     fn acquire_slot(&mut self, width: u32, height: u32) -> Result<usize, RenderError> {
@@ -1063,31 +1147,51 @@ impl GpuPreviewWorker {
     fn render(&mut self, request: &PreviewRequest) -> Result<GpuPreviewImage, RenderError> {
         let (width, height) = request.render_dimensions();
         let slot_index = self.acquire_slot(width, height)?;
-        let engine = self.engine.get_or_insert_with(|| {
-            let engine = MediaEngine::new();
-            match self.project_dir.as_ref() {
-                Some(dir) => engine.with_project_dir(dir.clone()),
-                None => engine,
-            }
-        });
+        let scheduler = self.scheduler();
+        let mut provider = PreviewFrameProvider {
+            scheduler: &scheduler,
+            interactive_scrub: request.interactive_scrub,
+        };
         let view = self.slots[slot_index]
             .view
             .as_ref()
             .ok_or_else(|| RenderError::Validation("preview slot has no view".to_owned()))?
             .clone();
+        // Interactive scrubbing lowers resolution and bypasses only heavy multi-pass FX; the
+        // debounce-driven exact request restores the full effect chain and ColorGrade stays active.
         let (ticket, _timings) = self.gpu.render_preview_to_view(
             request.snapshot.project(),
             request.playhead_us,
-            engine,
+            &mut provider,
             width,
             height,
             request.preview_override.as_ref(),
             crate::SceneRenderOptions {
                 bypass_all_fx: request.bypass_all_fx,
+                interactive_scrub: request.interactive_scrub,
             },
             &view,
         )?;
         self.slots[slot_index].render_ticket = ticket;
+        let render_playhead = request.render_playhead_us();
+        let identity = request.snapshot.identity();
+        let revision = request.snapshot.revision();
+        let should_prefetch = !request.interactive_scrub
+            && self
+                .last_prefetch
+                .is_none_or(|(last_identity, last_revision, last)| {
+                    last_identity != identity
+                        || last_revision != revision
+                        || last.abs_diff(render_playhead) >= 200_000
+                });
+        if should_prefetch {
+            self.last_prefetch = Some((identity, revision, render_playhead));
+            let _ = scheduler.prefetch_project(
+                request.snapshot.project(),
+                render_playhead,
+                kerframe_media::CUT_LOOKAHEAD_FRAMES,
+            );
+        }
         let lease = PreviewSlotLease::new(Arc::clone(&self.slots[slot_index].shared));
         let frame_id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1);
@@ -1112,8 +1216,42 @@ impl PreviewRenderer<GpuPreviewImage> {
         project_dir: Option<PathBuf>,
         config: PreviewRendererConfig,
     ) -> Result<Self, RenderError> {
+        Self::spawn_gpu_with_resources(gpu, project_dir, config, HardwareSettings::default())
+    }
+
+    /// Spawns the GPU preview worker with explicit hardware decoder settings.
+    pub fn spawn_gpu_with_resources(
+        gpu: &Arc<GpuContext>,
+        project_dir: Option<PathBuf>,
+        config: PreviewRendererConfig,
+        hardware: HardwareSettings,
+    ) -> Result<Self, RenderError> {
+        Self::spawn_gpu_with_resources_and_shared_rings(
+            gpu,
+            project_dir,
+            config,
+            hardware,
+            Arc::new(SharedPacketRingCache::new()),
+        )
+    }
+
+    /// Spawns the GPU preview worker sharing the composition root's packet-ring cache with
+    /// audio playback workers.
+    pub fn spawn_gpu_with_resources_and_shared_rings(
+        gpu: &Arc<GpuContext>,
+        project_dir: Option<PathBuf>,
+        config: PreviewRendererConfig,
+        hardware: HardwareSettings,
+        shared_packet_rings: Arc<SharedPacketRingCache>,
+    ) -> Result<Self, RenderError> {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let mut worker = GpuPreviewWorker::new(Arc::clone(gpu), project_dir, Arc::clone(&shutdown));
+        let mut worker = GpuPreviewWorker::new(
+            Arc::clone(gpu),
+            project_dir,
+            hardware,
+            shared_packet_rings,
+            Arc::clone(&shutdown),
+        );
         let activity_gpu = Arc::clone(gpu);
         let activity: ActivityHook = Arc::new(move |active| {
             activity_gpu.set_preview_activity(active);

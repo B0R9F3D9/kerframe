@@ -509,7 +509,11 @@ pub struct EditorOptions {
 }
 
 /// Deferred playback creation executed after the first window is shown.
-pub type PlaybackFactory = Box<dyn FnOnce() -> Result<DevicePlayback, String> + Send + 'static>;
+pub type PlaybackFactory = Box<
+    dyn FnOnce(Arc<kerframe_media::SharedPacketRingCache>) -> Result<DevicePlayback, String>
+        + Send
+        + 'static,
+>;
 
 type PreviewInitSlot = Arc<Mutex<Option<Result<Arc<dyn PreviewBackend>, String>>>>;
 type PlaybackInitSlot = Arc<Mutex<Option<Result<DevicePlayback, String>>>>;
@@ -569,6 +573,7 @@ pub struct App {
     meter_generation: Arc<AtomicU64>,
     project_dir: Option<PathBuf>,
     playback_factory: Option<PlaybackFactory>,
+    shared_packet_rings: Arc<kerframe_media::SharedPacketRingCache>,
     preview_slot: PreviewInitSlot,
     playback_slot: PlaybackInitSlot,
     preview_init_started: bool,
@@ -732,6 +737,8 @@ fn build_preview_renderer(
     gpu: &Arc<GpuContext>,
     project_dir: Option<PathBuf>,
     transport: Arc<Transport>,
+    hardware: kerframe_core::HardwareSettings,
+    shared_packet_rings: Arc<kerframe_media::SharedPacketRingCache>,
 ) -> Result<Arc<dyn PreviewBackend>, String> {
     let started = Instant::now();
     let clock: Arc<dyn MasterClock> = transport;
@@ -739,8 +746,14 @@ fn build_preview_renderer(
         clock: Some(clock),
         vsync_interval: DEFAULT_VSYNC_INTERVAL,
     };
-    let renderer = PreviewRenderer::spawn_gpu(gpu, project_dir, config)
-        .map_err(|error| format!("Preview renderer failed: {error}"))?;
+    let renderer = PreviewRenderer::spawn_gpu_with_resources_and_shared_rings(
+        gpu,
+        project_dir,
+        config,
+        hardware,
+        shared_packet_rings,
+    )
+    .map_err(|error| format!("Preview renderer failed: {error}"))?;
     tracing::info!(
         reason,
         elapsed_us = started.elapsed().as_micros(),

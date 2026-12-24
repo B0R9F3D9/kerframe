@@ -16,6 +16,7 @@ use crate::audio::MixerAudioDecoder;
 use crate::audio::conform::{AudioConformCache, ConformedAudio};
 use crate::audio::peaks::submit_audio_job;
 use crate::contract::MediaError;
+use crate::packet_ring::SharedPacketRingCache;
 use crate::paths::{SourceFingerprint, fingerprint_file, resolve_asset_file_in};
 
 const WINDOW_BEFORE_US: TimeUs = 1_000_000;
@@ -29,6 +30,7 @@ pub struct AudioStreamHub {
     registrations: SyncSender<Slot>,
     stopped: Arc<AtomicBool>,
     tick: Arc<AtomicU64>,
+    shared_packet_rings: Arc<SharedPacketRingCache>,
     worker_thread: thread::Thread,
     worker: Option<JoinHandle<()>>,
 }
@@ -167,22 +169,43 @@ impl AudioStreamHub {
         cache: Option<AudioConformCache>,
         project_dir: Option<PathBuf>,
     ) -> Result<Self, MediaError> {
+        Self::new_with_shared_packet_rings(
+            cache,
+            project_dir,
+            Arc::new(SharedPacketRingCache::new()),
+        )
+    }
+
+    /// Creates an audio hub sharing `(AssetId, time_cluster)` packet rings with a
+    /// `MediaScheduler` or sibling media workers.
+    pub fn new_with_shared_packet_rings(
+        cache: Option<AudioConformCache>,
+        project_dir: Option<PathBuf>,
+        shared_packet_rings: Arc<SharedPacketRingCache>,
+    ) -> Result<Self, MediaError> {
         let (registrations, sessions) = mpsc::sync_channel(MAX_LRU);
         let stopped = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::clone(&stopped);
+        let rings = Arc::clone(&shared_packet_rings);
         let handle = thread::Builder::new()
             .name("kerframe-audio-io".to_owned())
             .spawn(move || {
-                run(&sessions, cache, project_dir, &shutdown);
+                run(&sessions, cache, project_dir, rings, &shutdown);
             })?;
         let worker_thread = handle.thread().clone();
         Ok(Self {
             registrations,
             stopped,
             tick: Arc::new(AtomicU64::new(0)),
+            shared_packet_rings,
             worker_thread,
             worker: Some(handle),
         })
+    }
+
+    #[must_use]
+    pub fn shared_packet_rings(&self) -> &Arc<SharedPacketRingCache> {
+        &self.shared_packet_rings
     }
 
     pub fn session(
@@ -339,12 +362,13 @@ fn run(
     registrations: &Receiver<Slot>,
     cache: Option<AudioConformCache>,
     project_dir: Option<PathBuf>,
+    shared_rings: Arc<SharedPacketRingCache>,
     shutdown: &AtomicBool,
 ) {
     let mut reader = WindowReader {
         cache,
         project_dir,
-        decoder: MixerAudioDecoder::for_prefetch(),
+        decoder: MixerAudioDecoder::for_prefetch_with_shared_packet_rings(shared_rings),
         windows: VecDeque::new(),
         conform_files: VecDeque::new(),
         preparing: VecDeque::new(),

@@ -369,18 +369,23 @@ fn run_editor(
     let recovery_project_dir = project_dir.clone();
     let audio_project = project.clone();
     let audio_dir = project_dir.clone();
-    let playback_factory: kerframe_ui::app::PlaybackFactory = Box::new(move || {
-        #[cfg(feature = "playback")]
-        {
-            kerframe_cli::project_playback(Arc::new(audio_project), audio_dir)
+    let playback_factory: kerframe_ui::app::PlaybackFactory =
+        Box::new(move |shared_packet_rings| {
+            #[cfg(feature = "playback")]
+            {
+                kerframe_cli::project_playback_with_shared_packet_rings(
+                    Arc::new(audio_project),
+                    audio_dir,
+                    shared_packet_rings,
+                )
                 .map_err(|error| error.to_string())
-        }
-        #[cfg(not(feature = "playback"))]
-        {
-            let _ = (audio_project, audio_dir);
-            Err("audio playback feature is disabled".to_owned())
-        }
-    });
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                let _ = (audio_project, audio_dir, shared_packet_rings);
+                Err("audio playback feature is disabled".to_owned())
+            }
+        });
 
     let options = kerframe_ui::app::EditorOptions {
         project,

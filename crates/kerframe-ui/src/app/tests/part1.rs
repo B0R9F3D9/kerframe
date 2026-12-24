@@ -425,6 +425,7 @@ fn deferred_preview_ready_uses_current_snapshot_and_playhead_without_gpu_workers
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     let frame = preview_for_wait
         .wait_for_request(&expected, Duration::from_secs(2))
@@ -476,6 +477,7 @@ fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     let exact_frame = renderer
         .wait_for_request(&exact_request, Duration::from_secs(2))
@@ -497,6 +499,7 @@ fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
         preview_override: None,
         interactive_scrub: true,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     let scrub_frame = renderer
         .wait_for_request(&scrub_request, Duration::from_secs(2))
@@ -521,6 +524,7 @@ fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     let final_frame = renderer
         .wait_for_request(&final_request, Duration::from_secs(2))
@@ -580,6 +584,7 @@ fn preview_controller_debounce_runs_without_app_messages_and_cancels_on_reset()
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     assert!(
         renderer
@@ -602,6 +607,7 @@ fn preview_controller_debounce_runs_without_app_messages_and_cancels_on_reset()
         preview_override: None,
         interactive_scrub: true,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     assert!(
         renderer
@@ -773,6 +779,7 @@ fn drag_preview_override_survives_scrub_and_final_debounce()
         preview_override: Some(placement),
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     assert!(
         renderer

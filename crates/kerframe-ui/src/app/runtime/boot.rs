@@ -113,6 +113,11 @@ impl App {
             PreviewScale::Full,
             Arc::clone(&transport),
         );
+        preview_controller.configure_scrub(
+            settings.hardware.scrub_downscale_enabled,
+            settings.hardware.scrub_debounce_ms,
+            map_scrub_scale(settings.hardware.scrub_min_scale),
+        );
         let startup_project_path =
             if settings.general.startup == kerframe_core::StartupBehavior::LastProject {
                 settings
@@ -170,6 +175,7 @@ impl App {
             meter_generation: Arc::new(AtomicU64::new(1)),
             project_dir: None,
             playback_factory: None,
+            shared_packet_rings: Arc::new(kerframe_media::SharedPacketRingCache::new()),
             preview_slot: Arc::new(Mutex::new(None)),
             playback_slot: Arc::new(Mutex::new(None)),
             preview_init_started: false,
@@ -312,6 +318,11 @@ impl App {
             PreviewScale::Full,
             Arc::clone(&transport),
         );
+        preview_controller.configure_scrub(
+            settings.hardware.scrub_downscale_enabled,
+            settings.hardware.scrub_debounce_ms,
+            map_scrub_scale(settings.hardware.scrub_min_scale),
+        );
         let explicit_project = project_path.is_some();
         let startup_project_path = if !explicit_project
             && settings.general.startup == kerframe_core::StartupBehavior::LastProject
@@ -372,6 +383,7 @@ impl App {
             meter_generation: Arc::new(AtomicU64::new(1)),
             project_dir,
             playback_factory,
+            shared_packet_rings: Arc::new(kerframe_media::SharedPacketRingCache::new()),
             preview_slot: Arc::new(Mutex::new(None)),
             playback_slot: Arc::new(Mutex::new(None)),
             preview_init_started: false,
@@ -454,13 +466,14 @@ impl App {
         }
         if let Some(factory) = self.playback_factory.take() {
             let slot = Arc::clone(&self.playback_slot);
+            let shared_packet_rings = Arc::clone(&self.shared_packet_rings);
             let queued = Instant::now();
             tasks.push(Task::perform(
                 async move {
                     let result = tokio::task::spawn_blocking(move || {
                         let queue_ms = queued.elapsed().as_millis();
                         let started = Instant::now();
-                        let result = factory();
+                        let result = factory(shared_packet_rings);
                         let elapsed_us = started.elapsed().as_micros();
                         let since_start_ms = crate::gpu_runtime::since_start_ms();
                         match &result {
@@ -489,5 +502,14 @@ impl App {
             ));
         }
         Task::batch(tasks)
+    }
+}
+
+fn map_scrub_scale(scale: kerframe_core::PreviewScale) -> PreviewScale {
+    match scale {
+        kerframe_core::PreviewScale::Full => PreviewScale::Full,
+        kerframe_core::PreviewScale::Half => PreviewScale::Half,
+        kerframe_core::PreviewScale::Quarter => PreviewScale::Quarter,
+        kerframe_core::PreviewScale::Eighth => PreviewScale::Eighth,
     }
 }

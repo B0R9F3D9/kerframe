@@ -42,6 +42,7 @@ pub(super) fn request(
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     }
 }
 

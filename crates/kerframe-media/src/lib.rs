@@ -40,8 +40,10 @@ pub mod audio;
 mod contract;
 mod encode;
 mod index;
+pub mod packet_ring;
 mod paths;
 pub mod probe;
+pub mod scheduler;
 pub mod thumbnails;
 mod util;
 mod video;
@@ -66,10 +68,19 @@ pub use contract::{
     FrameRequest, FrameSet, MAX_FRAME_OFFSETS, MediaError, Plane, PlaneIter, PlaneRef, VideoFrame,
 };
 pub use encode::{AudioEncodeSpec, EncodeInputFrame, MediaEncoder, MoovPlacement, VideoEncodeSpec};
-pub use index::{FramePtsIndex, PtsIndexSource};
+pub use index::{
+    CPU_SEEK_PENALTY_FRAMES, FramePtsIndex, HW_SEEK_PENALTY_FRAMES, PtsIndexSource,
+    SEEK_PENALTY_FRAMES, adaptive_seek_penalty_frames,
+};
+pub use packet_ring::{
+    MAX_SHARED_PACKET_READERS, PACKET_RING_BYTE_LIMIT, PACKET_RING_PACKET_LIMIT,
+    PACKET_RING_WINDOW_US, PACKET_TIME_CLUSTER_US, PacketRingKey, PacketRingStats, RingWindow,
+    SharedPacketRing, SharedPacketRingCache, packet_time_cluster,
+};
 pub use paths::{
-    AssetFingerprint, IMAGE_EXTENSIONS, asset_fingerprint, asset_fingerprint_path, is_image_path,
-    resolve_asset_file, resolve_asset_file_in, sequence_frame_paths,
+    AssetFingerprint, IMAGE_EXTENSIONS, MEDIA_IO_BUFFER_BYTES, MediaIoStats, asset_fingerprint,
+    asset_fingerprint_path, is_image_path, media_io_stats, resolve_asset_file,
+    resolve_asset_file_in, sequence_frame_paths,
 };
 pub use probe::encoders;
 pub use probe::{
@@ -83,6 +94,11 @@ pub use probe::{
     probe_summary_by_path, probe_summary_by_path_cancellable, spawn_codec_probe,
     spawn_codec_probe_with_refresh,
 };
+pub use scheduler::{
+    CUT_LOOKAHEAD_FRAMES, CUT_LOOKAHEAD_HORIZON_US, CUT_LOOKAHEAD_MAX_FRAMES,
+    CUT_LOOKAHEAD_MIN_FRAMES, MediaDecodeMode, MediaPriority, MediaRequest, MediaRequestHandle,
+    MediaScheduler, MediaSchedulerConfig, MediaSchedulerStats, MediaStreamKey,
+};
 pub use thumbnails::{
     DEFAULT_THUMBNAIL_QUOTA_BYTES, MAX_THUMBNAIL_BATCH_TARGETS, THUMBNAIL_BYTES, THUMBNAIL_HEIGHT,
     THUMBNAIL_WIDTH, ThumbnailBatchRequest, ThumbnailBatchResult, ThumbnailCache, ThumbnailEntry,
@@ -90,7 +106,7 @@ pub use thumbnails::{
     spawn_thumbnail_batch,
 };
 pub use video::cache;
-pub use video::{FrameCache, FrameCacheConfig, FrameCacheKey, MediaEngine};
+pub use video::{FrameCache, FrameCacheConfig, FrameCacheKey, HwDecodeLimiter, MediaEngine};
 
 mod logging;
 pub use logging::install_ffmpeg_logging;

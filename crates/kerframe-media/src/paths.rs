@@ -20,11 +20,16 @@
 //! untrusted protocol-looking names never trigger network or pseudo-protocol access.
 use std::cmp::Ordering;
 use std::ffi::CString;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 
 use kerframe_core::{Asset, AssetStatus};
-use rsmpeg::avformat::AVFormatContextInput;
-use rsmpeg::avutil::AVDictionary;
+use rsmpeg::avformat::{AVFormatContextInput, AVIOContextContainer, AVIOContextCustom};
+use rsmpeg::avutil::{AVDictionary, AVMem};
+use rsmpeg::ffi;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::MediaError;
@@ -389,13 +394,170 @@ pub(crate) fn media_file_url(path: &Path) -> Result<CString, MediaError> {
     })
 }
 
-/// Opens a local media file through FFmpeg with an absolute `file:` URL and a `file`-only
-/// protocol whitelist.
+/// Size of the custom `AVIOContext` buffer for local media inputs (within the documented
+/// 1–4 MiB range). A large read-ahead buffer removes tiny random reads on multi-stream 4K
+/// playback and seeking.
+pub const MEDIA_IO_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+/// Process-wide counters of custom local-media I/O (useful for diagnostics and tests).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MediaIoStats {
+    pub reads: u64,
+    pub bytes_read: u64,
+    pub seeks: u64,
+    pub buffer_bytes: usize,
+}
+
+static MEDIA_IO_READS: AtomicU64 = AtomicU64::new(0);
+static MEDIA_IO_BYTES: AtomicU64 = AtomicU64::new(0);
+static MEDIA_IO_SEEKS: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of process-wide custom `AVIOContext` counters.
+#[must_use]
+pub fn media_io_stats() -> MediaIoStats {
+    MediaIoStats {
+        reads: MEDIA_IO_READS.load(AtomicOrdering::Relaxed),
+        bytes_read: MEDIA_IO_BYTES.load(AtomicOrdering::Relaxed),
+        seeks: MEDIA_IO_SEEKS.load(AtomicOrdering::Relaxed),
+        buffer_bytes: MEDIA_IO_BUFFER_BYTES,
+    }
+}
+
+fn open_media_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        return std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path);
+    }
+    #[cfg(not(windows))]
+    {
+        let file = File::open(path)?;
+        hint_sequential_io(&file);
+        Ok(file)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "posix_fadvise sequential-read hint is a validated file-descriptor call in kerframe-media"
+)]
+fn hint_sequential_io(file: &File) {
+    use std::os::unix::io::AsRawFd as _;
+    const POSIX_FADV_SEQUENTIAL: i32 = 2;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    // SAFETY: `file` owns a valid file descriptor for the duration of the call;
+    // posix_fadvise does not transfer ownership or invalidate the descriptor.
+    unsafe {
+        let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_SEQUENTIAL);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "fcntl F_RDAHEAD sequential-read hint is a validated file-descriptor call in kerframe-media"
+)]
+fn hint_sequential_io(file: &File) {
+    use std::os::raw::c_int;
+    use std::os::unix::io::AsRawFd as _;
+    const F_RDAHEAD: c_int = 45;
+    unsafe extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+    // SAFETY: `file` owns a valid file descriptor for the duration of the call; F_RDAHEAD
+    // takes one integer argument and does not alter descriptor ownership.
+    unsafe {
+        let _ = fcntl(file.as_raw_fd(), F_RDAHEAD, 1_i32);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn hint_sequential_io(_file: &File) {}
+
+const SEEK_SET: i32 = 0;
+const SEEK_CUR: i32 = 1;
+const SEEK_END: i32 = 2;
+const SEEK_FORCE: i32 = 0x20000;
+const AVSEEK_SIZE: i32 = 0x10000;
+
+fn seek_media_file(file: &mut File, offset: i64, whence: i32) -> i64 {
+    if whence & AVSEEK_SIZE != 0 {
+        return file
+            .metadata()
+            .ok()
+            .and_then(|metadata| i64::try_from(metadata.len()).ok())
+            .unwrap_or_else(|| i64::from(ffi::AVERROR(ffi::EIO)));
+    }
+    let target = match whence & !SEEK_FORCE & 0xFFFF {
+        SEEK_SET => match u64::try_from(offset) {
+            Ok(position) => SeekFrom::Start(position),
+            Err(_) => return i64::from(ffi::AVERROR(ffi::EINVAL)),
+        },
+        SEEK_CUR => SeekFrom::Current(offset),
+        SEEK_END => SeekFrom::End(offset),
+        _ => return i64::from(ffi::AVERROR(ffi::EINVAL)),
+    };
+    match file.seek(target) {
+        Ok(position) => {
+            i64::try_from(position).unwrap_or_else(|_| i64::from(ffi::AVERROR(ffi::EIO)))
+        }
+        Err(_) => i64::from(ffi::AVERROR(ffi::EIO)),
+    }
+}
+
+/// Opens a local media file through FFmpeg with an absolute `file:` URL, a `file`-only
+/// protocol whitelist and a custom `AVIOContext` backed by a 2 MiB sequential-read buffer.
 pub(crate) fn open_media_input(path: &Path) -> Result<AVFormatContextInput, MediaError> {
     let url = media_file_url(path)?;
+    let file = open_media_file(path)?;
+    let file = Arc::new(Mutex::new(file));
+    let read_file = Arc::clone(&file);
+    let seek_file = file;
+    let read_cb: rsmpeg::avformat::ReadPacketCallback = Box::new(move |_data, buf| {
+        let mut guard = match read_file.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.read(buf) {
+            Ok(0) => ffi::AVERROR_EOF,
+            Ok(read) => {
+                MEDIA_IO_READS.fetch_add(1, AtomicOrdering::Relaxed);
+                MEDIA_IO_BYTES.fetch_add(read as u64, AtomicOrdering::Relaxed);
+                i32::try_from(read).unwrap_or_else(|_| ffi::AVERROR(ffi::EIO))
+            }
+            Err(_) => ffi::AVERROR(ffi::EIO),
+        }
+    });
+    let seek_cb: rsmpeg::avformat::SeekCallback = Box::new(move |_data, offset, whence| {
+        let mut guard = match seek_file.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let result = seek_media_file(&mut guard, offset, whence);
+        if result >= 0 && whence & AVSEEK_SIZE == 0 {
+            MEDIA_IO_SEEKS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        result
+    });
+    let io = AVIOContextCustom::alloc_context(
+        AVMem::new(MEDIA_IO_BUFFER_BYTES),
+        false,
+        Vec::new(),
+        Some(read_cb),
+        None,
+        Some(seek_cb),
+    );
     let mut options = Some(AVDictionary::new(c"protocol_whitelist", c"file", 0));
     let input = AVFormatContextInput::builder()
         .url(&url)
+        .io_context(AVIOContextContainer::Custom(io))
         .options(&mut options)
         .open()
         .map_err(|err| {
@@ -519,11 +681,32 @@ fn fingerprint_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> Sourc
 #[cfg(test)]
 mod tests {
     use super::{
-        PrintfPattern, media_file_url_string, natural_cmp_names, parse_printf_pattern,
-        sequence_frame_paths, split_trailing_number,
+        PrintfPattern, SEEK_SET, media_file_url_string, natural_cmp_names, parse_printf_pattern,
+        seek_media_file, sequence_frame_paths, split_trailing_number,
     };
+    use rsmpeg::ffi;
     use std::cmp::Ordering;
+    use std::io::Write as _;
     use std::path::Path;
+
+    #[test]
+    fn media_seek_rejects_negative_set_and_reports_av_errors() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("seek.bin");
+        let mut file = std::fs::File::create(&path).expect("temp file");
+        file.write_all(b"0123456789").expect("write temp file");
+        let mut file = std::fs::File::open(&path).expect("open temp file");
+        assert_eq!(
+            seek_media_file(&mut file, -1, SEEK_SET),
+            i64::from(ffi::AVERROR(ffi::EINVAL))
+        );
+        assert_eq!(seek_media_file(&mut file, 4, SEEK_SET), 4);
+        assert_eq!(
+            seek_media_file(&mut file, 9_999, 0x7FFF),
+            i64::from(ffi::AVERROR(ffi::EINVAL))
+        );
+        assert_eq!(seek_media_file(&mut file, 0, super::AVSEEK_SIZE), 10);
+    }
 
     #[test]
     fn parses_printf_patterns() {

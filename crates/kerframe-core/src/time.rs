@@ -14,6 +14,25 @@ use serde::{Deserialize, Serialize};
 /// Integer microseconds used for every timeline and keyframe timestamp.
 pub type TimeUs = i64;
 
+/// Tolerance in microseconds for the "last frame with PTS <= target" rule.
+///
+/// Microsecond-rounded fractional-rate PTS can differ by one or two microseconds from a
+/// rounded timeline boundary (`23.976/29.97/59.94`); the same tolerance is shared by
+/// `FramePtsIndex`, the decoder, the renderer and audio placement.
+pub const FRAME_PTS_TOLERANCE_US: TimeUs = 2;
+
+/// Returns whether `pts_us` can represent the frame selected for `target_us`.
+#[must_use]
+pub const fn frame_pts_le_target(pts_us: TimeUs, target_us: TimeUs) -> bool {
+    pts_us <= target_us.saturating_add(FRAME_PTS_TOLERANCE_US)
+}
+
+/// Returns the inclusive target timestamp used by the shared frame-selection rule.
+#[must_use]
+pub const fn frame_target_ceiling(target_us: TimeUs) -> TimeUs {
+    target_us.saturating_add(FRAME_PTS_TOLERANCE_US)
+}
+
 /// Exact rational number, used for frame rates such as `30000/1001`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rational {
@@ -38,6 +57,20 @@ impl Rational {
 
     pub fn as_f64(&self) -> f64 {
         self.num as f64 / self.den as f64
+    }
+
+    /// Whether this rational is one of the fractional NTSC rates with an exact
+    /// `1001` denominator (`24000/1001`, `30000/1001`, `60000/1001`, or an equivalent form).
+    #[must_use]
+    pub fn is_fractional_ntsc(&self) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        let num = i128::from(self.num);
+        let den = i128::from(self.den);
+        [24_000_i128, 30_000, 60_000]
+            .into_iter()
+            .any(|rate| num * 1_001 == den * rate)
     }
 
     /// Parses `num/den` (or a plain integer) strings used by ffprobe.
@@ -200,4 +233,34 @@ pub fn seconds_to_us(seconds: f64) -> Option<TimeUs> {
         return None;
     }
     Some(us as TimeUs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FRAME_PTS_TOLERANCE_US, Rational, frame_pts_le_target, frame_target_ceiling};
+
+    #[test]
+    fn fractional_ntsc_rules_and_shared_boundary_tolerance() {
+        for (num, den) in [
+            (24_000, 1_001),
+            (30_000, 1_001),
+            (60_000, 1_001),
+            (48_000, 2_002),
+        ] {
+            assert!(Rational::new(num, den).is_fractional_ntsc());
+        }
+        for (num, den) in [(30, 1), (30_000, 1_000), (25, 1), (60_000, 1_002)] {
+            assert!(!Rational::new(num, den).is_fractional_ntsc());
+        }
+        assert_eq!(FRAME_PTS_TOLERANCE_US, 2);
+        assert_eq!(frame_target_ceiling(16_683), 16_685);
+        assert!(frame_pts_le_target(16_684, 16_683));
+        assert!(frame_pts_le_target(16_685, 16_683));
+        assert!(!frame_pts_le_target(16_686, 16_683));
+        // Half-to-even rounding for 59.94/23.976/29.97 frame boundaries.
+        assert_eq!(Rational::new(60_000, 1_001).frame_to_us_round(1), 16_683);
+        assert_eq!(Rational::new(60_000, 1_001).frame_to_us_round(2), 33_367);
+        assert_eq!(Rational::new(24_000, 1_001).frame_to_us_round(1), 41_708);
+        assert_eq!(Rational::new(30_000, 1_001).frame_to_us_round(1), 33_367);
+    }
 }

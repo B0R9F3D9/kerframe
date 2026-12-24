@@ -707,6 +707,12 @@ pub enum MediaError {
     #[error("JSON error: {0}")]
     Json(String),
 
+    #[error("request cancelled: {0}")]
+    Cancelled(String),
+
+    #[error("shared packet ring cursor stale: {0}")]
+    PacketRingStale(String),
+
     #[error("core error: {0}")]
     Core(#[from] CoreError),
 
@@ -916,6 +922,8 @@ pub struct DecodeStats {
     pub seeks: u64,
     /// Number of decoded video frames produced by FFmpeg decoders.
     pub frames_decoded: u64,
+    /// Decoded frames dropped while advancing to the requested timestamp.
+    pub frames_skipped: u64,
     /// Actual video decoder path last used (`cuda`, `vulkan`, `vaapi`, `cpu`, or `none`).
     pub video_decoder: &'static str,
     /// Why the CPU decoder was used instead of a requested hardware decoder.
@@ -927,6 +935,7 @@ impl Default for DecodeStats {
         Self {
             seeks: 0,
             frames_decoded: 0,
+            frames_skipped: 0,
             video_decoder: "none",
             decoder_fallback_reason: None,
         }

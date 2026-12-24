@@ -37,15 +37,37 @@ struct Unit {
 }
 
 impl StreamingMediaSource {
-    pub(crate) fn new(project_dir: Option<PathBuf>) -> Result<Self, AudioError> {
-        Self::with_cache(project_dir, AudioConformCache::user())
+    pub(crate) fn new_with_shared_packet_rings(
+        project_dir: Option<PathBuf>,
+        shared_packet_rings: Arc<kerframe_media::SharedPacketRingCache>,
+    ) -> Result<Self, AudioError> {
+        Self::with_cache_and_shared_packet_rings(
+            project_dir,
+            AudioConformCache::user(),
+            shared_packet_rings,
+        )
     }
 
+    #[cfg(test)]
     fn with_cache(
         project_dir: Option<PathBuf>,
         cache: Option<AudioConformCache>,
     ) -> Result<Self, AudioError> {
-        let hub = AudioStreamHub::new(cache, project_dir).map_err(audio_error)?;
+        Self::with_cache_and_shared_packet_rings(
+            project_dir,
+            cache,
+            Arc::new(kerframe_media::SharedPacketRingCache::new()),
+        )
+    }
+
+    fn with_cache_and_shared_packet_rings(
+        project_dir: Option<PathBuf>,
+        cache: Option<AudioConformCache>,
+        shared_packet_rings: Arc<kerframe_media::SharedPacketRingCache>,
+    ) -> Result<Self, AudioError> {
+        let hub =
+            AudioStreamHub::new_with_shared_packet_rings(cache, project_dir, shared_packet_rings)
+                .map_err(audio_error)?;
         Ok(Self {
             hub,
             units: Vec::new(),

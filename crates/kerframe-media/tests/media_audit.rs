@@ -568,7 +568,9 @@ fn cache_key_uses_exact_frame_pts_forward_and_reverse_on_cfr_30fps() -> TestResu
     let stats_after_hits = forward_engine.cache_stats();
     assert_eq!(stats_after_hits.hits, times.len() as u64);
     assert_eq!(stats_after_hits.misses, times.len() as u64);
-    let just_before = forward_engine.decode_frame_at(&asset, 66_666)?;
+    // The shared selection rule allows +2 us at rounded boundaries; 66_664 is clearly before
+    // the 66_667 frame.
+    let just_before = forward_engine.decode_frame_at(&asset, 66_664)?;
     assert_eq!(just_before, forward_frames[1]);
     assert_eq!(forward_engine.cache_stats().hits, times.len() as u64 + 1);
 

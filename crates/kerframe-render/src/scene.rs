@@ -77,6 +77,9 @@ use crate::color::linear_premultiplied;
 pub struct SceneRenderOptions {
     /// Temporarily disable all clip effects/color grading in preview scenes only.
     pub bypass_all_fx: bool,
+    /// Interactive scrub bypass: heavy multi-pass FX will consume this once implemented; it
+    /// must keep one-pass ColorGrade/LUT active in the Layer Uber-Shader to avoid color flicker.
+    pub interactive_scrub: bool,
 }
 
 /// Sampled ColorGrade parameters applied by the layer shader.

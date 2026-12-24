@@ -110,6 +110,7 @@ fn bypass_all_fx_and_geometry_override_enter_view_and_root_hashes() {
     let base = request(&snapshot, 0, PreviewScale::Full);
     let bypass = PreviewRequest {
         bypass_all_fx: true,
+        scrub_min_scale: PreviewScale::Eighth,
         ..base.clone()
     };
     assert_ne!(base.view_key(), bypass.view_key());
@@ -187,6 +188,43 @@ fn interactive_scrub_downscales_effective_scale_dims_and_hashes()
         let non_scrub = request(&project, 0, scale);
         assert_eq!(non_scrub.render_dimensions(), scale.scaled(16, 16));
         assert_ne!(req.view_key(), non_scrub.view_key());
+    }
+    Ok(())
+}
+
+#[test]
+fn interactive_scrub_min_scale_floor_clamps_downscale_but_never_upscales_base()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = snapshot(project_with_canvas(16, 16));
+    for (base, min, expected) in [
+        (PreviewScale::Full, PreviewScale::Half, PreviewScale::Half),
+        (
+            PreviewScale::Full,
+            PreviewScale::Quarter,
+            PreviewScale::Quarter,
+        ),
+        (PreviewScale::Half, PreviewScale::Half, PreviewScale::Half),
+        (
+            PreviewScale::Half,
+            PreviewScale::Eighth,
+            PreviewScale::Quarter,
+        ),
+        (
+            PreviewScale::Quarter,
+            PreviewScale::Half,
+            PreviewScale::Quarter,
+        ),
+        (
+            PreviewScale::Eighth,
+            PreviewScale::Half,
+            PreviewScale::Eighth,
+        ),
+    ] {
+        let mut request = request(&project, 0, base);
+        request.interactive_scrub = true;
+        request.scrub_min_scale = min;
+        assert_eq!(request.effective_scale(), expected);
+        assert_eq!(request.render_dimensions(), expected.scaled(16, 16));
     }
     Ok(())
 }

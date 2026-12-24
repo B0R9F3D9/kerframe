@@ -8,3 +8,4 @@ pub(crate) mod session;
 
 pub use cache::{FrameCache, FrameCacheConfig, FrameCacheKey};
 pub use engine::MediaEngine;
+pub use hwaccel::HwDecodeLimiter;

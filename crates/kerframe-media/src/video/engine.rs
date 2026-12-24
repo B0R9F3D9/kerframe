@@ -34,15 +34,17 @@
 //! assert!(set.frames[0].validate_layout().is_ok());
 //! # Ok::<(), kerframe_media::MediaError>(())
 //! ```
+use std::borrow::Borrow;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use directories::ProjectDirs;
 use kerframe_core::{
-    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, AssetId, AssetKind, Rational, TimeUs,
-    TrackId,
+    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, AssetId, AssetKind, HardwareSettings,
+    Rational, TimeUs, TrackId,
 };
 use rustc_hash::FxHashMap;
 
@@ -52,14 +54,15 @@ use crate::contract::{
     MAX_FRAME_OFFSETS, MediaError, VideoFrame,
 };
 use crate::index::{FramePtsIndex, IndexStream, PtsIndexJob, resolve_stream, spawn_packet_index};
+use crate::packet_ring::SharedPacketRingCache;
 use crate::paths::{
     SourceFingerprint, ensure_online, fingerprint_file, is_image_path, parse_printf_pattern,
     resolve_asset_file_in, sequence_frame_paths, split_trailing_number,
 };
 use crate::video::cache::{FrameCache, FrameCacheConfig, FrameCacheKey};
-use crate::video::hwaccel::HwDeviceCache;
+use crate::video::hwaccel::{HwDecodeLimiter, HwDeviceCache};
 
-use super::session::{VideoSession, decode_first_frame, frame_period_us};
+use super::session::{VideoOpenConfig, VideoSession, decode_first_frame, frame_period_us};
 
 /// Maximum number of simultaneously open per-asset video decoder sessions.
 const MAX_OPEN_SESSIONS: usize = 8;
@@ -92,6 +95,12 @@ struct SessionEntry {
 struct StreamResolution {
     is_primary: bool,
     index: Option<Arc<FramePtsIndex>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VideoDecodeMode {
+    Exact,
+    ScrubKeyframe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +200,9 @@ pub struct MediaEngine {
     pts_index_jobs: FxHashMap<(AssetId, i32), PtsIndexJob>,
     pts_cache_dir: Option<PathBuf>,
     allow_hw: bool,
+    hardware: HardwareSettings,
+    hw_limiter: Arc<HwDecodeLimiter>,
+    packet_rings: Option<Arc<SharedPacketRingCache>>,
     project_dir: Option<PathBuf>,
     peaks_cache_dir: Option<PathBuf>,
     source_stamps: FxHashMap<AssetId, (SourceStamp, u64)>,
@@ -234,6 +246,9 @@ impl MediaEngine {
             pts_index_jobs: FxHashMap::default(),
             pts_cache_dir: default_pts_cache_dir(),
             allow_hw: true,
+            hardware: HardwareSettings::default(),
+            hw_limiter: Arc::new(HwDecodeLimiter::from_settings(&HardwareSettings::default())),
+            packet_rings: None,
             project_dir: None,
             peaks_cache_dir: None,
             source_stamps: FxHashMap::default(),
@@ -251,6 +266,50 @@ impl MediaEngine {
         self.sessions.clear();
         self.hw_devices = HwDeviceCache::new();
         self
+    }
+
+    /// Applies `settings.json.hardware` decoder policy, session limit and CPU thread budget.
+    pub fn with_hardware_settings<S: Borrow<HardwareSettings>>(mut self, hardware: S) -> Self {
+        let hardware = hardware.borrow();
+        self.hardware = hardware.clone();
+        self.hw_limiter = Arc::new(HwDecodeLimiter::from_settings(hardware));
+        self.sessions.clear();
+        self.hw_devices = HwDeviceCache::new();
+        self
+    }
+
+    /// Alias for [`Self::with_hardware_settings`].
+    pub fn with_hardware<S: Borrow<HardwareSettings>>(self, hardware: S) -> Self {
+        self.with_hardware_settings(hardware)
+    }
+
+    /// Returns the active hardware decode settings.
+    #[must_use]
+    pub fn hardware_settings(&self) -> &HardwareSettings {
+        &self.hardware
+    }
+
+    /// Shares the hardware decoder session limiter with sibling engines (for example one
+    /// `MediaScheduler` worker per visible stream).
+    pub fn with_hw_decode_limiter(mut self, limiter: Arc<HwDecodeLimiter>) -> Self {
+        self.hw_limiter = limiter;
+        self.sessions.clear();
+        self
+    }
+
+    /// Shares `(Demuxer, PacketRing)` readers keyed by `(AssetId, time_cluster)`.
+    pub fn with_shared_packet_rings(mut self, rings: Arc<SharedPacketRingCache>) -> Self {
+        self.packet_rings = Some(rings);
+        self.sessions.clear();
+        self
+    }
+
+    /// Replaces decoder policy for subsequent sessions without discarding cached frames.
+    pub fn set_hardware_settings(&mut self, hardware: HardwareSettings) {
+        self.hardware = hardware;
+        self.hw_limiter = Arc::new(HwDecodeLimiter::from_settings(&self.hardware));
+        self.sessions.clear();
+        self.hw_devices = HwDeviceCache::new();
     }
 
     /// Configures the project root used to resolve relative asset paths (builder style).
@@ -415,7 +474,7 @@ impl MediaEngine {
         asset: &Asset,
         source_time_us: TimeUs,
     ) -> Result<VideoFrame, MediaError> {
-        self.decode_frame_for(asset, source_time_us, None, None, 0)
+        self.decode_frame_for(asset, source_time_us, None, None, 0, None)
     }
 
     fn decode_frame_for(
@@ -425,6 +484,7 @@ impl MediaEngine {
         stream_index: Option<u32>,
         lane: Option<&TrackId>,
         lane_slot: u8,
+        cancel: Option<&AtomicBool>,
     ) -> Result<VideoFrame, MediaError> {
         ensure_online(asset)?;
         if matches!(asset.kind, AssetKind::Audio | AssetKind::Lut) {
@@ -483,6 +543,7 @@ impl MediaEngine {
                     &resolution,
                     lane,
                     lane_slot,
+                    cancel,
                 )
             }
             AssetKind::ImageSequence => self.decode_sequence_frame(asset, clamped),
@@ -708,6 +769,10 @@ impl MediaEngine {
         Ok(StreamResolution { is_primary, index })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal resolved-stream path threads cancellation alongside existing inputs"
+    )]
     fn decode_video_resolved(
         &mut self,
         asset: &Asset,
@@ -718,16 +783,67 @@ impl MediaEngine {
         resolution: &StreamResolution,
         lane: Option<&TrackId>,
         lane_slot: u8,
+        cancel: Option<&AtomicBool>,
     ) -> Result<VideoFrame, MediaError> {
+        self.decode_video_resolved_mode(
+            asset,
+            path,
+            fingerprint,
+            source_time_us,
+            requested_stream,
+            resolution,
+            lane,
+            lane_slot,
+            VideoDecodeMode::Exact,
+            cancel,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal decoder path threads mode alongside the existing resolved stream inputs"
+    )]
+    fn decode_video_resolved_mode(
+        &mut self,
+        asset: &Asset,
+        path: &Path,
+        fingerprint: &SourceFingerprint,
+        source_time_us: TimeUs,
+        requested_stream: Option<u32>,
+        resolution: &StreamResolution,
+        lane: Option<&TrackId>,
+        lane_slot: u8,
+        mode: VideoDecodeMode,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<VideoFrame, MediaError> {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(MediaError::Cancelled("video decode cancelled".to_owned()));
+        }
         let clamped = source_time_us.max(0);
         let target = match resolution.index.as_ref() {
             Some(index) => index.resolve_pts(clamped).unwrap_or(clamped),
             None => clamped,
         };
-        if resolution.is_primary
-            && let Some(frame) = self.cache.get(&(asset.id.clone(), target))
-        {
-            return Ok(frame);
+        let indexed_scrub_keyframe = (mode == VideoDecodeMode::ScrubKeyframe)
+            .then(|| {
+                resolution
+                    .index
+                    .as_ref()
+                    .and_then(|index| index.nearest_keyframe_pts_le(clamped))
+            })
+            .flatten();
+        if resolution.is_primary {
+            let cache_key = match mode {
+                VideoDecodeMode::Exact => Some(target),
+                // Only look up a scrub keyframe when the PTS index actually identified one;
+                // otherwise the resolved target may be an arbitrary non-keyframe timestamp.
+                VideoDecodeMode::ScrubKeyframe => indexed_scrub_keyframe,
+            };
+            if let Some(key) = cache_key
+                && let Some(frame) = self.cache.get(&(asset.id.clone(), key))
+            {
+                return Ok(frame);
+            }
         }
         let (frame, is_primary) = self.decode_video_frame(
             asset,
@@ -737,14 +853,101 @@ impl MediaEngine {
             requested_stream,
             lane,
             lane_slot,
+            mode,
+            cancel,
         )?;
         // Cache only under the actual decoded PTS so an index/timestamp mismatch cannot poison
         // entries for neighboring targets.
         if is_primary {
+            // Cache only under the actual decoded PTS; never alias a keyframe under a foreign
+            // target timestamp (which would poison exact post-scrub lookups).
             self.cache
                 .insert((asset.id.clone(), frame.meta.pts_us), frame.clone());
         }
         Ok(frame)
+    }
+
+    /// Latest-wins scrub decode: returns one decoded keyframe packet (with `AVDISCARD_NONKEY`)
+    /// without walking P/B packets, addressed by the same `(asset, stream, lane)` session key.
+    pub fn decode_scrub_frame_at(
+        &mut self,
+        asset: &Asset,
+        source_time_us: TimeUs,
+    ) -> Result<VideoFrame, MediaError> {
+        self.decode_scrub_frame_for(asset, source_time_us, None, None, 0)
+    }
+
+    /// Stream/lane-aware scrub decode variant.
+    pub fn decode_scrub_frame_for(
+        &mut self,
+        asset: &Asset,
+        source_time_us: TimeUs,
+        stream_index: Option<u32>,
+        lane: Option<&TrackId>,
+        lane_slot: u8,
+    ) -> Result<VideoFrame, MediaError> {
+        self.decode_scrub_frame_cancellable(
+            asset,
+            source_time_us,
+            stream_index,
+            lane,
+            lane_slot,
+            None,
+        )
+    }
+
+    /// Cooperative-cancellable scrub decode used by [`MediaScheduler`].
+    pub fn decode_scrub_frame_cancellable(
+        &mut self,
+        asset: &Asset,
+        source_time_us: TimeUs,
+        stream_index: Option<u32>,
+        lane: Option<&TrackId>,
+        lane_slot: u8,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<VideoFrame, MediaError> {
+        ensure_online(asset)?;
+        match asset.kind {
+            AssetKind::Video => {
+                self.poll_pts_index_jobs();
+                let (path, fingerprint) = self.prepare_video_source(asset)?;
+                let resolution = self
+                    .resolve_request_resolution(
+                        asset,
+                        &path,
+                        &fingerprint,
+                        stream_index,
+                        lane,
+                        lane_slot,
+                    )
+                    .unwrap_or_else(|error| {
+                        tracing::debug!(
+                            asset = %asset.id,
+                            error = %error,
+                            "video stream metadata unavailable before scrub decode"
+                        );
+                        StreamResolution {
+                            is_primary: stream_index.is_none(),
+                            index: None,
+                        }
+                    });
+                self.decode_video_resolved_mode(
+                    asset,
+                    &path,
+                    &fingerprint,
+                    source_time_us.max(0),
+                    stream_index,
+                    &resolution,
+                    lane,
+                    lane_slot,
+                    VideoDecodeMode::ScrubKeyframe,
+                    cancel,
+                )
+            }
+            _ => {
+                self.decode_frame_for(asset, source_time_us, stream_index, lane, lane_slot, cancel)
+            }
+        }
     }
 
     fn decode_sequence_frame(
@@ -984,6 +1187,10 @@ impl MediaEngine {
         true
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal decoder loop threads exact/scrub mode alongside existing session inputs"
+    )]
     fn decode_video_frame(
         &mut self,
         asset: &Asset,
@@ -993,6 +1200,8 @@ impl MediaEngine {
         requested_stream: Option<u32>,
         lane: Option<&TrackId>,
         lane_slot: u8,
+        mode: VideoDecodeMode,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(VideoFrame, bool), MediaError> {
         let fps_fallback_us = frame_period_us(asset.metadata.fps);
         let mut excluded: Vec<&'static str> = Vec::new();
@@ -1026,18 +1235,31 @@ impl MediaEngine {
             let clock = self.next_clock();
             let mut stats = self.stats.get();
             let buffer_pool = &self.buffer_pool;
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(MediaError::Cancelled("video decode cancelled".to_owned()));
+            }
             let (hw_name, fallback_reason, attempt) = match self.sessions.get_mut(&key) {
                 Some(entry) => {
                     entry.last_used = clock;
                     let hw_name = entry.session.hw_name();
                     let fallback_reason = entry.session.fallback_reason();
-                    let result = entry.session.decode_at(
-                        source_time_us,
-                        &asset.metadata,
-                        fps_fallback_us,
-                        buffer_pool,
-                        &mut stats,
-                    );
+                    let result = match mode {
+                        VideoDecodeMode::Exact => entry.session.decode_at(
+                            source_time_us,
+                            &asset.metadata,
+                            fps_fallback_us,
+                            buffer_pool,
+                            &mut stats,
+                            cancel,
+                        ),
+                        VideoDecodeMode::ScrubKeyframe => entry.session.decode_scrub_keyframe(
+                            source_time_us,
+                            &asset.metadata,
+                            buffer_pool,
+                            &mut stats,
+                            cancel,
+                        ),
+                    };
                     (hw_name, fallback_reason, result)
                 }
                 None => (
@@ -1070,6 +1292,18 @@ impl MediaEngine {
                     return Ok((frame, is_primary));
                 }
                 Err(err) => {
+                    if matches!(err, MediaError::Cancelled(_)) {
+                        if let Some(entry) = self.sessions.get_mut(&key) {
+                            entry.session.reset_after_cancel();
+                        }
+                        self.stats.set(stats);
+                        return Err(err);
+                    }
+                    if is_input_or_cancel_error(&err) {
+                        self.stats.set(stats);
+                        self.sessions.remove(&key);
+                        return Err(err);
+                    }
                     let Some(hw_name) = hw_name else {
                         self.stats.set(stats);
                         return Err(err);
@@ -1154,11 +1388,18 @@ impl MediaEngine {
             return Ok(key);
         }
 
+        let open_config = VideoOpenConfig {
+            allow_hw: self.allow_hw,
+            hardware: &self.hardware,
+            hw_limiter: Some(&self.hw_limiter),
+            packet_rings: self.packet_rings.as_ref(),
+        };
         let mut session = VideoSession::open(
+            &asset.id,
             path,
             fingerprint.clone(),
             requested_stream,
-            self.allow_hw,
+            &open_config,
             asset.metadata.has_alpha,
             &mut self.hw_devices,
             excluded,
@@ -1216,12 +1457,21 @@ impl MediaEngine {
     }
 }
 
-impl FrameProvider for MediaEngine {
-    fn export_stats(&self) -> Option<(CacheStats, DecodeStats)> {
-        Some((self.cache_stats(), self.decode_stats()))
+impl MediaEngine {
+    /// Decodes a frame request with an optional cooperative cancellation flag.
+    pub fn frames_with_cancel(
+        &mut self,
+        request: &FrameRequest<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<FrameSet, MediaError> {
+        self.decode_frames(request, cancel)
     }
 
-    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+    fn decode_frames(
+        &mut self,
+        request: &FrameRequest<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<FrameSet, MediaError> {
         let offsets = request.offsets.as_slice();
         if offsets.is_empty() {
             return Ok(FrameSet { frames: Vec::new() });
@@ -1234,6 +1484,7 @@ impl FrameProvider for MediaEngine {
                 request.stream_index,
                 request.virtual_lane,
                 request.virtual_lane_slot,
+                cancel,
             )?));
         }
         let len = offsets.len();
@@ -1308,6 +1559,7 @@ impl FrameProvider for MediaEngine {
                             resolution,
                             request.virtual_lane,
                             request.virtual_lane_slot,
+                            cancel,
                         )?
                     } else {
                         self.decode_frame_for(
@@ -1316,6 +1568,7 @@ impl FrameProvider for MediaEngine {
                             request.stream_index,
                             request.virtual_lane,
                             request.virtual_lane_slot,
+                            cancel,
                         )?
                     };
                     prev = Some((target_pts_us, frame.clone()));
@@ -1332,6 +1585,30 @@ impl FrameProvider for MediaEngine {
             );
         }
         Ok(FrameSet { frames })
+    }
+}
+
+impl FrameProvider for MediaEngine {
+    fn export_stats(&self) -> Option<(CacheStats, DecodeStats)> {
+        Some((self.cache_stats(), self.decode_stats()))
+    }
+
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+        self.decode_frames(request, None)
+    }
+}
+
+fn is_input_or_cancel_error(error: &MediaError) -> bool {
+    match error {
+        MediaError::Cancelled(_) | MediaError::PacketRingStale(_) => true,
+        MediaError::Decode(message) => {
+            message.contains("video stream ended at")
+                || message.contains("truncated or corrupt stream")
+                || message.contains("shared packet reader")
+                || message.contains("failed to read video packet")
+        }
+        MediaError::AssetOffline(_) | MediaError::Io(_) | MediaError::InvalidData(_) => true,
+        _ => false,
     }
 }
 

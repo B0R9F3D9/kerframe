@@ -94,6 +94,7 @@ fn paused_preview_request(
         preview_override,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     }
 }
 
@@ -793,3 +794,4 @@ mod tests_35;
 mod tests_36;
 mod tests_37;
 mod tests_38;
+mod tests_39;

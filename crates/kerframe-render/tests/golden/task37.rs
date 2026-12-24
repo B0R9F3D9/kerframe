@@ -63,6 +63,7 @@ fn bypass_all_fx_affects_preview_only_and_matches_effect_free_scene() {
             None,
             SceneRenderOptions {
                 bypass_all_fx: true,
+                interactive_scrub: false,
             },
         )
         .expect("bypassed frame");

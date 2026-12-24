@@ -32,6 +32,7 @@ fn zoom_scroll_wheel_and_fit_do_not_rerender_preview_or_change_playhead()
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     let frame = renderer
         .wait_for_request(&expected, Duration::from_secs(2))
@@ -372,6 +373,7 @@ fn move_tool_drag_commits_single_transaction_and_preview_override_without_engine
         preview_override: Some(preview_override),
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     assert!(
         renderer
@@ -974,6 +976,7 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     let quiet_redraw = widget_event(
         &widget,
@@ -1058,6 +1061,7 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     let release_frame = renderer
         .wait_for_request(&release_request, Duration::from_secs(2))
@@ -1127,6 +1131,7 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     let cancel_frame = renderer
         .wait_for_request(&cancel_request, Duration::from_secs(2))
@@ -1184,6 +1189,7 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
         preview_override: None,
         interactive_scrub: false,
         bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
     };
     let razor_frame = renderer
         .wait_for_request(&razor_request, Duration::from_secs(2))

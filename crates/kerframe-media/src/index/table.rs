@@ -6,7 +6,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kerframe_core::TimeUs;
+use kerframe_core::{TimeUs, frame_pts_le_target, frame_target_ceiling};
 use rsmpeg::avformat::{AVFormatContextInput, AVStreamRef};
 use rsmpeg::avutil::AVRational;
 use rsmpeg::ffi;
@@ -22,7 +22,21 @@ use crate::util::{
 const CACHE_MAGIC: &[u8; 8] = b"KFPSIX01";
 const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_HEADER: usize = 64 * 1024;
-const SEEK_PENALTY_FRAMES: usize = 14;
+/// Adaptive forward-coalescing penalties from `MEDIA_AND_RENDER.md` 1.1.
+pub const CPU_SEEK_PENALTY_FRAMES: usize = 14;
+pub const HW_SEEK_PENALTY_FRAMES: usize = 36;
+/// Backwards-compatible default penalty for callers without decoder mode information.
+pub const SEEK_PENALTY_FRAMES: usize = CPU_SEEK_PENALTY_FRAMES;
+
+/// Selects the adaptive `SEEK_PENALTY_FRAMES` threshold for a decoder mode.
+#[must_use]
+pub const fn adaptive_seek_penalty_frames(hardware_decode: bool) -> usize {
+    if hardware_decode {
+        HW_SEEK_PENALTY_FRAMES
+    } else {
+        CPU_SEEK_PENALTY_FRAMES
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PtsIndexSource {
@@ -273,8 +287,9 @@ impl FramePtsIndex {
     /// Last presentation index at or before target; no assumption about CFR.
     #[must_use]
     pub fn index_at(&self, target_us: TimeUs) -> Option<usize> {
+        let ceiling = frame_target_ceiling(target_us);
         self.pts
-            .partition_point(|&time| time <= target_us)
+            .partition_point(|&time| time <= ceiling)
             .checked_sub(1)
     }
 
@@ -301,8 +316,14 @@ impl FramePtsIndex {
             .map(|slot| self.keyframes[slot])
     }
 
-    pub(crate) fn should_continue(&self, cursor: TimeUs, target: TimeUs) -> bool {
-        if target < cursor {
+    /// Cost-based forward-coalescing with an explicit adaptive penalty.
+    pub(crate) fn should_continue_with_penalty(
+        &self,
+        cursor: TimeUs,
+        target: TimeUs,
+        seek_penalty_frames: usize,
+    ) -> bool {
+        if !frame_pts_le_target(cursor, target) {
             return false;
         }
         let (Some(from), Some(to)) = (self.index_at(cursor), self.index_at(target)) else {
@@ -315,7 +336,12 @@ impl FramePtsIndex {
             return true;
         };
         let to_keyframe = to.saturating_sub(keyframe);
-        to.saturating_sub(from) <= to_keyframe.saturating_add(SEEK_PENALTY_FRAMES)
+        to.saturating_sub(from) <= to_keyframe.saturating_add(seek_penalty_frames)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn should_continue(&self, cursor: TimeUs, target: TimeUs) -> bool {
+        self.should_continue_with_penalty(cursor, target, SEEK_PENALTY_FRAMES)
     }
 
     /// Adjacent intervals differing only by container timebase rounding are still CFR.
@@ -692,6 +718,59 @@ mod tests {
         assert!(!index.should_continue(10_000_000, 9_000_000));
         assert!(index.should_continue(8_600_000, 10_000_000)); // exact 14-frame penalty boundary.
         assert!(!index.should_continue(8_500_000, 10_000_000));
+        Ok(())
+    }
+
+    #[test]
+    fn boundary_tolerance_selects_fractional_frame_without_duplicate_or_skip()
+    -> Result<(), crate::MediaError> {
+        let index = FramePtsIndex::from_points(
+            vec![(0, true), (16_684, false), (33_367, false), (50_051, false)],
+            PtsIndexSource::PacketHeaders,
+            16,
+        )?;
+        // 16_684 is the rounded 59.94 frame #1 PTS at a 1/60000 timescale; the +2 us rule picks
+        // it at the rounded frame #1 boundary 16_683 instead of duplicating frame #0.
+        assert_eq!(index.index_at(16_683), Some(1));
+        assert_eq!(index.resolve_pts(16_683), Some(16_684));
+        assert_eq!(index.index_at(16_661), Some(0));
+        assert_eq!(index.index_at(33_364), Some(1));
+        assert_eq!(index.index_at(33_367), Some(2));
+        assert_eq!(index.nearest_with_offset(16_683, -1), Some(0));
+        assert_eq!(index.nearest_with_offset(16_683, 1), Some(33_367));
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_seek_penalty_distinguishes_hardware_and_cpu_thresholds()
+    -> Result<(), crate::MediaError> {
+        use super::{CPU_SEEK_PENALTY_FRAMES, HW_SEEK_PENALTY_FRAMES};
+        assert_eq!(CPU_SEEK_PENALTY_FRAMES, 14);
+        assert_eq!(HW_SEEK_PENALTY_FRAMES, 36);
+        let index = FramePtsIndex::from_points(
+            (0..200).map(|i| (i * 33_333, i % 120 == 0)).collect(),
+            PtsIndexSource::PacketHeaders,
+            16,
+        )?;
+        let target = index
+            .frame_pts(125)
+            .ok_or_else(|| index_error("missing target"))?;
+        let cpu_edge = index
+            .frame_pts(120 - 14)
+            .ok_or_else(|| index_error("missing cpu edge"))?;
+        let cpu_fail = index
+            .frame_pts(120 - 15)
+            .ok_or_else(|| index_error("missing cpu fail"))?;
+        let hw_edge = index
+            .frame_pts(120 - 36)
+            .ok_or_else(|| index_error("missing hw edge"))?;
+        let hw_fail = index
+            .frame_pts(120 - 37)
+            .ok_or_else(|| index_error("missing hw fail"))?;
+        assert!(index.should_continue_with_penalty(cpu_edge, target, CPU_SEEK_PENALTY_FRAMES));
+        assert!(!index.should_continue_with_penalty(cpu_fail, target, CPU_SEEK_PENALTY_FRAMES));
+        assert!(index.should_continue_with_penalty(hw_edge, target, HW_SEEK_PENALTY_FRAMES));
+        assert!(!index.should_continue_with_penalty(hw_fail, target, HW_SEEK_PENALTY_FRAMES));
         Ok(())
     }
 

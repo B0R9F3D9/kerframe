@@ -47,6 +47,9 @@ use rsmpeg::ffi;
 use rsmpeg::swresample::SwrContext;
 
 use crate::contract::{DecodeStats, MediaError};
+use crate::packet_ring::{
+    PACKET_RING_WINDOW_US, PacketRingCursor, SharedPacketRing, SharedPacketRingCache,
+};
 use crate::paths::{ensure_online, open_media_input, resolve_asset_file_in};
 use crate::util::{base_stream_ts, container_base_us, seek_target_ts, stream_start_us};
 
@@ -73,6 +76,24 @@ impl PcmFrame {
         self.samples
             .chunks_exact(self.channel_stride.get())
             .map(|plane| &plane[..self.frame_count])
+    }
+
+    fn drop_leading(&mut self, skip: usize) -> bool {
+        if skip >= self.frame_count {
+            return false;
+        }
+        if skip == 0 {
+            return true;
+        }
+        let valid = self.frame_count;
+        for plane in self.samples.chunks_exact_mut(self.channel_stride.get()) {
+            plane.copy_within(skip..valid, 0);
+        }
+        self.frame_count -= skip;
+        self.start_sample = self
+            .start_sample
+            .saturating_add(i64::try_from(skip).unwrap_or(i64::MAX));
+        true
     }
 }
 
@@ -141,6 +162,7 @@ pub struct MixerAudioDecoder {
     inputs: VecDeque<MixerReader>,
     stats: DecodeStats,
     buffer_packets: bool,
+    shared_packet_rings: Option<Arc<SharedPacketRingCache>>,
 }
 
 impl std::fmt::Debug for MixerAudioDecoder {
@@ -152,11 +174,21 @@ impl std::fmt::Debug for MixerAudioDecoder {
 }
 
 impl MixerAudioDecoder {
-    pub(crate) fn for_prefetch() -> Self {
+    /// Prefetch decoder that reads compressed packets from shared `(AssetId, time_cluster)`
+    /// readers instead of opening a private per-reader packet ring.
+    pub(crate) fn for_prefetch_with_shared_packet_rings(rings: Arc<SharedPacketRingCache>) -> Self {
         Self {
             buffer_packets: true,
+            shared_packet_rings: Some(rings),
             ..Self::default()
         }
+    }
+
+    /// Uses shared `(AssetId, time_cluster)` packet rings for subsequent mixer reads.
+    pub fn with_shared_packet_rings(mut self, rings: Arc<SharedPacketRingCache>) -> Self {
+        self.shared_packet_rings = Some(rings);
+        self.inputs.clear();
+        self
     }
 
     /// Snapshot of seeks performed by these offline PCM readers.
@@ -250,7 +282,8 @@ impl MixerAudioDecoder {
             MixerReader {
                 lane: lane.cloned(),
                 input: AudioFile::new(path, stream_index, AudioOutput::Mixer)
-                    .buffer_packets(self.buffer_packets),
+                    .buffer_packets(self.buffer_packets)
+                    .with_shared_packet_rings(asset.id.clone(), self.shared_packet_rings.clone()),
             }
         };
         let chunk = decode_audio_chunk_with_input(
@@ -510,6 +543,7 @@ struct AudioFile {
     reader: Option<OpenedAudio>,
     resume_at: Option<TimeUs>,
     buffer_packets: bool,
+    shared_ring: Option<(kerframe_core::AssetId, Arc<SharedPacketRingCache>)>,
 }
 
 impl AudioFile {
@@ -521,11 +555,21 @@ impl AudioFile {
             reader: None,
             resume_at: None,
             buffer_packets: false,
+            shared_ring: None,
         }
     }
 
     fn buffer_packets(mut self, enabled: bool) -> Self {
         self.buffer_packets = enabled;
+        self
+    }
+
+    fn with_shared_packet_rings(
+        mut self,
+        asset_id: kerframe_core::AssetId,
+        rings: Option<Arc<SharedPacketRingCache>>,
+    ) -> Self {
+        self.shared_ring = rings.map(|rings| (asset_id, rings));
         self
     }
 
@@ -552,7 +596,7 @@ impl AudioFile {
         let can_resume = self.resume_position(start_us).is_some();
         self.resume_at = None;
         if can_resume && let Some(reader) = &mut self.reader {
-            let (params, _) = reader.run(Some(visit))?;
+            let (params, _) = reader.run(Some(visit), stats)?;
             self.resume_at = next;
             return Ok(params);
         }
@@ -580,8 +624,12 @@ impl AudioFile {
         self.resume_at = None;
         // Preserve the exact rewind/priming behavior after a coarse seek.
         if self.reader.is_none() || !seek {
-            let mut reader = OpenedAudio::open(&self.path, self.stream_index)?;
-            if self.buffer_packets {
+            let mut reader = OpenedAudio::open_with_shared(
+                &self.path,
+                self.stream_index,
+                self.shared_ring.clone(),
+            )?;
+            if self.buffer_packets && self.shared_ring.is_none() {
                 reader.enable_packet_buffer();
             }
             self.reader = Some(reader);
@@ -678,6 +726,7 @@ struct DrainState {
     probed_format: Option<AudioStreamParams>,
     seek_used: bool,
     requested_start_us: TimeUs,
+    min_emit_sample: Option<i64>,
     overshot: bool,
     pending: Option<PcmFrame>,
     flushing: bool,
@@ -685,7 +734,8 @@ struct DrainState {
 }
 
 struct OpenedAudio {
-    format: AVFormatContextInput,
+    path: PathBuf,
+    format: Option<AVFormatContextInput>,
     decoder: AVCodecContext,
     stream_idx: i32,
     time_base: AVRational,
@@ -697,10 +747,22 @@ struct OpenedAudio {
     named_layout: bool,
     state: Option<DrainState>,
     packets: Option<PacketRing>,
+    shared_ring: Option<(kerframe_core::AssetId, Arc<SharedPacketRingCache>)>,
+    shared_ring_handle: Option<Arc<SharedPacketRing>>,
+    shared_cursor: Option<PacketRingCursor>,
+    shared_fetch_target_us: TimeUs,
+    shared_eof: bool,
+    shared_queue: VecDeque<AVPacket>,
+    using_owned_demuxer: bool,
+    retry_shared_on_seek: bool,
 }
 
 impl OpenedAudio {
-    fn open(path: &Path, stream_index: u32) -> Result<Self, MediaError> {
+    fn open_with_shared(
+        path: &Path,
+        stream_index: u32,
+        shared_ring: Option<(kerframe_core::AssetId, Arc<SharedPacketRingCache>)>,
+    ) -> Result<Self, MediaError> {
         let format = open_media_input(path)?;
         let requested_index = i32::try_from(stream_index).unwrap_or(-1);
         let format_start_time = format.start_time;
@@ -760,8 +822,14 @@ impl OpenedAudio {
             .ok()
             .filter(|channels| *channels > 0)
             .unwrap_or(0);
+        let use_owned_demuxer = shared_ring.is_none();
         Ok(Self {
-            format,
+            path: path.to_path_buf(),
+            format: if use_owned_demuxer {
+                Some(format)
+            } else {
+                None
+            },
             decoder,
             stream_idx,
             time_base,
@@ -773,11 +841,160 @@ impl OpenedAudio {
             named_layout: native_speaker_layout(&codecpar.ch_layout()),
             state: None,
             packets: None,
+            shared_ring,
+            shared_ring_handle: None,
+            shared_cursor: None,
+            shared_fetch_target_us: 0,
+            shared_eof: false,
+            shared_queue: VecDeque::new(),
+            using_owned_demuxer: use_owned_demuxer,
+            retry_shared_on_seek: false,
         })
     }
 
     fn enable_packet_buffer(&mut self) {
         self.packets = Some(PacketRing::default());
+    }
+
+    fn ensure_owned_format(&mut self) -> Result<(), MediaError> {
+        if self.format.is_none() {
+            self.format = Some(open_media_input(&self.path)?);
+        }
+        Ok(())
+    }
+
+    fn owned_format(&mut self) -> Result<&mut AVFormatContextInput, MediaError> {
+        self.ensure_owned_format()?;
+        self.format
+            .as_mut()
+            .ok_or_else(|| MediaError::Decode("owned audio demuxer unavailable".to_owned()))
+    }
+
+    fn fallback_to_owned_demuxer(&mut self) {
+        self.using_owned_demuxer = true;
+        self.retry_shared_on_seek = false;
+        self.shared_ring_handle = None;
+        self.shared_cursor = None;
+        self.shared_fetch_target_us = 0;
+        self.shared_eof = false;
+        self.shared_queue.clear();
+    }
+
+    fn begin_audio_discontinuity(&mut self, fallback_pts_us: TimeUs) {
+        let fallback_sample = us_to_sample(fallback_pts_us.max(0), self.sample_rate.max(1));
+        self.decoder.flush_buffers();
+        if let Some(state) = &mut self.state {
+            let min_emit_sample = if state.clock.started {
+                state.clock.next_sample
+            } else {
+                fallback_sample
+            };
+            state.min_emit_sample = Some(
+                state
+                    .min_emit_sample
+                    .map_or(min_emit_sample, |old| old.max(min_emit_sample)),
+            );
+        }
+    }
+
+    fn fallback_to_owned_demuxer_at(
+        &mut self,
+        target_us: TimeUs,
+        stats: &mut DecodeStats,
+    ) -> Result<(), MediaError> {
+        let target = target_us.max(0);
+        self.begin_audio_discontinuity(target);
+        self.fallback_to_owned_demuxer();
+        self.retry_shared_on_seek = true;
+        if let Some(packets) = &mut self.packets {
+            *packets = PacketRing::default();
+        }
+        let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
+        let seek_us = target.saturating_sub(AUDIO_PRIMING_US).max(0);
+        let seek_ts = seek_target_ts(self.base_us, self.time_base, seek_us);
+        stats.seeks = stats.seeks.saturating_add(1);
+        self.ensure_owned_format()?;
+        if self
+            .format
+            .as_mut()
+            .ok_or_else(|| MediaError::Decode("owned audio demuxer unavailable".to_owned()))?
+            .seek(self.stream_idx, seek_ts, flags)
+            .is_err()
+        {
+            stats.seeks = stats.seeks.saturating_add(1);
+            let fallback_ts = self.seek_start_ts;
+            self.ensure_owned_format()?;
+            if self
+                .format
+                .as_mut()
+                .ok_or_else(|| MediaError::Decode("owned audio demuxer unavailable".to_owned()))?
+                .seek(self.stream_idx, fallback_ts, flags)
+                .is_err()
+            {
+                return Err(MediaError::Decode(
+                    "fallback audio owned demuxer seek failed".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn fetch_shared_window(
+        &mut self,
+        ring_target_us: TimeUs,
+        after: Option<PacketRingCursor>,
+        stats: &mut DecodeStats,
+    ) -> Result<usize, MediaError> {
+        let Some((asset_id, rings)) = self.shared_ring.clone() else {
+            return Ok(0);
+        };
+        let target = ring_target_us.max(0);
+        let ring = match after {
+            Some(_) => self
+                .shared_ring_handle
+                .clone()
+                .ok_or_else(|| MediaError::Decode("shared audio ring is unavailable".to_owned()))?,
+            None => rings.ring_for(&asset_id, &self.path, target)?,
+        };
+        let span = PACKET_RING_WINDOW_US.saturating_add(200_000);
+        let result = ring.read_session_window(
+            u32::try_from(self.stream_idx)
+                .map_err(|_| MediaError::Decode("audio stream index is negative".to_owned()))?,
+            target,
+            span,
+            false,
+            after,
+            true,
+        )?;
+        if result.window.seeked {
+            stats.seeks = stats.seeks.saturating_add(1);
+        }
+        let packet_count = result.window.packets.len();
+        let mut end_us = target;
+        for packet in result.window.packets {
+            let raw = if packet.pts != ffi::AV_NOPTS_VALUE {
+                packet.pts
+            } else {
+                packet.dts
+            };
+            if raw != ffi::AV_NOPTS_VALUE {
+                let pts_us = crate::util::normalized_pts_us(
+                    crate::util::stream_ts_to_us(raw, self.time_base),
+                    self.base_us,
+                )
+                .saturating_add(crate::util::stream_ts_to_us(
+                    packet.duration.max(0),
+                    self.time_base,
+                ));
+                end_us = end_us.max(pts_us);
+            }
+            self.shared_queue.push_back(packet);
+        }
+        self.shared_ring_handle = Some(ring);
+        self.shared_cursor = result.cursor;
+        self.shared_eof = result.eof;
+        self.shared_fetch_target_us = end_us.max(target).saturating_add(1);
+        Ok(packet_count)
     }
 
     fn attempt(
@@ -797,12 +1014,47 @@ impl OpenedAudio {
         let channels = self.channels;
         let mut seek_used = false;
         let mut seek_ts = base_ts;
-        if use_seek && start_us > 0 {
+        let mut loaded_shared = false;
+        if self.using_owned_demuxer && self.retry_shared_on_seek && self.shared_ring.is_some() {
+            self.using_owned_demuxer = false;
+            self.retry_shared_on_seek = false;
+        }
+        if !self.using_owned_demuxer && self.shared_ring.is_some() {
+            let ring_target = if use_seek && start_us > 0 {
+                start_us.saturating_sub(100_000).max(0)
+            } else {
+                0
+            };
+            self.shared_queue.clear();
+            self.shared_cursor = None;
+            self.shared_eof = false;
+            match self.fetch_shared_window(ring_target, None, stats) {
+                Ok(_) => {
+                    seek_ts = seek_target_ts(base_us, time_base, ring_target);
+                    seek_used = use_seek && start_us > 0;
+                    loaded_shared = true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        stream_idx,
+                        "shared audio packet ring unavailable; falling back to owned demuxer"
+                    );
+                    self.fallback_to_owned_demuxer();
+                }
+            }
+        }
+        if !loaded_shared && use_seek && start_us > 0 {
             let seek_us = start_us.saturating_sub(100_000).max(0);
             seek_ts = seek_target_ts(base_us, time_base, seek_us);
             let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
             stats.seeks = stats.seeks.saturating_add(1);
-            if let Err(err) = self.format.seek(stream_idx, seek_ts, flags) {
+            let first_seek = self.owned_format().and_then(|format| {
+                format
+                    .seek(stream_idx, seek_ts, flags)
+                    .map_err(|error| MediaError::Decode(error.to_string()))
+            });
+            if let Err(err) = first_seek {
                 tracing::debug!(
                     stream_idx,
                     error = %err,
@@ -810,7 +1062,12 @@ impl OpenedAudio {
                 );
                 seek_ts = seek_start_ts;
                 stats.seeks = stats.seeks.saturating_add(1);
-                if self.format.seek(stream_idx, seek_ts, flags).is_err() {
+                let fallback_seek = self.owned_format().and_then(|format| {
+                    format
+                        .seek(stream_idx, seek_ts, flags)
+                        .map_err(|error| MediaError::Decode(error.to_string()))
+                });
+                if fallback_seek.is_err() {
                     return Ok((
                         AudioStreamParams {
                             sample_rate,
@@ -852,36 +1109,143 @@ impl OpenedAudio {
             probed_format: None,
             seek_used,
             requested_start_us: start_us,
+            min_emit_sample: None,
             overshot: false,
             pending: None,
             flushing: false,
             eof: false,
         });
-        self.run(visit)
+        self.run(visit, stats)
+    }
+
+    fn next_owned_audio_packet(&mut self) -> Result<Option<AVPacket>, MediaError> {
+        self.ensure_owned_format()?;
+        if let Some(queue) = &mut self.packets {
+            let format = self
+                .format
+                .as_mut()
+                .ok_or_else(|| MediaError::Decode("owned audio demuxer unavailable".to_owned()))?;
+            queue
+                .next(format, self.stream_idx, self.time_base)
+                .map_err(|error| MediaError::Ffmpeg(error.to_string()))
+        } else {
+            self.format
+                .as_mut()
+                .ok_or_else(|| MediaError::Decode("owned audio demuxer unavailable".to_owned()))?
+                .read_packet()
+                .map_err(|error| MediaError::Ffmpeg(error.to_string()))
+        }
+    }
+
+    fn next_audio_packet(
+        &mut self,
+        stats: &mut DecodeStats,
+    ) -> Result<Option<AVPacket>, MediaError> {
+        if !self.using_owned_demuxer && self.shared_ring.is_some() {
+            if let Some(packet) = self.shared_queue.pop_front() {
+                return Ok(Some(packet));
+            }
+            if self.shared_eof {
+                return Ok(None);
+            }
+            let mut fallback_target = self.shared_fetch_target_us.max(0);
+            for _ in 0..4 {
+                let Some(cursor) = self.shared_cursor else {
+                    return Ok(None);
+                };
+                let target = self.shared_fetch_target_us.max(0);
+                fallback_target = target;
+                match self.fetch_shared_window(target, Some(cursor), stats) {
+                    Ok(count) => {
+                        if let Some(packet) = self.shared_queue.pop_front() {
+                            return Ok(Some(packet));
+                        }
+                        if self.shared_eof {
+                            return Ok(None);
+                        }
+                        if count == 0 {
+                            break;
+                        }
+                    }
+                    Err(MediaError::PacketRingStale(reason)) => {
+                        tracing::debug!(
+                            %reason,
+                            "shared audio packet ring cursor stale; rebinding window"
+                        );
+                        self.shared_queue.clear();
+                        self.shared_cursor = None;
+                        self.shared_eof = false;
+                        let rebind_target = target.saturating_sub(AUDIO_PRIMING_US);
+                        match self.fetch_shared_window(rebind_target, None, stats) {
+                            Ok(count) => {
+                                if let Some(packet) = self.shared_queue.pop_front() {
+                                    self.begin_audio_discontinuity(target);
+                                    return Ok(Some(packet));
+                                }
+                                if self.shared_eof {
+                                    return Ok(None);
+                                }
+                                if count == 0 {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "shared audio packet ring rebind failed; falling back to owned demuxer"
+                                );
+                                self.fallback_to_owned_demuxer_at(target, stats)?;
+                                return self.next_owned_audio_packet();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "shared audio packet ring continuation failed; falling back to owned demuxer"
+                        );
+                        self.fallback_to_owned_demuxer_at(target, stats)?;
+                        return self.next_owned_audio_packet();
+                    }
+                }
+            }
+            if self.shared_eof {
+                return Ok(None);
+            }
+            tracing::warn!(
+                "shared audio packet ring made no progress; falling back to owned demuxer"
+            );
+            self.fallback_to_owned_demuxer_at(fallback_target, stats)?;
+            return self.next_owned_audio_packet();
+        }
+        self.next_owned_audio_packet()
     }
 
     fn run(
         &mut self,
         mut visit: Option<&mut AudioFrameVisitor<'_>>,
+        stats: &mut DecodeStats,
     ) -> Result<(AudioStreamParams, AttemptOutcome), MediaError> {
-        let state = self
-            .state
-            .as_mut()
-            .ok_or_else(|| MediaError::Decode("audio reader not initialized".to_owned()))?;
-        while !state.eof {
-            // Retain and drain queued frames before reading another packet,
-            // including the tail already handed to the previous PCM window.
-            if drain_audio_frames(&mut self.decoder, self.time_base, state, &mut visit)? {
-                break;
+        loop {
+            {
+                let state = self
+                    .state
+                    .as_mut()
+                    .ok_or_else(|| MediaError::Decode("audio reader not initialized".to_owned()))?;
+                if state.eof {
+                    break;
+                }
+                // Retain and drain queued frames before reading another packet,
+                // including the tail already handed to the previous PCM window.
+                if drain_audio_frames(&mut self.decoder, self.time_base, state, &mut visit)? {
+                    break;
+                }
+                if state.flushing {
+                    state.eof = true;
+                    break;
+                }
             }
-            if state.flushing {
-                state.eof = true;
-                break;
-            }
-            let packet = match &mut self.packets {
-                Some(queue) => queue.next(&mut self.format, self.stream_idx, self.time_base),
-                None => self.format.read_packet(),
-            };
+            let packet = self.next_audio_packet(stats);
             match packet {
                 Ok(Some(packet)) => {
                     if packet.stream_index == self.stream_idx
@@ -896,11 +1260,19 @@ impl OpenedAudio {
                     tracing::warn!(%error, "failed to read audio packet; treating as end of stream")
                 }
             }
+            let state = self
+                .state
+                .as_mut()
+                .ok_or_else(|| MediaError::Decode("audio reader not initialized".to_owned()))?;
             state.flushing = true;
             if self.decoder.send_packet(None).is_err() {
                 state.eof = true;
             }
         }
+        let state = self
+            .state
+            .as_ref()
+            .ok_or_else(|| MediaError::Decode("audio reader not initialized".to_owned()))?;
         let outcome = if state.overshot {
             AttemptOutcome::Overshot
         } else {
@@ -924,6 +1296,8 @@ impl OpenedAudio {
 }
 
 const PACKET_HORIZON_US: TimeUs = 3_000_000;
+/// Pre-roll fetched before a discontinuity so MDCT/priming codecs settle before emitting.
+const AUDIO_PRIMING_US: TimeUs = 200_000;
 const PACKET_BYTE_LIMIT: usize = 8 * 1024 * 1024;
 const PACKET_SLOT_LIMIT: usize = 8192;
 
@@ -1016,13 +1390,25 @@ fn drain_audio_frames(
                 };
                 check_stream_format(&mut state.expected_format, sample_rate, channels)?;
                 let first_frame = !state.clock.started;
-                if let Some(pcm) = convert_audio_frame(
+                if let Some(mut pcm) = convert_audio_frame(
                     &frame,
                     time_base,
                     &mut state.clock,
                     &mut state.resampler,
                     state.output,
                 )? {
+                    if let Some(min_emit_sample) = state.min_emit_sample {
+                        if pcm.start_sample < min_emit_sample {
+                            let Ok(skip) = usize::try_from(min_emit_sample - pcm.start_sample)
+                            else {
+                                continue;
+                            };
+                            if !pcm.drop_leading(skip) {
+                                continue;
+                            }
+                        }
+                        state.min_emit_sample = None;
+                    }
                     if first_frame
                         && state.seek_used
                         && pcm.start_sample

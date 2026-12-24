@@ -70,6 +70,9 @@ struct ControlState {
     active_edit: Option<ActiveInteractiveEdit>,
     next_generation: u64,
     interactive_scrub: bool,
+    scrub_downscale_enabled: bool,
+    scrub_debounce: Duration,
+    scrub_min_scale: PreviewScale,
     bypass_all_fx: bool,
     scrub_generation: u64,
     scrub_last_seek_at: Option<Instant>,
@@ -155,7 +158,8 @@ impl ControllerInner {
             viewport_width,
             viewport_height,
             preview_override: None,
-            interactive_scrub: state.interactive_scrub,
+            interactive_scrub: state.interactive_scrub && state.scrub_downscale_enabled,
+            scrub_min_scale: state.scrub_min_scale,
             bypass_all_fx: state.bypass_all_fx,
         }
     }
@@ -293,6 +297,9 @@ impl PreviewController {
                 active_edit: None,
                 next_generation: 0,
                 interactive_scrub: false,
+                scrub_downscale_enabled: true,
+                scrub_debounce: SCRUB_DEBOUNCE,
+                scrub_min_scale: PreviewScale::Eighth,
                 bypass_all_fx: false,
                 scrub_generation: 0,
                 scrub_last_seek_at: None,
@@ -347,6 +354,43 @@ impl PreviewController {
         let mut state = self.inner.lock_state();
         state.viewport_width = width.max(1);
         state.viewport_height = height.max(1);
+    }
+
+    /// Applies `settings.json.hardware` Dynamic Scrub Downscale controls.
+    pub fn configure_scrub(&self, enabled: bool, debounce_ms: u32, min_scale: PreviewScale) {
+        let debounce = Duration::from_millis(u64::from(debounce_ms.max(1)));
+        let mut state = self.inner.lock_state();
+        state.scrub_downscale_enabled = enabled;
+        state.scrub_debounce = debounce;
+        state.scrub_min_scale = min_scale;
+        if !enabled {
+            if state.interactive_scrub || state.deadline.is_some() {
+                state.clear_scrub_timer();
+                self.inner.wake.notify_all();
+                self.inner.submit_locked(&mut state);
+            }
+        } else if state.interactive_scrub
+            && let Some(last) = state.scrub_last_seek_at
+        {
+            let generation = state.next_scrub_generation();
+            state.deadline = Some((generation, last + debounce));
+            self.inner.wake.notify_all();
+        }
+    }
+
+    #[must_use]
+    pub fn scrub_downscale_enabled(&self) -> bool {
+        self.inner.lock_state().scrub_downscale_enabled
+    }
+
+    #[must_use]
+    pub fn scrub_debounce(&self) -> Duration {
+        self.inner.lock_state().scrub_debounce
+    }
+
+    #[must_use]
+    pub fn scrub_min_scale(&self) -> PreviewScale {
+        self.inner.lock_state().scrub_min_scale
     }
 
     /// Finishes a rapid programmatic seek series at the exact final frame.
@@ -618,16 +662,18 @@ impl PreviewController {
     fn scrub_seek_locked(&self, state: &mut ControlState, time_us: TimeUs, moving: bool) {
         self.inner.transport.scrub_seek(time_us);
         let now = Instant::now();
+        let debounce = state.scrub_debounce;
         let interactive = state.has_timer
+            && state.scrub_downscale_enabled
             && (moving
                 || state.interactive_scrub
                 || state
                     .scrub_last_seek_at
-                    .is_some_and(|last| now.saturating_duration_since(last) < SCRUB_DEBOUNCE));
+                    .is_some_and(|last| now.saturating_duration_since(last) < debounce));
         state.scrub_last_seek_at = Some(now);
         let generation = state.next_scrub_generation();
         state.interactive_scrub = interactive;
-        state.deadline = interactive.then_some((generation, now + SCRUB_DEBOUNCE));
+        state.deadline = interactive.then_some((generation, now + debounce));
         self.inner.wake.notify_all();
         self.inner.submit_locked(state);
     }
@@ -636,16 +682,18 @@ impl PreviewController {
         state.preroll = None;
         self.inner.transport.seek(time_us);
         let now = Instant::now();
+        let debounce = state.scrub_debounce;
         let interactive = state.has_timer
+            && state.scrub_downscale_enabled
             && (moving
                 || state.interactive_scrub
                 || state
                     .scrub_last_seek_at
-                    .is_some_and(|last| now.saturating_duration_since(last) < SCRUB_DEBOUNCE));
+                    .is_some_and(|last| now.saturating_duration_since(last) < debounce));
         state.scrub_last_seek_at = Some(now);
         let generation = state.next_scrub_generation();
         state.interactive_scrub = interactive;
-        state.deadline = interactive.then_some((generation, now + SCRUB_DEBOUNCE));
+        state.deadline = interactive.then_some((generation, now + debounce));
         self.inner.wake.notify_all();
         self.inner.submit_locked(state);
     }

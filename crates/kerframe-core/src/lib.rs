@@ -106,4 +106,7 @@ pub use persistence::{
     save_project_atomic, to_json_string,
 };
 pub use settings::*;
-pub use time::{Rational, TimeUs, round_i128, scale_time_us, seconds_to_us, us_to_sample};
+pub use time::{
+    FRAME_PTS_TOLERANCE_US, Rational, TimeUs, frame_pts_le_target, frame_target_ceiling,
+    round_i128, scale_time_us, seconds_to_us, us_to_sample,
+};

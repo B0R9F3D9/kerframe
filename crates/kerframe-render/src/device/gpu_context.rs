@@ -1453,6 +1453,7 @@ mod tests {
             preview_override: None,
             interactive_scrub: false,
             bypass_all_fx: false,
+            scrub_min_scale: crate::PreviewScale::Eighth,
         };
         renderer.request(req);
         if renderer.wait_rendered(1, Duration::from_secs(5)).is_none() {
@@ -1488,6 +1489,7 @@ mod tests {
             preview_override: None,
             interactive_scrub: false,
             bypass_all_fx: false,
+            scrub_min_scale: crate::PreviewScale::Eighth,
         };
         renderer.request(bad_req);
         let deadline = crate::test_support::deadline(Duration::from_secs(3));
@@ -1573,6 +1575,7 @@ mod tests {
             preview_override: None,
             interactive_scrub: false,
             bypass_all_fx: false,
+            scrub_min_scale: crate::PreviewScale::Eighth,
         }
     }
 
