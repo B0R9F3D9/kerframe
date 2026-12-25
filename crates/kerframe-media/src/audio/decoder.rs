@@ -1534,15 +1534,14 @@ fn convert_audio_frame(
         u32::from(channels),
         native_speaker_layout(&input_layout_ref),
     )?;
-    let output_layout = if channels_out != u32::from(channels) {
-        AVChannelLayout::from_nb_channels(2)
-    } else {
-        (*input_layout_ref).clone()
-    };
+    // swr_alloc_set_opts2 copies both layouts. Borrow the frame's initialized layout
+    // because av_channel_layout_copy uninitializes its destination before copying.
+    let stereo =
+        (channels_out != u32::from(channels)).then(|| AVChannelLayout::from_nb_channels(2));
+    let output_layout = stereo.as_ref().unwrap_or(&input_layout_ref);
     let channels = u16::try_from(channels_out)
         .map_err(|_| MediaError::Decode("invalid PCM output channel count".to_owned()))?;
     let input_layout: &ffi::AVChannelLayout = &input_layout_ref;
-    let output_layout: &ffi::AVChannelLayout = &output_layout;
     let layout_key = input_layout_ref
         .describe()
         .map_err(|err| MediaError::Decode(format!("invalid audio channel layout: {err}")))?

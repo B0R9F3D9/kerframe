@@ -137,7 +137,29 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_child_command(&mut command);
-    let mut child = command.spawn().map_err(CommandError::Spawn)?;
+    let started = Instant::now();
+    let mut retries = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            // A concurrent fork may briefly retain a writable descriptor until exec.
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && retries < 4 => {
+                retries += 1;
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(CommandError::Cancelled);
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    return Err(CommandError::Timeout {
+                        timeout,
+                        stderr: Vec::new(),
+                    });
+                }
+                thread::sleep(Duration::from_millis(5).min(timeout - elapsed));
+            }
+            Err(err) => return Err(CommandError::Spawn(err)),
+        }
+    };
     let stdout_reader = child
         .stdout
         .take()
@@ -146,7 +168,6 @@ where
         .stderr
         .take()
         .map(|stderr| spawn_capture(stderr, STDERR_CAP, true));
-    let started = Instant::now();
     loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let _ = child.kill();
@@ -314,6 +335,21 @@ mod tests {
             panic!("expected timeout error, got {result:?}");
         };
         assert_eq!(reported, timeout);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busy_executable_respects_exhausted_timeout() -> Result<(), std::io::Error> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let worker = tempfile::NamedTempFile::new()?;
+        std::fs::write(worker.path(), b"#!/bin/sh\nexit 0\n")?;
+        worker
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        let result =
+            run_command_with_timeout(worker.path(), std::iter::empty::<&str>(), Duration::ZERO);
+        assert!(matches!(result, Err(CommandError::Timeout { .. })));
+        Ok(())
     }
 
     #[test]
