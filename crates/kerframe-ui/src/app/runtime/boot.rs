@@ -131,6 +131,9 @@ impl App {
         let saved_project = Some(snapshot.project().clone());
         let show_welcome = startup_project_path.is_none()
             || settings.general.startup == kerframe_core::StartupBehavior::Welcome;
+        let shared_packet_rings = Arc::new(kerframe_media::SharedPacketRingCache::for_hardware(
+            &settings.hardware,
+        ));
         let app = Self {
             engine,
             snapshot,
@@ -175,7 +178,7 @@ impl App {
             meter_generation: Arc::new(AtomicU64::new(1)),
             project_dir: None,
             playback_factory: None,
-            shared_packet_rings: Arc::new(kerframe_media::SharedPacketRingCache::new()),
+            shared_packet_rings,
             preview_slot: Arc::new(Mutex::new(None)),
             playback_slot: Arc::new(Mutex::new(None)),
             preview_init_started: false,
@@ -339,6 +342,9 @@ impl App {
         let show_welcome = !explicit_project
             && (settings.general.startup == kerframe_core::StartupBehavior::Welcome
                 || startup_project_path.is_none());
+        let shared_packet_rings = Arc::new(kerframe_media::SharedPacketRingCache::for_hardware(
+            &settings.hardware,
+        ));
         let app = Self {
             engine,
             snapshot,
@@ -383,7 +389,7 @@ impl App {
             meter_generation: Arc::new(AtomicU64::new(1)),
             project_dir,
             playback_factory,
-            shared_packet_rings: Arc::new(kerframe_media::SharedPacketRingCache::new()),
+            shared_packet_rings,
             preview_slot: Arc::new(Mutex::new(None)),
             playback_slot: Arc::new(Mutex::new(None)),
             preview_init_started: false,

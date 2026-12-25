@@ -25,7 +25,8 @@ pub enum MediaPriority {
     BackgroundProxyAndPeaks = 1,
     FilmstripThumbnails = 2,
     PlaybackPrefetch = 3,
-    ScrubCurrent = 4,
+    PlaybackCurrent = 4,
+    ScrubCurrent = 5,
 }
 
 impl MediaPriority {
@@ -41,14 +42,16 @@ impl MediaPriority {
             1 => Self::BackgroundProxyAndPeaks,
             2 => Self::FilmstripThumbnails,
             3 => Self::PlaybackPrefetch,
+            4 => Self::PlaybackCurrent,
             _ => Self::ScrubCurrent,
         }
     }
 
     #[must_use]
-    pub const fn all() -> [Self; 5] {
+    pub const fn all() -> [Self; 6] {
         [
             Self::ScrubCurrent,
+            Self::PlaybackCurrent,
             Self::PlaybackPrefetch,
             Self::FilmstripThumbnails,
             Self::BackgroundProxyAndPeaks,
@@ -144,7 +147,8 @@ impl MediaRequest {
             lane_slot: request.virtual_lane_slot,
             priority,
             mode,
-            latest_wins: mode == MediaDecodeMode::ScrubKeyframe,
+            latest_wins: priority == MediaPriority::ScrubCurrent
+                || mode == MediaDecodeMode::ScrubKeyframe,
         }
     }
 
@@ -218,6 +222,7 @@ impl MediaRequest {
 #[derive(Clone, Debug)]
 pub struct MediaSchedulerConfig {
     pub hardware: HardwareSettings,
+    /// Zero bytes selects the available L2 budget. A positive value imposes a tighter cap.
     pub frame_cache: FrameCacheConfig,
     pub project_dir: Option<PathBuf>,
     pub pts_cache_dir: Option<PathBuf>,
@@ -231,11 +236,14 @@ impl Default for MediaSchedulerConfig {
     fn default() -> Self {
         Self {
             hardware: HardwareSettings::default(),
-            frame_cache: FrameCacheConfig::default(),
+            frame_cache: FrameCacheConfig {
+                max_bytes: 0,
+                ..FrameCacheConfig::default()
+            },
             project_dir: None,
             pts_cache_dir: None,
             hardware_decode_enabled: true,
-            max_workers: 8,
+            max_workers: crate::video::parallelism::MAX_WORKERS,
             shared_packet_rings: true,
         }
     }
@@ -245,6 +253,8 @@ impl Default for MediaSchedulerConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaSchedulerStats {
     pub submitted: u64,
+    pub cache: crate::contract::CacheStats,
+    pub coalesced: u64,
     pub completed: u64,
     pub cancelled: u64,
     pub superseded: u64,
@@ -254,7 +264,7 @@ pub struct MediaSchedulerStats {
     pub workers_spawned: u64,
     pub active_workers: usize,
     pub cut_lookahead_scheduled: u64,
-    pub priority_counts: [u64; 5],
+    pub priority_counts: [u64; 6],
     pub decode_seeks: u64,
     pub frames_decoded: u64,
     pub frames_skipped: u64,

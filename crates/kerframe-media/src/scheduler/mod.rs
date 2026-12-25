@@ -1,12 +1,5 @@
-//! Unified asynchronous `MediaScheduler` for preview/scrubbing/background decode.
-//!
-//! Each active visible stream `(asset_id, stream_index, virtual_track_lane, lane_slot)` owns a
-//! dedicated worker thread with a bounded priority queue:
-//! `ScrubCurrent > PlaybackPrefetch > FilmstripThumbnails > BackgroundProxyAndPeaks > IdleRenderCache`.
-//! Latest-wins scrub requests cancel older queued/active requests, decode one keyframe packet
-//! with `AVDISCARD_NONKEY`, and the next exact request resumes full DPB decoding from the
-//! indexed keyframe. All workers share hardware-session leases and
-//! `(AssetId, time_cluster)` packet rings.
+//! Video decode queues for active viewport streams, keyed by asset, stream, lane and slot.
+//! Workers share the decoded frame budget, hardware leases and packet readers.
 mod types;
 pub use types::*;
 
@@ -26,7 +19,9 @@ use kerframe_core::{
 
 use crate::contract::{DecodeStats, FrameProvider, FrameRequest, FrameSet, MediaError};
 use crate::packet_ring::SharedPacketRingCache;
-use crate::video::{FrameCacheConfig, HwDecodeLimiter, MediaEngine};
+use crate::video::cache::SharedFrameCache;
+use crate::video::parallelism::CpuDecodeLimiter;
+use crate::video::{FrameCache, FrameCacheConfig, HwDecodeLimiter, MediaEngine};
 
 /// Hard cap of pending requests retained per stream worker; the oldest lowest-priority
 /// background request is evicted when full.
@@ -43,7 +38,8 @@ struct Counters {
     prefetch_requests: AtomicU64,
     workers_spawned: AtomicU64,
     cut_lookahead_scheduled: AtomicU64,
-    priority_counts: [AtomicU64; 5],
+    coalesced: AtomicU64,
+    priority_counts: [AtomicU64; 6],
     decode_seeks: AtomicU64,
     frames_decoded: AtomicU64,
     frames_skipped: AtomicU64,
@@ -145,6 +141,33 @@ struct WorkerQueue {
     last_foreground_pts_us: Option<TimeUs>,
 }
 
+impl WorkerQueue {
+    fn preempt(&mut self, id: u64, priority: MediaPriority, counters: &Counters) {
+        self.pending.retain(|old| {
+            let cancellable =
+                old.request.latest_wins || old.request.priority == MediaPriority::PlaybackPrefetch;
+            if old.id >= id || !cancellable || old.request.priority > priority {
+                return true;
+            }
+            old.cancel.store(true, Ordering::Release);
+            Counters::inc(&counters.superseded);
+            Counters::inc(&counters.cancelled);
+            let _ = old.reply.try_send(Err(MediaError::Cancelled(
+                "superseded by latest-wins request".to_owned(),
+            )));
+            false
+        });
+        if let Some(active) = &self.current
+            && active.id < id
+            && active.cancel_on_preempt
+            && active.priority <= priority
+            && !active.cancel.swap(true, Ordering::AcqRel)
+        {
+            Counters::inc(&counters.superseded);
+        }
+    }
+}
+
 struct StreamWorker {
     queue: Mutex<WorkerQueue>,
     ready: Condvar,
@@ -197,10 +220,12 @@ impl StreamWorker {
 }
 
 struct SchedulerInner {
+    cache: SharedFrameCache,
     config: MediaSchedulerConfig,
     workers: Mutex<rustc_hash::FxHashMap<MediaStreamKey, Arc<StreamWorker>>>,
     shared_rings: Arc<SharedPacketRingCache>,
     hw_limiter: Arc<HwDecodeLimiter>,
+    cpu_limiter: Arc<CpuDecodeLimiter>,
     counters: Arc<Counters>,
     next_request_id: AtomicU64,
 }
@@ -237,7 +262,8 @@ impl MediaScheduler {
 
     #[must_use]
     pub fn with_config(config: MediaSchedulerConfig) -> Self {
-        Self::with_config_and_shared_rings(config, Arc::new(SharedPacketRingCache::new()))
+        let rings = SharedPacketRingCache::for_hardware(&config.hardware);
+        Self::with_config_and_shared_rings(config, Arc::new(rings))
     }
 
     #[must_use]
@@ -246,12 +272,27 @@ impl MediaScheduler {
         shared_rings: Arc<SharedPacketRingCache>,
     ) -> Self {
         let hw_limiter = Arc::new(HwDecodeLimiter::from_settings(&config.hardware));
+        let cpu_limiter = Arc::new(CpuDecodeLimiter::from_cpus(
+            crate::video::parallelism::available_cpus(),
+        ));
+        let mut limits = config.frame_cache;
+        let available = if config.shared_packet_rings {
+            shared_rings.apply_hardware_limit(&config.hardware)
+        } else {
+            crate::packet_ring::l2_bytes(&config.hardware)
+        };
+        let byte_budget = available.max(1);
+        if limits.max_bytes == 0 || limits.max_bytes > byte_budget {
+            limits.max_bytes = byte_budget;
+        }
         Self {
             inner: Arc::new(SchedulerInner {
+                cache: Arc::new(Mutex::new(FrameCache::new(limits))),
                 config,
                 workers: Mutex::new(rustc_hash::FxHashMap::default()),
                 shared_rings,
                 hw_limiter,
+                cpu_limiter,
                 counters: Arc::new(Counters::default()),
                 next_request_id: AtomicU64::new(1),
             }),
@@ -268,13 +309,15 @@ impl MediaScheduler {
     /// Builds a scheduler configured for `settings.json.hardware`.
     #[must_use]
     pub fn from_hardware(hardware: HardwareSettings) -> Self {
-        Self::new().with_hardware_settings(hardware)
+        Self::with_config(MediaSchedulerConfig {
+            hardware,
+            ..MediaSchedulerConfig::default()
+        })
     }
 
     #[must_use]
     pub fn with_hardware_settings<S: Borrow<HardwareSettings>>(self, hardware: S) -> Self {
-        let hardware = hardware.borrow().clone();
-        self.rebuild_with(|config| config.hardware = hardware)
+        self.rebuild_with(|config| config.hardware = hardware.borrow().clone())
     }
 
     #[must_use]
@@ -315,6 +358,39 @@ impl MediaScheduler {
         Self::with_config_and_shared_rings(self.inner.config.clone(), shared_rings)
     }
 
+    fn cached(&self, request: &MediaRequest) -> Option<FrameSet> {
+        if request.mode != MediaDecodeMode::Exact
+            || (request.latest_wins && request.priority != MediaPriority::ScrubCurrent)
+            || request.offsets.as_slice() != [0]
+            || request.stream_index.is_some()
+            || request.asset.status != AssetStatus::Online
+            || !matches!(request.asset.kind, AssetKind::Video | AssetKind::Image)
+        {
+            return None;
+        }
+        let (key, source) = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .candidate(&request.asset.id, cache_target(request))?;
+        let current = crate::paths::asset_path_candidates(
+            &request.asset,
+            self.inner.config.project_dir.as_deref(),
+        )
+        .iter()
+        .find_map(|path| crate::paths::fingerprint_file(path))?;
+        if current != source {
+            return None;
+        }
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_file(&key, &source)
+            .map(FrameSet::single)
+    }
+
     /// Submits an asynchronous request and returns a handle for latest-wins/cancellation.
     pub fn submit(&self, request: MediaRequest) -> MediaRequestHandle {
         let id = self.inner.next_request_id.fetch_add(1, Ordering::Relaxed);
@@ -327,11 +403,35 @@ impl MediaScheduler {
             MediaDecodeMode::ScrubKeyframe => Counters::inc(&self.inner.counters.scrub_requests),
             MediaDecodeMode::Exact => Counters::inc(&self.inner.counters.exact_requests),
         }
-        if priority != MediaPriority::ScrubCurrent {
+        if priority <= MediaPriority::PlaybackPrefetch {
             Counters::inc(&self.inner.counters.prefetch_requests);
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel_bounded(1);
+        if let Some(frames) = self.cached(&request) {
+            if request.latest_wins {
+                let worker = self
+                    .inner
+                    .workers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&key)
+                    .cloned();
+                if let Some(worker) = worker {
+                    let mut queue = worker.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                    queue.preempt(id, priority, &self.inner.counters);
+                    queue.last_foreground_pts_us = Some(request.target_pts_us);
+                }
+            }
+            Counters::inc(&self.inner.counters.completed);
+            let _ = tx.try_send(Ok(frames));
+            return MediaRequestHandle {
+                id,
+                cancel,
+                rx,
+                wake: None,
+            };
+        }
         let mut queued = Some(QueuedRequest {
             id,
             cancel: Arc::clone(&cancel),
@@ -381,36 +481,13 @@ impl MediaScheduler {
                 )));
             }
             if queued.request.latest_wins {
-                let new_priority = queued.request.priority;
-                let mut retained = VecDeque::with_capacity(queue.pending.len());
-                while let Some(old) = queue.pending.pop_front() {
-                    let cancellable = old.request.latest_wins
-                        || old.request.priority == MediaPriority::PlaybackPrefetch;
-                    if cancellable && old.request.priority <= new_priority {
-                        old.cancel.store(true, Ordering::Release);
-                        Counters::inc(&self.inner.counters.superseded);
-                        Counters::inc(&self.inner.counters.cancelled);
-                        let _ = old.reply.try_send(Err(MediaError::Cancelled(
-                            "superseded by latest-wins request".to_owned(),
-                        )));
-                    } else {
-                        retained.push_back(old);
-                    }
-                }
-                queue.pending = retained;
-                if let Some(active) = queue.current.as_ref()
-                    && active.cancel_on_preempt
-                    && active.priority <= new_priority
-                {
-                    active.cancel.store(true, Ordering::Release);
-                    Counters::inc(&self.inner.counters.superseded);
-                }
+                queue.preempt(id, priority, &self.inner.counters);
             }
             // A foreground exact frame supersedes pending playback prefetch targets that are
             // already behind it in the current playback direction (for example after decoding
             // lag or during reverse playback). Targets at the current frame are kept and hit
             // the frame cache after the foreground decode.
-            if queued.request.priority == MediaPriority::ScrubCurrent {
+            if queued.request.priority >= MediaPriority::PlaybackCurrent {
                 let cutoff = queued.request.target_pts_us;
                 let forward = queue
                     .last_foreground_pts_us
@@ -478,11 +555,11 @@ impl MediaScheduler {
         self.submit(MediaRequest::from_frame_request(request, priority, mode))
     }
 
-    /// Submits a borrowed exact request at `PlaybackPrefetch` priority.
+    /// Submits a borrowed exact request at `PlaybackCurrent` priority.
     pub fn request_frame(&self, request: &FrameRequest<'_>) -> MediaRequestHandle {
         self.submit_frame_request(
             request,
-            MediaPriority::PlaybackPrefetch,
+            MediaPriority::PlaybackCurrent,
             MediaDecodeMode::Exact,
         )
     }
@@ -511,8 +588,40 @@ impl MediaScheduler {
         self.submit_frame_request(request, priority, mode).wait()
     }
 
+    pub fn decode_batch(
+        &self,
+        requests: &[FrameRequest<'_>],
+        priority: MediaPriority,
+        mode: MediaDecodeMode,
+    ) -> Vec<Result<FrameSet, MediaError>> {
+        let mut results = Vec::with_capacity(requests.len());
+        for batch in requests.chunks(self.inner.config.max_workers.max(1)) {
+            let mut handles = Vec::with_capacity(batch.len());
+            for request in batch {
+                handles.push(self.submit_frame_request(request, priority, mode));
+            }
+            results.extend(handles.into_iter().map(MediaRequestHandle::wait));
+        }
+        results
+    }
+
     /// Fire-and-forget exact prefetch at the requested priority.
     pub fn prefetch(&self, request: MediaRequest) {
+        // Speculative hits publish no frames. Foreground reads validate the file identity.
+        if request.priority == MediaPriority::PlaybackPrefetch
+            && request.mode == MediaDecodeMode::Exact
+            && request.stream_index.is_none()
+            && request.offsets.as_slice() == [0]
+            && self
+                .inner
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .candidate(&request.asset.id, cache_target(&request))
+                .is_some()
+        {
+            return;
+        }
         let _ = self.submit(request);
     }
 
@@ -543,16 +652,20 @@ impl MediaScheduler {
         let config = self.inner.config.clone();
         let shared_rings = Arc::clone(&self.inner.shared_rings);
         let hw_limiter = Arc::clone(&self.inner.hw_limiter);
+        let cpu_limiter = Arc::clone(&self.inner.cpu_limiter);
         let counters = Arc::clone(&self.inner.counters);
         let thread_worker = Arc::clone(&worker);
+        let cache = Arc::clone(&self.inner.cache);
         let handle = thread::Builder::new()
             .name("kerframe-media-stream".to_owned())
             .spawn(move || {
                 worker_loop(
                     &thread_worker,
+                    cache,
                     &config,
                     &shared_rings,
                     &hw_limiter,
+                    &cpu_limiter,
                     &counters,
                 );
             })
@@ -652,7 +765,7 @@ impl MediaScheduler {
                         let Some(source_time) = active.source_time_at(local) else {
                             continue;
                         };
-                        let _ = self.submit(
+                        self.prefetch(
                             MediaRequest::new(asset.clone(), source_time)
                                 .with_lane(Some(track.id.clone()), 0)
                                 .with_priority(MediaPriority::PlaybackPrefetch),
@@ -702,7 +815,7 @@ impl MediaScheduler {
                     let Some(source_time) = next.source_time_at(local) else {
                         continue;
                     };
-                    let _ = self.submit(
+                    self.prefetch(
                         MediaRequest::new(asset.clone(), source_time)
                             .with_lane(Some(track.id.clone()), 0)
                             .with_priority(MediaPriority::PlaybackPrefetch),
@@ -745,6 +858,11 @@ impl MediaScheduler {
         for worker in removed {
             worker.close();
         }
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_asset(asset_id);
     }
 
     /// Closes all workers and clears shared readers/caches.
@@ -761,6 +879,11 @@ impl MediaScheduler {
             worker.close();
         }
         self.inner.shared_rings.clear();
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     #[must_use]
@@ -775,6 +898,13 @@ impl MediaScheduler {
         let ring_stats = self.inner.shared_rings.aggregate_stats();
         let reader_count = self.inner.shared_rings.reader_count();
         MediaSchedulerStats {
+            cache: self
+                .inner
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .stats(),
+            coalesced: counters.coalesced.load(Ordering::Relaxed),
             submitted: counters.submitted.load(Ordering::Relaxed),
             completed: counters.completed.load(Ordering::Relaxed),
             cancelled: counters.cancelled.load(Ordering::Relaxed),
@@ -814,15 +944,31 @@ impl MediaScheduler {
     pub fn decode_now(&self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
         self.decode_frame(
             request,
-            MediaPriority::PlaybackPrefetch,
+            MediaPriority::PlaybackCurrent,
             MediaDecodeMode::Exact,
         )
     }
 }
 
 impl FrameProvider for MediaScheduler {
+    fn frames_batch(&mut self, requests: &[FrameRequest<'_>]) -> Vec<Result<FrameSet, MediaError>> {
+        self.decode_batch(
+            requests,
+            MediaPriority::PlaybackCurrent,
+            MediaDecodeMode::Exact,
+        )
+    }
+
     fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
         self.decode_now(request)
+    }
+}
+
+fn cache_target(request: &MediaRequest) -> TimeUs {
+    if request.asset.kind == AssetKind::Image {
+        0
+    } else {
+        request.target_pts_us.max(0)
     }
 }
 
@@ -854,23 +1000,19 @@ fn evict_pending_index(pending: &VecDeque<QueuedRequest>) -> Option<usize> {
 
 fn worker_loop(
     worker: &Arc<StreamWorker>,
+    cache: SharedFrameCache,
     config: &MediaSchedulerConfig,
     shared_rings: &Arc<SharedPacketRingCache>,
     hw_limiter: &Arc<HwDecodeLimiter>,
+    cpu_limiter: &Arc<CpuDecodeLimiter>,
     counters: &Arc<Counters>,
 ) {
-    let mut worker_cache = config.frame_cache;
-    let worker_divisor = u64::try_from(config.max_workers.max(1)).unwrap_or(u64::MAX);
-    if worker_cache.max_bytes > 0 {
-        worker_cache.max_bytes = usize::try_from(
-            (u64::try_from(worker_cache.max_bytes).unwrap_or(u64::MAX) / worker_divisor).max(1),
-        )
-        .unwrap_or(1);
-    }
-    let mut engine = MediaEngine::with_cache_config(worker_cache)
+    let mut engine = MediaEngine::new()
         .with_hardware_decode(config.hardware_decode_enabled)
-        .with_hardware_settings(&config.hardware);
+        .with_hardware_settings(&config.hardware)
+        .with_shared_cache(cache);
     engine = engine.with_hw_decode_limiter(Arc::clone(hw_limiter));
+    engine = engine.with_cpu_decode_limiter(Arc::clone(cpu_limiter));
     if config.shared_packet_rings {
         engine = engine.with_shared_packet_rings(Arc::clone(shared_rings));
     }
@@ -912,10 +1054,10 @@ fn worker_loop(
         };
         if queued.cancel.load(Ordering::Acquire) {
             Counters::inc(&counters.cancelled);
+            finish_active(worker);
             let _ = queued
                 .reply
                 .try_send(Err(MediaError::Cancelled("request cancelled".to_owned())));
-            finish_active(worker);
             continue;
         }
         let result = decode_request(&mut engine, &queued.request, queued.cancel.as_ref());
@@ -939,12 +1081,16 @@ fn worker_loop(
         );
         last_engine_stats = engine_stats;
         let superseded = {
-            let queue = worker.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut queue = worker.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Ok(frames) = &result
+                && !queued.cancel.load(Ordering::Acquire)
+            {
+                complete_matching(&mut queue.pending, &queued.request, frames, counters);
+            }
+            // The next layer batch can reuse this worker as soon as the reply becomes visible.
+            let active = queue.current.take();
             queued.cancel.load(Ordering::Acquire)
-                || queue
-                    .current
-                    .as_ref()
-                    .is_none_or(|active| active.id != queued.id)
+                || active.is_none_or(|active| active.id != queued.id)
         };
         if superseded {
             Counters::inc(&counters.cancelled);
@@ -962,8 +1108,35 @@ fn worker_loop(
                 }
             }
         }
-        finish_active(worker);
     }
+}
+
+// Keep each waiter independently cancellable. A failed leader leaves its waiters queued.
+fn complete_matching(
+    pending: &mut VecDeque<QueuedRequest>,
+    request: &MediaRequest,
+    frames: &FrameSet,
+    counters: &Counters,
+) {
+    if request.mode != MediaDecodeMode::Exact || request.latest_wins {
+        return;
+    }
+    pending.retain(|other| {
+        let next = &other.request;
+        if next.mode != request.mode
+            || next.latest_wins
+            || next.target_pts_us != request.target_pts_us
+            || next.offsets != request.offsets
+            || next.asset != request.asset
+            || other.cancel.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        let _ = other.reply.try_send(Ok(frames.clone()));
+        Counters::inc(&counters.coalesced);
+        Counters::inc(&counters.completed);
+        false
+    });
 }
 
 fn finish_active(worker: &StreamWorker) {

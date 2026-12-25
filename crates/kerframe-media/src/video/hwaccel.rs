@@ -7,7 +7,7 @@
 //!
 //! A hardware device context is never created unless the codec advertises a matching
 //! `AVCodecHWConfig` (pixel format + device type + `HW_DEVICE_CTX` method). Device contexts are
-//! cached per `MediaEngine` in [`HwDeviceCache`] and shared between sessions through
+//! cached in [`HwDeviceCache`] and shared between sessions through
 //! FFmpeg reference-counted `AVBufferRef`s; each session attaches a `av_buffer_ref` clone, so
 //! closing one session never frees another session's device.
 //!
@@ -20,7 +20,7 @@
 
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use kerframe_core::{HardwareSettings, HwDecodeBackend, HwDecodePolicy};
 
@@ -38,14 +38,14 @@ static REJECTED_DECODERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 pub(crate) fn install_decoder_rejections(ids: impl IntoIterator<Item = String>) {
     *REJECTED_DECODERS
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = ids.into_iter().collect();
+        .unwrap_or_else(PoisonError::into_inner) = ids.into_iter().collect();
 }
 
 /// Returns whether the latest codec probe rejected `id`.
 pub(crate) fn decoder_was_rejected(id: &str) -> bool {
     REJECTED_DECODERS
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .any(|rejected| rejected == id)
 }
@@ -126,7 +126,7 @@ impl HwDecodeLimiter {
     }
 }
 
-/// Shared hardware device contexts cached per device type for one `MediaEngine`.
+/// Device contexts stay on the worker owning the decoder sessions.
 #[derive(Default)]
 pub(crate) struct HwDeviceCache {
     devices: FxHashMap<ffi::AVHWDeviceType, AVHWDeviceContext>,
@@ -334,15 +334,6 @@ pub(crate) fn resolve_hw_policy(
     codec_family_key(codec_id)
         .and_then(|family| hardware.hw_decode_by_codec.get(family).copied())
         .unwrap_or(hardware.hw_decode)
-}
-
-/// CPU decoder thread budget: explicit manual setting or adaptive 2–4.
-pub(crate) fn cpu_decoder_threads(manual: Option<u16>) -> i32 {
-    if let Some(threads) = manual {
-        return i32::from(threads.max(1));
-    }
-    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-    i32::try_from((cpus / 2).clamp(2, 4)).unwrap_or(2)
 }
 
 fn fallback_priority(reason: &'static str) -> u8 {

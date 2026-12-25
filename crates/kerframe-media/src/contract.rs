@@ -649,6 +649,8 @@ impl FrameSet {
     }
 }
 
+pub(crate) const DEFAULT_L2_BYTES: usize = 512 * 1024 * 1024;
+
 /// Runtime cache counters exposed to telemetry and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
@@ -664,6 +666,14 @@ pub struct CacheStats {
 /// Returning `Err` lets the renderer draw its deterministic MissingMedia/corrupt placeholder.
 pub trait FrameProvider {
     fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError>;
+
+    /// One result per request, in layer order. Asynchronous providers can submit before waiting.
+    fn frames_batch(&mut self, requests: &[FrameRequest<'_>]) -> Vec<Result<FrameSet, MediaError>> {
+        requests
+            .iter()
+            .map(|request| self.frames(request))
+            .collect()
+    }
 
     /// Optional decoder/cache diagnostics collected on the provider's owner.
     fn export_stats(&self) -> Option<(CacheStats, DecodeStats)> {

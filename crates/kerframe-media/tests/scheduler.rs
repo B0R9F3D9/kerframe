@@ -492,7 +492,7 @@ fn sequential_playback_over_six_seconds_with_prefetch_stays_on_shared_ring() -> 
         let base_frame = step * 15;
         let target = fps.frame_to_us_round(base_frame);
         let exact = scheduler.decode(
-            MediaRequest::new(asset.clone(), target).with_priority(MediaPriority::ScrubCurrent),
+            MediaRequest::new(asset.clone(), target).with_priority(MediaPriority::PlaybackCurrent),
         )?;
         let pts = exact.frames[0].meta.pts_us;
         assert!(
@@ -766,7 +766,7 @@ fn live_playback_foreground_exact_does_not_cancel_async_prefetch() -> TestResult
         let request = FrameRequest::new(&asset, target).in_lane_slot(&track_id, 0);
         let set = scheduler.decode_frame(
             &request,
-            MediaPriority::ScrubCurrent,
+            MediaPriority::PlaybackCurrent,
             MediaDecodeMode::Exact,
         )?;
         let pts = set.frames[0].meta.pts_us;
@@ -863,7 +863,7 @@ fn jump_cut_same_asset_playback_does_not_thrash_decoder_seeks() -> TestResult {
         let request = FrameRequest::new(&asset, playhead).in_lane_slot(&track_id, 0);
         let decoded = scheduler.decode_frame(
             &request,
-            MediaPriority::ScrubCurrent,
+            MediaPriority::PlaybackCurrent,
             MediaDecodeMode::Exact,
         )?;
         let pts = decoded.frames[0].meta.pts_us;
@@ -976,7 +976,7 @@ fn stale_playback_prefetch_behind_foreground_is_pruned() -> TestResult {
     let foreground = scheduler.decode(
         MediaRequest::new(asset, fps.frame_to_us_round(30))
             .with_lane(Some(track), 0)
-            .with_priority(MediaPriority::ScrubCurrent),
+            .with_priority(MediaPriority::PlaybackCurrent),
     )?;
     assert!((foreground.frames[0].meta.pts_us - fps.frame_to_us_round(30)).abs() <= 34_000);
     let stats = scheduler.stats();
@@ -1045,5 +1045,132 @@ fn delayed_audio_stream_requested_at_zero_hits_cache_without_reseek() -> TestRes
         after.hits > before.hits,
         "second delayed-audio read missed cache: {after:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn shared_frame_hits_before_spawning_another_lane_and_invalidates() -> TestResult {
+    let dir = TestDir::new("scheduler-lane-cache")?;
+    let path = make_video(&dir, "clip.mp4")?;
+    let asset = probe_asset(&dir, "clip", &path)?;
+    let scheduler = cpu_scheduler(&dir);
+    let first = scheduler.decode(MediaRequest::exact(asset.clone(), 100_000))?;
+    let second =
+        MediaRequest::exact(asset.clone(), 116_667).with_lane(Some(TrackId::from("overlay")), 1);
+    let cached = scheduler
+        .submit(second.clone())
+        .try_recv()
+        .ok_or("expected immediate cache hit")??;
+    assert_eq!(first, cached);
+    assert_eq!(scheduler.stats().workers_spawned, 1);
+    assert_eq!(scheduler.stats().cache.frames, 1);
+    scheduler.invalidate_asset(&asset.id);
+    assert_eq!(scheduler.stats().cache.frames, 0);
+    scheduler.decode(second)?;
+    assert_eq!(scheduler.stats().workers_spawned, 2);
+    Ok(())
+}
+
+#[test]
+fn shared_packet_budget_counts_detached_readers_and_releases_on_drop() -> TestResult {
+    let dir = TestDir::new("scheduler-ring-budget")?;
+    let path = make_video_with(&dir, "clip.mp4", "6", "90", true)?;
+    let id = AssetId::from("clip");
+    let probe = kerframe_media::SharedPacketRingCache::new();
+    let reader = probe.ring_for(&id, &path, 3_950_000)?;
+    reader.window(0, 3_950_000, true)?;
+    assert!(Arc::ptr_eq(
+        &reader,
+        &probe.ring_for(&id, &path, 4_050_000)?
+    ));
+    let bytes = probe.cached_bytes();
+    assert!(bytes > 0);
+    let cache = kerframe_media::SharedPacketRingCache::with_byte_limit(bytes);
+    let first = cache.ring_for(&id, &path, 3_950_000)?;
+    first.window(0, 3_950_000, true)?;
+    cache.clear();
+    assert_eq!(cache.cached_bytes(), bytes);
+    let second = cache.ring_for(&id, &path, 3_950_000)?;
+    assert!(matches!(
+        second.window(0, 3_950_000, true),
+        Err(kerframe_media::MediaError::PacketRingStale(_))
+    ));
+    assert_eq!(cache.cached_bytes(), bytes);
+    drop(first);
+    assert_eq!(cache.cached_bytes(), 0);
+    second.window(0, 3_950_000, true)?;
+    assert_eq!(cache.cached_bytes(), bytes);
+    Ok(())
+}
+
+#[test]
+fn budget_slides_local_window_and_evicts_idle_reader() -> TestResult {
+    let dir = TestDir::new("ring-evict")?;
+    let path = make_video(&dir, "clip.mp4")?;
+    let id = AssetId::from("first");
+    let probe = kerframe_media::SharedPacketRingCache::new();
+    let reference = probe.ring_for(&id, &path, 0)?.window(0, 0, false)?;
+    let limit = probe.cached_bytes() / 2;
+    let cache = kerframe_media::SharedPacketRingCache::with_byte_limit(limit);
+    let first = cache.ring_for(&id, &path, 0)?;
+    let window = first.window(0, 0, false)?;
+    assert_eq!(window.packets.len(), reference.packets.len());
+    assert_eq!(window.packets[0].pts, reference.packets[0].pts);
+    assert!(first.stats().packets_cached < window.packets.len());
+    assert!(cache.cached_bytes() <= limit);
+    drop(first);
+    let second = cache.ring_for(&AssetId::from("second"), &path, 0)?;
+    second.window(0, 0, false)?;
+    assert_eq!(cache.reader_count_for_asset(&id), 0);
+    assert_eq!(cache.cached_bytes(), second.stats().cached_bytes);
+    drop(second);
+    cache.clear();
+    assert_eq!(cache.cached_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn replacing_file_on_new_lane_retains_fast_path_and_fractional_tolerance() -> TestResult {
+    let dir = TestDir::new("scheduler-replace")?;
+    let path = make_video(&dir, "a.mp4")?;
+    let mut asset = probe_asset(&dir, "a", &path)?;
+    let scheduler = cpu_scheduler(&dir);
+    scheduler.decode(MediaRequest::exact(asset.clone(), 0))?;
+    let replacement = make_video_with(&dir, "b.mp4", "2", "30", true)?;
+    std::fs::rename(replacement, &path)?;
+    asset = probe_asset(&dir, "a", &path)?;
+    let target =
+        MediaRequest::exact(asset.clone(), 100_000).with_lane(Some(TrackId::from("new")), 0);
+    scheduler.decode(target)?;
+    assert_eq!(scheduler.stats().cache.frames, 1);
+    let hit = scheduler
+        .submit(MediaRequest::exact(asset, 99_998))
+        .try_recv()
+        .ok_or("miss after replacement")??;
+    assert_eq!(hit.frames[0].meta.pts_us, 100_000);
+    Ok(())
+}
+
+#[test]
+fn batches_larger_than_worker_limit_return_every_layer() -> TestResult {
+    let dir = TestDir::new("scheduler-large-batch")?;
+    let path = make_video(&dir, "layers.mp4")?;
+    let asset = probe_asset(&dir, "layers", &path)?;
+    let mut scheduler = MediaScheduler::with_config(MediaSchedulerConfig {
+        max_workers: 2,
+        hardware_decode_enabled: false,
+        project_dir: Some(dir.path().to_owned()),
+        ..MediaSchedulerConfig::default()
+    });
+    let lane = TrackId::from("video");
+    let requests: Vec<_> = (0..5)
+        .map(|i| FrameRequest::new(&asset, i64::from(i) * 100_000).in_lane_slot(&lane, i))
+        .collect();
+    let frames = scheduler.frames_batch(&requests);
+    assert_eq!(frames.len(), requests.len());
+    for (frame, request) in frames.into_iter().zip(requests) {
+        assert_eq!(frame?.frames[0].meta.pts_us, request.target_pts_us);
+    }
+    assert!(scheduler.stats().active_workers <= 2);
     Ok(())
 }

@@ -1019,27 +1019,39 @@ struct GpuSlot {
 
 struct PreviewFrameProvider<'a> {
     scheduler: &'a MediaScheduler,
+    playing: bool,
     interactive_scrub: bool,
+}
+
+impl PreviewFrameProvider<'_> {
+    fn policy(&self) -> (MediaPriority, MediaDecodeMode) {
+        if self.interactive_scrub {
+            (MediaPriority::ScrubCurrent, MediaDecodeMode::ScrubKeyframe)
+        } else if self.playing {
+            (MediaPriority::PlaybackCurrent, MediaDecodeMode::Exact)
+        } else {
+            (MediaPriority::ScrubCurrent, MediaDecodeMode::Exact)
+        }
+    }
 }
 
 impl FrameProvider for PreviewFrameProvider<'_> {
     fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
-        if self.interactive_scrub {
-            self.scheduler.decode_frame(
-                request,
-                MediaPriority::ScrubCurrent,
-                MediaDecodeMode::ScrubKeyframe,
-            )
-        } else {
-            // Foreground exact frame (playback / post-scrub stop) outranks background
-            // PlaybackPrefetch requests and supersedes stale foreground work.
-            self.scheduler.decode_frame(
-                request,
-                MediaPriority::ScrubCurrent,
-                MediaDecodeMode::Exact,
-            )
-        }
+        let (priority, mode) = self.policy();
+        self.scheduler.decode_frame(request, priority, mode)
     }
+
+    fn frames_batch(&mut self, requests: &[FrameRequest<'_>]) -> Vec<Result<FrameSet, MediaError>> {
+        let (priority, mode) = self.policy();
+        self.scheduler.decode_batch(requests, priority, mode)
+    }
+}
+
+fn prefetch_forward(interactive_scrub: bool, clock: Option<&dyn MasterClock>) -> bool {
+    !interactive_scrub
+        && clock
+            .and_then(MasterClock::snapshot)
+            .is_some_and(|sample| sample.playing && sample.speed_num > 0 && sample.speed_den > 0)
 }
 
 struct GpuPreviewWorker {
@@ -1144,12 +1156,19 @@ impl GpuPreviewWorker {
         }
     }
 
-    fn render(&mut self, request: &PreviewRequest) -> Result<GpuPreviewImage, RenderError> {
+    fn render(
+        &mut self,
+        request: &PreviewRequest,
+        clock: Option<&dyn MasterClock>,
+    ) -> Result<GpuPreviewImage, RenderError> {
         let (width, height) = request.render_dimensions();
         let slot_index = self.acquire_slot(width, height)?;
         let scheduler = self.scheduler();
         let mut provider = PreviewFrameProvider {
             scheduler: &scheduler,
+            playing: clock
+                .and_then(MasterClock::snapshot)
+                .is_some_and(|sample| sample.playing),
             interactive_scrub: request.interactive_scrub,
         };
         let view = self.slots[slot_index]
@@ -1176,7 +1195,7 @@ impl GpuPreviewWorker {
         let render_playhead = request.render_playhead_us();
         let identity = request.snapshot.identity();
         let revision = request.snapshot.revision();
-        let should_prefetch = !request.interactive_scrub
+        let should_prefetch = prefetch_forward(request.interactive_scrub, clock)
             && self
                 .last_prefetch
                 .is_none_or(|(last_identity, last_revision, last)| {
@@ -1226,12 +1245,13 @@ impl PreviewRenderer<GpuPreviewImage> {
         config: PreviewRendererConfig,
         hardware: HardwareSettings,
     ) -> Result<Self, RenderError> {
+        let rings = SharedPacketRingCache::for_hardware(&hardware);
         Self::spawn_gpu_with_resources_and_shared_rings(
             gpu,
             project_dir,
             config,
             hardware,
-            Arc::new(SharedPacketRingCache::new()),
+            Arc::new(rings),
         )
     }
 
@@ -1260,8 +1280,9 @@ impl PreviewRenderer<GpuPreviewImage> {
         let shutdown_wake: ShutdownWake = Arc::new(move || {
             wake_gpu.present_tracker().notify();
         });
+        let clock = config.clock.clone();
         PreviewRenderer::<GpuPreviewImage>::spawn_with_config_and_shutdown(
-            move |request: &PreviewRequest| worker.render(request),
+            move |request: &PreviewRequest| worker.render(request, clock.as_deref()),
             config,
             shutdown,
             Some(activity),

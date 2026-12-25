@@ -23,7 +23,7 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use kerframe_core::{Asset, AssetStatus};
@@ -515,6 +515,13 @@ fn seek_media_file(file: &mut File, offset: i64, whence: i32) -> i64 {
 /// Opens a local media file through FFmpeg with an absolute `file:` URL, a `file`-only
 /// protocol whitelist and a custom `AVIOContext` backed by a 2 MiB sequential-read buffer.
 pub(crate) fn open_media_input(path: &Path) -> Result<AVFormatContextInput, MediaError> {
+    open_media_input_with_scrub(path, None)
+}
+
+pub(crate) fn open_media_input_with_scrub(
+    path: &Path,
+    scrub: Option<Arc<AtomicBool>>,
+) -> Result<AVFormatContextInput, MediaError> {
     let url = media_file_url(path)?;
     let file = open_media_file(path)?;
     let file = Arc::new(Mutex::new(file));
@@ -525,7 +532,16 @@ pub(crate) fn open_media_input(path: &Path) -> Result<AVFormatContextInput, Medi
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        match guard.read(buf) {
+        // Limit read amplification on keyframe seeks without reopening a shared demuxer.
+        let limit = if scrub
+            .as_ref()
+            .is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+        {
+            buf.len().min(256 * 1024)
+        } else {
+            buf.len()
+        };
+        match guard.read(&mut buf[..limit]) {
             Ok(0) => ffi::AVERROR_EOF,
             Ok(read) => {
                 MEDIA_IO_READS.fetch_add(1, AtomicOrdering::Relaxed);

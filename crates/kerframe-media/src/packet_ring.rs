@@ -13,8 +13,8 @@ use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use kerframe_core::{Asset, AssetId, TimeUs, frame_target_ceiling};
 use rsmpeg::avcodec::AVPacket;
@@ -24,7 +24,9 @@ use rsmpeg::ffi;
 use rustc_hash::FxHashMap;
 
 use crate::contract::MediaError;
-use crate::paths::{SourceFingerprint, fingerprint_file, open_media_input, resolve_asset_file_in};
+use crate::paths::{
+    SourceFingerprint, fingerprint_file, open_media_input_with_scrub, resolve_asset_file_in,
+};
 use crate::util::{
     base_stream_ts, container_base_us, normalized_pts_us, seek_target_ts, stream_start_us,
     stream_ts_to_us,
@@ -132,7 +134,83 @@ struct CachedPacket {
     key: bool,
 }
 
+pub(crate) fn l2_bytes(hardware: &kerframe_core::HardwareSettings) -> usize {
+    hardware.l2_ram_limit.mib().map_or_else(
+        || crate::contract::DEFAULT_L2_BYTES,
+        |mib| {
+            usize::try_from(mib)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(1024 * 1024)
+        },
+    )
+}
+
+const TOTAL_PACKET_BYTES: usize = 128 * 1024 * 1024;
+
+struct PacketBudget {
+    used: AtomicUsize,
+    limit: AtomicUsize,
+    readers: Weak<Mutex<CacheState>>,
+}
+
+impl PacketBudget {
+    fn evict_idle(&self) -> bool {
+        let Some(readers) = self.readers.upgrade() else {
+            return false;
+        };
+        let mut cache = readers.lock().unwrap_or_else(PoisonError::into_inner);
+        let oldest = cache
+            .rings
+            .iter()
+            .filter(|(_, ring)| Arc::strong_count(ring) == 1)
+            .min_by_key(|(_, ring)| ring.inner.last_touch.load(Ordering::Relaxed))
+            .map(|(&id, _)| id);
+        let victim = oldest.and_then(|id| cache.rings.remove(&id));
+        drop(cache);
+        victim.is_some()
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        let mut used = self.used.load(Ordering::Relaxed);
+        while bytes <= self.limit.load(Ordering::Relaxed).saturating_sub(used) {
+            match self.used.compare_exchange_weak(
+                used,
+                used + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => used = actual,
+            }
+        }
+        false
+    }
+}
+
+// Packets needed by the current read must survive eviction until the decoder owns them.
+// They are removed from `PacketBudget.used`, so a single window read can briefly exceed the
+// nominal ring budget by the size of this prefix while the active decoder consumes them.
+struct WindowPrefix {
+    stream: i32,
+    after: u64,
+    packets: Vec<CachedPacket>,
+    trimmed: bool,
+}
+
+impl WindowPrefix {
+    fn new(stream: i32, after: u64) -> Self {
+        Self {
+            stream,
+            after,
+            packets: Vec::new(),
+            trimmed: false,
+        }
+    }
+}
+
 struct RingState {
+    budget: Arc<PacketBudget>,
+    scrub: Arc<AtomicBool>,
     format: AVFormatContextInput,
     base_us: TimeUs,
     streams: FxHashMap<i32, StreamTiming>,
@@ -147,9 +225,20 @@ struct RingState {
     eof: bool,
 }
 
+impl Drop for RingState {
+    fn drop(&mut self) {
+        self.budget
+            .used
+            .fetch_sub(self.cache_bytes, Ordering::Relaxed);
+    }
+}
+
 impl RingState {
     fn clear_cache(&mut self) {
         self.cache.clear();
+        self.budget
+            .used
+            .fetch_sub(self.cache_bytes, Ordering::Relaxed);
         self.cache_bytes = 0;
         self.stream_spans.clear();
         self.from_start = false;
@@ -170,13 +259,12 @@ impl RingState {
         }
     }
 
-    fn pop_front_cached(&mut self) -> bool {
-        let Some(old) = self.cache.pop_front() else {
-            return false;
-        };
+    fn pop_front_cached(&mut self) -> Option<CachedPacket> {
+        let old = self.cache.pop_front()?;
+        self.budget.used.fetch_sub(old.size, Ordering::Relaxed);
         self.cache_bytes = self.cache_bytes.saturating_sub(old.size);
         self.evicted_through_seq = self.evicted_through_seq.max(old.seq);
-        true
+        Some(old)
     }
 
     fn trim_to_budget(&mut self) {
@@ -185,7 +273,7 @@ impl RingState {
             || self.cache.len() > PACKET_RING_PACKET_LIMIT)
             && self.cache.len() > 1
         {
-            if !self.pop_front_cached() {
+            if self.pop_front_cached().is_none() {
                 break;
             }
             trimmed = true;
@@ -233,7 +321,7 @@ impl RingState {
                             .front()
                             .is_some_and(|cached| cached.seq < keep_seq)
                     {
-                        if !self.pop_front_cached() {
+                        if self.pop_front_cached().is_none() {
                             break;
                         }
                         trimmed = true;
@@ -249,14 +337,37 @@ impl RingState {
 
     fn push_packet(
         &mut self,
+        prefix: &mut WindowPrefix,
         packet: AVPacket,
         stream_index: i32,
         pts_us: Option<TimeUs>,
         key: bool,
-    ) {
+    ) -> Result<(), MediaError> {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         let size = usize::try_from(packet.size.max(0)).unwrap_or(0);
+        while !self.budget.reserve(size) {
+            let consumed = self
+                .cache
+                .front()
+                .is_some_and(|packet| packet.seq <= prefix.after);
+            if !consumed && self.budget.evict_idle() {
+                continue;
+            }
+            if let Some(old) = self.pop_front_cached() {
+                if old.stream_index == prefix.stream && old.seq > prefix.after {
+                    prefix.packets.push(old);
+                }
+                prefix.trimmed = true;
+                self.from_start = false;
+                continue;
+            }
+            // The demuxer consumed a packet that cannot be replayed via existing cursors.
+            self.clear_cache();
+            return Err(MediaError::PacketRingStale(
+                "shared packet budget exhausted".to_owned(),
+            ));
+        }
         if let Some(pts) = pts_us {
             let span = self.stream_spans.entry(stream_index).or_insert((pts, pts));
             span.0 = span.0.min(pts);
@@ -271,6 +382,7 @@ impl RingState {
             size,
             key,
         });
+        Ok(())
     }
 
     fn cached_keyframe_before(&self, stream_index: i32, target_us: TimeUs) -> Option<TimeUs> {
@@ -369,8 +481,10 @@ impl SharedPacketRing {
         key: PacketRingKey,
         path: &Path,
         fingerprint: SourceFingerprint,
+        budget: Arc<PacketBudget>,
     ) -> Result<Self, MediaError> {
-        let format = open_media_input(path)?;
+        let scrub = Arc::new(AtomicBool::new(true));
+        let format = open_media_input_with_scrub(path, Some(Arc::clone(&scrub)))?;
         let format_start = format.start_time;
         let streams = format.streams();
         let starts_us: Vec<Option<TimeUs>> = streams
@@ -393,6 +507,8 @@ impl SharedPacketRing {
             );
         }
         let state = RingState {
+            budget,
+            scrub,
             format,
             base_us,
             streams: timings,
@@ -535,6 +651,7 @@ impl SharedPacketRing {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        state.scrub.store(keyframe_only, Ordering::Relaxed);
         let timing = *state.streams.get(&stream_i32).ok_or_else(|| {
             MediaError::Decode(format!(
                 "shared packet reader {} has no stream {stream_index}",
@@ -568,8 +685,14 @@ impl SharedPacketRing {
             keyframe_only,
             require_full_span,
         ) {
-            let (packets, last_seq) =
-                collect_cached_with_last_seq(&state, stream_i32, target, span_us, keyframe_only)?;
+            let (packets, last_seq) = collect_cached_with_last_seq(
+                &state,
+                &[],
+                stream_i32,
+                target,
+                span_us,
+                keyframe_only,
+            )?;
             if !packets.is_empty() {
                 self.inner.hits.fetch_add(1, Ordering::Relaxed);
                 let cursor = last_seq.map(|seq| PacketRingCursor {
@@ -614,6 +737,7 @@ impl SharedPacketRing {
             // reaches any target inside the first ring window without an av_seek_frame call.
             let already_at_start = state.at_start && target <= span_us && !keyframe_only;
             state.clear_cache();
+            self.publish_cache_span(&state);
             state.eof = false;
             if !already_at_start {
                 state.at_start = false;
@@ -633,11 +757,11 @@ impl SharedPacketRing {
                 self.inner.seeks.fetch_add(1, Ordering::Relaxed);
             }
             state.from_start = already_at_start || (target == 0 && !keyframe_only);
-            self.publish_cache_span(&state);
         }
 
         let ceiling = frame_target_ceiling(target);
         let window_end = target.saturating_add(span_us);
+        let mut prefix = WindowPrefix::new(stream_i32, 0);
         let mut found_keyframe_only = false;
         let mut max_packets = PACKET_RING_PACKET_LIMIT.saturating_mul(2);
         while max_packets > 0 && !state.eof {
@@ -668,7 +792,9 @@ impl SharedPacketRing {
             let pts_us = packet_timing.pts_us(&packet);
             let key = i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) != 0;
             let packet_pts = pts_us;
-            state.push_packet(packet, index, pts_us, key);
+            state
+                .push_packet(&mut prefix, packet, index, pts_us, key)
+                .inspect_err(|_| self.publish_cache_span(&state))?;
             if index == stream_i32 {
                 if keyframe_only {
                     if key && packet_pts.is_some_and(|pts| pts <= ceiling) {
@@ -688,9 +814,18 @@ impl SharedPacketRing {
         if keyframe_only && !found_keyframe_only {
             // Fall back to whatever keyframe/packet the cache collected.
         }
+        if prefix.trimmed {
+            state.compute_spans();
+        }
         self.publish_cache_span(&state);
-        let (packets, last_seq) =
-            collect_cached_with_last_seq(&state, stream_i32, target, span_us, keyframe_only)?;
+        let (packets, last_seq) = collect_cached_with_last_seq(
+            &state,
+            &prefix.packets,
+            stream_i32,
+            target,
+            span_us,
+            keyframe_only,
+        )?;
         if packets.is_empty() {
             return Err(MediaError::Decode(format!(
                 "shared packet reader found no packets for stream {stream_index} near {target}us"
@@ -750,6 +885,7 @@ impl SharedPacketRing {
                     .is_none_or(|max| max < target.saturating_add(span_us) || max <= ceiling)
         };
         let mut read_any = false;
+        let mut prefix = WindowPrefix::new(stream_i32, cursor.seq);
         if need_read {
             let mut max_packets = PACKET_RING_PACKET_LIMIT.saturating_mul(2);
             while max_packets > 0 && !state.eof {
@@ -773,7 +909,9 @@ impl SharedPacketRing {
                 let packet_timing = state.streams.get(&index).copied().unwrap_or(timing);
                 let pts_us = packet_timing.pts_us(&packet);
                 let key = i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) != 0;
-                state.push_packet(packet, index, pts_us, key);
+                state
+                    .push_packet(&mut prefix, packet, index, pts_us, key)
+                    .inspect_err(|_| self.publish_cache_span(state))?;
                 if index == stream_i32
                     && !keyframe_only
                     && pts_us.is_some_and(|pts| pts > window_end)
@@ -782,10 +920,13 @@ impl SharedPacketRing {
                 }
             }
         }
+        if prefix.trimmed {
+            state.compute_spans();
+        }
         self.publish_cache_span(state);
         let mut packets = Vec::new();
         let mut last_seq = Some(cursor.seq);
-        for cached in &state.cache {
+        for cached in prefix.packets.iter().chain(&state.cache) {
             if cached.stream_index != stream_i32 || cached.seq <= cursor.seq {
                 continue;
             }
@@ -881,14 +1022,15 @@ fn cached_range(
 
 fn collect_cached_with_last_seq(
     state: &RingState,
+    prefix: &[CachedPacket],
     stream_index: i32,
     target_us: TimeUs,
     span_us: TimeUs,
     keyframe_only: bool,
 ) -> Result<(Vec<AVPacket>, Option<u64>), MediaError> {
-    let stream_packets: Vec<&CachedPacket> = state
-        .cache
+    let stream_packets: Vec<&CachedPacket> = prefix
         .iter()
+        .chain(&state.cache)
         .filter(|cached| cached.stream_index == stream_index)
         .collect();
     if stream_packets.is_empty() {
@@ -930,7 +1072,9 @@ fn sane_time_base(time_base: AVRational) -> AVRational {
 
 /// LRU cache of shared `(AssetId, time_cluster)` readers.
 pub struct SharedPacketRingCache {
-    inner: Mutex<CacheState>,
+    byte_cap: usize,
+    budget: Arc<PacketBudget>,
+    inner: Arc<Mutex<CacheState>>,
     clock: AtomicU64,
 }
 
@@ -948,11 +1092,38 @@ impl Default for SharedPacketRingCache {
 impl SharedPacketRingCache {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_byte_limit(TOTAL_PACKET_BYTES)
+    }
+
+    #[must_use]
+    pub fn for_hardware(hardware: &kerframe_core::HardwareSettings) -> Self {
+        let cache = Self::new();
+        cache.apply_hardware_limit(hardware);
+        cache
+    }
+
+    pub(crate) fn apply_hardware_limit(&self, hardware: &kerframe_core::HardwareSettings) -> usize {
+        let total = l2_bytes(hardware);
+        let limit = self.byte_cap.min(total / 4);
+        self.budget.limit.store(limit, Ordering::Relaxed);
+        while self.cached_bytes() > limit && self.budget.evict_idle() {}
+        total.saturating_sub(limit)
+    }
+
+    #[must_use]
+    pub fn with_byte_limit(bytes: usize) -> Self {
+        let inner = Arc::new(Mutex::new(CacheState {
+            rings: FxHashMap::default(),
+            next_ring_id: 1,
+        }));
         Self {
-            inner: Mutex::new(CacheState {
-                rings: FxHashMap::default(),
-                next_ring_id: 1,
+            byte_cap: bytes.min(TOTAL_PACKET_BYTES),
+            budget: Arc::new(PacketBudget {
+                used: AtomicUsize::new(0),
+                limit: AtomicUsize::new(bytes.min(TOTAL_PACKET_BYTES)),
+                readers: Arc::downgrade(&inner),
             }),
+            inner,
             clock: AtomicU64::new(0),
         }
     }
@@ -993,6 +1164,7 @@ impl SharedPacketRingCache {
             key,
             path,
             fingerprint.clone(),
+            Arc::clone(&self.budget),
         )?);
 
         let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1077,8 +1249,11 @@ impl SharedPacketRingCache {
     #[must_use]
     pub fn aggregate_stats(&self) -> PacketRingStats {
         let cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        // Reservation may lock the reader map while holding an individual ring.
+        let rings: Vec<_> = cache.rings.values().cloned().collect();
+        drop(cache);
         let mut total = PacketRingStats::default();
-        for ring in cache.rings.values() {
+        for ring in rings {
             let stats = ring.stats();
             total.hits = total.hits.saturating_add(stats.hits);
             total.misses = total.misses.saturating_add(stats.misses);
@@ -1101,7 +1276,7 @@ impl SharedPacketRingCache {
     /// For diagnostics/tests: aggregate cached bytes and packet counts.
     #[must_use]
     pub fn cached_bytes(&self) -> usize {
-        self.aggregate_stats().cached_bytes
+        self.budget.used.load(Ordering::Relaxed)
     }
 }
 
@@ -1149,4 +1324,46 @@ fn find_active_ring(
         })
         .min_by_key(|(distance, touch, ring_id, _)| (*distance, *touch, *ring_id))
         .map(|(_, _, _, ring)| Arc::clone(ring))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_failure_resets_published_span_for_initial_and_continuation_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audio.wav");
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&160_036_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 1, 0]);
+        wav.extend_from_slice(&8_000_u32.to_le_bytes());
+        wav.extend_from_slice(&16_000_u32.to_le_bytes());
+        wav.extend_from_slice(&[2, 0, 16, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&160_000_u32.to_le_bytes());
+        wav.resize(160_044, 0);
+        std::fs::write(&path, wav)?;
+        for continuation in [false, true] {
+            let cache = SharedPacketRingCache::new();
+            let ring = cache.ring_for(&AssetId::from("a"), &path, 0)?;
+            let window = ring.read_session_window(0, 0, 100_000, false, None, true)?;
+            assert!(ring.inner.cache_max_us.load(Ordering::Relaxed) > 0);
+            let cursor = if continuation {
+                Some(window.cursor.ok_or("cursor")?)
+            } else {
+                None
+            };
+            cache.budget.limit.store(1, Ordering::Relaxed);
+            let result = ring.read_session_window(0, 100_000, 2_000_000, false, cursor, true);
+            assert!(matches!(result, Err(MediaError::PacketRingStale(_))));
+            assert_eq!(ring.inner.cache_min_us.load(Ordering::Relaxed), TimeUs::MAX);
+            assert_eq!(ring.inner.cache_max_us.load(Ordering::Relaxed), TimeUs::MIN);
+            assert_eq!(cache.cached_bytes(), 0);
+        }
+        Ok(())
+    }
 }

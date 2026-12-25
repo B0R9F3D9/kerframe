@@ -34,11 +34,12 @@
 //! assert!(set.frames[0].validate_layout().is_ok());
 //! # Ok::<(), kerframe_media::MediaError>(())
 //! ```
+use super::cache::SharedFrameCache;
 use std::borrow::Borrow;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use directories::ProjectDirs;
@@ -61,6 +62,7 @@ use crate::paths::{
 };
 use crate::video::cache::{FrameCache, FrameCacheConfig, FrameCacheKey};
 use crate::video::hwaccel::{HwDecodeLimiter, HwDeviceCache};
+use crate::video::parallelism::CpuDecodeLimiter;
 
 use super::session::{VideoOpenConfig, VideoSession, decode_first_frame, frame_period_us};
 
@@ -71,8 +73,6 @@ const MAX_MEMORY_PTS_INDEXES: usize = 16;
 const MAX_SOURCE_STAMPS: usize = 256;
 /// Bound on cached sequence directory listings.
 const MAX_SEQUENCE_LISTINGS: usize = 64;
-/// Bound on per-frame sequence fingerprints.
-const MAX_SEQUENCE_FRAME_STAMPS: usize = 4096;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct VideoSessionKey {
@@ -192,7 +192,7 @@ struct SequenceResolution {
 /// resolve relative asset paths. Create one engine per render/worker thread; the engine is `Send`
 /// but not shared across threads.
 pub struct MediaEngine {
-    cache: FrameCache,
+    cache: SharedFrameCache,
     buffer_pool: ByteBufferPool,
     sessions: FxHashMap<VideoSessionKey, SessionEntry>,
     primary_streams: FxHashMap<AssetId, u32>,
@@ -202,12 +202,12 @@ pub struct MediaEngine {
     allow_hw: bool,
     hardware: HardwareSettings,
     hw_limiter: Arc<HwDecodeLimiter>,
+    cpu_limiter: Arc<CpuDecodeLimiter>,
     packet_rings: Option<Arc<SharedPacketRingCache>>,
     project_dir: Option<PathBuf>,
     peaks_cache_dir: Option<PathBuf>,
     source_stamps: FxHashMap<AssetId, (SourceStamp, u64)>,
     sequence_cache: FxHashMap<SequenceKey, SequenceEntry>,
-    sequence_frame_stamps: FxHashMap<(AssetId, usize), (SourceFingerprint, u64)>,
     hw_devices: HwDeviceCache,
     stats: Cell<DecodeStats>,
     clock: u64,
@@ -230,6 +230,11 @@ impl Default for MediaEngine {
 }
 
 impl MediaEngine {
+    pub(crate) fn with_shared_cache(mut self, cache: SharedFrameCache) -> Self {
+        self.cache = cache;
+        self
+    }
+
     /// Creates an engine with the default frame-cache limits and hardware decode enabled.
     pub fn new() -> Self {
         Self::with_cache_config(FrameCacheConfig::default())
@@ -238,7 +243,7 @@ impl MediaEngine {
     /// Creates an engine with explicit cache limits.
     pub fn with_cache_config(config: FrameCacheConfig) -> Self {
         Self {
-            cache: FrameCache::new(config),
+            cache: Arc::new(std::sync::Mutex::new(FrameCache::new(config))),
             buffer_pool: ByteBufferPool::default(),
             sessions: FxHashMap::default(),
             primary_streams: FxHashMap::default(),
@@ -248,12 +253,14 @@ impl MediaEngine {
             allow_hw: true,
             hardware: HardwareSettings::default(),
             hw_limiter: Arc::new(HwDecodeLimiter::from_settings(&HardwareSettings::default())),
+            cpu_limiter: Arc::new(CpuDecodeLimiter::from_cpus(
+                crate::video::parallelism::available_cpus(),
+            )),
             packet_rings: None,
             project_dir: None,
             peaks_cache_dir: None,
             source_stamps: FxHashMap::default(),
             sequence_cache: FxHashMap::default(),
-            sequence_frame_stamps: FxHashMap::default(),
             hw_devices: HwDeviceCache::new(),
             stats: Cell::new(DecodeStats::default()),
             clock: 0,
@@ -293,6 +300,13 @@ impl MediaEngine {
     /// `MediaScheduler` worker per visible stream).
     pub fn with_hw_decode_limiter(mut self, limiter: Arc<HwDecodeLimiter>) -> Self {
         self.hw_limiter = limiter;
+        self.sessions.clear();
+        self
+    }
+
+    /// Shares the active CPU decode slot limiter with sibling engines.
+    pub(crate) fn with_cpu_decode_limiter(mut self, limiter: Arc<CpuDecodeLimiter>) -> Self {
+        self.cpu_limiter = limiter;
         self.sessions.clear();
         self
     }
@@ -450,12 +464,18 @@ impl MediaEngine {
 
     /// Current frame-cache counters.
     pub fn cache_stats(&self) -> CacheStats {
-        self.cache.stats()
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stats()
     }
 
     /// Drops cached frames while keeping open video decoder sessions.
     pub fn clear_cache(&mut self) {
-        self.cache.clear();
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Closes all open video decoder sessions.
@@ -500,15 +520,23 @@ impl MediaEngine {
                     .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
                 let fingerprint = fingerprint_file(&path)
                     .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-                if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint)) {
+                if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint.clone())) {
                     self.invalidate_asset_media(&asset.id);
                 }
                 let key: FrameCacheKey = (asset.id.clone(), 0);
-                if let Some(frame) = self.cache.get(&key) {
+                if let Some(frame) = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_file(&key, &fingerprint)
+                {
                     return Ok(frame);
                 }
                 let frame = decode_first_frame(&path, asset.metadata.color, &self.buffer_pool)?;
-                self.cache.insert(key, frame.clone());
+                self.cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert_file(&key, frame.clone(), &fingerprint, None);
                 Ok(frame)
             }
             AssetKind::Video => {
@@ -569,7 +597,10 @@ impl MediaEngine {
     }
 
     fn invalidate_asset_media(&mut self, asset_id: &AssetId) {
-        self.cache.remove_asset(asset_id);
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_asset(asset_id);
         self.sessions.retain(|key, _| key.asset != *asset_id);
         self.primary_streams.remove(asset_id);
         self.pts_indexes.retain(|(id, _), _| id != asset_id);
@@ -840,7 +871,15 @@ impl MediaEngine {
                 VideoDecodeMode::ScrubKeyframe => indexed_scrub_keyframe,
             };
             if let Some(key) = cache_key
-                && let Some(frame) = self.cache.get(&(asset.id.clone(), key))
+                && let Some(frame) = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_video(
+                        &(asset.id.clone(), key),
+                        fingerprint,
+                        resolution.index.as_ref(),
+                    )
             {
                 return Ok(frame);
             }
@@ -862,7 +901,14 @@ impl MediaEngine {
             // Cache only under the actual decoded PTS; never alias a keyframe under a foreign
             // target timestamp (which would poison exact post-scrub lookups).
             self.cache
-                .insert((asset.id.clone(), frame.meta.pts_us), frame.clone());
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert_file(
+                    &(asset.id.clone(), frame.meta.pts_us),
+                    frame.clone(),
+                    fingerprint,
+                    resolution.index.clone(),
+                );
         }
         Ok(frame)
     }
@@ -965,18 +1011,19 @@ impl MediaEngine {
         };
         if self.update_source_stamp(&asset.id, stamp) {
             self.invalidate_asset_media(&asset.id);
-            self.sequence_frame_stamps
-                .retain(|(asset_id, _), _| asset_id != &asset.id);
         }
         let fingerprint = fingerprint_file(&resolution.frame_path)
             .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
         let frame_pts_us =
             sequence_frame_pts(fps, i64::try_from(resolution.frame_index).unwrap_or(0));
         let key: FrameCacheKey = (asset.id.clone(), frame_pts_us);
-        if self.update_sequence_frame_stamp(&asset.id, resolution.frame_index, fingerprint) {
-            self.cache.remove(&key);
-        }
-        if let Some(frame) = self.cache.get(&key) {
+
+        if let Some(frame) = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_file(&key, &fingerprint)
+        {
             return Ok(frame);
         }
         let mut decoded = decode_first_frame(
@@ -985,7 +1032,10 @@ impl MediaEngine {
             &self.buffer_pool,
         )?;
         decoded.meta.pts_us = frame_pts_us;
-        self.cache.insert(key, decoded.clone());
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert_stamped(&key, decoded.clone(), &fingerprint);
         Ok(decoded)
     }
 
@@ -1155,36 +1205,7 @@ impl MediaEngine {
             self.source_stamps.remove(&oldest);
         }
         self.source_stamps.insert(asset_id.clone(), (stamp, clock));
-        true
-    }
-
-    fn update_sequence_frame_stamp(
-        &mut self,
-        asset_id: &AssetId,
-        frame_index: usize,
-        fingerprint: SourceFingerprint,
-    ) -> bool {
-        let clock = self.next_clock();
-        let key = (asset_id.clone(), frame_index);
-        if let Some((stored, last_used)) = self.sequence_frame_stamps.get_mut(&key) {
-            *last_used = clock;
-            if *stored != fingerprint {
-                *stored = fingerprint;
-                return true;
-            }
-            return false;
-        }
-        if self.sequence_frame_stamps.len() >= MAX_SEQUENCE_FRAME_STAMPS
-            && let Some(oldest) = self
-                .sequence_frame_stamps
-                .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
-                .map(|(old_key, _)| old_key.clone())
-        {
-            self.sequence_frame_stamps.remove(&oldest);
-        }
-        self.sequence_frame_stamps.insert(key, (fingerprint, clock));
-        true
+        false
     }
 
     #[expect(
@@ -1238,6 +1259,11 @@ impl MediaEngine {
             if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(MediaError::Cancelled("video decode cancelled".to_owned()));
             }
+            let cpu_permit = matches!(
+                self.sessions.get(&key).map(|entry| entry.session.hw_name()),
+                Some(None)
+            )
+            .then(|| self.cpu_limiter.acquire());
             let (hw_name, fallback_reason, attempt) = match self.sessions.get_mut(&key) {
                 Some(entry) => {
                     entry.last_used = clock;
@@ -1270,6 +1296,7 @@ impl MediaEngine {
                     )),
                 ),
             };
+            drop(cpu_permit);
             match attempt {
                 Ok(frame) => {
                     let decoder = hw_name.unwrap_or("cpu");

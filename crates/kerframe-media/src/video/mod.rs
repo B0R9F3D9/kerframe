@@ -4,6 +4,7 @@ pub mod cache;
 pub(crate) mod engine;
 pub(crate) mod frame_convert;
 pub(crate) mod hwaccel;
+pub(crate) mod parallelism;
 pub(crate) mod session;
 
 pub use cache::{FrameCache, FrameCacheConfig, FrameCacheKey};

@@ -1031,3 +1031,49 @@ fn dropping_gpu_preview_renderer_wakes_slot_waiter_and_exits()
     drop(held);
     Ok(())
 }
+
+#[test]
+fn forward_prefetch_requires_active_forward_playback() {
+    use super::super::prefetch_forward;
+    let clock = TestClock::new(0, false);
+    assert!(!prefetch_forward(false, None));
+    assert!(!prefetch_forward(false, Some(&clock)));
+    clock.set(0, true);
+    assert!(prefetch_forward(false, Some(&clock)));
+    assert!(!prefetch_forward(true, Some(&clock)));
+    clock.set_with_speed(0, true, -1, 1);
+    assert!(!prefetch_forward(false, Some(&clock)));
+}
+
+#[test]
+fn paused_seek_preempts_prefetch_without_switching_to_keyframes() {
+    use super::super::PreviewFrameProvider;
+    use kerframe_media::{MediaDecodeMode, MediaPriority, MediaRequest, MediaScheduler};
+    let scheduler = MediaScheduler::new();
+    let mut provider = PreviewFrameProvider {
+        scheduler: &scheduler,
+        playing: false,
+        interactive_scrub: false,
+    };
+    let asset = Asset::new(
+        AssetId::from("a"),
+        AssetKind::Video,
+        "a.mp4",
+        "",
+        AssetMetadata::default(),
+    );
+    let frame = FrameRequest::new(&asset, 100_000);
+    let (priority, mode) = provider.policy();
+    assert_eq!(
+        (priority, mode),
+        (MediaPriority::ScrubCurrent, MediaDecodeMode::Exact)
+    );
+    assert!(MediaRequest::from_frame_request(&frame, priority, mode).latest_wins);
+    provider.playing = true;
+    let (priority, mode) = provider.policy();
+    assert_eq!(
+        (priority, mode),
+        (MediaPriority::PlaybackCurrent, MediaDecodeMode::Exact)
+    );
+    assert!(!MediaRequest::from_frame_request(&frame, priority, mode).latest_wins);
+}

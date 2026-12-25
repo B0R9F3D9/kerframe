@@ -754,7 +754,8 @@ pub fn prepare_scene_with_override_and_options(
         })
         .collect();
     let mut layers = Vec::new();
-    let mut decode_time = Duration::ZERO;
+    let mut requests = Vec::new();
+    let mut visible = Vec::new();
     let logical_w = if project.canvas.width > 0 {
         project.canvas.width
     } else {
@@ -836,49 +837,77 @@ pub fn prepare_scene_with_override_and_options(
             if opacity <= 0.0 || !opacity.is_finite() {
                 continue;
             }
-            let sampled_layer = clip.layer_params.sample(local_time);
-
-            let (content, source_w, source_h, sar, uv_rotation, cache_key) = resolve_content(
-                project,
-                clip,
-                &track.id,
-                lane_slot,
-                local_time,
-                provider,
-                &mut decode_time,
-                canvas_wf,
-                canvas_hf,
-                max_texture_dimension_2d,
-            );
-            let color_grade =
-                if options.bypass_all_fx || matches!(content, LayerContent::Placeholder) {
-                    None
-                } else {
-                    sample_color_grade(clip, local_time)
-                };
-            let Some(geometry) = compute_geometry_with_sar(
-                canvas_wf, canvas_hf, source_w, source_h, sar, &sampled, &crop,
-            ) else {
-                continue;
-            };
-            let local_to_output_scale = sampled.scale * output_scale;
-            if !local_to_output_scale.is_finite() || local_to_output_scale <= 0.0 {
-                continue;
-            }
-            layers.push(PreparedLayer {
-                content,
-                geometry,
-                corner_radius: sampled_layer.corner_radius.clamp(0.0, 0.5),
-                border_width: sampled_layer.border_width.clamp(0.0, 0.5),
-                border_color: linear_premultiplied(sampled_layer.border_color),
-                opacity,
-                blend_mode: sampled.blend_mode,
-                local_to_output_scale,
-                uv_rotation,
-                cache_key,
-                color_grade,
-            });
+            let source_time = clip
+                .asset_id()
+                .and_then(|id| project.assets.get(id))
+                .filter(|asset| asset.status == AssetStatus::Online)
+                .and_then(|asset| {
+                    let time = if asset.kind == AssetKind::Image {
+                        0
+                    } else {
+                        clip.source_time_at(local_time)?
+                    };
+                    requests
+                        .push(FrameRequest::new(asset, time).in_lane_slot(&track.id, lane_slot));
+                    Some(time)
+                });
+            visible.push((clip, local_time, sampled, crop, opacity, source_time));
         }
+    }
+
+    let (decode_time, frames) = if requests.is_empty() {
+        (Duration::ZERO, Vec::new())
+    } else {
+        let started = Instant::now();
+        let frames = provider.frames_batch(&requests);
+        (started.elapsed(), frames)
+    };
+    let mut results = frames.into_iter();
+    for (clip, local_time, sampled, crop, opacity, source_time) in visible {
+        let sampled_layer = clip.layer_params.sample(local_time);
+        let decoded = source_time.and_then(|time| {
+            results.next().map(|set| {
+                (
+                    time,
+                    set.and_then(|set| set.into_current(FrameOffsets::current())),
+                )
+            })
+        });
+        let (content, source_w, source_h, sar, uv_rotation, cache_key) = resolve_content(
+            project,
+            clip,
+            decoded,
+            canvas_wf,
+            canvas_hf,
+            max_texture_dimension_2d,
+        );
+        let color_grade = if options.bypass_all_fx || matches!(content, LayerContent::Placeholder) {
+            None
+        } else {
+            sample_color_grade(clip, local_time)
+        };
+        let Some(geometry) = compute_geometry_with_sar(
+            canvas_wf, canvas_hf, source_w, source_h, sar, &sampled, &crop,
+        ) else {
+            continue;
+        };
+        let local_to_output_scale = sampled.scale * output_scale;
+        if !local_to_output_scale.is_finite() || local_to_output_scale <= 0.0 {
+            continue;
+        }
+        layers.push(PreparedLayer {
+            content,
+            geometry,
+            corner_radius: sampled_layer.corner_radius.clamp(0.0, 0.5),
+            border_width: sampled_layer.border_width.clamp(0.0, 0.5),
+            border_color: linear_premultiplied(sampled_layer.border_color),
+            opacity,
+            blend_mode: sampled.blend_mode,
+            local_to_output_scale,
+            uv_rotation,
+            cache_key,
+            color_grade,
+        });
     }
 
     PreparedScene {
@@ -965,11 +994,7 @@ pub fn displayed_source_dimensions(
 fn resolve_content(
     project: &Project,
     clip: &Clip,
-    lane: &TrackId,
-    lane_slot: u8,
-    local_time: TimeUs,
-    provider: &mut dyn FrameProvider,
-    decode_time: &mut Duration,
+    decoded: Option<(TimeUs, Result<VideoFrame, kerframe_media::MediaError>)>,
     canvas_w: f32,
     canvas_h: f32,
     max_texture_dimension_2d: u32,
@@ -1014,23 +1039,7 @@ fn resolve_content(
         (canvas_w, canvas_h)
     };
 
-    if asset.status != AssetStatus::Online {
-        return (
-            LayerContent::Placeholder,
-            fallback_dims.0,
-            fallback_dims.1,
-            sar_unit,
-            quarters,
-            None,
-        );
-    }
-
-    let source_time = if asset.kind == AssetKind::Image {
-        Some(0)
-    } else {
-        clip.source_time_at(local_time)
-    };
-    let Some(source_time) = source_time else {
+    let Some((source_time, decoded)) = decoded else {
         return (
             LayerContent::Placeholder,
             fallback_dims.0,
@@ -1040,12 +1049,6 @@ fn resolve_content(
             None,
         );
     };
-
-    let started = Instant::now();
-    let decoded = provider
-        .frames(&FrameRequest::new(asset, source_time).in_lane_slot(lane, lane_slot))
-        .and_then(|set| set.into_current(FrameOffsets::current()));
-    *decode_time = decode_time.saturating_add(started.elapsed());
 
     match decoded {
         Ok(frame) if frame_is_usable(&frame, max_texture_dimension_2d) => {

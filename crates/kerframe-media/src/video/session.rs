@@ -30,9 +30,9 @@ use crate::util::{
 };
 use crate::video::frame_convert::video_frame_from_av_frame;
 use crate::video::hwaccel::{
-    HwDecodeLease, HwDecodeLimiter, HwDeviceCache, cpu_decoder_threads, open_video_decoder,
-    resolve_hw_policy,
+    HwDecodeLease, HwDecodeLimiter, HwDeviceCache, open_video_decoder, resolve_hw_policy,
 };
+use crate::video::parallelism::cpu_decoder_threads;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrainOutcome {

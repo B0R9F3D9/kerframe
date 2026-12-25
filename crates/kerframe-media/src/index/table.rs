@@ -131,6 +131,11 @@ pub(crate) fn resolve_stream_in_format(
 }
 
 impl FramePtsIndex {
+    #[cfg(test)]
+    pub(crate) fn test_index(points: Vec<(TimeUs, bool)>) -> Result<Self, MediaError> {
+        Self::from_points(points, PtsIndexSource::PacketHeaders, 1)
+    }
+
     /// Opens the primary or explicitly requested video stream. Slow indexes
     /// are cached if the caller provides a directory.
     pub fn open(

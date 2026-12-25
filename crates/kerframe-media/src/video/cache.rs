@@ -29,7 +29,11 @@
 //! assert!(cache.get(&(AssetId::from("a"), 33_333)).is_none());
 //! assert_eq!(cache.stats().evictions, 1);
 //! ```
+use crate::{index::FramePtsIndex, paths::SourceFingerprint};
 use kerframe_core::{AssetId, TimeUs};
+use std::sync::{Arc, Mutex};
+
+pub(crate) type SharedFrameCache = Arc<Mutex<FrameCache>>;
 
 use crate::contract::{CacheStats, VideoFrame};
 
@@ -49,7 +53,7 @@ impl Default for FrameCacheConfig {
     fn default() -> Self {
         Self {
             max_frames: 64,
-            max_bytes: 512 * 1024 * 1024,
+            max_bytes: crate::contract::DEFAULT_L2_BYTES,
         }
     }
 }
@@ -67,16 +71,25 @@ impl FrameCacheConfig {
 #[derive(Debug, Clone)]
 struct Slot {
     key: FrameCacheKey,
+    source: Option<SourceFingerprint>,
     frame: VideoFrame,
     size: usize,
     prev: Option<usize>,
     next: Option<usize>,
 }
 
+#[derive(Debug)]
+struct FileMeta {
+    source: SourceFingerprint,
+    index: Option<Arc<FramePtsIndex>>,
+    entries: usize,
+}
+
 /// Deterministic LRU frame cache.
 #[derive(Debug)]
 pub struct FrameCache {
     config: FrameCacheConfig,
+    files: rustc_hash::FxHashMap<AssetId, FileMeta>,
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
     map: rustc_hash::FxHashMap<FrameCacheKey, usize>,
@@ -93,6 +106,7 @@ impl FrameCache {
     pub fn new(config: FrameCacheConfig) -> Self {
         Self {
             config,
+            files: rustc_hash::FxHashMap::default(),
             slots: Vec::new(),
             free: Vec::new(),
             map: rustc_hash::FxHashMap::default(),
@@ -151,6 +165,90 @@ impl FrameCache {
         frame
     }
 
+    pub(crate) fn get_file(
+        &mut self,
+        key: &FrameCacheKey,
+        source: &SourceFingerprint,
+    ) -> Option<VideoFrame> {
+        if let Some(slot) = self.map.get(key).and_then(|i| self.slot(*i))
+            && slot.source.as_ref() != Some(source)
+        {
+            self.remove(key);
+        }
+        self.get(key)
+    }
+
+    pub(crate) fn candidate(
+        &self,
+        asset: &AssetId,
+        target: TimeUs,
+    ) -> Option<(FrameCacheKey, SourceFingerprint)> {
+        let meta = self.files.get(asset)?;
+        let pts = meta
+            .index
+            .as_ref()
+            .and_then(|index| index.resolve_pts(target))
+            .unwrap_or(target);
+        let key = (asset.clone(), pts);
+        self.contains(&key).then(|| (key, meta.source.clone()))
+    }
+
+    pub(crate) fn get_video(
+        &mut self,
+        key: &FrameCacheKey,
+        source: &SourceFingerprint,
+        index: Option<&Arc<FramePtsIndex>>,
+    ) -> Option<VideoFrame> {
+        if let Some(meta) = self.files.get_mut(&key.0)
+            && meta.source == *source
+            && let Some(index) = index
+        {
+            meta.index = Some(Arc::clone(index));
+        }
+        self.get_file(key, source)
+    }
+
+    pub(crate) fn insert_file(
+        &mut self,
+        key: &FrameCacheKey,
+        frame: VideoFrame,
+        source: &SourceFingerprint,
+        index: Option<Arc<FramePtsIndex>>,
+    ) {
+        if self
+            .files
+            .get(&key.0)
+            .is_some_and(|meta| meta.source != *source)
+        {
+            self.remove_asset(&key.0);
+        }
+        let index = index.or_else(|| self.files.get(&key.0)?.index.clone());
+        self.insert_stamped(key, frame, source);
+        if self.contains(key) {
+            let meta = self.files.entry(key.0.clone()).or_insert_with(|| FileMeta {
+                source: source.clone(),
+                index: None,
+                entries: 0,
+            });
+            meta.entries += 1;
+            meta.index = index;
+        }
+    }
+
+    pub(crate) fn insert_stamped(
+        &mut self,
+        key: &FrameCacheKey,
+        frame: VideoFrame,
+        source: &SourceFingerprint,
+    ) {
+        self.insert(key.clone(), frame);
+        if let Some(i) = self.map.get(key)
+            && let Some(slot) = self.slots[*i].as_mut()
+        {
+            slot.source = Some(source.clone());
+        }
+    }
+
     /// Inserts or replaces a frame without deep-copying plane data on insert.
     pub fn insert(&mut self, key: FrameCacheKey, frame: VideoFrame) {
         if self.config.max_frames == 0 {
@@ -170,6 +268,7 @@ impl FrameCache {
         }
         let index = self.alloc_slot(Slot {
             key: key.clone(),
+            source: None,
             frame,
             size,
             prev: None,
@@ -204,6 +303,7 @@ impl FrameCache {
 
     /// Drops all cached frames while keeping hit/miss/eviction counters.
     pub fn clear(&mut self) {
+        self.files.clear();
         self.slots.clear();
         self.free.clear();
         self.map.clear();
@@ -212,18 +312,27 @@ impl FrameCache {
         self.bytes = 0;
     }
 
-    fn remove_entry(&mut self, index: usize, count_eviction: bool) {
+    fn remove_entry(&mut self, index: usize, count_eviction: bool) -> bool {
         self.unlink(index);
         let removed = self.slots.get_mut(index).and_then(Option::take);
         let Some(slot) = removed else {
-            return;
+            return false;
         };
         self.map.remove(&slot.key);
+        if let Some(meta) = self.files.get_mut(&slot.key.0)
+            && slot.source.as_ref() == Some(&meta.source)
+        {
+            meta.entries = meta.entries.saturating_sub(1);
+            if meta.entries == 0 {
+                self.files.remove(&slot.key.0);
+            }
+        }
         self.bytes = self.bytes.saturating_sub(slot.size);
         if count_eviction {
             self.evictions = self.evictions.saturating_add(1);
         }
         self.free.push(index);
+        true
     }
 
     fn needs_room(&self, incoming: usize) -> bool {
@@ -306,16 +415,7 @@ impl FrameCache {
         let Some(index) = self.tail else {
             return false;
         };
-        self.unlink(index);
-        let removed = self.slots.get_mut(index).and_then(Option::take);
-        let Some(slot) = removed else {
-            return false;
-        };
-        self.map.remove(&slot.key);
-        self.bytes = self.bytes.saturating_sub(slot.size);
-        self.evictions = self.evictions.saturating_add(1);
-        self.free.push(index);
-        true
+        self.remove_entry(index, true)
     }
 }
 
@@ -342,6 +442,39 @@ mod tests {
 
     fn key(id: &str, time_us: i64) -> (AssetId, i64) {
         (AssetId::from(id), time_us)
+    }
+
+    #[test]
+    fn lazy_index_applies_to_existing_frames_and_survives_unindexed_writes()
+    -> Result<(), crate::MediaError> {
+        let mut cache = FrameCache::new(FrameCacheConfig::new(3, 0));
+        let source = super::SourceFingerprint {
+            path: "clip.mkv".into(),
+            size: 12,
+            mtime_ns: 1,
+            dev: 1,
+            ino: 1,
+        };
+        let index = std::sync::Arc::new(super::FramePtsIndex::test_index(vec![
+            (0, true),
+            (33_367, false),
+        ])?);
+        cache.insert_file(&key("a", 0), frame(1), &source, None);
+        cache.insert_file(&key("a", 33_367), frame(2), &source, None);
+        assert!(cache.candidate(&AssetId::from("a"), 33_365).is_none());
+        assert!(
+            cache
+                .get_video(&key("a", 0), &source, Some(&index))
+                .is_some()
+        );
+        cache.insert_file(&key("a", 0), frame(1), &source, None);
+        assert_eq!(
+            cache.candidate(&AssetId::from("a"), 33_365),
+            Some((key("a", 33_367), source))
+        );
+        cache.remove_asset(&AssetId::from("a"));
+        assert!(cache.files.is_empty());
+        Ok(())
     }
 
     #[test]

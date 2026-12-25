@@ -250,3 +250,149 @@ fn prefetch_skips_same_asset_jump_cut_but_allows_direct_source_continuation() {
     let scheduler = new_scheduler();
     assert_eq!(scheduler.schedule_cut_lookahead(&direct, 300_000), 6);
 }
+
+#[test]
+fn completing_prefetch_serves_only_matching_live_playback_waiters() {
+    let current = queued(1, MediaPriority::PlaybackPrefetch, 500);
+    let mut same = queued(2, MediaPriority::PlaybackCurrent, 500);
+    let (tx, rx) = bounded(1);
+    same.reply = tx;
+    let cancelled = queued(3, MediaPriority::PlaybackCurrent, 500);
+    cancelled
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Release);
+    let other = queued(4, MediaPriority::PlaybackCurrent, 600);
+    let mut pending = VecDeque::from([same, cancelled, other]);
+    let frames = super::FrameSet { frames: Vec::new() };
+    super::complete_matching(
+        &mut pending,
+        &current.request,
+        &frames,
+        &super::Counters::default(),
+    );
+    assert_eq!(rx.try_recv().expect("ready").expect("frame"), frames);
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].id, 3);
+    assert_eq!(pending[1].id, 4);
+}
+
+#[test]
+fn scheduler_sizes_frame_cache_from_l2_and_explicit_caps() {
+    use kerframe_core::{HardwareSettings, MemoryLimit};
+    const MIB: usize = 1024 * 1024;
+    let hardware = |size| HardwareSettings {
+        l2_ram_limit: MemoryLimit::MiB(size),
+        ..HardwareSettings::default()
+    };
+    let bytes = |s: &MediaScheduler| s.inner.cache.lock().expect("cache").config().max_bytes;
+    let small = MediaScheduler::with_config_and_shared_rings(
+        MediaSchedulerConfig {
+            hardware: hardware(64),
+            ..MediaSchedulerConfig::default()
+        },
+        Arc::new(super::SharedPacketRingCache::new()),
+    );
+    assert_eq!(bytes(&small), 48 * MIB);
+    let rings = Arc::clone(small.shared_packet_rings());
+    let large = small.with_hardware_settings(hardware(2048));
+    assert!(Arc::ptr_eq(&rings, large.shared_packet_rings()));
+    assert_eq!(bytes(&large), 1920 * MIB);
+    let capped = large.with_frame_cache_config(super::FrameCacheConfig::new(4, 32 * MIB));
+    assert_eq!(bytes(&capped), 32 * MIB);
+    let direct = MediaScheduler::with_config(MediaSchedulerConfig {
+        hardware: hardware(64),
+        shared_packet_rings: false,
+        ..MediaSchedulerConfig::default()
+    });
+    assert_eq!(bytes(&direct), 64 * MIB);
+    for shared in [false, true] {
+        let zero = MediaScheduler::with_config(MediaSchedulerConfig {
+            hardware: hardware(0),
+            shared_packet_rings: shared,
+            ..MediaSchedulerConfig::default()
+        });
+        assert_eq!(bytes(&zero), 1, "shared={shared} must not disable byte cap");
+    }
+}
+
+#[test]
+fn scheduler_keeps_configured_live_worker_pool() {
+    use crate::video::parallelism::MAX_WORKERS;
+    assert_eq!(MediaScheduler::new().config().max_workers, MAX_WORKERS);
+    let explicit = MediaScheduler::with_config(MediaSchedulerConfig {
+        max_workers: 3,
+        ..MediaSchedulerConfig::default()
+    });
+    assert_eq!(explicit.config().max_workers, 3);
+}
+
+#[test]
+fn cached_seek_cancels_active_scrub_and_pending_prefetch_without_spawning()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{Plane, VideoFrame};
+    use std::sync::{Condvar, Mutex, atomic::Ordering};
+    let scheduler = new_scheduler();
+    let mut clip = asset("clip", AssetKind::Image, true);
+    let path = std::env::current_exe()?;
+    clip.relative_path = path.to_string_lossy().into_owned();
+    let source = crate::paths::fingerprint_file(&path).ok_or("fingerprint")?;
+    let request = MediaRequest::exact(clip.clone(), 42)
+        .with_priority(MediaPriority::ScrubCurrent)
+        .with_latest_wins(true);
+    let frame = VideoFrame::new(
+        1,
+        1,
+        kerframe_core::PixelFormat::Gray,
+        vec![Plane::new(vec![5], 1)],
+        kerframe_core::ColorMetadata::default(),
+        0,
+    );
+    scheduler
+        .inner
+        .cache
+        .lock()
+        .expect("cache")
+        .insert_file(&(clip.id, 0), frame, &source, None);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut pending = queued(2, MediaPriority::PlaybackPrefetch, 5);
+    let (tx, rx) = bounded(1);
+    pending.reply = tx;
+    let worker = Arc::new(super::StreamWorker {
+        queue: Mutex::new(super::WorkerQueue {
+            current: Some(super::ActiveRequest {
+                id: 1,
+                priority: MediaPriority::ScrubCurrent,
+                cancel_on_preempt: true,
+                cancel: Arc::clone(&cancel),
+            }),
+            pending: VecDeque::from([pending, queued(4, MediaPriority::PlaybackPrefetch, 10)]),
+            closed: false,
+            last_used: 2,
+            last_foreground_pts_us: None,
+        }),
+        ready: Condvar::new(),
+        handle: Mutex::new(None),
+    });
+    scheduler
+        .inner
+        .workers
+        .lock()
+        .expect("workers")
+        .insert(request.stream_key(), Arc::clone(&worker));
+    scheduler.inner.next_request_id.store(3, Ordering::Relaxed);
+    let target = request.target_pts_us;
+    scheduler
+        .submit(request)
+        .try_recv()
+        .ok_or("expected immediate hit")??;
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(matches!(
+        rx.try_recv()?,
+        Err(super::MediaError::Cancelled(_))
+    ));
+    let queue = worker.queue.lock().expect("queue");
+    assert_eq!(queue.pending.len(), 1);
+    assert_eq!(queue.last_foreground_pts_us, Some(target));
+    assert_eq!(scheduler.stats().workers_spawned, 0);
+    Ok(())
+}
