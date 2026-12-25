@@ -48,6 +48,7 @@ fn render_frame(
     format: wgpu::TextureFormat,
     instances: Vec<OverlayInstance>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let _gpu_guard = crate::test_support::gpu_test_guard();
     let Ok(gpu) = GpuContext::new() else {
         return Err("headless GPU unavailable".into());
     };
@@ -375,6 +376,7 @@ fn translucent_overlay_on_unorm_encodes_straight_color_not_premultiplied()
 
 #[test]
 fn overlay_buffer_versioning_skips_unchanged_writes() -> Result<(), Box<dyn std::error::Error>> {
+    let _gpu_guard = crate::test_support::gpu_test_guard();
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());
     };

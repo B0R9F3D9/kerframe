@@ -1050,6 +1050,7 @@ fn batch_relink_missing_media_uses_directory_neighbors_and_one_transaction()
 #[test]
 fn still_frame_ui_uses_full_canvas_and_never_mutates_project()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _gpu_guard = crate::test_support::gpu_test_guard();
     let Ok(gpu) = kerframe_render::GpuContext::new() else {
         return Ok(());
     };

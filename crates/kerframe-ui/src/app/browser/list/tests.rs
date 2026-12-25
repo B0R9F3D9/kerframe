@@ -45,6 +45,7 @@ fn options_keep_scroll_and_widget_state() -> Result<(), Box<dyn std::error::Erro
     }
     Ok(())
 }
+#[derive(Clone)]
 struct TooltipModel<'a> {
     path: PathBuf,
     tokens: &'a ThemeTokens,
@@ -161,12 +162,13 @@ fn cached_tooltip_zone_change_keeps_row_debounces_exact_and_overlay_is_read_only
         },
         cards::test_picture(),
     );
+    let model = TooltipModel {
+        path,
+        tokens: &app.tokens,
+        visual: true,
+    };
     let widget = CardListWidget::new(
-        TooltipModel {
-            path,
-            tokens: &app.tokens,
-            visual: true,
-        },
+        model.clone(),
         Arc::clone(&service),
         app.snapshot(),
         None,
@@ -182,7 +184,7 @@ fn cached_tooltip_zone_change_keeps_row_debounces_exact_and_overlay_is_read_only
     let base = Instant::now();
     {
         let state = tree.state.downcast_mut::<ListState>();
-        let bounds = node.bounds();
+        let bounds = ListLayout::new(node.bounds(), &model).content;
         state.epoch = 1;
         state.content_revision = 1;
         state.render.borrow_mut().visual_key = Some(VisualKey {

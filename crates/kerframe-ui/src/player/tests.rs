@@ -63,6 +63,7 @@ fn player_layout_preserves_aspect_ratio_and_updates_frame() -> Result<(), Box<dy
     let vertices = fit_vertices(100, 100, &bounds, Color::BLACK.into_linear());
     assert!((vertices[0].position[0].abs() - 0.5).abs() < f32::EPSILON);
     assert!((vertices[0].position[1] - 1.0).abs() < f32::EPSILON);
+    let _gpu_guard = crate::test_support::gpu_test_guard();
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());
     };
@@ -111,6 +112,7 @@ fn meters_comparison_treats_stable_nan_as_unchanged() {
 #[test]
 fn player_and_peaks_pipelines_compile_on_headless_device() -> Result<(), Box<dyn std::error::Error>>
 {
+    let _gpu_guard = crate::test_support::gpu_test_guard();
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());
     };
@@ -138,6 +140,7 @@ fn player_and_peaks_pipelines_compile_on_headless_device() -> Result<(), Box<dyn
 #[test]
 fn player_holds_last_texture_while_waiting_and_clears_for_empty_or_new_session()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _gpu_guard = crate::test_support::gpu_test_guard();
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());
     };
@@ -535,6 +538,7 @@ fn render_player_midpoint(
     background: Color,
     target_format: wgpu::TextureFormat,
 ) -> Result<[u8; 4], Box<dyn std::error::Error>> {
+    let _gpu_guard = crate::test_support::gpu_test_guard();
     let gpu = GpuContext::new()?;
     let device = gpu.device();
     let queue = gpu.queue();
@@ -868,6 +872,7 @@ fn timeline_midtones_match_on_srgb_and_unorm_targets() -> Result<(), Box<dyn std
         ATLAS_TILE_BYTES, FilmstripAtlas, FilmstripInstance, FilmstripPrimitive,
         FilmstripTileUpdate, PeakInstance, PeaksPrimitive,
     };
+    let _gpu_guard = crate::test_support::gpu_test_guard();
     let gpu = GpuContext::new()?;
     let color = Color::from_rgb8(64, 128, 192);
     let rgba = color.into_rgba8();

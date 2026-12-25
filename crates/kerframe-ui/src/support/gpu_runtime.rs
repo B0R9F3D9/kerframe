@@ -415,6 +415,7 @@ mod tests {
     fn install_gpu_hooks_calls_factory_and_post_present_then_clears_guard()
     -> Result<(), Box<dyn std::error::Error>> {
         let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
+        let _gpu_guard = crate::test_support::gpu_test_guard();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
             ..wgpu::InstanceDescriptor::default()

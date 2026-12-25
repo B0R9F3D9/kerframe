@@ -4,6 +4,13 @@ use std::cell::Cell;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
+/// Keep the guard until the device drops. Concurrent instance creation and
+/// destruction can crash the Linux Vulkan loader during extension enumeration.
+pub(crate) fn gpu_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GPU: Mutex<()> = Mutex::new(());
+    GPU.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Pauses the current test thread through a condition-variable timeout.
 pub(crate) fn pause(duration: Duration) {
     let pair = (Mutex::new(()), Condvar::new());
