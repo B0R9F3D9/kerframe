@@ -8,13 +8,13 @@ Kerframe — открытый видеоредактор (NLE) на Rust для 
 
 ## Статус
 
-| Что работает сейчас | Что в разработке |
-| :--- | :--- |
+| Что работает сейчас                                                                                                                                                                                                                                                                                                                                                                                                                   | Что в разработке                                                                                                                                  |
+| :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Ядро проекта `kerframe-core`: `Project`, таймлайн, `Animated<T>`, транзакции, `Undo/Redo`, `.kerframe.json`, `ClipContent`, `TimeRemap`, `Project.compounds`, `Track.transitions`, `Mask`, `LinkGroupId`/`RippleScope`, поканальные `ColorGrade.lift`/`gamma`/`gain` (`[f32; 3]`), `ExportConfig` 3.7.1 (`smart_cut`, `SmartCutStats`, контейнер/геометрия/rate control/capabilities) и `HardwareSettings` (`settings.json.hardware`) | GUI-редактор на `iced` (в разработке): двухслойный `Canvas` таймлайна, инспектор с живыми VU/LUFS, HUD-телеметрия, live MCP и интеграция экспорта |
-| `kerframe-ui` поддерживает темы, шрифты и `settings.json`. Плеер и UI используют одно GPU-устройство. При скраббинге плеер снижает разрешение и после остановки возвращается к выбранному масштабу. При потере устройства редактор сохраняет проект для восстановления и перезапускается. | — |
-| `kerframe-media`: probe и VFR `FramePtsIndex`, декодер видео/планарного PCM, `.peaks`, автодетект кодеков, нативный `MediaEncoder` (`AAC`/`Opus`), позиционный Audio Conform Cache | Эффекты, цветокоррекция/LUT, маски, переходы, кейфреймы, субтитры, Smart Cut (v1.1) |
-| `kerframe-audio`: planar `f32` PCM, ресемплинг/varispeed, EQ/компрессор/gate/limiter/ducking с PDC, micro-fades/кроссфейды, pitch-preserved stretch, живой LUFS-метр и 2-pass нормализация `-14 LUFS`, `cpal` playback на `rtrb` с `ClockSeqlock` и J/K/L shuttle/reverse | Live MCP и headless MCP для ИИ-агентов, zero-copy GPU-конвейер и базовые кэши, L3 Render Cache — v1.1 после профилирования |
-| `kerframe-render`: GPU-композитор `wgpu`, WGSL-шейдеры, color pipeline, передача превью в плеер без копирования через CPU, экспорт NV12/10-bit, копирование плоскостей Y/UV на GPU; `kerframe-cli`: `render`, `probe`, `encoders`, `doctor`, `bench`, `editor` | Общий `(AssetId, time_cluster)` `PacketRing`, асинхронный планировщик декода, Cut-Point Cache и `ResourceBroker` |
+| `kerframe-ui` поддерживает темы, шрифты и `settings.json`. Плеер и UI используют одно GPU-устройство. При скраббинге плеер снижает разрешение и после остановки возвращается к выбранному масштабу. При потере устройства редактор сохраняет проект для восстановления и перезапускается.                                                                                                                                             | —                                                                                                                                                 |
+| `kerframe-media`: probe и VFR `FramePtsIndex`, декодер видео/планарного PCM, `.peaks`, автодетект кодеков, нативный `MediaEncoder` (`AAC`/`Opus`), позиционный Audio Conform Cache, общий `PacketRing`, `MediaScheduler` и параллельный декод слоёв превью                                                                                                                                                                            | Эффекты, цветокоррекция/LUT, маски, переходы, кейфреймы, субтитры, Smart Cut (v1.1)                                                               |
+| `kerframe-audio`: planar `f32` PCM, ресемплинг/varispeed, EQ/компрессор/gate/limiter/ducking с PDC, micro-fades/кроссфейды, pitch-preserved stretch, живой LUFS-метр и 2-pass нормализация `-14 LUFS`, `cpal` playback на `rtrb` с `ClockSeqlock` и J/K/L shuttle/reverse                                                                                                                                                             | Live MCP и headless MCP для ИИ-агентов, zero-copy GPU-конвейер и базовые кэши, L3 Render Cache — v1.1 после профилирования                        |
+| `kerframe-render`: GPU-композитор `wgpu`, WGSL-шейдеры, color pipeline, передача превью в плеер без копирования через CPU, экспорт NV12/10-bit, копирование плоскостей Y/UV на GPU; `kerframe-cli`: `render`, `probe`, `encoders`, `doctor`, `bench`, `editor`                                                                                                                                                                        | Cut-Point Cache и `ResourceBroker`                                                                                                                |
 
 ## Ключевые возможности
 
@@ -31,6 +31,7 @@ Kerframe — открытый видеоредактор (NLE) на Rust для 
 Требования: Rust (Edition 2024, stable), FFmpeg **8.x** shared libraries + dev-заголовки (FFmpeg 9.x не поддерживается).
 
 **macOS (Homebrew):**
+
 ```bash
 brew install ffmpeg@8
 make test          # Makefile сам подхватывает keg-only ffmpeg@8
@@ -38,21 +39,25 @@ cargo test --workspace  # .cargo/config.toml также направляет pkg
 ```
 
 **Windows x64 (PowerShell):**
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\setup-ffmpeg-win.ps1
 cargo test --workspace
 ```
 
 **Linux x64:** скрипт ставит pinned LGPL shared FFmpeg 8.0 в `~/.local/share/kerframe/ffmpeg8` (переопределяется `FFMPEG8_PREFIX`), не трогая системный FFmpeg 9.x; нужны `pkg-config` и `libclang`/`clang` (`libclang-dev`):
+
 ```bash
 ./scripts/setup-ffmpeg-linux.sh
 cargo clean -p rusty_ffmpeg -p rsmpeg   # сбросить кэш сборки после установки FFmpeg 8
 make check-ffmpeg
 cargo test --workspace                  # link-search, rpath и тестовые хелперы находят локальный FFmpeg 8; или make test
 ```
+
 Системный FFmpeg 8.x с dev-заголовками тоже подходит: `scripts/pkg-config-ffmpeg8.sh` и `Makefile` автоматически предпочитают `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8` и Homebrew `ffmpeg@8`. При установке в нестандартный путь экспортируйте `FFMPEG8_PREFIX`. В Linux-сборке для всех крейтов прописывается `rustc-link-search` на `libdir` FFmpeg 8, чтобы линкер не выбрал системный FFmpeg 9 из `/usr/lib`, а в dev-профиле — `rpath` на этот `libdir`; для релизной упаковки с `KERFRAME_RELEASE_BUILD=1` используется `$ORIGIN/lib`.
 
 **CLI уже сегодня:**
+
 ```bash
 cargo run -p kerframe-cli -- encoders
 cargo run -p kerframe-cli -- probe clip.mp4
@@ -61,15 +66,15 @@ cargo run -p kerframe-cli -- render project.kerframe.json out.mp4 --encoder libo
 
 ## Документация
 
-| Документ | Содержание |
-| :--- | :--- |
-| [`AGENTS.md`](AGENTS.md) | Корневая карта: DAG крейтов, Non-Goals, инварианты, гейты |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Границы системы, потоки, владение, координаты, цвет, лицензия |
-| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | Модель данных, `.kerframe.json`, команды, транзакции |
+| Документ                                               | Содержание                                                       |
+| :----------------------------------------------------- | :--------------------------------------------------------------- |
+| [`AGENTS.md`](AGENTS.md)                               | Корневая карта: DAG крейтов, Non-Goals, инварианты, гейты        |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)         | Границы системы, потоки, владение, координаты, цвет, лицензия    |
+| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md)           | Модель данных, `.kerframe.json`, команды, транзакции             |
 | [`docs/MEDIA_AND_RENDER.md`](docs/MEDIA_AND_RENDER.md) | Декодер, шейдеры, экспорт, аудио, диагностика и устойчивость FFI |
-| [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | `Shadcn Zinc`, темы, раскладка UI, HUD и окно экспорта |
-| [`docs/MCP_SPEC.md`](docs/MCP_SPEC.md) | MCP-транспорт, `McpHost` и инструменты |
-| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Фазы, чеклисты и Definition of Done |
+| [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md)       | `Shadcn Zinc`, темы, раскладка UI, HUD и окно экспорта           |
+| [`docs/MCP_SPEC.md`](docs/MCP_SPEC.md)                 | MCP-транспорт, `McpHost` и инструменты                           |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md)                   | Фазы, чеклисты и Definition of Done                              |
 
 ## Лицензия
 
