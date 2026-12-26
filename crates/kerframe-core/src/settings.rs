@@ -504,6 +504,17 @@ impl GeneralSettings {
     }
 }
 
+/// Timeline waveform rendering style (`DESIGN_SYSTEM.md` 4).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaveformStyle {
+    /// Symmetrical waveform around the clip midline.
+    #[default]
+    Bipolar,
+    /// Rectified waveform anchored to the bottom of the waveform area (Vegas style).
+    Rectified,
+}
+
 /// Typography and timeline display preferences.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -514,6 +525,7 @@ pub struct AppearanceSettings {
     pub ui_scale: f32,
     pub show_timeline_thumbnails: bool,
     pub show_clip_badges: bool,
+    pub waveform_style: WaveformStyle,
     pub effect_favorites: Vec<String>,
 }
 
@@ -526,6 +538,7 @@ impl Default for AppearanceSettings {
             ui_scale: 1.0,
             show_timeline_thumbnails: true,
             show_clip_badges: true,
+            waveform_style: WaveformStyle::default(),
             effect_favorites: Vec::new(),
         }
     }
@@ -879,7 +892,7 @@ mod tests {
     use super::{
         AppSettings, AutoProxyPolicy, HardwareSettings, HwDecodeBackend, HwDecodePolicy, L3Quotas,
         MatchFirstClipPolicy, MemoryLimit, ProxyCodec, ProxyScale, SessionLimit, SettingsError,
-        StartupBehavior, ThreadLimit,
+        StartupBehavior, ThreadLimit, WaveformStyle,
     };
 
     #[test]
@@ -1017,8 +1030,18 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.general.match_first_clip = MatchFirstClipPolicy::Always;
         settings.general.startup = StartupBehavior::LastProject;
+        assert_eq!(settings.appearance.waveform_style, WaveformStyle::Bipolar);
+        settings.appearance.waveform_style = WaveformStyle::Rectified;
         let json = serde_json::to_string(&settings).unwrap();
         assert_eq!(AppSettings::parse(&json).unwrap(), settings);
+        assert_eq!(
+            AppSettings::parse(r#"{"appearance":{"waveform_style":"bipolar"}}"#)
+                .unwrap()
+                .appearance
+                .waveform_style,
+            WaveformStyle::Bipolar
+        );
+        assert!(AppSettings::parse(r#"{"appearance":{"waveform_style":"invalid"}}"#).is_err());
     }
 
     #[test]

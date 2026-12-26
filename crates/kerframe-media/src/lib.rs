@@ -37,6 +37,7 @@
 pub const INTERNAL_WORKER_JSON_PREFIX: &str = "KERFRAME_JSON:";
 
 pub mod audio;
+mod cache_service;
 mod contract;
 mod encode;
 mod index;
@@ -61,6 +62,11 @@ pub use audio::{
     prepare_audio, quantize_peak_sample, save_peaks_cache, select_peaks_level_for_span,
     select_peaks_level_for_viewport, spawn_audio_prepare, spawn_peaks_generation,
     spawn_peaks_generation_in, spawn_peaks_generation_in_cache_dir, spawn_peaks_level_generation,
+};
+pub use cache_service::{
+    CacheUsageSnapshot, available_disk_space, cache_usage_snapshot, codec_probe_cache_path,
+    default_cache_root, purge_caches, purge_caches_with_proxy_dir, reset_codec_probe_cache,
+    resolve_cache_root,
 };
 pub use contract::{
     BufferPoolStats, ByteBufferPool, CacheStats, CpuPlanes, DEFAULT_IMAGE_SEQUENCE_FPS,

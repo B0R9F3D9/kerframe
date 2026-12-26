@@ -17,6 +17,7 @@ pub mod player;
 pub mod preview_control;
 #[path = "support/settings.rs"]
 pub mod settings;
+pub mod settings_modal;
 pub mod style;
 #[cfg(test)]
 #[path = "support/test_support.rs"]

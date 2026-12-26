@@ -13,6 +13,7 @@ use crate::app::headers;
 use crate::app::panels;
 use crate::macos;
 use crate::player::overlay::{GizmoEdit, GizmoEditValue};
+use crate::settings_modal::SettingsMessage;
 use crate::timeline::TimelineTool;
 use crate::timeline::ZOOM_BUTTON_FACTOR;
 use crate::timeline::timeline_bound_us;
@@ -114,6 +115,7 @@ pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
         (Code::KeyN, CMD) => Message::NewProject,
         (Code::KeyZ, CMD) => Message::Undo,
         (Code::KeyZ, CMD_SHIFT) => Message::Redo,
+        (Code::Comma, CMD) => Message::Settings(SettingsMessage::Open),
         (Code::Digit1, CMD) => Message::SetPreviewScale(PreviewScale::Full),
         (Code::Digit2, CMD) => Message::SetPreviewScale(PreviewScale::Half),
         (Code::Digit3, CMD) => Message::SetPreviewScale(PreviewScale::Quarter),
@@ -693,6 +695,38 @@ impl App {
     }
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
+        if self.settings_modal.is_some() && !matches!(message, Message::Settings(_)) {
+            if matches!(message, Message::Action(Action::Close)) {
+                return self.handle_settings_message(SettingsMessage::Close);
+            }
+            let background_event = matches!(
+                &message,
+                Message::Browser(_)
+                    | Message::TransportEvent(_)
+                    | Message::TransportStatus
+                    | Message::PreviewInitialized
+                    | Message::PlaybackInitialized
+                    | Message::TimelineMediaReady
+                    | Message::ToastTick
+                    | Message::ToastHover(_)
+                    | Message::Reveal
+                    | Message::Revealed(_)
+                    | Message::DismissActionError
+                    | Message::Frame
+                    | Message::ColorSpaceChecked { .. }
+                    | Message::WindowOpened(_)
+                    | Message::WindowResized(_)
+                    | Message::WindowScaleFactor(_)
+                    | Message::SystemFontsScan
+                    | Message::SystemFontsLoaded
+                    | Message::DeviceLost(_)
+                    | Message::DiagnosticsFinished(_)
+                    | Message::CloseRequested
+            );
+            if !background_event {
+                return Task::none();
+            }
+        }
         if !matches!(
             message,
             Message::Browser(..)
@@ -794,6 +828,7 @@ impl App {
             self.clear_rename_state();
         }
         match message {
+            Message::Settings(settings_message) => self.handle_settings_message(settings_message),
             Message::Browser(event) => self.browser_event(event),
             Message::Action(a) => {
                 if a == Action::Close {
@@ -1507,10 +1542,18 @@ impl App {
                 self.begin_diagnostics(matches!(message, Message::OpenLogs))
             }
             Message::DiagnosticsFinished(result) => {
+                let status = match &result {
+                    Ok(Some(path)) => format!("Diagnostic bundle saved: {}", path.display()),
+                    Ok(None) => "Diagnostics action finished.".to_owned(),
+                    Err(error) => format!("Diagnostics failed: {error}"),
+                };
                 match result {
                     Ok(Some(path)) => self.notify("Diagnostic bundle saved".to_owned(), Some(path)),
                     Ok(None) => {}
                     Err(error) => self.record_action_error(error),
+                }
+                if let Some(state) = self.settings_modal.as_mut() {
+                    state.status = Some(status);
                 }
                 Task::none()
             }

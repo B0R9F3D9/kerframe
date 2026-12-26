@@ -53,6 +53,34 @@ pub struct AudioPeak {
     pub max: f32,
 }
 
+/// L3 disk-cache category (`MEDIA_AND_RENDER.md` 5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum L3Category {
+    AudioConform,
+    Proxies,
+    Thumbnails,
+    RenderCache,
+}
+
+/// Cache level targeted by cache purge maintenance operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheScope {
+    L1,
+    L2,
+    L3(L3Category),
+    AllL3,
+}
+
+/// Result of a cache purge request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CachePurgeReport {
+    pub freed_bytes: u64,
+    pub evicted_entries: u64,
+    pub deferred_entries: u64,
+}
+
 /// Waveform peaks of an asset with a fixed `step_ms` resolution (`.peaks` cache DTO).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioPeaks {
@@ -77,5 +105,34 @@ impl AudioPeaks {
             duration_us,
             peaks,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CachePurgeReport, CacheScope, L3Category};
+
+    #[test]
+    fn cache_scope_and_purge_report_roundtrip() {
+        for scope in [
+            CacheScope::L1,
+            CacheScope::L2,
+            CacheScope::L3(L3Category::AudioConform),
+            CacheScope::L3(L3Category::Thumbnails),
+            CacheScope::AllL3,
+        ] {
+            let json = serde_json::to_string(&scope).unwrap();
+            assert_eq!(serde_json::from_str::<CacheScope>(&json).unwrap(), scope);
+        }
+        let report = CachePurgeReport {
+            freed_bytes: 4096,
+            evicted_entries: 3,
+            deferred_entries: 1,
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CachePurgeReport>(&json).unwrap(),
+            report
+        );
     }
 }

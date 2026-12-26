@@ -1,0 +1,359 @@
+//! Pure parsing, formatting and background task builders for the Settings modal.
+
+use std::path::PathBuf;
+
+use iced::Task;
+use kerframe_core::{
+    AppSettings, CacheScope, L3Category, MemoryLimit, Rational, SessionLimit, ThreadLimit,
+};
+use kerframe_media::CacheUsageSnapshot;
+
+use super::Message;
+use crate::settings_modal::{ExportTemplateInfo, SettingsField, SettingsMessage};
+
+pub(super) fn apply_text_field(
+    candidate: &mut AppSettings,
+    field: SettingsField,
+    value: &str,
+) -> Result<(), String> {
+    let trimmed = value.trim();
+    match field {
+        SettingsField::AutosaveInterval => {
+            candidate.general.autosave_interval_s = parse_whole(value)?;
+        }
+        SettingsField::AutosaveDepth => {
+            candidate.general.autosave_depth = parse_whole(value)?;
+        }
+        SettingsField::DefaultWidth => {
+            candidate.general.default_canvas.width = parse_whole(value)?;
+        }
+        SettingsField::DefaultHeight => {
+            candidate.general.default_canvas.height = parse_whole(value)?;
+        }
+        SettingsField::DefaultFpsNum => {
+            let num = parse_i64(value)?;
+            candidate.general.default_canvas.fps =
+                Rational::new(num, candidate.general.default_canvas.fps.den);
+        }
+        SettingsField::DefaultFpsDen => {
+            let den = parse_i64(value)?;
+            candidate.general.default_canvas.fps =
+                Rational::new(candidate.general.default_canvas.fps.num, den);
+        }
+        SettingsField::DefaultSampleRate => {
+            candidate.general.default_canvas.sample_rate = parse_whole(value)?;
+        }
+        SettingsField::UiLanguage => {
+            candidate.general.ui_language = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        SettingsField::UiFont => {
+            candidate.appearance.ui_font = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        SettingsField::MonoFont => {
+            candidate.appearance.mono_font = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        SettingsField::BaseFontSize => {
+            candidate.appearance.base_font_size = parse_decimal(value)?;
+        }
+        SettingsField::UiScale => {
+            candidate.appearance.ui_scale = parse_decimal(value)?;
+        }
+        SettingsField::ScrubDebounce => {
+            candidate.hardware.scrub_debounce_ms = parse_whole(value)?;
+        }
+        SettingsField::HwDecodeSessions => {
+            candidate.hardware.hw_decode_sessions =
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    SessionLimit::Auto
+                } else {
+                    SessionLimit::Limit(parse_whole(value)?)
+                };
+        }
+        SettingsField::CpuDecodeThreads => {
+            candidate.hardware.cpu_decode_threads =
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    ThreadLimit::Auto
+                } else {
+                    ThreadLimit::Manual(value.trim().parse::<u16>().map_err(|_| {
+                        "Enter a whole number between 1 and 65535, or auto.".to_owned()
+                    })?)
+                };
+        }
+        SettingsField::CpuExportThreads => {
+            candidate.hardware.cpu_export_threads =
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    ThreadLimit::Auto
+                } else {
+                    ThreadLimit::Manual(value.trim().parse::<u16>().map_err(|_| {
+                        "Enter a whole number between 1 and 65535, or auto.".to_owned()
+                    })?)
+                };
+        }
+        SettingsField::L1VramLimit
+        | SettingsField::L2RamLimit
+        | SettingsField::L3TotalLimit
+        | SettingsField::L3QuotaAudio
+        | SettingsField::L3QuotaProxies
+        | SettingsField::L3QuotaThumbnails => {
+            let mib = value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "Enter a whole number of MiB.".to_owned())?;
+            let limit = MemoryLimit::MiB(mib);
+            match field {
+                SettingsField::L1VramLimit => candidate.hardware.l1_vram_limit = limit,
+                SettingsField::L2RamLimit => candidate.hardware.l2_ram_limit = limit,
+                SettingsField::L3TotalLimit => candidate.hardware.l3_total_limit = limit,
+                SettingsField::L3QuotaAudio => {
+                    candidate.hardware.l3_quotas.audio_conform = limit;
+                }
+                SettingsField::L3QuotaProxies => {
+                    candidate.hardware.l3_quotas.proxies = limit;
+                }
+                SettingsField::L3QuotaThumbnails => {
+                    candidate.hardware.l3_quotas.thumbnails = limit;
+                }
+                _ => {}
+            }
+        }
+        SettingsField::L3CacheDir => {
+            candidate.hardware.l3_cache_dir = path_from_text(value);
+        }
+        SettingsField::ProxyDir => {
+            candidate.hardware.proxy_dir = path_from_text(value);
+        }
+        SettingsField::AudioSampleRate => {
+            candidate.hardware.audio_sample_rate = optional_whole(value)?;
+        }
+        SettingsField::AudioBufferFrames => {
+            candidate.hardware.audio_buffer_frames = optional_whole(value)?;
+        }
+        SettingsField::AudioMicroFade => {
+            candidate.hardware.audio_default_micro_fade_us = value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| "Enter a whole number of microseconds.".to_owned())?;
+        }
+        SettingsField::ExportOutputDir => {
+            candidate.export_defaults.output_dir = path_from_text(value);
+        }
+        SettingsField::ExportTargetLufs => {
+            candidate.export_defaults.target_lufs = if trimmed.is_empty() {
+                None
+            } else {
+                Some(parse_decimal(value)?)
+            };
+        }
+        SettingsField::McpLoopbackPort => {
+            candidate.mcp.loopback_port = value
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| "Enter a whole number between 1 and 65535.".to_owned())?;
+        }
+        SettingsField::EffectFavoriteInput
+        | SettingsField::KeymapSearch
+        | SettingsField::KeymapAction
+        | SettingsField::KeymapChord => {}
+    }
+    Ok(())
+}
+
+pub(super) fn settings_error_text(error: &kerframe_core::SettingsError) -> String {
+    match error {
+        kerframe_core::SettingsError::Invalid(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_whole(value: &str) -> Result<u32, String> {
+    value
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "Enter a whole number.".to_owned())
+}
+
+fn parse_i64(value: &str) -> Result<i64, String> {
+    value
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| "Enter a whole number.".to_owned())
+}
+
+fn parse_decimal(value: &str) -> Result<f32, String> {
+    value
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| "Enter a decimal number.".to_owned())
+}
+
+fn optional_whole(value: &str) -> Result<Option<u32>, String> {
+    if value.trim().is_empty() {
+        Ok(None)
+    } else {
+        parse_whole(value).map(Some)
+    }
+}
+
+fn path_from_text(value: &str) -> Option<PathBuf> {
+    if value.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+pub(super) fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value >= KIB * KIB * KIB {
+        format!("{:.2} GiB", value / (KIB * KIB * KIB))
+    } else if value >= KIB * KIB {
+        format!("{:.1} MiB", value / (KIB * KIB))
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(super) fn cache_scope_label(scope: CacheScope) -> &'static str {
+    match scope {
+        CacheScope::L1 => "L1 cache",
+        CacheScope::L2 => "L2 cache",
+        CacheScope::L3(L3Category::AudioConform) => "L3 Audio Conform",
+        CacheScope::L3(L3Category::Proxies) => "L3 Proxies",
+        CacheScope::L3(L3Category::Thumbnails) => "L3 Thumbnails",
+        CacheScope::L3(L3Category::RenderCache) => "L3 Render Cache",
+        CacheScope::AllL3 => "all L3 caches",
+    }
+}
+
+pub(super) fn refresh_cache_usage_task(settings: &AppSettings) -> Task<Message> {
+    let root = kerframe_media::resolve_cache_root(settings.hardware.l3_cache_dir.as_deref());
+    let proxy_dir = settings.hardware.proxy_dir.clone();
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                kerframe_media::cache_usage_snapshot(&root, proxy_dir.as_deref())
+            })
+            .await
+            .unwrap_or_default()
+        },
+        |snapshot: CacheUsageSnapshot| {
+            Message::Settings(SettingsMessage::CacheUsageLoaded(snapshot))
+        },
+    )
+}
+
+pub(super) fn refresh_audio_outputs_task() -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(kerframe_audio::enumerate_audio_outputs)
+                .await
+                .unwrap_or_default()
+        },
+        |hosts| Message::Settings(SettingsMessage::AudioOutputsLoaded(hosts)),
+    )
+}
+
+pub(super) fn codec_probes_task(
+    reset_cache: bool,
+    identity: Option<kerframe_media::CodecProbeIdentity>,
+) -> Task<Message> {
+    let executable = std::env::current_exe().ok();
+    let cache_path = kerframe_media::codec_probe_cache_path();
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                if reset_cache {
+                    let _ = kerframe_media::reset_codec_probe_cache();
+                }
+                let is_kerframe_cli = executable.as_ref().is_some_and(|path| {
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .is_some_and(|stem| stem == "kerframe")
+                });
+                if is_kerframe_cli
+                    && let (Some(executable), Some(identity)) = (executable, identity)
+                    && let Ok(task) = kerframe_media::spawn_codec_probe_with_refresh(
+                        executable,
+                        identity,
+                        cache_path,
+                        reset_cache,
+                    )
+                    && let Ok(report) = task.recv()
+                {
+                    return Ok(report.encoders);
+                }
+                Ok(kerframe_media::detect_encoders())
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        },
+        |result| Message::Settings(SettingsMessage::CodecProbesFinished(result)),
+    )
+}
+
+pub(super) fn refresh_export_templates_task() -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(|| {
+                let Some(dir) = crate::theme::config_dir().map(|dir| dir.join("export_presets"))
+                else {
+                    return Vec::new();
+                };
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return Vec::new();
+                };
+                let mut templates: Vec<ExportTemplateInfo> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                            return None;
+                        }
+                        let name = path.file_stem()?.to_string_lossy().into_owned();
+                        Some(ExportTemplateInfo { name, path })
+                    })
+                    .collect();
+                templates.sort_by(|left, right| left.name.cmp(&right.name));
+                templates
+            })
+            .await
+            .unwrap_or_default()
+        },
+        |templates| Message::Settings(SettingsMessage::ExportTemplatesLoaded(templates)),
+    )
+}
+
+pub(super) fn delete_export_template_task(path: PathBuf) -> Task<Message> {
+    let message_path = path.clone();
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                std::fs::remove_file(&path).map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        },
+        move |result| {
+            Message::Settings(SettingsMessage::ExportTemplateDeleted {
+                path: message_path,
+                result,
+            })
+        },
+    )
+}
+
+pub(super) fn pick_directory_task(field: SettingsField, title: &'static str) -> Task<Message> {
+    Task::perform(
+        async move {
+            rfd::AsyncFileDialog::new()
+                .set_title(title)
+                .pick_folder()
+                .await
+                .map(|handle| handle.path().to_path_buf())
+        },
+        move |path| Message::Settings(SettingsMessage::PathPicked { field, path }),
+    )
+}

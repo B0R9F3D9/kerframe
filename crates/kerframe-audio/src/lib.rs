@@ -32,8 +32,8 @@ pub use meters::PlaybackMeters;
 pub use mixer::{OfflineMixer, PcmBlock};
 #[cfg(feature = "playback")]
 pub use playback::{
-    DevicePlayback, PlaybackCommand, PlaybackError, PlaybackEvent, PlaybackEventEnvelope,
-    PlaybackSync,
+    AudioDeviceInfo, AudioHostInfo, AudioOutputConfig, DevicePlayback, PlaybackCommand,
+    PlaybackError, PlaybackEvent, PlaybackEventEnvelope, PlaybackSync, enumerate_audio_outputs,
 };
 pub use project_source::ProjectPcmSource;
 pub use realtime::{AudioDeviceReader, AudioDeviceWriter, DeviceTiming, device_audio_ring};

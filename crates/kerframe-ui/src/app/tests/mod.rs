@@ -789,6 +789,7 @@ mod part5;
 #[cfg(test)]
 mod part6;
 
+mod settings_tests;
 mod tests_34b;
 mod tests_35;
 mod tests_36;

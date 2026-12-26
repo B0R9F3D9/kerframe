@@ -44,6 +44,7 @@ enum Control {
     Anchor(Anchor),
     StartArmed { generation: u64, token: u64 },
     EndOfStream,
+    TestTone(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +85,7 @@ pub struct AudioDeviceReader {
     fade_in_total: u32,
     last_output: [f32; 2],
     end_of_stream: bool,
+    test_tone: bool,
 }
 
 /// Allocates the bounded SPSC queues before device playback starts.
@@ -135,6 +137,7 @@ pub fn device_audio_ring(
             fade_in_total: 0,
             last_output: [0.0; 2],
             end_of_stream: false,
+            test_tone: false,
         },
     ))
 }
@@ -200,6 +203,11 @@ impl AudioDeviceWriter {
     /// as authored silence instead of counting an underrun. The next anchor clears the mark.
     pub(crate) fn try_end_of_stream(&mut self) -> bool {
         self.controls.push(Control::EndOfStream).is_ok()
+    }
+
+    /// Enables or disables calibration tone playback through the same device callback.
+    pub fn try_set_test_tone(&mut self, enabled: bool) -> bool {
+        self.controls.push(Control::TestTone(enabled)).is_ok()
     }
 
     fn push_anchor(
@@ -317,6 +325,7 @@ impl AudioDeviceReader {
                     previous_was_active = false;
                 }
                 Control::EndOfStream => self.end_of_stream = true,
+                Control::TestTone(enabled) => self.test_tone = enabled,
                 Control::StartArmed { generation, token } => {
                     if self.armed
                         && self.anchor.generation == generation
@@ -350,7 +359,24 @@ impl AudioDeviceReader {
         });
         if channels > 0 {
             let mut drop_budget = MAX_EXTRA_DROPS_PER_CALLBACK;
-            if self.fade_out_remaining > 0 {
+            if self.test_tone {
+                for samples in output.chunks_exact_mut(channels) {
+                    let Some(frame) = self.next_frame() else {
+                        break;
+                    };
+                    if frame.generation < self.anchor.generation {
+                        continue;
+                    }
+                    let [left, right] = frame.channels;
+                    self.last_output = [left, right];
+                    if channels == 1 {
+                        samples[0] = convert(0.5 * left + 0.5 * right);
+                    } else {
+                        samples[0] = convert(left);
+                        samples[1] = convert(right);
+                    }
+                }
+            } else if self.fade_out_remaining > 0 {
                 self.drop_stale(&mut drop_budget);
                 let mut emitted = 0usize;
                 for samples in output.chunks_exact_mut(channels) {

@@ -542,6 +542,8 @@ impl<I: PreviewImage> SharedState<I> {
 /// headless/raster test scheduler.
 pub trait PreviewBackend: Send + Sync {
     fn request(&self, request: PreviewRequest);
+    /// Applies updated hardware decode settings to a live backend when supported.
+    fn update_hardware(&self, _hardware: HardwareSettings) {}
     fn clear(&self);
     fn frame_for_current(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame<GpuPreviewImage>>>;
     fn current_view_key(&self) -> Option<[u8; 32]>;
@@ -552,6 +554,10 @@ pub trait PreviewBackend: Send + Sync {
 impl PreviewBackend for PreviewRenderer<GpuPreviewImage> {
     fn request(&self, request: PreviewRequest) {
         PreviewRenderer::request(self, request);
+    }
+
+    fn update_hardware(&self, hardware: HardwareSettings) {
+        PreviewRenderer::update_hardware(self, hardware);
     }
 
     fn clear(&self) {
@@ -638,6 +644,7 @@ pub struct PreviewRenderer<I: PreviewImage = GpuPreviewImage> {
     shutdown_wake: Option<ShutdownWake>,
     activity: Option<ActivityHook>,
     worker: Option<JoinHandle<()>>,
+    hardware_updates: Option<Arc<Mutex<Option<HardwareSettings>>>>,
 }
 
 struct WorkerGuard<I: PreviewImage> {
@@ -788,12 +795,21 @@ impl<I: PreviewImage> PreviewRenderer<I> {
             shutdown_wake,
             activity,
             worker: Some(worker),
+            hardware_updates: None,
         })
     }
 
     #[must_use]
     pub fn vsync_interval(&self) -> Duration {
         self.vsync_interval
+    }
+
+    /// Queues a hardware decode/cache configuration update for the preview worker without
+    /// recreating the renderer or the shared packet-ring cache.
+    pub fn update_hardware(&self, hardware: HardwareSettings) {
+        if let Some(updates) = &self.hardware_updates {
+            *updates.lock().unwrap_or_else(PoisonError::into_inner) = Some(hardware);
+        }
     }
 
     /// Replaces the pending request (latest-wins) and wakes the worker. A new `(view_key,
@@ -1064,6 +1080,7 @@ struct GpuPreviewWorker {
     slots: Vec<GpuSlot>,
     next_frame_id: u64,
     shutdown: Arc<AtomicBool>,
+    hardware_updates: Arc<Mutex<Option<HardwareSettings>>>,
 }
 
 impl GpuPreviewWorker {
@@ -1073,6 +1090,7 @@ impl GpuPreviewWorker {
         hardware: HardwareSettings,
         shared_packet_rings: Arc<SharedPacketRingCache>,
         shutdown: Arc<AtomicBool>,
+        hardware_updates: Arc<Mutex<Option<HardwareSettings>>>,
     ) -> Self {
         let tracker = gpu.present_tracker();
         let slots = (0..PREVIEW_RING_SLOTS)
@@ -1094,6 +1112,25 @@ impl GpuPreviewWorker {
             slots,
             next_frame_id: 1,
             shutdown,
+            hardware_updates,
+        }
+    }
+
+    fn apply_hardware_updates(&mut self) {
+        let Some(hardware) = self
+            .hardware_updates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        if hardware == self.hardware {
+            return;
+        }
+        self.hardware = hardware;
+        if let Some(scheduler) = self.scheduler.take() {
+            self.scheduler = Some(scheduler.with_hardware_settings(&self.hardware));
         }
     }
 
@@ -1161,6 +1198,7 @@ impl GpuPreviewWorker {
         request: &PreviewRequest,
         clock: Option<&dyn MasterClock>,
     ) -> Result<GpuPreviewImage, RenderError> {
+        self.apply_hardware_updates();
         let (width, height) = request.render_dimensions();
         let slot_index = self.acquire_slot(width, height)?;
         let scheduler = self.scheduler();
@@ -1265,12 +1303,14 @@ impl PreviewRenderer<GpuPreviewImage> {
         shared_packet_rings: Arc<SharedPacketRingCache>,
     ) -> Result<Self, RenderError> {
         let shutdown = Arc::new(AtomicBool::new(false));
+        let hardware_updates = Arc::new(Mutex::new(None));
         let mut worker = GpuPreviewWorker::new(
             Arc::clone(gpu),
             project_dir,
             hardware,
             shared_packet_rings,
             Arc::clone(&shutdown),
+            Arc::clone(&hardware_updates),
         );
         let activity_gpu = Arc::clone(gpu);
         let activity: ActivityHook = Arc::new(move |active| {
@@ -1281,13 +1321,15 @@ impl PreviewRenderer<GpuPreviewImage> {
             wake_gpu.present_tracker().notify();
         });
         let clock = config.clock.clone();
-        PreviewRenderer::<GpuPreviewImage>::spawn_with_config_and_shutdown(
+        let mut renderer = PreviewRenderer::<GpuPreviewImage>::spawn_with_config_and_shutdown(
             move |request: &PreviewRequest| worker.render(request, clock.as_deref()),
             config,
             shutdown,
             Some(activity),
             Some(shutdown_wake),
-        )
+        )?;
+        renderer.hardware_updates = Some(hardware_updates);
+        Ok(renderer)
     }
 }
 

@@ -1165,6 +1165,16 @@ impl App {
         if self.show_welcome {
             result = self.welcome_overlay(result);
         }
+        if let Some(modal) = self.settings_modal.as_ref() {
+            let view = crate::settings_modal::view(modal, &self.tokens, self.viewport_size)
+                .map(Message::Settings);
+            result = self.modal_layer(
+                view,
+                Some(Message::Settings(
+                    crate::settings_modal::SettingsMessage::Close,
+                )),
+            );
+        }
         result
     }
 

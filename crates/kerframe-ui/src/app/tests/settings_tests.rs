@@ -1,0 +1,660 @@
+//! Task 3.10a end-to-end Settings coverage.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use iced::Size;
+use iced::keyboard::key::{Code, Physical};
+use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
+use kerframe_audio::{AudioOutputConfig, PlaybackCommand};
+use kerframe_core::{
+    ExportPreset, HardwareSettings, McpTransport, MemoryLimit, PreviewScale as CorePreviewScale,
+    Project, ThreadLimit, WaveformStyle,
+};
+use kerframe_media::CacheUsageSnapshot;
+use kerframe_render::{GpuPreviewImage, PreviewBackend, PreviewFrame};
+
+use super::{
+    App, EditorOptions, Message, Settings, ThemeRegistry, ensure_test_fonts, test_renderer,
+};
+use crate::app::runtime::update::shortcut;
+use crate::settings_modal::layout::modal_dimensions;
+use crate::settings_modal::{
+    LimitField, SettingsField, SettingsMessage, SettingsModalState, SettingsTab,
+};
+use crate::test_support;
+
+fn settings_app(settings: Settings) -> Result<App, Box<dyn std::error::Error>> {
+    App::try_from_editor_options(
+        EditorOptions {
+            project: Project::new(kerframe_core::CanvasSettings::default()),
+            project_dir: None,
+            project_path: None,
+            playback: None,
+            playback_error: Some("test audio disabled".to_owned()),
+        },
+        settings,
+        ThemeRegistry::builtin(),
+    )
+    .map_err(Into::into)
+}
+
+struct RecordingPreview {
+    updates: Arc<Mutex<Vec<HardwareSettings>>>,
+}
+
+impl PreviewBackend for RecordingPreview {
+    fn request(&self, _request: kerframe_render::PreviewRequest) {}
+    fn clear(&self) {}
+    fn frame_for_current(&self, _playhead_us: i64) -> Option<Arc<PreviewFrame<GpuPreviewImage>>> {
+        None
+    }
+    fn current_view_key(&self) -> Option<[u8; 32]> {
+        None
+    }
+    fn is_current_complete(&self) -> bool {
+        true
+    }
+    fn current_error(&self) -> Option<String> {
+        None
+    }
+    fn update_hardware(&self, hardware: HardwareSettings) {
+        self.updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(hardware);
+    }
+}
+
+#[test]
+fn ctrl_comma_opens_settings_and_escape_closes_with_test_tone_stop()
+-> Result<(), Box<dyn std::error::Error>> {
+    let modifiers = Modifiers::COMMAND;
+    let event = iced::Event::Keyboard(KeyEvent::KeyPressed {
+        key: Key::Character(",".into()),
+        modified_key: Key::Character(",".into()),
+        physical_key: Physical::Code(Code::Comma),
+        location: Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    });
+    assert_eq!(
+        shortcut(event),
+        Some(Message::Settings(SettingsMessage::Open))
+    );
+    let mut app = settings_app(Settings::default())?;
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    assert!(app.settings_modal.is_some());
+    assert_eq!(
+        app.settings_modal_state().map(|state| state.tab),
+        Some(SettingsTab::General)
+    );
+    let _ = app.update(Message::Settings(SettingsMessage::ToggleTestTone));
+    assert!(
+        app.settings_modal_state()
+            .is_some_and(|state| state.test_tone_active)
+    );
+    let _ = app.transport.take_test_command_log();
+    let escape = iced::Event::Keyboard(KeyEvent::KeyPressed {
+        key: Key::Named(iced::keyboard::key::Named::Escape),
+        modified_key: Key::Named(iced::keyboard::key::Named::Escape),
+        physical_key: Physical::Code(Code::Escape),
+        location: Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let escape_message = shortcut(escape).ok_or("Escape shortcut")?;
+    let _ = app.update(escape_message);
+    assert!(app.settings_modal.is_none(), "Escape closes the modal");
+    let commands = app.transport.take_test_command_log();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, PlaybackCommand::StopTestTone)),
+        "closing modal stops the test tone: {commands:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_valid_changes_apply_runtime_persist_and_reset_tab()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.json");
+    let mut app = settings_app(Settings::default())?;
+    app.enable_persistence_paths(Some(path.clone()), None);
+    let _ = app.view();
+    assert!(app.timeline_key.borrow().is_some());
+    let generation_before = app.theme_generation;
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::UiScale,
+        "1.25".to_owned(),
+    )));
+    assert_eq!(app.settings().appearance.ui_scale, 1.25);
+    assert!((app.tokens().ui_scale - 1.25).abs() < f32::EPSILON);
+    assert!(app.theme_generation > generation_before);
+    assert!(
+        app.timeline_key.borrow().is_none(),
+        "ui_scale change clears Canvas/timeline caches"
+    );
+
+    let _ = app.view();
+    let generation = app.theme_generation;
+    let _ = app.update(Message::Settings(SettingsMessage::SetTheme(
+        "tokyo-night".to_owned(),
+    )));
+    assert_eq!(app.settings().theme, "tokyo-night");
+    assert_eq!(app.tokens().id, "tokyo-night");
+    assert!(app.theme_generation > generation);
+    assert!(app.timeline_key.borrow().is_none());
+
+    let _ = app.update(Message::Settings(SettingsMessage::SetLockViewportNeutral(
+        false,
+    )));
+    assert!(!app.settings().lock_viewport_neutral);
+    assert!(app.timeline_key.borrow().is_none());
+
+    let _ = app.view();
+    let _ = app.update(Message::Settings(SettingsMessage::SetWaveformStyle(
+        WaveformStyle::Rectified,
+    )));
+    assert_eq!(
+        app.settings().appearance.waveform_style,
+        WaveformStyle::Rectified
+    );
+    assert!(app.timeline_key.borrow().is_none());
+
+    let writer = app.settings_writer.clone().ok_or("persistence writer")?;
+    assert!(writer.wait_idle(Duration::from_secs(2)));
+    let raw = std::fs::read_to_string(&path)?;
+    assert!(raw.contains("\"waveform_style\": \"rectified\""), "{raw}");
+    let saved = Settings::load_from(&path)?;
+    assert_eq!(saved.theme, "tokyo-night");
+    assert_eq!(saved.appearance.ui_scale, 1.25);
+    assert!(!saved.lock_viewport_neutral);
+    assert_eq!(saved.appearance.waveform_style, WaveformStyle::Rectified);
+    assert!(raw.contains("\"ui_scale\": 1.25"));
+
+    // Reset Tab restores only the active tab's defaults and persists them atomically.
+    let _ = app.update(Message::Settings(SettingsMessage::SelectTab(
+        SettingsTab::Appearance,
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::ResetTab));
+    let defaults = Settings::default();
+    assert_eq!(app.settings().appearance, defaults.appearance);
+    assert_eq!(app.settings().theme, defaults.theme);
+    assert!(writer.wait_idle(Duration::from_secs(2)));
+    let saved = Settings::load_from(&path)?;
+    assert_eq!(saved.appearance.waveform_style, WaveformStyle::Bipolar);
+    assert_eq!(saved.theme, defaults.theme);
+    Ok(())
+}
+
+#[test]
+fn invalid_input_is_rejected_inline_without_corrupting_saved_settings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.json");
+    let mut app = settings_app(Settings::default())?;
+    app.enable_persistence_paths(Some(path.clone()), None);
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::UiScale,
+        "1.25".to_owned(),
+    )));
+    let writer = app.settings_writer.clone().ok_or("persistence writer")?;
+    assert!(writer.wait_idle(Duration::from_secs(2)));
+    let expected_before = Settings::load_from(&path)?;
+    let sequence = writer.last_submitted_seq();
+
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::UiScale,
+        "9.0".to_owned(),
+    )));
+    let state = app.settings_modal_state().ok_or("modal state")?;
+    assert_eq!(state.text(SettingsField::UiScale), "9.0");
+    let error = state
+        .error(SettingsField::UiScale)
+        .ok_or("inline validation error")?;
+    assert!(error.contains("0.5") || error.contains("within"), "{error}");
+    assert_eq!(app.settings().appearance.ui_scale, 1.25);
+    assert_eq!(writer.last_submitted_seq(), sequence);
+    assert_eq!(Settings::load_from(&path)?, expected_before);
+
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::UiScale,
+        "abc".to_owned(),
+    )));
+    let state = app.settings_modal_state().ok_or("modal state")?;
+    assert!(
+        state
+            .error(SettingsField::UiScale)
+            .is_some_and(|error| error.contains("decimal")),
+        "parse error must be shown inline"
+    );
+    assert_eq!(writer.last_submitted_seq(), sequence);
+    assert_eq!(Settings::load_from(&path)?, expected_before);
+
+    // L1=0 is rejected by shared validation; L3=0 is accepted.
+    let _ = app.update(Message::Settings(SettingsMessage::SetLimitMode {
+        field: LimitField::L1Vram,
+        manual: true,
+    }));
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::L1VramLimit,
+        "0".to_owned(),
+    )));
+    let state = app.settings_modal_state().ok_or("modal state")?;
+    assert!(state.error(SettingsField::L1VramLimit).is_some());
+    assert_eq!(app.settings().hardware.l1_vram_limit, MemoryLimit::MiB(512));
+    let _ = app.update(Message::Settings(SettingsMessage::SetLimitMode {
+        field: LimitField::L3Total,
+        manual: true,
+    }));
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::L3TotalLimit,
+        "0".to_owned(),
+    )));
+    assert_eq!(app.settings().hardware.l3_total_limit, MemoryLimit::MiB(0));
+
+    // Closing discards invalid text and reopens from the last valid saved settings.
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::UiScale,
+        "not-a-number".to_owned(),
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::Close));
+    assert!(app.settings_modal.is_none());
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    let state = app.settings_modal_state().ok_or("reopened modal")?;
+    assert_eq!(state.text(SettingsField::UiScale), "1.25");
+    assert_eq!(state.error(SettingsField::UiScale), None);
+    assert_eq!(state.draft.appearance.ui_scale, 1.25);
+    Ok(())
+}
+
+#[test]
+fn scrub_settings_reach_preview_controller_and_backend_hardware_update()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = settings_app(Settings::default())?;
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    app.preview = Some(Arc::new(RecordingPreview {
+        updates: Arc::clone(&updates),
+    }));
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::ScrubDebounce,
+        "125".to_owned(),
+    )));
+    assert_eq!(
+        app.preview_controller.scrub_debounce(),
+        Duration::from_millis(125)
+    );
+    assert!(app.preview_controller.scrub_downscale_enabled());
+    let _ = app.update(Message::Settings(SettingsMessage::SetScrubDownscale(false)));
+    assert!(!app.preview_controller.scrub_downscale_enabled());
+    let _ = app.update(Message::Settings(SettingsMessage::SetScrubMinScale(
+        CorePreviewScale::Half,
+    )));
+    assert_eq!(
+        app.preview_controller.scrub_min_scale(),
+        kerframe_render::PreviewScale::Half
+    );
+    assert_eq!(app.settings().hardware.scrub_debounce_ms, 125);
+
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::CpuDecodeThreads,
+        "2".to_owned(),
+    )));
+    assert_eq!(
+        app.settings().hardware.cpu_decode_threads,
+        ThreadLimit::Manual(2)
+    );
+    let recorded = updates
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let last = recorded.last().ok_or("preview backend hardware update")?;
+    assert_eq!(last.cpu_decode_threads, ThreadLimit::Manual(2));
+    assert!(!last.scrub_downscale_enabled);
+    Ok(())
+}
+
+#[test]
+fn audio_settings_reconfigure_existing_playback_and_stop_tone_on_close()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.json");
+    let mut app = settings_app(Settings::default())?;
+    app.enable_persistence_paths(Some(path.clone()), None);
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    let _ = app.transport.take_test_command_log();
+
+    let _ = app.update(Message::Settings(SettingsMessage::ToggleTestTone));
+    let commands = app.transport.take_test_command_log();
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            PlaybackCommand::PlayTestTone {
+                frequency_hz,
+                level_dbfs
+            } if (*frequency_hz - 440.0).abs() < f32::EPSILON && (*level_dbfs + 18.0).abs() < f32::EPSILON
+        )),
+        "test tone command uses deterministic 440 Hz/-18 dBFS: {commands:?}"
+    );
+    assert!(
+        app.settings_modal_state()
+            .is_some_and(|state| state.test_tone_active)
+    );
+
+    let _ = app.update(Message::Settings(SettingsMessage::SetAudioDevice(Some(
+        "Built-in Output".to_owned(),
+    ))));
+    let _ = app.update(Message::Settings(SettingsMessage::SetAudioReconnect(false)));
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::AudioSampleRate,
+        "48000".to_owned(),
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::AudioBufferFrames,
+        "256".to_owned(),
+    )));
+    let commands = app.transport.take_test_command_log();
+    let reconfigure: Vec<&AudioOutputConfig> = commands
+        .iter()
+        .filter_map(|command| match command {
+            PlaybackCommand::ReconfigureAudio(config) => Some(config),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !reconfigure.is_empty(),
+        "audio changes send ReconfigureAudio"
+    );
+    let last = reconfigure.last().ok_or("reconfigure command")?;
+    assert_eq!(last.device.as_deref(), Some("Built-in Output"));
+    assert_eq!(last.sample_rate, Some(48_000));
+    assert_eq!(last.buffer_frames, Some(256));
+    assert!(!last.reconnect);
+    assert_eq!(app.settings().hardware.audio_sample_rate, Some(48_000));
+    assert_eq!(app.settings().hardware.audio_buffer_frames, Some(256));
+    assert!(!app.settings().hardware.audio_reconnect);
+
+    let writer = app.settings_writer.clone().ok_or("persistence writer")?;
+    assert!(writer.wait_idle(Duration::from_secs(2)));
+    let saved = Settings::load_from(&path)?;
+    assert_eq!(
+        saved.hardware.audio_device.as_deref(),
+        Some("Built-in Output")
+    );
+    assert_eq!(saved.hardware.audio_sample_rate, Some(48_000));
+    assert!(!saved.hardware.audio_reconnect);
+
+    let _ = app.update(Message::Settings(SettingsMessage::Close));
+    assert!(app.settings_modal.is_none());
+    let commands = app.transport.take_test_command_log();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, PlaybackCommand::StopTestTone)),
+        "closing the modal stops any active test tone: {commands:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mcp_session_token_is_memory_only_and_never_serialized() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.json");
+    let mut app = settings_app(Settings::default())?;
+    app.enable_persistence_paths(Some(path.clone()), None);
+    let token = app.mcp_session_token().to_owned();
+    assert!(token.starts_with("kf_"));
+    assert!(token.len() >= 16);
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    let state = app.settings_modal_state().ok_or("modal state")?;
+    assert_eq!(state.mcp_token, token);
+    assert!(state.mcp_snippet().contains(&token));
+
+    let _ = app.update(Message::Settings(SettingsMessage::SetMcpTransport(
+        McpTransport::LoopbackTcp,
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::McpLoopbackPort,
+        "9433".to_owned(),
+    )));
+    let writer = app.settings_writer.clone().ok_or("persistence writer")?;
+    assert!(writer.wait_idle(Duration::from_secs(2)));
+    let raw = std::fs::read_to_string(&path)?;
+    assert!(
+        !raw.contains(&token),
+        "bearer token leaked to settings.json"
+    );
+    assert!(!raw.contains("mcp_token"));
+    assert!(!serde_json::to_string(app.settings())?.contains(&token));
+    let saved = Settings::load_from(&path)?;
+    assert_eq!(saved.mcp.transport, McpTransport::LoopbackTcp);
+    assert_eq!(saved.mcp.loopback_port, 9433);
+    let state = app.settings_modal_state().ok_or("modal state")?;
+    assert!(state.mcp_snippet().contains("9433"));
+    assert!(state.mcp_snippet().contains(&token));
+
+    let _ = app.update(Message::Settings(SettingsMessage::Close));
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    assert_eq!(
+        app.settings_modal_state()
+            .map(|state| state.mcp_token.as_str()),
+        Some(token.as_str()),
+        "per-session token stays stable across modal reopen"
+    );
+    Ok(())
+}
+
+#[test]
+fn keymap_override_editor_highlights_and_rejects_conflicts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = settings_app(Settings::default())?;
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    let _ = app.update(Message::Settings(SettingsMessage::SelectTab(
+        SettingsTab::Keymaps,
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::EditKeymapAction(
+        "razor".to_owned(),
+    )));
+    assert_eq!(
+        app.settings_modal_state()
+            .map(|state| state.text(SettingsField::KeymapChord)),
+        Some("C")
+    );
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::KeymapChord,
+        "M".to_owned(),
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::SaveKeymapOverride));
+    let state = app.settings_modal_state().ok_or("modal state")?;
+    assert!(
+        state
+            .error(SettingsField::KeymapChord)
+            .is_some_and(|error| error.contains("add_marker") || error.contains("Conflict")),
+        "conflict must be reported inline: {:?}",
+        state.error(SettingsField::KeymapChord)
+    );
+    assert!(app.settings().keymap_overrides.is_empty());
+
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::KeymapChord,
+        "Ctrl+Alt+R".to_owned(),
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::SaveKeymapOverride));
+    assert_eq!(
+        app.settings()
+            .keymap_overrides
+            .get("razor")
+            .map(String::as_str),
+        Some("Ctrl+Alt+R")
+    );
+    assert_eq!(
+        app.settings_modal_state()
+            .and_then(|state| state.error(SettingsField::KeymapChord)),
+        None
+    );
+    let _ = app.update(Message::Settings(SettingsMessage::RemoveKeymapOverride(
+        "razor".to_owned(),
+    )));
+    assert!(app.settings().keymap_overrides.is_empty());
+    Ok(())
+}
+
+#[test]
+fn export_defaults_and_cache_controls_update_saved_settings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.json");
+    let mut app = settings_app(Settings::default())?;
+    app.enable_persistence_paths(Some(path.clone()), None);
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    let _ = app.update(Message::Settings(SettingsMessage::SelectTab(
+        SettingsTab::Export,
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::SetDefaultPreset(
+        ExportPreset::Master10Bit,
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::SetProgressiveDownload(
+        false,
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::ExportTargetLufs,
+        "-16.0".to_owned(),
+    )));
+    assert_eq!(
+        app.settings().export_defaults.default_preset,
+        ExportPreset::Master10Bit
+    );
+    assert!(!app.settings().export_defaults.progressive_download);
+    assert_eq!(app.settings().export_defaults.target_lufs, Some(-16.0));
+
+    let _ = app.update(Message::Settings(SettingsMessage::SelectTab(
+        SettingsTab::CacheStorage,
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::SetLimitMode {
+        field: LimitField::Thumbnails,
+        manual: true,
+    }));
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::L3QuotaThumbnails,
+        "3072".to_owned(),
+    )));
+    assert_eq!(
+        app.settings().hardware.l3_quotas.thumbnails,
+        MemoryLimit::MiB(3072)
+    );
+    let _ = app.update(Message::Settings(SettingsMessage::CacheUsageLoaded(
+        CacheUsageSnapshot {
+            audio_conform_bytes: 10,
+            proxies_bytes: 20,
+            thumbnails_bytes: 30,
+            render_cache_bytes: 40,
+            free_bytes: Some(1024),
+        },
+    )));
+    assert_eq!(
+        app.settings_modal_state()
+            .and_then(|state| state.cache_usage)
+            .map(CacheUsageSnapshot::total_bytes),
+        Some(100)
+    );
+    let writer = app.settings_writer.clone().ok_or("persistence writer")?;
+    assert!(writer.wait_idle(Duration::from_secs(2)));
+    let saved = Settings::load_from(&path)?;
+    assert_eq!(
+        saved.export_defaults.default_preset,
+        ExportPreset::Master10Bit
+    );
+    assert_eq!(saved.export_defaults.target_lufs, Some(-16.0));
+    assert_eq!(saved.hardware.l3_quotas.thumbnails, MemoryLimit::MiB(3072));
+
+    // Diagnostic bundle action and audit fields remain callable without a GPU.
+    let _ = app.update(Message::Settings(SettingsMessage::DiagnosticsRefresh));
+    assert!(
+        app.settings_modal_state()
+            .and_then(|state| state.diagnostics_banner.as_ref())
+            .is_some_and(|banner| banner.contains("FFmpeg:"))
+    );
+    assert!(HardwareSettings::default().audio_reconnect);
+    assert_eq!(
+        AudioOutputConfig::default(),
+        AudioOutputConfig::from_hardware(&HardwareSettings::default())
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_modal_layout_contract_and_eleven_tabs() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(SettingsTab::ALL.len(), 11);
+    let labels: Vec<&str> = SettingsTab::ALL.iter().map(|tab| tab.label()).collect();
+    for required in [
+        "General",
+        "Appearance & Typography",
+        "Keymaps",
+        "GPU & Render",
+        "Hardware Decode & Encode",
+        "Cache & Storage",
+        "Proxies",
+        "Audio Hardware",
+        "Export Defaults",
+        "MCP & Agent",
+        "Diagnostics",
+    ] {
+        assert!(
+            labels.contains(&required),
+            "missing settings tab {required}"
+        );
+    }
+    let small = modal_dimensions(Size::new(640.0, 420.0));
+    assert_eq!((small.width, small.height), (680.0, 460.0));
+    let wide = modal_dimensions(Size::new(1600.0, 900.0));
+    assert_eq!((wide.width, wide.height), (920.0, 660.0));
+    let adaptive = modal_dimensions(Size::new(1000.0, 700.0));
+    assert_eq!((adaptive.width, adaptive.height), (920.0, 652.0));
+
+    // The view renders all tabs and controls without filesystem I/O or panics.
+    ensure_test_fonts();
+    let renderer = test_renderer()?;
+    let mut app = settings_app(Settings::default())?;
+    app.show_welcome = false;
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    let mut element = app.view();
+    let mut tree = iced::advanced::widget::Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &iced::advanced::layout::Limits::new(Size::ZERO, Size::new(1280.0, 800.0)),
+    );
+    let mut probe = super::TextProbe::default();
+    element.as_widget_mut().operate(
+        &mut tree,
+        iced::advanced::layout::Layout::new(&node),
+        &renderer,
+        &mut probe,
+    );
+    let texts: Vec<&str> = probe.texts.iter().map(|(text, _)| text.as_str()).collect();
+    for required in labels {
+        assert!(
+            texts.contains(&required),
+            "rendered Settings view missing tab {required}: {texts:?}"
+        );
+    }
+    assert!(texts.contains(&"Settings"));
+    assert!(texts.contains(&"Reset Tab"));
+    assert!(texts.contains(&"×"));
+    assert_eq!(
+        app.settings_modal_state()
+            .map(|state: &SettingsModalState| state.tab),
+        Some(SettingsTab::General)
+    );
+    test_support::pause(Duration::from_millis(1));
+    Ok(())
+}

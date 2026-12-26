@@ -1,5 +1,6 @@
 //! Native output transport. Device recovery and rendering never run in a callback.
 
+use cpal::SampleFormat;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
@@ -8,8 +9,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample};
 use kerframe_core::{ProjectSnapshot, TimeUs};
 use thiserror::Error;
 
@@ -37,7 +36,14 @@ static MONOTONIC_START: OnceLock<Instant> = OnceLock::new();
 static OWNED: AtomicBool = AtomicBool::new(false);
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+mod audio_io;
+mod test_tone;
+
+pub use audio_io::{AudioDeviceInfo, AudioHostInfo, AudioOutputConfig, enumerate_audio_outputs};
+use audio_io::{open_output, resolve_host, same_output_device};
+use test_tone::{TestTone, disable_test_tone, fill_test_tone};
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum PlaybackCommand {
     /// Play, seek or change shuttle speed at an absolute timeline timestamp.
     Locate {
@@ -56,6 +62,17 @@ pub enum PlaybackCommand {
     StartArmed {
         token: u64,
     },
+    /// Pauses, preserves the audible position and reopens the existing worker stream under
+    /// the supplied device configuration without creating a second `DevicePlayback`.
+    ReconfigureAudio(AudioOutputConfig),
+    /// Pauses the timeline and renders a deterministic calibration sine through the same
+    /// `DevicePlayback` output ring.
+    PlayTestTone {
+        frequency_hz: f32,
+        level_dbfs: f32,
+    },
+    /// Stops the calibration tone and leaves the transport paused.
+    StopTestTone,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -342,7 +359,7 @@ impl StartMode {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct QueuedCommand {
     command: PlaybackCommand,
     command_id: u64,
@@ -379,21 +396,19 @@ impl Drop for CommandSender {
     }
 }
 
-fn coalesce_commands(older: PlaybackCommand, newer: PlaybackCommand) -> PlaybackCommand {
+fn coalesce_commands(older: &PlaybackCommand, newer: PlaybackCommand) -> PlaybackCommand {
     match newer {
         PlaybackCommand::Locate { timeline_us, rate } => {
             PlaybackCommand::Locate { timeline_us, rate }
         }
         PlaybackCommand::Pause => match older {
             PlaybackCommand::Locate { timeline_us, .. } => PlaybackCommand::Locate {
-                timeline_us,
+                timeline_us: *timeline_us,
                 rate: ShuttleRate::PAUSED,
             },
-            PlaybackCommand::Pause
-            | PlaybackCommand::Arm { .. }
-            | PlaybackCommand::StartArmed { .. } => PlaybackCommand::Pause,
+            _ => PlaybackCommand::Pause,
         },
-        PlaybackCommand::Arm { .. } | PlaybackCommand::StartArmed { .. } => newer,
+        other => other,
     }
 }
 
@@ -402,13 +417,6 @@ fn is_coalescible(command: &PlaybackCommand) -> bool {
         command,
         PlaybackCommand::Locate { .. } | PlaybackCommand::Pause
     )
-}
-
-fn coalesce_queued(older: QueuedCommand, newer: QueuedCommand) -> QueuedCommand {
-    QueuedCommand {
-        command: coalesce_commands(older.command, newer.command),
-        ..newer
-    }
 }
 
 impl CommandSender {
@@ -441,7 +449,10 @@ impl CommandSender {
             && is_coalescible(&older.command)
             && is_coalescible(&incoming.command)
         {
-            *older = coalesce_queued(*older, incoming);
+            let older_command = std::mem::replace(&mut older.command, PlaybackCommand::Pause);
+            older.command = coalesce_commands(&older_command, incoming.command);
+            older.command_id = incoming.command_id;
+            older.start = incoming.start;
         } else if state.pending.len() < MAX_QUEUED_COMMANDS {
             state.pending.push_back(incoming);
         } else {
@@ -912,7 +923,8 @@ fn run(
 ) -> Result<(), PlaybackError> {
     let session_id = shared.session_id;
     source.set_live_audio_override(shared.live_audio.clone());
-    let host = cpal::default_host();
+    let mut output_config = AudioOutputConfig::default();
+    let mut host = resolve_host(&output_config.host);
     let mut outlet: Option<Outlet> = None;
     let mut renderer: Option<DeviceRenderer> = None;
     let mut meter: Option<LoudnessMeter> = None;
@@ -944,6 +956,8 @@ fn run(
     let mut right = [0.0; BLOCK];
     let mut meter_state = PlaybackMeters::default();
     let mut applied_snapshot: Option<Arc<ProjectSnapshot>> = None;
+    let mut test_tone: Option<TestTone> = None;
+    let mut open_requested = false;
     shared.publish_paused(0, 0);
 
     while !shutdown.load(Ordering::Acquire) {
@@ -1017,6 +1031,8 @@ fn run(
             command_id = current.command_id;
             match current.command {
                 PlaybackCommand::Pause => {
+                    test_tone = None;
+                    disable_test_tone(&mut outlet);
                     let position = paused_position(pending, &mut awaiting, retired, session_id);
                     let was_active = speed != ShuttleRate::PAUSED && renderer.is_some();
                     let mut fading = false;
@@ -1066,6 +1082,8 @@ fn run(
                     shared.publish_paused(position, command_id);
                 }
                 PlaybackCommand::Locate { timeline_us, rate } => {
+                    test_tone = None;
+                    disable_test_tone(&mut outlet);
                     let position = timeline_us.max(0);
                     let was_active = speed != ShuttleRate::PAUSED && renderer.is_some();
                     retired = position;
@@ -1129,6 +1147,8 @@ fn run(
                     rate,
                     token,
                 } => {
+                    test_tone = None;
+                    disable_test_tone(&mut outlet);
                     let position = timeline_us.max(0);
                     retired = position;
                     speed = rate;
@@ -1174,6 +1194,93 @@ fn run(
                     if !started && pending_arm == Some(token) {
                         deferred_start_armed = Some(token);
                     }
+                }
+                PlaybackCommand::ReconfigureAudio(new_config) => {
+                    let position = paused_position(pending, &mut awaiting, retired, session_id);
+                    test_tone = None;
+                    disable_test_tone(&mut outlet);
+                    close_outlet(
+                        &mut diagnostics,
+                        &mut outlet,
+                        &mut end_of_stream_pending,
+                        "reconfigure",
+                    );
+                    renderer = None;
+                    meter = None;
+                    reset_meters(&shared.meters, &mut meter_state);
+                    draining = None;
+                    pending = None;
+                    pending_arm = None;
+                    deferred_start_armed = None;
+                    pause_drop_due = None;
+                    awaiting = None;
+                    active_generation = AnchorToken {
+                        writer_id: 0,
+                        generation: 0,
+                    };
+                    rendered_frames = 0;
+                    speed = ShuttleRate::PAUSED;
+                    retired = position.max(0);
+                    retry = FIRST_RETRY;
+                    awaiting_notice = false;
+                    output_config = new_config;
+                    host = resolve_host(&output_config.host);
+                    retry_due = Instant::now();
+                    open_requested = true;
+                    shared.publish_paused(retired, command_id);
+                }
+                PlaybackCommand::PlayTestTone {
+                    frequency_hz,
+                    level_dbfs,
+                } => {
+                    let position = paused_position(pending, &mut awaiting, retired, session_id);
+                    let mut kept_outlet = false;
+                    if let Some(output) = outlet.as_mut()
+                        && output.writer.has_anchor_slot()
+                        && output.writer.try_set_anchor_tagged(
+                            position,
+                            ShuttleRate::PAUSED,
+                            session_id,
+                            command_id,
+                        )
+                        && output.writer.try_set_test_tone(true)
+                    {
+                        kept_outlet = true;
+                    }
+                    if !kept_outlet {
+                        close_outlet(
+                            &mut diagnostics,
+                            &mut outlet,
+                            &mut end_of_stream_pending,
+                            "test_tone",
+                        );
+                        open_requested = true;
+                        retry_due = Instant::now();
+                    }
+                    renderer = None;
+                    meter = None;
+                    reset_meters(&shared.meters, &mut meter_state);
+                    draining = None;
+                    pending = None;
+                    pending_arm = None;
+                    deferred_start_armed = None;
+                    pause_drop_due = None;
+                    awaiting = None;
+                    active_generation = AnchorToken {
+                        writer_id: 0,
+                        generation: 0,
+                    };
+                    rendered_frames = 0;
+                    speed = ShuttleRate::PAUSED;
+                    retired = position.max(0);
+                    retry = FIRST_RETRY;
+                    awaiting_notice = false;
+                    test_tone = Some(TestTone::new(frequency_hz, level_dbfs));
+                    shared.publish_paused(retired, command_id);
+                }
+                PlaybackCommand::StopTestTone => {
+                    test_tone = None;
+                    disable_test_tone(&mut outlet);
                 }
             }
             queued = match commands.try_recv() {
@@ -1410,7 +1517,7 @@ fn run(
                 }
             }
         }
-        if speed == ShuttleRate::PAUSED {
+        if speed == ShuttleRate::PAUSED && test_tone.is_none() && !open_requested {
             continue;
         }
         let now = Instant::now();
@@ -1424,7 +1531,7 @@ fn run(
             probe_due = now + DEVICE_POLL;
             outlet
                 .as_ref()
-                .is_some_and(|old| host.default_output_device().and_then(|x| x.id().ok()) != old.id)
+                .is_some_and(|old| !same_output_device(&host, &output_config, old))
         } else {
             false
         };
@@ -1454,16 +1561,31 @@ fn run(
             };
             rendered_frames = 0;
             retired = position.max(0);
-            pending = Some(StartMode::Exact);
             shared.publish_paused(retired, command_id);
-            retry_due = now;
+            if output_config.reconnects() {
+                pending = Some(StartMode::Exact);
+                retry_due = now;
+            } else {
+                pending = None;
+                pending_arm = None;
+                deferred_start_armed = None;
+                speed = ShuttleRate::PAUSED;
+                test_tone = None;
+                disable_test_tone(&mut outlet);
+                open_requested = false;
+                sink.send(session_id, command_id, PlaybackEvent::WaitingForDevice);
+            }
         }
-        if outlet.is_none() && now >= retry_due {
-            match open_output(&host, retired, session_id, command_id) {
-                Ok((open, info)) => {
+        if outlet.is_none() && now >= retry_due && (output_config.reconnects() || open_requested) {
+            match open_output(&host, &output_config, retired, session_id, command_id) {
+                Ok((mut open, info)) => {
                     diagnostics.opened(&info);
+                    if test_tone.is_some() {
+                        let _ = open.writer.try_set_test_tone(true);
+                    }
                     outlet = Some(open);
-                    if pending.is_none() {
+                    open_requested = false;
+                    if pending.is_none() && speed != ShuttleRate::PAUSED {
                         pending = Some(StartMode::Exact);
                     }
                     retry = FIRST_RETRY;
@@ -1502,6 +1624,8 @@ fn run(
                     };
                     rendered_frames = 0;
                     speed = ShuttleRate::PAUSED;
+                    test_tone = None;
+                    open_requested = false;
                     shared.publish_paused(retired, command_id);
                     continue;
                 }
@@ -1512,13 +1636,24 @@ fn run(
                         sink.send(session_id, command_id, PlaybackEvent::WaitingForDevice);
                         awaiting_notice = true;
                     }
-                    retry_due = now + retry;
-                    retry = (retry * 2).min(MAX_RETRY);
+                    if output_config.reconnects() {
+                        retry_due = now + retry;
+                        retry = (retry * 2).min(MAX_RETRY);
+                    } else {
+                        open_requested = false;
+                        test_tone = None;
+                        speed = ShuttleRate::PAUSED;
+                    }
                 }
             }
         }
         if outlet.is_none() {
             continue;
+        }
+        if let Some(tone) = test_tone.as_mut()
+            && let Some(output) = outlet.as_mut()
+        {
+            fill_test_tone(&mut output.writer, output.rate, tone, &mut left, &mut right);
         }
         match commands.try_recv() {
             Ok(next) => {
@@ -1730,104 +1865,6 @@ fn run(
     );
     shared.publish_paused(position, command_id);
     Ok(())
-}
-
-fn open_output(
-    host: &cpal::Host,
-    position: TimeUs,
-    session_id: u64,
-    command_id: u64,
-) -> Result<(Outlet, DeviceInfo), PlaybackError> {
-    let device = host
-        .default_output_device()
-        .ok_or(PlaybackError::MissingOutput)?;
-    let id = device.id().ok();
-    let preferred = device.default_output_config()?;
-    let format = preferred.sample_format();
-    let config = preferred.config();
-    if config.channels == 0 {
-        return Err(PlaybackError::Config("output has no channels"));
-    }
-    let sample_rate = preferred.sample_rate();
-    let ring_frames = (sample_rate as usize / 10).clamp(RING_FRAMES, MAX_RING_FRAMES);
-    let (mut writer, reader) = device_audio_ring(ring_frames)?;
-    if !writer.try_set_anchor_tagged(position, ShuttleRate::PAUSED, session_id, command_id) {
-        return Err(PlaybackError::Config(
-            "cannot seed the initial output anchor",
-        ));
-    }
-    let failed = Arc::new(AtomicBool::new(false));
-    let stream = match format {
-        SampleFormat::I8 => build::<i8>(&device, config, reader, &failed),
-        SampleFormat::I16 => build::<i16>(&device, config, reader, &failed),
-        SampleFormat::I24 => build::<cpal::I24>(&device, config, reader, &failed),
-        SampleFormat::I32 => build::<i32>(&device, config, reader, &failed),
-        SampleFormat::I64 => build::<i64>(&device, config, reader, &failed),
-        SampleFormat::U8 => build::<u8>(&device, config, reader, &failed),
-        SampleFormat::U16 => build::<u16>(&device, config, reader, &failed),
-        SampleFormat::U24 => build::<cpal::U24>(&device, config, reader, &failed),
-        SampleFormat::U32 => build::<u32>(&device, config, reader, &failed),
-        SampleFormat::U64 => build::<u64>(&device, config, reader, &failed),
-        SampleFormat::F32 => build::<f32>(&device, config, reader, &failed),
-        SampleFormat::F64 => build::<f64>(&device, config, reader, &failed),
-        _ => return Err(PlaybackError::SampleFormat(format)),
-    }?;
-    stream.play()?;
-    let channels = preferred.channels();
-    let name = device
-        .description()
-        .map_or_else(|_| "Default output".to_owned(), |d| d.name().to_owned());
-    Ok((
-        Outlet {
-            stream,
-            writer,
-            failed,
-            id,
-            rate: sample_rate,
-        },
-        DeviceInfo {
-            host: host.id(),
-            buffer: preferred.config().buffer_size,
-            ring_frames,
-            name,
-            sample_rate,
-            channels,
-        },
-    ))
-}
-
-fn build<T: SizedSample + FromSample<f32> + Copy>(
-    device: &cpal::Device,
-    config: cpal::StreamConfig,
-    mut reader: AudioDeviceReader,
-    failed: &Arc<AtomicBool>,
-) -> Result<cpal::Stream, PlaybackError> {
-    let rate = config.sample_rate;
-    let channels = usize::from(config.channels);
-    let flag = Arc::clone(failed);
-    Ok(device.build_output_stream(
-        config,
-        move |output: &mut [T], info| {
-            let timestamp = info.timestamp();
-            let elapsed = timestamp
-                .playback
-                .saturating_duration_since(timestamp.callback);
-            let latency_frames = elapsed.as_nanos() * u128::from(rate) / 1_000_000_000;
-            reader.render(
-                output,
-                channels,
-                DeviceTiming {
-                    device_rate: rate,
-                    callback_monotonic_ns: monotonic_ns(),
-                    output_latency_samples: u64::try_from(latency_frames).unwrap_or(u64::MAX),
-                },
-                &CLOCK,
-                T::from_sample,
-            );
-        },
-        move |_| flag.store(true, Ordering::Release),
-        Some(Duration::from_secs(2)),
-    )?)
 }
 
 fn monotonic_ns() -> u64 {

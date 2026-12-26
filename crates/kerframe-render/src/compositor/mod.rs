@@ -403,6 +403,13 @@ impl Compositor {
         lock_layer_cache(&self.layer_cache).clear();
     }
 
+    /// Releases cached compositor resources (layer textures, output pools and staging) so the
+    /// next frame rebuilds its transient state; pipeline objects stay reusable.
+    pub fn reset_pipeline_cache(&self) {
+        self.clear_layer_cache();
+        self.clear_output_buffer_pool();
+    }
+
     /// Number of converted layer textures currently retained in the VRAM cache.
     pub fn cached_layer_texture_count(&self) -> usize {
         lock_layer_cache(&self.layer_cache).entry_count()

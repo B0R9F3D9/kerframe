@@ -139,6 +139,8 @@ impl App {
             snapshot,
             tokens,
             settings,
+            settings_modal: None,
+            mcp_session_token: crate::settings_modal::fresh_mcp_token(),
             theme_registry,
             theme_generation: 0,
             timeline_cache: canvas::Cache::new(),
@@ -350,6 +352,8 @@ impl App {
             snapshot,
             tokens,
             settings,
+            settings_modal: None,
+            mcp_session_token: crate::settings_modal::fresh_mcp_token(),
             theme_registry,
             theme_generation: 0,
             timeline_cache: canvas::Cache::new(),
@@ -446,6 +450,10 @@ impl App {
             status_notice: None,
         };
         app.configure_browser_busy_probe();
+        let audio_config = kerframe_audio::AudioOutputConfig::from_hardware(&app.settings.hardware);
+        if audio_config != kerframe_audio::AudioOutputConfig::default() {
+            app.transport.reconfigure_audio(audio_config);
+        }
         Ok(app)
     }
 

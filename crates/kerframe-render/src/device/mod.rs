@@ -3,6 +3,8 @@
 mod diagnostics;
 pub use diagnostics::GpuDiagnosticDetails;
 mod background;
+#[cfg(test)]
+mod cache_reset_tests;
 pub mod gpu_context;
 mod init;
 pub mod present;

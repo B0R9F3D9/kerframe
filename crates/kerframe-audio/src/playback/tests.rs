@@ -4,8 +4,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::{
-    CommandQueue, CommandQueueState, CommandReceiver, CommandSender, DevicePlayback,
-    PlaybackCommand, PlaybackEvent, coalesce_commands,
+    AudioOutputConfig, CommandQueue, CommandQueueState, CommandReceiver, CommandSender,
+    DevicePlayback, PlaybackCommand, PlaybackEvent, coalesce_commands,
 };
 
 static PLAYBACK_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -190,7 +190,7 @@ fn stopped_worker_rejects_new_commands() {
 fn coalescing_preserves_latest_locate_and_pause_intent() {
     assert_eq!(
         coalesce_commands(
-            PlaybackCommand::Locate {
+            &PlaybackCommand::Locate {
                 timeline_us: 100,
                 rate: ShuttleRate::NORMAL,
             },
@@ -206,7 +206,7 @@ fn coalescing_preserves_latest_locate_and_pause_intent() {
     );
     assert_eq!(
         coalesce_commands(
-            PlaybackCommand::Locate {
+            &PlaybackCommand::Locate {
                 timeline_us: 100,
                 rate: ShuttleRate::NORMAL,
             },
@@ -219,7 +219,7 @@ fn coalescing_preserves_latest_locate_and_pause_intent() {
     );
     assert_eq!(
         coalesce_commands(
-            PlaybackCommand::Pause,
+            &PlaybackCommand::Pause,
             PlaybackCommand::Locate {
                 timeline_us: 300,
                 rate: ShuttleRate::NORMAL,
@@ -231,7 +231,7 @@ fn coalescing_preserves_latest_locate_and_pause_intent() {
         }
     );
     assert_eq!(
-        coalesce_commands(PlaybackCommand::Pause, PlaybackCommand::Pause),
+        coalesce_commands(&PlaybackCommand::Pause, PlaybackCommand::Pause),
         PlaybackCommand::Pause
     );
 }
@@ -536,5 +536,68 @@ fn stream_reports_drain_partial_callbacks_across_reopens() -> Result<(), Box<dyn
         diagnostics.report(&writer, "interval");
         assert_eq!(diagnostics.underruns, index as u64 + 1);
     }
+    Ok(())
+}
+
+#[test]
+fn audio_reconfigure_test_tone_commands_are_not_coalesced_and_apply_reconnect_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kerframe_core::HardwareSettings;
+
+    let config = AudioOutputConfig::from_hardware(&HardwareSettings {
+        audio_host: Some("ALSA".to_owned()),
+        audio_device: Some("Built-in Output".to_owned()),
+        audio_sample_rate: Some(48_000),
+        audio_buffer_frames: Some(256),
+        audio_reconnect: false,
+        ..HardwareSettings::default()
+    });
+    assert_eq!(config.host.as_deref(), Some("ALSA"));
+    assert_eq!(config.device.as_deref(), Some("Built-in Output"));
+    assert_eq!(config.sample_rate, Some(48_000));
+    assert_eq!(config.buffer_frames, Some(256));
+    assert!(!config.reconnects());
+
+    let (sender, receiver) = command_queue();
+    let commands = [
+        PlaybackCommand::ReconfigureAudio(config),
+        PlaybackCommand::PlayTestTone {
+            frequency_hz: 440.0,
+            level_dbfs: -18.0,
+        },
+        PlaybackCommand::StopTestTone,
+    ];
+    for (index, command) in commands.iter().cloned().enumerate() {
+        assert!(sender.try_send(command, index as u64 + 1).is_ok());
+    }
+    drop(sender);
+    let received: Vec<PlaybackCommand> = std::iter::from_fn(|| receiver.try_recv().ok())
+        .map(|queued| queued.command)
+        .collect();
+    assert_eq!(received, commands);
+
+    let _test_guard = playback_test_guard();
+    let playback = DevicePlayback::spawn(|| Ok(SilentSource))?;
+    playback.try_command_with_id(
+        PlaybackCommand::PlayTestTone {
+            frequency_hz: 440.0,
+            level_dbfs: -18.0,
+        },
+        20,
+    )?;
+    playback.try_command_with_id(PlaybackCommand::StopTestTone, 21)?;
+    playback.try_command_with_id(
+        PlaybackCommand::ReconfigureAudio(AudioOutputConfig {
+            reconnect: false,
+            ..AudioOutputConfig::default()
+        }),
+        22,
+    )?;
+    playback
+        .wait_for_clock_snapshot(Duration::from_secs(2), |snapshot| {
+            snapshot.command_id == 22 && snapshot.state.speed == ShuttleRate::PAUSED
+        })
+        .ok_or("reconfigure command was not applied by the existing worker")?;
+    assert!(!playback.is_worker_exited());
     Ok(())
 }

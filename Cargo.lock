@@ -2215,6 +2215,7 @@ dependencies = [
  "crossbeam-channel",
  "directories",
  "kerframe-core",
+ "libc",
  "lz4_flex",
  "rsmpeg",
  "rtrb",

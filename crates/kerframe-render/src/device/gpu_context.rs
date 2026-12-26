@@ -540,6 +540,32 @@ impl GpuContext {
         )
     }
 
+    /// Rebuilds the shared compositor caches (shader/pipeline objects, layer textures and
+    /// output staging) without touching the project or the underlying device. The previous
+    /// compositor remains installed if the rebuild fails.
+    pub fn reset_pipeline_cache(&self) -> Result<(), RenderError> {
+        let fresh = Compositor::new(&self.device)?;
+        let mut compositor = self
+            .compositor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        compositor.reset_pipeline_cache();
+        *compositor = fresh;
+        Ok(())
+    }
+
+    /// Releases idle L1 layer textures and output staging resources, returning the measured
+    /// converted-layer bytes evicted.
+    pub fn purge_l1_cache(&self) -> u64 {
+        let compositor = self
+            .compositor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let bytes = compositor.cached_layer_texture_bytes() as u64;
+        compositor.reset_pipeline_cache();
+        bytes
+    }
+
     /// Marks a foreground UI frame as completed, granting one background GPU submission
     /// while foreground work is active.
     pub fn foreground_frame_completed(&self) {

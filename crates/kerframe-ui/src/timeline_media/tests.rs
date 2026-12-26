@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use kerframe_core::{
     Asset, AssetId, AssetStatus, CanvasSettings, Clip, ClipId, Project, TimeRemap, Track, TrackId,
-    TrackKind,
+    TrackKind, WaveformStyle,
 };
 use kerframe_media::{
     AssetFingerprint, PeakBlock, PeaksHeader, PeaksLevel, ThumbnailBatchResult, ThumbnailEntry,
@@ -610,6 +610,22 @@ fn ten_zoomed_audio_tracks_emit_one_bounded_instanced_peak_frame()
     recolored.nle.waveform_fill.a ^= 1;
     let changed = service.build_gpu_frame(&snapshot, &recolored, &viewport, 1200.0, 600.0);
     assert!(!Arc::ptr_eq(&frame, &changed));
+    service.set_waveform_style(WaveformStyle::Rectified);
+    let rectified = service.build_gpu_frame(&snapshot, &recolored, &viewport, 1200.0, 600.0);
+    assert!(
+        !Arc::ptr_eq(&changed, &rectified),
+        "waveform style change invalidates the cached GPU frame"
+    );
+    assert_eq!(
+        rectified
+            .peaks
+            .as_ref()
+            .map(crate::gpu_primitives::PeaksPrimitive::style),
+        Some(WaveformStyle::Rectified)
+    );
+    let rectified_cached = service.build_gpu_frame(&snapshot, &recolored, &viewport, 1200.0, 600.0);
+    assert!(Arc::ptr_eq(&rectified, &rectified_cached));
+    service.set_waveform_style(WaveformStyle::Bipolar);
     // Zoomed in to 1s over 1200px: only 100 source bars per track are encoded (1000 total).
     let zoomed = TimelineViewport::new(0, 1_000_000, 1200.0)?;
     let frame = service.build_gpu_frame(&snapshot, &tokens, &zoomed, 1200.0, 600.0);

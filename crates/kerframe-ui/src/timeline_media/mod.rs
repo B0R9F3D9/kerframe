@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use iced::Rectangle;
 use kerframe_core::{
-    Asset, AssetId, AssetStatus, Clip, Project, ProjectSnapshot, TimeUs, TrackKind,
+    Asset, AssetId, AssetStatus, Clip, Project, ProjectSnapshot, TimeUs, TrackKind, WaveformStyle,
 };
 use kerframe_media::{
     AssetFingerprint, MediaError, PeaksLevel, PeaksLevelRequest, ThumbnailBatchRequest,
@@ -22,7 +22,7 @@ use kerframe_media::{
 
 use crate::gpu_primitives::{
     ATLAS_TILE_BYTES, FilmstripAtlas, FilmstripPrimitive, FilmstripTileUpdate, PeaksPrimitive,
-    ThumbnailAtlas, TileKey, encode_filmstrip_slots, encode_peak_bars_i16,
+    ThumbnailAtlas, TileKey, encode_filmstrip_slots, encode_peak_bars_i16_with_style,
 };
 use crate::theme::ThemeTokens;
 use crate::timeline_geometry::{TimelineGeometry, TimelineViewport, visible_clips};
@@ -162,6 +162,7 @@ struct GpuFrameKey {
     ui_scale_bits: u32,
     border_width_bits: u32,
     waveform_rgba: [u8; 4],
+    waveform_style: WaveformStyle,
     media_generation: u64,
 }
 
@@ -186,6 +187,7 @@ struct TimelineMediaState {
     tile_upload_ack: Arc<AtomicU64>,
     tile_updates_by_slot: BTreeMap<usize, FilmstripTileUpdate>,
     gpu_frame: Option<(GpuFrameKey, Arc<TimelineGpuFrame>)>,
+    waveform_style: WaveformStyle,
 }
 
 impl TimelineMediaState {
@@ -214,6 +216,7 @@ impl TimelineMediaState {
             tile_upload_ack,
             tile_updates_by_slot: BTreeMap::new(),
             gpu_frame: None,
+            waveform_style: WaveformStyle::default(),
         }
     }
 
@@ -308,6 +311,14 @@ impl TimelineMediaState {
             self.cancel_unwanted_thumbnails();
         }
         self.bump_media();
+        self.gpu_frame = None;
+    }
+
+    fn apply_waveform_style(&mut self, style: WaveformStyle) {
+        if self.waveform_style == style {
+            return;
+        }
+        self.waveform_style = style;
         self.gpu_frame = None;
     }
 
@@ -498,6 +509,15 @@ impl TimelineMediaService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         state.reset_show_thumbnails(show);
+    }
+
+    /// Switches timeline waveform rendering between centered and bottom-anchored bars.
+    pub fn set_waveform_style(&self, style: WaveformStyle) {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply_waveform_style(style);
     }
 
     #[must_use]
@@ -1573,6 +1593,7 @@ impl TimelineMediaState {
                 tokens.nle.waveform_fill.b,
                 tokens.nle.waveform_fill.a,
             ],
+            waveform_style: self.waveform_style,
             media_generation: self.media_generation,
         };
         if let Some((cached_key, frame)) = &self.gpu_frame
@@ -1649,7 +1670,7 @@ impl TimelineMediaState {
                     } else {
                         waveform_color.scale_alpha(0.4)
                     };
-                    let clip_bars = encode_peak_bars_i16(
+                    let clip_bars = encode_peak_bars_i16_with_style(
                         &level.blocks,
                         block_span_us,
                         item.clip,
@@ -1659,6 +1680,7 @@ impl TimelineMediaState {
                         canvas_height,
                         item.content_rect,
                         color,
+                        self.waveform_style,
                     );
                     let remaining = MAX_TOTAL_PEAK_BARS.saturating_sub(bars.len());
                     bars.extend(clip_bars.into_iter().take(remaining));
@@ -1732,7 +1754,7 @@ impl TimelineMediaState {
             let peaks = if bars.is_empty() {
                 None
             } else {
-                Some(PeaksPrimitive::new(bars))
+                Some(PeaksPrimitive::new_with_style(bars, self.waveform_style))
             };
             let filmstrip = if filmstrip_instances.is_empty() {
                 None

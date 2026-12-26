@@ -23,6 +23,7 @@ use crate::player::MetersProgram;
 use crate::player::PlayerFrameState;
 use crate::player::PlayerProgram;
 use crate::player::overlay::{PlayerOverlayProgram, SafeZoneMode};
+use crate::settings_modal::SettingsMessage;
 use crate::style;
 use crate::style::button_ghost;
 use crate::style::panel_container;
@@ -974,8 +975,14 @@ impl App {
                 );
             }
         }
-        right =
-            right.push(self.control_button("Export", true, true, Message::Action(Action::Export)));
+        right = right
+            .push(self.control_button("Export", true, true, Message::Action(Action::Export)))
+            .push(self.control_button(
+                "Settings",
+                false,
+                true,
+                Message::Settings(SettingsMessage::Open),
+            ));
         container(
             row![
                 container(left).width(Fill).clip(true),

@@ -73,10 +73,8 @@ impl<T: Clone + Send + 'static> LatestFileWriter<T> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let seq = state
-                .written_seq
-                .max(state.latest.as_ref().map_or(0, |(seq, _)| *seq))
-                + 1;
+            let seq = state.next_seq.wrapping_add(1).max(1);
+            state.next_seq = seq;
             state.latest = Some((seq, value));
             let spawn = if state.running {
                 false
@@ -277,6 +275,41 @@ mod tests {
         assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(writer.written_seq(), 50);
         assert!(writer.last_error().is_none());
+    }
+
+    #[test]
+    fn submission_while_first_write_is_in_flight_is_not_dropped() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("value.txt");
+        let (started_tx, started_rx) = mpsc::channel();
+        let started_tx = Mutex::new(started_tx);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let writer = LatestFileWriter::new(path.clone(), move |value: &u32, path| {
+            if *value == 1 {
+                let _ = started_tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv_timeout(Duration::from_secs(2));
+            }
+            std::fs::write(path, value.to_string()).map_err(|e| e.to_string())
+        });
+        writer.submit(1);
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The writer already took value 1 and has not advanced written_seq yet; a new
+        // submission must still receive a strictly newer sequence and be persisted.
+        let second_seq = writer.submit(2);
+        assert!(second_seq > 1);
+        release_tx.send(()).unwrap();
+        assert!(writer.wait_idle(Duration::from_secs(2)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "2");
+        assert_eq!(writer.written_seq(), second_seq);
     }
 
     #[test]

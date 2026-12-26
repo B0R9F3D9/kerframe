@@ -926,6 +926,33 @@ impl MediaScheduler {
         }
     }
 
+    /// Clears cached decoded frames and returns `(freed_bytes, evicted_entries)`.
+    #[must_use]
+    pub fn clear_frame_cache(&self) -> (u64, u64) {
+        let mut cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let stats = cache.stats();
+        cache.clear();
+        (stats.bytes as u64, stats.frames as u64)
+    }
+
+    /// Test hook: seeds the scheduler frame cache with a decoded frame.
+    #[cfg(test)]
+    pub(crate) fn insert_cached_frame_for_test(
+        &self,
+        key: crate::video::cache::FrameCacheKey,
+        frame: crate::contract::VideoFrame,
+    ) {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, frame);
+    }
+
     /// Latest-wins scrub helper for a borrowed [`FrameRequest`].
     pub fn decode_scrub(&self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
         self.decode_frame(

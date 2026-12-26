@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use kerframe_audio::{
-    DevicePlayback, LiveAudioOverride, PlaybackCommand, PlaybackEvent, PlaybackEventEnvelope,
-    PlaybackMeters, PlaybackSync, ShuttleRate,
+    AudioOutputConfig, DevicePlayback, LiveAudioOverride, PlaybackCommand, PlaybackEvent,
+    PlaybackEventEnvelope, PlaybackMeters, PlaybackSync, ShuttleRate,
 };
 use kerframe_core::{
     ClipId, ProjectAudioUpdateKind, ProjectSnapshot, TimeUs, TrackId, classify_project_audio_update,
@@ -393,12 +393,12 @@ impl Transport {
         }
     }
 
-    fn record_command(&self, command: PlaybackCommand) {
+    fn record_command(&self, command: &PlaybackCommand) {
         #[cfg(test)]
         self.command_log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(command);
+            .push(command.clone());
         #[cfg(not(test))]
         let _ = (self, command);
     }
@@ -475,7 +475,7 @@ impl Transport {
         self.preroll_anchor_us.store(start, Ordering::Release);
         self.preroll_token.store(token, Ordering::Release);
         self.silent.store(None);
-        self.record_command(PlaybackCommand::Arm {
+        self.record_command(&PlaybackCommand::Arm {
             timeline_us: start,
             rate,
             token,
@@ -504,7 +504,7 @@ impl Transport {
         }
         let start = self.preroll_anchor_us.load(Ordering::Acquire).max(0);
         self.preroll_token.store(0, Ordering::Release);
-        self.record_command(PlaybackCommand::StartArmed { token });
+        self.record_command(&PlaybackCommand::StartArmed { token });
         let sync = self.sync.load_full();
         let unavailable = self.device_unavailable.load(Ordering::Acquire);
         let mut sent = false;
@@ -853,7 +853,7 @@ impl Transport {
             timeline_us: position,
             rate,
         };
-        self.record_command(command);
+        self.record_command(&command);
         if let Some(sync) = sync.as_ref() {
             let sent = self.send_command_locked(sync, command, id);
             if !sent && !self.silent_running() {
@@ -866,7 +866,7 @@ impl Transport {
 
     fn seek_locked(&self, position: TimeUs) {
         self.preroll_token.store(0, Ordering::Release);
-        self.record_command(PlaybackCommand::Locate {
+        self.record_command(&PlaybackCommand::Locate {
             timeline_us: position,
             rate: ShuttleRate::PAUSED,
         });
@@ -904,6 +904,54 @@ impl Transport {
         self.anchor_us.store(position, Ordering::Release);
         self.silent.store(None);
         self.silent_end_pending.store(false, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    /// Pauses at the current audible position and asks the existing worker to reopen its
+    /// output stream with `config`; no second worker or `DevicePlayback` is created.
+    pub fn reconfigure_audio(&self, config: AudioOutputConfig) {
+        let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_playing() {
+            self.pause_locked();
+        }
+        self.record_command(&PlaybackCommand::ReconfigureAudio(config.clone()));
+        let id = self.alloc_command_id();
+        self.expected_command_id.store(id, Ordering::Release);
+        if let Some(sync) = self.sync.load_full() {
+            let _ = self.send_command_locked(&sync, PlaybackCommand::ReconfigureAudio(config), id);
+        }
+        self.notify.notify_one();
+    }
+
+    /// Pauses timeline playback and renders a deterministic calibration tone through the
+    /// existing output stream.
+    pub fn play_test_tone(&self, frequency_hz: f32, level_dbfs: f32) {
+        let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_playing() {
+            self.pause_locked();
+        }
+        let command = PlaybackCommand::PlayTestTone {
+            frequency_hz,
+            level_dbfs,
+        };
+        self.record_command(&command);
+        let id = self.alloc_command_id();
+        self.expected_command_id.store(id, Ordering::Release);
+        if let Some(sync) = self.sync.load_full() {
+            let _ = self.send_command_locked(&sync, command, id);
+        }
+        self.notify.notify_one();
+    }
+
+    /// Disables the calibration tone while leaving transport playback paused.
+    pub fn stop_test_tone(&self) {
+        let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        self.record_command(&PlaybackCommand::StopTestTone);
+        let id = self.alloc_command_id();
+        self.expected_command_id.store(id, Ordering::Release);
+        if let Some(sync) = self.sync.load_full() {
+            let _ = self.send_command_locked(&sync, PlaybackCommand::StopTestTone, id);
+        }
         self.notify.notify_one();
     }
 
@@ -946,7 +994,7 @@ impl Transport {
             timeline_us: start,
             rate,
         };
-        self.record_command(command);
+        self.record_command(&command);
         if sync.is_none() || unavailable {
             self.start_silent_locked(start, transport_now_ns(), rate);
         }
@@ -994,7 +1042,7 @@ impl Transport {
             timeline_us: position,
             rate,
         };
-        self.record_command(command);
+        self.record_command(&command);
         if let Some(sync) = sync.as_ref() {
             let sent = self.send_command_locked(sync, command, id);
             if !sent && !self.silent_running() {
@@ -1013,7 +1061,7 @@ impl Transport {
         self.loop_wrap_command.store(0, Ordering::Release);
         let position = self.clamp_playhead(self.current_position());
         self.preroll_token.store(0, Ordering::Release);
-        self.record_command(PlaybackCommand::Pause);
+        self.record_command(&PlaybackCommand::Pause);
         let id = self.alloc_command_id();
         self.set_stored_rate(ShuttleRate::PAUSED);
         self.anchor_us.store(position, Ordering::Release);

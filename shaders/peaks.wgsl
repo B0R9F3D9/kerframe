@@ -1,4 +1,5 @@
 override SRGB_TARGET: bool = false;
+override RECTIFIED: bool = false;
 
 const CORNERS = array<vec2<f32>, 6>(
     vec2<f32>(0.0, 0.0),
@@ -22,7 +23,9 @@ fn vs_main(
 ) -> VsOutput {
     let corner = CORNERS[vertex_index];
     let x = rect.x + (rect.z - rect.x) * corner.x;
-    let y = rect.y + (rect.w - rect.y) * corner.y;
+    let top = select(rect.y, max(rect.y, rect.w), RECTIFIED);
+    let bottom = select(rect.w, min(rect.y, rect.w), RECTIFIED);
+    let y = top + (bottom - top) * corner.y;
     var out: VsOutput;
     out.position = vec4<f32>(x, y, 0.0, 1.0);
     out.color = color;

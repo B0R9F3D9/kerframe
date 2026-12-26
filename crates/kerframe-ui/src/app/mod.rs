@@ -8,6 +8,8 @@ mod model;
 mod panels;
 mod project_io;
 mod runtime;
+mod settings;
+mod settings_support;
 mod still_frame;
 mod top_menu;
 mod widgets;
@@ -63,6 +65,7 @@ use crate::persist::LatestFileWriter;
 use crate::player::overlay::{GizmoEdit, SafeZoneMode, ViewportDisplayOptions, fit_control_target};
 use crate::preview_control::{ActiveInteractiveEdit, PreviewController};
 use crate::settings::Settings;
+use crate::settings_modal::{SettingsMessage, SettingsModalState};
 use crate::style;
 use crate::theme::{
     DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc,
@@ -302,6 +305,7 @@ pub enum Message {
     },
     TimelineMediaReady,
     SetTheme(String),
+    Settings(SettingsMessage),
     SystemFontsScan,
     SystemFontsLoaded,
     NewProject,
@@ -534,6 +538,8 @@ pub struct App {
     snapshot: Arc<ProjectSnapshot>,
     tokens: ThemeTokens,
     settings: Settings,
+    settings_modal: Option<SettingsModalState>,
+    mcp_session_token: String,
     theme_registry: ThemeRegistry,
     theme_generation: u64,
     timeline_cache: canvas::Cache,
@@ -1526,6 +1532,11 @@ impl App {
                         .unwrap_or_else(|| transport_end_us(self.snapshot.project())),
                 );
                 self.transport.attach_playback(playback);
+                let config =
+                    kerframe_audio::AudioOutputConfig::from_hardware(&self.settings.hardware);
+                if config != kerframe_audio::AudioOutputConfig::default() {
+                    self.transport.reconfigure_audio(config);
+                }
             }
             Some(Err(error)) => {
                 self.transport
@@ -1543,6 +1554,7 @@ impl App {
         self.rename_active()
             || self.marker_rename.is_some()
             || self.project_settings.is_some()
+            || self.settings_modal.is_some()
             || self.export.is_some()
             || self.unsaved_prompt.is_some()
             || self.show_welcome
