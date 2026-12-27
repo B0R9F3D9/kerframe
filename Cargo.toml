@@ -52,7 +52,7 @@ bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "1.0"
 
 # UI (iced_wgpu 0.14 pairs with wgpu 27.0)
-iced = { version = "0.14", features = ["canvas", "tokio", "advanced", "image-without-codecs"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "thread-pool", "x11", "wayland", "canvas", "tokio", "advanced", "image-without-codecs"] }
 iced_runtime = "0.14"
 iced_wgpu = "0.14"
 notify = "8.2"
@@ -61,7 +61,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-graphics"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
-rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = "0.17.2"
 
 # CLI / async / diagnostics
 anyhow = "1.0"

@@ -876,7 +876,7 @@ fn unix_millis_stamp() -> String {
         reason = "queries the platform sysctl utility for total RAM in diagnostics"
     )
 )]
-fn query_total_ram_bytes() -> Option<u64> {
+pub(crate) fn query_total_ram_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         let output = std::process::Command::new("sysctl")

@@ -56,7 +56,11 @@ pub(super) fn apply_text_field(
             candidate.appearance.base_font_size = parse_decimal(value)?;
         }
         SettingsField::UiScale => {
-            candidate.appearance.ui_scale = parse_decimal(value)?;
+            let percent = parse_decimal(value)?;
+            if !(50.0..=400.0).contains(&percent) {
+                return Err("Enter a percentage within 50–400%.".into());
+            }
+            candidate.appearance.ui_scale = percent / 100.;
         }
         SettingsField::ScrubDebounce => {
             candidate.hardware.scrub_debounce_ms = parse_whole(value)?;
@@ -129,10 +133,13 @@ pub(super) fn apply_text_field(
             candidate.hardware.audio_buffer_frames = optional_whole(value)?;
         }
         SettingsField::AudioMicroFade => {
-            candidate.hardware.audio_default_micro_fade_us = value
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| "Enter a whole number of microseconds.".to_owned())?;
+            candidate.hardware.audio_default_micro_fade_us = {
+                let ms = parse_decimal(value)?;
+                if ms != 0. && !(5.0..=20.).contains(&ms) {
+                    return Err("Use 0 or 5–20 ms.".into());
+                }
+                (ms * 1000.).round() as i64
+            };
         }
         SettingsField::ExportOutputDir => {
             candidate.export_defaults.output_dir = path_from_text(value);
@@ -355,5 +362,52 @@ pub(super) fn pick_directory_task(field: SettingsField, title: &'static str) -> 
                 .map(|handle| handle.path().to_path_buf())
         },
         move |path| Message::Settings(SettingsMessage::PathPicked { field, path }),
+    )
+}
+
+pub(super) fn font_names_task() -> Task<Message> {
+    Task::perform(
+        async {
+            tokio::task::spawn_blocking(|| {
+                let mut families = std::collections::BTreeMap::new();
+                if let Ok(mut system) = iced_wgpu::graphics::text::font_system().write() {
+                    for face in system.raw().db().faces() {
+                        if let Some((name, _)) = face.families.first() {
+                            families.insert(name.clone(), face.monospaced);
+                        }
+                    }
+                }
+                families.into_iter().collect()
+            })
+            .await
+            .unwrap_or_default()
+        },
+        |v| Message::Settings(SettingsMessage::FontNames(v)),
+    )
+}
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Open the settings file with the platform file handler"
+)]
+pub(super) fn open_settings_file(settings: AppSettings) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let path = crate::settings::settings_path().ok_or("Settings folder unavailable")?;
+                if !path.try_exists().map_err(|e| e.to_string())? {
+                    settings.save_to(&path).map_err(|e| e.to_string())?;
+                }
+                #[cfg(target_os = "windows")]
+                let mut cmd = std::process::Command::new("notepad.exe");
+                #[cfg(target_os = "macos")]
+                let mut cmd = std::process::Command::new("open");
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                let mut cmd = std::process::Command::new("xdg-open");
+                cmd.arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |r| Message::Settings(SettingsMessage::FileOpened(r)),
     )
 }

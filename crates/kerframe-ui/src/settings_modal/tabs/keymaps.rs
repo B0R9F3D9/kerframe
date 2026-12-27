@@ -1,18 +1,10 @@
-//! Keymaps tab: layout preset, action search, override editing and conflict highlighting.
-
-use iced::Element;
-use iced::widget::{Column, button, row, text};
-use iced::{Alignment, Length};
-
-use crate::fonts;
-use crate::settings_modal::layout;
-use crate::settings_modal::{SettingsField, SettingsMessage, SettingsModalState};
-use crate::style;
-use crate::theme::ThemeTokens;
-use kerframe_core::{AppSettings, KeymapLayout};
-
+use super::{
+    Alignment, AppSettings, F, Fill, M, Page, action, container, divider, fonts, input, reset, row,
+    segments, style, text,
+};
+use kerframe_core::KeymapLayout;
 /// `(action id, label, PremiereResolve default, Vegas default)`.
-const KEYMAP_ACTIONS: &[(&str, &str, &str, &str)] = &[
+pub(crate) const KEYMAP_ACTIONS: &[(&str, &str, &str, &str)] = &[
     ("razor", "Razor / Split", "C", "S"),
     ("move", "Move / Select Tool", "V", "V"),
     ("add_marker", "Add Marker", "M", "M"),
@@ -100,194 +92,145 @@ fn action_rows(settings: &AppSettings) -> Vec<String> {
     actions
 }
 
-pub(super) fn view<'a>(
-    state: &'a SettingsModalState,
-    tokens: &'a ThemeTokens,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    let settings = &state.draft;
-    let layout_choices = row![
-        layout::option_button(
-            tokens,
-            "Premiere / Resolve",
-            settings.keymap_layout == KeymapLayout::PremiereResolve,
-            SettingsMessage::SetKeymapLayout(KeymapLayout::PremiereResolve),
+pub(super) fn view(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
+    let s = t.ui_scale;
+    let x = &a.draft;
+    p.group("Keyboard Shortcuts");
+    p.row(
+        "Base preset",
+        "Choose a familiar editing layout.",
+        "premiere resolve vegas",
+        reset(
+            x.keymap_layout,
+            p.defaults.keymap_layout,
+            M::SetKeymapLayout,
         ),
-        layout::option_button(
-            tokens,
-            "Vegas",
-            settings.keymap_layout == KeymapLayout::Vegas,
-            SettingsMessage::SetKeymapLayout(KeymapLayout::Vegas),
-        ),
-    ]
-    .spacing(4.0 * s);
-    let preset_card = layout::card(
-        tokens,
-        "Layout Preset",
-        "Switches default chords for every action without discarding custom overrides.",
-        layout::row(
-            tokens,
-            "Keymap layout",
-            "PremiereResolve uses C for Razor; Vegas uses S.",
-            layout_choices.into(),
+        segments(
+            t,
+            [
+                ("Premiere / Resolve", KeymapLayout::PremiereResolve),
+                ("Vegas Pro", KeymapLayout::Vegas),
+            ],
+            x.keymap_layout,
+            M::SetKeymapLayout,
         ),
     );
-
-    let search = state
-        .text(SettingsField::KeymapSearch)
-        .trim()
-        .to_ascii_lowercase();
-    let actions = action_rows(settings);
-    let mut list = Column::new().spacing(4.0 * s).width(Length::Fill);
-    let mut shown = 0usize;
-    for action in actions {
-        let label = action_label(&action);
-        let chord = effective_chord(settings, &action).unwrap_or_default();
-        if !search.is_empty()
-            && !action.to_ascii_lowercase().contains(&search)
-            && !label.to_ascii_lowercase().contains(&search)
-            && !chord.to_ascii_lowercase().contains(&search)
-        {
-            continue;
-        }
-        shown += 1;
-        let conflict = conflict_for(settings, &action, &chord);
-        let chord_color = if conflict.is_some() {
-            tokens.ui.danger
+    p.modified |= !x.keymap_overrides.is_empty();
+    if p.query.is_empty() {
+        let recording = a.keymap_search_recording;
+        let field: super::View<'_> = if recording {
+            iced::widget::text_input("Press shortcut…", "")
+                .size(12. * s)
+                .width(300. * s)
+                .padding([6. * s, 8. * s])
+                .style(move |_, _| style::input_numeric(t, true))
+                .into()
         } else {
-            tokens.ui.text_primary
+            input(a, t, F::KeymapSearch, "Search actions or shortcuts…", 300.)
         };
-        let mut details = Column::new()
-            .spacing(1.0 * s)
-            .width(Length::Fill)
-            .push(
-                text(label)
-                    .size(style::FONT_CONTROL * s)
-                    .font(fonts::GEIST)
-                    .color(tokens.ui.text_primary.to_iced()),
-            )
-            .push(
-                text(format!("{}  ·  {}", action, chord))
-                    .size(style::FONT_HUD * s)
-                    .font(fonts::GEIST_MONO)
-                    .color(chord_color.to_iced()),
-            );
-        if let Some(other) = conflict {
-            details = details.push(
-                text(format!("Conflict with {other} ({})", action_label(&other)))
-                    .size(style::FONT_HUD * s)
-                    .font(fonts::GEIST)
-                    .color(tokens.ui.danger.to_iced()),
-            );
-        } else if settings.keymap_overrides.contains_key(&action) {
-            details = details.push(
-                text("Custom override")
-                    .size(style::FONT_HUD * s)
-                    .font(fonts::GEIST)
-                    .color(tokens.ui.accent.to_iced()),
-            );
-        }
-        let edit_button = button(text("Edit").size(style::FONT_HUD * s).font(fonts::GEIST))
-            .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-            .padding([0.0, 6.0 * s])
-            .on_press(SettingsMessage::EditKeymapAction(action.clone()))
-            .style(move |_, status| style::button_secondary(tokens, status));
-        let mut row_widget = row![details, edit_button]
-            .spacing(8.0 * s)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
-        if settings.keymap_overrides.contains_key(&action) {
-            row_widget = row_widget.push(
-                button(text("Reset").size(style::FONT_HUD * s).font(fonts::GEIST))
-                    .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-                    .padding([0.0, 6.0 * s])
-                    .on_press(SettingsMessage::RemoveKeymapOverride(action))
-                    .style(move |_, status| style::button_ghost(tokens, status)),
-            );
-        }
-        list = list.push(row_widget);
-    }
-    if shown == 0 {
-        list = list.push(
-            text("No actions match the search.")
-                .size(style::FONT_HUD * s)
-                .font(fonts::GEIST)
-                .color(tokens.ui.text_muted.to_iced()),
+        let key = iced::widget::button(
+            container(text("⌨").size(16. * s).shaping(text::Shaping::Advanced)).center(Fill),
+        )
+        .height(28. * s)
+        .width(32. * s)
+        .padding(0)
+        .on_press(M::ToggleShortcutSearch)
+        .style(move |_, status| {
+            if recording {
+                style::button_primary(t, status)
+            } else {
+                style::button_secondary(t, status)
+            }
+        });
+        let hint = iced::widget::tooltip(
+            key,
+            text("Search by key combination").size(12. * s),
+            iced::widget::tooltip::Position::Top,
+        )
+        .style(move |_| style::tooltip_box(t));
+        p.push(
+            row![field, hint]
+                .align_y(Alignment::Center)
+                .spacing(6. * s)
+                .padding([12. * s, 0.])
+                .into(),
         );
     }
-    let editor = Column::new()
-        .spacing(8.0 * s)
-        .push(layout::row(
-            tokens,
-            "Action",
-            "Action identifier, for example razor or add_marker.",
-            layout::text_field(state, tokens, SettingsField::KeymapAction, "razor", 190.0),
-        ))
-        .push(layout::row(
-            tokens,
-            "Chord",
-            "Shortcut chord, for example C, Ctrl+Shift+E or Shift+Delete.",
-            layout::text_field(state, tokens, SettingsField::KeymapChord, "C", 190.0),
-        ))
-        .push(layout::row(
-            tokens,
-            "Override editor",
-            "Conflicting chords are rejected inline before settings.json is updated.",
-            row![
-                button(
-                    text("Save Override")
-                        .size(style::FONT_CONTROL * s)
-                        .font(fonts::GEIST),
-                )
-                .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-                .padding([0.0, 8.0 * s])
-                .on_press(SettingsMessage::SaveKeymapOverride)
-                .style(move |_, status| style::button_primary(tokens, status)),
-                button(
-                    text("Clear Fields")
-                        .size(style::FONT_CONTROL * s)
-                        .font(fonts::GEIST),
-                )
-                .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-                .padding([0.0, 8.0 * s])
-                .on_press(SettingsMessage::CancelKeymapEdit)
-                .style(move |_, status| style::button_ghost(tokens, status)),
-            ]
-            .spacing(6.0 * s)
-            .into(),
-        ))
-        .into();
-
-    Column::new()
-        .spacing(12.0 * s)
-        .width(Length::Fill)
-        .push(preset_card)
-        .push(layout::card(
-            tokens,
-            "Action Bindings",
-            "Search or edit actions; custom overrides are stored in keymap_overrides.",
-            Column::new()
-                .spacing(8.0 * s)
-                .push(layout::row(
-                    tokens,
-                    "Search actions",
-                    "Filter by action name, identifier or chord.",
-                    layout::text_field(
-                        state,
-                        tokens,
-                        SettingsField::KeymapSearch,
-                        "Search…",
-                        260.0,
-                    ),
-                ))
-                .push(list)
+    let filter = a.text(F::KeymapSearch).to_lowercase();
+    let editing = a.keymap_editing.as_deref();
+    let conflict = editing.and_then(|id| conflict_for(x, id, a.text(F::KeymapChord)));
+    p.group("Bindings");
+    let mut first = true;
+    for id in action_rows(x) {
+        let name = action_label(&id);
+        let chord = effective_chord(x, &id).unwrap_or_default();
+        let matches_filter = if a.keymap_search_exact {
+            normalized_chord(&chord) == filter
+        } else {
+            format!("{name} {chord}").to_lowercase().contains(&filter)
+        };
+        if p.query.is_empty() && !matches_filter {
+            continue;
+        }
+        if !p.matches(&name, &chord, "shortcut action hotkey") {
+            continue;
+        }
+        if first {
+            first = false;
+            p.push(
+                row![
+                    text("Action").width(Fill).size(11. * s),
+                    text("Shortcut").size(11. * s)
+                ]
+                .padding([6. * s, 6. * s])
                 .into(),
-        ))
-        .push(layout::card(
-            tokens,
-            "Override Editor",
-            "Unknown actions remain preserved and are resolved by the future keymap engine.",
-            editor,
-        ))
-        .into()
+            );
+        }
+        let recording = editing == Some(&id);
+        let warning = if recording {
+            conflict.as_deref()
+        } else if conflict.as_ref() == Some(&id) {
+            editing
+        } else {
+            None
+        };
+        let mut line = row![text(name).size(13. * s).width(Fill)]
+            .align_y(Alignment::Center)
+            .spacing(10. * s);
+        if let Some(other) = warning {
+            line = line.push(
+                text(format!("Conflicts with {}", action_label(other)))
+                    .color(t.ui.warning.to_iced())
+                    .size(12. * s),
+            );
+        }
+        let badge = container(
+            text(if recording {
+                "Press keys…".into()
+            } else {
+                chord
+            })
+            .font(fonts::GEIST_MONO)
+            .size(11. * s),
+        )
+        .padding([4. * s, 8. * s])
+        .style(move |_| {
+            let mut b = style::card_surface(t);
+            b.border.color = t.ui.border_strong.to_iced();
+            b
+        });
+        let edit = iced::widget::button(line.push(badge).height(Fill))
+            .height(40. * s)
+            .padding([0., 6. * s])
+            .width(Fill)
+            .on_press(M::EditKeymapAction(id.clone()))
+            .style(move |_, status| style::button_ghost(t, status));
+        let mut r = row![edit].align_y(Alignment::Center);
+        if x.keymap_overrides.contains_key(&id) {
+            r = r.push(action(t, "Reset", Some(M::RemoveKeymapOverride(id)), true));
+        }
+        p.push(r.into());
+        p.push(divider(t, false));
+    }
 }

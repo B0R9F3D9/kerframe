@@ -1,168 +1,156 @@
-//! General tab: autosave, default project canvas, Match First Clip, language and startup.
-
-use iced::Element;
-use iced::Length;
-use iced::widget::Column;
-
-use crate::settings_modal::layout;
-use crate::settings_modal::{SettingsField, SettingsMessage, SettingsModalState};
-use crate::theme::ThemeTokens;
-use kerframe_core::{ColorSpace, MatchFirstClipPolicy, StartupBehavior};
-
-pub(super) fn view<'a>(
-    state: &'a SettingsModalState,
-    tokens: &'a ThemeTokens,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    let settings = &state.draft;
-
-    let autosave = Column::new()
-        .spacing(8.0 * s)
-        .push(layout::row(
-            tokens,
-            "Autosave interval",
-            "Seconds between background project autosaves (5–3600).",
-            layout::text_field(state, tokens, SettingsField::AutosaveInterval, "60", 140.0),
-        ))
-        .push(layout::row(
-            tokens,
-            "Autosave depth",
-            "Keep up to this many recovery snapshots (1–100).",
-            layout::text_field(state, tokens, SettingsField::AutosaveDepth, "10", 140.0),
-        ))
-        .into();
-
-    let color_options = vec!["BT.709"];
-    let color_label = match settings.general.default_canvas.color_space {
-        ColorSpace::Bt709 => "BT.709",
-    };
-    let canvas = Column::new()
-        .spacing(8.0 * s)
-        .push(layout::row(
-            tokens,
-            "Default width",
-            "Even canvas width for new projects.",
-            layout::text_field(state, tokens, SettingsField::DefaultWidth, "1920", 140.0),
-        ))
-        .push(layout::row(
-            tokens,
-            "Default height",
-            "Even canvas height for new projects.",
-            layout::text_field(state, tokens, SettingsField::DefaultHeight, "1080", 140.0),
-        ))
-        .push(layout::row(
-            tokens,
-            "Frame rate",
-            "Rational FPS numerator / denominator.",
-            iced::widget::row![
-                layout::text_field(state, tokens, SettingsField::DefaultFpsNum, "30", 72.0),
-                layout::text_field(state, tokens, SettingsField::DefaultFpsDen, "1", 72.0),
+use super::{Alignment, F, M, Page, choices, input, rates, reset, row, segments, text, unit};
+use kerframe_core::{ColorSpace, MatchFirstClipPolicy as Match, StartupBehavior as Startup};
+pub(super) fn view(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
+    let g = &a.draft.general;
+    let d = p.defaults.general.clone();
+    let c = &g.default_canvas;
+    let dc = &d.default_canvas;
+    p.group("Autosave");
+    p.field(
+        "Autosave interval",
+        "Save a recovery copy every 5–3600 seconds.",
+        "backup",
+        F::AutosaveInterval,
+        unit(a, t, F::AutosaveInterval, "sec"),
+    );
+    p.field(
+        "Recovery snapshots",
+        "Keep the most recent 1–100 copies of each project.",
+        "backup history",
+        F::AutosaveDepth,
+        unit(a, t, F::AutosaveDepth, "files"),
+    );
+    p.group("Default New Project");
+    let sizes = vec![
+        ("1920 × 1080 (1080p 16:9)", Some((1920, 1080))),
+        ("1080 × 1920 (Shorts 9:16)", Some((1080, 1920))),
+        ("2560 × 1440 (1440p)", Some((2560, 1440))),
+        ("3840 × 2160 (4K UHD)", Some((3840, 2160))),
+        ("1080 × 1080 (1:1)", Some((1080, 1080))),
+        ("Custom", None),
+    ];
+    let size = (c.width, c.height);
+    let default = (dc.width, dc.height);
+    p.row(
+        "Resolution preset",
+        "Choose a starting canvas for new projects.",
+        "dimensions width height 4k shorts",
+        None,
+        choices(t, sizes, (!a.custom_size).then_some(size), M::Dimensions),
+    );
+    p.row(
+        "Dimensions",
+        "Width and height in pixels.",
+        "resolution",
+        (size != default
+            || a.custom_size
+            || a.error(F::DefaultWidth).is_some()
+            || a.error(F::DefaultHeight).is_some())
+        .then_some(M::Dimensions(Some(default))),
+        row![
+            input(a, t, F::DefaultWidth, "", 89.),
+            text("×").size(13. * t.ui_scale),
+            unit(a, t, F::DefaultHeight, "px")
+        ]
+        .align_y(Alignment::Center)
+        .spacing(8. * t.ui_scale)
+        .into(),
+    );
+    let rates_list = vec![
+        ("23.976 fps", Some((24000, 1001))),
+        ("24 fps", Some((24, 1))),
+        ("25 fps", Some((25, 1))),
+        ("29.97 fps", Some((30000, 1001))),
+        ("30 fps", Some((30, 1))),
+        ("50 fps", Some((50, 1))),
+        ("59.94 fps", Some((60000, 1001))),
+        ("60 fps", Some((60, 1))),
+        ("Custom", None),
+    ];
+    let fps = (c.fps.num, c.fps.den);
+    let custom = a.custom_fps || !rates_list.iter().any(|v| v.1 == Some(fps));
+    let mut rate = iced::widget::column![choices(t, rates_list, (!custom).then_some(fps), M::Fps)]
+        .spacing(6. * t.ui_scale);
+    if custom {
+        rate = rate.push(
+            row![
+                input(a, t, F::DefaultFpsNum, "", 108.),
+                text("/").size(13. * t.ui_scale),
+                input(a, t, F::DefaultFpsDen, "", 108.)
             ]
-            .spacing(6.0 * s)
-            .into(),
-        ))
-        .push(layout::row(
-            tokens,
-            "Sample rate",
-            "Default audio sample rate in Hz.",
-            layout::text_field(
-                state,
-                tokens,
-                SettingsField::DefaultSampleRate,
-                "48000",
-                140.0,
-            ),
-        ))
-        .push(layout::row(
-            tokens,
-            "Color space",
-            "Default canvas color matrix.",
-            layout::pick(
-                tokens,
-                color_options,
-                Some(color_label),
-                |label: &'static str| {
-                    let _ = label;
-                    SettingsMessage::SetColorSpace(ColorSpace::Bt709)
-                },
-                140.0,
-            ),
-        ))
-        .into();
-
-    let behaviors = Column::new()
-        .spacing(8.0 * s)
-        .push(layout::row(
-            tokens,
-            "Match First Clip",
-            "Ask, Always or Never fit the canvas to the first video clip.",
-            layout::pick(
-                tokens,
-                vec!["Ask", "Always", "Never"],
-                Some(match settings.general.match_first_clip {
-                    MatchFirstClipPolicy::Ask => "Ask",
-                    MatchFirstClipPolicy::Always => "Always",
-                    MatchFirstClipPolicy::Never => "Never",
-                }),
-                |label: &'static str| {
-                    SettingsMessage::SetMatchFirstClip(match label {
-                        "Always" => MatchFirstClipPolicy::Always,
-                        "Never" => MatchFirstClipPolicy::Never,
-                        _ => MatchFirstClipPolicy::Ask,
-                    })
-                },
-                140.0,
-            ),
-        ))
-        .push(layout::row(
-            tokens,
-            "Interface language",
-            "Empty uses the system locale; otherwise a non-empty language tag.",
-            layout::text_field(state, tokens, SettingsField::UiLanguage, "system", 140.0),
-        ))
-        .push(layout::row(
-            tokens,
-            "Startup",
-            "Show Welcome or reopen the latest available recent project.",
-            layout::pick(
-                tokens,
-                vec!["Welcome", "Last Project"],
-                Some(match settings.general.startup {
-                    StartupBehavior::Welcome => "Welcome",
-                    StartupBehavior::LastProject => "Last Project",
-                }),
-                |label: &'static str| {
-                    SettingsMessage::SetStartup(if label == "Last Project" {
-                        StartupBehavior::LastProject
-                    } else {
-                        StartupBehavior::Welcome
-                    })
-                },
-                140.0,
-            ),
-        ))
-        .into();
-
-    Column::new()
-        .spacing(12.0 * s)
-        .width(Length::Fill)
-        .push(layout::card(
-            tokens,
-            "Autosave",
-            "Applies to the next autosave pass.",
-            autosave,
-        ))
-        .push(layout::card(
-            tokens,
-            "Default New Project",
-            "Applied when creating the next blank project.",
-            canvas,
-        ))
-        .push(layout::card(
-            tokens,
-            "Behavior",
-            "Applied immediately to import prompts and the next launch.",
-            behaviors,
-        ))
-        .into()
+            .spacing(8. * t.ui_scale)
+            .align_y(Alignment::Center),
+        );
+    }
+    p.row(
+        "Frame rate",
+        "Frames per second on the timeline.",
+        "fps",
+        (custom || c.fps != dc.fps).then_some(M::Fps(Some((dc.fps.num, dc.fps.den)))),
+        rate.into(),
+    );
+    p.field(
+        "Audio sample rate",
+        "Set the project mixing frequency.",
+        "hz",
+        F::DefaultSampleRate,
+        rates(a, t, F::DefaultSampleRate),
+    );
+    p.row(
+        "Color space",
+        "Set the working color space for video.",
+        "sdr rec709",
+        None,
+        choices(
+            t,
+            vec![("Rec.709 (SDR)", ColorSpace::Bt709)],
+            c.color_space,
+            M::SetColorSpace,
+        ),
+    );
+    p.group("Behavior");
+    p.row(
+        "Match first clip",
+        "Match the canvas to the first video you import.",
+        "import",
+        reset(g.match_first_clip, d.match_first_clip, M::SetMatchFirstClip),
+        segments(
+            t,
+            [
+                ("Ask", Match::Ask),
+                ("Always", Match::Always),
+                ("Never", Match::Never),
+            ],
+            g.match_first_clip,
+            M::SetMatchFirstClip,
+        ),
+    );
+    p.field(
+        "Interface language",
+        "Choose the preferred language for menus.",
+        "locale",
+        F::UiLanguage,
+        choices(
+            t,
+            vec![("System Default", ""), ("English", "en"), ("Русский", "ru")],
+            a.text(F::UiLanguage),
+            |v| M::TextChanged(F::UiLanguage, v.into()),
+        ),
+    );
+    p.row(
+        "On startup",
+        "Choose what opens when you launch Kerframe.",
+        "welcome recent",
+        reset(g.startup, d.startup, M::SetStartup),
+        segments(
+            t,
+            [
+                ("Welcome Screen", Startup::Welcome),
+                ("Reopen Last Project", Startup::LastProject),
+            ],
+            g.startup,
+            M::SetStartup,
+        ),
+    );
 }

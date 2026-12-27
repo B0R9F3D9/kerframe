@@ -1,397 +1,270 @@
-//! Token-driven modal shell, sidebar, cards, rows, inputs, limits, inline errors and banners.
-
-use iced::widget::{
-    Column, Row, button, container, pick_list, scrollable, space, text, text_input,
+use super::{
+    SettingsMessage as M, SettingsModalState as State, SettingsTab as Tab, tabs,
+    widgets::{View, action, divider},
 };
-use iced::{Alignment, Element, Font, Length};
+use crate::{fonts, style, theme::ThemeTokens as Theme};
+use iced::{
+    Alignment, Fill, Font,
+    widget::{button, column, container, row, scrollable, space, text, text_input},
+};
 
-use crate::fonts;
-use crate::style;
-use crate::theme::ThemeTokens;
-
-use super::{LimitField, SettingsField, SettingsMessage, SettingsModalState, SettingsTab};
-
-/// Logical sidebar width before `ui_scale` from `DESIGN_SYSTEM.md` 4.
-pub const SIDEBAR_WIDTH: f32 = 196.0;
-
-fn panel_rule<'a>(tokens: &'a ThemeTokens, vertical: bool) -> Element<'a, SettingsMessage> {
-    let color = tokens.ui.border_subtle.to_iced();
-    let style = move |_: &iced::Theme| container::Style {
-        background: Some(color.into()),
-        ..container::Style::default()
-    };
-    let el: Element<'a, SettingsMessage> = if vertical {
-        container(space())
-            .width(Length::Fixed(tokens.metrics.border_width))
-            .height(Length::Fill)
-            .style(style)
-            .into()
-    } else {
-        container(space())
-            .width(Length::Fill)
-            .height(Length::Fixed(tokens.metrics.border_width))
-            .style(style)
-            .into()
-    };
-    el
+pub const SIDEBAR_WIDTH: f32 = 230.;
+pub const SEARCH: &str = "settings-search";
+pub const BODY: &str = "settings-body";
+#[must_use]
+pub fn modal_dimensions(window: iced::Size) -> iced::Size {
+    iced::Size::new(
+        (window.width * 0.82).clamp(920., 1320.).min(window.width),
+        (window.height * 0.84).clamp(620., 860.).min(window.height),
+    )
 }
-
-/// Card container with `card_surface` tokens.
-pub fn card<'a>(
-    tokens: &'a ThemeTokens,
-    title: &'a str,
-    description: &'a str,
-    body: Element<'a, SettingsMessage>,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    let header = Column::new()
-        .spacing(2.0 * s)
-        .push(
-            text(title)
-                .size(style::FONT_PRIMARY * s)
-                .font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..fonts::GEIST
-                })
-                .color(tokens.ui.text_primary.to_iced()),
-        )
-        .push(
-            text(description)
-                .size(style::FONT_HUD * s)
-                .font(fonts::GEIST)
-                .color(tokens.ui.text_secondary.to_iced()),
-        );
-    container(Column::new().spacing(8.0 * s).push(header).push(body))
-        .width(Length::Fill)
-        .padding(12.0 * s)
-        .style(|_| style::card_surface(tokens))
-        .into()
+fn scroll<'a>(t: &'a Theme, body: impl Into<View<'a>>) -> iced::widget::Scrollable<'a, M> {
+    let s = t.ui_scale;
+    scrollable(body)
+        .height(Fill)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(6. * s)
+                .scroller_width(6. * s)
+                .margin(2. * s),
+        ))
+        .style(move |theme, status| style::thin_scrollbar(t, theme, status))
 }
-
-/// Title/description row with a right-aligned control; inline errors stay under the control.
-pub fn row<'a>(
-    tokens: &'a ThemeTokens,
-    title: &'a str,
-    description: &'a str,
-    control: Element<'a, SettingsMessage>,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    let labels = Column::new()
-        .spacing(1.0 * s)
-        .width(Length::Fill)
-        .push(
-            text(title)
-                .size(style::FONT_CONTROL * s)
-                .font(fonts::GEIST)
-                .color(tokens.ui.text_primary.to_iced()),
-        )
-        .push(
-            text(description)
-                .size(style::FONT_HUD * s)
-                .font(fonts::GEIST)
-                .color(tokens.ui.text_secondary.to_iced()),
-        );
-    Row::new()
-        .spacing(12.0 * s)
-        .align_y(Alignment::Center)
-        .push(labels)
-        .push(container(control).width(Length::Shrink))
-        .into()
-}
-
-pub fn inline_error<'a>(tokens: &'a ThemeTokens, message: &'a str) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    text(message)
-        .size(style::FONT_HUD * s)
-        .font(fonts::GEIST)
-        .color(tokens.ui.danger.to_iced())
-        .into()
-}
-
-pub fn text_field<'a>(
-    state: &'a SettingsModalState,
-    tokens: &'a ThemeTokens,
-    field: SettingsField,
-    placeholder: &'a str,
-    width: f32,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    let input = text_input(placeholder, state.text(field))
-        .size(style::FONT_CONTROL * s)
-        .width(Length::Fixed(width * s))
-        .padding([4.0 * s, 6.0 * s])
-        .on_input(move |value| SettingsMessage::TextChanged(field, value))
+fn sidebar<'a>(a: &'a State, t: &'a Theme, counts: [usize; 11]) -> View<'a> {
+    let s = t.ui_scale;
+    let search = text_input("Search settings…", &a.query)
+        .id(SEARCH)
+        .on_input(M::Search)
+        .size(12. * s)
+        .padding(iced::Padding::from([7. * s, 8. * s]).left(28. * s))
         .style(move |_, status| {
-            style::input_numeric(tokens, matches!(status, text_input::Status::Focused { .. }))
+            style::input_numeric(t, matches!(status, text_input::Status::Focused { .. }))
         });
-    let mut column = Column::new().spacing(2.0 * s).push(input);
-    if let Some(error) = state.error(field) {
-        column = column.push(inline_error(tokens, error));
-    }
-    column.into()
-}
-
-pub fn pick<'a, T>(
-    tokens: &'a ThemeTokens,
-    options: Vec<T>,
-    selected: Option<T>,
-    on_select: impl Fn(T) -> SettingsMessage + 'a,
-    width: f32,
-) -> Element<'a, SettingsMessage>
-where
-    T: ToString + Clone + PartialEq + 'a,
-{
-    let s = tokens.ui_scale;
-    pick_list(options, selected, on_select)
-        .text_size(style::FONT_CONTROL * s)
-        .padding([4.0 * s, 6.0 * s])
-        .width(Length::Fixed(width * s))
-        .style(move |_, status| {
-            style::pick_list_style(tokens, !matches!(status, pick_list::Status::Active))
-        })
-        .into()
-}
-
-pub fn option_button<'a>(
-    tokens: &'a ThemeTokens,
-    label: &'a str,
-    active: bool,
-    message: SettingsMessage,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    button(
-        text(label)
-            .size(style::FONT_CONTROL * s)
-            .font(fonts::GEIST)
-            .wrapping(text::Wrapping::None),
-    )
-    .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-    .padding([0.0, 8.0 * s])
-    .on_press(message)
-    .style(move |_, status| style::button_segment(tokens, active, status))
-    .into()
-}
-
-pub fn toggle<'a>(
-    tokens: &'a ThemeTokens,
-    active: bool,
-    message: SettingsMessage,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    button(
-        text(if active { "Enabled" } else { "Disabled" })
-            .size(style::FONT_CONTROL * s)
-            .font(fonts::GEIST_MONO)
-            .wrapping(text::Wrapping::None),
-    )
-    .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-    .width(Length::Fixed(84.0 * s))
-    .padding([0.0, 6.0 * s])
-    .on_press(message)
-    .style(move |_, status| style::button_segment(tokens, active, status))
-    .into()
-}
-
-/// Auto / MiB limit editor with inline validation on the numeric field.
-pub fn limit_control<'a>(
-    state: &'a SettingsModalState,
-    tokens: &'a ThemeTokens,
-    field: LimitField,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    let value = field.get(&state.draft);
-    let manual = matches!(value, kerframe_core::MemoryLimit::MiB(_));
-    let options = vec!["Auto", "MiB"];
-    let picker = pick(
-        tokens,
-        options,
-        Some(if manual { "MiB" } else { "Auto" }),
-        move |choice: &'static str| SettingsMessage::SetLimitMode {
-            field,
-            manual: choice == "MiB",
-        },
-        82.0,
-    );
-    let mut control = Row::new()
-        .spacing(6.0 * s)
-        .align_y(Alignment::Start)
-        .push(picker);
-    if manual {
-        control = control.push(text_field(
-            state,
-            tokens,
-            field.settings_field(),
-            "MiB",
-            96.0,
-        ));
-    }
-    control.into()
-}
-
-pub fn warning_banner<'a>(
-    tokens: &'a ThemeTokens,
-    reasons: Vec<&'a str>,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    let warning = tokens.ui.warning.to_iced();
-    let body = Column::new()
-        .spacing(1.0 * s)
-        .width(Length::Fill)
-        .push(
-            text("Restart required")
-                .size(style::FONT_CONTROL * s)
-                .font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..fonts::GEIST
-                })
-                .color(warning),
+    let search = iced::widget::stack![
+        search,
+        container(
+            iced::widget::canvas(SearchIcon(t))
+                .width(14. * s)
+                .height(14. * s)
         )
-        .extend(reasons.into_iter().map(|reason| {
-            text(reason)
-                .size(style::FONT_HUD * s)
-                .font(fonts::GEIST)
-                .color(tokens.ui.text_secondary.to_iced())
-                .into()
-        }));
-    container(body)
-        .width(Length::Fill)
-        .padding([8.0 * s, 12.0 * s])
-        .style(move |_| container::Style {
-            text_color: Some(warning),
-            background: Some(tokens.ui.bg_surface.to_iced().into()),
-            border: iced::Border {
-                color: warning,
-                width: tokens.metrics.border_width,
-                radius: tokens.metrics.radius_sm.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
-}
-
-fn sidebar<'a>(
-    state: &'a SettingsModalState,
-    tokens: &'a ThemeTokens,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    let mut list = Column::new().spacing(2.0 * s).width(Length::Fill);
-    for tab in SettingsTab::ALL {
-        let active = state.tab == tab;
-        let label = text(tab.label())
-            .size(style::FONT_CONTROL * s)
-            .font(fonts::GEIST)
-            .wrapping(text::Wrapping::None);
+        .padding(8. * s)
+    ];
+    let mut tools = row![search].align_y(Alignment::Center);
+    if !a.query.is_empty() {
+        tools = tools.push(action(t, "×", Some(M::Search(String::new())), true));
+    }
+    let mut list = column![].spacing(2. * s);
+    let mut group = None;
+    let searching = !a.query.trim().is_empty();
+    if searching && counts.iter().all(|n| *n == 0) {
+        list = list.push(
+            container(
+                text("No matching sections")
+                    .size(12. * s)
+                    .color(t.ui.text_secondary.to_iced()),
+            )
+            .padding(10. * s),
+        );
+    }
+    for tab in Tab::ALL {
+        group = match tab {
+            Tab::General => Some("APPLICATION"),
+            Tab::GpuRender => Some("ENGINE & MEDIA"),
+            Tab::Export => Some("WORKFLOW & SYSTEM"),
+            _ => group,
+        };
+        let count = counts[tab as usize];
+        if searching && count == 0 {
+            continue;
+        }
+        if let Some(name) = group.take() {
+            list = list.push(
+                container(text(name).size(10. * s).color(t.ui.text_muted.to_iced()))
+                    .padding(iced::Padding::from([5. * s, 10. * s]).top(12. * s)),
+            );
+        }
+        let active = a.query.trim().is_empty() && a.tab == tab;
+        let stripe = container(space())
+            .height(16. * s)
+            .width(2. * s)
+            .style(move |_| container::Style {
+                background: active.then(|| t.ui.accent.to_iced().into()),
+                ..Default::default()
+            });
         list = list.push(
             button(
-                container(label)
-                    .width(Length::Fill)
-                    .align_y(Alignment::Center),
+                row![stripe, text(tab.label()).size(13. * s).width(Fill)]
+                    .extend(searching.then(|| {
+                        container(
+                            text(count)
+                                .size(11. * s)
+                                .color(t.ui.text_secondary.to_iced()),
+                        )
+                        .padding([0., 8. * s])
+                        .into()
+                    }))
+                    .align_y(Alignment::Center)
+                    .height(Fill)
+                    .spacing(9. * s),
             )
-            .width(Length::Fill)
-            .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-            .padding([0.0, 8.0 * s])
-            .on_press(SettingsMessage::SelectTab(tab))
-            .style(move |_, status| style::button_segment(tokens, active, status)),
+            .padding(0)
+            .height(32. * s)
+            .width(Fill)
+            .on_press(M::SelectTab(tab))
+            .style(move |_, status| {
+                let mut b = style::button_ghost(t, status);
+                if active {
+                    b.background = Some(t.ui.bg_hover.to_iced().into());
+                    b.text_color = t.ui.text_primary.to_iced();
+                }
+                b
+            }),
         );
     }
-    container(list)
-        .width(Length::Fixed(SIDEBAR_WIDTH * s))
-        .height(Length::Fill)
-        .padding([10.0 * s, 8.0 * s])
-        .into()
+    column![
+        container(tools).padding(12. * s),
+        scroll(t, container(list).padding([0., 10. * s])),
+        divider(t, false),
+        container(
+            text(if cfg!(target_os = "macos") {
+                "Esc  Close    ·    Cmd+F  Search"
+            } else {
+                "Esc  Close    ·    Ctrl+F  Search"
+            })
+            .size(11. * s)
+            .color(t.ui.text_muted.to_iced())
+        )
+        .padding(14. * s)
+    ]
+    .width(SIDEBAR_WIDTH * s)
+    .height(Fill)
+    .into()
 }
-
-/// Adaptive modal dimensions from `DESIGN_SYSTEM.md` 3.10a.
-#[must_use]
-pub fn modal_dimensions(window_size: iced::Size) -> iced::Size {
-    iced::Size::new(
-        (window_size.width - 48.0).clamp(680.0, 920.0),
-        (window_size.height - 48.0).clamp(460.0, 660.0),
-    )
-}
-
-/// Adaptive modal shell: `width=(win_w-48).clamp(680,920)`,
-/// `height=(win_h-48).clamp(460,660)` with a 196px sidebar and scrollable tab pane.
-pub fn modal_shell<'a>(
-    state: &'a SettingsModalState,
-    tokens: &'a ThemeTokens,
-    window_size: iced::Size,
-    tab_content: Element<'a, SettingsMessage>,
-) -> Element<'a, SettingsMessage> {
-    let s = tokens.ui_scale;
-    let dimensions = modal_dimensions(window_size);
-    let width = dimensions.width;
-    let height = dimensions.height;
-    let title: Column<'_, SettingsMessage, iced::Theme, iced::Renderer> = iced::widget::column![
-        text("Settings")
-            .size(style::FONT_PRIMARY * s)
+pub fn modal_shell<'a>(a: &'a State, t: &'a Theme, window: iced::Size) -> View<'a> {
+    let size = modal_dimensions(window);
+    let s = t.ui_scale;
+    let compact = size.width / s < 780.;
+    let (rows, counts, modified) = tabs::build(a, t, compact);
+    let count: usize = counts.iter().sum();
+    let search = !a.query.trim().is_empty();
+    let title = if search {
+        format!("Search Results ({count})")
+    } else {
+        a.tab.label().to_owned()
+    };
+    let header = row![
+        text(title)
+            .size(15. * s)
             .font(Font {
                 weight: iced::font::Weight::Semibold,
                 ..fonts::GEIST
             })
-            .color(tokens.ui.text_primary.to_iced()),
-        text(state.tab.label())
-            .size(style::FONT_HUD * s)
-            .font(fonts::GEIST_MONO)
-            .color(tokens.ui.text_secondary.to_iced()),
+            .width(Fill),
+        action(
+            t,
+            if compact {
+                "JSON"
+            } else {
+                "Open settings.json"
+            },
+            Some(M::OpenFile),
+            true
+        ),
+        action(
+            t,
+            if compact { "Reset" } else { "Reset Section" },
+            (modified && !search).then_some(M::ResetTab),
+            false
+        ),
+        button(container(text("×").size(18. * s)).center(Fill))
+            .width(28. * s)
+            .height(28. * s)
+            .padding(0)
+            .on_press(M::Close)
+            .style(move |_, status| style::button_ghost(t, status))
     ]
-    .spacing(1.0 * s);
-    let header = Row::new()
-        .spacing(8.0 * s)
-        .align_y(Alignment::Center)
-        .push(container(title).width(Length::Fill))
-        .push(
-            button(
-                text("Reset Tab")
-                    .size(style::FONT_CONTROL * s)
-                    .font(fonts::GEIST),
-            )
-            .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-            .padding([0.0, 8.0 * s])
-            .on_press(SettingsMessage::ResetTab)
-            .style(move |_, status| style::button_secondary(tokens, status)),
-        )
-        .push(
-            button(text("×").size(style::FONT_PRIMARY * s).font(fonts::GEIST))
-                .width(Length::Fixed(style::CONTROL_HEIGHT * s))
-                .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-                .padding(0)
-                .on_press(SettingsMessage::Close)
-                .style(move |_, status| style::button_ghost(tokens, status)),
-        );
-    let header: Element<'_, SettingsMessage> = container(header)
-        .width(Length::Fill)
-        .padding([10.0 * s, 12.0 * s])
-        .into();
-
-    let mut body_column = Column::new().width(Length::Fill).height(Length::Fill);
-    body_column = body_column.push(header).push(panel_rule(tokens, false));
-    let reasons = state.restart_reasons();
-    if !reasons.is_empty() {
-        body_column = body_column.push(
-            container(warning_banner(tokens, reasons))
-                .width(Length::Fill)
-                .padding([8.0 * s, 12.0 * s]),
+    .spacing(8. * s)
+    .padding([0., 24. * s])
+    .height(48. * s)
+    .align_y(Alignment::Center);
+    let mut right = column![header, divider(t, false)];
+    if !a.restart_reasons().is_empty() {
+        right = right.push(
+            row![
+                text("Restart Kerframe to apply new GPU device settings.")
+                    .size(12. * s)
+                    .color(t.ui.warning.to_iced())
+                    .width(Fill),
+                action(t, "Revert", Some(M::RevertGpu), true)
+            ]
+            .align_y(Alignment::Center)
+            .padding([4. * s, 24. * s]),
         );
     }
-    let pane = scrollable(
-        container(tab_content)
-            .width(Length::Fill)
-            .padding([12.0 * s, 14.0 * s]),
-    )
-    .height(Length::Fill);
-    let workspace = Row::new()
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .push(sidebar(state, tokens))
-        .push(panel_rule(tokens, true))
-        .push(container(pane).width(Length::Fill).height(Length::Fill));
-    body_column = body_column.push(workspace);
-
-    container(body_column)
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(height))
+    if let Some(status) = a.copied_at.map(|_| "Copied").or(a.status.as_deref()) {
+        right = right.push(
+            container(
+                text(status)
+                    .size(12. * s)
+                    .color(t.ui.text_secondary.to_iced()),
+            )
+            .padding([6. * s, 24. * s]),
+        );
+    }
+    // PickList owns its open state. Recreate only the controls on Escape so the scroll offset survives.
+    let controls: View<'_> = if a.menu_epoch.is_multiple_of(2) {
+        rows.into()
+    } else {
+        row![rows].into()
+    };
+    let body = container(controls)
+        .width(Fill)
+        .padding(iced::Padding::new(24. * s).top(16. * s));
+    let content = scroll(t, body).id(BODY);
+    let panel = container(right.push(content))
+        .width(Fill)
+        .height(Fill)
+        .style(|_| container::Style {
+            background: Some(t.ui.bg_base.to_iced().into()),
+            ..Default::default()
+        });
+    container(row![sidebar(a, t, counts), divider(t, true), panel])
+        .padding(t.metrics.border_width)
+        .width(size.width)
+        .height(size.height)
         .clip(true)
-        .style(|_| style::modal_card(tokens))
+        .style(|_| style::modal_card(t))
         .into()
+}
+
+struct SearchIcon<'a>(&'a Theme);
+impl iced::widget::canvas::Program<M> for SearchIcon<'_> {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::widget::canvas;
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let s = self.0.ui_scale;
+        let stroke = canvas::Stroke::default()
+            .with_width(1.4 * s)
+            .with_color(self.0.ui.text_secondary.to_iced());
+        frame.stroke(
+            &canvas::Path::circle(iced::Point::new(5.8 * s, 5.8 * s), 4.4 * s),
+            stroke,
+        );
+        frame.stroke(
+            &canvas::Path::line(
+                iced::Point::new(9. * s, 9. * s),
+                iced::Point::new(13. * s, 13. * s),
+            ),
+            stroke,
+        );
+        vec![frame.into_geometry()]
+    }
 }
