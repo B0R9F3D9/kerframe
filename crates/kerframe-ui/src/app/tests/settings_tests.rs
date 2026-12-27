@@ -132,7 +132,7 @@ fn settings_valid_changes_apply_runtime_persist_and_reset_tab()
 
     let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
         SettingsField::UiScale,
-        "1.25".to_owned(),
+        "125".to_owned(),
     )));
     assert_eq!(app.settings().appearance.ui_scale, 1.25);
     assert!((app.tokens().ui_scale - 1.25).abs() < f32::EPSILON);
@@ -204,7 +204,7 @@ fn invalid_input_is_rejected_inline_without_corrupting_saved_settings()
     let _ = app.update(Message::Settings(SettingsMessage::Open));
     let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
         SettingsField::UiScale,
-        "1.25".to_owned(),
+        "125".to_owned(),
     )));
     let writer = app.settings_writer.clone().ok_or("persistence writer")?;
     assert!(writer.wait_idle(Duration::from_secs(2)));
@@ -270,7 +270,7 @@ fn invalid_input_is_rejected_inline_without_corrupting_saved_settings()
     assert!(app.settings_modal.is_none());
     let _ = app.update(Message::Settings(SettingsMessage::Open));
     let state = app.settings_modal_state().ok_or("reopened modal")?;
-    assert_eq!(state.text(SettingsField::UiScale), "1.25");
+    assert_eq!(state.text(SettingsField::UiScale), "125");
     assert_eq!(state.error(SettingsField::UiScale), None);
     assert_eq!(state.draft.appearance.ui_scale, 1.25);
     Ok(())
@@ -597,10 +597,10 @@ fn settings_modal_layout_contract_and_eleven_tabs() -> Result<(), Box<dyn std::e
     let labels: Vec<&str> = SettingsTab::ALL.iter().map(|tab| tab.label()).collect();
     for required in [
         "General",
-        "Appearance & Typography",
+        "Appearance",
         "Keymaps",
         "GPU & Render",
-        "Hardware Decode & Encode",
+        "Decode & Encode",
         "Cache & Storage",
         "Proxies",
         "Audio Hardware",
@@ -614,11 +614,11 @@ fn settings_modal_layout_contract_and_eleven_tabs() -> Result<(), Box<dyn std::e
         );
     }
     let small = modal_dimensions(Size::new(640.0, 420.0));
-    assert_eq!((small.width, small.height), (680.0, 460.0));
+    assert_eq!((small.width, small.height), (640.0, 420.0));
     let wide = modal_dimensions(Size::new(1600.0, 900.0));
-    assert_eq!((wide.width, wide.height), (920.0, 660.0));
+    assert_eq!((wide.width, wide.height), (1312.0, 756.0));
     let adaptive = modal_dimensions(Size::new(1000.0, 700.0));
-    assert_eq!((adaptive.width, adaptive.height), (920.0, 652.0));
+    assert_eq!((adaptive.width, adaptive.height), (920.0, 620.0));
 
     // The view renders all tabs and controls without filesystem I/O or panics.
     ensure_test_fonts();
@@ -647,8 +647,8 @@ fn settings_modal_layout_contract_and_eleven_tabs() -> Result<(), Box<dyn std::e
             "rendered Settings view missing tab {required}: {texts:?}"
         );
     }
-    assert!(texts.contains(&"Settings"));
-    assert!(texts.contains(&"Reset Tab"));
+    assert!(texts.contains(&"Open settings.json"));
+    assert!(texts.contains(&"Reset Section"));
     assert!(texts.contains(&"×"));
     assert_eq!(
         app.settings_modal_state()
@@ -656,5 +656,96 @@ fn settings_modal_layout_contract_and_eleven_tabs() -> Result<(), Box<dyn std::e
         Some(SettingsTab::General)
     );
     test_support::pause(Duration::from_millis(1));
+    Ok(())
+}
+
+#[test]
+fn settings_escape_dismisses_one_layer_at_a_time() -> Result<(), Box<dyn std::error::Error>> {
+    use SettingsMessage as M;
+    let mut app = settings_app(Settings::default())?;
+    for message in [
+        M::Open,
+        M::Search("audio".into()),
+        M::Dropdown(true),
+        M::Escape,
+    ] {
+        let _ = app.update(Message::Settings(message));
+    }
+    let a = app.settings_modal_state().ok_or("modal")?;
+    assert!(!a.dropdown);
+    assert_eq!(a.query, "audio");
+    let _ = app.update(Message::Settings(M::Escape));
+    assert!(
+        app.settings_modal_state()
+            .is_some_and(|a| a.query.is_empty())
+    );
+    let _ = app.update(Message::Settings(M::EditKeymapAction("copy".into())));
+    let _ = app.update(Message::Settings(M::Record("Ctrl+V".into())));
+    assert!(
+        app.settings_modal_state()
+            .is_some_and(|a| a.error(SettingsField::KeymapChord).is_some())
+    );
+    let _ = app.update(Message::Settings(M::Escape));
+    assert!(
+        app.settings_modal_state()
+            .is_some_and(|a| a.keymap_editing.is_none())
+    );
+    let _ = app.update(Message::Settings(M::Escape));
+    assert!(app.settings_modal_state().is_none());
+    Ok(())
+}
+
+#[test]
+fn settings_presets_and_gpu_revert_survive_reopening() -> Result<(), Box<dyn std::error::Error>> {
+    use SettingsMessage as M;
+    let mut app = settings_app(Settings::default())?;
+    for msg in [
+        M::Open,
+        M::Dimensions(Some((1080, 1920))),
+        M::Fps(Some((30000, 1001))),
+        M::SetGpuAdapter(kerframe_core::GpuAdapterPolicy::SoftwareFallback),
+        M::Close,
+        M::Open,
+    ] {
+        let _ = app.update(Message::Settings(msg));
+    }
+    let a = app.settings_modal_state().ok_or("modal")?;
+    assert_eq!(a.text(SettingsField::DefaultWidth), "1080");
+    assert_eq!(a.text(SettingsField::DefaultHeight), "1920");
+    assert_eq!(a.text(SettingsField::DefaultFpsDen), "1001");
+    assert!(!a.restart_reasons().is_empty());
+    let _ = app.update(Message::Settings(M::RevertGpu));
+    assert!(
+        app.settings_modal_state()
+            .is_some_and(|a| a.restart_reasons().is_empty())
+    );
+    Ok(())
+}
+
+#[test]
+fn shortcut_search_and_binding_capture_are_exclusive() -> Result<(), Box<dyn std::error::Error>> {
+    use SettingsMessage as M;
+    let mut app = settings_app(Settings::default())?;
+    for msg in [
+        M::Open,
+        M::EditKeymapAction("copy".into()),
+        M::ToggleShortcutSearch,
+        M::Record("S".into()),
+    ] {
+        let _ = app.update(Message::Settings(msg));
+    }
+    let a = app.settings_modal_state().ok_or("modal")?;
+    assert!(a.keymap_editing.is_none() && !a.keymap_search_recording && a.keymap_search_exact);
+    assert_eq!(a.text(SettingsField::KeymapSearch), "S");
+    for msg in [
+        M::TextChanged(SettingsField::KeymapSearch, "save".into()),
+        M::ToggleShortcutSearch,
+        M::Escape,
+    ] {
+        let _ = app.update(Message::Settings(msg));
+    }
+    let a = app.settings_modal_state().ok_or("modal")?;
+    assert!(!a.keymap_search_exact && !a.keymap_search_recording);
+    assert_eq!(a.text(SettingsField::KeymapSearch), "save");
     Ok(())
 }

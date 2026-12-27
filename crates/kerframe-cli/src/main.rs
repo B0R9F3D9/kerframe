@@ -414,6 +414,19 @@ fn run_editor(
     let bundle_paths = diag_paths.clone();
     let session_path = current_log.to_owned();
     let service = kerframe_ui::app::EditorDiagnostics {
+        system_summary: || {
+            let ram = diagnostics::query_total_ram_bytes().map_or_else(
+                || "Unavailable".into(),
+                |bytes| format!("{:.1} GiB", bytes as f64 / 1_073_741_824.),
+            );
+            let threads = std::thread::available_parallelism().map_or(1, usize::from);
+            format!(
+                "Build: {}\nOS: {} · {}\nCPU: {threads} logical processors\nRAM: {ram}",
+                env!("KERFRAME_GIT_COMMIT"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        },
         current_log: current_log.to_path_buf(),
         export: Box::new(move |path, project, gpu| {
             diagnostics::build_diagnostic_bundle(

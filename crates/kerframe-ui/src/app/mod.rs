@@ -19,6 +19,7 @@ mod widgets;
 pub mod bench_support;
 
 pub struct EditorDiagnostics {
+    pub system_summary: fn() -> String,
     pub current_log: PathBuf,
     pub export: Box<DiagnosticExporter>,
 }
@@ -538,6 +539,7 @@ pub struct App {
     snapshot: Arc<ProjectSnapshot>,
     tokens: ThemeTokens,
     settings: Settings,
+    boot_hardware: kerframe_core::HardwareSettings,
     settings_modal: Option<SettingsModalState>,
     mcp_session_token: String,
     theme_registry: ThemeRegistry,
@@ -797,6 +799,9 @@ impl App {
             return false;
         }
         self.tokens = tokens;
+        if let Some(state) = self.settings_modal.as_mut() {
+            state.fit_to_window(&self.tokens, self.viewport_size);
+        }
         self.theme_generation = self.theme_generation.wrapping_add(1);
         self.settings.theme = theme_id.to_owned();
         self.schedule_settings_save();

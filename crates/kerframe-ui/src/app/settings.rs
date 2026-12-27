@@ -2,15 +2,13 @@
 //! background maintenance tasks. `App::view()` never performs filesystem I/O.
 
 use iced::Task;
-use kerframe_core::{
-    AppSettings, AutoProxyPolicy, CachePurgeReport, CacheScope, GpuAdapterPolicy, L3Category,
-    MemoryLimit, PreviewScale, SessionLimit, ThreadLimit, ZeroCopyPolicy,
-};
+use kerframe_core::{AppSettings, CachePurgeReport, CacheScope, L3Category, MemoryLimit};
 
 use super::settings_support::{
     apply_text_field, cache_scope_label, codec_probes_task, delete_export_template_task,
-    format_bytes, pick_directory_task, refresh_audio_outputs_task, refresh_cache_usage_task,
-    refresh_export_templates_task, settings_error_text,
+    font_names_task, format_bytes, open_settings_file, pick_directory_task,
+    refresh_audio_outputs_task, refresh_cache_usage_task, refresh_export_templates_task,
+    settings_error_text,
 };
 use super::{App, Message};
 use crate::settings_modal::{
@@ -41,6 +39,198 @@ impl App {
 
     pub(crate) fn handle_settings_message(&mut self, message: SettingsMessage) -> Task<Message> {
         match message {
+            SettingsMessage::Search(query) => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.keymap_search_recording = false;
+                    a.query = query;
+                    a.keymap_editing = None;
+                }
+                iced::widget::operation::snap_to(
+                    crate::settings_modal::layout::BODY,
+                    iced::widget::scrollable::RelativeOffset::START,
+                )
+            }
+            SettingsMessage::FocusSearch => {
+                iced::widget::operation::focus(crate::settings_modal::layout::SEARCH)
+            }
+            SettingsMessage::Selected(msg) => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.dropdown = false;
+                }
+                self.handle_settings_message(*msg)
+            }
+            SettingsMessage::Dropdown(open) => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.dropdown = open;
+                }
+                Task::none()
+            }
+            SettingsMessage::Escape => {
+                let Some(a) = self.settings_modal.as_mut() else {
+                    return Task::none();
+                };
+                if a.dropdown {
+                    a.dropdown = false;
+                    a.menu_epoch = a.menu_epoch.wrapping_add(1);
+                    return Task::none();
+                }
+                if a.keymap_search_recording {
+                    a.keymap_search_recording = false;
+                    return Task::none();
+                }
+                let next = if a.keymap_editing.is_some() {
+                    SettingsMessage::CancelKeymapEdit
+                } else if !a.query.is_empty() {
+                    SettingsMessage::Search(String::new())
+                } else {
+                    SettingsMessage::Close
+                };
+                self.handle_settings_message(next)
+            }
+            SettingsMessage::HoverEncoder(id) => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.hovered_encoder = id;
+                }
+                Task::none()
+            }
+            SettingsMessage::RefreshCache => {
+                if let Some(a) = self.settings_modal.as_mut()
+                    && !a.cache_loading
+                {
+                    a.cache_loading = true;
+                    a.cache_status = None;
+                    a.cache_error = None;
+                    return refresh_cache_usage_task(&a.draft);
+                }
+                Task::none()
+            }
+            SettingsMessage::LoadingFrame => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.loading_frame = (a.loading_frame + 1) % 4;
+                }
+                Task::none()
+            }
+            SettingsMessage::ToggleShortcutSearch => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.keymap_editing = None;
+                    a.keymap_search_recording = !a.keymap_search_recording;
+                }
+                Task::none()
+            }
+            SettingsMessage::Record(chord) => {
+                if let Some(a) = self.settings_modal.as_mut()
+                    && a.keymap_search_recording
+                {
+                    a.keymap_search_recording = false;
+                    a.set_text(SettingsField::KeymapSearch, chord);
+                    a.keymap_search_exact = true;
+                    return Task::none();
+                }
+                let Some(a) = self
+                    .settings_modal
+                    .as_mut()
+                    .filter(|a| a.keymap_editing.is_some())
+                else {
+                    return Task::none();
+                };
+                a.set_text(SettingsField::KeymapChord, chord);
+                let task = self.save_keymap_override();
+                if let Some(a) = self.settings_modal.as_mut()
+                    && a.error(SettingsField::KeymapChord).is_none()
+                {
+                    a.keymap_editing = None;
+                }
+                task
+            }
+            SettingsMessage::RevertGpu => {
+                let h = self.boot_hardware.clone();
+                self.mutate_settings(None, |s| {
+                    s.hardware.gpu_adapter = h.gpu_adapter;
+                    s.hardware.zero_copy_policy = h.zero_copy_policy;
+                })
+            }
+            SettingsMessage::ClearFavorites => {
+                self.mutate_settings(None, |s| s.appearance.effect_favorites.clear())
+            }
+            SettingsMessage::Dimensions(size) => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.custom_size = size.is_none();
+                }
+                let Some((w, h)) = size else {
+                    return Task::none();
+                };
+                self.canvas_preset(
+                    [SettingsField::DefaultWidth, SettingsField::DefaultHeight],
+                    |c| {
+                        c.width = w;
+                        c.height = h;
+                    },
+                )
+            }
+            SettingsMessage::Fps(rate) => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.custom_fps = rate.is_none();
+                }
+                let Some((n, d)) = rate else {
+                    return Task::none();
+                };
+                self.canvas_preset(
+                    [SettingsField::DefaultFpsNum, SettingsField::DefaultFpsDen],
+                    |c| c.fps = kerframe_core::Rational::new(n, d),
+                )
+            }
+            SettingsMessage::CopySummary
+            | SettingsMessage::CopyMcpToken
+            | SettingsMessage::CopyMcpSnippet => {
+                let Some(a) = self.settings_modal.as_mut() else {
+                    return Task::none();
+                };
+                let content = match message {
+                    SettingsMessage::CopyMcpToken => a.mcp_token.clone(),
+                    SettingsMessage::CopyMcpSnippet => a.mcp_snippet(),
+                    _ => a.diagnostics_banner.clone().unwrap_or_default(),
+                };
+                let now = std::time::Instant::now();
+                a.copied_at = Some(now);
+                Task::batch([
+                    iced::clipboard::write(content),
+                    Task::perform(
+                        async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            now
+                        },
+                        |stamp| Message::Settings(SettingsMessage::ClearCopyNotice(stamp)),
+                    ),
+                ])
+            }
+            SettingsMessage::ClearCopyNotice(stamp) => {
+                if let Some(a) = self.settings_modal.as_mut()
+                    && a.copied_at == Some(stamp)
+                {
+                    a.copied_at = None;
+                }
+                Task::none()
+            }
+            SettingsMessage::SystemSummary(system) => {
+                let summary = self.diagnostics_summary();
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.diagnostics_banner = Some(format!("{summary}\n{system}"));
+                }
+                Task::none()
+            }
+            SettingsMessage::OpenFile => open_settings_file(self.settings.clone()),
+            SettingsMessage::FileOpened(result) => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.status = result.err();
+                }
+                Task::none()
+            }
+            SettingsMessage::FontNames(names) => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.font_names = names;
+                }
+                Task::none()
+            }
             SettingsMessage::Open => self.open_settings_modal(),
             SettingsMessage::Close => {
                 self.close_settings_modal();
@@ -50,6 +240,14 @@ impl App {
                 let mut tasks = Vec::new();
                 if let Some(state) = self.settings_modal.as_mut() {
                     state.tab = tab;
+                    state.keymap_search_recording = false;
+                    state.query.clear();
+                    state.keymap_editing = None;
+                    state.dropdown = false;
+                    tasks.push(iced::widget::operation::snap_to(
+                        crate::settings_modal::layout::BODY,
+                        iced::widget::scrollable::RelativeOffset::START,
+                    ));
                     state.status = None;
                 }
                 if tab == crate::settings_modal::SettingsTab::Audio
@@ -115,6 +313,7 @@ impl App {
                 let chord = effective_chord(&state.draft, &action).unwrap_or_default();
                 state.set_text(SettingsField::KeymapAction, action.clone());
                 state.set_text(SettingsField::KeymapChord, chord);
+                state.keymap_search_recording = false;
                 state.keymap_editing = Some(action);
                 state.clear_error(SettingsField::KeymapAction);
                 state.clear_error(SettingsField::KeymapChord);
@@ -193,7 +392,7 @@ impl App {
                         Ok(probes) => {
                             let count = probes.len();
                             state.codec_probes = probes;
-                            state.probes_status = Some(format!("{count} encoder probes loaded."));
+                            state.probes_status = Some(format!("{count} encoders checked."));
                         }
                         Err(error) => {
                             state.probes_status = Some(format!("Probe failed: {error}"));
@@ -287,6 +486,9 @@ impl App {
             SettingsMessage::ExportTemplatesLoaded(templates) => {
                 if let Some(state) = self.settings_modal.as_mut() {
                     state.export_templates = templates;
+                    if state.status.as_deref() == Some("Reloading custom templates…") {
+                        state.status = None;
+                    }
                 }
                 Task::none()
             }
@@ -312,24 +514,6 @@ impl App {
             }
             SettingsMessage::SetMcpTransport(transport) => {
                 self.mutate_settings(None, |s| s.mcp.transport = transport)
-            }
-            SettingsMessage::CopyMcpToken => {
-                let Some(token) = self.settings_modal.as_mut().map(|state| {
-                    state.status = Some("Bearer token copied to clipboard.".to_owned());
-                    state.mcp_token.clone()
-                }) else {
-                    return Task::none();
-                };
-                iced::clipboard::write::<Message>(token)
-            }
-            SettingsMessage::CopyMcpSnippet => {
-                let Some(snippet) = self.settings_modal.as_mut().map(|state| {
-                    state.status = Some("MCP JSON snippet copied to clipboard.".to_owned());
-                    state.mcp_snippet()
-                }) else {
-                    return Task::none();
-                };
-                iced::clipboard::write::<Message>(snippet)
             }
             SettingsMessage::DiagnosticsRefresh => {
                 let gpu = self.gpu_slot.current().map(|context| context.diagnostics());
@@ -364,14 +548,28 @@ impl App {
             self.mcp_session_token.clone(),
             gpu,
         );
+        state.boot_hardware = self.boot_hardware.clone();
         state.diagnostics_banner = Some(banner);
         state.audio_loading = true;
         state.cache_loading = true;
         state.probes_running = true;
         let cache_task = refresh_cache_usage_task(&self.settings);
         let identity = self.codec_probe_identity();
+        state.fit_to_window(&self.tokens, self.viewport_size);
         self.settings_modal = Some(state);
         Task::batch(vec![
+            self.diagnostics.as_ref().map_or_else(Task::none, |d| {
+                let summary = d.system_summary;
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(summary)
+                            .await
+                            .unwrap_or_default()
+                    },
+                    |v| Message::Settings(SettingsMessage::SystemSummary(v)),
+                )
+            }),
+            font_names_task(),
             refresh_audio_outputs_task(),
             cache_task,
             refresh_export_templates_task(),
@@ -404,15 +602,39 @@ impl App {
         );
         let ffmpeg = kerframe_media::ffmpeg_runtime_info();
         format!(
-            "Kerframe {}\nGPU: {gpu}\nFFmpeg: avcodec {} · avformat {} · {} ({})\nAudio: {}\nProject: {}",
+            "Kerframe: {}\nGPU: {gpu}\nFFmpeg: avcodec {} · avformat {} · {} ({})\nAudio: {} · {} · {}",
             env!("CARGO_PKG_VERSION"),
             ffmpeg.avcodec,
             ffmpeg.avformat,
             ffmpeg.build_type,
             ffmpeg.license,
             self.transport.status_text(),
-            self.snapshot.project().metadata.name,
+            self.settings
+                .hardware
+                .audio_host
+                .as_deref()
+                .unwrap_or("Default host"),
+            self.settings
+                .hardware
+                .audio_device
+                .as_deref()
+                .unwrap_or("System default"),
         )
+    }
+
+    fn canvas_preset(
+        &mut self,
+        fields: [SettingsField; 2],
+        change: impl FnOnce(&mut kerframe_core::CanvasSettings),
+    ) -> Task<Message> {
+        let task = self.mutate_settings(None, |s| change(&mut s.general.default_canvas));
+        if let Some(a) = self.settings_modal.as_mut() {
+            for f in fields {
+                a.clear_error(f);
+                a.sync_text_field(f);
+            }
+        }
+        task
     }
 
     fn mutate_settings(
@@ -473,6 +695,9 @@ impl App {
             && tokens != self.tokens
         {
             self.tokens = tokens;
+            if let Some(state) = self.settings_modal.as_mut() {
+                state.fit_to_window(&self.tokens, self.viewport_size);
+            }
             self.theme_generation = self.theme_generation.wrapping_add(1);
             self.clear_timeline_caches();
             *self.timeline_key.borrow_mut() = None;
@@ -543,66 +768,14 @@ impl App {
         };
         let tab = state.tab;
         let mut candidate = state.draft.clone();
-        match tab {
-            crate::settings_modal::SettingsTab::General => {
-                candidate.general = kerframe_core::GeneralSettings::default();
-            }
-            crate::settings_modal::SettingsTab::Appearance => {
-                candidate.theme = AppSettings::default().theme;
-                candidate.theme_overrides = kerframe_core::ThemeOverrides::default();
-                candidate.appearance = kerframe_core::AppearanceSettings::default();
-            }
-            crate::settings_modal::SettingsTab::Keymaps => {
-                candidate.keymap_layout = kerframe_core::KeymapLayout::default();
-                candidate.keymap_overrides.clear();
-            }
-            crate::settings_modal::SettingsTab::GpuRender => {
-                candidate.hardware.gpu_adapter = GpuAdapterPolicy::default();
-                candidate.hardware.zero_copy_policy = ZeroCopyPolicy::default();
-                candidate.hardware.scrub_downscale_enabled = true;
-                candidate.hardware.scrub_debounce_ms = 60;
-                candidate.hardware.scrub_min_scale = PreviewScale::Eighth;
-            }
-            crate::settings_modal::SettingsTab::Hardware => {
-                candidate.hardware.hw_decode = kerframe_core::HwDecodePolicy::default();
-                candidate.hardware.hw_decode_by_codec.clear();
-                candidate.hardware.hw_decode_sessions = SessionLimit::default();
-                candidate.hardware.cpu_decode_threads = ThreadLimit::default();
-                candidate.hardware.cpu_export_threads = ThreadLimit::default();
-            }
-            crate::settings_modal::SettingsTab::CacheStorage => {
-                candidate.hardware.l1_vram_limit = MemoryLimit::Auto;
-                candidate.hardware.l2_ram_limit = MemoryLimit::Auto;
-                candidate.hardware.l3_total_limit = MemoryLimit::Auto;
-                candidate.hardware.l3_quotas = kerframe_core::L3Quotas::default();
-                candidate.hardware.l3_cache_dir = None;
-            }
-            crate::settings_modal::SettingsTab::Proxies => {
-                candidate.hardware.auto_proxy_policy = AutoProxyPolicy::default();
-                candidate.hardware.proxy_codec = kerframe_core::ProxyCodec::default();
-                candidate.hardware.proxy_scale = kerframe_core::ProxyScale::default();
-                candidate.hardware.proxy_dir = None;
-            }
-            crate::settings_modal::SettingsTab::Audio => {
-                candidate.hardware.audio_host = None;
-                candidate.hardware.audio_device = None;
-                candidate.hardware.audio_sample_rate = None;
-                candidate.hardware.audio_buffer_frames = None;
-                candidate.hardware.audio_default_micro_fade_us = 5_000;
-                candidate.hardware.audio_reconnect = true;
-            }
-            crate::settings_modal::SettingsTab::Export => {
-                candidate.export_defaults = kerframe_core::ExportDefaults::default();
-            }
-            crate::settings_modal::SettingsTab::Mcp => {
-                candidate.mcp = kerframe_core::McpSettings::default();
-            }
-            crate::settings_modal::SettingsTab::Diagnostics => {}
-        }
+        tab.restore_defaults(&mut candidate);
         let task = self.commit_settings_candidate(candidate.clone(), None);
         if self.settings == candidate
             && let Some(state) = self.settings_modal.as_mut()
         {
+            state.custom_size = false;
+            state.custom_fps = false;
+            state.keymap_search_recording = false;
             state.clear_errors();
             state.keymap_editing = None;
             state.sync_text_all();
@@ -732,6 +905,7 @@ impl App {
         {
             state.clear_error(SettingsField::KeymapAction);
             state.clear_error(SettingsField::KeymapChord);
+            state.keymap_search_recording = false;
             state.keymap_editing = Some(action);
         }
         task
@@ -776,8 +950,11 @@ impl App {
 
     fn rerun_codec_probes(&mut self) -> Task<Message> {
         if let Some(state) = self.settings_modal.as_mut() {
+            if state.probes_running {
+                return Task::none();
+            }
             state.probes_running = true;
-            state.probes_status = Some("Running isolated codec probes…".to_owned());
+            state.probes_status = Some("Checking encoders…".to_owned());
         }
         codec_probes_task(true, self.codec_probe_identity())
     }

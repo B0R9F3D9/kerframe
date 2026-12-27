@@ -415,6 +415,26 @@ pub fn pick_list_style(tokens: &ThemeTokens, highlighted: bool) -> pick_list::St
     }
 }
 
+pub(crate) fn thin_scrollbar(
+    t: &ThemeTokens,
+    theme: &iced::Theme,
+    status: iced::widget::scrollable::Status,
+) -> iced::widget::scrollable::Style {
+    use iced::widget::scrollable::{self, Status};
+    let mut style = scrollable::default(theme, status);
+    let rail = &mut style.vertical_rail;
+    rail.background = None;
+    rail.border = Default::default();
+    rail.scroller.background = match status {
+        Status::Dragged { .. } => t.ui.text_muted.to_iced(),
+        Status::Hovered { .. } => t.ui.border_strong.to_iced().scale_alpha(0.75),
+        _ => t.ui.border_strong.to_iced().scale_alpha(0.45),
+    }
+    .into();
+    rail.scroller.border = Border::default().rounded(t.metrics.radius_sm);
+    style
+}
+
 #[cfg(test)]
 mod tests {
     use iced::widget::button;

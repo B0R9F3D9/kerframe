@@ -580,7 +580,56 @@ impl App {
             } else {
                 Subscription::none()
             },
-            iced::event::listen_with(runtime_event_message),
+            if self
+                .settings_modal
+                .as_ref()
+                .is_some_and(|a| a.probes_running || a.cache_loading)
+            {
+                iced::time::every(Duration::from_millis(100)).map(|_| {
+                    Message::Settings(crate::settings_modal::SettingsMessage::LoadingFrame)
+                })
+            } else {
+                Subscription::none()
+            },
+            if let Some(modal) = &self.settings_modal {
+                if modal.keymap_editing.is_some() || modal.keymap_search_recording {
+                    iced::event::listen_with(|event, _, _| {
+                        crate::settings_modal::key_event(event, false).map(Message::Settings)
+                    })
+                } else {
+                    iced::event::listen_with(|event, _, _| match crate::settings_modal::key_event(
+                        event, true,
+                    )? {
+                        crate::settings_modal::SettingsMessage::Record(_) => None,
+                        msg => Some(Message::Settings(msg)),
+                    })
+                }
+            } else {
+                iced::event::listen_with(|event, status, window| {
+                    (matches!(
+                        event,
+                        iced::Event::Window(iced::window::Event::FileDropped(_))
+                    ) || (status == iced::event::Status::Ignored
+                        && matches!(
+                            event,
+                            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+                        )))
+                    .then_some((event, status, window))
+                })
+                .with((
+                    self.settings.keymap_layout == kerframe_core::KeymapLayout::Vegas,
+                    self.settings.keymap_overrides.clone(),
+                ))
+                .filter_map(|((vegas, bindings), (event, status, window))| {
+                    if let Some(crate::settings_modal::SettingsMessage::Record(chord)) =
+                        crate::settings_modal::key_event(event.clone(), false)
+                        && let Some(mapped) = update::custom_shortcut(&chord, vegas, &bindings)
+                    {
+                        return mapped;
+                    }
+                    runtime_event_message(event, status, window)
+                })
+            },
             window_open,
             window_close,
             window_resize,

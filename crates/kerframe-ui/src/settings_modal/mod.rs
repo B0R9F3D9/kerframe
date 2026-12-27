@@ -21,6 +21,8 @@ use kerframe_render::device::GpuDiagnosticDetails;
 
 pub mod layout;
 pub mod tabs;
+mod wheel;
+mod widgets;
 pub(crate) use tabs::keymaps::{action_label, conflict_for, effective_chord};
 
 /// The eleven Settings tabs in sidebar order.
@@ -55,14 +57,76 @@ impl SettingsTab {
         Self::Diagnostics,
     ];
 
+    pub(crate) fn restore_defaults(self, settings: &mut AppSettings) {
+        let defaults = AppSettings::default();
+        match self {
+            Self::General => {
+                settings.general = defaults.general;
+            }
+            Self::Appearance => {
+                settings.theme = defaults.theme;
+                settings.theme_overrides = defaults.theme_overrides;
+                settings.appearance = defaults.appearance;
+                settings.lock_viewport_neutral = defaults.lock_viewport_neutral;
+            }
+            Self::Keymaps => {
+                settings.keymap_layout = defaults.keymap_layout;
+                settings.keymap_overrides = defaults.keymap_overrides;
+            }
+            Self::GpuRender => {
+                settings.hardware.gpu_adapter = defaults.hardware.gpu_adapter;
+                settings.hardware.zero_copy_policy = defaults.hardware.zero_copy_policy;
+                settings.hardware.scrub_downscale_enabled =
+                    defaults.hardware.scrub_downscale_enabled;
+                settings.hardware.scrub_debounce_ms = defaults.hardware.scrub_debounce_ms;
+                settings.hardware.scrub_min_scale = defaults.hardware.scrub_min_scale;
+            }
+            Self::Hardware => {
+                settings.hardware.hw_decode = defaults.hardware.hw_decode;
+                settings.hardware.hw_decode_by_codec = defaults.hardware.hw_decode_by_codec;
+                settings.hardware.hw_decode_sessions = defaults.hardware.hw_decode_sessions;
+                settings.hardware.cpu_decode_threads = defaults.hardware.cpu_decode_threads;
+                settings.hardware.cpu_export_threads = defaults.hardware.cpu_export_threads;
+            }
+            Self::CacheStorage => {
+                settings.hardware.l1_vram_limit = defaults.hardware.l1_vram_limit;
+                settings.hardware.l2_ram_limit = defaults.hardware.l2_ram_limit;
+                settings.hardware.l3_total_limit = defaults.hardware.l3_total_limit;
+                settings.hardware.l3_quotas = defaults.hardware.l3_quotas;
+                settings.hardware.l3_cache_dir = defaults.hardware.l3_cache_dir;
+            }
+            Self::Proxies => {
+                settings.hardware.auto_proxy_policy = defaults.hardware.auto_proxy_policy;
+                settings.hardware.proxy_codec = defaults.hardware.proxy_codec;
+                settings.hardware.proxy_scale = defaults.hardware.proxy_scale;
+                settings.hardware.proxy_dir = defaults.hardware.proxy_dir;
+            }
+            Self::Audio => {
+                settings.hardware.audio_host = defaults.hardware.audio_host;
+                settings.hardware.audio_device = defaults.hardware.audio_device;
+                settings.hardware.audio_sample_rate = defaults.hardware.audio_sample_rate;
+                settings.hardware.audio_buffer_frames = defaults.hardware.audio_buffer_frames;
+                settings.hardware.audio_default_micro_fade_us =
+                    defaults.hardware.audio_default_micro_fade_us;
+                settings.hardware.audio_reconnect = defaults.hardware.audio_reconnect;
+            }
+            Self::Export => {
+                settings.export_defaults = defaults.export_defaults;
+            }
+            Self::Mcp => {
+                settings.mcp = defaults.mcp;
+            }
+            Self::Diagnostics => {}
+        }
+    }
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::General => "General",
-            Self::Appearance => "Appearance & Typography",
+            Self::Appearance => "Appearance",
             Self::Keymaps => "Keymaps",
             Self::GpuRender => "GPU & Render",
-            Self::Hardware => "Hardware Decode & Encode",
+            Self::Hardware => "Decode & Encode",
             Self::CacheStorage => "Cache & Storage",
             Self::Proxies => "Proxies",
             Self::Audio => "Audio Hardware",
@@ -151,9 +215,9 @@ impl LimitField {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
-            Self::L1Vram => "Converted-layer texture budget; 0 MiB is rejected.",
-            Self::L2Ram => "Decoded-frame RAM cache; 0 MiB is rejected.",
-            Self::L3Total => "Disk cache budget; 0 MiB disables L3 retention.",
+            Self::L1Vram => "GPU memory for composited layers.",
+            Self::L2Ram => "Memory for decoded frames.",
+            Self::L3Total => "Set to zero to disable disk caching.",
             Self::AudioConform => "Separate audio conform/peaks disk quota; 0 disables it.",
             Self::Proxies => "Separate All-Intra proxies disk quota; 0 disables it.",
             Self::Thumbnails => "Separate filmstrip thumbnail disk quota; 0 disables it.",
@@ -207,6 +271,27 @@ pub struct ExportTemplateInfo {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingsMessage {
     Open,
+    Search(String),
+    FocusSearch,
+    Escape,
+    Dropdown(bool),
+    Selected(Box<SettingsMessage>),
+    OpenFile,
+    RevertGpu,
+    Dimensions(Option<(u32, u32)>),
+    Fps(Option<(i64, i64)>),
+    ClearFavorites,
+    Record(String),
+    HoverEncoder(Option<String>),
+    ToggleShortcutSearch,
+    RefreshCache,
+    LoadingFrame,
+    CopySummary,
+    ClearCopyNotice(std::time::Instant),
+    SystemSummary(String),
+    FileOpened(Result<(), String>),
+    FontNames(Vec<(String, bool)>),
+
     Close,
     SelectTab(SettingsTab),
     ResetTab,
@@ -290,6 +375,12 @@ pub enum SettingsMessage {
 /// Full mutable state of the open Settings modal (never persisted directly).
 #[derive(Clone, Debug)]
 pub struct SettingsModalState {
+    pub query: String,
+    pub dropdown: bool,
+    pub menu_epoch: u64,
+    pub custom_fps: bool,
+    pub custom_size: bool,
+    pub font_names: Vec<(String, bool)>,
     pub tab: SettingsTab,
     pub draft: AppSettings,
     pub text: BTreeMap<SettingsField, String>,
@@ -303,14 +394,20 @@ pub struct SettingsModalState {
     pub cache_loading: bool,
     pub cache_status: Option<String>,
     pub cache_error: Option<String>,
+    pub hovered_encoder: Option<String>,
     pub codec_probes: Vec<EncoderInfo>,
     pub probes_running: bool,
     pub probes_status: Option<String>,
     pub export_templates: Vec<ExportTemplateInfo>,
+    pub keymap_search_recording: bool,
+    pub keymap_search_exact: bool,
+    fitted_tokens: Option<crate::theme::ThemeTokens>,
+    pub loading_frame: usize,
     pub keymap_editing: Option<String>,
     pub mcp_token: String,
     pub test_tone_active: bool,
     pub status: Option<String>,
+    pub copied_at: Option<std::time::Instant>,
     pub pipeline_status: Option<String>,
     pub diagnostics_banner: Option<String>,
 }
@@ -324,6 +421,12 @@ impl SettingsModalState {
         gpu_diagnostics: Option<GpuDiagnosticDetails>,
     ) -> Self {
         let mut state = Self {
+            query: String::new(),
+            dropdown: false,
+            menu_epoch: 0,
+            custom_fps: false,
+            custom_size: false,
+            font_names: Vec::new(),
             tab: SettingsTab::General,
             draft: settings.clone(),
             text: BTreeMap::new(),
@@ -337,14 +440,20 @@ impl SettingsModalState {
             cache_loading: false,
             cache_status: None,
             cache_error: None,
+            hovered_encoder: None,
             codec_probes: Vec::new(),
             probes_running: false,
             probes_status: None,
             export_templates: Vec::new(),
+            keymap_search_recording: false,
+            keymap_search_exact: false,
+            fitted_tokens: None,
+            loading_frame: 0,
             keymap_editing: None,
             mcp_token,
             test_tone_active: false,
             status: None,
+            copied_at: None,
             pipeline_status: None,
             diagnostics_banner: None,
         };
@@ -384,7 +493,21 @@ impl SettingsModalState {
         self.errors.clear();
     }
 
+    pub(crate) fn fit_to_window(&mut self, tokens: &crate::theme::ThemeTokens, window: iced::Size) {
+        // Keep the scale control reachable even when the editor exceeds the viewport.
+        let size = layout::modal_dimensions(window);
+        let limit = (size.width / 650.).min(size.height / 460.).max(0.5);
+        self.fitted_tokens = (tokens.ui_scale > limit).then(|| {
+            let mut fitted = tokens.clone();
+            fitted.ui_scale = limit;
+            fitted
+        });
+    }
+
     pub fn set_text(&mut self, field: SettingsField, value: impl Into<String>) {
+        if field == SettingsField::KeymapSearch {
+            self.keymap_search_exact = false;
+        }
         self.text.insert(field, value.into());
     }
 
@@ -505,7 +628,9 @@ fn format_field(settings: &AppSettings, field: SettingsField) -> Option<String> 
         SettingsField::UiFont => settings.appearance.ui_font.clone().unwrap_or_default(),
         SettingsField::MonoFont => settings.appearance.mono_font.clone().unwrap_or_default(),
         SettingsField::BaseFontSize => format_f32(settings.appearance.base_font_size),
-        SettingsField::UiScale => format_f32(settings.appearance.ui_scale),
+        SettingsField::UiScale => {
+            ((settings.appearance.ui_scale * 10000.).round() / 100.).to_string()
+        }
         SettingsField::ScrubDebounce => settings.hardware.scrub_debounce_ms.to_string(),
         SettingsField::HwDecodeSessions => match settings.hardware.hw_decode_sessions {
             SessionLimit::Auto => "auto".to_owned(),
@@ -535,7 +660,9 @@ fn format_field(settings: &AppSettings, field: SettingsField) -> Option<String> 
             .hardware
             .audio_buffer_frames
             .map_or_else(String::new, |frames| frames.to_string()),
-        SettingsField::AudioMicroFade => settings.hardware.audio_default_micro_fade_us.to_string(),
+        SettingsField::AudioMicroFade => {
+            (settings.hardware.audio_default_micro_fade_us as f64 / 1000.).to_string()
+        }
         SettingsField::ExportOutputDir => format_path(settings.export_defaults.output_dir.as_ref()),
         SettingsField::ExportTargetLufs => {
             format_optional_f32(settings.export_defaults.target_lufs)
@@ -589,6 +716,47 @@ pub fn view<'a>(
     tokens: &'a crate::theme::ThemeTokens,
     window_size: iced::Size,
 ) -> iced::Element<'a, SettingsMessage> {
-    let tab_content = tabs::tab_content(state, tokens);
-    layout::modal_shell(state, tokens, window_size, tab_content)
+    layout::modal_shell(
+        state,
+        state.fitted_tokens.as_ref().unwrap_or(tokens),
+        window_size,
+    )
+}
+
+pub(crate) fn key_event(event: iced::Event, search: bool) -> Option<SettingsMessage> {
+    use iced::keyboard::{Event, Key, key::Named};
+    let iced::Event::Keyboard(Event::KeyPressed {
+        key,
+        modifiers,
+        repeat: false,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    let name = match key {
+        Key::Named(Named::Escape) => return Some(SettingsMessage::Escape),
+        Key::Named(Named::Control | Named::Alt | Named::Shift | Named::Super | Named::Meta) => {
+            return None;
+        }
+        Key::Named(k) => format!("{k:?}"),
+        Key::Character(c) if search && modifiers.command() && c.eq_ignore_ascii_case("f") => {
+            return Some(SettingsMessage::FocusSearch);
+        }
+        Key::Character(c) => c.to_uppercase(),
+        _ => return None,
+    };
+    let mut chord = String::new();
+    for (active, label) in [
+        (modifiers.control(), "Ctrl+"),
+        (modifiers.alt(), "Alt+"),
+        (modifiers.shift(), "Shift+"),
+        (modifiers.logo(), "Super+"),
+    ] {
+        if active {
+            chord.push_str(label);
+        }
+    }
+    chord.push_str(&name);
+    Some(SettingsMessage::Record(chord))
 }
