@@ -13,6 +13,7 @@
     "text_primary": "#4c4f69",
     "text_secondary": "#5c5f77",
     "text_muted": "#7c7f93",
+    "match_highlight": "#8839ef",
     "accent": "#1e66f5",
     "accent_foreground": "#eff1f5",
     "danger": "#d20f39",

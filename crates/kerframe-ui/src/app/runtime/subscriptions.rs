@@ -591,7 +591,28 @@ impl App {
             } else {
                 Subscription::none()
             },
-            if let Some(modal) = &self.settings_modal {
+            if self.palette.open {
+                iced::event::listen_with(|event, _, _| {
+                    if matches!(
+                        event,
+                        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+                    ) {
+                        Some(event)
+                    } else {
+                        None
+                    }
+                })
+                .with(
+                    crate::settings_modal::tabs::keymaps::effective_chord(
+                        &self.settings,
+                        "command_palette",
+                    )
+                    .unwrap_or_default(),
+                )
+                .filter_map(|(toggle, event)| {
+                    crate::app::command_palette::key(event, &toggle).map(Message::Palette)
+                })
+            } else if let Some(modal) = &self.settings_modal {
                 if modal.keymap_editing.is_some() || modal.keymap_search_recording {
                     iced::event::listen_with(|event, _, _| {
                         crate::settings_modal::key_event(event, false).map(Message::Settings)

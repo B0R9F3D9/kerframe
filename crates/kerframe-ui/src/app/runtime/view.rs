@@ -78,7 +78,15 @@ impl App {
             .width(Fill)
             .height(Fill)
             .into();
-        self.toast(editor)
+        let editor = self.toast(editor);
+        if self.palette.open {
+            iced::widget::stack![editor, self.palette_view()]
+                .width(Fill)
+                .height(Fill)
+                .into()
+        } else {
+            editor
+        }
     }
 
     pub(crate) fn editor_view<'a>(&'a self, size: iced::Size) -> Element<'a, Message> {
@@ -976,6 +984,19 @@ impl App {
             }
         }
         right = right
+            .push(
+                iced::widget::tooltip(
+                    self.control_button(
+                        ">_",
+                        false,
+                        true,
+                        Message::Palette(crate::app::command_palette::Event::Toggle),
+                    ),
+                    text("Command Palette").size(11. * scale),
+                    iced::widget::tooltip::Position::Bottom,
+                )
+                .style(|_| style::tooltip_box(&self.tokens)),
+            )
             .push(self.control_button("Export", true, true, Message::Action(Action::Export)))
             .push(self.control_button(
                 "Settings",
