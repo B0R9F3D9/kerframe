@@ -15,7 +15,7 @@
 3. **100% WYSIWYG:** превью, экспорт и MCP-рендер (`render_frame`/`render_frames_batch`/`render_contact_sheet`) используют один GPU-композитор и общие шейдеры.
 4. **Прозрачность:** пользователь видит GPU-бэкенд, декодер, энкодер, VRAM-кэш, тайминги стадий и ETA.
 5. **Нативный Rust UI и движок:** `iced` + `wgpu` + `rsmpeg` + `cpal`.
-6. **IDE-grade UI и темы:** `Shadcn Zinc` по умолчанию, Command Palette (`Ctrl+K`), JSON-темы и горячие клавиши.
+6. **IDE-grade UI и темы:** `Shadcn Zinc` по умолчанию, Command Palette (`DESIGN_SYSTEM.md` 2.1), JSON-темы и горячие клавиши.
 
 ### Non-Goals
 

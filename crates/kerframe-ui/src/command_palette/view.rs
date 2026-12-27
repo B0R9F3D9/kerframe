@@ -87,7 +87,7 @@ impl App {
             mouse_area(space().width(Fill).height(Fill)).on_press(M::Palette(Event::Close)),
         )
         .style(move |_| container::Style {
-            background: Some(t.ui.bg_base.to_iced().scale_alpha(0.20).into()),
+            background: Some(t.ui.palette_backdrop.to_iced().into()),
             ..Default::default()
         });
         stack![
@@ -216,8 +216,7 @@ impl App {
         .height(28. * s)
         .padding([0., 10. * s]);
         if let Some(id) = c.and_then(|c| c.binding) {
-            let assigned =
-                keymaps::effective_chord(&self.settings, id).is_some_and(|s| !s.is_empty());
+            let assigned = keymaps::effective_chord(&self.settings, id).is_some();
             bar = bar.push(control(
                 if assigned {
                     "Change Keybinding…"

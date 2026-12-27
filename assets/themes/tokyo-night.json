@@ -14,6 +14,7 @@
     "text_secondary": "#a9b1d6",
     "text_muted": "#565f89",
     "match_highlight": "#7aa2f7",
+    "palette_backdrop": "#16161e33",
     "accent": "#7aa2f7",
     "accent_foreground": "#16161e",
     "danger": "#f7768e",

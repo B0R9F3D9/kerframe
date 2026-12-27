@@ -91,7 +91,11 @@ impl App {
                 .to_string_lossy();
             v.push(
                 C::new(
-                    format!("recent: {name} · {dir}"),
+                    if dir.is_empty() {
+                        format!("recent: {name}")
+                    } else {
+                        format!("recent: {name} · {dir}")
+                    },
                     M::OpenRecent(path.clone()),
                 )
                 .id(format!("recent/{}", path.display())),
@@ -107,9 +111,12 @@ impl App {
         let clip = |label, act| C::new(label, M::Action(act)).needs(selected, "Select a clip");
         let clips = timeline.tracks.iter().flat_map(|t| &t.clips);
         let primary = self.primary_selected_clip();
-        let can_split = clips.clone().any(|c| {
-            Some(&c.id) == primary.as_ref() && c.timeline_start < now && now < c.timeline_end()
-        });
+        let can_split = primary
+            .as_ref()
+            .and_then(|id| self.snapshot.project().find_clip(id))
+            .is_some_and(|(track, _, c)| {
+                !track.locked && c.timeline_start < now && now < c.timeline_end()
+            });
         let linked = clips
             .clone()
             .any(|c| self.selected_clips.contains(&c.id) && c.link_group.is_some());
@@ -203,14 +210,7 @@ impl App {
             }),
             "No marker here",
         ));
-        let gap = timeline.tracks.iter().find(|t| {
-            !t.locked
-                && t.clips.iter().any(|c| c.timeline_start > now)
-                && !t
-                    .clips
-                    .iter()
-                    .any(|c| c.timeline_start <= now && now < c.timeline_end())
-        });
+        let gap = ripple_gap_target(&timeline.tracks, now);
         v.push(edit(
             "edit: ripple delete gap at playhead",
             gap.map(|t| EditCommand::RippleDeleteGap {
@@ -253,7 +253,9 @@ impl App {
                 .needs(!active, "Switch to program"),
             C::new("timeline: set work area out", M::Action(Action::Out))
                 .needs(!active, "Switch to program"),
-            C::new("timeline: clear work area", M::Action(Action::Clear)),
+            C::new("timeline: clear work area", M::Action(Action::Clear))
+                .needs(area.is_some(), "No work area")
+                .needs(!active, "Switch to program"),
             C::new(
                 "player: switch to program monitor",
                 M::Browser(B::Program(false)),
@@ -557,4 +559,46 @@ impl App {
             }
         }
     }
+}
+
+// RippleDeleteGap closes the target's full gap and shifts every unlocked
+// track at the gap end. Mirror RippleEdit::validate so unavailable gaps are
+// hidden from the palette instead of failing after selection.
+fn ripple_gap_target(
+    tracks: &[std::sync::Arc<kerframe_core::Track>],
+    now: i64,
+) -> Option<&kerframe_core::Track> {
+    tracks
+        .iter()
+        .filter(|track| !track.locked)
+        .find(|target| {
+            let next_index = target.clips.partition_point(|c| c.timeline_start < now);
+            let previous = next_index.checked_sub(1).and_then(|i| target.clips.get(i));
+            if previous.is_some_and(|clip| clip.timeline_end() > now) {
+                return false;
+            }
+            let Some(next) = target.clips.get(next_index) else {
+                return false;
+            };
+            let gap_start = previous.map_or(0, |clip| clip.timeline_end().max(0));
+            let gap_end = next.timeline_start;
+            if now < gap_start || now >= gap_end || gap_end <= gap_start {
+                return false;
+            }
+            let gap = gap_end - gap_start;
+            tracks.iter().filter(|track| !track.locked).all(|track| {
+                let mut previous_end = None;
+                track.clips.iter().all(|clip| {
+                    let start = if clip.timeline_start >= gap_end {
+                        clip.timeline_start - gap
+                    } else {
+                        clip.timeline_start
+                    };
+                    let valid = start >= 0 && previous_end.is_none_or(|end| start >= end);
+                    previous_end = Some(start + clip.duration);
+                    valid
+                })
+            })
+        })
+        .map(std::sync::Arc::as_ref)
 }

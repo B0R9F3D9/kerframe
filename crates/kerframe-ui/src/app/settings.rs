@@ -17,11 +17,6 @@ use crate::settings_modal::{
 };
 
 impl App {
-    /// Opens the modal Settings window and starts background discovery tasks.
-    pub fn open_settings(&mut self) -> Task<Message> {
-        self.handle_settings_message(SettingsMessage::Open)
-    }
-
     #[must_use]
     pub fn settings_modal_state(&self) -> Option<&SettingsModalState> {
         self.settings_modal.as_ref()

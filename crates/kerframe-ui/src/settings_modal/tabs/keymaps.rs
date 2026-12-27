@@ -53,6 +53,7 @@ pub(crate) fn effective_chord(settings: &AppSettings, action: &str) -> Option<St
         .get(action)
         .cloned()
         .or_else(|| default_chord(settings.keymap_layout, action))
+        .filter(|s| !s.trim().is_empty())
 }
 
 #[must_use]

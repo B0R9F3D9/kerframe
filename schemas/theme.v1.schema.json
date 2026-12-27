@@ -42,6 +42,7 @@
         "text_primary": { "$ref": "#/$defs/color" },
         "text_secondary": { "$ref": "#/$defs/color" },
         "text_muted": { "$ref": "#/$defs/color" },
+        "palette_backdrop": { "$ref": "#/$defs/color" },
         "match_highlight": { "$ref": "#/$defs/color" },
         "accent": { "$ref": "#/$defs/color" },
         "accent_foreground": { "$ref": "#/$defs/color" },

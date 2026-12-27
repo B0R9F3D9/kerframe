@@ -10,13 +10,23 @@ fn subsequence(query: &[char], label: &str) -> Option<Hit> {
     if query.len() > chars.len() {
         return None;
     }
+    let title = label
+        .split_once(": ")
+        .map_or(0, |(s, _)| s.chars().count() + 2);
+    // Matching the namespace prefix outranks a title-only match (`setti` opens Settings).
+    let namespace_prefix = title > 0
+        && query.len() <= title - 2
+        && chars
+            .iter()
+            .zip(query)
+            .all(|(c, q)| c.to_lowercase().next() == Some(*q));
     let mut best = None;
     for start in 0..chars.len() {
         if chars[start].to_lowercase().next() != query.first().copied() {
             continue;
         }
         let mut indices = vec![start];
-        let mut score = 0;
+        let mut score = if namespace_prefix { 24 } else { 0 };
         let mut run = 0;
         let mut cursor = start;
         for (n, &q) in query.iter().enumerate() {
@@ -40,14 +50,8 @@ fn subsequence(query: &[char], label: &str) -> Option<Hit> {
         if indices.len() != query.len() {
             continue;
         }
-        let title = label
-            .split_once(": ")
-            .map_or(0, |(s, _)| s.chars().count() + 2);
         if cursor - start == query.len() {
             score += 40;
-            if chars.starts_with(&chars[start..cursor]) && start >= title {
-                score += 28;
-            }
             if start >= title {
                 score += 30;
             }

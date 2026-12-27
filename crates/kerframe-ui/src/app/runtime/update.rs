@@ -727,6 +727,11 @@ impl App {
             .is_ok()
     }
 
+    /// Opens the modal Settings window and starts background discovery tasks.
+    pub fn open_settings(&mut self) -> Task<Message> {
+        self.update(Message::Settings(SettingsMessage::Open))
+    }
+
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         if matches!(
             message,
@@ -734,7 +739,7 @@ impl App {
                 | Message::OpenProjectSettings
                 | Message::CloseRequested
         ) {
-            self.palette.open = false;
+            self.palette.close();
         }
         let task = self.handle_message(message);
         #[cfg(target_os = "macos")]

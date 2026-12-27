@@ -91,7 +91,7 @@ impl State {
             .get(self.selected)
             .map(|e| &self.commands[e.index])
     }
-    fn close(&mut self) {
+    pub(in crate::app) fn close(&mut self) {
         *self = Self {
             mru: std::mem::take(&mut self.mru),
             ..Self::default()
@@ -100,9 +100,15 @@ impl State {
 }
 pub(in crate::app) fn key(event: iced::Event, toggle: &str) -> Option<Event> {
     use iced::keyboard::{Event::KeyPressed, Key, key::Named};
-    let closing = matches!(crate::settings_modal::key_event(event.clone(),false),Some(S::Record(c)) if c.eq_ignore_ascii_case(toggle));
+    // Resolve the toggle before navigation, even if it is rebound to Ctrl+P.
+    let mut chord = event.clone();
+    if let iced::Event::Keyboard(KeyPressed { repeat, .. }) = &mut chord {
+        *repeat = false;
+    }
+    let closing = matches!(crate::settings_modal::key_event(chord,false),Some(S::Record(c)) if c.eq_ignore_ascii_case(toggle));
     let iced::Event::Keyboard(KeyPressed {
         key,
+        physical_key,
         modifiers,
         repeat,
         ..
@@ -111,7 +117,7 @@ pub(in crate::app) fn key(event: iced::Event, toggle: &str) -> Option<Event> {
         return None;
     };
     if closing {
-        return Some(Event::Close);
+        return (!repeat).then_some(Event::Close);
     }
     Some(match key {
         Key::Named(Named::Escape) => Event::Close,
@@ -129,14 +135,21 @@ pub(in crate::app) fn key(event: iced::Event, toggle: &str) -> Option<Event> {
         }
         Key::Character(c) if modifiers.control() && c.eq_ignore_ascii_case("n") => Event::Move(1),
         Key::Character(c) if modifiers.control() && c.eq_ignore_ascii_case("p") => Event::Move(-1),
+        _ if modifiers.control() => match physical_key {
+            iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyN) => Event::Move(1),
+            iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyP) => Event::Move(-1),
+            _ => return None,
+        },
         _ => return None,
     })
 }
 impl App {
     fn palette_scale(&self) -> f32 {
-        self.tokens
-            .ui_scale
-            .min((self.viewport_size.width / 520.).clamp(0.65, 1.5))
+        self.tokens.ui_scale.min(
+            (self.viewport_size.width / 520.)
+                .min(self.viewport_size.height / 170.)
+                .max(0.65),
+        )
     }
     fn list_height(&self) -> f32 {
         let s = self.palette_scale();
@@ -154,6 +167,7 @@ impl App {
                 return Task::none();
             }
             self.dismiss_top_menu();
+            self.browser.set_options_closed();
             self.menu = None;
             self.panel_menu = None;
             self.media_menu = None;
