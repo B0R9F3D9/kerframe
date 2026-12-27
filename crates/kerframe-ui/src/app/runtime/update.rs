@@ -71,6 +71,11 @@ pub(super) fn custom_shortcut(
             continue;
         }
         return Some(Some(match id {
+            "command_palette" => Message::Palette(crate::app::command_palette::Event::Toggle),
+            "add_video_track" => Message::AddTrack(TrackKind::Video),
+            "add_audio_track" => Message::AddTrack(TrackKind::Audio),
+            "add_text_track" => Message::AddTrack(TrackKind::OverlayText),
+            "export_still" => Message::Action(Action::ExportStill),
             "razor" if vegas => Message::SplitSelected,
             "razor" => Message::SetTimelineTool(TimelineTool::Razor),
             "move" => Message::SetTimelineTool(TimelineTool::Move),
@@ -722,7 +727,20 @@ impl App {
             .is_ok()
     }
 
+    /// Opens the modal Settings window and starts background discovery tasks.
+    pub fn open_settings(&mut self) -> Task<Message> {
+        self.update(Message::Settings(SettingsMessage::Open))
+    }
+
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(
+            message,
+            Message::Settings(SettingsMessage::Open)
+                | Message::OpenProjectSettings
+                | Message::CloseRequested
+        ) {
+            self.palette.close();
+        }
         let task = self.handle_message(message);
         #[cfg(target_os = "macos")]
         macos::set_dirty(self.is_project_dirty());
@@ -863,6 +881,7 @@ impl App {
             self.clear_rename_state();
         }
         match message {
+            Message::Palette(event) => self.palette_event(event, Self::handle_message),
             Message::Settings(settings_message) => self.handle_settings_message(settings_message),
             Message::Browser(event) => self.browser_event(event),
             Message::Action(a) => {
@@ -1895,4 +1914,23 @@ fn recorded_shortcut_replaces_the_default_and_vegas_splits() {
         Some(Some(Message::SplitSelected))
     );
     assert_eq!(custom_shortcut("Space", true, &bindings), None);
+}
+
+#[test]
+fn palette_shortcut_follows_override_in_both_layouts() {
+    let mut bindings = BTreeMap::new();
+    let default = if cfg!(target_os = "macos") {
+        "Super+Shift+P"
+    } else {
+        "Ctrl+Shift+P"
+    };
+    let toggle = Some(Some(Message::Palette(
+        crate::app::command_palette::Event::Toggle,
+    )));
+    assert_eq!(custom_shortcut(default, false, &bindings), toggle);
+    bindings.insert("command_palette".into(), "Alt+P".into());
+    for vegas in [false, true] {
+        assert_eq!(custom_shortcut(default, vegas, &bindings), Some(None));
+        assert_eq!(custom_shortcut("Alt+P", vegas, &bindings), toggle);
+    }
 }

@@ -115,6 +115,8 @@ pub struct UiTokens {
     pub text_secondary: HexColor,
     pub text_muted: HexColor,
     pub accent: HexColor,
+    pub match_highlight: HexColor,
+    pub palette_backdrop: HexColor,
     pub accent_foreground: HexColor,
     pub danger: HexColor,
     pub warning: HexColor,
@@ -216,6 +218,8 @@ struct RawUi {
     text_secondary: HexColor,
     text_muted: HexColor,
     accent: HexColor,
+    match_highlight: Option<HexColor>,
+    palette_backdrop: Option<HexColor>,
     accent_foreground: HexColor,
     danger: HexColor,
     warning: HexColor,
@@ -310,6 +314,11 @@ impl RawTheme {
             text_secondary: self.ui.text_secondary,
             text_muted: self.ui.text_muted,
             accent: self.ui.accent,
+            match_highlight: self.ui.match_highlight.unwrap_or(self.ui.accent),
+            palette_backdrop: self
+                .ui
+                .palette_backdrop
+                .unwrap_or_else(|| with_alpha(self.ui.bg_base, 0x33)),
             accent_foreground: self.ui.accent_foreground,
             danger: self.ui.danger,
             warning: self.ui.warning,
@@ -553,6 +562,8 @@ fn apply_override(tokens: &mut ThemeTokens, key: &str, value: &str) -> Result<()
         ("ui", "text_primary") => set_color(&mut tokens.ui.text_primary, value),
         ("ui", "text_secondary") => set_color(&mut tokens.ui.text_secondary, value),
         ("ui", "text_muted") => set_color(&mut tokens.ui.text_muted, value),
+        ("ui", "palette_backdrop") => set_color(&mut tokens.ui.palette_backdrop, value),
+        ("ui", "match_highlight") => set_color(&mut tokens.ui.match_highlight, value),
         ("ui", "accent") => set_color(&mut tokens.ui.accent, value),
         ("ui", "accent_foreground") => set_color(&mut tokens.ui.accent_foreground, value),
         ("ui", "danger") => set_color(&mut tokens.ui.danger, value),
@@ -627,6 +638,8 @@ pub fn fallback_shadcn_zinc() -> ThemeTokens {
             text_secondary: color(161, 161, 170),
             text_muted: color(113, 113, 122),
             accent: color(250, 250, 250),
+            match_highlight: color(129, 140, 248),
+            palette_backdrop: with_alpha(color(9, 9, 11), 0x33),
             accent_foreground: color(9, 9, 11),
             danger: color(239, 68, 68),
             warning: color(234, 179, 8),
@@ -744,6 +757,12 @@ mod tests {
         doc["nle"] = serde_json::json!({"clip_video_bg":"#123","clip_audio_bg":"#345","clip_text_bg":"#678","meter_red":"#abc","future_token":true});
         let t: ThemeTokens = serde_json::from_value(doc.clone()).unwrap();
         assert_eq!(t.ui_scale, 1.);
+        assert_eq!(t.ui.match_highlight, t.ui.accent);
+        let registry = crate::theme::ThemeRegistry::builtin();
+        for id in registry.ids() {
+            let theme = registry.get(id).unwrap();
+            assert_ne!(theme.ui.match_highlight, theme.ui.text_primary);
+        }
         assert_eq!(t.ui.context_menu_bg, t.ui.bg_surface);
         assert_eq!(t.nle.meter_clip, HexColor::parse("#abc").unwrap());
         for (color, border, amount) in [

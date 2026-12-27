@@ -1,6 +1,8 @@
 //! Runtime cycle: bootstrap, update coordinator, subscriptions and view composition.
 
 mod boot;
+#[path = "../../command_palette/mod.rs"]
+pub mod command_palette;
 pub(crate) mod subscriptions;
 pub(crate) mod update;
 mod view;

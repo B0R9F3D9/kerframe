@@ -3,8 +3,18 @@ use super::{
     segments, style, text,
 };
 use kerframe_core::KeymapLayout;
+const PALETTE: &str = if cfg!(target_os = "macos") {
+    "Super+Shift+P"
+} else {
+    "Ctrl+Shift+P"
+};
 /// `(action id, label, PremiereResolve default, Vegas default)`.
 pub(crate) const KEYMAP_ACTIONS: &[(&str, &str, &str, &str)] = &[
+    ("command_palette", "Command Palette", PALETTE, PALETTE),
+    ("add_video_track", "Add Video Track", "", ""),
+    ("add_audio_track", "Add Audio Track", "", ""),
+    ("add_text_track", "Add Text Track", "", ""),
+    ("export_still", "Export Still Frame", "", ""),
     ("razor", "Razor / Split", "C", "S"),
     ("move", "Move / Select Tool", "V", "V"),
     ("add_marker", "Add Marker", "M", "M"),
@@ -43,6 +53,7 @@ pub(crate) fn effective_chord(settings: &AppSettings, action: &str) -> Option<St
         .get(action)
         .cloned()
         .or_else(|| default_chord(settings.keymap_layout, action))
+        .filter(|s| !s.trim().is_empty())
 }
 
 #[must_use]
@@ -208,6 +219,8 @@ pub(super) fn view(p: &mut Page<'_>) {
         let badge = container(
             text(if recording {
                 "Press keys…".into()
+            } else if chord.is_empty() {
+                "Unassigned".into()
             } else {
                 chord
             })

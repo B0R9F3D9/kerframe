@@ -17,11 +17,6 @@ use crate::settings_modal::{
 };
 
 impl App {
-    /// Opens the modal Settings window and starts background discovery tasks.
-    pub fn open_settings(&mut self) -> Task<Message> {
-        self.handle_settings_message(SettingsMessage::Open)
-    }
-
     #[must_use]
     pub fn settings_modal_state(&self) -> Option<&SettingsModalState> {
         self.settings_modal.as_ref()
@@ -231,7 +226,7 @@ impl App {
                 }
                 Task::none()
             }
-            SettingsMessage::Open => self.open_settings_modal(),
+            SettingsMessage::Open => self.open_settings_modal(false),
             SettingsMessage::Close => {
                 self.close_settings_modal();
                 Task::none()
@@ -535,7 +530,7 @@ impl App {
         }
     }
 
-    fn open_settings_modal(&mut self) -> Task<Message> {
+    pub(super) fn open_settings_modal(&mut self, probe: bool) -> Task<Message> {
         if self.settings_modal.is_some() {
             return Task::none();
         }
@@ -573,7 +568,7 @@ impl App {
             refresh_audio_outputs_task(),
             cache_task,
             refresh_export_templates_task(),
-            codec_probes_task(false, identity),
+            codec_probes_task(probe, identity),
         ])
     }
 
@@ -583,7 +578,7 @@ impl App {
         }
     }
 
-    fn diagnostics_summary(&self) -> String {
+    pub(super) fn diagnostics_summary(&self) -> String {
         let gpu = self.gpu_slot.current().map_or_else(
             || "unavailable".to_owned(),
             |context| {
@@ -642,10 +637,10 @@ impl App {
         field: Option<SettingsField>,
         change: impl FnOnce(&mut AppSettings),
     ) -> Task<Message> {
-        let Some(state) = self.settings_modal.as_ref() else {
-            return Task::none();
-        };
-        let mut candidate = state.draft.clone();
+        let mut candidate = self
+            .settings_modal
+            .as_ref()
+            .map_or_else(|| self.settings.clone(), |state| state.draft.clone());
         change(&mut candidate);
         self.commit_settings_candidate(candidate, field)
     }

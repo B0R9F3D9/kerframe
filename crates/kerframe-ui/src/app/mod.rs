@@ -1,6 +1,7 @@
 //! Native `iced` application shell wiring themes, fonts, timeline, player and meters.
 
 mod browser;
+pub use runtime::command_palette;
 mod headers;
 mod importing;
 mod media_panel;
@@ -210,6 +211,7 @@ pub(super) struct ProjectSettingsDraft {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
+    Palette(command_palette::Event),
     Browser(browser::Event),
     OpenAssetSource(AssetId),
     Action(Action),
@@ -532,6 +534,7 @@ struct TimelineKey {
 }
 
 pub struct App {
+    palette: command_palette::State,
     browser: browser::Browser,
     cursor_tracker: Arc<Mutex<iced::Point>>,
     player_viewport: Arc<Mutex<(u32, u32)>>,
