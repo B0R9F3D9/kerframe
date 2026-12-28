@@ -82,15 +82,64 @@ impl RenderDevice {
     /// chroma. Devices provided from outside (e.g. `iced_wgpu`) without the feature take the
     /// `R16Uint`/`Rg16Uint` shader fallback instead.
     pub fn new_headless() -> Result<Self, RenderError> {
-        Self::headless(false)
+        Self::headless_with(false, None)
     }
     /// Enables pass-boundary timing when supported by the adapter.
     pub fn new_benchmark() -> Result<Self, RenderError> {
-        Self::headless(true)
+        Self::headless_with(true, None)
     }
-    fn headless(timing: bool) -> Result<Self, RenderError> {
+    /// Creates an isolated headless device honoring the configured adapter policy.
+    pub fn new_headless_for_policy(
+        policy: &kerframe_core::GpuAdapterPolicy,
+    ) -> Result<Self, RenderError> {
+        match policy {
+            kerframe_core::GpuAdapterPolicy::SoftwareFallback => {
+                Self::headless_with(false, Some(true))
+            }
+            kerframe_core::GpuAdapterPolicy::AutoHighPerformance => {
+                Self::headless_with(false, None)
+            }
+            kerframe_core::GpuAdapterPolicy::AdapterId {
+                vendor_id,
+                device_id,
+                name,
+            } => {
+                let backends = wgpu::Backends::from_env().unwrap_or_else(preferred_backends);
+                let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends,
+                    ..wgpu::InstanceDescriptor::default()
+                });
+                let selected = instance
+                    .enumerate_adapters(backends)
+                    .into_iter()
+                    .find(|adapter| {
+                        let info = adapter.get_info();
+                        info.vendor == *vendor_id
+                            && info.device == *device_id
+                            && (name.is_empty() || info.name == *name)
+                    });
+                match selected {
+                    Some(adapter) => Self::from_headless_adapter(&adapter, false),
+                    None => {
+                        tracing::warn!(
+                            vendor_id,
+                            device_id,
+                            name = %name,
+                            "configured export GPU adapter not found; using automatic selection"
+                        );
+                        Self::headless_with(false, None)
+                    }
+                }
+            }
+        }
+    }
+    fn headless_with(
+        timing: bool,
+        force_software_override: Option<bool>,
+    ) -> Result<Self, RenderError> {
         let backends = wgpu::Backends::from_env().unwrap_or_else(preferred_backends);
-        let force_software = env_flag_enabled("KERFRAME_FORCE_SOFTWARE_ADAPTER");
+        let force_software = force_software_override
+            .unwrap_or_else(|| env_flag_enabled("KERFRAME_FORCE_SOFTWARE_ADAPTER"));
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
             ..wgpu::InstanceDescriptor::default()
@@ -117,11 +166,14 @@ impl RenderDevice {
         }
         let adapter = adapter
             .ok_or_else(|| RenderError::DeviceUnavailable(format!("{backends:?}: {last_error}")))?;
+        Self::from_headless_adapter(&adapter, timing)
+    }
 
+    fn from_headless_adapter(adapter: &wgpu::Adapter, timing: bool) -> Result<Self, RenderError> {
         let info = adapter.get_info();
         let ui_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         let render_device = Self::from_adapter(
-            &adapter,
+            adapter,
             if timing {
                 adapter.features() & wgpu::Features::TIMESTAMP_QUERY
             } else {

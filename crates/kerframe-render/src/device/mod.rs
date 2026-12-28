@@ -1,6 +1,7 @@
 //! Render device creation, shared GPU context and preview present scheduling.
 
 mod diagnostics;
+mod export;
 pub use diagnostics::GpuDiagnosticDetails;
 mod background;
 #[cfg(test)]

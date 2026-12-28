@@ -1144,3 +1144,56 @@ fn cbr_preserves_defaults_and_appends_user_params_in_both_paths() -> Result<(), 
     }
     Ok(())
 }
+
+#[test]
+fn typed_advanced_fields_map_to_canonical_keys_and_user_options_override_last()
+-> Result<(), RenderError> {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
+    let mut config = ExportConfig {
+        output_path: "out.mp4".to_owned(),
+        codec: "h264".to_owned(),
+        encoder_id: kerframe_core::EncoderSelection::Specific("h264_nvenc".to_owned()),
+        rate_control: RateControl::Vbr {
+            target_kbps: 6_000,
+            max_kbps: None,
+        },
+        encoder_speed: EncoderSpeed::Quality,
+        keyframe_interval: KeyframeInterval::Frames(48),
+        b_frames: Some(1),
+        lookahead_frames: Some(12),
+        aq_strength: Some(5),
+        profile: Some("high".to_owned()),
+        level: Some("4.1".to_owned()),
+        ..ExportConfig::default()
+    };
+    config
+        .encoder_options
+        .insert("rc-lookahead".to_owned(), "6".to_owned());
+    config
+        .encoder_options
+        .insert("-bf".to_owned(), "0".to_owned());
+    config
+        .encoder_options
+        .insert("aq-strength".to_owned(), "9".to_owned());
+    let spec = native_video_spec(&plan_export(&project, &config)?, &config)?;
+    let internal = &spec.internal_options;
+    assert_eq!(internal.get("preset").map(String::as_str), Some("p6"));
+    assert_eq!(internal.get("multipass").map(String::as_str), Some("qres"));
+    assert_eq!(internal.get("gop_size").map(String::as_str), Some("48"));
+    assert_eq!(internal.get("max_b_frames").map(String::as_str), Some("1"));
+    assert!(!internal.contains_key("rc-lookahead"));
+    assert!(!internal.contains_key("aq-strength"));
+    assert_eq!(internal.get("profile").map(String::as_str), Some("high"));
+    assert_eq!(internal.get("level").map(String::as_str), Some("4.1"));
+    assert!(!internal.contains_key("bf"));
+    assert_eq!(
+        spec.user_options.get("rc-lookahead").map(String::as_str),
+        Some("6")
+    );
+    assert_eq!(spec.user_options.get("bf").map(String::as_str), Some("0"));
+    assert_eq!(
+        spec.user_options.get("aq-strength").map(String::as_str),
+        Some("9")
+    );
+    Ok(())
+}

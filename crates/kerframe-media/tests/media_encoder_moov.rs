@@ -141,6 +141,7 @@ fn mp4_encoder_writes_front_moov_without_faststart_second_pass()
         height: 64,
         fps: Rational::new(30, 1),
         pixel_format: ExportPixelFormat::Yuv420p,
+        export_alpha: false,
         expected_frames: 4,
         user_options: BTreeMap::new(),
         internal_options: options,

@@ -148,8 +148,8 @@ pub use device::gpu_context::GpuContext;
 pub use device::present::{PreviewPresentTracker, PreviewSlotLease};
 pub use error::RenderError;
 pub use export::{
-    ExportOptions, ExportPlan, ExportReport, ExportTimings, RawVideoFormat, export_video,
-    export_video_prefetched, export_video_with_options, plan_export,
+    ExportOptions, ExportPlan, ExportReport, ExportTimings, RawVideoFormat, export_audio_only,
+    export_video, export_video_prefetched, export_video_with_options, plan_export,
 };
 pub use frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
 pub use preview::{

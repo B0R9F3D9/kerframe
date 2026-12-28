@@ -74,7 +74,9 @@ pub use contract::{
     DecodeStats, ExternalSurface, FrameMeta, FrameOffsets, FramePayload, FrameProvider,
     FrameRequest, FrameSet, MAX_FRAME_OFFSETS, MediaError, Plane, PlaneIter, PlaneRef, VideoFrame,
 };
-pub use encode::{AudioEncodeSpec, EncodeInputFrame, MediaEncoder, MoovPlacement, VideoEncodeSpec};
+pub use encode::{
+    AudioEncodeSpec, ChapterSpec, EncodeInputFrame, MediaEncoder, MoovPlacement, VideoEncodeSpec,
+};
 pub use index::{
     CPU_SEEK_PENALTY_FRAMES, FramePtsIndex, HW_SEEK_PENALTY_FRAMES, PtsIndexSource,
     SEEK_PENALTY_FRAMES, adaptive_seek_penalty_frames,

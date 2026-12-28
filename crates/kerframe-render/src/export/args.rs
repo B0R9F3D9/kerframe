@@ -50,8 +50,8 @@
 //! ```
 
 use kerframe_core::{
-    EncoderSpeed, ExportConfig, ExportContainer, ExportPixelFormat, Project, RateControl, Rational,
-    TimeUs,
+    EncoderInfo, EncoderKind, EncoderSpeed, ExportConfig, ExportContainer, ExportPixelFormat,
+    KeyframeInterval, Project, RateControl, Rational, TimeUs,
 };
 use kerframe_media::{detect_encoders, encoder_capabilities};
 
@@ -373,6 +373,86 @@ fn validate_encoder_capabilities(
     Ok(())
 }
 
+fn encoder_matches_family(info: &EncoderInfo, codec: CodecFamily) -> bool {
+    info.codec.eq_ignore_ascii_case(codec.as_str())
+}
+
+fn choose_encoder_from_infos(
+    config: &ExportConfig,
+    codec: CodecFamily,
+    infos: &[EncoderInfo],
+    width: u32,
+    height: u32,
+) -> Result<String, RenderError> {
+    if let Some(explicit) = config.encoder_id.specific_id() {
+        let trimmed = explicit.trim();
+        if trimmed.is_empty() {
+            return Err(RenderError::ExportConfig(
+                "encoder id must not be empty".to_owned(),
+            ));
+        }
+        let info = infos
+            .iter()
+            .find(|info| info.id.eq_ignore_ascii_case(trimmed))
+            .ok_or_else(|| {
+                RenderError::ExportConfig(format!("encoder '{trimmed}' is not available"))
+            })?;
+        config
+            .validate_against_encoder(info, width, height)
+            .map_err(|error| RenderError::ExportConfig(error.to_string()))?;
+        return Ok(info.id.clone());
+    }
+    let valid = |info: &&EncoderInfo| {
+        info.available
+            && encoder_matches_family(info, codec)
+            && !info.id.ends_with("_vaapi")
+            && config.validate_against_encoder(info, width, height).is_ok()
+    };
+    if let Some(info) = infos
+        .iter()
+        .filter(|info| info.kind == EncoderKind::Hardware)
+        .find(valid)
+    {
+        return Ok(info.id.clone());
+    }
+    if let Some(info) = infos
+        .iter()
+        .filter(|info| info.kind == EncoderKind::Software)
+        .find(valid)
+    {
+        return Ok(info.id.clone());
+    }
+    Err(RenderError::EncoderUnavailable(format!(
+        "no available encoder for codec '{}' among detected encoders ({} checked)",
+        config.codec,
+        infos.len()
+    )))
+}
+
+/// Validates `config` against an already-detected encoder snapshot and resolves `AutoHw`
+/// selection to an explicit encoder id before export starts.
+pub fn resolve_export_config(
+    project: &Project,
+    config: &ExportConfig,
+    infos: &[EncoderInfo],
+) -> Result<ExportConfig, RenderError> {
+    if config.output_path.trim().is_empty() {
+        return Err(RenderError::ExportConfig(
+            "output_path must not be empty".to_owned(),
+        ));
+    }
+    validate_project_and_config(project, config)?;
+    let mut resolved = config.clone();
+    if !config.include_video {
+        return Ok(resolved);
+    }
+    let codec = CodecFamily::parse(&config.codec)?;
+    let canvas = &project.canvas;
+    let chosen = choose_encoder_from_infos(config, codec, infos, canvas.width, canvas.height)?;
+    resolved.encoder_id = kerframe_core::EncoderSelection::Specific(chosen);
+    Ok(resolved)
+}
+
 /// Validates canvas/config and builds the complete export plan.
 pub fn plan_export(project: &Project, config: &ExportConfig) -> Result<ExportPlan, RenderError> {
     validate_project_and_config(project, config)?;
@@ -479,7 +559,7 @@ fn select_encoder_from_available(
 fn select_encoder_from_detected(
     config: &ExportConfig,
     codec: CodecFamily,
-    detected: &[kerframe_core::EncoderInfo],
+    detected: &[EncoderInfo],
 ) -> Result<String, RenderError> {
     select_encoder_from_detected_for(config, codec, detected, 0, 0)
 }
@@ -487,7 +567,7 @@ fn select_encoder_from_detected(
 fn select_encoder_from_detected_for(
     config: &ExportConfig,
     codec: CodecFamily,
-    detected: &[kerframe_core::EncoderInfo],
+    detected: &[EncoderInfo],
     width: u32,
     height: u32,
 ) -> Result<String, RenderError> {
@@ -660,6 +740,31 @@ pub fn build_ffmpeg_args(
     )? {
         args.push("-profile:v".to_owned());
         args.push(profile);
+    }
+    if let Some(level) = config
+        .level
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        args.push("-level:v".to_owned());
+        args.push(level.to_owned());
+    }
+    if let Some(frames) = config.keyframe_interval.frames() {
+        args.push("-g".to_owned());
+        args.push(frames.to_string());
+    }
+    if let Some(b_frames) = config.b_frames {
+        args.push("-bf".to_owned());
+        args.push(b_frames.to_string());
+    }
+    if let Some(lookahead) = config.lookahead_frames {
+        args.push("-rc-lookahead".to_owned());
+        args.push(lookahead.to_string());
+    }
+    if let Some(aq) = config.aq_strength {
+        args.push("-aq-strength".to_owned());
+        args.push(aq.to_string());
     }
     if is_vaapi {
         let filter = match config.pixel_format {
@@ -1285,10 +1390,11 @@ pub fn native_video_spec(
                 bf,
             ],
         );
-        if config.encoder_speed == EncoderSpeed::Quality {
-            push_args(&mut defaults, &["-spatial-aq", "1", "-temporal-aq", "1"]);
-        } else {
-            push_args(&mut defaults, &["-spatial-aq", "1"]);
+        match config.encoder_speed {
+            EncoderSpeed::Fast => push_args(&mut defaults, &["-spatial-aq", "1"]),
+            EncoderSpeed::Quality => {
+                push_args(&mut defaults, &["-spatial-aq", "1", "-temporal-aq", "1"]);
+            }
         }
         append_preset(&mut defaults, custom, family)?;
     } else {
@@ -1302,6 +1408,23 @@ pub fn native_video_spec(
     )? {
         defaults.extend(["-profile".to_owned(), profile]);
     }
+    if let Some(level) = config.level.as_deref().map(str::trim)
+        && !level.is_empty()
+    {
+        defaults.extend(["-level".to_owned(), level.to_owned()]);
+    }
+    if let KeyframeInterval::Frames(frames) = config.keyframe_interval {
+        defaults.extend(["-gop_size".to_owned(), frames.to_string()]);
+    }
+    if let Some(b_frames) = config.b_frames {
+        defaults.extend(["-max_b_frames".to_owned(), b_frames.to_string()]);
+    }
+    if let Some(lookahead) = config.lookahead_frames {
+        defaults.extend(["-rc-lookahead".to_owned(), lookahead.to_string()]);
+    }
+    if let Some(aq) = config.aq_strength {
+        defaults.extend(["-aq-strength".to_owned(), aq.to_string()]);
+    }
     if family == EncoderFamily::VideoToolbox {
         push_args(&mut defaults, &["-realtime", "0"]);
     }
@@ -1314,6 +1437,9 @@ pub fn native_video_spec(
     let mut default_options = std::collections::BTreeMap::new();
     for [key, value] in default_pairs {
         insert_codec_option(&mut default_options, key, value)?;
+    }
+    if config.b_frames.is_some() {
+        default_options.remove("bf");
     }
     let mut user_options = std::collections::BTreeMap::new();
     for (key, value) in &config.encoder_options {
@@ -1350,6 +1476,7 @@ pub fn native_video_spec(
         height: plan.height,
         fps: plan.fps,
         pixel_format,
+        export_alpha: config.export_alpha,
         expected_frames: plan.total_frames,
         user_options,
         internal_options,

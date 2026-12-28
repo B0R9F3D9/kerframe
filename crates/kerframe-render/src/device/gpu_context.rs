@@ -59,8 +59,8 @@ pub struct PlanarCopyReport {
 /// Owns the single `wgpu::Device`/`Queue`, cached [`Compositor`], adapter metadata and
 /// background-submission pacing used across Kerframe render paths.
 pub struct GpuContext {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(super) device: wgpu::Device,
+    pub(super) queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
     nv12_storage_supported: bool,
     p010_storage_supported: bool,
@@ -69,7 +69,7 @@ pub struct GpuContext {
     lost: Arc<AtomicBool>,
     closing: Arc<AtomicBool>,
     present_tracker: PreviewPresentTracker,
-    compositor: Mutex<Compositor>,
+    pub(super) compositor: Mutex<Compositor>,
     background: BackgroundPacer,
 }
 
@@ -86,6 +86,13 @@ impl GpuContext {
     /// Creates the unified headless render device and compiles the shared compositor pipelines.
     pub fn new() -> Result<Self, RenderError> {
         let device = RenderDevice::new_headless()?;
+        Self::from_render_device(device)
+    }
+
+    /// Creates an isolated export-only context; dropping it releases the export device
+    /// without affecting the UI context.
+    pub fn new_for_export(hardware: &kerframe_core::HardwareSettings) -> Result<Self, RenderError> {
+        let device = RenderDevice::new_headless_for_policy(&hardware.gpu_adapter)?;
         Self::from_render_device(device)
     }
 
@@ -188,7 +195,6 @@ impl GpuContext {
         self.tier2_p010_supported
     }
 
-    /// Whether the shared device reported `DeviceLost`.
     #[must_use]
     pub fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
@@ -200,7 +206,6 @@ impl GpuContext {
         self.present_tracker.record_presented();
     }
 
-    /// Number of UI presents recorded through the post-present hook.
     #[must_use]
     pub fn presented_epoch(&self) -> u64 {
         self.present_tracker.presented_epoch()

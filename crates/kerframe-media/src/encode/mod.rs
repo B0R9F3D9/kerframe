@@ -3,5 +3,5 @@
 pub(crate) mod media_encoder;
 
 pub use media_encoder::{
-    AudioEncodeSpec, EncodeInputFrame, MediaEncoder, MoovPlacement, VideoEncodeSpec,
+    AudioEncodeSpec, ChapterSpec, EncodeInputFrame, MediaEncoder, MoovPlacement, VideoEncodeSpec,
 };

@@ -28,11 +28,11 @@ use std::time::{Duration, Instant};
 
 use kerframe_core::{
     ExportBottleneck, ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, Project,
-    Rational, us_to_sample,
+    Rational, SmartCutStats, us_to_sample,
 };
 use kerframe_media::{
-    AudioEncodeSpec, CacheStats, DecodeStats, EncodeInputFrame, FrameProvider, MediaEncoder,
-    MoovPlacement, VideoEncodeSpec,
+    AudioEncodeSpec, CacheStats, ChapterSpec, DecodeStats, EncodeInputFrame, FrameProvider,
+    MediaEncoder, MoovPlacement, VideoEncodeSpec,
 };
 
 use crate::audio::AudioSampleSource;
@@ -45,7 +45,7 @@ use crate::scene::{PreparedScene, prepare_scene};
 pub use self::args::{
     CodecFamily, EncoderFamily, ExportPlan, FFMPEG_PROGRAM, RawVideoFormat, available_encoders,
     build_ffmpeg_args, encoder_family, export_range_us, format_command, native_video_spec,
-    parse_encoder_list, plan_export, project_duration_us,
+    parse_encoder_list, plan_export, project_duration_us, resolve_export_config,
 };
 
 /// Aggregated per-stage timings of an export run.
@@ -355,15 +355,31 @@ pub fn export_video_with_options(
     on_status: &mut dyn FnMut(ExportStatus),
 ) -> Result<ExportReport, RenderError> {
     export_with_source(
-        gpu,
-        compositor,
+        Some((&gpu.device, &gpu.queue)),
+        Some(compositor),
         project,
         config,
-        DecodeInput::Inline(provider),
+        Some(DecodeInput::Inline(provider)),
         audio,
         options,
         on_status,
     )
+}
+
+/// Audio-only export path that needs no GPU device or compositor.
+pub fn export_audio_only(
+    project: &Project,
+    config: &ExportConfig,
+    audio: Option<Box<dyn AudioSampleSource>>,
+    options: &ExportOptions,
+    on_status: &mut dyn FnMut(ExportStatus),
+) -> Result<ExportReport, RenderError> {
+    if config.include_video {
+        return Err(RenderError::ExportConfig(
+            "export_audio_only requires include_video = false".to_owned(),
+        ));
+    }
+    export_with_source(None, None, project, config, None, audio, options, on_status)
 }
 
 /// Independent Decode, GPU and Encode/Mux stages. The factory constructs its
@@ -380,16 +396,63 @@ pub fn export_video_prefetched<P: FrameProvider + 'static>(
 ) -> Result<ExportReport, RenderError> {
     let source = DecodeInput::Worker(Box::new(move || Box::new(provider())));
     export_with_source(
-        gpu, compositor, project, config, source, audio, options, on_status,
+        Some((&gpu.device, &gpu.queue)),
+        Some(compositor),
+        project,
+        config,
+        Some(source),
+        audio,
+        options,
+        on_status,
     )
 }
 
-fn export_with_source(
-    gpu: &RenderDevice,
+/// Prefetched export using borrowed GPU device/queue and an owned compositor; used by
+/// `GpuContext::export_prefetched` for isolated background contexts.
+pub fn export_video_prefetched_device<P: FrameProvider + 'static>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
     compositor: &Compositor,
     project: &Project,
     config: &ExportConfig,
-    source: DecodeInput<'_>,
+    provider: impl FnOnce() -> P + Send + 'static,
+    audio: Option<Box<dyn AudioSampleSource>>,
+    options: &ExportOptions,
+    on_status: &mut dyn FnMut(ExportStatus),
+) -> Result<ExportReport, RenderError> {
+    let source = DecodeInput::Worker(Box::new(move || Box::new(provider())));
+    export_with_source(
+        Some((device, queue)),
+        Some(compositor),
+        project,
+        config,
+        Some(source),
+        audio,
+        options,
+        on_status,
+    )
+}
+
+fn attach_smart_cut(status: &mut ExportStatus, enabled: bool, total_frames: u64) {
+    status.smart_cut = enabled.then(|| SmartCutStats {
+        copied_gops: 0,
+        reencoded_gops: 0,
+        copied_frames: 0,
+        total_frames: if total_frames > 0 {
+            total_frames
+        } else {
+            status.total_frames
+        },
+        fallback_reason: Some("Smart Cut is scheduled for v1.1".to_owned()),
+    });
+}
+
+fn export_with_source(
+    gpu: Option<(&wgpu::Device, &wgpu::Queue)>,
+    compositor: Option<&Compositor>,
+    project: &Project,
+    config: &ExportConfig,
+    source: Option<DecodeInput<'_>>,
     audio: Option<Box<dyn AudioSampleSource>>,
     options: &ExportOptions,
     on_status: &mut dyn FnMut(ExportStatus),
@@ -402,6 +465,8 @@ fn export_with_source(
         let mut pulse = Instant::now();
         let mut tracked = |mut status: ExportStatus| {
             status.job_id = options.job_id.clone();
+            let total_frames = status.total_frames;
+            attach_smart_cut(&mut status, config.smart_cut, total_frames);
             if last_status.stage != status.stage {
                 tracing::info!(
                     stage = ?status.stage,
@@ -454,6 +519,7 @@ fn export_with_source(
             status.bottleneck = Some(report.timings.bottleneck());
             status.error = None;
             status.output_path = Some(report.output_path.clone());
+            attach_smart_cut(&mut status, config.smart_cut, report.total_frames);
             on_status(status);
             Ok(report)
         }
@@ -475,6 +541,8 @@ fn export_with_source(
             if status.output_path.is_none() && !config.output_path.is_empty() {
                 status.output_path = Some(config.output_path.clone());
             }
+            let total_frames = status.total_frames;
+            attach_smart_cut(&mut status, config.smart_cut, total_frames);
             on_status(status);
             Err(error)
         }
@@ -482,11 +550,11 @@ fn export_with_source(
 }
 
 fn run_export(
-    gpu: &RenderDevice,
-    compositor: &Compositor,
+    gpu: Option<(&wgpu::Device, &wgpu::Queue)>,
+    compositor: Option<&Compositor>,
     project: &Project,
     config: &ExportConfig,
-    source: DecodeInput<'_>,
+    source: Option<DecodeInput<'_>>,
     audio: Option<Box<dyn AudioSampleSource>>,
     options: &ExportOptions,
     on_status: &mut dyn FnMut(ExportStatus),
@@ -494,6 +562,11 @@ fn run_export(
     if config.include_audio != audio.is_some() {
         return Err(RenderError::AudioUnsupported(
             "include_audio requires a matching PCM source".to_owned(),
+        ));
+    }
+    if config.include_video && (gpu.is_none() || compositor.is_none() || source.is_none()) {
+        return Err(RenderError::ExportConfig(
+            "video export requires a GPU device, compositor and frame provider".to_owned(),
         ));
     }
     let plan = plan_export(project, config)?;
@@ -525,16 +598,23 @@ fn run_export(
     }
     let video = if config.include_video {
         let spec = native_video_spec(&plan, config)?;
+        let gpu = gpu.ok_or_else(|| {
+            RenderError::ExportConfig("video export requires a GPU device".to_owned())
+        })?;
+        let source = source.ok_or_else(|| {
+            RenderError::ExportConfig("video export requires a frame provider".to_owned())
+        })?;
         let decode = source.start(
             project,
             &plan,
-            gpu.device.limits().max_texture_dimension_2d,
+            gpu.0.limits().max_texture_dimension_2d,
             options,
         )?;
         Some((spec, decode))
     } else {
         None
     };
+    let chapters = collect_chapters(project, &plan, config.chapters_from_markers);
     #[cfg(test)]
     ENCODER_OPEN_CALLS.fetch_add(1, Ordering::Relaxed);
     let mut encoder = EncodeWorker::start(
@@ -543,12 +623,20 @@ fn run_export(
         audio,
         audio_step,
         normalizing,
+        chapters,
         options.clone(),
     )?;
     let mut timings = ExportTimings::default();
     let (source_stats, frame_intervals, mut frame_samples) = if let Some((spec, decode)) = video {
+        let gpu = gpu.ok_or_else(|| {
+            RenderError::ExportConfig("video export requires a GPU device".to_owned())
+        })?;
+        let compositor = compositor.ok_or_else(|| {
+            RenderError::ExportConfig("video export requires a compositor".to_owned())
+        })?;
         render_frames(
-            gpu,
+            gpu.0,
+            gpu.1,
             compositor,
             project,
             &plan,
@@ -669,7 +757,8 @@ fn run_export(
 }
 
 fn render_frames(
-    gpu: &RenderDevice,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
     compositor: &Compositor,
     project: &Project,
     plan: &ExportPlan,
@@ -695,11 +784,15 @@ fn render_frames(
     let mut rate_window = RateWindow::default();
     let mut last_frame_mark = started;
     let project_fps = plan.fps.as_f64();
-    let output_format = match video.pixel_format {
-        ExportPixelFormat::Nv12 => OutputFormat::Nv12,
-        ExportPixelFormat::P010le => OutputFormat::P010le,
-        ExportPixelFormat::Yuv420p => OutputFormat::Yuv420p,
-        ExportPixelFormat::Yuv420p10le => OutputFormat::Planar10,
+    let output_format = if video.export_alpha {
+        OutputFormat::Rgba8
+    } else {
+        match video.pixel_format {
+            ExportPixelFormat::Nv12 => OutputFormat::Nv12,
+            ExportPixelFormat::P010le => OutputFormat::P010le,
+            ExportPixelFormat::Yuv420p => OutputFormat::Yuv420p,
+            ExportPixelFormat::Yuv420p10le => OutputFormat::Planar10,
+        }
     };
 
     let mut in_flight: VecDeque<PendingFrame> = VecDeque::new();
@@ -715,8 +808,8 @@ fn render_frames(
 
             let pending = match &mut decode {
                 SceneDecode::Inline(provider) => compositor.submit_output_timed_export(
-                    &gpu.device,
-                    &gpu.queue,
+                    device,
+                    queue,
                     project,
                     frame_time(plan, next_submit),
                     *provider,
@@ -726,8 +819,8 @@ fn render_frames(
                     options.gpu_timestamps,
                 )?,
                 SceneDecode::Worker(worker) => compositor.submit_prepared_timed_export(
-                    &gpu.device,
-                    &gpu.queue,
+                    device,
+                    queue,
                     project,
                     worker.next(next_submit).map_err(|error| {
                         if cancellation_requested(options) {
@@ -753,7 +846,7 @@ fn render_frames(
             Some(slot) => slot,
             None => encoder.acquire_recycled()?,
         };
-        let ((), stage) = compositor.finish_pending_with(&gpu.device, pending, |bytes| {
+        let ((), stage) = compositor.finish_pending_with(device, pending, |bytes| {
             slot.copy_from(bytes).map_err(RenderError::from)
         })?;
         encoder.submit(slot)?;
@@ -923,6 +1016,44 @@ fn frame_time(plan: &ExportPlan, seq: u64) -> kerframe_core::TimeUs {
     )
 }
 
+fn collect_chapters(project: &Project, plan: &ExportPlan, enabled: bool) -> Vec<ChapterSpec> {
+    if !enabled || plan.duration_us <= 0 {
+        return Vec::new();
+    }
+    let end_us = plan.start_us.saturating_add(plan.duration_us);
+    let mut markers: Vec<(i64, &str)> = project
+        .timeline
+        .markers
+        .iter()
+        .filter(|marker| marker.time_us >= plan.start_us && marker.time_us < end_us)
+        .map(|marker| (marker.time_us, marker.name.as_str()))
+        .collect();
+    markers.sort_by_key(|(time, _)| *time);
+    let mut chapters = Vec::with_capacity(markers.len());
+    for (index, (time_us, title)) in markers.iter().enumerate() {
+        let start_us = time_us.saturating_sub(plan.start_us);
+        let next = markers
+            .iter()
+            .skip(index + 1)
+            .find(|(next_time, _)| *next_time > *time_us)
+            .map_or(plan.duration_us, |(next_time, _)| {
+                next_time.saturating_sub(plan.start_us)
+            });
+        render_chapter_push(&mut chapters, title, start_us, next);
+    }
+    chapters
+}
+
+fn render_chapter_push(chapters: &mut Vec<ChapterSpec>, title: &str, start_us: i64, end_us: i64) {
+    if end_us > start_us {
+        chapters.push(ChapterSpec {
+            title: title.to_owned(),
+            start_us,
+            end_us,
+        });
+    }
+}
+
 #[derive(Default)]
 struct EncodeProgress {
     stop: AtomicBool,
@@ -973,6 +1104,7 @@ impl EncodeWorker {
         audio: Option<AudioFeed>,
         audio_spec: Option<AudioEncodeSpec>,
         normalize: bool,
+        chapters: Vec<ChapterSpec>,
         options: ExportOptions,
     ) -> Result<Self, RenderError> {
         let path = Path::new(&config.output_path).to_owned();
@@ -995,8 +1127,13 @@ impl EncodeWorker {
             .spawn(move || {
                 // The thread that owns the codecs also opens them, receives every
                 // packet, interleaves audio and finalizes. Only owned AVFrame slots cross.
-                let mut encoder =
-                    MediaEncoder::create_with_streams(&path, video.as_ref(), audio_spec, moov)?;
+                let mut encoder = MediaEncoder::create_with_streams_and_chapters(
+                    &path,
+                    video.as_ref(),
+                    audio_spec,
+                    moov,
+                    &chapters,
+                )?;
                 if has_audio && video.is_some() {
                     encoder.defer_video_packets();
                 }
@@ -1455,11 +1592,11 @@ mod tests {
         let mut statuses = Vec::new();
         let before = ENCODER_OPEN_CALLS.load(Ordering::Relaxed);
         let result = run_export(
-            &gpu,
-            &compositor,
+            Some((&gpu.device, &gpu.queue)),
+            Some(&compositor),
             &project,
             &config,
-            DecodeInput::Inline(&mut provider),
+            Some(DecodeInput::Inline(&mut provider)),
             None,
             &options,
             &mut |status| statuses.push(status),
