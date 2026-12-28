@@ -218,6 +218,7 @@ impl App {
         if let Ok(snapshot) = result {
             self.saved_project = Some(snapshot.project().clone());
             self.show_welcome = false;
+            self.publish_export_snapshot();
             self.notify("New project".to_owned(), None);
             return self.restart_preview_for_project("new_project");
         }
@@ -408,6 +409,7 @@ impl App {
                 self.action_error = None;
                 self.project_saved(&path, save_as);
                 self.record_recent(path);
+                self.publish_export_snapshot();
                 if let Some(intent) = self.pending_destructive.take() {
                     return self.execute_destructive(intent);
                 }
@@ -466,6 +468,7 @@ impl App {
                         self.project_settings = None;
                         self.invalidate_in_flight_saves();
                         self.record_recent(path);
+                        self.publish_export_snapshot();
                         self.sync_timeline_media();
                         self.restart_preview_for_project("project_loaded")
                     }

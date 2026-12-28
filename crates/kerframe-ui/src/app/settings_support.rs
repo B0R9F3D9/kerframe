@@ -319,26 +319,13 @@ pub(super) fn refresh_export_templates_task() -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(|| {
-                let Some(dir) = crate::theme::config_dir().map(|dir| dir.join("export_presets"))
-                else {
-                    return Vec::new();
-                };
-                let Ok(entries) = std::fs::read_dir(dir) else {
-                    return Vec::new();
-                };
-                let mut templates: Vec<ExportTemplateInfo> = entries
-                    .flatten()
-                    .filter_map(|entry| {
-                        let path = entry.path();
-                        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                            return None;
-                        }
-                        let name = path.file_stem()?.to_string_lossy().into_owned();
-                        Some(ExportTemplateInfo { name, path })
+                crate::export_modal::presets::load_export_templates()
+                    .into_iter()
+                    .map(|template| ExportTemplateInfo {
+                        name: template.name,
+                        path: template.path,
                     })
-                    .collect();
-                templates.sort_by(|left, right| left.name.cmp(&right.name));
-                templates
+                    .collect::<Vec<_>>()
             })
             .await
             .unwrap_or_default()
@@ -352,7 +339,7 @@ pub(super) fn delete_export_template_task(path: PathBuf) -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                std::fs::remove_file(&path).map_err(|error| error.to_string())
+                crate::export_modal::presets::delete_export_template(&path)
             })
             .await
             .map_err(|error| error.to_string())?

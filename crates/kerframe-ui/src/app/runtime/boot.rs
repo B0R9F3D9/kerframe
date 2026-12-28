@@ -10,6 +10,7 @@ use crate::app::blank_engine;
 use crate::app::current_unix_s;
 use crate::app::resolve_theme;
 use crate::app::transport_end_us;
+use crate::export_modal::ExportBridge;
 use crate::fonts;
 use crate::gpu_runtime::DeviceLostHandler;
 use crate::gpu_runtime::DeviceLostMonitor;
@@ -167,7 +168,10 @@ impl App {
             marker_menu: None,
             marker_rename: None,
             track_heights: std::collections::BTreeMap::new(),
-            export: None,
+            export_modal: None,
+            export_bridge: None,
+            last_export_status: None,
+            encoders: Arc::from(Vec::<kerframe_core::EncoderInfo>::new()),
             rename: None,
             rename_focus: None,
             timeline_media,
@@ -297,6 +301,34 @@ impl App {
         device_lost_monitor: Arc<DeviceLostMonitor>,
         device_lost_handler: Option<DeviceLostHandler>,
     ) -> Result<Self, CoreError> {
+        Self::try_from_editor_options_with_runtime_and_export(
+            options,
+            settings,
+            registry,
+            playback_factory,
+            recovery_snapshot,
+            gpu_slot,
+            device_lost_monitor,
+            device_lost_handler,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "editor bootstrap threads runtime slots and the optional export bridge"
+    )]
+    pub(crate) fn try_from_editor_options_with_runtime_and_export(
+        options: EditorOptions,
+        settings: Settings,
+        registry: ThemeRegistry,
+        playback_factory: Option<PlaybackFactory>,
+        recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+        gpu_slot: Arc<GpuContextSlot>,
+        device_lost_monitor: Arc<DeviceLostMonitor>,
+        device_lost_handler: Option<DeviceLostHandler>,
+        export_bridge: Option<ExportBridge>,
+    ) -> Result<Self, CoreError> {
         let EditorOptions {
             project,
             project_dir,
@@ -391,7 +423,10 @@ impl App {
             marker_menu: None,
             marker_rename: None,
             track_heights: std::collections::BTreeMap::new(),
-            export: None,
+            export_modal: None,
+            export_bridge,
+            last_export_status: None,
+            encoders: Arc::from(Vec::<kerframe_core::EncoderInfo>::new()),
             rename: None,
             rename_focus: None,
             timeline_media,
@@ -469,6 +504,7 @@ impl App {
             toast_hover_owner: None,
         };
         app.configure_browser_busy_probe();
+        app.configure_export_bridge();
         let audio_config = kerframe_audio::AudioOutputConfig::from_hardware(&app.settings.hardware);
         if audio_config != kerframe_audio::AudioOutputConfig::default() {
             app.transport.reconfigure_audio(audio_config);
@@ -516,6 +552,7 @@ impl App {
                 self.hud.jobs.clone(),
                 &self.settings,
             ),
+            self.export_encoders_task(),
         ];
 
         if self.startup_project_path.is_some() {

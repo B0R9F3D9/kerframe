@@ -169,43 +169,21 @@ impl App {
         if self.menu.is_none()
             && self.gap_menu.is_none()
             && self.marker_menu.is_none()
-            && self.export.is_none()
+            && self.export_modal.is_none()
         {
             // Keep the same root widget so opening or closing a menu never resets
             // the scrollable tree below it.
             return stack![base].width(Fill).height(Fill).into();
         }
-        if let Some(config) = &self.export {
-            let s = self.tokens.ui_scale;
-            let body = text(config.range.map_or_else(
-                || "Whole Timeline".to_owned(),
-                |(a, b)| {
-                    format!(
-                        "{} – {}",
-                        crate::timeline::format_timecode_us(a),
-                        crate::timeline::format_timecode_us(b)
-                    )
-                },
-            ))
-            .size(style::FONT_CONTROL * s);
-            let close = Message::Action(Action::Close);
-            let footer = row![
-                self.control_button(
-                    "Whole Timeline",
-                    false,
-                    true,
-                    Message::Action(Action::Whole)
-                ),
-                self.control_button("Close", false, true, close.clone())
-            ]
-            .spacing(8. * s);
-            return stack![
-                base,
-                self.modal_shell("Export range", body.into(), footer.into(), close)
-            ]
-            .width(Fill)
-            .height(Fill)
-            .into();
+        if let Some(modal) = &self.export_modal {
+            let view = crate::export_modal::view(
+                modal,
+                &self.tokens,
+                self.snapshot.project(),
+                &self.encoders,
+            )
+            .map(Message::ExportModal);
+            return stack![base, view].width(Fill).height(Fill).into();
         }
         let close = Message::Action(Action::Close);
         let backdrop = opaque(

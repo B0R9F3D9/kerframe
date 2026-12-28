@@ -425,7 +425,7 @@ fn shuttle_and_marker_shortcuts_are_blocked_while_modal_overlays_are_open()
         let mut app = test_app_with_project(marker_project())?;
         app.show_welcome = false;
         match which {
-            0 => app.export = Some(kerframe_core::ExportConfig::default()),
+            0 => app.open_export_modal_state(),
             1 => app.unsaved_prompt = Some(DestructiveIntent::NewProject),
             _ => app.show_welcome = true,
         }

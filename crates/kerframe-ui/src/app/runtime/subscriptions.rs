@@ -414,6 +414,7 @@ pub fn run_editor_with_init(
     run_editor_with_init_and_handler(options, playback_factory, recovery_snapshot, None)
 }
 
+#[cfg(test)]
 pub(crate) fn boot_editor_or_fallback(
     options: EditorOptions,
     playback_factory: Option<PlaybackFactory>,
@@ -424,11 +425,39 @@ pub(crate) fn boot_editor_or_fallback(
     monitor: Arc<DeviceLostMonitor>,
     handler: Option<DeviceLostHandler>,
 ) -> App {
+    boot_editor_or_fallback_with_export(
+        options,
+        playback_factory,
+        recovery_snapshot,
+        settings,
+        registry,
+        gpu_slot,
+        monitor,
+        handler,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "editor bootstrap threads runtime slots and the optional export bridge"
+)]
+pub(crate) fn boot_editor_or_fallback_with_export(
+    options: EditorOptions,
+    playback_factory: Option<PlaybackFactory>,
+    recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    settings: Settings,
+    registry: ThemeRegistry,
+    gpu_slot: Arc<GpuContextSlot>,
+    monitor: Arc<DeviceLostMonitor>,
+    handler: Option<DeviceLostHandler>,
+    export_bridge: Option<crate::export_modal::ExportBridge>,
+) -> App {
     let try_gpu_slot = Arc::clone(&gpu_slot);
     let try_monitor = Arc::clone(&monitor);
     let try_handler = handler.clone();
     let try_recovery = recovery_snapshot.clone();
-    match App::try_from_editor_options_with_runtime(
+    match App::try_from_editor_options_with_runtime_and_export(
         options,
         settings,
         registry,
@@ -437,6 +466,7 @@ pub(crate) fn boot_editor_or_fallback(
         try_gpu_slot,
         try_monitor,
         try_handler,
+        export_bridge,
     ) {
         Ok(app) => app,
         Err(error) => {
@@ -480,6 +510,24 @@ pub fn run_editor_with_diagnostics(
     device_lost_handler: Option<&DeviceLostHandler>,
     diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
 ) -> iced::Result {
+    run_editor_with_diagnostics_and_export(
+        options,
+        playback_factory,
+        recovery_snapshot,
+        device_lost_handler,
+        diagnostics,
+        None,
+    )
+}
+
+pub fn run_editor_with_diagnostics_and_export(
+    options: EditorOptions,
+    playback_factory: Option<PlaybackFactory>,
+    recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
+    device_lost_handler: Option<&DeviceLostHandler>,
+    diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
+    export_bridge: Option<crate::export_modal::ExportBridge>,
+) -> iced::Result {
     let (settings, registry) = load_boot_assets();
     let policy = settings.hardware.gpu_adapter.clone();
     let slot = Arc::new(Mutex::new(Some((
@@ -488,11 +536,19 @@ pub fn run_editor_with_diagnostics(
         recovery_snapshot,
         settings,
         registry,
+        export_bridge,
     ))));
     run_application(
         move |gpu_slot, monitor, handler| {
             let init = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-            let Some((options, playback_factory, recovery_snapshot, settings, registry)) = init
+            let Some((
+                options,
+                playback_factory,
+                recovery_snapshot,
+                settings,
+                registry,
+                export_bridge,
+            )) = init
             else {
                 return App::from_settings_with_runtime(
                     Settings::default(),
@@ -502,7 +558,7 @@ pub fn run_editor_with_diagnostics(
                     handler,
                 );
             };
-            boot_editor_or_fallback(
+            boot_editor_or_fallback_with_export(
                 options,
                 playback_factory,
                 recovery_snapshot,
@@ -511,6 +567,7 @@ pub fn run_editor_with_diagnostics(
                 gpu_slot,
                 monitor,
                 handler,
+                export_bridge,
             )
         },
         diagnostics,
@@ -556,6 +613,10 @@ impl App {
             Subscription::none()
         };
         let device_lost = device_lost_subscription(Arc::clone(&self.device_lost_monitor));
+        let export_status = self.export_bridge.as_ref().map_or_else(
+            Subscription::none,
+            super::export_ui::export_status_subscription,
+        );
         let top_menu_cursor = if self.active_menu.is_some() {
             iced::event::listen_with(|event, _, _| {
                 if let iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) = event {
@@ -657,6 +718,7 @@ impl App {
             system_fonts_scan,
             system_fonts_events,
             device_lost,
+            export_status,
             top_menu_cursor,
         ])
     }

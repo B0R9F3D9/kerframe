@@ -3,6 +3,7 @@
 mod boot;
 #[path = "../../command_palette/mod.rs"]
 pub mod command_palette;
+mod export_ui;
 #[path = "../../inspector/mod.rs"]
 pub(crate) mod inspector;
 mod shortcuts;

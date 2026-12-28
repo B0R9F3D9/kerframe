@@ -298,7 +298,7 @@ impl App {
             JobKind::Export => "Export",
         };
 
-        let mut line = row![
+        let title = row![
             self.label(kind).color(self.tokens.ui.accent.to_iced()),
             container(self.label(job.title.clone()).wrapping(text::Wrapping::None))
                 .clip(true)
@@ -306,6 +306,18 @@ impl App {
         ]
         .spacing(6. * s)
         .align_y(iced::Center);
+
+        let title: Element<'_, Message> = if job.kind == JobKind::Export {
+            button(container(title).width(Fill).align_y(iced::Center))
+                .padding(0)
+                .width(Fill)
+                .style(|_, status| style::button_ghost(&self.tokens, status))
+                .on_press(Message::Action(crate::app::Action::Export))
+                .into()
+        } else {
+            title.into()
+        };
+        let mut line = row![title].spacing(6. * s).align_y(iced::Center);
 
         if job.active() && job.cancellable {
             line = line.push(self.hud_button("Cancel", Message::CancelJob(job.id)))

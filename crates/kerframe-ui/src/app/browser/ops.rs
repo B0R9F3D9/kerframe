@@ -138,7 +138,7 @@ impl App {
             && self.active_menu.is_none()
             && self.unsaved_prompt.is_none()
             && self.project_settings.is_none()
-            && self.export.is_none()
+            && self.export_modal.is_none()
             && self.media_menu.is_none()
             && self.bin_rename.is_none()
             && self.rename.is_none()

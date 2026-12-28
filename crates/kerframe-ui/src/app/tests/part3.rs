@@ -201,11 +201,18 @@ fn clipboard_and_export_range_are_session_state() -> Result<(), Box<dyn std::err
     let mut app = test_app_with_project(project)?;
     app.action(Export);
     assert_eq!(
-        app.export.as_ref().and_then(|c| c.range),
+        app.export_modal
+            .as_ref()
+            .and_then(|state| state.config.range),
         Some((0, 1_000_000))
     );
     app.action(Whole);
-    assert_eq!(app.export.as_ref().and_then(|c| c.range), None);
+    assert_eq!(
+        app.export_modal
+            .as_ref()
+            .and_then(|state| state.config.range),
+        None
+    );
     app.action(Close);
     app.action(Forward);
     app.action(Copy);
@@ -777,11 +784,11 @@ fn overlay_keeps_track_scroll_state_across_menu_open_and_close()
     );
 
     let _ = app.update(Message::Action(Action::Export));
-    assert!(app.export.is_some());
+    assert!(app.export_modal.is_some());
     let (export_open, _) = probe_translation(&app, &mut tree, &renderer, size, None)?;
     assert!((export_open - scrolled).abs() < 0.5);
     let _ = app.update(Message::Action(Action::Close));
-    assert!(app.export.is_none());
+    assert!(app.export_modal.is_none());
     let (export_closed, _) = probe_translation(&app, &mut tree, &renderer, size, None)?;
     assert!((export_closed - scrolled).abs() < 0.5);
 

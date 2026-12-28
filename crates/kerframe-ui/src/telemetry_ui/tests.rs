@@ -113,6 +113,36 @@ fn independent_jobs_and_bounded_history() {
 }
 
 #[test]
+fn export_status_syncs_job_cancel_uses_bridge_and_action_opens_modal()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kerframe_core::{ArcSwapOption, ExportCommand, ExportStage, ExportStatus};
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
+    let (_status_tx, status_rx) = tokio::sync::mpsc::unbounded_channel();
+    let snapshot = Arc::new(ArcSwapOption::empty());
+    let bridge = crate::export_modal::ExportBridge::new(cmd_tx, status_rx, snapshot);
+    let mut app = App::from_settings(Settings::default(), ThemeRegistry::builtin());
+    app.attach_export_bridge_for_test(bridge);
+    let status = ExportStatus {
+        job_id: "job-1".into(),
+        stage: ExportStage::Rendering,
+        progress: 0.5,
+        output_path: Some("/tmp/out.mp4".into()),
+        ..Default::default()
+    };
+    let _ = app.update(Message::ExportStatus(status));
+    let rows = app.hud.jobs.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, JobKind::Export);
+    assert_eq!(rows[0].progress, Some(0.5));
+    assert!(rows[0].cancellable);
+    app.hud.jobs.cancel(rows[0].id);
+    assert!(matches!(cmd_rx.try_recv(), Ok(ExportCommand::CancelExport)));
+    let _ = app.update(Message::Action(crate::app::Action::Export));
+    assert!(app.export_modal.is_some());
+    Ok(())
+}
+
+#[test]
 fn export_cancellation_waits_for_terminal_status() {
     use kerframe_core::{ExportCommand, ExportStage, ExportStatus};
     let jobs = BackgroundJobsState::default();

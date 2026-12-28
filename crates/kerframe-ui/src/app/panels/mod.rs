@@ -734,6 +734,7 @@ impl App {
                             None,
                         )],
                         vec![
+                            ("Export…", Message::Action(Action::Export), None, None),
                             (
                                 "Export Still Frame…",
                                 Message::Action(Action::ExportStill),

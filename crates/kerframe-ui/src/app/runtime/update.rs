@@ -236,7 +236,7 @@ impl App {
             Action::Close => {
                 self.rename = None;
                 self.rename_focus = None;
-                self.export = None;
+                self.export_modal = None;
                 self.menu = None;
                 self.gap_menu = None;
                 self.panel_menu = None;
@@ -264,16 +264,14 @@ impl App {
                 return;
             }
             Action::Export => {
-                self.export = Some(kerframe_core::ExportConfig {
-                    range: project.timeline.work_area,
-                    ..Default::default()
-                });
+                self.open_export_modal_state();
                 return;
             }
             Action::ExportStill => return,
             Action::Whole => {
-                if let Some(c) = &mut self.export {
-                    c.range = None;
+                if let Some(state) = &mut self.export_modal {
+                    state.config.range = None;
+                    state.active_preset = None;
                 }
                 return;
             }
@@ -760,6 +758,10 @@ impl App {
         {
             return Task::none();
         }
+        if self.export_modal.is_some() && matches!(message, Message::Action(Action::Close)) {
+            self.export_modal = None;
+            return Task::none();
+        }
         if matches!(message, Message::Action(Action::Close))
             && self.selected_clips.is_empty()
             && !self.toast_hidden()
@@ -934,6 +936,9 @@ impl App {
             | Message::MemoryPurged(_)
             | Message::ClearFinished
             | Message::CancelJob(_) => self.hud_event(&message),
+            Message::ExportModal(message) => self.export_modal_message(message),
+            Message::ExportStatus(status) => self.export_status_event(status),
+            Message::ExportEncodersLoaded(encoders) => self.export_encoders_loaded(encoders),
             Message::Palette(event) => self.palette_event(event, Self::handle_message),
             Message::Settings(settings_message) => self.handle_settings_message(settings_message),
             Message::Browser(event) => self.browser_event(event),
@@ -951,6 +956,10 @@ impl App {
                 if a == Action::ExportStill {
                     self.clear_rename_state();
                     return self.export_still_frame();
+                }
+                if a == Action::Export {
+                    self.clear_rename_state();
+                    return self.open_export_modal();
                 }
                 if a == Action::Close {
                     self.clear_rename_state();

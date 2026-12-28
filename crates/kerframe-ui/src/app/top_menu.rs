@@ -17,7 +17,7 @@ pub(super) const TOP_MENU_PAD: f32 = 4.0;
 pub(super) const TOP_MENU_RULE_HEIGHT: f32 = 9.0;
 pub(super) const TOP_MENU_ITEM_HEIGHT: f32 = style::CONTROL_HEIGHT;
 pub(super) const OPEN_RECENT_INDEX: usize = 2;
-pub(super) const FILE_MENU_ITEM_COUNT: usize = 9;
+pub(super) const FILE_MENU_ITEM_COUNT: usize = 10;
 pub(super) const FILE_MENU_RULE_COUNT: usize = 3;
 pub(super) const SUBMENU_MAX_WIDTH: f32 = 320.0;
 pub(super) const SUBMENU_MIN_WIDTH: f32 = 152.0;
@@ -48,6 +48,7 @@ pub(super) enum MenuItemId {
     Save,
     SaveAs,
     ProjectSettings,
+    Export,
     ExportStill,
     OpenLogs,
     ExportDiagnostics,
@@ -80,6 +81,7 @@ const FILE_MENU_ITEMS: [(MenuItemId, &str, Option<&str>); FILE_MENU_ITEM_COUNT] 
     (MenuItemId::Save, "Save", None),
     (MenuItemId::SaveAs, "Save As…", None),
     (MenuItemId::ProjectSettings, "Project Settings…", None),
+    (MenuItemId::Export, "Export…", None),
     (MenuItemId::ExportStill, "Export Still Frame…", None),
     (MenuItemId::OpenLogs, "Open Logs Folder", None),
     (

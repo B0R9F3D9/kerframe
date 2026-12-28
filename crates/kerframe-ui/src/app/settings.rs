@@ -1,6 +1,8 @@
 //! Settings modal orchestration: validation, atomic persistence, live runtime effects and
 //! background maintenance tasks. `App::view()` never performs filesystem I/O.
 
+use std::sync::Arc;
+
 use iced::Task;
 use kerframe_core::{AppSettings, CachePurgeReport, CacheScope, L3Category, MemoryLimit};
 
@@ -384,17 +386,28 @@ impl App {
             }
             SettingsMessage::RerunCodecProbes => self.rerun_codec_probes(),
             SettingsMessage::CodecProbesFinished(result) => {
+                let mut updated_encoders = None;
                 if let Some(state) = self.settings_modal.as_mut() {
                     state.probes_running = false;
-                    match result {
+                    match &result {
                         Ok(probes) => {
                             let count = probes.len();
-                            state.codec_probes = probes;
+                            state.codec_probes = probes.clone();
                             state.probes_status = Some(format!("{count} encoders checked."));
                         }
                         Err(error) => {
                             state.probes_status = Some(format!("Probe failed: {error}"));
                         }
+                    }
+                }
+                if let Ok(probes) = result {
+                    updated_encoders = Some(probes);
+                }
+                if let Some(encoders) = updated_encoders {
+                    self.encoders = Arc::from(encoders);
+                    self.publish_export_snapshot();
+                    if let Some(modal) = self.export_modal.as_mut() {
+                        modal.refresh_validation(self.snapshot.project(), &self.encoders);
                     }
                 }
                 Task::none()
@@ -679,6 +692,7 @@ impl App {
         }
         self.settings = candidate;
         self.hud.storage(&self.settings.hardware);
+        self.publish_export_snapshot();
         self.schedule_settings_save();
         let new = self.settings.clone();
         self.apply_runtime_settings(&old, &new)

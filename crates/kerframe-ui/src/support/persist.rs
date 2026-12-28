@@ -6,8 +6,43 @@
 //! so rapid changes or window shutdown cannot let a stale snapshot overwrite a newer one.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `bytes` atomically to `path` via a sibling temporary file, `sync_all` and rename.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| Path::new("."), |parent| parent);
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err("destination file name is invalid".to_owned());
+    };
+    let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+    let result = (|| -> Result<(), String> {
+        std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&temp)
+            .map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        drop(file);
+        std::fs::rename(&temp, path).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
 
 type SaveFn<T> = Arc<dyn Fn(&T, &Path) -> Result<(), String> + Send + Sync>;
 

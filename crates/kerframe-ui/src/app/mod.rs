@@ -37,8 +37,8 @@ type DiagnosticExporter =
 pub use model::Action;
 pub use model::view_mode::ViewMode;
 pub use runtime::subscriptions::{
-    run, run_editor, run_editor_with_diagnostics, run_editor_with_init,
-    run_editor_with_init_and_handler,
+    run, run_editor, run_editor_with_diagnostics, run_editor_with_diagnostics_and_export,
+    run_editor_with_init, run_editor_with_init_and_handler,
 };
 pub use top_menu::TopMenu;
 
@@ -55,13 +55,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use crate::export_modal::{
+    ExportBridge, ExportModalMessage, ExportModalState, ExportProjectSnapshot,
+};
 use iced::Theme;
 use iced::widget::canvas;
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
     ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, EffectId,
-    FitMode, MarkerColor, MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs,
-    TrackId, Transaction,
+    EncoderInfo, ExportStatus, FitMode, MarkerColor, MarkerId, MediaBinId, Project, ProjectEngine,
+    ProjectSnapshot, TimeUs, TrackId, Transaction,
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
@@ -228,6 +231,9 @@ pub enum Message {
     CancelJob(u64),
     ClearFinished,
     Palette(command_palette::Event),
+    ExportModal(ExportModalMessage),
+    ExportStatus(ExportStatus),
+    ExportEncodersLoaded(Vec<EncoderInfo>),
     Browser(browser::Event),
     OpenAssetSource(AssetId),
     Action(Action),
@@ -649,7 +655,10 @@ pub struct App {
     marker_menu: Option<(iced::Point, MarkerId)>,
     marker_rename: Option<(MarkerId, String)>,
     track_heights: std::collections::BTreeMap<TrackId, f32>,
-    export: Option<kerframe_core::ExportConfig>,
+    export_modal: Option<ExportModalState>,
+    export_bridge: Option<ExportBridge>,
+    last_export_status: Option<ExportStatus>,
+    encoders: Arc<[EncoderInfo]>,
     rename: Option<(TrackId, String)>,
     rename_focus: Option<TrackId>,
     timeline_media: Arc<TimelineMediaService>,
@@ -722,6 +731,34 @@ pub struct App {
     notice: Option<toast::Toast>,
     notice_id: u64,
     toast_hover_owner: Option<u64>,
+}
+
+impl App {
+    pub(crate) fn configure_export_bridge(&mut self) {
+        let Some(tx) = self
+            .export_bridge
+            .as_ref()
+            .map(|bridge| bridge.command_tx.clone())
+        else {
+            return;
+        };
+        self.hud.jobs.on_cancel_export(move |command| {
+            let _ = tx.try_send(command);
+        });
+        self.publish_export_snapshot();
+    }
+
+    pub(crate) fn publish_export_snapshot(&self) {
+        let Some(bridge) = &self.export_bridge else {
+            return;
+        };
+        bridge.publish(ExportProjectSnapshot {
+            project: Arc::clone(&self.snapshot),
+            project_dir: self.project_dir.clone(),
+            hardware: self.settings.hardware.clone(),
+            encoders: Arc::clone(&self.encoders),
+        });
+    }
 }
 
 fn resolve_theme_for(
@@ -1145,7 +1182,7 @@ impl App {
             || self.palette.open
             || self.project_settings.is_some()
             || self.unsaved_prompt.is_some()
-            || self.export.is_some()
+            || self.export_modal.is_some()
             || self.settings_modal.is_some()
     }
 
@@ -1358,7 +1395,7 @@ impl App {
         self.unsaved_prompt = None;
         self.pending_destructive = None;
         self.track_heights.clear();
-        self.export = None;
+        self.export_modal = None;
         self.rename = None;
         self.rename_focus = None;
         self.timeline_tool = TimelineTool::Move;
@@ -1524,6 +1561,7 @@ impl App {
             self.submit_preview_request();
             self.sync_timeline_media();
         }
+        self.publish_export_snapshot();
     }
 
     fn sync_timeline_media(&self) {
@@ -1660,7 +1698,7 @@ impl App {
             || self.marker_rename.is_some()
             || self.project_settings.is_some()
             || self.settings_modal.is_some()
-            || self.export.is_some()
+            || self.export_modal.is_some()
             || self.unsaved_prompt.is_some()
             || self.show_welcome
             || self.active_interactive_edit().is_some()

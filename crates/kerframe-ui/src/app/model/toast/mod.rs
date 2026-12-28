@@ -148,6 +148,10 @@ impl App {
             repeats: (count > 1).then(|| format!("×{count}")),
         });
     }
+    pub(in crate::app) fn notify_for(&mut self, message: String, duration: Duration) {
+        self.show_notice(message, ToastKind::Info, None, Some(duration));
+    }
+
     pub(in crate::app) fn notify(&mut self, message: String, path: Option<PathBuf>) {
         match path {
             Some(path) => self.show_notice(
