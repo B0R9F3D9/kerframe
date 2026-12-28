@@ -182,6 +182,7 @@ fn unsaved_guard_cancel_dont_save_and_save_failure_preserve_project()
     let _ = app.update(Message::SaveFinished {
         token,
         path: path.clone(),
+        revision,
         project: saved_project,
         result: Err("disk full".to_owned()),
     });
@@ -213,6 +214,7 @@ fn save_stale_completion_does_not_mark_newer_edits_saved_and_pending_continue_wo
     let mut app = dirty_app();
     app.project_path = Some(path.clone());
     let old_project = app.snapshot().project().clone();
+    let old_revision = app.snapshot().revision();
 
     // Save while more edits arrive: the delayed completion describes the older project.
     let _ = app.start_save_to_path(path.clone(), None);
@@ -228,6 +230,7 @@ fn save_stale_completion_does_not_mark_newer_edits_saved_and_pending_continue_wo
     let _ = app.update(Message::SaveFinished {
         token,
         path: path.clone(),
+        revision: old_revision,
         project: Box::new(old_project),
         result: Ok(()),
     });
@@ -241,6 +244,7 @@ fn save_stale_completion_does_not_mark_newer_edits_saved_and_pending_continue_wo
     let _ = app.update(Message::SaveFinished {
         token: token.saturating_sub(1),
         path: old_path,
+        revision: old_revision,
         project: Box::new(Project::new(CanvasSettings::default())),
         result: Ok(()),
     });
@@ -250,11 +254,13 @@ fn save_stale_completion_does_not_mark_newer_edits_saved_and_pending_continue_wo
     let _ = app.update(Message::NewProject);
     let _ = app.update(Message::UnsavedDecision(UnsavedDecision::Save));
     let token = app.save_generation;
+    let saved_revision = app.snapshot().revision();
     let saved = Box::new(app.snapshot().project().clone());
     kerframe_core::save_project_atomic(&saved, &path)?;
     let _ = app.update(Message::SaveFinished {
         token,
         path,
+        revision: saved_revision,
         project: saved,
         result: Ok(()),
     });

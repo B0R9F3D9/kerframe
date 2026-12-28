@@ -790,6 +790,7 @@ mod part5;
 mod part6;
 
 mod settings_tests;
+mod tests_312;
 mod tests_34b;
 mod tests_35;
 mod tests_36;

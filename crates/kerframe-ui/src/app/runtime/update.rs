@@ -1,5 +1,9 @@
 //! Central message coordinator for the application.
 
+pub(crate) use super::update_helpers::next_shuttle_rate;
+use super::update_helpers::{
+    edit_command_label, keyframe_commands, marker_command_is_noop, next_marker_name,
+};
 use crate::LeftTab;
 use crate::app::Action;
 use crate::app::App;
@@ -26,36 +30,12 @@ use iced::keyboard::{
 };
 use kerframe_audio::ShuttleRate;
 use kerframe_core::{
-    Animated, AnimatedProperty, AnimatedValue, ClipId, EditCommand, EditSource, Interpolation,
-    Keyframe, Marker, Project, PropertyChange, RippleScope, TimeUs, Track, TrackKind, Transaction,
+    Animated, AnimatedProperty, AnimatedValue, ClipId, EditCommand, EditSource, Marker,
+    PropertyChange, RippleScope, Track, TrackKind, Transaction,
 };
 use kerframe_render::PreviewScale;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-
-fn keyframe_commands(
-    clip_id: &ClipId,
-    property: AnimatedProperty,
-    existing_interpolation: Option<Interpolation>,
-    local_time: TimeUs,
-    value: AnimatedValue,
-) -> Vec<EditCommand> {
-    let interpolation = existing_interpolation.unwrap_or(Interpolation::Linear);
-    let mut commands = Vec::new();
-    if existing_interpolation.is_some() {
-        commands.push(EditCommand::RemoveKeyframe {
-            clip_id: clip_id.clone(),
-            property: property.clone(),
-            time_us: local_time,
-        });
-    }
-    commands.push(EditCommand::AddKeyframe {
-        clip_id: clip_id.clone(),
-        property,
-        keyframe: Keyframe::new(local_time, value, interpolation),
-    });
-    commands
-}
 
 pub(super) use super::shortcuts::custom_shortcut;
 pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
@@ -135,85 +115,6 @@ pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
     };
 
     Some(msg)
-}
-
-pub(crate) fn next_shuttle_rate(current: ShuttleRate, playing: bool, forward: bool) -> ShuttleRate {
-    let rate = |numerator| ShuttleRate::new(numerator, 1).unwrap_or(ShuttleRate::PAUSED);
-    if !playing || current.numerator() == 0 {
-        return if forward {
-            ShuttleRate::NORMAL
-        } else {
-            rate(-1)
-        };
-    }
-    if forward {
-        if current.numerator() < 0 {
-            return ShuttleRate::NORMAL;
-        }
-        match (current.numerator(), current.denominator()) {
-            (1, 1) => rate(2),
-            (2, 1) => rate(4),
-            (4, 1) => rate(8),
-            _ => rate(8),
-        }
-    } else {
-        if current.numerator() > 0 {
-            return rate(-1);
-        }
-        match (-current.numerator(), current.denominator()) {
-            (1, 1) => rate(-2),
-            (2, 1) => rate(-4),
-            (4, 1) => rate(-8),
-            _ => rate(-8),
-        }
-    }
-}
-
-fn next_marker_name(project: &Project) -> String {
-    let mut number = project.timeline.markers.len() + 1;
-    loop {
-        let candidate = format!("Marker {number}");
-        if !project
-            .timeline
-            .markers
-            .iter()
-            .any(|marker| marker.name == candidate)
-        {
-            return candidate;
-        }
-        number += 1;
-    }
-}
-
-fn marker_command_is_noop(project: &Project, command: &EditCommand) -> bool {
-    match command {
-        EditCommand::MoveMarker { marker_id, time_us } => project
-            .find_marker(marker_id)
-            .is_some_and(|(_, marker)| marker.time_us == *time_us),
-        EditCommand::SetMarkerLabel { marker_id, name } => project
-            .find_marker(marker_id)
-            .is_some_and(|(_, marker)| marker.name == *name),
-        EditCommand::SetMarkerColor { marker_id, color } => project
-            .find_marker(marker_id)
-            .is_some_and(|(_, marker)| marker.color == *color),
-        _ => false,
-    }
-}
-
-fn edit_command_label(command: &EditCommand) -> &'static str {
-    match command {
-        EditCommand::AddMarker { .. } => "Add marker",
-        EditCommand::RemoveMarker { .. } => "Remove marker",
-        EditCommand::MoveMarker { .. } => "Move marker",
-        EditCommand::SetMarkerLabel { .. } => "Rename marker",
-        EditCommand::SetMarkerColor { .. } => "Marker color",
-        EditCommand::TrimClip { .. } => "Trim clip",
-        EditCommand::RippleTrimClip { .. } | EditCommand::RippleTrimClips { .. } => "Ripple trim",
-        EditCommand::RippleDelete { .. }
-        | EditCommand::RippleDeleteClips { .. }
-        | EditCommand::RippleDeleteGap { .. } => "Ripple delete",
-        _ => "Timeline edit",
-    }
 }
 
 impl App {
@@ -708,6 +609,35 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        if self.recovery_prompt.is_some()
+            && !matches!(
+                message,
+                Message::RecoveryRecover(_)
+                    | Message::RecoveryDiscard(_)
+                    | Message::RecoveryDiscardAll
+                    | Message::AutosaveEvent(_)
+                    | Message::WindowOpened(_)
+                    | Message::WindowResized(_)
+                    | Message::WindowScaleFactor(_)
+                    | Message::DeviceLost(_)
+                    | Message::DismissToast(_)
+                    | Message::ToastHover(..)
+                    | Message::PreviewInitialized
+                    | Message::PlaybackInitialized
+                    | Message::TransportEvent(_)
+                    | Message::TransportStatus
+                    | Message::TimelineMediaReady
+                    | Message::SystemFontsScan
+                    | Message::SystemFontsLoaded
+                    | Message::ExportStatus(_)
+                    | Message::DiagnosticsFinished(_)
+                    | Message::Frame
+                    | Message::ColorSpaceChecked { .. }
+                    | Message::CloseRequested
+            )
+        {
+            return Task::none();
+        }
         if self.hud.panel.is_some() && matches!(message, Message::Action(Action::Close)) {
             self.hud.panel = None;
             return Task::none();
@@ -818,6 +748,7 @@ impl App {
                     | Message::SystemFontsScan
                     | Message::SystemFontsLoaded
                     | Message::DeviceLost(_)
+                    | Message::AutosaveEvent(_)
                     | Message::DiagnosticsFinished(_)
                     | Message::CloseRequested
             );
@@ -1710,14 +1641,22 @@ impl App {
                 Task::none()
             }
             Message::UnsavedDecision(decision) => self.apply_unsaved_decision(decision),
+            Message::RecoveryRecover(index) => self.recovery_recover(index),
+            Message::RecoveryDiscard(index) => self.recovery_discard(index),
+            Message::RecoveryDiscardAll => self.recovery_discard_all(),
+            Message::AutosaveEvent(event) => {
+                self.handle_autosave_event(event);
+                Task::none()
+            }
             Message::SavePickFinished { token, path } => self.handle_save_pick(token, path),
             Message::OpenPickFinished { token, path } => self.handle_open_pick(token, path),
             Message::SaveFinished {
                 token,
                 path,
+                revision,
                 project,
                 result,
-            } => self.handle_save_finished(token, path, project, result),
+            } => self.handle_save_finished(token, path, revision, project, result),
             Message::OpenFinished {
                 token,
                 path,

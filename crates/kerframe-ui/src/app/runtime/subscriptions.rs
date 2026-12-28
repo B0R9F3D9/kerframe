@@ -8,6 +8,7 @@ use crate::app::Message;
 use crate::app::PlaybackFactory;
 use crate::app::browser;
 use crate::app::runtime::update;
+use crate::autosave::{AutosaveEvent, AutosaveHandle};
 use crate::fonts;
 use crate::gpu_runtime::DeviceLostHandler;
 use crate::gpu_runtime::DeviceLostInfo;
@@ -285,6 +286,31 @@ pub(crate) fn device_lost_event_stream(key: &DeviceLostSubscriptionKey) -> Devic
 pub(crate) fn device_lost_subscription(monitor: Arc<DeviceLostMonitor>) -> Subscription<Message> {
     Subscription::run_with(DeviceLostSubscriptionKey(monitor), device_lost_event_stream)
         .map(Message::DeviceLost)
+}
+
+#[derive(Clone)]
+pub(crate) struct AutosaveSubscriptionKey(pub(crate) AutosaveHandle);
+
+impl std::hash::Hash for AutosaveSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.identity().hash(state);
+    }
+}
+
+pub(crate) type AutosaveEventStream =
+    std::pin::Pin<Box<dyn iced::futures::Stream<Item = AutosaveEvent> + Send + 'static>>;
+
+pub(crate) fn autosave_event_stream(key: &AutosaveSubscriptionKey) -> AutosaveEventStream {
+    let handle = key.0.clone();
+    Box::pin(iced::futures::stream::unfold(handle, |handle| async move {
+        let event = handle.next_event().await?;
+        Some((event, handle))
+    }))
+}
+
+pub(crate) fn autosave_event_subscription(handle: AutosaveHandle) -> Subscription<Message> {
+    Subscription::run_with(AutosaveSubscriptionKey(handle), autosave_event_stream)
+        .map(Message::AutosaveEvent)
 }
 
 pub(crate) fn finish_application_run(
@@ -613,6 +639,12 @@ impl App {
             Subscription::none()
         };
         let device_lost = device_lost_subscription(Arc::clone(&self.device_lost_monitor));
+        let autosave_events = self
+            .autosave
+            .as_ref()
+            .map_or_else(Subscription::none, |handle| {
+                autosave_event_subscription(handle.clone())
+            });
         let export_status = self.export_bridge.as_ref().map_or_else(
             Subscription::none,
             super::export_ui::export_status_subscription,
@@ -718,6 +750,7 @@ impl App {
             system_fonts_scan,
             system_fonts_events,
             device_lost,
+            autosave_events,
             export_status,
             top_menu_cursor,
         ])

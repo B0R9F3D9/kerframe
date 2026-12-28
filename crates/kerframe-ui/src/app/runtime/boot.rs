@@ -204,6 +204,11 @@ impl App {
             device_lost_handled: false,
             project_path: None,
             saved_project,
+            recovered: false,
+            recovery_prompt: None,
+            autosave: None,
+            autosave_target: crate::autosave::active_recovery_target_slot(),
+            recovery_root: None,
             show_welcome,
             unsaved_prompt: None,
             pending_destructive: None,
@@ -459,6 +464,11 @@ impl App {
             device_lost_handled: false,
             project_path,
             saved_project,
+            recovered: false,
+            recovery_prompt: None,
+            autosave: None,
+            autosave_target: crate::autosave::active_recovery_target_slot(),
+            recovery_root: None,
             show_welcome,
             unsaved_prompt: None,
             pending_destructive: None,
@@ -521,9 +531,11 @@ impl App {
     ) -> (Self, Task<Message>) {
         self.diagnostics = diagnostics;
         self.enable_default_persistence();
+        self.start_default_autosave();
+        let recovery_task = self.initialize_recovery_state();
         #[cfg(target_os = "macos")]
         crate::macos::set_dirty(self.is_project_dirty());
-        let task = self.background_init_task();
+        let task = Task::batch([self.background_init_task(), recovery_task]);
         (self, task)
     }
 
@@ -554,7 +566,12 @@ impl App {
             ),
         ];
 
-        if self.startup_project_path.is_some() {
+        if self.recovery_prompt.is_some() {
+            self.startup_project_path = None;
+            if !self.preview_init_started {
+                tasks.push(self.start_preview_init_task("boot"));
+            }
+        } else if self.startup_project_path.is_some() {
             if let Some(path) = self.startup_project_path.take() {
                 tasks.push(self.begin_open_path(&path, true));
             }

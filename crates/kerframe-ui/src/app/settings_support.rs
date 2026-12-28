@@ -19,10 +19,18 @@ pub(super) fn apply_text_field(
     let trimmed = value.trim();
     match field {
         SettingsField::AutosaveInterval => {
-            candidate.general.autosave_interval_s = parse_whole(value)?;
+            let interval = parse_whole(value)?;
+            if !(5..=3600).contains(&interval) {
+                return Err("Enter a whole number within 5–3600 seconds.".into());
+            }
+            candidate.general.autosave_interval_s = interval;
         }
         SettingsField::AutosaveDepth => {
-            candidate.general.autosave_depth = parse_whole(value)?;
+            let depth = parse_whole(value)?;
+            if !(1..=100).contains(&depth) {
+                return Err("Enter a whole number within 1–100 files.".into());
+            }
+            candidate.general.autosave_depth = depth;
         }
         SettingsField::DefaultWidth => {
             candidate.general.default_canvas.width = parse_whole(value)?;

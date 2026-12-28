@@ -11,4 +11,5 @@ mod still_frame;
 pub(crate) mod subscriptions;
 mod toast;
 pub(crate) mod update;
+mod update_helpers;
 mod view;

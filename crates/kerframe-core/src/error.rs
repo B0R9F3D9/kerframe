@@ -52,6 +52,9 @@ pub enum CoreError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("recovery failed: {0}")]
+    Recovery(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

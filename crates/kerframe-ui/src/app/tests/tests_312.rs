@@ -1,0 +1,245 @@
+//! Task 3.12 coverage: crash recovery modal state machine and Settings autosave wiring.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use kerframe_core::{
+    ArcSwapOption, CanvasSettings, Project, RecoveryMeta, SessionLock, SessionState,
+    file_fingerprint, load_project_file, normalize_project_path, project_key_for_path,
+    save_project_atomic, unix_now_s, write_checkpoint, write_session_meta,
+};
+
+use super::super::{
+    Action, App, DestructiveIntent, EditorOptions, Message, SaveState, UnsavedDecision,
+};
+use crate::settings::Settings;
+use crate::settings_modal::{SettingsField, SettingsMessage};
+use crate::theme::ThemeRegistry;
+
+fn app_with_original(project: &Project, path: &Path) -> Result<App, Box<dyn std::error::Error>> {
+    let app = App::try_from_editor_options(
+        EditorOptions {
+            project: project.clone(),
+            project_dir: Some(path.parent().unwrap_or(Path::new(".")).to_path_buf()),
+            project_path: Some(path.to_path_buf()),
+            playback: None,
+            playback_error: Some("test audio disabled".to_owned()),
+        },
+        Settings::default(),
+        ThemeRegistry::builtin(),
+    )?;
+    Ok(app)
+}
+
+fn write_crash_session(
+    recovery_root: &Path,
+    original_path: &Path,
+    project: &Project,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let session_id = format!("crashed-{}", project.metadata.name);
+    let dir = recovery_root.join(session_id.replace(' ', "-"));
+    let lock = SessionLock::try_acquire(&dir)?.ok_or("crash session lock busy")?;
+    let meta = RecoveryMeta {
+        schema_version: kerframe_core::RECOVERY_SCHEMA_VERSION,
+        session_id,
+        project_key: project_key_for_path(Some(original_path)),
+        original_project_path: Some(normalize_project_path(original_path)),
+        project_name: project.metadata.name.clone(),
+        base_file_fingerprint: file_fingerprint(original_path),
+        checkpoint_revision: 0,
+        latest_revision: 1,
+        has_unsaved_changes: true,
+        created_at_unix_s: unix_now_s(),
+        updated_at_unix_s: unix_now_s(),
+        state: SessionState::Active,
+    };
+    write_checkpoint(&dir, project)?;
+    write_session_meta(&dir, &meta)?;
+    drop(lock);
+    Ok(dir)
+}
+
+#[test]
+fn recover_transitions_to_recovered_guards_unsaved_and_saves_explicitly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let recovery_root = dir.path().join("recovery");
+    let original_path = dir.path().join("project.kerframe.json");
+    let mut original = Project::new(CanvasSettings::default());
+    original.metadata.name = "Original".to_owned();
+    save_project_atomic(&original, &original_path)?;
+    let mut recovered = Project::new(CanvasSettings::default());
+    recovered.metadata.name = "Recovered".to_owned();
+    let crash_dir = write_crash_session(&recovery_root, &original_path, &recovered)?;
+
+    let mut app = app_with_original(&original, &original_path)?;
+    app.autosave_target = Arc::new(ArcSwapOption::empty());
+    assert!(app.enable_autosave_paths(recovery_root, dir.path().join("autosaves")));
+    let _ = app.initialize_recovery_state();
+    assert!(app.recovery_prompt.is_some(), "crash candidate must prompt");
+    assert_eq!(app.save_state(), SaveState::Saved);
+
+    let _ = app.update(Message::RecoveryRecover(0));
+    assert!(app.recovery_prompt.is_none());
+    assert_eq!(app.save_state(), SaveState::Recovered);
+    assert!(app.is_project_dirty());
+    assert_eq!(app.snapshot().project().metadata.name, "Recovered");
+    assert_eq!(app.project_path(), Some(original_path.as_path()));
+    assert_eq!(
+        load_project_file(&original_path)?.metadata.name,
+        "Original",
+        "Recover must never touch the user's project file"
+    );
+
+    // The new session becomes durable before the crashed session is removed.
+    let handle = app.autosave.clone().ok_or("autosave handle")?;
+    assert!(handle.mark_clean_and_close(std::time::Duration::from_secs(2)));
+    assert!(!crash_dir.exists(), "superseded crashed session is removed");
+
+    // Recovered is dirty for the Unsaved guard.
+    let _ = app.update(Message::NewProject);
+    assert_eq!(app.unsaved_prompt(), Some(&DestructiveIntent::NewProject));
+    let _ = app.update(Message::UnsavedDecision(UnsavedDecision::Cancel));
+    assert!(app.is_project_dirty());
+
+    let _ = app.start_save_to_path(original_path.clone(), None);
+    let token = app.save_generation;
+    let revision = app.snapshot().revision();
+    let saved = Box::new(app.snapshot().project().clone());
+    save_project_atomic(&saved, &original_path)?;
+    let _ = app.update(Message::SaveFinished {
+        token,
+        path: original_path.clone(),
+        revision,
+        project: saved,
+        result: Ok(()),
+    });
+    assert_eq!(app.save_state(), SaveState::Saved);
+    assert!(!app.is_project_dirty());
+    assert_eq!(
+        load_project_file(&original_path)?.metadata.name,
+        "Recovered"
+    );
+    app.flush_autosave_and_close();
+    Ok(())
+}
+
+#[test]
+fn discard_removes_session_and_loads_original_saved() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let recovery_root = dir.path().join("recovery");
+    let original_path = dir.path().join("project.kerframe.json");
+    let mut original = Project::new(CanvasSettings::default());
+    original.metadata.name = "Original".to_owned();
+    save_project_atomic(&original, &original_path)?;
+    let mut crashed = Project::new(CanvasSettings::default());
+    crashed.metadata.name = "Crashed Copy".to_owned();
+    let crash_dir = write_crash_session(&recovery_root, &original_path, &crashed)?;
+
+    let mut app = app_with_original(&crashed, &original_path)?;
+    app.autosave_target = Arc::new(ArcSwapOption::empty());
+    assert!(app.enable_autosave_paths(recovery_root, dir.path().join("autosaves")));
+    let _ = app.initialize_recovery_state();
+    assert!(app.recovery_prompt.is_some());
+    let _ = app.update(Message::RecoveryDiscard(0));
+    assert!(app.recovery_prompt.is_none());
+    assert!(!crash_dir.exists());
+    assert_eq!(app.snapshot().project().metadata.name, "Original");
+    assert_eq!(app.save_state(), SaveState::Saved);
+    assert!(!app.is_project_dirty());
+    assert_eq!(app.project_path(), Some(original_path.as_path()));
+    app.flush_autosave_and_close();
+    Ok(())
+}
+
+#[test]
+fn escape_does_not_discard_recovery_session() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let recovery_root = dir.path().join("recovery");
+    let original_path = dir.path().join("project.kerframe.json");
+    let original = Project::new(CanvasSettings::default());
+    save_project_atomic(&original, &original_path)?;
+    let mut crashed = Project::new(CanvasSettings::default());
+    crashed.metadata.name = "Don't Drop Me".to_owned();
+    let crash_dir = write_crash_session(&recovery_root, &original_path, &crashed)?;
+
+    let mut app = app_with_original(&original, &original_path)?;
+    app.autosave_target = Arc::new(ArcSwapOption::empty());
+    assert!(app.enable_autosave_paths(recovery_root, dir.path().join("autosaves")));
+    let _ = app.initialize_recovery_state();
+    assert!(app.recovery_prompt.is_some());
+    let _ = app.update(Message::Action(Action::Close));
+    assert!(
+        app.recovery_prompt.is_some(),
+        "Escape must keep the modal open"
+    );
+    assert!(crash_dir.exists(), "Escape must not discard recovery data");
+    assert_eq!(app.snapshot().project().metadata.name, "Untitled");
+    app.flush_autosave_and_close();
+    Ok(())
+}
+
+#[test]
+fn settings_general_validates_and_persists_autosave_controls_immediately()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let settings_path = dir.path().join("settings.json");
+    let mut app = App::try_from_editor_options(
+        EditorOptions {
+            project: Project::new(CanvasSettings::default()),
+            project_dir: None,
+            project_path: None,
+            playback: None,
+            playback_error: Some("test audio disabled".to_owned()),
+        },
+        Settings::default(),
+        ThemeRegistry::builtin(),
+    )?;
+    app.autosave_target = Arc::new(ArcSwapOption::empty());
+    app.enable_persistence_paths(Some(settings_path.clone()), None);
+    assert!(app.enable_autosave_paths(dir.path().join("recovery"), dir.path().join("autosaves")));
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::AutosaveInterval,
+        "4".to_owned(),
+    )));
+    assert!(
+        app.settings_modal_state()
+            .is_some_and(|state| state.error(SettingsField::AutosaveInterval).is_some())
+    );
+    assert_eq!(app.settings().general.autosave_interval_s, 60);
+
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::AutosaveInterval,
+        "15".to_owned(),
+    )));
+    assert!(
+        app.settings_modal_state()
+            .is_some_and(|state| state.error(SettingsField::AutosaveInterval).is_none())
+    );
+    assert_eq!(app.settings().general.autosave_interval_s, 15);
+
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::AutosaveDepth,
+        "0".to_owned(),
+    )));
+    assert!(
+        app.settings_modal_state()
+            .is_some_and(|state| state.error(SettingsField::AutosaveDepth).is_some())
+    );
+    assert_eq!(app.settings().general.autosave_depth, 10);
+
+    let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
+        SettingsField::AutosaveDepth,
+        "3".to_owned(),
+    )));
+    assert_eq!(app.settings().general.autosave_depth, 3);
+    let writer = app.settings_writer.clone().ok_or("settings writer")?;
+    assert!(writer.wait_idle(std::time::Duration::from_secs(2)));
+    let persisted = Settings::load_from(&settings_path)?;
+    assert_eq!(persisted.general.autosave_interval_s, 15);
+    assert_eq!(persisted.general.autosave_depth, 3);
+    app.flush_autosave_and_close();
+    Ok(())
+}
