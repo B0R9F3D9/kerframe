@@ -635,6 +635,11 @@ impl TimelineMediaService {
 
     /// Drains completed worker events and applies them to UI-side caches/atlas state.
     pub fn process_ready_events(&self) -> bool {
+        self.drain_ready_events().is_some()
+    }
+
+    /// Returns whether the first waveform became available in this cache.
+    pub(crate) fn drain_ready_events(&self) -> Option<bool> {
         let drained: Vec<MediaEvent> = {
             let mut events = self
                 .inner
@@ -644,17 +649,14 @@ impl TimelineMediaService {
             events.drain(..).collect()
         };
         if drained.is_empty() {
-            return false;
+            return None;
         }
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for event in drained {
-            state.process_event(event);
-        }
-        true
+        Some(state.apply_ready_batch(drained))
     }
 
     /// Returns the cached GPU primitives for the current timeline geometry and media state.
@@ -1553,6 +1555,14 @@ impl TimelineMediaState {
             }
         }
         (peak_jobs, thumb_jobs)
+    }
+
+    fn apply_ready_batch(&mut self, events: Vec<MediaEvent>) -> bool {
+        let empty = self.peaks_lru.is_empty();
+        for event in events {
+            self.process_event(event);
+        }
+        empty && !self.peaks_lru.is_empty()
     }
 
     fn process_event(&mut self, event: MediaEvent) {

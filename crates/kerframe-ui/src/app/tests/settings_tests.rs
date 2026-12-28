@@ -159,6 +159,13 @@ fn settings_valid_changes_apply_runtime_persist_and_reset_tab()
     assert!(app.timeline_key.borrow().is_none());
 
     let _ = app.view();
+    let _ = app.update(Message::Settings(SettingsMessage::SetToastPosition(
+        kerframe_core::ToastPosition::TopCenter,
+    )));
+    assert_eq!(
+        app.settings().appearance.toast_position,
+        kerframe_core::ToastPosition::TopCenter
+    );
     let _ = app.update(Message::Settings(SettingsMessage::SetWaveformStyle(
         WaveformStyle::Rectified,
     )));
@@ -173,6 +180,10 @@ fn settings_valid_changes_apply_runtime_persist_and_reset_tab()
     let raw = std::fs::read_to_string(&path)?;
     assert!(raw.contains("\"waveform_style\": \"rectified\""), "{raw}");
     let saved = Settings::load_from(&path)?;
+    assert_eq!(
+        saved.appearance.toast_position,
+        kerframe_core::ToastPosition::TopCenter
+    );
     assert_eq!(saved.theme, "tokyo-night");
     assert_eq!(saved.appearance.ui_scale, 1.25);
     assert!(!saved.lock_viewport_neutral);

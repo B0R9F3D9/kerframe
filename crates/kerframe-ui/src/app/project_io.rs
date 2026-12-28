@@ -155,7 +155,7 @@ impl App {
 
     #[must_use]
     pub fn status_notice(&self) -> Option<&str> {
-        self.status_notice.as_deref()
+        self.notice.as_ref().map(|t| t.message.as_str())
     }
 
     #[must_use]
@@ -398,6 +398,7 @@ impl App {
         }
         match result {
             Ok(()) => {
+                let save_as = self.project_path.as_ref() != Some(&path);
                 self.project_path = Some(path.clone());
                 self.project_dir = path
                     .parent()
@@ -405,7 +406,7 @@ impl App {
                     .map(Path::to_path_buf);
                 self.saved_project = Some(*project);
                 self.action_error = None;
-                self.notify(format!("Saved {}", path.display()), None);
+                self.project_saved(&path, save_as);
                 self.record_recent(path);
                 if let Some(intent) = self.pending_destructive.take() {
                     return self.execute_destructive(intent);
@@ -458,7 +459,8 @@ impl App {
                         self.saved_project = Some(saved);
                         self.show_welcome = false;
                         self.action_error = None;
-                        self.notify(format!("Opened {}", path.display()), None);
+                        self.notify("Project opened".into(), None);
+                        self.notify_missing_media();
                         self.unsaved_prompt = None;
                         self.pending_destructive = None;
                         self.project_settings = None;

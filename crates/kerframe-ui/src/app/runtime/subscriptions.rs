@@ -575,11 +575,6 @@ impl App {
             } else {
                 Subscription::none()
             },
-            if self.toast_ticks > 0 && !self.toast_hover {
-                iced::time::every(Duration::from_millis(100)).map(|_| Message::ToastTick)
-            } else {
-                Subscription::none()
-            },
             if self
                 .settings_modal
                 .as_ref()

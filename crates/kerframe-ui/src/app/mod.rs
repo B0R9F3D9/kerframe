@@ -12,6 +12,7 @@ mod runtime;
 mod settings;
 mod settings_support;
 mod still_frame;
+use model::toast;
 mod top_menu;
 mod widgets;
 
@@ -275,9 +276,10 @@ pub enum Message {
     Undo,
     Redo,
     SetTimelineTool(TimelineTool),
-    ToastTick,
-    ToastHover(bool),
-    Reveal,
+    DismissToast(u64),
+    ToastHover(u64, bool),
+    ToastAction(u64),
+    SummaryCopied,
     Revealed(Result<(), String>),
     DismissActionError,
     TimelineZoomIn,
@@ -632,10 +634,10 @@ pub struct App {
     relink_generation: u64,
     still_generation: u64,
     pending_still_time_us: TimeUs,
-    toast_ticks: u8,
-    toast_hover: bool,
-    toast_path: Option<PathBuf>,
-    status_notice: Option<String>,
+
+    notice: Option<toast::Toast>,
+    notice_id: u64,
+    toast_hovered: bool,
 }
 
 fn resolve_theme_for(
@@ -1013,7 +1015,9 @@ impl App {
     /// Session-only marker for assets whose clips should show the `proxy` badge.
     pub fn set_asset_proxy_active(&mut self, asset_id: AssetId, active: bool) {
         if active {
-            self.proxy_assets.insert(asset_id);
+            if self.proxy_assets.insert(asset_id) {
+                self.notify("Proxy ready".into(), None);
+            }
         } else {
             self.proxy_assets.remove(&asset_id);
         }
@@ -1052,16 +1056,13 @@ impl App {
         self.set_timeline_view(next)
     }
 
-    fn notify(&mut self, notice: String, path: Option<PathBuf>) {
-        self.status_notice = Some(notice);
-        self.toast_ticks = 45;
-        self.toast_hover = false;
-        self.toast_path = path;
-    }
-    fn record_action_error(&mut self, message: String) {
-        tracing::warn!(%message, "editor action rejected");
-        self.notify(message.clone(), None);
-        self.action_error = Some(message);
+    fn toast_hidden(&self) -> bool {
+        self.show_welcome
+            || self.palette.open
+            || self.project_settings.is_some()
+            || self.unsaved_prompt.is_some()
+            || self.export.is_some()
+            || self.settings_modal.is_some()
     }
 
     fn normalize_timeline_view(&mut self) {
@@ -1241,6 +1242,7 @@ impl App {
                 return Err(error);
             }
         };
+        self.dismiss_toast(self.notice_id);
         self.browser.reset_project_state();
         self.project_generation = self.project_generation.wrapping_add(1).max(1);
         self.meter_generation
@@ -1406,6 +1408,10 @@ impl App {
                 snapshot.project(),
             );
         self.snapshot = Arc::clone(snapshot);
+        if matches!(self.notice.as_ref().and_then(|t|t.action.as_ref()),Some(toast::ToastAction::Undo{revision}) if *revision!=snapshot.revision())
+        {
+            self.dismiss_toast(self.notice_id);
+        }
         if let Some(source_snapshot) = self.browser.active_source_snapshot() {
             self.preview_controller.on_project_changed(source_snapshot);
         } else if audio_only {

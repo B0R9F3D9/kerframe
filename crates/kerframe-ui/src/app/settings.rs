@@ -290,6 +290,9 @@ impl App {
             SettingsMessage::SetShowClipBadges(value) => {
                 self.mutate_settings(None, |s| s.appearance.show_clip_badges = value)
             }
+            SettingsMessage::SetToastPosition(value) => {
+                self.mutate_settings(None, |s| s.appearance.toast_position = value)
+            }
             SettingsMessage::SetWaveformStyle(style) => {
                 self.mutate_settings(None, |s| s.appearance.waveform_style = style)
             }

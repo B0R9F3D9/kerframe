@@ -4,5 +4,6 @@ mod boot;
 #[path = "../../command_palette/mod.rs"]
 pub mod command_palette;
 pub(crate) mod subscriptions;
+mod toast;
 pub(crate) mod update;
 mod view;

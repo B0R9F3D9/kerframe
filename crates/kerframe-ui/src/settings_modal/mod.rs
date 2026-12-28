@@ -303,6 +303,7 @@ pub enum SettingsMessage {
     SetLockViewportNeutral(bool),
     SetShowTimelineThumbnails(bool),
     SetShowClipBadges(bool),
+    SetToastPosition(kerframe_core::ToastPosition),
     SetWaveformStyle(WaveformStyle),
     AddEffectFavorite,
     RemoveEffectFavorite(String),

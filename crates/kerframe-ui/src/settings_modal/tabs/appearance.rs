@@ -57,6 +57,43 @@ pub(super) fn view(p: &mut Page<'_>) {
         ),
         toggle(t, a.draft.lock_viewport_neutral, M::SetLockViewportNeutral),
     );
+    use kerframe_core::ToastPosition::*;
+    let positions = [
+        TopLeft,
+        TopCenter,
+        TopRight,
+        BottomLeft,
+        BottomCenter,
+        BottomRight,
+    ];
+    let label = |p| match p {
+        TopLeft => "Top Left",
+        TopCenter => "Top Center",
+        TopRight => "Top Right",
+        BottomLeft => "Bottom Left",
+        BottomCenter => "Bottom Center",
+        BottomRight => "Bottom Right",
+    };
+    p.row(
+        "Notification position",
+        "Place notifications in the editor.",
+        "toast alerts",
+        reset(x.toast_position, d.toast_position, M::SetToastPosition),
+        pick(
+            t,
+            positions.map(label).to_vec(),
+            label(x.toast_position),
+            move |name| {
+                M::SetToastPosition(
+                    positions
+                        .into_iter()
+                        .find(|&p| label(p) == name)
+                        .unwrap_or_default(),
+                )
+            },
+            240.,
+        ),
+    );
     p.group("Typography & Density");
     p.field(
         "UI scale",

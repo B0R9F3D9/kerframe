@@ -10,6 +10,7 @@ use crate::app::PanelKind;
 use crate::app::TimelineClipboard;
 use crate::app::browser;
 use crate::app::headers;
+use crate::app::model::toast::ToastLifetime;
 use crate::app::panels;
 use crate::macos;
 use crate::player::overlay::{GizmoEdit, GizmoEditValue};
@@ -478,7 +479,7 @@ impl App {
             Action::Link => {
                 let clip_ids: Vec<_> = self.selected_clips.iter().cloned().collect();
                 if clip_ids.len() < 2 {
-                    self.record_action_error("Link requires at least two selected clips".into());
+                    self.record_action_warning("Link requires at least two selected clips".into());
                     return;
                 }
                 commands.push(EditCommand::LinkClips {
@@ -590,11 +591,15 @@ impl App {
                 "Paste"
             }
         };
+        let deleted = commands.len();
         if !commands.is_empty()
             && self
                 .apply_transaction(Transaction::new(label, EditSource::Human, commands))
                 .is_ok()
         {
+            if action == Action::Delete && deleted > 1 {
+                self.notify_bulk_delete(deleted);
+            }
             if let Some(b) = replacement {
                 self.clipboard = b;
             }
@@ -733,6 +738,7 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        let was_hidden = self.toast_hidden();
         if matches!(
             message,
             Message::Settings(SettingsMessage::Open)
@@ -742,12 +748,35 @@ impl App {
             self.palette.close();
         }
         let task = self.handle_message(message);
+        if was_hidden != self.toast_hidden() {
+            self.handle_toast_visibility(was_hidden);
+        }
         #[cfg(target_os = "macos")]
         macos::set_dirty(self.is_project_dirty());
         task
     }
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
+        if matches!(message, Message::Action(Action::Close))
+            && self.selected_clips.is_empty()
+            && !self.toast_hidden()
+            && !self.edit_input_blocked()
+            && self.active_menu.is_none()
+            && self.menu.is_none()
+            && self.panel_menu.is_none()
+            && self.media_menu.is_none()
+            && self.gap_menu.is_none()
+            && self.marker_menu.is_none()
+            && self.bin_rename.is_none()
+            && !self.browser.options_open()
+            && self
+                .notice
+                .as_ref()
+                .is_some_and(|t| matches!(t.lifetime, ToastLifetime::Persistent))
+        {
+            self.dismiss_toast(self.notice_id);
+            return Task::none();
+        }
         if self.settings_modal.is_some() && !matches!(message, Message::Settings(_)) {
             if matches!(message, Message::Action(Action::Close)) {
                 return self.handle_settings_message(SettingsMessage::Close);
@@ -760,9 +789,10 @@ impl App {
                     | Message::PreviewInitialized
                     | Message::PlaybackInitialized
                     | Message::TimelineMediaReady
-                    | Message::ToastTick
-                    | Message::ToastHover(_)
-                    | Message::Reveal
+                    | Message::DismissToast(_)
+                    | Message::ToastHover(..)
+                    | Message::ToastAction(_)
+                    | Message::SummaryCopied
                     | Message::Revealed(_)
                     | Message::DismissActionError
                     | Message::Frame
@@ -788,9 +818,10 @@ impl App {
                 | Message::PreviewInitialized
                 | Message::PlaybackInitialized
                 | Message::TimelineMediaReady
-                | Message::ToastTick
-                | Message::ToastHover(_)
-                | Message::Reveal
+                | Message::DismissToast(_)
+                | Message::ToastHover(..)
+                | Message::ToastAction(_)
+                | Message::SummaryCopied
                 | Message::Revealed(_)
                 | Message::DismissActionError
                 | Message::Frame
@@ -1382,33 +1413,18 @@ impl App {
                 self.set_timeline_tool(tool);
                 Task::none()
             }
-            Message::ToastTick => {
-                if !self.toast_hover {
-                    self.toast_ticks = self.toast_ticks.saturating_sub(1);
-                    if self.toast_ticks == 0 {
-                        self.status_notice = None;
-                        self.toast_path = None;
-                    }
-                }
+            Message::DismissToast(id) => {
+                self.dismiss_toast(id);
                 Task::none()
             }
-            Message::ToastHover(h) => {
-                self.toast_hover = h;
+            Message::ToastHover(id, h) => {
+                self.update_toast_hover(id, h);
                 Task::none()
             }
-            Message::Reveal => {
-                let Some(path) = self.toast_path.clone() else {
-                    return Task::none();
-                };
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || panels::reveal(&path))
-                            .await
-                            .map_err(|e| e.to_string())?
-                            .map_err(|e| e.to_string())
-                    },
-                    Message::Revealed,
-                )
+            Message::ToastAction(id) => self.run_toast_action(id),
+            Message::SummaryCopied => {
+                self.notify_copied();
+                Task::none()
             }
             Message::Revealed(result) => {
                 if let Err(err) = result {
@@ -1417,10 +1433,7 @@ impl App {
                 Task::none()
             }
             Message::DismissActionError => {
-                self.toast_ticks = 0;
-                self.toast_hover = false;
-                self.status_notice = None;
-                self.toast_path = None;
+                self.dismiss_toast(self.notice_id);
                 self.action_error = None;
                 Task::none()
             }
@@ -1561,7 +1574,9 @@ impl App {
                 Task::none()
             }
             Message::TimelineMediaReady => {
-                let _ = self.timeline_media.process_ready_events();
+                if self.timeline_media.drain_ready_events() == Some(true) && self.notice.is_none() {
+                    self.notify("Waveform ready".into(), None);
+                }
                 self.sync_timeline_media();
                 Task::none()
             }

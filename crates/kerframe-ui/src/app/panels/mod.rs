@@ -17,7 +17,6 @@ use crate::app::SubmenuId;
 use crate::app::TopMenu;
 use crate::app::UnsavedDecision;
 use crate::app::browser;
-use crate::app::editor_layout_metrics;
 use crate::app::headers;
 use crate::app::top_menu;
 use crate::fonts;
@@ -863,115 +862,6 @@ impl App {
         .on_press(msg)
         .style(|_, status| button_ghost(&self.tokens, status))
         .into()
-    }
-    fn toast_link(&self, label: String, msg: Message) -> Element<'_, Message> {
-        let s = self.tokens.ui_scale;
-        button(
-            container(
-                text(label)
-                    .size(style::FONT_CONTROL * s)
-                    .wrapping(text::Wrapping::None)
-                    .color(self.tokens.ui.accent.to_iced()),
-            )
-            .height(Fill)
-            .align_y(Alignment::Center),
-        )
-        .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-        .padding([0., 4. * s])
-        .on_press(msg)
-        .style(|_, status| button_ghost(&self.tokens, status))
-        .into()
-    }
-    pub(super) fn toast<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
-        let mut layers = stack![base].width(Fill).height(Fill);
-        let modal_open = self.show_welcome
-            || self.project_settings.is_some()
-            || self.unsaved_prompt.is_some()
-            || self.export.is_some();
-        if let Some(msg) = self
-            .status_notice
-            .as_ref()
-            .filter(|_| self.toast_ticks > 0 && !modal_open)
-        {
-            let s = self.tokens.ui_scale;
-            let is_error = self.action_error.as_ref() == Some(msg);
-            let color = if is_error {
-                self.tokens.ui.danger
-            } else {
-                self.tokens.ui.text_primary
-            };
-            let label = |value: String| {
-                text(value)
-                    .size(style::FONT_CONTROL * s)
-                    .wrapping(text::Wrapping::None)
-                    .color(color.to_iced())
-            };
-            let mut body = row![].spacing(8. * s).align_y(Alignment::Center);
-            if let Some(path) = &self.toast_path {
-                let file_name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let split = (!file_name.is_empty())
-                    .then(|| msg.strip_suffix(file_name.as_str()))
-                    .flatten();
-                if let Some(prefix) = split {
-                    let prefix = prefix.trim_end();
-                    if !prefix.is_empty() {
-                        body = body.push(label(prefix.to_owned()));
-                    }
-                    body = body.push(self.toast_link(file_name, Message::Reveal));
-                } else {
-                    body = body.push(self.toast_link(msg.clone(), Message::Reveal));
-                }
-                body = body.push(self.toast_link("Reveal".to_owned(), Message::Reveal));
-            } else {
-                body = body.push(ElidedText::new(
-                    msg.clone(),
-                    style::FONT_CONTROL * s,
-                    fonts::GEIST,
-                    color.to_iced(),
-                ));
-            }
-            body = body.push(menu::arrows(
-                self.dismiss_button(style::COMPACT_HEIGHT, Message::DismissActionError),
-            ));
-            let card = container(body)
-                .padding([6. * s, 10. * s])
-                .width(Length::Shrink)
-                .max_width(420. * s)
-                .clip(true)
-                .style(|_| self.menu_style());
-            let toast = mouse_area(opaque(card))
-                .on_enter(Message::ToastHover(true))
-                .on_exit(Message::ToastHover(false));
-            let meter_width = if self.layout.timeline_collapsed {
-                0.0
-            } else {
-                editor_layout_metrics(
-                    self.viewport_size,
-                    s.max(0.01),
-                    self.tokens.metrics.panel_gap,
-                )
-                .meter_width
-            };
-            let right_padding = if self.layout.timeline_collapsed {
-                8. * s
-            } else {
-                meter_width + 10. * s
-            };
-            layers = layers.push(
-                container(toast)
-                    .align_right(Fill)
-                    .align_bottom(Fill)
-                    .padding(
-                        iced::Padding::default()
-                            .right(right_padding)
-                            .bottom(30. * s),
-                    ),
-            );
-        }
-        layers.into()
     }
     pub(super) fn shell_overlays<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
         let mut result = base;

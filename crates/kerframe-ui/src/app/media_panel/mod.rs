@@ -175,7 +175,14 @@ impl App {
                 )) {
                     Ok(_) => {
                         self.action_error = None;
+                        if matches!(
+                            self.notice.as_ref().and_then(|t| t.action.as_ref()),
+                            Some(super::model::toast::ToastAction::RelinkMedia)
+                        ) {
+                            self.dismiss_toast(self.notice_id);
+                        }
                         self.notify(format!("Relinked {count} asset(s)"), None);
+                        self.notify_missing_media();
                     }
                     Err(error) => {
                         self.record_action_error(format!("Relink failed: {error}"));
