@@ -91,6 +91,7 @@ impl App {
     }
 
     pub(crate) fn editor_view<'a>(&'a self, size: iced::Size) -> Element<'a, Message> {
+        let started = std::time::Instant::now();
         let viewport =
             self.with_track_heights(&self.timeline_view.viewport(self.timeline_bounds.0.max(1.0)));
         let scale = self.tokens.ui_scale;
@@ -739,57 +740,12 @@ impl App {
                         + self.tokens.metrics.border_width,
                 )
             });
-        self.explorer_options_layer(editor, size, explorer)
+        let view = self.hud_layer(self.explorer_options_layer(editor, size, explorer));
+        self.hud
+            .store
+            .record_ui(started.elapsed().as_secs_f32() * 1e6);
+        view
     }
-    pub(crate) fn preview_failure(&self) -> Option<String> {
-        if let Some(error) = self
-            .preview_error
-            .as_ref()
-            .filter(|error| !error.is_empty())
-        {
-            return Some(error.clone());
-        }
-        self.preview
-            .as_ref()
-            .and_then(|preview| preview.current_error())
-            .filter(|error| !error.is_empty())
-    }
-
-    pub(crate) fn status_line(&self) -> Option<(String, bool)> {
-        if let Some(error) = self.preview_failure() {
-            return Some((error, true));
-        }
-        let status = self.transport.status_text();
-        (!status.is_empty()).then_some((status, false))
-    }
-
-    pub(crate) fn status_widget<'a>(&'a self, scale: f32) -> Element<'a, Message> {
-        let Some((label, is_error)) = self.status_line() else {
-            return space::horizontal().into();
-        };
-        let color = if is_error {
-            self.tokens.ui.danger.to_iced()
-        } else {
-            self.tokens.ui.text_secondary.to_iced()
-        };
-        container(
-            ElidedText::new(label, style::FONT_HUD * scale, fonts::GEIST_MONO, color).with_tooltip(
-                elided::TooltipConfig::new(
-                    fonts::GEIST_MONO,
-                    style::FONT_HUD * scale,
-                    self.tokens.ui.text_primary.to_iced(),
-                    style::tooltip_box(&self.tokens),
-                    4.0 * scale,
-                    4.0 * scale,
-                ),
-            ),
-        )
-        .width(Fill)
-        .height(Length::Fixed(style::COMPACT_HEIGHT * scale))
-        .align_y(Alignment::Center)
-        .into()
-    }
-
     pub(crate) fn history_button(&self, msg: Message, enabled: bool) -> Element<'_, Message> {
         let s = self.tokens.ui_scale;
         let color = if enabled {
@@ -1030,47 +986,6 @@ impl App {
             })
             .into()
     }
-    pub(crate) fn status_bar(&self) -> Element<'_, Message> {
-        let s = self.tokens.ui_scale;
-        let c = &self.snapshot.project().canvas;
-        let gpu = self.gpu_slot.current().map_or_else(
-            || "GPU: …".to_owned(),
-            |ctx| format!("GPU: {} ({:?})", ctx.info().name, ctx.info().backend),
-        );
-        let label = |value: String| {
-            text(value)
-                .font(fonts::GEIST_MONO)
-                .size(10. * s)
-                .wrapping(text::Wrapping::None)
-                .color(self.tokens.ui.text_secondary.to_iced())
-        };
-        let mut bar = row![
-            label(format!("{}×{}", c.width, c.height)),
-            label(format!("{} fps", crate::format::fps(c.fps))),
-            self.divider(),
-            self.status_widget(s)
-        ]
-        .spacing(8. * s)
-        .align_y(Alignment::Center);
-        if self.viewport_size.width > 800. * s {
-            let (peaks, thumbs) = self.timeline_media.pending_counts();
-            bar = bar
-                .push(self.divider())
-                .push(label(gpu))
-                .push(self.divider())
-                .push(label("MCP: offline".into()))
-                .push(self.divider())
-                .push(label(format!("Jobs: {}", peaks + thumbs)));
-        }
-        container(bar)
-            .padding([0., 8. * s])
-            .center_y(22. * s)
-            .width(Fill)
-            .clip(true)
-            .style(|_| panel_container(&self.tokens))
-            .into()
-    }
-
     pub(crate) fn theme(&self) -> Theme {
         iced_theme(&self.tokens)
     }

@@ -16,8 +16,8 @@ use kerframe_core::{
 };
 use kerframe_media::{
     AssetFingerprint, MediaError, PeaksLevel, PeaksLevelRequest, ThumbnailBatchRequest,
-    ThumbnailCache, ThumbnailJobHandle, select_peaks_level_for_span, spawn_peaks_level_generation,
-    spawn_thumbnail_batch,
+    ThumbnailCache, ThumbnailJobHandle, select_peaks_level_for_span,
+    spawn_peaks_level_generation_cancellable, spawn_thumbnail_batch_cancellable,
 };
 
 use crate::gpu_primitives::{
@@ -428,6 +428,7 @@ impl Drop for TimelineMediaInner {
 /// Shared UI-side timeline media service. Cheap to clone as an `Arc`.
 #[derive(Clone)]
 pub struct TimelineMediaService {
+    pub jobs: crate::jobs::BackgroundJobsState,
     inner: Arc<TimelineMediaInner>,
 }
 
@@ -448,6 +449,7 @@ impl TimelineMediaService {
     #[must_use]
     pub fn with_session(session: u64) -> Self {
         Self {
+            jobs: Default::default(),
             inner: Arc::new(TimelineMediaInner {
                 state: Mutex::new(TimelineMediaState::new(session)),
                 events: Mutex::new(VecDeque::new()),
@@ -465,6 +467,7 @@ impl TimelineMediaService {
     pub fn with_cache_root(cache_root: impl Into<PathBuf>, session: u64) -> Self {
         let root = cache_root.into();
         Self {
+            jobs: Default::default(),
             inner: Arc::new(TimelineMediaInner {
                 state: Mutex::new(TimelineMediaState::new(session)),
                 events: Mutex::new(VecDeque::new()),
@@ -628,50 +631,8 @@ impl TimelineMediaService {
                 ui_scale,
             );
 
-        for job in peak_jobs {
-            let inner = Arc::clone(&self.inner);
-            let batch_id = job.batch_id;
-            let started = spawn_peaks_level_generation(job.request, move |result| {
-                inner.push_event(MediaEvent::Peaks { batch_id, result });
-            });
-            if !started {
-                let mut state = self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                state.peak_job_not_started(job.batch_id, &job.pending_key);
-            }
-        }
-        for job in thumb_jobs {
-            let inner = Arc::clone(&self.inner);
-            let batch_id = job.batch_id;
-            match spawn_thumbnail_batch(job.req, move |result| {
-                inner.push_event(MediaEvent::Thumbnails { batch_id, result });
-            }) {
-                Ok(handle) => {
-                    let mut state = self
-                        .inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if let Err(handle) = state.attach_thumbnail_handle(batch_id, handle) {
-                        handle.cancel();
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "could not enqueue thumbnail batch");
-                    let mut state = self
-                        .inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    state.discard_thumbnail_batch(batch_id);
-                }
-            }
-        }
+        self.enqueue_visible(peak_jobs, thumb_jobs);
     }
-
     /// Drains completed worker events and applies them to UI-side caches/atlas state.
     pub fn process_ready_events(&self) -> bool {
         self.drain_ready_events().is_some()
@@ -1989,3 +1950,5 @@ fn filmstrip_slot_plans(
 
 #[cfg(test)]
 mod tests;
+
+mod enqueue;

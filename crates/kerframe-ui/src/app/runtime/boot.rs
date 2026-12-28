@@ -135,6 +135,10 @@ impl App {
             &settings.hardware,
         ));
         let app = Self {
+            hud: crate::app::telemetry_ui::Hud::new(
+                &settings.hardware,
+                timeline_media.jobs.clone(),
+            ),
             engine,
             snapshot,
             tokens,
@@ -314,13 +318,19 @@ impl App {
         let timeline_view = TimelineView::fit(timeline_bound_us(snapshot.project()));
         let end_us = transport_end_us(snapshot.project());
         let has_deferred_playback = playback_factory.is_some();
+        let timeline_media = Arc::new(TimelineMediaService::with_session(1));
+        let hud =
+            crate::app::telemetry_ui::Hud::new(&settings.hardware, timeline_media.jobs.clone());
+        if let Some(p) = &playback {
+            p.attach_telemetry(Arc::clone(&hud.store))
+        }
         let transport = Arc::new(Transport::new(playback, playback_error, end_us));
         if has_deferred_playback {
             transport.set_default_status("Audio: starting");
             transport.set_status("Audio: starting");
         }
         transport.update_project(Arc::clone(&snapshot));
-        let timeline_media = Arc::new(TimelineMediaService::with_session(1));
+
         timeline_media.set_show_thumbnails(settings.appearance.show_timeline_thumbnails);
         let preview_controller = PreviewController::new(
             Arc::clone(&snapshot),
@@ -352,6 +362,7 @@ impl App {
             &settings.hardware,
         ));
         let mut app = Self {
+            hud,
             engine,
             snapshot,
             tokens,
@@ -481,7 +492,32 @@ impl App {
     }
 
     pub(crate) fn background_init_task(&mut self) -> Task<Message> {
-        let mut tasks = vec![self.browse_home()];
+        let slot = Arc::clone(&self.gpu_slot);
+        let store = Arc::clone(&self.hud.store);
+
+        let gpu_ready = Task::perform(
+            async move {
+                if let Ok(gpu) = slot.wait().await {
+                    let info = gpu.diagnostics();
+                    store.update_meta(|m| {
+                        m.adapter_name = info.name.as_str().into();
+                        m.backend = info.backend.as_str().into();
+                        m.fallback_reason = Some("Preview uploads decoded frames from RAM".into())
+                    });
+                }
+            },
+            |()| Message::TelemetryTick,
+        );
+
+        let mut tasks = vec![
+            gpu_ready,
+            self.browse_home(),
+            crate::app::settings_support::refresh_cache_usage_task(
+                self.hud.jobs.clone(),
+                &self.settings,
+            ),
+        ];
+
         if self.startup_project_path.is_some() {
             if let Some(path) = self.startup_project_path.take() {
                 tasks.push(self.begin_open_path(&path, true));
@@ -489,10 +525,12 @@ impl App {
         } else if !self.preview_init_started {
             tasks.push(self.start_preview_init_task("boot"));
         }
+
         if let Some(factory) = self.playback_factory.take() {
             let slot = Arc::clone(&self.playback_slot);
             let shared_packet_rings = Arc::clone(&self.shared_packet_rings);
             let queued = Instant::now();
+
             tasks.push(Task::perform(
                 async move {
                     let result = tokio::task::spawn_blocking(move || {
@@ -501,6 +539,7 @@ impl App {
                         let result = factory(shared_packet_rings);
                         let elapsed_us = started.elapsed().as_micros();
                         let since_start_ms = crate::gpu_runtime::since_start_ms();
+
                         match &result {
                             Ok(_) => tracing::info!(
                                 queue_ms,
@@ -526,6 +565,7 @@ impl App {
                 |()| Message::PlaybackInitialized,
             ));
         }
+
         Task::batch(tasks)
     }
 }

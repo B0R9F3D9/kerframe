@@ -455,6 +455,9 @@ impl graphics::Compositor for Compositor {
     ) -> Self::Surface {
         #[cfg(target_os = "macos")]
         let handle = window.clone();
+        if let Some(bound) = crate::hooks::current_hooks().window_bound {
+            bound(&window);
+        }
         let mut surface = self
             .instance
             .create_surface(window)

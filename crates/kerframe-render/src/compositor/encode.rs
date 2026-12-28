@@ -153,11 +153,12 @@ impl Compositor {
         encoder: &mut wgpu::CommandEncoder,
         queries: Option<&wgpu::QuerySet>,
         keep: &mut KeepAlive,
-    ) -> Result<(wgpu::TextureView, u64, u32, u64), RenderError> {
+    ) -> Result<(wgpu::TextureView, u64, u32, u64, std::time::Duration), RenderError> {
         let (work_view, work_generation) = self.acquire_work_texture(device, width, height, keep);
         let work_texture = work_view.texture().clone();
         let mut scene_start = queries.cloned();
         let mut uploaded_copies = 0_u32;
+        let mut upload_time = std::time::Duration::ZERO;
         let mut uploaded_bytes = 0_u64;
 
         // Prepare layer textures, uniforms metadata and the Multiply/opaque-backdrop state
@@ -212,6 +213,7 @@ impl Compositor {
             } else {
                 None
             };
+            let start_upload = std::time::Instant::now();
             let (layer_view, uploaded) = match &layer.content {
                 LayerContent::Frame(frame) => {
                     let mip_levels = required_mip_levels(layer, frame);
@@ -230,6 +232,7 @@ impl Compositor {
                 LayerContent::Placeholder => (None, None),
             };
             if let Some(bytes) = uploaded {
+                upload_time += start_upload.elapsed();
                 uploaded_copies = uploaded_copies.saturating_add(1);
                 uploaded_bytes = uploaded_bytes.saturating_add(bytes);
             }
@@ -330,6 +333,12 @@ impl Compositor {
                 }),
             );
         }
-        Ok((work_view, work_generation, uploaded_copies, uploaded_bytes))
+        Ok((
+            work_view,
+            work_generation,
+            uploaded_copies,
+            uploaded_bytes,
+            upload_time,
+        ))
     }
 }

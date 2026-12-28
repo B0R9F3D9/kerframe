@@ -45,9 +45,14 @@ pub type DeviceFactory = Arc<
 /// Hook invoked after a window frame has been presented to the surface.
 pub type PostPresentHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Gives the host access to its concrete native window on the event loop thread.
+pub type WindowHook = Arc<dyn Fn(&dyn std::any::Any) + Send + Sync>;
+
 /// Optional hooks installed by the host before running an iced application.
 #[derive(Clone, Default)]
 pub struct CompositorHooks {
+    /// Invoked when the native window is bound to the rendering surface.
+    pub window_bound: Option<WindowHook>,
     /// Instance backends used when WGPU_BACKEND is unset.
     pub default_backends: Option<wgpu::Backends>,
     /// Separate instance to try if the default backend fails.

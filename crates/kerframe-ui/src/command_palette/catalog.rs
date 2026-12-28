@@ -375,6 +375,8 @@ impl App {
                 "explorer: toggle favorites bar",
                 M::Browser(B::FavoritesBar),
             ),
+            C::new("view: toggle telemetry drawer", M::ToggleTelemetry),
+            C::new("view: toggle background jobs", M::ToggleJobs),
             C::new("view: reset panel layout", M::ResetLayout),
             C::new(
                 "view: toggle timeline thumbnails",

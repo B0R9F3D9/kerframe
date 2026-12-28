@@ -65,6 +65,9 @@ pub struct AudioDeviceWriter {
 
 /// Callback-owned endpoints; work per invocation is bounded.
 pub struct AudioDeviceReader {
+    pub(crate) telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
+    last_fill: Option<u16>,
+    capacity: usize,
     underruns: Arc<AtomicU64>,
     controls: Consumer<Control>,
     samples: Consumer<Frame>,
@@ -109,6 +112,9 @@ pub fn device_audio_ring(
             armed_token: None,
         },
         AudioDeviceReader {
+            telemetry: None,
+            last_fill: None,
+            capacity: capacity_frames,
             underruns,
             controls: control_rx,
             samples: sample_rx,
@@ -283,6 +289,16 @@ pub struct DeviceTiming {
 }
 
 impl AudioDeviceReader {
+    pub(crate) fn report_fill(&mut self, us: u64) {
+        if let Some(t) = &self.telemetry {
+            let fill = (self.samples.slots() * 1000 / self.capacity) as u16;
+            t.report_output(
+                us,
+                (self.last_fill.replace(fill) != Some(fill)).then_some(fill),
+            );
+        }
+    }
+
     /// Interleave to the device format and publish its audible-frame deadline.
     /// Authored silence counts; silence supplied because of an underrun does not.
     pub fn render<T: Copy>(
@@ -411,6 +427,9 @@ impl AudioDeviceReader {
                     let Some(frame) = self.next_frame() else {
                         if !self.end_of_stream {
                             self.underruns.fetch_add(1, Ordering::Relaxed);
+                            if let Some(t) = &self.telemetry {
+                                t.underrun()
+                            }
                         }
                         completed = false;
                         break;
@@ -939,6 +958,8 @@ mod tests {
     fn end_of_stream_drains_queued_tail_without_counting_underruns()
     -> Result<(), Box<dyn std::error::Error>> {
         let (mut writer, mut reader) = device_audio_ring(8)?;
+        let t = std::sync::Arc::new(kerframe_core::TelemetryStore::default());
+        reader.telemetry = Some(std::sync::Arc::clone(&t));
         let clock = ClockSeqlock::new(ClockState::STOPPED);
         let timing = DeviceTiming {
             device_rate: 1000,
@@ -947,17 +968,23 @@ mod tests {
         };
         assert!(writer.try_set_anchor(1_000_000, ShuttleRate::NORMAL));
         assert_eq!(writer.push_planar(&[0.5, 0.5], &[0.25, 0.25]), 2);
+        reader.report_fill(1250);
+        let a = t.snapshot().audio;
+        assert_eq!(a.rtrb_fill_permille, 250);
+        assert_eq!(a.output_latency_ms, 1.25);
         assert!(writer.try_end_of_stream());
         let mut out = [9.0_f32; 8];
         reader.render(&mut out, 2, timing, &clock, |x| x);
         assert_eq!(out[..4], [0.5, 0.25, 0.5, 0.25]);
         assert_eq!(out[4..], [0.0; 4]);
         assert_eq!(writer.take_underruns(), 0);
+        assert_eq!(t.snapshot().audio.underruns, 0);
 
         assert!(writer.try_set_anchor(2_000_000, ShuttleRate::NORMAL));
         reader.render(&mut out, 2, timing, &clock, |x| x);
         assert_eq!(out, [0.0; 8]);
         assert_eq!(writer.take_underruns(), 1);
+        assert_eq!(t.snapshot().audio.underruns, 1);
         Ok(())
     }
 

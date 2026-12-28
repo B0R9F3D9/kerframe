@@ -621,6 +621,7 @@ fn reverse_playback_uses_floor_frame_evicts_high_pts_and_clears_on_pause()
 fn reverse_eviction_tie_breaker_drops_the_older_entry() {
     use super::super::{PreviewFrame, QueuedFrame, SharedState};
     let queued = |hash: u8| QueuedFrame {
+        selected: false.into(),
         frame: Arc::new(PreviewFrame {
             pts_us: 100,
             root_node_hash: [hash; 32],

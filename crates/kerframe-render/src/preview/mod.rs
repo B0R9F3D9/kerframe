@@ -399,12 +399,15 @@ impl<I: PreviewImage> PreviewFrame<I> {
 }
 
 struct QueuedFrame<I: PreviewImage> {
+    selected: std::cell::Cell<bool>,
     frame: Arc<PreviewFrame<I>>,
     view_key: [u8; 32],
     epoch: u64,
 }
 
 struct SharedState<I: PreviewImage> {
+    telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
+    playing_at: Option<TimeUs>,
     latest_request: Option<PreviewRequest>,
     has_new_request: bool,
     wake_sequence: u64,
@@ -430,6 +433,8 @@ struct SharedState<I: PreviewImage> {
 impl<I: PreviewImage> SharedState<I> {
     fn new() -> Self {
         Self {
+            telemetry: None,
+            playing_at: None,
             latest_request: None,
             has_new_request: false,
             wake_sequence: 0,
@@ -493,6 +498,7 @@ impl<I: PreviewImage> SharedState<I> {
         if let Some(frame) = hit {
             let epoch = self.current_epoch;
             self.frames.push_back(QueuedFrame {
+                selected: false.into(),
                 frame,
                 view_key,
                 epoch,
@@ -541,6 +547,11 @@ impl<I: PreviewImage> SharedState<I> {
 /// UI-facing preview source abstraction implemented by the GPU preview renderer and by the
 /// headless/raster test scheduler.
 pub trait PreviewBackend: Send + Sync {
+    fn attach_telemetry(&self, _store: Arc<kerframe_core::TelemetryStore>) {}
+    fn purge_l2(&self) -> u64 {
+        0
+    }
+
     fn request(&self, request: PreviewRequest);
     /// Applies updated hardware decode settings to a live backend when supported.
     fn update_hardware(&self, _hardware: HardwareSettings) {}
@@ -552,6 +563,25 @@ pub trait PreviewBackend: Send + Sync {
 }
 
 impl PreviewBackend for PreviewRenderer<GpuPreviewImage> {
+    fn attach_telemetry(&self, store: Arc<kerframe_core::TelemetryStore>) {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .telemetry = Some(Arc::clone(&store));
+        let _ = self.metrics.store.set(store);
+    }
+
+    fn purge_l2(&self) -> u64 {
+        let scheduler = self
+            .metrics
+            .scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        scheduler.map_or(0, |s| s.clear_frame_cache().0)
+    }
+
     fn request(&self, request: PreviewRequest) {
         PreviewRenderer::request(self, request);
     }
@@ -644,6 +674,7 @@ pub struct PreviewRenderer<I: PreviewImage = GpuPreviewImage> {
     shutdown_wake: Option<ShutdownWake>,
     activity: Option<ActivityHook>,
     worker: Option<JoinHandle<()>>,
+    metrics: Arc<PreviewMetrics>,
     hardware_updates: Option<Arc<Mutex<Option<HardwareSettings>>>>,
 }
 
@@ -795,6 +826,7 @@ impl<I: PreviewImage> PreviewRenderer<I> {
             shutdown_wake,
             activity,
             worker: Some(worker),
+            metrics: Default::default(),
             hardware_updates: None,
         })
     }
@@ -895,7 +927,13 @@ impl<I: PreviewImage> PreviewRenderer<I> {
     pub fn frame_for(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame<I>>> {
         let (lock, _) = &*self.shared;
         let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        state.find_current(playhead_us)
+        let frame = state.find_current(playhead_us);
+        if let Some(f) = &frame
+            && let Some(q) = state.frames.iter().find(|q| Arc::ptr_eq(&q.frame, f))
+        {
+            q.selected.set(true)
+        }
+        frame
     }
 
     /// Returns the ready frame for `playhead_us` in the current view/epoch using the playback
@@ -1070,7 +1108,28 @@ fn prefetch_forward(interactive_scrub: bool, clock: Option<&dyn MasterClock>) ->
             .is_some_and(|sample| sample.playing && sample.speed_num > 0 && sample.speed_den > 0)
 }
 
+#[derive(Default)]
+struct PreviewMetrics {
+    store: std::sync::OnceLock<Arc<kerframe_core::TelemetryStore>>,
+    scheduler: Mutex<Option<MediaScheduler>>,
+}
+
+impl PreviewMetrics {
+    fn install(&self, scheduler: MediaScheduler, h: &HardwareSettings) -> MediaScheduler {
+        let current = scheduler.with_hardware_settings(h);
+        if let Some(store) = self.store.get() {
+            current.attach_telemetry(Arc::clone(store))
+        }
+        *self
+            .scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(current.clone());
+        current
+    }
+}
+
 struct GpuPreviewWorker {
+    metrics: Arc<PreviewMetrics>,
     gpu: Arc<GpuContext>,
     project_dir: Option<PathBuf>,
     hardware: HardwareSettings,
@@ -1085,6 +1144,7 @@ struct GpuPreviewWorker {
 
 impl GpuPreviewWorker {
     fn new(
+        metrics: Arc<PreviewMetrics>,
         gpu: Arc<GpuContext>,
         project_dir: Option<PathBuf>,
         hardware: HardwareSettings,
@@ -1107,6 +1167,7 @@ impl GpuPreviewWorker {
             project_dir,
             hardware,
             shared_packet_rings,
+            metrics,
             scheduler: None,
             last_prefetch: None,
             slots,
@@ -1130,7 +1191,7 @@ impl GpuPreviewWorker {
         }
         self.hardware = hardware;
         if let Some(scheduler) = self.scheduler.take() {
-            self.scheduler = Some(scheduler.with_hardware_settings(&self.hardware));
+            self.scheduler = Some(self.metrics.install(scheduler, &self.hardware));
         }
     }
 
@@ -1146,7 +1207,8 @@ impl GpuPreviewWorker {
                     hardware_decode_enabled: true,
                     ..MediaSchedulerConfig::default()
                 };
-                MediaScheduler::with_config_and_shared_rings(config, shared_packet_rings)
+                let s = MediaScheduler::with_config_and_shared_rings(config, shared_packet_rings);
+                self.metrics.install(s, &self.hardware)
             })
             .clone()
     }
@@ -1200,6 +1262,7 @@ impl GpuPreviewWorker {
     ) -> Result<GpuPreviewImage, RenderError> {
         self.apply_hardware_updates();
         let (width, height) = request.render_dimensions();
+
         let slot_index = self.acquire_slot(width, height)?;
         let scheduler = self.scheduler();
         let mut provider = PreviewFrameProvider {
@@ -1209,14 +1272,16 @@ impl GpuPreviewWorker {
                 .is_some_and(|sample| sample.playing),
             interactive_scrub: request.interactive_scrub,
         };
+
         let view = self.slots[slot_index]
             .view
             .as_ref()
             .ok_or_else(|| RenderError::Validation("preview slot has no view".to_owned()))?
             .clone();
+
         // Interactive scrubbing lowers resolution and bypasses only heavy multi-pass FX; the
         // debounce-driven exact request restores the full effect chain and ColorGrade stays active.
-        let (ticket, _timings) = self.gpu.render_preview_to_view(
+        let (ticket, timings) = self.gpu.render_preview_to_view(
             request.snapshot.project(),
             request.playhead_us,
             &mut provider,
@@ -1230,6 +1295,20 @@ impl GpuPreviewWorker {
             &view,
         )?;
         self.slots[slot_index].render_ticket = ticket;
+
+        if let Some(t) = self.metrics.store.get() {
+            let us = |d: Duration| d.as_secs_f32() * 1e6;
+            t.record_preview(kerframe_core::FrameTimingSample {
+                decode_us: us(timings.decode),
+                upload_us: us(timings.preview_upload),
+                composite_us: us(timings
+                    .composite
+                    .saturating_sub(timings.preview_upload + timings.preview_output)),
+                output_us: us(timings.preview_output),
+                ui_us: 0.,
+            });
+        }
+
         let render_playhead = request.render_playhead_us();
         let identity = request.snapshot.identity();
         let revision = request.snapshot.revision();
@@ -1241,6 +1320,7 @@ impl GpuPreviewWorker {
                         || last_revision != revision
                         || last.abs_diff(render_playhead) >= 200_000
                 });
+
         if should_prefetch {
             self.last_prefetch = Some((identity, revision, render_playhead));
             let _ = scheduler.prefetch_project(
@@ -1249,9 +1329,11 @@ impl GpuPreviewWorker {
                 kerframe_media::CUT_LOOKAHEAD_FRAMES,
             );
         }
+
         let lease = PreviewSlotLease::new(Arc::clone(&self.slots[slot_index].shared));
         let frame_id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1);
+
         Ok(GpuPreviewImage {
             texture_view: view,
             width,
@@ -1304,7 +1386,9 @@ impl PreviewRenderer<GpuPreviewImage> {
     ) -> Result<Self, RenderError> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let hardware_updates = Arc::new(Mutex::new(None));
+        let metrics = Arc::new(PreviewMetrics::default());
         let mut worker = GpuPreviewWorker::new(
+            Arc::clone(&metrics),
             Arc::clone(gpu),
             project_dir,
             hardware,
@@ -1312,6 +1396,7 @@ impl PreviewRenderer<GpuPreviewImage> {
             Arc::clone(&shutdown),
             Arc::clone(&hardware_updates),
         );
+
         let activity_gpu = Arc::clone(gpu);
         let activity: ActivityHook = Arc::new(move |active| {
             activity_gpu.set_preview_activity(active);
@@ -1328,6 +1413,7 @@ impl PreviewRenderer<GpuPreviewImage> {
             Some(activity),
             Some(shutdown_wake),
         )?;
+        renderer.metrics = metrics;
         renderer.hardware_updates = Some(hardware_updates);
         Ok(renderer)
     }
@@ -1491,9 +1577,16 @@ where
                 let Some(evict) = state.eviction_index() else {
                     break;
                 };
-                state.frames.remove(evict);
+                if let Some(old) = state.frames.remove(evict)
+                    && !old.selected.get()
+                    && state.playing_at.is_some_and(|p| old.frame.pts_us < p)
+                    && let Some(t) = &state.telemetry
+                {
+                    t.dropped()
+                }
             }
             state.frames.push_back(QueuedFrame {
+                selected: false.into(),
                 frame,
                 view_key,
                 epoch,
@@ -1583,6 +1676,7 @@ fn run_worker<I, F>(
             let (lock, _) = shared.as_ref();
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
             if state.current_epoch == active.epoch {
+                state.playing_at = playing_at;
                 state.reverse = sample.is_some_and(|sample| sample.speed_num < 0);
             }
         }

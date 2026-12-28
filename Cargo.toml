@@ -55,6 +55,7 @@ pollster = "1.0"
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "thread-pool", "x11", "wayland", "canvas", "tokio", "advanced", "image-without-codecs"] }
 iced_runtime = "0.14"
 iced_wgpu = "0.14"
+winit = { version = "0.30", default-features = false }
 notify = "8.2"
 objc2 = { version = "0.6", default-features = false, features = ["std", "exception"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow", "objc2-quartz-core"] }

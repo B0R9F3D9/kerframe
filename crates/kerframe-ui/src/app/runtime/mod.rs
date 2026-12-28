@@ -5,6 +5,8 @@ mod boot;
 pub mod command_palette;
 #[path = "../../inspector/mod.rs"]
 pub(crate) mod inspector;
+mod shortcuts;
+mod still_frame;
 pub(crate) mod subscriptions;
 mod toast;
 pub(crate) mod update;

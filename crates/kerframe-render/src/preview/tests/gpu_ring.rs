@@ -671,3 +671,63 @@ fn real_gpu_preview_renders_all_scales_and_scrub_sizes_including_odd_rgba()
     }
     Ok(())
 }
+
+#[test]
+fn update_hardware_rebinds_telemetry_and_purge_to_current_scheduler()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::super::PreviewBackend;
+    use kerframe_core::{HardwareSettings, MemoryLimit, TelemetryStore};
+
+    let Ok(gpu) = GpuContext::new() else {
+        return Ok(());
+    };
+
+    let renderer = PreviewRenderer::spawn_gpu(
+        &Arc::new(gpu),
+        None,
+        PreviewRendererConfig {
+            clock: None,
+            vsync_interval: Duration::from_millis(16),
+        },
+    )?;
+    let store = Arc::new(TelemetryStore::default());
+    renderer.attach_telemetry(Arc::clone(&store));
+
+    let snapshot = Arc::new(ProjectSnapshot::new(1, project_with_canvas(16, 16)));
+    let render = |time| {
+        let frame = request(&snapshot, time, PreviewScale::Full);
+        renderer.request(frame.clone());
+        renderer.wait_for_request(&frame, Duration::from_secs(5))
+    };
+
+    render(0).ok_or("initial preview")?;
+    let scheduler = || {
+        renderer
+            .metrics
+            .scheduler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
+    let old = scheduler().ok_or("initial scheduler")?;
+    let previous_limit = store.snapshot().caches.l2.limit_bytes;
+
+    let hardware = HardwareSettings {
+        l2_ram_limit: MemoryLimit::MiB(128),
+        ..Default::default()
+    };
+    renderer.update_hardware(hardware.clone());
+    render(200_000).ok_or("updated preview")?;
+
+    let current = scheduler().ok_or("updated scheduler")?;
+    assert_eq!(current.config().hardware, hardware);
+    let current_limit = store.snapshot().caches.l2.limit_bytes;
+    assert_ne!(previous_limit, current_limit);
+
+    let _ = old.clear_frame_cache();
+    assert_eq!(store.snapshot().caches.l2.limit_bytes, previous_limit);
+
+    let _ = renderer.purge_l2();
+    assert_eq!(store.snapshot().caches.l2.limit_bytes, current_limit);
+    Ok(())
+}

@@ -255,6 +255,14 @@ impl Default for MediaScheduler {
 }
 
 impl MediaScheduler {
+    pub fn attach_telemetry(&self, t: Arc<kerframe_core::TelemetryStore>) {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .attach_telemetry(t)
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::with_config(MediaSchedulerConfig::default())

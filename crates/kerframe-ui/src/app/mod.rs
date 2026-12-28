@@ -14,8 +14,10 @@ mod panels;
 mod project_io;
 mod runtime;
 mod settings;
+
 mod settings_support;
-mod still_frame;
+#[path = "../telemetry_ui/mod.rs"]
+mod telemetry_ui;
 use model::toast;
 mod top_menu;
 mod widgets;
@@ -217,6 +219,14 @@ pub(super) struct ProjectSettingsDraft {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
+    ToggleTelemetry,
+    ToggleJobs,
+    CloseHud,
+    TelemetryTick,
+    PurgeMemory,
+    MemoryPurged(u64),
+    CancelJob(u64),
+    ClearFinished,
     Palette(command_palette::Event),
     Browser(browser::Event),
     OpenAssetSource(AssetId),
@@ -607,6 +617,7 @@ struct TimelineKey {
 }
 
 pub struct App {
+    hud: telemetry_ui::Hud,
     palette: command_palette::State,
     inspector: inspector::State,
     color_picker: ColorPickerState,
@@ -1316,6 +1327,8 @@ impl App {
             }
         };
         self.dismiss_toast(self.notice_id);
+        self.hud.store.reset_counters_for_project();
+        self.hud.refresh();
         self.browser.reset_project_state();
         self.project_generation = self.project_generation.wrapping_add(1).max(1);
         self.meter_generation
@@ -1590,6 +1603,7 @@ impl App {
             .take();
         match result {
             Some(Ok(preview)) => {
+                preview.attach_telemetry(Arc::clone(&self.hud.store));
                 self.preview = Some(preview);
                 self.preview_controller.set_backend(self.preview.clone());
                 self.preview_error = None;
@@ -1611,6 +1625,7 @@ impl App {
             .take();
         match result {
             Some(Ok(playback)) => {
+                playback.attach_telemetry(Arc::clone(&self.hud.store));
                 let active_snapshot = self.browser.active_source_snapshot();
                 let snapshot = active_snapshot.as_ref().unwrap_or(&self.snapshot);
                 playback.update_project(Arc::clone(snapshot));

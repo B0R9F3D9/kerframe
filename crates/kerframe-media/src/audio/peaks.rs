@@ -936,6 +936,7 @@ pub fn load_or_compute_peaks_level(
         stream_index,
         step_ms,
         desired_level,
+        None,
     )
 }
 
@@ -954,6 +955,7 @@ pub fn load_or_compute_peaks_level_in(
         stream_index,
         step_ms,
         desired_level,
+        None,
     )
 }
 
@@ -973,6 +975,7 @@ pub fn load_or_compute_peaks_level_in_cache_dir(
         stream_index,
         step_ms,
         desired_level,
+        None,
     )
 }
 
@@ -983,6 +986,7 @@ fn load_or_compute_peaks_level_with_cache_dir(
     stream_index: u32,
     step_ms: u32,
     desired_level: u16,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<PeaksLevel, MediaError> {
     ensure_online(asset)?;
     validate_step_ms(step_ms)?;
@@ -1033,7 +1037,13 @@ fn load_or_compute_peaks_level_with_cache_dir(
         }
     }
 
-    let computed = compute_peaks_from_file(asset, &source_path, stream_index, step_ms)?;
+    let computed =
+        compute_peaks_from_file_observed(asset, &source_path, stream_index, step_ms, |_| {
+            if cancel.is_some_and(|t| t.load(Ordering::Acquire)) {
+                return Err(MediaError::Other("Cancelled".into()));
+            }
+            Ok(())
+        })?;
     let levels = quantize_and_build_pyramid(&computed.peaks.peaks);
     let count = u32::try_from(computed.peaks.peaks.len())
         .map_err(|_| MediaError::InvalidData("peaks block count exceeds u32".to_owned()))?;
@@ -1096,31 +1106,40 @@ pub fn spawn_peaks_level_generation<F>(request: PeaksLevelRequest, on_complete: 
 where
     F: FnOnce(Result<PeaksLevel, MediaError>) + Send + 'static,
 {
+    spawn_peaks_level_generation_cancellable(request, Default::default(), on_complete)
+}
+
+pub fn spawn_peaks_level_generation_cancellable<F>(
+    request: PeaksLevelRequest,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_complete: F,
+) -> bool
+where
+    F: FnOnce(Result<PeaksLevel, MediaError>) + Send + 'static,
+{
     let job: PeaksJob = Box::new(move || {
-        let result =
-            std::panic::catch_unwind(AssertUnwindSafe(|| match request.cache_dir.as_deref() {
-                Some(cache_dir) => load_or_compute_peaks_level_in_cache_dir(
-                    &request.asset,
-                    request.project_dir.as_deref(),
-                    cache_dir,
-                    request.stream_index,
-                    request.step_ms,
-                    request.level,
-                ),
-                None => load_or_compute_peaks_level_in(
-                    &request.asset,
-                    request.project_dir.as_deref(),
-                    request.stream_index,
-                    request.step_ms,
-                    request.level,
-                ),
-            }))
-            .unwrap_or_else(|payload| {
-                Err(MediaError::Other(format!(
-                    "peaks level worker panicked: {}",
-                    panic_message(payload.as_ref())
-                )))
-            });
+        if cancel.load(Ordering::Acquire) {
+            on_complete(Err(MediaError::Other("Cancelled".into())));
+            return;
+        }
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let dir = request.cache_dir.or_else(peaks_cache_dir);
+            load_or_compute_peaks_level_with_cache_dir(
+                &request.asset,
+                request.project_dir.as_deref(),
+                dir.as_deref(),
+                request.stream_index,
+                request.step_ms,
+                request.level,
+                Some(&cancel),
+            )
+        }))
+        .unwrap_or_else(|payload| {
+            Err(MediaError::Other(format!(
+                "peaks level worker panicked: {}",
+                panic_message(payload.as_ref())
+            )))
+        });
         on_complete(result);
     });
     submit_audio_job(job).is_ok()

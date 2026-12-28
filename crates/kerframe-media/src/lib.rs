@@ -62,6 +62,7 @@ pub use audio::{
     prepare_audio, quantize_peak_sample, save_peaks_cache, select_peaks_level_for_span,
     select_peaks_level_for_viewport, spawn_audio_prepare, spawn_peaks_generation,
     spawn_peaks_generation_in, spawn_peaks_generation_in_cache_dir, spawn_peaks_level_generation,
+    spawn_peaks_level_generation_cancellable,
 };
 pub use cache_service::{
     CacheUsageSnapshot, available_disk_space, cache_usage_snapshot, codec_probe_cache_path,
@@ -109,7 +110,7 @@ pub use thumbnails::{
     DEFAULT_THUMBNAIL_QUOTA_BYTES, MAX_THUMBNAIL_BATCH_TARGETS, THUMBNAIL_BYTES, THUMBNAIL_HEIGHT,
     THUMBNAIL_WIDTH, ThumbnailBatchRequest, ThumbnailBatchResult, ThumbnailCache, ThumbnailEntry,
     ThumbnailFailure, ThumbnailJobHandle, ThumbnailTile, decode_thumbnail_tile,
-    spawn_thumbnail_batch,
+    spawn_thumbnail_batch, spawn_thumbnail_batch_cancellable,
 };
 pub use video::cache;
 pub use video::{FrameCache, FrameCacheConfig, FrameCacheKey, HwDecodeLimiter, MediaEngine};

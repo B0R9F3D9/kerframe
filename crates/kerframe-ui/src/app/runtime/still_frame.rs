@@ -8,10 +8,10 @@ use kerframe_core::TimeUs;
 use kerframe_media::MediaEngine;
 use kerframe_render::StillFrameResult;
 
-use super::{App, Message};
+use crate::app::{App, Message};
 
 impl App {
-    pub(super) fn export_still_frame(&mut self) -> Task<Message> {
+    pub(in crate::app) fn export_still_frame(&mut self) -> Task<Message> {
         self.still_generation = self.still_generation.wrapping_add(1);
         let token = self.still_generation;
         self.pending_still_time_us = self.transport.playhead_us();
@@ -32,7 +32,7 @@ impl App {
             }
         })
         .collect::<String>();
-        let timecode = super::super::timeline::format_timecode_us(self.pending_still_time_us)
+        let timecode = crate::timeline::format_timecode_us(self.pending_still_time_us)
             .replace([':', '.'], "-");
         let file_name = format!("{project_name}-{timecode}.png");
         let directory = self.project_dir.clone();
@@ -56,7 +56,11 @@ impl App {
         )
     }
 
-    pub(super) fn handle_still_pick(&mut self, token: u64, path: Option<PathBuf>) -> Task<Message> {
+    pub(in crate::app) fn handle_still_pick(
+        &mut self,
+        token: u64,
+        path: Option<PathBuf>,
+    ) -> Task<Message> {
         if token != self.still_generation {
             return Task::none();
         }
@@ -71,6 +75,12 @@ impl App {
     pub fn export_still_frame_to_path(&mut self, path: PathBuf, time_us: TimeUs) -> Task<Message> {
         let snapshot = Arc::clone(&self.snapshot);
         let project_dir = self.project_dir.clone();
+        let jobs = self.hud.jobs.clone();
+        let id = jobs.start(
+            crate::jobs::JobKind::StillExport,
+            path.display().to_string(),
+            None,
+        );
         let gpu_slot = Arc::clone(&self.gpu_slot);
         Task::perform(
             async move {
@@ -95,13 +105,14 @@ impl App {
                     .map_err(|error| format!("still frame task failed: {error}"))?
                 }
                 .await;
+                jobs.finish(id, result.as_ref().err().cloned());
                 Message::StillExportFinished { path, result }
             },
             |message| message,
         )
     }
 
-    pub(super) fn handle_still_finished(
+    pub(in crate::app) fn handle_still_finished(
         &mut self,
         path: &Path,
         result: Result<StillFrameResult, String>,

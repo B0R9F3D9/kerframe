@@ -235,23 +235,28 @@ pub(super) fn cache_scope_label(scope: CacheScope) -> &'static str {
     }
 }
 
-pub(super) fn refresh_cache_usage_task(settings: &AppSettings) -> Task<Message> {
-    let root = kerframe_media::resolve_cache_root(settings.hardware.l3_cache_dir.as_deref());
+pub(super) fn refresh_cache_usage_task(
+    jobs: crate::jobs::BackgroundJobsState,
+    settings: &AppSettings,
+) -> Task<Message> {
+    let id = jobs.start(crate::jobs::JobKind::CacheScan, "Disk cache".into(), None);
+    let cache_dir = settings.hardware.l3_cache_dir.clone();
     let proxy_dir = settings.hardware.proxy_dir.clone();
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
+            let scan = tokio::task::spawn_blocking(move || {
+                let root = kerframe_media::resolve_cache_root(cache_dir.as_deref());
                 kerframe_media::cache_usage_snapshot(&root, proxy_dir.as_deref())
             })
-            .await
-            .unwrap_or_default()
+            .await;
+            jobs.finish(id, scan.as_ref().err().map(ToString::to_string));
+            scan.unwrap_or_default()
         },
         |snapshot: CacheUsageSnapshot| {
             Message::Settings(SettingsMessage::CacheUsageLoaded(snapshot))
         },
     )
 }
-
 pub(super) fn refresh_audio_outputs_task() -> Task<Message> {
     Task::perform(
         async move {
@@ -264,9 +269,15 @@ pub(super) fn refresh_audio_outputs_task() -> Task<Message> {
 }
 
 pub(super) fn codec_probes_task(
+    jobs: crate::jobs::BackgroundJobsState,
     reset_cache: bool,
     identity: Option<kerframe_media::CodecProbeIdentity>,
 ) -> Task<Message> {
+    let id = jobs.start(
+        crate::jobs::JobKind::CodecProbes,
+        "Codec probes".into(),
+        None,
+    );
     let executable = std::env::current_exe().ok();
     let cache_path = kerframe_media::codec_probe_cache_path();
     Task::perform(
@@ -297,7 +308,10 @@ pub(super) fn codec_probes_task(
             .await
             .map_err(|error| error.to_string())?
         },
-        |result| Message::Settings(SettingsMessage::CodecProbesFinished(result)),
+        move |result| {
+            jobs.finish(id, result.as_ref().err().cloned());
+            Message::Settings(SettingsMessage::CodecProbesFinished(result))
+        },
     )
 }
 

@@ -57,7 +57,7 @@ pub mod engine;
 pub mod error;
 pub mod export;
 pub mod geometry;
-pub mod ids;
+pub use model::ids;
 pub mod media;
 pub mod model;
 pub mod persistence;
@@ -110,3 +110,5 @@ pub use time::{
     FRAME_PTS_TOLERANCE_US, Rational, TimeUs, frame_pts_le_target, frame_target_ceiling,
     round_i128, scale_time_us, seconds_to_us, us_to_sample,
 };
+pub mod telemetry;
+pub use telemetry::*;

@@ -537,7 +537,6 @@ impl PreviewController {
         self.inner.current_override(&state)
     }
 
-    #[cfg(test)]
     pub(crate) fn current_request(&self) -> PreviewRequest {
         let state = self.inner.lock_state();
         self.inner.build_request(&state)

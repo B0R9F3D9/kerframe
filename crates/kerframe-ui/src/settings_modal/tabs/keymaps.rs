@@ -3,6 +3,11 @@ use super::{
     segments, style, text,
 };
 use kerframe_core::KeymapLayout;
+const TELEMETRY: &str = if cfg!(target_os = "macos") {
+    "Super+Shift+T"
+} else {
+    "Ctrl+Shift+T"
+};
 const PALETTE: &str = if cfg!(target_os = "macos") {
     "Super+Shift+P"
 } else {
@@ -10,6 +15,7 @@ const PALETTE: &str = if cfg!(target_os = "macos") {
 };
 /// `(action id, label, PremiereResolve default, Vegas default)`.
 pub(crate) const KEYMAP_ACTIONS: &[(&str, &str, &str, &str)] = &[
+    ("telemetry_drawer", "Telemetry Drawer", TELEMETRY, TELEMETRY),
     ("command_palette", "Command Palette", PALETTE, PALETTE),
     ("add_video_track", "Add Video Track", "", ""),
     ("add_audio_track", "Add Audio Track", "", ""),

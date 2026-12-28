@@ -73,7 +73,7 @@ impl Compositor {
                     label: Some("kerframe-bench-scene"),
                 });
             let queries = timer.as_ref().map(|t| &t.queries);
-            let (work_view, _work_generation, upload_copies, upload_bytes) = self.encode_scene(
+            let (work_view, _work_generation, upload_copies, upload_bytes, _) = self.encode_scene(
                 device,
                 queue,
                 &layers,

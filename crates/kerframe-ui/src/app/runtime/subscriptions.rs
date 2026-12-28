@@ -568,6 +568,7 @@ impl App {
             Subscription::none()
         };
         Subscription::batch([
+            self.hud_subscription(),
             #[cfg(target_os = "macos")]
             Subscription::run(crate::macos::quit_events).map(|()| Message::CloseRequested),
             if self.layout.active_left_tab == LeftTab::Explorer {

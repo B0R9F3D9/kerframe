@@ -20,7 +20,7 @@ pub use preview::preview_rgba;
 pub use tpack::{
     ThumbnailBatchRequest, ThumbnailBatchResult, ThumbnailCache, ThumbnailEntry, ThumbnailFailure,
     ThumbnailJobHandle, ThumbnailTile, decode_thumbnail_tile, load_or_decode_batch,
-    load_or_decode_batch_paced, spawn_thumbnail_batch,
+    load_or_decode_batch_paced, spawn_thumbnail_batch, spawn_thumbnail_batch_cancellable,
 };
 
 /// Width of one filmstrip atlas tile in pixels.
