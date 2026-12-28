@@ -180,6 +180,42 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for WheelPickList<'_, Messa
         )
     }
 }
+
+/// Wraps an enabled pick list so mouse-wheel steps through its options.
+/// Disabled controls are returned untouched so scrolling passes to the parent.
+pub(crate) fn attach_wheel<'a, T, Message>(
+    content: Element<'a, Message>,
+    options: std::rc::Rc<[T]>,
+    selected_index: Option<usize>,
+    enabled: bool,
+    select: impl Fn(T) -> Message + 'a,
+) -> Element<'a, Message>
+where
+    T: Clone + 'a,
+    Message: 'a,
+{
+    if !enabled {
+        return content;
+    }
+    let select = std::rc::Rc::new(select);
+    let step = {
+        let select = std::rc::Rc::clone(&select);
+        move |next: bool| {
+            let i = selected_index?;
+            let target = if next {
+                i.checked_add(1)?
+            } else {
+                i.checked_sub(1)?
+            };
+            options.get(target).cloned().map(|v| select(v))
+        }
+    };
+    Element::new(WheelPickList {
+        content,
+        step: Box::new(step),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

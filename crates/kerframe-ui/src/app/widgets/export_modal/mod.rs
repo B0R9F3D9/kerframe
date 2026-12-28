@@ -2,6 +2,8 @@
 //! and render monitor. Talks to `ExportService` only through `ExportBridge`.
 
 mod bridge;
+mod controls;
+mod fields;
 mod monitor;
 pub mod presets;
 mod state;
@@ -19,6 +21,7 @@ pub use bridge::{ExportBridge, ExportProjectSnapshot};
 pub use presets::ExportTemplate;
 pub use state::{
     BUILTIN_PRESETS, ExportField, ExportModalAction, ExportModalMessage, ExportModalState,
+    ExportTab,
 };
 
 /// Creates modal state prefilled from project, settings defaults and work area.

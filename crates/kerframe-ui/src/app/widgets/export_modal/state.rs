@@ -12,7 +12,7 @@ use kerframe_core::{
 
 use super::presets::ExportTemplate;
 
-/// Built-in preset strip entries.
+/// Built-in export presets.
 pub const BUILTIN_PRESETS: [(ExportPreset, &str); 4] = [
     (ExportPreset::YouTube1080p60, "YouTube 1080p60"),
     (ExportPreset::YouTube4k60, "YouTube 4K60"),
@@ -31,6 +31,14 @@ pub enum ExportField {
     AqStrength,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportTab {
+    #[default]
+    Video,
+    Audio,
+    File,
+}
+
 /// User interactions emitted by the export modal view.
 #[expect(
     clippy::large_enum_variant,
@@ -41,16 +49,21 @@ pub enum ExportModalMessage {
     Noop,
     Close,
     SelectPreset(ExportPreset),
+    SelectCustom,
     SelectTemplate(String),
     CustomPresetName(String),
     SaveTemplate,
     DeleteTemplate,
+    Dropdown(bool),
     TemplatesLoaded(Vec<ExportTemplate>),
     TemplateSaved(Result<ExportTemplate, String>),
     TemplateDeleted {
         path: PathBuf,
         result: Result<(), String>,
     },
+    TabChanged(ExportTab),
+    FileNameChanged(String),
+    LocationChanged(PathBuf),
     OutputPathChanged(String),
     BrowseOutputPath,
     OutputPathPicked(Option<PathBuf>),
@@ -106,7 +119,7 @@ pub enum ExportModalAction {
     StartExport(ExportConfig),
     CancelExport,
     CopyConfigJson(String),
-    BrowseOutputPath { file_name: String },
+    BrowseOutputPath { directory: PathBuf },
     LoadTemplates,
     SaveTemplate { name: String, config: ExportConfig },
     DeleteTemplate { path: PathBuf },
@@ -116,10 +129,13 @@ pub enum ExportModalAction {
 #[derive(Clone, Debug)]
 pub struct ExportModalState {
     pub config: ExportConfig,
+    pub active_tab: ExportTab,
     pub active_preset: Option<ExportPreset>,
     pub selected_template: Option<String>,
     pub templates: Vec<ExportTemplate>,
     pub template_notice: Option<String>,
+    pub dropdown_open: bool,
+    pub menu_epoch: u32,
     pub advanced_open: bool,
     pub match_project: bool,
     pub width_text: String,
@@ -277,6 +293,46 @@ fn codec_canonical(codec: &str) -> &str {
     }
 }
 
+fn profile_visible(
+    profile: &str,
+    encoder_id: &str,
+    codec: &str,
+    ten_bit: bool,
+    export_alpha: bool,
+) -> bool {
+    let lower = profile.trim().to_ascii_lowercase();
+    if encoder_id.eq_ignore_ascii_case("prores_ks") && export_alpha && lower != "4444" {
+        return false;
+    }
+    match codec {
+        "hevc" => {
+            if ten_bit {
+                !matches!(lower.as_str(), "main" | "mainstillpicture")
+            } else {
+                lower != "main10"
+            }
+        }
+        "h264" => {
+            if ten_bit {
+                !matches!(
+                    lower.as_str(),
+                    "baseline" | "constrained_baseline" | "main" | "high"
+                )
+            } else {
+                lower != "high10"
+            }
+        }
+        "vp9" => {
+            if ten_bit {
+                lower == "2"
+            } else {
+                lower == "0"
+            }
+        }
+        _ => true,
+    }
+}
+
 impl ExportModalState {
     /// Opens the modal prefilled from settings, project work area and encoder cache.
     #[must_use]
@@ -319,10 +375,13 @@ impl ExportModalState {
 
         let mut state = Self {
             config,
+            active_tab: ExportTab::default(),
             active_preset: Some(preset),
             selected_template: None,
             templates: Vec::new(),
             template_notice: None,
+            dropdown_open: false,
+            menu_epoch: 0,
             advanced_open: false,
             match_project: false,
             width_text: String::new(),
@@ -424,7 +483,7 @@ impl ExportModalState {
         self.config.encoder_options = options;
     }
 
-    fn parse_form(&mut self) -> Result<(), String> {
+    fn parse_form(&mut self, encoders: &[EncoderInfo]) -> Result<(), String> {
         if self.config.include_audio {
             self.config.audio_bitrate_kbps =
                 parse_optional_u32(&self.audio_bitrate_text, "Audio bitrate")?;
@@ -461,7 +520,11 @@ impl ExportModalState {
             },
             RateControlKind::Vbr => {
                 let target_kbps = parse_positive_u32(&self.bitrate_text, "Target bitrate")?;
-                let max_kbps = parse_optional_u32(&self.max_bitrate_text, "Max bitrate")?;
+                let max_kbps = if self.target_only_vbr(encoders) {
+                    None
+                } else {
+                    parse_optional_u32(&self.max_bitrate_text, "Max bitrate")?
+                };
                 if let Some(max) = max_kbps
                     && max < target_kbps
                 {
@@ -502,17 +565,25 @@ impl ExportModalState {
 
     /// Re-parses numeric buffers and refreshes `validation_error`.
     pub fn refresh_validation(&mut self, project: &Project, encoders: &[EncoderInfo]) {
-        if let Err(error) = self.parse_form() {
+        if let Err(error) = self.parse_form(encoders) {
             self.validation_error = Some(error);
             return;
         }
         self.validation_error = self.validate(project, encoders).err();
     }
 
+    pub(super) fn output_parts(&self) -> (&str, &str) {
+        let path = &self.config.output_path;
+        match path.rfind(std::path::is_separator) {
+            Some(index) => path.split_at(index + 1),
+            None => ("", path),
+        }
+    }
+
     fn validate(&self, project: &Project, encoders: &[EncoderInfo]) -> Result<(), String> {
         self.config.validate().map_err(|error| error.to_string())?;
-        if self.config.output_path.trim().is_empty() {
-            return Err("Output path is required".to_owned());
+        if matches!(self.output_parts().1.trim(), "" | "." | "..") {
+            return Err("File name is required".to_owned());
         }
         if self.config.include_video {
             let info = self
@@ -545,24 +616,101 @@ impl ExportModalState {
             EncoderSelection::Specific(id) => encoders
                 .iter()
                 .find(|info| info.id.eq_ignore_ascii_case(id.trim())),
-            EncoderSelection::AutoHw => {
-                let matches_codec = |info: &&EncoderInfo| {
-                    info.codec.eq_ignore_ascii_case(self.config.codec.trim())
-                        && !info.id.ends_with("_vaapi")
-                };
-                encoders
-                    .iter()
-                    .filter(matches_codec)
-                    .find(|info| info.available && info.kind == EncoderKind::Hardware)
-                    .or_else(|| {
-                        encoders
-                            .iter()
-                            .filter(matches_codec)
-                            .find(|info| info.available && info.kind == EncoderKind::Software)
-                    })
-                    .or_else(|| encoders.iter().find(matches_codec))
-            }
+            EncoderSelection::AutoHw => self.auto_encoder(encoders),
         }
+    }
+
+    pub(super) fn auto_encoder<'a>(&self, encoders: &'a [EncoderInfo]) -> Option<&'a EncoderInfo> {
+        encoders
+            .iter()
+            .filter(|info| {
+                info.available
+                    && info.codec.eq_ignore_ascii_case(self.config.codec.trim())
+                    && !info.id.ends_with("_vaapi")
+            })
+            .min_by_key(|info| info.kind == EncoderKind::Software)
+    }
+
+    pub(super) fn target_only_vbr(&self, encoders: &[EncoderInfo]) -> bool {
+        self.effective_encoder(encoders)
+            .is_some_and(|info| info.id == "libsvtav1")
+    }
+
+    /// Selectable profile values for the active encoder, bit depth and alpha mode.
+    #[must_use]
+    pub fn profile_options(&self, encoders: &[EncoderInfo]) -> Vec<String> {
+        let Some(info) = self.effective_encoder(encoders) else {
+            return Vec::new();
+        };
+        let codec = codec_canonical(&self.config.codec);
+        let ten_bit = self.config.pixel_format.is_10bit();
+        info.capabilities
+            .supported_profiles
+            .iter()
+            .filter(|profile| {
+                profile_visible(profile, &info.id, codec, ten_bit, self.config.export_alpha)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Selectable level values exposed by the active encoder.
+    #[must_use]
+    pub fn level_options(&self, encoders: &[EncoderInfo]) -> Vec<String> {
+        self.effective_encoder(encoders)
+            .map(|info| info.capabilities.supported_levels.clone())
+            .unwrap_or_default()
+    }
+
+    /// Non-empty tooltip reason when the profile selector is disabled.
+    #[must_use]
+    pub fn profile_disabled_reason(&self, encoders: &[EncoderInfo]) -> Option<String> {
+        if !self.config.include_video {
+            return Some("Video stream is disabled".to_owned());
+        }
+        let Some(info) = self.effective_encoder(encoders) else {
+            return Some(self.missing_encoder_error(encoders));
+        };
+        if !info.available {
+            return Some(format!(
+                "{} is unavailable: {}",
+                info.id,
+                info.reason.as_deref().unwrap_or("unknown reason")
+            ));
+        }
+        if !self.profile_options(encoders).is_empty() {
+            return None;
+        }
+        if info.capabilities.supported_profiles.is_empty() {
+            Some(format!("{} does not expose profile options", info.id))
+        } else {
+            Some(format!(
+                "No {} profiles are available for this output",
+                info.id
+            ))
+        }
+    }
+
+    /// Non-empty tooltip reason when the level selector is disabled.
+    #[must_use]
+    pub fn level_disabled_reason(&self, encoders: &[EncoderInfo]) -> Option<String> {
+        if !self.config.include_video {
+            return Some("Video stream is disabled".to_owned());
+        }
+        let Some(info) = self.effective_encoder(encoders) else {
+            return Some(self.missing_encoder_error(encoders));
+        };
+        if !info.available {
+            return Some(format!(
+                "{} is unavailable: {}",
+                info.id,
+                info.reason.as_deref().unwrap_or("unknown reason")
+            ));
+        }
+        if !self.level_options(encoders).is_empty() {
+            return None;
+        }
+        Some(format!("{} does not expose level options", info.id))
     }
 
     #[must_use]
@@ -740,6 +888,7 @@ impl ExportModalState {
         self.selected_template = None;
         self.template_notice = None;
         self.sync_text_from_config(project);
+        self.update_capability_cleanup(encoders);
         self.refresh_validation(project, encoders);
     }
 
@@ -757,6 +906,7 @@ impl ExportModalState {
         self.selected_template = Some(template.name);
         self.template_notice = None;
         self.sync_text_from_config(project);
+        self.update_capability_cleanup(encoders);
         self.refresh_validation(project, encoders);
     }
 
@@ -765,7 +915,7 @@ impl ExportModalState {
         if old == container {
             return;
         }
-        if !self.config.output_path.is_empty() {
+        if !self.output_parts().1.is_empty() {
             let mut path = PathBuf::from(&self.config.output_path);
             let matches_old = path
                 .extension()
@@ -897,6 +1047,22 @@ impl ExportModalState {
             self.config.aq_strength = None;
             self.aq_text.clear();
         }
+        if self.config.include_video {
+            let profiles = self.profile_options(encoders);
+            if let Some(profile) = self.config.profile.clone() {
+                self.config.profile = profiles
+                    .iter()
+                    .find(|allowed| allowed.eq_ignore_ascii_case(profile.trim()))
+                    .cloned();
+            }
+            let levels = self.level_options(encoders);
+            if let Some(level) = self.config.level.clone() {
+                self.config.level = levels
+                    .iter()
+                    .find(|allowed| allowed.eq_ignore_ascii_case(level.trim()))
+                    .cloned();
+            }
+        }
     }
 
     fn handle_template_message(
@@ -947,6 +1113,16 @@ impl ExportModalState {
         }
     }
 
+    /// Closes an open dropdown before the modal itself handles Escape.
+    pub(crate) fn dismiss_dropdown(&mut self) -> bool {
+        if !self.dropdown_open {
+            return false;
+        }
+        self.dropdown_open = false;
+        self.menu_epoch = self.menu_epoch.wrapping_add(1);
+        true
+    }
+
     /// Applies a view message and returns any side effect for `App`.
     pub fn update(
         &mut self,
@@ -954,12 +1130,28 @@ impl ExportModalState {
         project: &Project,
         encoders: &[EncoderInfo],
     ) -> ExportModalAction {
+        if let ExportModalMessage::Dropdown(open) = &message {
+            self.dropdown_open = *open;
+            return ExportModalAction::None;
+        }
+        self.dropdown_open = false;
         if let Some(action) = self.handle_template_message(message.clone()) {
             return action;
         }
+        let editing_path = matches!(
+            message,
+            ExportModalMessage::FileNameChanged(_)
+                | ExportModalMessage::LocationChanged(_)
+                | ExportModalMessage::OutputPathChanged(_)
+        );
+
         match message {
             ExportModalMessage::Noop => return ExportModalAction::None,
             ExportModalMessage::Close => return ExportModalAction::Close,
+            ExportModalMessage::SelectCustom => {
+                self.selected_template = None;
+                self.template_notice = None;
+            }
             ExportModalMessage::SelectPreset(preset) => {
                 self.apply_builtin_preset(preset, project, encoders);
                 return ExportModalAction::None;
@@ -970,13 +1162,14 @@ impl ExportModalState {
             }
             ExportModalMessage::CustomPresetName(name) => {
                 self.custom_preset_name = name;
+                return ExportModalAction::None;
             }
             ExportModalMessage::SaveTemplate => {
                 if sanitize_name(&self.custom_preset_name).is_none() {
                     self.validation_error = Some("Template name is required".to_owned());
                     return ExportModalAction::None;
                 }
-                if let Err(error) = self.parse_form() {
+                if let Err(error) = self.parse_form(encoders) {
                     self.validation_error = Some(error);
                     return ExportModalAction::None;
                 }
@@ -998,15 +1191,27 @@ impl ExportModalState {
             }
             ExportModalMessage::OutputPathChanged(path) => {
                 self.config.output_path = path;
-                self.active_preset = None;
+            }
+            ExportModalMessage::TabChanged(tab) => {
+                self.active_tab = tab;
+                return ExportModalAction::None;
+            }
+            ExportModalMessage::FileNameChanged(name) => {
+                if name.contains(std::path::is_separator) {
+                    return ExportModalAction::None;
+                }
+                self.config.output_path = format!("{}{name}", self.output_parts().0);
+            }
+            ExportModalMessage::LocationChanged(directory) => {
+                self.config.output_path = directory
+                    .join(self.output_parts().1)
+                    .to_string_lossy()
+                    .into_owned();
             }
             ExportModalMessage::BrowseOutputPath => {
-                let file_name = Path::new(&self.config.output_path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("export.mp4")
-                    .to_owned();
-                return ExportModalAction::BrowseOutputPath { file_name };
+                return ExportModalAction::BrowseOutputPath {
+                    directory: self.output_parts().0.into(),
+                };
             }
             ExportModalMessage::OutputPathPicked(Some(path)) => {
                 self.config.output_path = path.to_string_lossy().into_owned();
@@ -1014,22 +1219,18 @@ impl ExportModalState {
                 if !self.config.output_path.trim().is_empty() {
                     self.set_container(inferred, encoders);
                 }
-                self.active_preset = None;
             }
             ExportModalMessage::OutputPathPicked(None) => return ExportModalAction::None,
             ExportModalMessage::ContainerChanged(container) => {
                 self.set_container(container, encoders);
-                self.active_preset = None;
             }
             ExportModalMessage::CodecChanged(codec) => {
                 self.set_codec(&codec, encoders);
                 self.update_capability_cleanup(encoders);
-                self.active_preset = None;
             }
             ExportModalMessage::EncoderChanged(selection) => {
                 self.config.encoder_id = selection;
                 self.update_capability_cleanup(encoders);
-                self.active_preset = None;
             }
             ExportModalMessage::WidthChanged(text) => {
                 self.width_text = text;
@@ -1042,7 +1243,7 @@ impl ExportModalState {
             }
             ExportModalMessage::MatchProjectToggled(match_project) => {
                 self.match_project = match_project;
-                if !match_project {
+                if match_project {
                     self.width_text = project.canvas.width.to_string();
                     self.height_text = project.canvas.height.to_string();
                     self.fps_text = format_fps(project.canvas.fps);
@@ -1050,11 +1251,10 @@ impl ExportModalState {
             }
             ExportModalMessage::BitDepthChanged(ten_bit) => {
                 self.set_bit_depth(ten_bit, encoders);
-                self.active_preset = None;
+                self.update_capability_cleanup(encoders);
             }
             ExportModalMessage::RateControlKindChanged(kind) => {
                 self.set_rate_control_kind(kind);
-                self.active_preset = None;
             }
             ExportModalMessage::BitrateChanged(text) => {
                 self.bitrate_text = text;
@@ -1070,18 +1270,15 @@ impl ExportModalState {
             }
             ExportModalMessage::RangeWhole => {
                 self.config.range = None;
-                self.active_preset = None;
             }
             ExportModalMessage::RangeWorkArea => {
                 self.config.range = project.timeline.work_area;
-                self.active_preset = None;
             }
             ExportModalMessage::IncludeVideoToggled(enabled) => {
                 self.config.include_video = enabled;
                 if !enabled {
                     self.config.export_alpha = false;
                 }
-                self.active_preset = None;
             }
             ExportModalMessage::IncludeAudioToggled(enabled) => {
                 self.config.include_audio = enabled;
@@ -1094,17 +1291,16 @@ impl ExportModalState {
                         })
                         .to_string();
                 }
-                self.active_preset = None;
             }
             ExportModalMessage::ExportAlphaToggled(enabled) => {
                 self.config.export_alpha = enabled;
+                self.update_capability_cleanup(encoders);
             }
             ExportModalMessage::AudioCodecChanged(codec) => {
                 self.config.audio_codec = Some(codec);
                 if self.config.audio_bitrate_kbps.is_none() {
                     self.audio_bitrate_text = codec.default_bitrate_kbps().to_string();
                 }
-                self.active_preset = None;
             }
             ExportModalMessage::AudioBitrateChanged(text) => {
                 self.audio_bitrate_text = text;
@@ -1118,7 +1314,6 @@ impl ExportModalState {
                 } else {
                     None
                 };
-                self.active_preset = None;
             }
             ExportModalMessage::LufsChanged(text) => {
                 self.lufs_text = text;
@@ -1131,18 +1326,21 @@ impl ExportModalState {
             }
             ExportModalMessage::ToggleAdvanced => {
                 self.advanced_open = !self.advanced_open;
+                return ExportModalAction::None;
             }
             ExportModalMessage::ProfileChanged(text) => {
-                self.config.profile = (!text.trim().is_empty()).then(|| text.trim().to_owned());
-                self.active_preset = None;
+                let trimmed = text.trim();
+                self.config.profile = (!trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("auto"))
+                .then(|| trimmed.to_owned());
             }
             ExportModalMessage::LevelChanged(text) => {
-                self.config.level = (!text.trim().is_empty()).then(|| text.trim().to_owned());
-                self.active_preset = None;
+                let trimmed = text.trim();
+                self.config.level = (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto"))
+                    .then(|| trimmed.to_owned());
             }
             ExportModalMessage::EncoderSpeedChanged(speed) => {
                 self.config.encoder_speed = speed;
-                self.active_preset = None;
             }
             ExportModalMessage::ResampleQualityChanged(quality) => {
                 self.config.resample_quality = quality;
@@ -1199,7 +1397,7 @@ impl ExportModalState {
                 self.sync_options_from_rows();
             }
             ExportModalMessage::CopyConfigJson => {
-                if let Err(error) = self.parse_form() {
+                if let Err(error) = self.parse_form(encoders) {
                     self.validation_error = Some(error);
                     return ExportModalAction::None;
                 }
@@ -1222,8 +1420,15 @@ impl ExportModalState {
             ExportModalMessage::CancelExport => return ExportModalAction::CancelExport,
             ExportModalMessage::TemplatesLoaded(_)
             | ExportModalMessage::TemplateSaved(_)
-            | ExportModalMessage::TemplateDeleted { .. } => {}
+            | ExportModalMessage::TemplateDeleted { .. }
+            | ExportModalMessage::Dropdown(_) => {}
         }
+
+        if !editing_path {
+            self.active_preset = None;
+            self.config.export_preset = None;
+        }
+
         self.refresh_validation(project, encoders);
         ExportModalAction::None
     }

@@ -125,16 +125,23 @@ impl App {
                 self.notify_for("Export config copied".to_owned(), Duration::from_secs(3));
                 iced::clipboard::write(json)
             }
-            ExportModalAction::BrowseOutputPath { file_name } => Task::perform(
+            ExportModalAction::BrowseOutputPath { directory } => Task::perform(
                 async move {
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Export Video")
-                        .set_file_name(file_name)
-                        .save_file()
+                    let mut dialog = rfd::AsyncFileDialog::new().set_title("Export location");
+                    if !directory.as_os_str().is_empty() && directory.exists() {
+                        dialog = dialog.set_directory(&directory);
+                    }
+                    dialog
+                        .pick_folder()
                         .await
                         .map(|handle| handle.path().to_path_buf())
                 },
-                |path| Message::ExportModal(ExportModalMessage::OutputPathPicked(path)),
+                |path| {
+                    Message::ExportModal(path.map_or(
+                        ExportModalMessage::Noop,
+                        ExportModalMessage::LocationChanged,
+                    ))
+                },
             ),
             ExportModalAction::LoadTemplates => load_templates_task(),
             ExportModalAction::SaveTemplate { name, config } => Task::perform(
@@ -247,6 +254,28 @@ mod tests {
         assert!(state.is_running());
         assert_eq!(state.active_status.as_ref(), Some(&active));
         assert_eq!(app.last_export_status.as_ref(), Some(&active));
+        Ok(())
+    }
+
+    #[test]
+    fn escape_closes_open_export_dropdown_before_modal() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::app::{Action, ExportModalMessage, Message};
+
+        let project = Project::new(CanvasSettings::default());
+        let mut app = crate::app::tests::test_app_with_project(project)?;
+        app.open_export_modal_state();
+        let _ = app.update(Message::ExportModal(ExportModalMessage::Dropdown(true)));
+        assert!(
+            app.export_modal
+                .as_ref()
+                .is_some_and(|state| state.dropdown_open)
+        );
+        let _ = app.update(Message::Action(Action::Close));
+        let state = app.export_modal.as_ref().ok_or("modal must stay open")?;
+        assert!(!state.dropdown_open);
+        assert_eq!(state.menu_epoch, 1);
+        let _ = app.update(Message::Action(Action::Close));
+        assert!(app.export_modal.is_none());
         Ok(())
     }
 }

@@ -1,18 +1,18 @@
 //! Export pipeline diagram and live render monitor section.
 
-use iced::widget::{column, container, progress_bar, row, text};
-use iced::{Alignment, Element, Fill};
-use kerframe_core::{EncoderInfo, ExportBottleneck, ExportStage, ExportStatus};
+use iced::widget::{column, container, progress_bar, row, space, text};
+use iced::{Element, Fill};
+use kerframe_core::{EncoderInfo, ExportBottleneck, ExportStage};
 
 use super::state::{ExportModalMessage, ExportModalState};
-use crate::style;
+use crate::fonts::GEIST_MONO;
 use crate::theme::ThemeTokens;
 
 fn stage_label(stage: ExportStage) -> &'static str {
     match stage {
         ExportStage::Idle => "Idle",
         ExportStage::Preparing => "Preparing",
-        ExportStage::Rendering => "Decode → Composite → Encode",
+        ExportStage::Rendering => "Rendering",
         ExportStage::Finalizing => "Finalizing",
         ExportStage::Completed => "Completed",
         ExportStage::Failed => "Failed",
@@ -25,26 +25,7 @@ fn bottleneck_label(bottleneck: ExportBottleneck) -> &'static str {
         ExportBottleneck::Decode => "Decode",
         ExportBottleneck::Gpu => "Composite (GPU)",
         ExportBottleneck::Encode => "Encode",
-        ExportBottleneck::AudioMix => "AudioMix",
-    }
-}
-
-pub(super) fn pipeline_chain(state: &ExportModalState, encoders: &[EncoderInfo]) -> String {
-    if !state.config.include_video {
-        let audio = state.config.resolved_audio_codec().as_str();
-        return format!("Decode [...] → Audio Mix [{audio}] → Encode + Mux [rsmpeg]");
-    }
-    let encoder = state
-        .effective_encoder(encoders)
-        .map_or_else(|| "Auto".to_owned(), |info| info.id.clone());
-    if state.config.include_audio {
-        format!(
-            "Decode [...] → Composite [Isolated Export GpuContext · Tier 3] → Encode + Mux [{encoder} · rsmpeg + audio mix]"
-        )
-    } else {
-        format!(
-            "Decode [...] → Composite [Isolated Export GpuContext · Tier 3] → Encode + Mux [{encoder} · rsmpeg]"
-        )
+        ExportBottleneck::AudioMix => "Audio Mix",
     }
 }
 
@@ -52,125 +33,112 @@ pub(super) fn section<'a>(
     state: &'a ExportModalState,
     t: &'a ThemeTokens,
     encoders: &[EncoderInfo],
+    compact: bool,
 ) -> Element<'a, ExportModalMessage> {
     let s = t.ui_scale;
-    let chain = pipeline_chain(state, encoders);
-    let mut content = column![
-        text("Pipeline")
-            .size(style::FONT_PRIMARY * s)
-            .color(t.ui.text_primary.to_iced()),
-        text(chain)
-            .font(crate::fonts::GEIST_MONO)
-            .size(style::FONT_HUD * s)
-            .color(t.ui.text_secondary.to_iced()),
-    ]
-    .spacing(6. * s);
+    let metric = |label: String| {
+        text(label)
+            .font(GEIST_MONO)
+            .size(11. * s)
+            .color(t.ui.text_secondary.to_iced())
+    };
+    let mut content = column![].spacing(6. * s);
 
     if let Some(status) = &state.active_status {
-        content = content.push(status_view(status, t));
+        let mut title = row![
+            text(stage_label(status.stage))
+                .size(12. * s)
+                .color(t.ui.text_primary.to_iced())
+        ]
+        .align_y(iced::Alignment::Center)
+        .spacing(12. * s);
+        if let Some(pass) = status.audio_pass {
+            title = title.push(metric(format!("Audio Pass {pass}/2")));
+        }
+
+        let progress = status.progress.clamp(0., 1.);
+        title = title
+            .push(space::horizontal())
+            .push(metric(format!("{:.0}%", progress * 100.)));
+
+        let color = match status.stage {
+            ExportStage::Completed => t.ui.success,
+            ExportStage::Failed => t.ui.danger,
+            ExportStage::Cancelled => t.ui.warning,
+            _ => t.ui.accent,
+        };
+        let bar = progress_bar(0.0..=1.0, progress)
+            .girth(4. * s)
+            .style(move |_| progress_bar::Style {
+                background: t.ui.border_subtle.to_iced().into(),
+                bar: color.to_iced().into(),
+                border: Default::default(),
+            });
+        let mut metrics = row![].spacing(14. * s);
+        if status.current_fps > 0. {
+            metrics = metrics.push(metric(format!("{:.0} FPS", status.current_fps)));
+        }
+        if status.speed > 0. {
+            metrics = metrics.push(metric(format!("{:.1}x", status.speed)));
+        }
+        if let Some(eta) = status.eta_us
+            && matches!(
+                status.stage,
+                ExportStage::Rendering | ExportStage::Preparing
+            )
+        {
+            metrics = metrics.push(metric(format!("ETA {:.1}s", eta as f64 / 1_000_000.)));
+        }
+        if let Some(bottleneck) = status.bottleneck {
+            metrics = metrics.push(space::horizontal()).push(metric(format!(
+                "Bottleneck: {}",
+                bottleneck_label(bottleneck)
+            )));
+        }
+
+        content = content.push(title).push(bar).push(metrics);
+        if let Some(error) = &status.error {
+            content = content.push(text(error).size(11. * s).color(t.ui.danger.to_iced()));
+        }
+    } else {
+        let c = &state.config;
+        let mut chain = row![].spacing(if compact { 5. } else { 10. } * s);
+        if c.include_video || c.include_audio {
+            chain = chain.push(metric("Decode".into())).push(metric("›".into()));
+        } else {
+            chain = chain.push(metric("Select a stream to export".into()));
+        }
+
+        if c.include_video {
+            let encoder = state
+                .effective_encoder(encoders)
+                .filter(|info| info.available)
+                .map_or("Auto", |info| info.id.as_str());
+            chain = chain
+                .push(metric("GPU Composite".into()))
+                .push(metric("›".into()))
+                .push(metric(encoder.into()));
+        } else if c.include_audio {
+            chain = chain.push(metric("Audio Mix".into()));
+        }
+        if c.include_audio {
+            let codec = match c.resolved_audio_codec() {
+                kerframe_core::AudioCodec::Aac => "AAC",
+                kerframe_core::AudioCodec::Opus => "Opus",
+            };
+            chain = chain
+                .push(metric(if c.include_video { "+" } else { "›" }.into()))
+                .push(metric(codec.into()));
+        }
+        content = content.push(chain);
     }
 
     container(content)
-        .padding(12. * s)
         .width(Fill)
-        .style(move |_| style::card_surface(t))
+        .padding([10. * s, 20. * s])
+        .style(move |_| container::Style {
+            background: Some(t.ui.bg_panel.to_iced().into()),
+            ..Default::default()
+        })
         .into()
-}
-
-fn status_view<'a>(
-    status: &'a ExportStatus,
-    t: &'a ThemeTokens,
-) -> Element<'a, ExportModalMessage> {
-    let s = t.ui_scale;
-    let progress = status.progress.clamp(0.0, 1.0);
-    let bar = progress_bar(0.0..=1.0, progress)
-        .girth(4. * s)
-        .style(move |_| progress_bar::Style {
-            background: t.ui.border_subtle.to_iced().into(),
-            bar: match status.stage {
-                ExportStage::Completed => t.ui.success,
-                ExportStage::Failed => t.ui.danger,
-                ExportStage::Cancelled => t.ui.warning,
-                _ => t.ui.accent,
-            }
-            .to_iced()
-            .into(),
-            border: Default::default(),
-        });
-    let mut info = row![
-        text(format!("{}%", (progress * 100.0).round() as u32))
-            .font(crate::fonts::GEIST_MONO)
-            .size(style::FONT_HUD * s)
-            .color(t.ui.text_primary.to_iced()),
-        text(stage_label(status.stage))
-            .size(style::FONT_HUD * s)
-            .color(t.ui.text_secondary.to_iced()),
-    ]
-    .spacing(10. * s)
-    .align_y(Alignment::Center);
-
-    if let Some(pass) = status.audio_pass {
-        info = info.push(
-            text(format!("Audio Pass {pass}/2"))
-                .font(crate::fonts::GEIST_MONO)
-                .size(style::FONT_HUD * s)
-                .color(t.ui.text_secondary.to_iced()),
-        );
-    }
-    if status.current_fps > 0.0 {
-        info = info.push(
-            text(format!("{:.1} FPS", status.current_fps))
-                .font(crate::fonts::GEIST_MONO)
-                .size(style::FONT_HUD * s)
-                .color(t.ui.text_secondary.to_iced()),
-        );
-    }
-    if status.speed > 0.0 {
-        info = info.push(
-            text(format!("{:.2}x", status.speed))
-                .font(crate::fonts::GEIST_MONO)
-                .size(style::FONT_HUD * s)
-                .color(t.ui.text_secondary.to_iced()),
-        );
-    }
-    if let Some(eta_us) = status.eta_us {
-        info = info.push(
-            text(format!("ETA {:.1}s", eta_us as f64 / 1_000_000.0))
-                .font(crate::fonts::GEIST_MONO)
-                .size(style::FONT_HUD * s)
-                .color(t.ui.text_secondary.to_iced()),
-        );
-    }
-    if let Some(bottleneck) = status.bottleneck {
-        info = info.push(
-            text(format!("Bottleneck: {}", bottleneck_label(bottleneck)))
-                .font(crate::fonts::GEIST_MONO)
-                .size(style::FONT_HUD * s)
-                .color(t.ui.text_secondary.to_iced()),
-        );
-    }
-
-    let mut content = column![bar, info].spacing(6. * s);
-    if let Some(stats) = &status.smart_cut {
-        let reason = stats
-            .fallback_reason
-            .as_deref()
-            .unwrap_or("fallback to GPU encode");
-        content = content.push(
-            text(format!("Smart Cut: v1.1 ({reason})"))
-                .font(crate::fonts::GEIST_MONO)
-                .size(style::FONT_HUD * s)
-                .color(t.ui.text_secondary.to_iced()),
-        );
-    }
-
-    if let Some(error) = &status.error {
-        content = content.push(
-            text(error)
-                .size(style::FONT_HUD * s)
-                .width(Fill)
-                .color(t.ui.danger.to_iced()),
-        );
-    }
-    content.into()
 }

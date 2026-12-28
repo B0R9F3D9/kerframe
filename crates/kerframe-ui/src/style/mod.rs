@@ -1,6 +1,6 @@
 //! Pure `iced` style functions driven exclusively by [`ThemeTokens`].
 
-use iced::widget::{button, container, pick_list, slider, text, text_input};
+use iced::widget::{Row, button, container, pick_list, slider, text, text_input, toggler, tooltip};
 use iced::{Alignment, Background, Border, Element, Fill, Shadow};
 
 use crate::theme::{ThemeTokens, UiTokens};
@@ -433,6 +433,137 @@ pub(crate) fn thin_scrollbar(
     .into();
     rail.scroller.border = Border::default().rounded(t.metrics.radius_sm);
     style
+}
+
+pub(crate) fn hint<'a, M: 'a>(
+    t: &'a ThemeTokens,
+    control: Element<'a, M>,
+    reason: Option<String>,
+) -> Element<'a, M> {
+    let Some(reason) = reason else { return control };
+    tooltip(
+        control,
+        text(reason).size(FONT_CONTROL * t.ui_scale),
+        tooltip::Position::Top,
+    )
+    .style(move |_| tooltip_box(t))
+    .into()
+}
+
+pub(crate) fn segments<'a, M: Clone + 'a, T: PartialEq + Copy>(
+    t: &'a ThemeTokens,
+    options: impl IntoIterator<Item = (&'static str, T, Option<String>)>,
+    selected: T,
+    select: impl Fn(T) -> M,
+) -> Element<'a, M> {
+    let s = t.ui_scale;
+    let mut items = Row::new().spacing(2. * s);
+    for (label, v, reason) in options {
+        let active = v == selected;
+        let item = button(button_label(
+            label,
+            12. * s,
+            Some(crate::fonts::GEIST),
+            false,
+        ))
+        .height(24. * s)
+        .padding([0., 10. * s])
+        .on_press_maybe(reason.is_none().then(|| select(v)))
+        .style(move |_, status| {
+            let mut b = button_ghost(t, status);
+            if matches!(status, button::Status::Disabled) {
+                b.text_color = t.ui.text_muted.to_iced();
+                b.background = None;
+            } else if active {
+                b.background = Some(t.ui.bg_hover.to_iced().into());
+                b.text_color = t.ui.text_primary.to_iced();
+            } else {
+                b.text_color = t.ui.text_secondary.to_iced();
+            }
+            b
+        });
+        items = items.push(hint(t, item.into(), reason));
+    }
+    container(items)
+        .padding(2. * s)
+        .style(|_| container::Style {
+            background: Some(t.ui.bg_base.to_iced().into()),
+            ..card_surface(t)
+        })
+        .into()
+}
+
+pub(crate) fn toggle<'a, M: 'a>(
+    t: &'a ThemeTokens,
+    value: bool,
+    select: Option<fn(bool) -> M>,
+) -> Element<'a, M> {
+    toggler(value)
+        .size(18. * t.ui_scale)
+        .on_toggle_maybe(select)
+        .style(move |_, status| {
+            let ui = &t.ui;
+            let hover = matches!(status, toggler::Status::Hovered { .. });
+            toggler::Style {
+                background: if select.is_none() {
+                    ui.bg_base
+                } else if value {
+                    ui.accent
+                } else if hover {
+                    ui.border_strong
+                } else {
+                    ui.bg_hover
+                }
+                .to_iced()
+                .into(),
+                background_border_width: if value && select.is_some() {
+                    0.
+                } else {
+                    t.metrics.border_width
+                },
+                background_border_color: if select.is_none() {
+                    ui.border_subtle
+                } else {
+                    ui.border_strong
+                }
+                .to_iced(),
+                foreground: if select.is_none() {
+                    ui.text_muted
+                } else if value {
+                    ui.accent_foreground
+                } else {
+                    ui.text_secondary
+                }
+                .to_iced()
+                .into(),
+                foreground_border_width: 0.,
+                foreground_border_color: iced::Color::TRANSPARENT,
+                text_color: None,
+                border_radius: None,
+                padding_ratio: 0.14,
+            }
+        })
+        .into()
+}
+
+pub(crate) fn divider<M: 'static>(t: &ThemeTokens, vertical: bool) -> Element<'_, M> {
+    let mut line = container(iced::widget::space());
+    let w = t.metrics.border_width;
+    line = if vertical {
+        line.width(w).height(Fill)
+    } else {
+        line.width(Fill).height(w)
+    };
+    line.style(move |_| container::Style {
+        background: Some(
+            t.ui.border_subtle
+                .to_iced()
+                .scale_alpha(if vertical { 1. } else { 0.65 })
+                .into(),
+        ),
+        ..Default::default()
+    })
+    .into()
 }
 
 #[cfg(test)]

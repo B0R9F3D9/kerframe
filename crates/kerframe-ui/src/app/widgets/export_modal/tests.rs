@@ -422,7 +422,8 @@ fn webm_switch_preserves_audio_range_and_selects_compatible_video() {
 }
 
 #[test]
-fn base_form_fits_full_hd_with_audio_and_pipeline() -> Result<(), Box<dyn std::error::Error>> {
+fn advanced_form_scrolls_with_fixed_pipeline_and_footer() -> Result<(), Box<dyn std::error::Error>>
+{
     use iced::Size;
     use iced::advanced::{layout::Limits, widget::Tree};
 
@@ -436,14 +437,463 @@ fn base_form_fits_full_hd_with_audio_and_pipeline() -> Result<(), Box<dyn std::e
     state.config.include_audio = true;
     state.config.target_lufs = Some(-14.0);
 
-    let mut body = view::build_body(&state, &tokens, &project, &encoders);
-    let mut tree = Tree::new(&body);
-    let bounds = Limits::new(Size::ZERO, Size::new(820.0 - 32.0, f32::INFINITY));
-    let node = body.as_widget_mut().layout(&mut tree, &renderer, &bounds);
-    assert!(
-        node.size().height <= 1080.0 - 160.0 - 24.0,
-        "{:?}",
-        node.size()
-    );
+    #[derive(Default)]
+    struct Positions {
+        pipeline: Option<f32>,
+        footer: Option<f32>,
+        shortcut_center: Option<f32>,
+        close_center: Option<f32>,
+        advanced: Option<f32>,
+        overflow: Option<f32>,
+    }
+
+    impl iced::advanced::widget::Operation for Positions {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+            visit(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            _: Option<&iced::widget::Id>,
+            bounds: iced::Rectangle,
+            content: iced::Rectangle,
+            _: iced::Vector,
+            _: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            if bounds.width > 500. {
+                self.overflow = Some(content.height - bounds.height);
+            }
+        }
+
+        fn text(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle, value: &str) {
+            if value == "Esc  Close" {
+                self.shortcut_center = Some(bounds.center_y());
+            } else if value == "Close" {
+                self.close_center = Some(bounds.center_y());
+            } else if value == "Rendering" {
+                self.pipeline = Some(bounds.y);
+            } else if value.starts_with('~') {
+                self.footer = Some(bounds.y);
+            } else if value == "AQ strength" {
+                self.advanced = Some(bounds.y);
+            }
+        }
+    }
+
+    let size = Size::new(1920., 1080.);
+    state.active_status = Some(kerframe_core::ExportStatus {
+        stage: kerframe_core::ExportStage::Rendering,
+        progress: 0.76,
+        audio_pass: Some(2),
+        current_fps: 395.7,
+        speed: 13.2,
+        eta_us: Some(200_000),
+        bottleneck: Some(kerframe_core::ExportBottleneck::Encode),
+        ..Default::default()
+    });
+    let mut positions = Vec::new();
+    for expanded in [false, true] {
+        state.advanced_open = expanded;
+        let mut card = view::card(&state, &tokens, &project, &encoders, size);
+        let mut tree = Tree::new(&card);
+        let node =
+            card.as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        assert_eq!(node.size(), Size::new(960., 760.));
+
+        let mut probe = Positions::default();
+        card.as_widget_mut().operate(
+            &mut tree,
+            iced::advanced::Layout::new(&node),
+            &renderer,
+            &mut probe,
+        );
+        let shortcut = probe.shortcut_center.ok_or("missing Esc shortcut")?;
+        let close = probe.close_center.ok_or("missing Close button")?;
+        assert!(
+            (shortcut - close).abs() <= 1.,
+            "shortcut {shortcut}, Close {close}"
+        );
+
+        let pipeline = probe.pipeline.ok_or("missing pipeline")?;
+        let footer = probe.footer.ok_or("missing summary")?;
+        assert!(pipeline < footer && footer < node.size().height);
+        let overflow = probe.overflow.ok_or("missing video viewport")?;
+        assert_eq!(overflow > 0., expanded, "Video overflow: {overflow}px");
+        if expanded {
+            assert!(probe.advanced.is_some_and(|y| y > pipeline));
+        }
+        positions.push((pipeline, footer));
+    }
+    assert_eq!(positions[0], positions[1]);
     Ok(())
+}
+
+#[test]
+fn encoder_choices_filter_by_codec_and_rank_available_hardware_first() {
+    let mut available = hevc_hw();
+    available.codec = "h264".into();
+    available.id = "h264_nvenc".into();
+    let mut missing = available.clone();
+    missing.available = false;
+    missing.id = "h264_videotoolbox".into();
+
+    let list = [missing, openh264(), hevc_hw(), available];
+    let ids: Vec<_> = fields::encoder_choices("h264", &list)
+        .into_iter()
+        .map(|info| info.id.as_str())
+        .collect();
+    assert_eq!(ids, ["h264_nvenc", "libopenh264"]);
+}
+
+#[test]
+fn summary_tracks_streams_and_project_geometry() {
+    let project = work_project(None);
+    let list = encoders();
+    let mut state = open(&project, None, &ExportDefaults::default(), &list);
+    update(
+        &mut state,
+        ExportModalMessage::MatchProjectToggled(true),
+        &project,
+        &list,
+    );
+    assert_eq!(
+        view::summary(&state, &project),
+        ["640×360", "30 fps", "H.264"]
+    );
+
+    state.config.include_video = false;
+    state.config.include_audio = true;
+    state.config.audio_bitrate_kbps = Some(192);
+    assert_eq!(view::summary(&state, &project), ["Audio only", "AAC 192k"]);
+}
+
+#[test]
+fn tabs_preserve_preset_and_output_edits_preserve_the_other_component() {
+    use ExportModalMessage as M;
+    use std::path::Path;
+
+    let project = work_project(None);
+    let list = encoders();
+    let mut state = open(&project, None, &ExportDefaults::default(), &list);
+    let preset = state.active_preset;
+    assert_eq!(state.active_tab, ExportTab::Video);
+
+    for tab in [ExportTab::Audio, ExportTab::File, ExportTab::Video] {
+        update(&mut state, M::TabChanged(tab), &project, &list);
+        assert_eq!(state.active_tab, tab);
+        assert_eq!(state.active_preset, preset);
+    }
+
+    let directory = Path::new("Exports").join("New folder");
+    update(
+        &mut state,
+        M::LocationChanged(directory.clone()),
+        &project,
+        &list,
+    );
+    update(
+        &mut state,
+        M::FileNameChanged(String::new()),
+        &project,
+        &list,
+    );
+    assert!(state.validation_error.is_some());
+    assert_eq!(Path::new(state.output_parts().0), directory);
+
+    update(
+        &mut state,
+        M::FileNameChanged("Clip 01.mp4".into()),
+        &project,
+        &list,
+    );
+    assert_eq!(
+        Path::new(&state.config.output_path),
+        directory.join("Clip 01.mp4")
+    );
+
+    update(
+        &mut state,
+        M::LocationChanged("Movies".into()),
+        &project,
+        &list,
+    );
+    assert_eq!(
+        Path::new(&state.config.output_path),
+        Path::new("Movies").join("Clip 01.mp4")
+    );
+}
+
+#[test]
+fn auto_label_tracks_available_encoders_and_svt_ignores_hidden_max() {
+    let project = work_project(None);
+    let mut software = openh264();
+    software.codec = "av1".into();
+    software.id = "libsvtav1".into();
+    let mut hardware = hevc_hw();
+    hardware.codec = "av1".into();
+    hardware.id = "av1_nvenc".into();
+
+    let mut list = [software, hardware];
+    let mut state = open(&project, None, &ExportDefaults::default(), &list);
+    state.config.codec = "av1".into();
+    state.config.encoder_id = kerframe_core::EncoderSelection::Specific("libsvtav1".into());
+    assert_eq!(fields::auto_label(&state, &list), "Auto (Hardware)");
+
+    list[1].available = false;
+    assert_eq!(fields::auto_label(&state, &list), "Auto (Software)");
+    state.config.encoder_id = kerframe_core::EncoderSelection::AutoHw;
+    state.config.rate_control = RateControl::Vbr {
+        target_kbps: 2000,
+        max_kbps: Some(4000),
+    };
+    state.bitrate_text = "5000".into();
+    state.max_bitrate_text = "4000".into();
+    state.refresh_validation(&project, &list);
+    assert_eq!(
+        state.config.rate_control,
+        RateControl::Vbr {
+            target_kbps: 5000,
+            max_kbps: None
+        }
+    );
+
+    list[0].available = false;
+    assert_eq!(fields::auto_label(&state, &list), "Auto");
+}
+
+fn hevc_with_profiles() -> EncoderInfo {
+    let mut info = hevc_hw();
+    info.capabilities.supported_profiles = vec!["main".into(), "main10".into()];
+    info.capabilities.supported_levels = vec!["4.0".into(), "4.1".into(), "5.1".into()];
+    info
+}
+
+#[test]
+fn profile_and_level_lists_follow_capabilities_bit_depth_and_auto() {
+    let project = work_project(None);
+    let list = [hevc_with_profiles(), openh264()];
+    let mut state = open(&project, None, &ExportDefaults::default(), &list);
+    update(
+        &mut state,
+        ExportModalMessage::CodecChanged("hevc".into()),
+        &project,
+        &list,
+    );
+    update(
+        &mut state,
+        ExportModalMessage::EncoderChanged(kerframe_core::EncoderSelection::Specific(
+            "hevc_nvenc".into(),
+        )),
+        &project,
+        &list,
+    );
+
+    assert_eq!(state.profile_options(&list), ["main"]);
+    assert_eq!(state.level_options(&list), ["4.0", "4.1", "5.1"]);
+    assert_eq!(state.profile_disabled_reason(&list), None);
+    assert_eq!(state.level_disabled_reason(&list), None);
+
+    update(
+        &mut state,
+        ExportModalMessage::ProfileChanged("main".into()),
+        &project,
+        &list,
+    );
+    update(
+        &mut state,
+        ExportModalMessage::LevelChanged("4.1".into()),
+        &project,
+        &list,
+    );
+    assert_eq!(state.config.profile.as_deref(), Some("main"));
+    assert_eq!(state.config.level.as_deref(), Some("4.1"));
+
+    update(
+        &mut state,
+        ExportModalMessage::BitDepthChanged(true),
+        &project,
+        &list,
+    );
+    assert!(state.config.pixel_format.is_10bit());
+    assert_eq!(state.profile_options(&list), ["main10"]);
+    assert_eq!(state.config.profile, None);
+    assert_eq!(state.config.level.as_deref(), Some("4.1"));
+
+    update(
+        &mut state,
+        ExportModalMessage::ProfileChanged("main10".into()),
+        &project,
+        &list,
+    );
+    assert_eq!(state.config.profile.as_deref(), Some("main10"));
+    update(
+        &mut state,
+        ExportModalMessage::BitDepthChanged(false),
+        &project,
+        &list,
+    );
+    assert_eq!(state.profile_options(&list), ["main"]);
+    assert_eq!(state.config.profile, None);
+
+    update(
+        &mut state,
+        ExportModalMessage::ProfileChanged("Auto".into()),
+        &project,
+        &list,
+    );
+    update(
+        &mut state,
+        ExportModalMessage::LevelChanged("Auto".into()),
+        &project,
+        &list,
+    );
+    assert_eq!(state.config.profile, None);
+    assert_eq!(state.config.level, None);
+    update(
+        &mut state,
+        ExportModalMessage::ProfileChanged("main".into()),
+        &project,
+        &list,
+    );
+    update(
+        &mut state,
+        ExportModalMessage::LevelChanged("5.1".into()),
+        &project,
+        &list,
+    );
+    assert_eq!(state.config.profile.as_deref(), Some("main"));
+    assert_eq!(state.config.level.as_deref(), Some("5.1"));
+}
+
+#[test]
+fn profile_and_level_reset_when_switching_encoder_or_alpha_changes() {
+    let project = work_project(None);
+    let mut nvenc = openh264();
+    nvenc.id = "h264_nvenc".into();
+    nvenc.kind = EncoderKind::Hardware;
+    nvenc.capabilities.supported_profiles = vec!["baseline".into(), "main".into(), "high".into()];
+    nvenc.capabilities.supported_levels = vec!["4.0".into(), "4.1".into()];
+    let list = [nvenc, openh264()];
+    let mut state = open(&project, None, &ExportDefaults::default(), &list);
+    update(
+        &mut state,
+        ExportModalMessage::EncoderChanged(kerframe_core::EncoderSelection::Specific(
+            "h264_nvenc".into(),
+        )),
+        &project,
+        &list,
+    );
+    update(
+        &mut state,
+        ExportModalMessage::ProfileChanged("baseline".into()),
+        &project,
+        &list,
+    );
+    update(
+        &mut state,
+        ExportModalMessage::LevelChanged("4.1".into()),
+        &project,
+        &list,
+    );
+    update(
+        &mut state,
+        ExportModalMessage::EncoderChanged(kerframe_core::EncoderSelection::Specific(
+            "libopenh264".into(),
+        )),
+        &project,
+        &list,
+    );
+    assert_eq!(state.config.profile, None);
+    assert_eq!(state.config.level, None);
+    assert!(state.profile_options(&list).is_empty());
+    assert!(state.level_options(&list).is_empty());
+    assert!(state.profile_disabled_reason(&list).is_some());
+    assert!(state.level_disabled_reason(&list).is_some());
+
+    let mut prores = openh264();
+    prores.id = "prores_ks".into();
+    prores.codec = "prores".into();
+    prores.capabilities.supports_alpha = true;
+    prores.capabilities.supported_profiles = vec![
+        "proxy".into(),
+        "lt".into(),
+        "standard".into(),
+        "hq".into(),
+        "4444".into(),
+    ];
+    prores.capabilities.supported_levels.clear();
+    let prores_list = [prores];
+    state.config.codec = "prores".into();
+    state.config.encoder_id = kerframe_core::EncoderSelection::Specific("prores_ks".into());
+    state.config.export_alpha = true;
+    assert_eq!(state.profile_options(&prores_list), ["4444"]);
+    state.config.export_alpha = false;
+    assert_eq!(state.profile_options(&prores_list).len(), 5);
+}
+
+#[test]
+fn profile_lists_filter_vp9_and_hevc_still_picture_and_canonicalize_case() {
+    let project = work_project(None);
+    let mut vp9 = openh264();
+    vp9.id = "libvpx-vp9".into();
+    vp9.codec = "vp9".into();
+    vp9.capabilities.supported_pixel_formats =
+        vec![ExportPixelFormat::Yuv420p, ExportPixelFormat::Yuv420p10le];
+    vp9.capabilities.supported_profiles = vec!["0".into(), "2".into()];
+    vp9.capabilities.supported_levels.clear();
+    let vp9_list = [vp9];
+    let mut state = open(&project, None, &ExportDefaults::default(), &vp9_list);
+    state.config.codec = "vp9".into();
+    state.config.encoder_id = kerframe_core::EncoderSelection::Specific("libvpx-vp9".into());
+    state.config.pixel_format = ExportPixelFormat::Yuv420p;
+    assert_eq!(state.profile_options(&vp9_list), ["0"]);
+    state.config.pixel_format = ExportPixelFormat::Yuv420p10le;
+    assert_eq!(state.profile_options(&vp9_list), ["2"]);
+
+    let mut hevc = hevc_with_profiles();
+    hevc.capabilities.supported_profiles =
+        vec!["main".into(), "main10".into(), "mainstillpicture".into()];
+    let hevc_list = [hevc];
+    state.config.codec = "hevc".into();
+    state.config.encoder_id = kerframe_core::EncoderSelection::Specific("hevc_nvenc".into());
+    state.config.pixel_format = ExportPixelFormat::Yuv420p;
+    assert_eq!(
+        state.profile_options(&hevc_list),
+        ["main", "mainstillpicture"]
+    );
+    state.config.pixel_format = ExportPixelFormat::Yuv420p10le;
+    assert_eq!(state.profile_options(&hevc_list), ["main10"]);
+
+    state.config.pixel_format = ExportPixelFormat::Yuv420p;
+    state.config.profile = Some("MAIN".into());
+    state.config.level = Some("4.1".into());
+    update(
+        &mut state,
+        ExportModalMessage::EncoderChanged(kerframe_core::EncoderSelection::Specific(
+            "hevc_nvenc".into(),
+        )),
+        &project,
+        &hevc_list,
+    );
+    assert_eq!(state.config.profile.as_deref(), Some("main"));
+    assert_eq!(state.config.level.as_deref(), Some("4.1"));
+}
+
+#[test]
+fn dropdown_dismisses_before_modal_close() {
+    let project = work_project(None);
+    let list = encoders();
+    let mut state = open(&project, None, &ExportDefaults::default(), &list);
+    update(
+        &mut state,
+        ExportModalMessage::Dropdown(true),
+        &project,
+        &list,
+    );
+    assert!(state.dropdown_open);
+    assert!(state.dismiss_dropdown());
+    assert!(!state.dropdown_open);
+    assert_eq!(state.menu_epoch, 1);
+    assert!(!state.dismiss_dropdown());
 }

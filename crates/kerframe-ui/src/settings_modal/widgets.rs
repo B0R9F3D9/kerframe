@@ -2,7 +2,7 @@ use super::{SettingsField as F, SettingsMessage as M, SettingsModalState as Stat
 use crate::{fonts, style, theme::ThemeTokens as Theme};
 use iced::{
     Alignment, Element, Fill,
-    widget::{Column, Row, button, container, pick_list, row, text, text_input, toggler},
+    widget::{Column, button, container, pick_list, row, text, text_input},
 };
 pub(super) type View<'a> = Element<'a, M>;
 
@@ -38,21 +38,9 @@ pub(super) fn pick<'a, T: ToString + Clone + PartialEq + 'a>(
     let index = options.iter().position(|v| v == &selected);
     let options: std::rc::Rc<[T]> = options.into();
     let select = std::rc::Rc::new(select);
-    let step = {
+    let content = pick_list(std::rc::Rc::clone(&options), Some(selected), {
         let select = std::rc::Rc::clone(&select);
-        let options = std::rc::Rc::clone(&options);
-        move |next: bool| {
-            let i = index?;
-            let target = if next {
-                i.checked_add(1)?
-            } else {
-                i.checked_sub(1)?
-            };
-            options.get(target).cloned().map(|v| select(v))
-        }
-    };
-    let content = pick_list(options, Some(selected), move |v| {
-        M::Selected(Box::new(select(v)))
+        move |v| M::Selected(Box::new(select(v)))
     })
     .on_open(M::Dropdown(true))
     .on_close(M::Dropdown(false))
@@ -69,9 +57,8 @@ pub(super) fn pick<'a, T: ToString + Clone + PartialEq + 'a>(
         shadow: Default::default(),
     })
     .into();
-    Element::new(crate::widgets::wheel::WheelPickList {
-        content,
-        step: Box::new(step),
+    crate::widgets::wheel::attach_wheel(content, options, index, true, move |v| {
+        M::Selected(Box::new(select(v)))
     })
 }
 pub(super) fn choices<'a, T: PartialEq + Clone + 'a>(
@@ -105,70 +92,20 @@ pub(super) fn segments<'a, T: PartialEq + Copy>(
     selected: T,
     select: impl Fn(T) -> M,
 ) -> View<'a> {
-    let s = t.ui_scale;
-    let mut items = Row::new().spacing(2. * s);
-    for (label, v) in options {
-        let active = v == selected;
-        items = items.push(
-            button(style::button_label(
-                label,
-                12. * s,
-                Some(fonts::GEIST),
-                false,
-            ))
-            .height(24. * s)
-            .padding([0., 10. * s])
-            .on_press(select(v))
-            .style(move |_, status| {
-                let mut b = style::button_ghost(t, status);
-                if active {
-                    b.background = Some(t.ui.bg_hover.to_iced().into());
-                    b.text_color = t.ui.text_primary.to_iced();
-                }
-                b
-            }),
-        );
-    }
-    container(items)
-        .padding(2. * s)
-        .style(|_| style::card_surface(t))
-        .into()
+    style::segments(
+        t,
+        options
+            .into_iter()
+            .map(|(label, value)| (label, value, None)),
+        selected,
+        select,
+    )
 }
+
 pub(super) fn toggle(t: &Theme, value: bool, select: fn(bool) -> M) -> View<'_> {
-    toggler(value)
-        .size(18. * t.ui_scale)
-        .on_toggle(select)
-        .style(move |_, status| {
-            let ui = &t.ui;
-            let hover = matches!(status, toggler::Status::Hovered { .. });
-            toggler::Style {
-                background: if value {
-                    ui.accent
-                } else if hover {
-                    ui.border_strong
-                } else {
-                    ui.bg_hover
-                }
-                .to_iced()
-                .into(),
-                background_border_width: if value { 0. } else { t.metrics.border_width },
-                background_border_color: ui.border_strong.to_iced(),
-                foreground: if value {
-                    ui.accent_foreground
-                } else {
-                    ui.text_secondary
-                }
-                .to_iced()
-                .into(),
-                foreground_border_width: 0.,
-                foreground_border_color: iced::Color::TRANSPARENT,
-                text_color: None,
-                border_radius: None,
-                padding_ratio: 0.14,
-            }
-        })
-        .into()
+    style::toggle(t, value, Some(select))
 }
+
 pub(super) fn input<'a>(a: &'a State, t: &'a Theme, f: F, hint: &str, width: f32) -> View<'a> {
     let s = t.ui_scale;
     let field = text_input(hint, a.text(f))
@@ -214,23 +151,7 @@ pub(super) fn path<'a>(a: &'a State, t: &'a Theme, f: F, hint: &str, browse: M) 
     r.into()
 }
 pub(super) fn divider(t: &Theme, vertical: bool) -> View<'_> {
-    let mut line = container(iced::widget::space());
-    let w = t.metrics.border_width;
-    line = if vertical {
-        line.width(w).height(Fill)
-    } else {
-        line.width(Fill).height(w)
-    };
-    line.style(move |_| container::Style {
-        background: Some(
-            t.ui.border_subtle
-                .to_iced()
-                .scale_alpha(if vertical { 1. } else { 0.65 })
-                .into(),
-        ),
-        ..Default::default()
-    })
-    .into()
+    style::divider(t, vertical)
 }
 
 pub(super) fn loading(a: &State) -> &'static str {

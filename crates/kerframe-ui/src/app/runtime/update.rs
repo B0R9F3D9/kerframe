@@ -763,6 +763,11 @@ impl App {
             return Task::none();
         }
         if self.export_modal.is_some() && matches!(message, Message::Action(Action::Close)) {
+            if let Some(state) = self.export_modal.as_mut()
+                && state.dismiss_dropdown()
+            {
+                return Task::none();
+            }
             self.export_modal = None;
             return Task::none();
         }
