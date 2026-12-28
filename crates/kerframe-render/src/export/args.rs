@@ -1023,13 +1023,16 @@ fn append_rate_control(
                 EncoderFamily::Qsv | EncoderFamily::Generic(_) => {}
             }
             let rate = format!("{bitrate_kbps}k");
-            let buffer = format!("{}k", u64::from(*bitrate_kbps) * 2);
-            push_args(
-                args,
-                &[
-                    "-b:v", &rate, "-minrate", &rate, "-maxrate", &rate, "-bufsize", &buffer,
-                ],
-            );
+            push_args(args, &["-b:v", &rate]);
+
+            // SVT maps maxrate to mbr, which is only valid in CRF mode.
+            if family != EncoderFamily::Libsvtav1 {
+                let buffer = format!("{}k", u64::from(*bitrate_kbps) * 2);
+                push_args(
+                    args,
+                    &["-minrate", &rate, "-maxrate", &rate, "-bufsize", &buffer],
+                );
+            }
         }
         RateControl::Vbr {
             target_kbps,
@@ -1067,7 +1070,9 @@ fn append_rate_control(
             }
             args.push("-b:v".to_owned());
             args.push(format!("{target_kbps}k"));
-            if let Some(max) = max_kbps {
+            if family != EncoderFamily::Libsvtav1
+                && let Some(max) = max_kbps
+            {
                 args.push("-maxrate".to_owned());
                 args.push(format!("{max}k"));
                 args.push("-bufsize".to_owned());
@@ -1135,11 +1140,12 @@ fn profile_allowed(family: EncoderFamily, codec: CodecFamily) -> &'static [&'sta
         EncoderFamily::Libx264 => &["baseline", "main", "high", "high10"],
         EncoderFamily::Libx265 => &["main", "main10", "mainstillpicture"],
         EncoderFamily::Libsvtav1 => &["main"],
-        EncoderFamily::Libopenh264 => &[],
+        EncoderFamily::Libopenh264 => &["constrained_baseline", "main", "high"],
         EncoderFamily::Generic(CodecFamily::ProRes) => {
             &["proxy", "lt", "standard", "hq", "4444", "4444xq"]
         }
         EncoderFamily::Generic(CodecFamily::DnxHr) => &["dnxhr_lb", "dnxhr_sq", "dnxhr_hq"],
+        EncoderFamily::Generic(CodecFamily::Vp9) => &["0", "2"],
         _ => match codec {
             CodecFamily::H264 if family == EncoderFamily::Amf => {
                 &["baseline", "main", "high", "constrained_baseline"]
@@ -1147,9 +1153,10 @@ fn profile_allowed(family: EncoderFamily, codec: CodecFamily) -> &'static [&'sta
             CodecFamily::H264 if family == EncoderFamily::Vaapi => {
                 &["constrained_baseline", "main", "high"]
             }
-            CodecFamily::H264 => &["baseline", "main", "high"],
-            CodecFamily::Hevc => &["main", "main10"],
+            CodecFamily::H264 => &["baseline", "constrained_baseline", "main", "high"],
+            CodecFamily::Hevc => &["main", "main10", "mainstillpicture"],
             CodecFamily::Av1 => &["main"],
+            CodecFamily::Vp9 => &["0", "2"],
             _ => &[],
         },
     }
@@ -1177,7 +1184,9 @@ fn validate_profile(
             allowed.join(", ")
         )));
     }
-    if (lower == "main10" || lower == "high10") && !pixel_format.is_10bit() {
+    if ((lower == "main10" || lower == "high10") || (codec == CodecFamily::Vp9 && lower == "2"))
+        && !pixel_format.is_10bit()
+    {
         return Err(RenderError::ExportConfig(format!(
             "profile '{raw}' requires pixel_format yuv420p10le (the export pipeline cannot silently downgrade 10-bit profiles)"
         )));

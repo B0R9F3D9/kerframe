@@ -1038,7 +1038,7 @@ fn user_flags_codec_option_is_rejected() {
 }
 
 #[test]
-fn cbr_sets_vbv_in_diagnostic_and_native_options() -> Result<(), RenderError> {
+fn cbr_sets_encoder_specific_limits_in_diagnostic_and_native_options() -> Result<(), RenderError> {
     let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
     for (codec, encoder) in [
         ("h264", "libx264"),
@@ -1061,6 +1061,12 @@ fn cbr_sets_vbv_in_diagnostic_and_native_options() -> Result<(), RenderError> {
             ("-maxrate", "4000k"),
             ("-bufsize", "8000k"),
         ] {
+            if encoder == "libsvtav1" && flag != "-b:v" {
+                assert!(!plan.ffmpeg_args.iter().any(|arg| arg == flag));
+                assert!(!spec.internal_options.contains_key(&flag[1..]));
+                continue;
+            }
+
             assert!(
                 plan.ffmpeg_args.windows(2).any(|p| p == [flag, value]),
                 "{encoder}: {flag}"
@@ -1195,5 +1201,93 @@ fn typed_advanced_fields_map_to_canonical_keys_and_user_options_override_last()
         spec.user_options.get("aq-strength").map(String::as_str),
         Some("9")
     );
+    Ok(())
+}
+
+#[test]
+fn native_spec_passes_profile_and_level_for_every_encoder_family() -> Result<(), RenderError> {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
+    for (codec, encoder, pixel_format, profile, level) in [
+        (
+            "h264",
+            "libopenh264",
+            ExportPixelFormat::Yuv420p,
+            "main",
+            Some("4.1"),
+        ),
+        (
+            "av1",
+            "libsvtav1",
+            ExportPixelFormat::Yuv420p,
+            "main",
+            Some("5.1"),
+        ),
+        (
+            "prores",
+            "prores_ks",
+            ExportPixelFormat::Yuv420p,
+            "hq",
+            None,
+        ),
+        (
+            "dnxhr",
+            "dnxhd",
+            ExportPixelFormat::Yuv420p,
+            "dnxhr_hq",
+            None,
+        ),
+        ("vp9", "libvpx-vp9", ExportPixelFormat::Yuv420p, "0", None),
+        (
+            "h264",
+            "h264_vulkan",
+            ExportPixelFormat::Yuv420p,
+            "main",
+            Some("4.0"),
+        ),
+        (
+            "hevc",
+            "hevc_nvenc",
+            ExportPixelFormat::Yuv420p10le,
+            "main10",
+            Some("5.1"),
+        ),
+    ] {
+        let mut config = config_for(codec, encoder);
+        config.container = match encoder {
+            "prores_ks" | "dnxhd" => {
+                config.output_path = "out.mov".to_owned();
+                ExportContainer::Mov
+            }
+            "libvpx-vp9" => {
+                config.output_path = "out.webm".to_owned();
+                ExportContainer::Webm
+            }
+            _ => ExportContainer::Mp4,
+        };
+        config.pixel_format = pixel_format;
+        config.rate_control = if matches!(encoder, "prores_ks" | "dnxhd") {
+            RateControl::Vbr {
+                target_kbps: 10_000,
+                max_kbps: None,
+            }
+        } else {
+            RateControl::Cbr {
+                bitrate_kbps: 2_000,
+            }
+        };
+        config.profile = Some(profile.to_owned());
+        config.level = level.map(str::to_owned);
+        let spec = native_video_spec(&plan_export(&project, &config)?, &config)?;
+        assert_eq!(
+            spec.internal_options.get("profile").map(String::as_str),
+            Some(profile),
+            "{encoder} profile"
+        );
+        assert_eq!(
+            spec.internal_options.get("level").map(String::as_str),
+            level,
+            "{encoder} level"
+        );
+    }
     Ok(())
 }

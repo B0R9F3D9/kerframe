@@ -1680,3 +1680,76 @@ fn export_prores_dnxhr_and_vp9_with_native_formats() -> Result<(), Box<dyn std::
     }
     Ok(())
 }
+
+#[test]
+fn svt_av1_vertical_export_rate_controls() -> Result<(), Box<dyn std::error::Error>> {
+    if !kerframe_media::MediaEncoder::is_encoder_linked(c"libsvtav1") {
+        return Ok(());
+    }
+
+    let (gpu, compositor) = setup();
+    let project = export_project(576, 1024, 100_000);
+    let work = TempDir::new("svt_vertical");
+    let run = |config: &ExportConfig| {
+        kerframe_render::export_video_prefetched(
+            &gpu,
+            &compositor,
+            &project,
+            config,
+            || export_provider(576, 1024),
+            None,
+            &ExportOptions::default(),
+            &mut |_| {},
+        )
+    };
+    let mut config = ExportConfig {
+        codec: "av1".into(),
+        encoder_id: kerframe_core::EncoderSelection::Specific("libsvtav1".into()),
+        include_audio: false,
+        preset: Some("fast".into()),
+        ..ExportConfig::default()
+    };
+
+    for (format, expected) in [
+        (ExportPixelFormat::Yuv420p, "yuv420p"),
+        (ExportPixelFormat::Yuv420p10le, "yuv420p10le"),
+    ] {
+        config.pixel_format = format;
+        for rate in [
+            RateControl::Cbr { bitrate_kbps: 2000 },
+            RateControl::Crf { crf: 30.0 },
+            RateControl::Cqp { qp: 28 },
+            RateControl::Vbr {
+                target_kbps: 2000,
+                max_kbps: Some(4000),
+            },
+        ] {
+            let path = work.join(&format!("{expected}-{:?}.mp4", rate.kind()));
+            config.output_path = path.to_string_lossy().into_owned();
+            config.rate_control = rate;
+
+            let plan = plan_export(&project, &config)?;
+            assert!(
+                !plan
+                    .ffmpeg_args
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "-maxrate" | "-minrate" | "-bufsize"))
+            );
+            run(&config)?;
+
+            let stream = probe_video(&path)?;
+            assert_eq!(stream["codec_name"], "av1");
+            assert_eq!(stream["pix_fmt"], expected);
+            assert_eq!(stream["nb_read_frames"], plan.total_frames.to_string());
+        }
+    }
+
+    config.output_path = work.join("invalid.mp4").to_string_lossy().into_owned();
+    config
+        .encoder_options
+        .insert("maxrate".into(), "4000k".into());
+    let error = run(&config).expect_err("manual maxrate must fail before opening SVT");
+    assert!(error.to_string().contains("only in CRF mode"), "{error}");
+    assert!(!work.join("invalid.mp4").exists());
+    Ok(())
+}

@@ -21,6 +21,8 @@ use rsmpeg::avcodec::AVCodec;
 use rsmpeg::avformat::AVFormatContextInput;
 use rsmpeg::ffi;
 
+static VULKAN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn available_encoder() -> Option<&'static str> {
     ["libopenh264", "libx264", "mpeg4"]
         .into_iter()
@@ -318,5 +320,94 @@ fn invalid_second_chapter_title_aborts_before_publication() -> Result<(), Box<dy
     let error = result.expect_err("NUL in title must be rejected");
     assert!(error.to_string().contains("chapter title"), "{error}");
     assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn vulkan_drop_without_finish_releases_queued_packets_safely()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = VULKAN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir()?;
+    for (id, _codec) in [("hevc_vulkan", "hevc"), ("h264_vulkan", "h264")] {
+        if !kerframe_media::detect_encoder_candidate(id).is_some_and(|info| info.available) {
+            continue;
+        }
+        for mode in 0..3 {
+            let mut spec = video_spec(id, 30);
+            spec.width = 320;
+            spec.height = 180;
+            spec.pixel_format = ExportPixelFormat::Nv12;
+            spec.internal_options.insert("b".into(), "2000k".into());
+            let path = dir.path().join(format!("cancel-{id}-{mode}.mp4"));
+            let mut encoder = MediaEncoder::create(&path, &spec, None)?;
+            if mode >= 1 {
+                encoder.defer_video_packets();
+            }
+            let mut input = EncodeInputFrame::new(&spec)?;
+            let pixels = vec![0_u8; 320 * 180 * 3 / 2];
+            for _ in 0..30 {
+                input.copy_from(&pixels)?;
+                encoder.write_prepared_video(&mut input)?;
+            }
+            if mode == 2 {
+                encoder.begin_muxing_audio()?;
+            }
+            drop(encoder);
+            assert!(
+                !path.exists(),
+                "{id} mode {mode} published a cancelled export"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn vulkan_packets_survive_delayed_audio_flush() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = VULKAN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir()?;
+    for (id, codec) in [("hevc_vulkan", "hevc"), ("h264_vulkan", "h264")] {
+        if !kerframe_media::detect_encoder_candidate(id).is_some_and(|info| info.available) {
+            continue;
+        }
+
+        let mut spec = video_spec(id, 60);
+        spec.width = 320;
+        spec.height = 180;
+        spec.pixel_format = ExportPixelFormat::Nv12;
+        spec.internal_options.insert("b".into(), "2000k".into());
+        let audio = AudioEncodeSpec {
+            codec: AudioCodec::Aac,
+            bitrate_kbps: 128,
+            sample_rate: 48_000,
+            channels: 2,
+            expected_frames: 94_592,
+        };
+        let path = dir.path().join(format!("{id}.mp4"));
+        let mut encoder = MediaEncoder::create(&path, &spec, Some(audio))?;
+        let mut input = EncodeInputFrame::new(&spec)?;
+        let pixels = vec![128; 320 * 180 * 3 / 2];
+        let silence = vec![0.; 2048];
+
+        for _ in 0..60 {
+            input.copy_from(&pixels)?;
+            encoder.write_prepared_video(&mut input)?;
+            encoder.write_audio(&silence)?;
+        }
+        for _ in 60..92 {
+            encoder.write_audio(&silence)?;
+        }
+        encoder.write_audio(&silence[..768])?;
+        encoder.finish()?;
+
+        let metadata = kerframe_media::probe_file(&path)?.metadata;
+        assert_eq!(metadata.video_codec.as_deref(), Some(codec));
+        assert_eq!((metadata.width, metadata.height), (320, 180));
+        assert!((metadata.duration_us - 2_000_000).abs() < 60_000);
+    }
     Ok(())
 }

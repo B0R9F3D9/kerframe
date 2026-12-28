@@ -399,18 +399,28 @@ fn find_candidate(id: &str) -> Option<Candidate> {
 
 fn native(candidate: Candidate, vaapi_device: Option<&Path>) -> EncoderInfo {
     let start = Instant::now();
-    let result = native_codec::probe_encoder(candidate.id, vaapi_device);
+    let result = native_codec::probe_encoder(
+        candidate.id,
+        candidate.codec,
+        candidate.pixel_formats,
+        vaapi_device,
+    );
     let elapsed = Some(start.elapsed().as_secs_f32() * 1000.0);
     match result {
-        Ok(()) => EncoderInfo {
-            id: candidate.id.to_owned(),
-            codec: candidate.codec.to_owned(),
-            kind: candidate.kind,
-            available: true,
-            reason: None,
-            measured_ms: elapsed,
-            capabilities: candidate.capabilities(),
-        },
+        Ok(probed) => {
+            let mut capabilities = candidate.capabilities();
+            capabilities.supported_profiles = probed.supported_profiles;
+            capabilities.supported_levels = probed.supported_levels;
+            EncoderInfo {
+                id: candidate.id.to_owned(),
+                codec: candidate.codec.to_owned(),
+                kind: candidate.kind,
+                available: true,
+                reason: None,
+                measured_ms: elapsed,
+                capabilities,
+            }
+        }
         Err(reason) => unavailable(candidate, &reason, elapsed),
     }
 }
@@ -779,6 +789,115 @@ mod tests {
         );
         assert!(!caps.supported_rate_controls.contains(&RateControlKind::Crf));
         assert_eq!(format_ffmpeg_version(62 << 16 | 11 << 8 | 100), "62.11.100");
+    }
+
+    #[test]
+    fn linked_encoders_expose_validated_profiles_and_levels() {
+        let software = detect_software_encoders();
+        let find = |id: &str| software.iter().find(|info| info.id == id);
+        if let Some(info) = find("libopenh264").filter(|info| info.available) {
+            assert!(
+                info.capabilities
+                    .supported_profiles
+                    .iter()
+                    .any(|profile| profile == "main")
+            );
+            assert!(
+                info.capabilities
+                    .supported_profiles
+                    .iter()
+                    .any(|profile| profile == "high")
+            );
+            assert!(
+                !info
+                    .capabilities
+                    .supported_profiles
+                    .iter()
+                    .any(|profile| profile.contains("444"))
+            );
+            assert!(
+                info.capabilities
+                    .supported_levels
+                    .iter()
+                    .any(|level| level == "4.1")
+            );
+        }
+        if let Some(info) = find("libsvtav1").filter(|info| info.available) {
+            assert_eq!(info.capabilities.supported_profiles, ["main"]);
+            assert!(
+                info.capabilities
+                    .supported_levels
+                    .iter()
+                    .any(|level| level == "5.1")
+            );
+            assert!(
+                !info
+                    .capabilities
+                    .supported_levels
+                    .iter()
+                    .any(|level| level == "7.0")
+            );
+        }
+        if let Some(info) = find("prores_ks").filter(|info| info.available) {
+            for expected in ["proxy", "lt", "standard", "hq", "4444"] {
+                assert!(
+                    info.capabilities
+                        .supported_profiles
+                        .iter()
+                        .any(|profile| profile == expected),
+                    "prores_ks missing {expected}"
+                );
+            }
+            assert!(
+                !info
+                    .capabilities
+                    .supported_profiles
+                    .iter()
+                    .any(|profile| profile == "4444xq")
+            );
+            assert!(info.capabilities.supported_levels.is_empty());
+        }
+        if let Some(info) = find("dnxhd").filter(|info| info.available) {
+            for expected in ["dnxhr_lb", "dnxhr_sq", "dnxhr_hq"] {
+                assert!(
+                    info.capabilities
+                        .supported_profiles
+                        .iter()
+                        .any(|profile| profile == expected),
+                    "dnxhd missing {expected}"
+                );
+            }
+            assert!(
+                !info
+                    .capabilities
+                    .supported_profiles
+                    .iter()
+                    .any(|profile| profile == "dnxhr_hqx")
+            );
+        }
+        if let Some(info) = find("libvpx-vp9").filter(|info| info.available) {
+            assert!(info.capabilities.supported_levels.is_empty());
+        }
+        for (id, expected_profile) in [("h264_nvenc", "main"), ("hevc_nvenc", "main10")] {
+            if let Some(info) = crate::probe::encoders::detect_encoder_candidate(id)
+                && info.available
+            {
+                assert!(
+                    info.capabilities
+                        .supported_profiles
+                        .iter()
+                        .any(|profile| profile == expected_profile),
+                    "{id} missing profile {expected_profile}"
+                );
+                assert!(
+                    info.capabilities
+                        .supported_levels
+                        .iter()
+                        .any(|level| level == "4.1"),
+                    "{id} missing level 4.1"
+                );
+            }
+        }
     }
 
     #[test]

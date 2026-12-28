@@ -7,17 +7,46 @@
 
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
+use std::ptr;
 
+use kerframe_core::ExportPixelFormat;
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters};
 use rsmpeg::avutil::{AVDictionary, AVFrame, AVHWDeviceContext, AVRational};
 use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 
+use crate::probe::encoder_options;
+
 const SIZE: i32 = 256;
 const SMOKE_TIME_BASE: AVRational = AVRational { num: 1, den: 30 };
 
-pub(crate) fn probe_encoder(id: &str, vaapi_device: Option<&Path>) -> Result<(), String> {
-    sample_packet(id, vaapi_device).map(|_| ())
+/// Validated options discovered for one available encoder candidate.
+pub(crate) struct ProbedEncoderOptions {
+    pub supported_profiles: Vec<String>,
+    pub supported_levels: Vec<String>,
+}
+
+pub(crate) fn probe_encoder(
+    id: &str,
+    codec_family: &str,
+    supported_pixel_formats: &[ExportPixelFormat],
+    vaapi_device: Option<&Path>,
+) -> Result<ProbedEncoderOptions, String> {
+    sample_packet(id, vaapi_device)?;
+    let name = CString::new(id).map_err(|error| error.to_string())?;
+    let codec = AVCodec::find_encoder_by_name(&name)
+        .ok_or_else(|| format!("Unknown encoder {id} in linked FFmpeg"))?;
+    let supported_profiles = encoder_options::profile_candidates(&codec, id, codec_family)
+        .into_iter()
+        .filter(|profile| {
+            validate_profile(&codec, id, profile, supported_pixel_formats, vaapi_device).is_ok()
+        })
+        .collect();
+    let supported_levels = encoder_options::level_candidates(&codec, codec_family);
+    Ok(ProbedEncoderOptions {
+        supported_profiles,
+        supported_levels,
+    })
 }
 
 fn sample_packet(id: &str, vaapi_device: Option<&Path>) -> Result<AVCodecParameters, String> {
@@ -93,6 +122,170 @@ fn sample_packet(id: &str, vaapi_device: Option<&Path>) -> Result<AVCodecParamet
 
 type HwProbe<'a> = (ffi::AVHWDeviceType, ffi::AVPixelFormat, Option<&'a CStr>);
 
+fn open_codec(
+    encoder: &mut AVCodecContext,
+    options: Option<AVDictionary>,
+) -> Result<Option<AVDictionary>, RsmpegError> {
+    // avcodec_open2 may free or replace the dictionary even on failure.
+    let mut options_ptr = options.map_or(ptr::null_mut(), |dict| dict.into_raw().as_ptr());
+    // SAFETY: the context is exclusively owned and options is a valid in-out pointer.
+    let result = unsafe { ffi::avcodec_open2(encoder.as_mut_ptr(), ptr::null(), &mut options_ptr) };
+    // SAFETY: a non-null remainder is transferred to the caller once.
+    let remaining =
+        ptr::NonNull::new(options_ptr).map(|ptr| unsafe { AVDictionary::from_raw(ptr) });
+    if result < 0 {
+        return Err(RsmpegError::AVError(result));
+    }
+    Ok(remaining)
+}
+
+fn base_encoder_options(id: &str) -> Option<AVDictionary> {
+    match id {
+        "prores_ks" => Some(AVDictionary::new(c"profile", c"4444", 0)),
+        "dnxhd" => Some(AVDictionary::new(c"profile", c"dnxhr_hq", 0)),
+        "libx264" => Some(AVDictionary::new(c"preset", c"ultrafast", 0)),
+        "libx265" => Some(AVDictionary::new(c"preset", c"ultrafast", 0).set(
+            c"x265-params",
+            c"pools=none:frame-threads=1:log-level=error",
+            0,
+        )),
+        "libsvtav1" => Some(
+            AVDictionary::new(c"preset", c"8", 0)
+                .set(c"crf", c"35", 0)
+                .set(c"svtav1-params", c"lp=1", 0),
+        ),
+        _ if id.ends_with("_videotoolbox") => Some(AVDictionary::new(c"allow_sw", c"0", 0)),
+        _ => None,
+    }
+}
+
+fn export_pixel_format(format: ExportPixelFormat) -> ffi::AVPixelFormat {
+    match format {
+        ExportPixelFormat::Nv12 => ffi::AV_PIX_FMT_NV12,
+        ExportPixelFormat::P010le => ffi::AV_PIX_FMT_P010LE,
+        ExportPixelFormat::Yuv420p => ffi::AV_PIX_FMT_YUV420P,
+        ExportPixelFormat::Yuv420p10le => ffi::AV_PIX_FMT_YUV420P10LE,
+    }
+}
+
+fn validation_pixel_format(
+    id: &str,
+    profile: &str,
+    supported: &[ExportPixelFormat],
+) -> Option<ffi::AVPixelFormat> {
+    match id {
+        "prores_ks" if profile == "4444" => return Some(ffi::AV_PIX_FMT_YUVA444P10LE),
+        "prores_ks" => return Some(ffi::AV_PIX_FMT_YUV422P10LE),
+        "dnxhd" => return Some(ffi::AV_PIX_FMT_YUV422P),
+        _ => {}
+    }
+    let requires_10bit = matches!(profile, "main10" | "high10" | "2");
+    let format = supported
+        .iter()
+        .copied()
+        .find(|format| format.is_10bit() == requires_10bit)?;
+    Some(export_pixel_format(format))
+}
+
+fn validate_profile(
+    codec: &AVCodec,
+    id: &str,
+    profile: &str,
+    supported_pixel_formats: &[ExportPixelFormat],
+    vaapi_device: Option<&Path>,
+) -> Result<(), String> {
+    let format = validation_pixel_format(id, profile, supported_pixel_formats)
+        .ok_or_else(|| "no compatible pixel format for profile".to_owned())?;
+    if id.ends_with("_vaapi") {
+        let nodes: Vec<PathBuf> = match vaapi_device {
+            Some(path) => vec![path.to_path_buf()],
+            None => vaapi_nodes(),
+        };
+        let mut last = "no addressable VAAPI device".to_owned();
+        for path in nodes {
+            let Some(device_path) = path.to_str().and_then(|path| CString::new(path).ok()) else {
+                last = format!("VAAPI device path is not valid UTF-8 ({})", path.display());
+                continue;
+            };
+            match open_profile_context(
+                codec,
+                id,
+                profile,
+                format,
+                Some((
+                    ffi::AV_HWDEVICE_TYPE_VAAPI,
+                    ffi::AV_PIX_FMT_VAAPI,
+                    Some(device_path.as_c_str()),
+                )),
+            ) {
+                Ok(()) => return Ok(()),
+                Err(error) => last = error,
+            }
+        }
+        return Err(last);
+    }
+    let hardware = if id.ends_with("_vulkan") {
+        Some((ffi::AV_HWDEVICE_TYPE_VULKAN, ffi::AV_PIX_FMT_VULKAN, None))
+    } else if id.ends_with("_qsv") {
+        Some((ffi::AV_HWDEVICE_TYPE_QSV, ffi::AV_PIX_FMT_QSV, None))
+    } else {
+        None
+    };
+    open_profile_context(codec, id, profile, format, hardware)
+}
+
+fn open_profile_context(
+    codec: &AVCodec,
+    id: &str,
+    profile: &str,
+    sw_format: ffi::AVPixelFormat,
+    hardware: Option<HwProbe<'_>>,
+) -> Result<(), String> {
+    let mut encoder = AVCodecContext::new(codec);
+    encoder.set_width(SIZE);
+    encoder.set_height(SIZE);
+    encoder.set_framerate(AVRational { num: 30, den: 1 });
+    encoder.set_time_base(SMOKE_TIME_BASE);
+    encoder.set_bit_rate(if id == "libsvtav1" { 0 } else { 800_000 });
+    encoder.set_gop_size(30);
+    encoder.set_max_b_frames(0);
+    encoder.set_pix_fmt(hardware.map_or(sw_format, |(_, format, _)| format));
+    // SAFETY: this is a fresh, exclusive context before avcodec_open2.
+    unsafe {
+        (*encoder.as_mut_ptr()).thread_count = 1;
+    }
+    if let Some((device, hw_format, name)) = hardware {
+        let device = AVHWDeviceContext::create(device, name, None, 0)
+            .map_err(|error| format!("device creation failed: {error}"))?;
+        let mut frames = device.hwframe_ctx_alloc();
+        {
+            let config = frames.data();
+            config.format = hw_format;
+            config.sw_format = sw_format;
+            config.width = SIZE;
+            config.height = SIZE;
+            config.initial_pool_size = 8;
+        }
+        frames
+            .init()
+            .map_err(|error| format!("hardware frame pool failed: {error}"))?;
+        encoder.set_hw_frames_ctx(frames);
+        encoder.set_hw_device_ctx(device);
+    }
+    let profile = CString::new(profile).map_err(|error| error.to_string())?;
+    let mut options = base_encoder_options(id);
+    options = Some(match options {
+        Some(dict) => dict.set(c"profile", profile.as_c_str(), 0),
+        None => AVDictionary::new(c"profile", profile.as_c_str(), 0),
+    });
+    let remaining = open_codec(&mut encoder, options)
+        .map_err(|error| format!("profile open failed: {error}"))?;
+    if remaining.is_some() {
+        return Err("profile option was not recognized".to_owned());
+    }
+    Ok(())
+}
+
 fn encode_sample(
     codec: &AVCodec,
     id: &str,
@@ -141,26 +334,8 @@ fn encode_sample(
         encoder.set_hw_device_ctx(device);
         frame = surface;
     }
-    let options = match id {
-        "prores_ks" => Some(AVDictionary::new(c"profile", c"4444", 0)),
-        "dnxhd" => Some(AVDictionary::new(c"profile", c"dnxhr_hq", 0)),
-        "libx264" => Some(AVDictionary::new(c"preset", c"ultrafast", 0)),
-        "libx265" => Some(AVDictionary::new(c"preset", c"ultrafast", 0).set(
-            c"x265-params",
-            c"pools=none:frame-threads=1:log-level=error",
-            0,
-        )),
-        "libsvtav1" => Some(
-            AVDictionary::new(c"preset", c"8", 0)
-                .set(c"crf", c"35", 0)
-                .set(c"svtav1-params", c"lp=1", 0),
-        ),
-        _ if id.ends_with("_videotoolbox") => Some(AVDictionary::new(c"allow_sw", c"0", 0)),
-        _ => None,
-    };
-    encoder
-        .open(options)
-        .map_err(|error| format!("encoder open failed: {error}"))?;
+    let options = base_encoder_options(id);
+    open_codec(&mut encoder, options).map_err(|error| format!("encoder open failed: {error}"))?;
     encoder
         .send_frame(Some(&frame))
         .map_err(|error| format!("frame submission failed: {error}"))?;
@@ -325,9 +500,19 @@ mod tests {
 
     #[test]
     fn encoder_probes_return_typed_results() {
-        for id in ["libopenh264", "libsvtav1", "h264_vulkan", "hevc_vulkan"] {
-            match super::probe_encoder(id, None) {
-                Ok(()) => {}
+        for (id, codec) in [
+            ("libopenh264", "h264"),
+            ("libsvtav1", "av1"),
+            ("h264_vulkan", "h264"),
+            ("hevc_vulkan", "hevc"),
+        ] {
+            let Some(caps) = crate::probe::encoders::encoder_capabilities(id) else {
+                panic!("{id}: missing catalog capabilities");
+            };
+            match super::probe_encoder(id, codec, &caps.supported_pixel_formats, None) {
+                Ok(probed) => {
+                    assert!(!probed.supported_profiles.is_empty(), "{id}: profiles");
+                }
                 Err(reason) => assert!(!reason.is_empty(), "{id}: empty failure reason"),
             }
         }

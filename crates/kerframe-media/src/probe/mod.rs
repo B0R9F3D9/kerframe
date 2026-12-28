@@ -1,6 +1,7 @@
 //! Native probe, codec/encoder detection and isolated worker entry points.
 
 pub mod codecs;
+mod encoder_options;
 pub mod encoders;
 pub mod file;
 pub mod native_codec;

@@ -17,7 +17,7 @@ use crate::probe::encoders::{
 };
 use crate::util::{isolated_reply_cancellable, summarize_stderr};
 
-const CACHE_SCHEMA: u32 = 4;
+const CACHE_SCHEMA: u32 = 5;
 const CACHE_LIMIT_BYTES: u64 = 512 * 1024;
 const DECODER_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DECODER_PROBE_WORKERS: usize = 4;
@@ -454,9 +454,14 @@ fn report_matches_catalog(report: &CodecProbeReport) -> bool {
             .iter()
             .zip(encoder_ids)
             .all(|(info, expected)| {
-                info.id == expected
-                    && crate::probe::encoders::encoder_capabilities(expected).as_ref()
-                        == Some(&info.capabilities)
+                let Some(static_caps) = crate::probe::encoders::encoder_capabilities(expected)
+                else {
+                    return false;
+                };
+                let mut actual = info.capabilities.clone();
+                actual.supported_profiles.clear();
+                actual.supported_levels.clear();
+                info.id == expected && static_caps == actual
             });
     let decoders_match = report.decoders.len() == DECODERS.len()
         && report
@@ -600,6 +605,12 @@ mod tests {
         write_cache(&cache, identity.clone(), &valid_report())?;
         let mut tampered: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cache)?)?;
+        tampered["schema"] = serde_json::json!(CACHE_SCHEMA - 1);
+        std::fs::write(&cache, serde_json::to_vec(&tampered)?)?;
+        assert!(
+            read_cache(&cache, &identity).is_none(),
+            "previous encoder cache schema must be regenerated"
+        );
         tampered["schema"] = serde_json::json!(2);
         std::fs::write(&cache, serde_json::to_vec(&tampered)?)?;
         assert!(read_cache(&cache, &identity).is_none());
