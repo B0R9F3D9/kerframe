@@ -95,7 +95,7 @@ impl App {
                     a.cache_loading = true;
                     a.cache_status = None;
                     a.cache_error = None;
-                    return refresh_cache_usage_task(&a.draft);
+                    return refresh_cache_usage_task(self.hud.jobs.clone(), &a.draft);
                 }
                 Task::none()
             }
@@ -421,6 +421,8 @@ impl App {
                 self.finish_cache_purge(scope, &report)
             }
             SettingsMessage::CacheUsageLoaded(snapshot) => {
+                self.hud.usage = snapshot;
+                self.hud.storage(&self.settings.hardware);
                 if let Some(state) = self.settings_modal.as_mut() {
                     state.cache_usage = Some(snapshot);
                     state.cache_loading = false;
@@ -534,6 +536,7 @@ impl App {
     }
 
     pub(super) fn open_settings_modal(&mut self, probe: bool) -> Task<Message> {
+        self.hud.panel = None;
         if self.settings_modal.is_some() {
             return Task::none();
         }
@@ -551,7 +554,7 @@ impl App {
         state.audio_loading = true;
         state.cache_loading = true;
         state.probes_running = true;
-        let cache_task = refresh_cache_usage_task(&self.settings);
+        let cache_task = refresh_cache_usage_task(self.hud.jobs.clone(), &self.settings);
         let identity = self.codec_probe_identity();
         state.fit_to_window(&self.tokens, self.viewport_size);
         self.settings_modal = Some(state);
@@ -571,7 +574,7 @@ impl App {
             refresh_audio_outputs_task(),
             cache_task,
             refresh_export_templates_task(),
-            codec_probes_task(probe, identity),
+            codec_probes_task(self.hud.jobs.clone(), probe, identity),
         ])
     }
 
@@ -673,6 +676,7 @@ impl App {
             state.status = None;
         }
         self.settings = candidate;
+        self.hud.storage(&self.settings.hardware);
         self.schedule_settings_save();
         let new = self.settings.clone();
         self.apply_runtime_settings(&old, &new)
@@ -754,7 +758,7 @@ impl App {
                 if let Some(state) = self.settings_modal.as_mut() {
                     state.cache_loading = true;
                 }
-                tasks.push(refresh_cache_usage_task(new));
+                tasks.push(refresh_cache_usage_task(self.hud.jobs.clone(), new));
             }
         }
         Task::batch(tasks)
@@ -954,10 +958,10 @@ impl App {
             state.probes_running = true;
             state.probes_status = Some("Checking encoders…".to_owned());
         }
-        codec_probes_task(true, self.codec_probe_identity())
+        codec_probes_task(self.hud.jobs.clone(), true, self.codec_probe_identity())
     }
 
-    fn codec_probe_identity(&self) -> Option<kerframe_media::CodecProbeIdentity> {
+    pub(super) fn codec_probe_identity(&self) -> Option<kerframe_media::CodecProbeIdentity> {
         let details = self.gpu_slot.current()?.diagnostics();
         Some(kerframe_media::CodecProbeIdentity::new(
             format!(
@@ -1070,6 +1074,6 @@ impl App {
         if let Some(state) = self.settings_modal.as_mut() {
             state.cache_loading = true;
         }
-        refresh_cache_usage_task(&settings)
+        refresh_cache_usage_task(self.hud.jobs.clone(), &settings)
     }
 }

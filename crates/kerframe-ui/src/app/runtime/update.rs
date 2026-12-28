@@ -57,46 +57,7 @@ fn keyframe_commands(
     commands
 }
 
-/// A consumed shortcut with no action suppresses a displaced built-in binding.
-pub(super) fn custom_shortcut(
-    chord: &str,
-    vegas: bool,
-    bindings: &BTreeMap<String, String>,
-) -> Option<Option<Message>> {
-    let mut displaced = false;
-    for &(id, _, standard, alternate) in crate::settings_modal::tabs::keymaps::KEYMAP_ACTIONS {
-        let default = if vegas { alternate } else { standard };
-        let effective = bindings.get(id).map_or(default, String::as_str);
-        if !effective.eq_ignore_ascii_case(chord) {
-            displaced |= standard.eq_ignore_ascii_case(chord);
-            continue;
-        }
-        return Some(Some(match id {
-            "command_palette" => Message::Palette(crate::app::command_palette::Event::Toggle),
-            "add_video_track" => Message::AddTrack(TrackKind::Video),
-            "add_audio_track" => Message::AddTrack(TrackKind::Audio),
-            "add_text_track" => Message::AddTrack(TrackKind::OverlayText),
-            "export_still" => Message::Action(Action::ExportStill),
-            "razor" if vegas => Message::SplitSelected,
-            "razor" => Message::SetTimelineTool(TimelineTool::Razor),
-            "move" => Message::SetTimelineTool(TimelineTool::Move),
-            "add_marker" => Message::Action(Action::AddMarker),
-            "insert" | "overwrite" => Message::Browser(browser::Event::Place(id == "insert")),
-            "delete" => Message::Action(Action::Delete),
-            "ripple_delete" => Message::Action(Action::RippleDelete),
-            "copy" => Message::Action(Action::Copy),
-            "cut" => Message::Action(Action::Cut),
-            "paste" => Message::Action(Action::Paste),
-            "undo" => Message::Undo,
-            "redo" => Message::Redo,
-            "save" => Message::RequestSave,
-            "export" => Message::Action(Action::Export),
-            _ => return None,
-        }));
-    }
-    displaced.then_some(None)
-}
-
+pub(super) use super::shortcuts::custom_shortcut;
 pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
     const NONE: Modifiers = Modifiers::empty();
     const CMD: Modifiers = Modifiers::COMMAND;
@@ -745,20 +706,54 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        if self.hud.panel.is_some() && matches!(message, Message::Action(Action::Close)) {
+            self.hud.panel = None;
+            return Task::none();
+        }
+
+        if matches!(
+            message,
+            Message::WindowOpened(_)
+                | Message::WindowScaleFactor(_)
+                | Message::PreviewInitialized
+                | Message::WindowResized(_)
+                | Message::ToggleTelemetry
+        ) {
+            self.hud.store.set_budget(self.gpu_slot.frame_budget_us());
+        }
+
         let was_hidden = self.toast_hidden();
         if super::inspector::pre_update(self, &message) {
             return Task::none();
         }
+
+        let discrete = matches!(&message, Message::TransportEvent(e) if matches!(e.event, kerframe_audio::PlaybackEvent::Device { .. }))
+            || matches!(message, Message::PreviewInitialized);
         let task = self.handle_message(message);
+
+        if discrete {
+            self.hud.refresh()
+        }
+
+        if self.palette.open || self.settings_modal.is_some() || self.color_picker.is_open() {
+            self.hud.panel = None
+        }
+
         if was_hidden != self.toast_hidden() {
             self.handle_toast_visibility(was_hidden);
         }
+
         #[cfg(target_os = "macos")]
         macos::set_dirty(self.is_project_dirty());
+
         task
     }
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
+        if matches!(message, Message::TelemetryTick | Message::MemoryPurged(_)) {
+            return self.hud_event(&message);
+        }
+
         if matches!(message, Message::Action(Action::Close))
             && !self.toast_hidden()
             && self.inspector.cancel_active_input()
@@ -929,7 +924,16 @@ impl App {
         if !keep_rename {
             self.clear_rename_state();
         }
+
         match message {
+            Message::ToggleTelemetry
+            | Message::ToggleJobs
+            | Message::CloseHud
+            | Message::TelemetryTick
+            | Message::PurgeMemory
+            | Message::MemoryPurged(_)
+            | Message::ClearFinished
+            | Message::CancelJob(_) => self.hud_event(&message),
             Message::Palette(event) => self.palette_event(event, Self::handle_message),
             Message::Settings(settings_message) => self.handle_settings_message(settings_message),
             Message::Browser(event) => self.browser_event(event),
@@ -1407,7 +1411,16 @@ impl App {
             Message::TransportStatus => Task::none(),
             Message::PreviewInitialized => {
                 self.install_preview_result();
-                Task::none()
+                if !self.hud.probed && self.preview.is_some() {
+                    self.hud.probed = true;
+                    crate::app::settings_support::codec_probes_task(
+                        self.hud.jobs.clone(),
+                        false,
+                        self.codec_probe_identity(),
+                    )
+                } else {
+                    Task::none()
+                }
             }
             Message::PlaybackInitialized => {
                 self.install_playback_result();
@@ -1955,40 +1968,5 @@ impl App {
             | Message::InspectorReveal(_)
             | Message::ColorPicker(_)) => super::inspector::handle_inspector_message(self, message),
         }
-    }
-}
-
-#[test]
-fn recorded_shortcut_replaces_the_default_and_vegas_splits() {
-    let mut bindings = BTreeMap::new();
-    bindings.insert("save".to_owned(), "Ctrl+Alt+S".to_owned());
-    assert_eq!(
-        custom_shortcut("Ctrl+Alt+S", false, &bindings),
-        Some(Some(Message::RequestSave))
-    );
-    assert_eq!(custom_shortcut("Ctrl+S", false, &bindings), Some(None));
-    assert_eq!(
-        custom_shortcut("S", true, &bindings),
-        Some(Some(Message::SplitSelected))
-    );
-    assert_eq!(custom_shortcut("Space", true, &bindings), None);
-}
-
-#[test]
-fn palette_shortcut_follows_override_in_both_layouts() {
-    let mut bindings = BTreeMap::new();
-    let default = if cfg!(target_os = "macos") {
-        "Super+Shift+P"
-    } else {
-        "Ctrl+Shift+P"
-    };
-    let toggle = Some(Some(Message::Palette(
-        crate::app::command_palette::Event::Toggle,
-    )));
-    assert_eq!(custom_shortcut(default, false, &bindings), toggle);
-    bindings.insert("command_palette".into(), "Alt+P".into());
-    for vegas in [false, true] {
-        assert_eq!(custom_shortcut(default, vegas, &bindings), Some(None));
-        assert_eq!(custom_shortcut("Alt+P", vegas, &bindings), toggle);
     }
 }

@@ -521,7 +521,17 @@ pub fn spawn_thumbnail_batch<F>(
 where
     F: FnOnce(Result<ThumbnailBatchResult, MediaError>) + Send + 'static,
 {
-    let cancel = Arc::new(AtomicBool::new(false));
+    spawn_thumbnail_batch_cancellable(request, Default::default(), on_complete)
+}
+
+pub fn spawn_thumbnail_batch_cancellable<F>(
+    request: ThumbnailBatchRequest,
+    cancel: Arc<AtomicBool>,
+    on_complete: F,
+) -> Result<ThumbnailJobHandle, MediaError>
+where
+    F: FnOnce(Result<ThumbnailBatchResult, MediaError>) + Send + 'static,
+{
     let cancel_for_job = Arc::clone(&cancel);
     let job: ThumbnailJob = Box::new(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

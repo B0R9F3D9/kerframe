@@ -199,6 +199,7 @@ pub(super) fn same_output_device(
 }
 
 pub(super) fn open_output(
+    telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
     host: &cpal::Host,
     config: &AudioOutputConfig,
     position: TimeUs,
@@ -267,7 +268,8 @@ pub(super) fn open_output(
     let ring_frames = ((sample_rate as usize / 10)
         .max(config.buffer_frames.unwrap_or(0) as usize * 4))
     .clamp(RING_FRAMES, MAX_RING_FRAMES);
-    let (mut writer, reader) = device_audio_ring(ring_frames)?;
+    let (mut writer, mut reader) = device_audio_ring(ring_frames)?;
+    reader.telemetry = telemetry.clone();
     if !writer.try_set_anchor_tagged(position, ShuttleRate::PAUSED, session_id, command_id) {
         return Err(PlaybackError::Config(
             "cannot seed the initial output anchor",
@@ -296,6 +298,7 @@ pub(super) fn open_output(
     );
     Ok((
         Outlet {
+            telemetry,
             stream,
             writer,
             failed,
@@ -341,6 +344,7 @@ fn build<T: SizedSample + FromSample<f32> + Copy>(
                 &CLOCK,
                 T::from_sample,
             );
+            reader.report_fill(elapsed.as_micros() as u64);
         },
         move |_| flag.store(true, Ordering::Release),
         Some(Duration::from_secs(2)),

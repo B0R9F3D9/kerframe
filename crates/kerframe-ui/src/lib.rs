@@ -9,6 +9,8 @@ mod format;
 pub mod gpu_primitives;
 #[path = "support/gpu_runtime.rs"]
 pub mod gpu_runtime;
+#[path = "telemetry_ui/jobs.rs"]
+pub mod jobs;
 #[path = "support/macos.rs"]
 pub mod macos;
 #[path = "support/persist.rs"]

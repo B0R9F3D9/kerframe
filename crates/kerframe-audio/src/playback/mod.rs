@@ -115,6 +115,7 @@ pub enum PlaybackError {
 }
 
 struct PlaybackShared {
+    telemetry: OnceLock<Arc<kerframe_core::TelemetryStore>>,
     commands: CommandSender,
     session_id: u64,
     next_command_id: AtomicU64,
@@ -552,6 +553,10 @@ impl Drop for EventSink {
 }
 
 impl DevicePlayback {
+    pub fn attach_telemetry(&self, t: Arc<kerframe_core::TelemetryStore>) {
+        let _ = self.shared.telemetry.set(t);
+    }
+
     /// Starts paused. Constructing the source on the worker also supports media
     /// adapters whose decoder contexts must stay on their owning thread.
     pub fn spawn<S: PlaybackSource + 'static>(
@@ -584,6 +589,7 @@ impl DevicePlayback {
         let meters = Arc::new(MeterSeqlock::new());
         let project = Arc::new(ArcSwapOption::<ProjectSnapshot>::empty());
         let shared = Arc::new(PlaybackShared {
+            telemetry: Default::default(),
             commands,
             session_id,
             next_command_id: AtomicU64::new(1),
@@ -759,6 +765,7 @@ impl Drop for DevicePlayback {
 }
 
 struct Outlet {
+    telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
     // Drop the stream (and its consumer) before the producer.
     stream: cpal::Stream,
     writer: AudioDeviceWriter,
@@ -828,6 +835,9 @@ impl StreamDiagnostics {
         if let Some(output) = outlet.take() {
             // Stop the callback before draining its final counter.
             drop(output.stream);
+            if let Some(t) = output.telemetry {
+                t.report_output(0, Some(0));
+            }
             self.report(&output.writer, reason);
         }
     }
@@ -1576,10 +1586,35 @@ fn run(
                 sink.send(session_id, command_id, PlaybackEvent::WaitingForDevice);
             }
         }
+
         if outlet.is_none() && now >= retry_due && (output_config.reconnects() || open_requested) {
-            match open_output(&host, &output_config, retired, session_id, command_id) {
+            match open_output(
+                shared.telemetry.get().cloned(),
+                &host,
+                &output_config,
+                retired,
+                session_id,
+                command_id,
+            ) {
                 Ok((mut open, info)) => {
                     diagnostics.opened(&info);
+
+                    if let Some(t) = shared.telemetry.get() {
+                        t.audio_device(
+                            info.sample_rate,
+                            match info.buffer {
+                                cpal::BufferSize::Fixed(n) => {
+                                    1000. * n as f32 / info.sample_rate as f32
+                                }
+                                _ => 0.,
+                            },
+                        );
+                        t.update_meta(|m| {
+                            m.device_name = info.name.as_str().into();
+                            m.host = info.host.name().into()
+                        });
+                    }
+
                     if test_tone.is_some() {
                         let _ = open.writer.try_set_test_tone(true);
                     }

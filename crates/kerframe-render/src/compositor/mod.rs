@@ -128,6 +128,8 @@ const STAGE_TIMER_POOL_CAP: usize = 8;
 /// input conversion, layer compositing, output conversion and staging readback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameTimings {
+    pub preview_upload: Duration,
+    pub preview_output: Duration,
     /// Time spent acquiring decoded frames from the provider.
     pub decode: Duration,
     /// Time spent converting, compositing, converting output and reading back to RAM.
@@ -735,7 +737,7 @@ impl Compositor {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-output-encoder"),
             });
-            let (work_view, _work_generation, upload_copies, upload_bytes) = self.encode_scene(
+            let (work_view, _work_generation, upload_copies, upload_bytes, _) = self.encode_scene(
                 device,
                 queue,
                 &layers,
@@ -788,6 +790,8 @@ impl Compositor {
                 height,
                 format,
                 timings: FrameTimings {
+                    preview_upload: Duration::ZERO,
+                    preview_output: Duration::ZERO,
                     decode: decode_time,
                     composite: composite_time,
                     upload_copies,
@@ -875,7 +879,7 @@ impl Compositor {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-preview-encoder"),
             });
-            let (work_view, work_generation, upload_copies, upload_bytes) = self.encode_scene(
+            let (work_view, work_generation, upload_copies, upload_bytes,preview_upload) = self.encode_scene(
                 device,
                 queue,
                 layers,
@@ -899,6 +903,7 @@ impl Compositor {
                     target.height()
                 )));
             }
+            let output_start = Instant::now();
             self.output.encode_preview_output(
                 device,
                 &mut encoder,
@@ -910,6 +915,8 @@ impl Compositor {
             )?;
             let _submission = queue.submit(Some(encoder.finish()));
             Ok(FrameTimings {
+                preview_upload,
+                preview_output: output_start.elapsed(),
                 decode: decode_time,
                 composite: composite_started.elapsed(),
                 upload_copies,
@@ -1180,7 +1187,7 @@ impl Compositor {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerframe-surface-encoder"),
             });
-            let (work_view, _work_generation, _, _) = self.encode_scene(
+            let (work_view, _work_generation, _, _, _) = self.encode_scene(
                 device,
                 queue,
                 &layers,

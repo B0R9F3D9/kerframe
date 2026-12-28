@@ -21,11 +21,26 @@ pub type DeviceLostHandler = Arc<dyn Fn(&DeviceLostInfo) + Send + Sync>;
 /// been selected and the shared `wgpu::Device`/`Queue` created.
 #[derive(Default)]
 pub struct GpuContextSlot {
+    window: Mutex<std::sync::Weak<winit::window::Window>>,
     state: Mutex<Option<Result<Arc<GpuContext>, String>>>,
     notify: Notify,
 }
 
 impl GpuContextSlot {
+    pub(crate) fn frame_budget_us(&self) -> f32 {
+        let window = self
+            .window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        let mhz = window
+            .and_then(|w| w.current_monitor())
+            .and_then(|m| m.refresh_rate_millihertz())
+            .filter(|hz| *hz > 0)
+            .unwrap_or(60000);
+        1e9 / mhz as f32
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -259,6 +274,7 @@ pub fn install_gpu_hooks(
     );
     let error_slot = Arc::clone(&slot);
     let first = std::sync::atomic::AtomicBool::new(true);
+    let window_slot = Arc::clone(&slot);
     let post_present: iced_wgpu::PostPresentHook = Arc::new(move || {
         if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
             let since_start_ms = since_start_ms();
@@ -273,6 +289,14 @@ pub fn install_gpu_hooks(
         }
     });
     iced_wgpu::hooks::set_hooks(iced_wgpu::CompositorHooks {
+        window_bound: Some(Arc::new(move |handle| {
+            if let Some(window) = handle.downcast_ref::<Arc<winit::window::Window>>() {
+                *window_slot
+                    .window
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(window);
+            }
+        })),
         default_backends: Some(editor_backends()),
         fallback_backend: cfg!(target_os = "windows").then_some(wgpu::Backends::VULKAN),
         on_init_error: Some(Arc::new(move |message| {

@@ -88,6 +88,7 @@ struct FileMeta {
 /// Deterministic LRU frame cache.
 #[derive(Debug)]
 pub struct FrameCache {
+    telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
     config: FrameCacheConfig,
     files: rustc_hash::FxHashMap<AssetId, FileMeta>,
     slots: Vec<Option<Slot>>,
@@ -102,6 +103,22 @@ pub struct FrameCache {
 }
 
 impl FrameCache {
+    pub fn attach_telemetry(&mut self, t: Arc<kerframe_core::TelemetryStore>) {
+        self.telemetry = Some(t);
+        self.publish()
+    }
+
+    fn publish(&self) {
+        if let Some(t) = &self.telemetry {
+            t.publish_l2(kerframe_core::CacheUsage {
+                used_bytes: self.bytes as u64,
+                limit_bytes: self.config.max_bytes as u64,
+                hits: self.hits,
+                misses: self.misses,
+            })
+        }
+    }
+
     /// Creates an empty cache with the given limits.
     pub fn new(config: FrameCacheConfig) -> Self {
         Self {
@@ -113,6 +130,7 @@ impl FrameCache {
             head: None,
             tail: None,
             bytes: 0,
+            telemetry: None,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -154,13 +172,16 @@ impl FrameCache {
     pub fn get(&mut self, key: &FrameCacheKey) -> Option<VideoFrame> {
         let Some(index) = self.map.get(key).copied() else {
             self.misses = self.misses.saturating_add(1);
+            self.publish();
             return None;
         };
         self.move_to_front(index);
         self.hits = self.hits.saturating_add(1);
+        self.publish();
         let frame = self.slot(index).map(|slot| slot.frame.clone());
         if frame.is_none() {
             self.misses = self.misses.saturating_add(1);
+            self.publish();
         }
         frame
     }
@@ -277,6 +298,7 @@ impl FrameCache {
         self.map.insert(key, index);
         self.push_front(index);
         self.bytes = self.bytes.saturating_add(size);
+        self.publish();
     }
 
     /// Removes one cached frame if present (without affecting hit/miss counters).
@@ -310,6 +332,7 @@ impl FrameCache {
         self.head = None;
         self.tail = None;
         self.bytes = 0;
+        self.publish();
     }
 
     fn remove_entry(&mut self, index: usize, count_eviction: bool) -> bool {
@@ -328,6 +351,7 @@ impl FrameCache {
             }
         }
         self.bytes = self.bytes.saturating_sub(slot.size);
+        self.publish();
         if count_eviction {
             self.evictions = self.evictions.saturating_add(1);
         }
@@ -438,6 +462,24 @@ mod tests {
             ColorMetadata::default(),
             0,
         )
+    }
+
+    #[test]
+    fn telemetry_tracks_eviction_and_purge() {
+        let t = std::sync::Arc::new(kerframe_core::TelemetryStore::default());
+        let mut cache = FrameCache::new(FrameCacheConfig::new(1, 4));
+        cache.attach_telemetry(std::sync::Arc::clone(&t));
+        cache.insert(key("a", 0), frame(1));
+        assert!(cache.get(&key("a", 0)).is_some());
+        cache.insert(key("a", 1), frame(2));
+        assert!(cache.get(&key("a", 0)).is_none());
+        let l = t.snapshot().caches.l2;
+        assert_eq!(
+            (l.used_bytes, l.limit_bytes, l.hits, l.misses),
+            (4, 4, 1, 1)
+        );
+        cache.clear();
+        assert_eq!(t.snapshot().caches.l2.used_bytes, 0);
     }
 
     fn key(id: &str, time_us: i64) -> (AssetId, i64) {

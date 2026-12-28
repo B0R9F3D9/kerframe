@@ -23,5 +23,6 @@ pub use peaks::{
     quantize_peak_sample, save_peaks_cache, select_peaks_level_for_span,
     select_peaks_level_for_viewport, spawn_peaks_generation, spawn_peaks_generation_in,
     spawn_peaks_generation_in_cache_dir, spawn_peaks_level_generation,
+    spawn_peaks_level_generation_cancellable,
 };
 pub use stream_audio::{AudioStreamHub, AudioStreamSession, PreparedAudioWindow, ReadyAudioWindow};
