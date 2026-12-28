@@ -946,6 +946,11 @@ impl Transport {
     /// Disables the calibration tone while leaving transport playback paused.
     pub fn stop_test_tone(&self) {
         let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        // Test tones only play while the timeline is paused; a stale stop request during
+        // playback must not replace the command id the active device clock is tagged with.
+        if self.is_playing() {
+            return;
+        }
         self.record_command(&PlaybackCommand::StopTestTone);
         let id = self.alloc_command_id();
         self.expected_command_id.store(id, Ordering::Release);

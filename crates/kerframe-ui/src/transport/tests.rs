@@ -856,3 +856,31 @@ fn packed_shuttle_rate_roundtrips_fractional_values() {
         assert_eq!(super::unpack_rate(super::pack_rate(rate)), rate);
     }
 }
+
+#[test]
+fn stale_test_tone_stop_cannot_invalidate_active_playback_clock() {
+    use std::sync::atomic::Ordering;
+
+    let transport = Transport::new(None, None, 2_000_000);
+    transport.seek(250_000);
+    transport.play();
+    let active_command = transport.expected_command_id.load(Ordering::Acquire);
+    let _ = transport.take_test_command_log();
+
+    transport.stop_test_tone();
+
+    assert_eq!(
+        transport.expected_command_id.load(Ordering::Acquire),
+        active_command,
+        "active playback clock must keep its command id"
+    );
+    assert!(
+        transport.take_test_command_log().is_empty(),
+        "playing timeline must not receive StopTestTone"
+    );
+    assert!(transport.is_playing());
+
+    let before = transport.playhead_us();
+    crate::test_support::pause(Duration::from_millis(5));
+    assert!(transport.playhead_us() > before);
+}

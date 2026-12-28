@@ -579,7 +579,9 @@ impl App {
     }
 
     fn close_settings_modal(&mut self) {
-        if self.settings_modal.take().is_some() {
+        if let Some(state) = self.settings_modal.take()
+            && state.test_tone_active
+        {
             self.transport.stop_test_tone();
         }
     }

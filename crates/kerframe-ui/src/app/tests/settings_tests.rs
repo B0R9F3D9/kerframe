@@ -15,7 +15,8 @@ use kerframe_media::CacheUsageSnapshot;
 use kerframe_render::{GpuPreviewImage, PreviewBackend, PreviewFrame};
 
 use super::{
-    App, EditorOptions, Message, Settings, ThemeRegistry, ensure_test_fonts, test_renderer,
+    App, EditorOptions, Message, Settings, ThemeRegistry, ensure_test_fonts, project_with_clips,
+    test_preview_backend, test_renderer,
 };
 use crate::app::runtime::update::shortcut;
 use crate::settings_modal::layout::modal_dimensions;
@@ -730,6 +731,80 @@ fn settings_presets_and_gpu_revert_survive_reopening() -> Result<(), Box<dyn std
         app.settings_modal_state()
             .is_some_and(|a| a.restart_reasons().is_empty())
     );
+    Ok(())
+}
+
+#[test]
+fn closing_settings_during_playback_keeps_transport_and_preview_running()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = project_with_clips(
+        kerframe_core::Rational::new(30, 1),
+        &[("clip", 0, 5_000_000)],
+    );
+    let mut app = App::try_from_editor_options(
+        EditorOptions {
+            project,
+            project_dir: None,
+            project_path: None,
+            playback: None,
+            playback_error: Some("test audio disabled".to_owned()),
+        },
+        Settings::default(),
+        ThemeRegistry::builtin(),
+    )?;
+    let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(
+        |request: &kerframe_render::PreviewRequest| {
+            let (width, height) = request.render_dimensions();
+            Ok(kerframe_render::RgbaFrame {
+                width,
+                height,
+                data: vec![0; (width * height * 4) as usize],
+            })
+        },
+    )?);
+    *app.preview_slot
+        .lock()
+        .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
+    let _ = app.update(Message::PreviewInitialized);
+    let _ = app.update(Message::Seek(0));
+    let _ = app.update(Message::TogglePlayback);
+    assert!(app.transport().is_playing());
+    assert!(
+        test_support::wait_until(
+            || app.transport().active_preroll_token() == 0,
+            Duration::from_secs(1),
+        ),
+        "playback preroll must open before settings open"
+    );
+
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    assert!(app.settings_modal.is_some());
+    test_support::pause(Duration::from_millis(15));
+    let _ = app.transport().take_test_command_log();
+
+    let _ = app.update(Message::Settings(SettingsMessage::Close));
+    assert!(app.settings_modal.is_none());
+
+    let commands = app.transport().take_test_command_log();
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, PlaybackCommand::StopTestTone)),
+        "closing settings must not stop a tone that was never started: {commands:?}"
+    );
+    assert!(app.transport().is_playing());
+
+    let before = app.transport().playhead_us();
+    test_support::pause(Duration::from_millis(20));
+    assert!(
+        app.transport().playhead_us() > before,
+        "playhead must keep advancing after closing Settings"
+    );
+    assert!(app.preview_failure().is_none());
+    assert!(renderer.current_error().is_none());
+
+    let _ = app.update(Message::TogglePlayback);
+    assert!(!app.transport().is_playing());
     Ok(())
 }
 
