@@ -637,7 +637,7 @@ pub struct App {
 
     notice: Option<toast::Toast>,
     notice_id: u64,
-    toast_hovered: bool,
+    toast_hover_owner: Option<u64>,
 }
 
 fn resolve_theme_for(

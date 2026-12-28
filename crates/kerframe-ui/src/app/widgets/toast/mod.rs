@@ -27,7 +27,7 @@ impl App {
                 shader(ring::Ring {
                     id: t.id,
                     lifetime: t.lifetime,
-                    color: if self.toast_hovered {
+                    color: if self.toast_hover_owner.is_some() {
                         color.scale_alpha(0.65)
                     } else {
                         color
@@ -64,7 +64,15 @@ impl App {
         let padding = 10. * s;
         let stripe = 3. * s;
         let action_width = 58. * s;
+        let badge_width = t.repeats.as_ref().map_or(0., |label| {
+            (label.chars().count() as f32 * style::FONT_HUD * 0.65 + 8.) * s
+        });
         let reserved = padding * 2.
+            + if t.repeats.is_some() {
+                badge_width + gap
+            } else {
+                0.
+            }
             + stripe
             + gap * 2.
             + size
@@ -74,7 +82,6 @@ impl App {
                 0.
             };
         let mut lines = iced::widget::column![
-            Space::new().width((240. * s - reserved).max(0.)),
             text(t.message.as_str())
                 .size(style::FONT_CONTROL * s)
                 .color(ui.text_primary.to_iced())
@@ -89,14 +96,23 @@ impl App {
                     .wrapping(text::Wrapping::WordOrGlyph),
             );
         }
+        // The width constraint must not participate in spacing between text lines.
+        let message = container(iced::widget::column![
+            Space::new().width((240. * s - reserved).max(0.)),
+            lines
+        ])
+        .max_width((max - reserved).max(0.));
+        let mut body = row![Space::new().width(stripe), message]
+            .spacing(gap)
+            .align_y(Alignment::Center);
         if let Some(repeats) = &t.repeats {
-            lines = lines.push(
+            body = body.push(
                 container(
                     text(repeats.as_str())
                         .size(style::FONT_HUD * s)
                         .color(color),
                 )
-                .padding([0., 4. * s])
+                .center_x(badge_width)
                 .style(|_| container::Style {
                     background: Some(ui.bg_hover.to_iced().into()),
                     border: iced::border::rounded(self.tokens.metrics.radius_sm),
@@ -104,15 +120,11 @@ impl App {
                 }),
             );
         }
-        let message = container(lines).max_width((max - reserved).max(0.));
-        let mut body = row![Space::new().width(stripe), message]
-            .spacing(gap)
-            .align_y(Alignment::Center);
         if let Some(action) = &t.action {
             body = body.push(
                 button(
                     container(
-                        text(action.label())
+                        text(if t.copied { "Copied" } else { action.label() })
                             .size(style::FONT_CONTROL * s)
                             .color(ui.accent.to_iced()),
                     )

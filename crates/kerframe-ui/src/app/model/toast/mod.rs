@@ -93,6 +93,7 @@ pub(in crate::app) struct Toast {
     pub(in crate::app) action: Option<ToastAction>,
     pub(in crate::app) detail: Option<String>,
     pub(in crate::app) repeats: Option<String>,
+    pub(in crate::app) copied: bool,
     count: u32,
 }
 impl Toast {
@@ -130,7 +131,7 @@ impl App {
         let now = Instant::now();
         let mut lifetime =
             duration.map_or(ToastLifetime::Persistent, |d| ToastLifetime::timed(now, d));
-        lifetime.hover(self.toast_hovered, now);
+        lifetime.hover(self.toast_hover_owner.is_some(), now);
         let detail = match &action {
             Some(ToastAction::Reveal(p)) => Some(path::detail(p)),
             _ => None,
@@ -143,6 +144,7 @@ impl App {
             action,
             detail,
             count,
+            copied: false,
             repeats: (count > 1).then(|| format!("×{count}")),
         });
     }
@@ -183,7 +185,7 @@ impl App {
             Some(Duration::from_secs(6)),
         );
     }
-    pub(in crate::app) fn notify_missing_media(&mut self) {
+    pub(in crate::app) fn notify_missing_media(&mut self, relinked: Option<usize>) {
         let count = self
             .snapshot
             .project()
@@ -198,6 +200,16 @@ impl App {
                 Some(ToastAction::RelinkMedia),
                 None,
             );
+            if let Some(n) = relinked
+                && let Some(t) = self
+                    .notice
+                    .as_mut()
+                    .filter(|t| matches!(t.action, Some(ToastAction::RelinkMedia)))
+            {
+                t.detail = Some(format!("Relinked {n} asset(s)"));
+            }
+        } else if let Some(n) = relinked {
+            self.notify(format!("Relinked {n} asset(s)"), None);
         }
     }
     pub(in crate::app) fn record_action_error(&mut self, message: String) {
@@ -220,18 +232,22 @@ impl App {
     }
     pub(in crate::app) fn dismiss_toast(&mut self, id: u64) {
         if self.notice.take_if(|t| t.id == id).is_some() {
-            self.toast_hovered = false;
+            self.toast_hover_owner = None;
             self.action_error = None;
         }
     }
     pub(in crate::app) fn update_toast_hover(&mut self, id: u64, hover: bool) {
-        if let Some(t) = self.notice.as_mut().filter(|t| t.id == id) {
-            self.toast_hovered = hover;
+        let Some(t) = self.notice.as_mut() else {
+            return;
+        };
+        // A replacement inherits the mouse area, including an exit already queued by its predecessor.
+        if t.id == id || (!hover && self.toast_hover_owner == Some(id)) {
+            self.toast_hover_owner = hover.then_some(id);
             t.lifetime.hover(hover, Instant::now());
         }
     }
     pub(in crate::app) fn handle_toast_visibility(&mut self, was_hidden: bool) {
-        self.toast_hovered = false;
+        self.toast_hover_owner = None;
         if let Some(t) = &self.notice
             && matches!(t.lifetime, ToastLifetime::Timed { .. })
             && (!was_hidden || t.lifetime.remaining(Instant::now()) == Some(Duration::ZERO))

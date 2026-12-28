@@ -460,7 +460,7 @@ impl App {
                         self.show_welcome = false;
                         self.action_error = None;
                         self.notify("Project opened".into(), None);
-                        self.notify_missing_media();
+                        self.notify_missing_media(None);
                         self.unsaved_prompt = None;
                         self.pending_destructive = None;
                         self.project_settings = None;

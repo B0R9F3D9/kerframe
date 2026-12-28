@@ -591,13 +591,20 @@ impl App {
                 "Paste"
             }
         };
-        let deleted = commands.len();
+        let deleted = if action == Action::Delete {
+            commands
+                .iter()
+                .filter(|c| matches!(c, EditCommand::RemoveClip { .. }))
+                .count()
+        } else {
+            0
+        };
         if !commands.is_empty()
             && self
                 .apply_transaction(Transaction::new(label, EditSource::Human, commands))
                 .is_ok()
         {
-            if action == Action::Delete && deleted > 1 {
+            if deleted > 1 {
                 self.notify_bulk_delete(deleted);
             }
             if let Some(b) = replacement {

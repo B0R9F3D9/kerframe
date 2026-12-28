@@ -14,7 +14,7 @@ fn vs(
     @location(2) progress: f32,
 ) -> Vertex {
     let v = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3))[i];
-    return Vertex(vec4f(v, 0, 1), v * 11., ink, track, progress);
+    return Vertex(vec4f(v, 0, 1), v * 12., ink, track, progress);
 }
 
 @fragment

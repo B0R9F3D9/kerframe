@@ -236,7 +236,7 @@ impl App {
 
             notice: None,
             notice_id: 0,
-            toast_hovered: false,
+            toast_hover_owner: None,
         };
         app.configure_browser_busy_probe();
         app
@@ -451,7 +451,7 @@ impl App {
 
             notice: None,
             notice_id: 0,
-            toast_hovered: false,
+            toast_hover_owner: None,
         };
         app.configure_browser_busy_probe();
         let audio_config = kerframe_audio::AudioOutputConfig::from_hardware(&app.settings.hardware);
@@ -459,7 +459,7 @@ impl App {
             app.transport.reconfigure_audio(audio_config);
         }
         if app.project_path.is_some() {
-            app.notify_missing_media();
+            app.notify_missing_media(None);
         }
         Ok(app)
     }

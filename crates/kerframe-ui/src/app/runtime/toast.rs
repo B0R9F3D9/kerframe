@@ -2,7 +2,8 @@ use crate::app::{App, Message, model::toast::ToastAction, panels};
 use iced::Task;
 impl App {
     pub(super) fn run_toast_action(&mut self, id: u64) -> Task<Message> {
-        let Some(t) = self.notice.as_ref().filter(|t| t.id == id) else {
+        let can_undo = !self.edit_input_blocked();
+        let Some(t) = self.notice.as_mut().filter(|t| t.id == id) else {
             return Task::none();
         };
         match &t.action {
@@ -19,10 +20,13 @@ impl App {
                     Message::Revealed,
                 )
             }
-            Some(ToastAction::CopyError) => iced::clipboard::write(t.message.clone()),
+            Some(ToastAction::CopyError) => {
+                t.copied = true;
+                iced::clipboard::write(t.message.clone())
+            }
             Some(ToastAction::RelinkMedia) => self.begin_relink_dialog(),
             Some(ToastAction::Undo { revision })
-                if *revision == self.snapshot.revision() && !self.edit_input_blocked() =>
+                if *revision == self.snapshot.revision() && can_undo =>
             {
                 self.dismiss_toast(id);
                 let _ = self.undo();

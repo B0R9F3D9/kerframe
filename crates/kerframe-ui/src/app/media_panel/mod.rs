@@ -181,8 +181,7 @@ impl App {
                         ) {
                             self.dismiss_toast(self.notice_id);
                         }
-                        self.notify(format!("Relinked {count} asset(s)"), None);
-                        self.notify_missing_media();
+                        self.notify_missing_media(Some(count));
                     }
                     Err(error) => {
                         self.record_action_error(format!("Relink failed: {error}"));

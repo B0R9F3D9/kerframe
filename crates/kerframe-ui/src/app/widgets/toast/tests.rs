@@ -305,3 +305,56 @@ fn toast_actions_are_scoped_to_the_notice_and_revision() -> Result<(), Box<dyn s
     assert!(app.notice.as_ref().is_some_and(|t| t.action.is_none()));
     Ok(())
 }
+
+#[test]
+fn inherited_hover_ends_on_old_exit_and_copy_feedback_is_local()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+    app.show_welcome = false;
+    app.notify("First".into(), None);
+    let first = app.notice_id;
+    app.update_toast_hover(first, true);
+    app.notify("Second".into(), None);
+    app.update_toast_hover(first, false);
+    assert!(matches!(
+        app.notice.as_ref().map(|t| t.lifetime),
+        Some(ToastLifetime::Timed {
+            resumed_at: Some(_),
+            ..
+        })
+    ));
+    app.update_toast_hover(app.notice_id, true);
+    app.update_toast_hover(first, false);
+    assert_eq!(app.toast_hover_owner, Some(app.notice_id));
+    app.record_action_error("Codec unavailable".into());
+    let _ = app.update(Message::ToastAction(app.notice_id));
+    assert!(app.notice.as_ref().is_some_and(|t| t.copied));
+    app.record_action_error("Another error".into());
+    assert!(app.notice.as_ref().is_some_and(|t| !t.copied));
+    Ok(())
+}
+
+#[test]
+fn repeated_save_keeps_card_height() -> Result<(), Box<dyn std::error::Error>> {
+    ensure_test_fonts();
+    let renderer = test_renderer()?;
+    let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+    app.show_welcome = false;
+    let size = Size::new(1200., 800.);
+    app.viewport_size = size;
+    for _ in 0..2 {
+        app.project_saved(std::path::Path::new("demo.kerframe.json"), false);
+        let mut widget = app.toast(Space::new().width(Fill).height(Fill).into());
+        let mut tree = Tree::new(&widget);
+        let node = widget
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &Limits::new(size, size));
+        let card = Layout::new(&node)
+            .children()
+            .nth(1)
+            .and_then(|layer| layer.children().next())
+            .ok_or("card")?;
+        assert_eq!(card.bounds().height, CLOSE_SIZE + 16.);
+    }
+    Ok(())
+}

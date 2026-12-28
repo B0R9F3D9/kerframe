@@ -24,12 +24,17 @@ fn shorten(input: &str, sep: char, budget: usize) -> String {
                     .unwrap_or(input)
                     .replace('/', r"\")
             },
-            |tail| format!(r"\\{tail}"),
+            |tail| format!(r"\\{}", tail.replace('/', r"\")),
         );
         normalized.as_str()
     } else {
         input
     };
+    let trimmed = value.trim_end_matches(sep);
+    if trimmed.is_empty() || (sep == '\\' && trimmed.ends_with(':') && trimmed.len() == 2) {
+        return value.to_owned();
+    }
+    let value = trimmed;
     if value.chars().count() <= budget {
         return value.to_owned();
     }
@@ -41,9 +46,14 @@ fn shorten(input: &str, sep: char, budget: usize) -> String {
         } else {
             value.split(sep).next().unwrap_or_default().to_owned()
         };
-        let candidate = format!("{root}{sep}…{sep}{parent}{sep}{name}");
-        if candidate.chars().count() <= budget {
-            return candidate;
+        if value
+            .strip_prefix(&root)
+            .is_some_and(|tail| tail.split(sep).filter(|p| !p.is_empty()).nth(2).is_some())
+        {
+            let candidate = format!("{root}{sep}…{sep}{parent}{sep}{name}");
+            if candidate.chars().count() <= budget {
+                return candidate;
+            }
         }
         if name.chars().count() + 2 <= budget {
             return format!("…{sep}{name}");
@@ -74,6 +84,18 @@ mod tests {
     use super::*;
     #[test]
     fn roots_extensions_and_unicode() {
+        assert_eq!(shorten("foo/bar.mp4", '/', 10), "…/bar.mp4");
+        assert_eq!(
+            shorten("~/Movies/very_long_name.mp4", '/', 26),
+            "…/very_long_name.mp4"
+        );
+        assert_eq!(shorten("~/Movies/Project/", '/', 42), "~/Movies/Project");
+        assert_eq!(shorten("/", '/', 42), "/");
+        assert_eq!(shorten(r"C:\", '\\', 42), r"C:\");
+        assert_eq!(
+            shorten(r"\\?\UNC\host/share/folder/file.mp4", '\\', 42),
+            r"\\host\share\folder\file.mp4"
+        );
         assert_eq!(
             shorten("~/Movies/clients/archive/ClientA/final.mp4", '/', 28),
             "~/…/ClientA/final.mp4"
