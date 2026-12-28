@@ -7,7 +7,7 @@ use std::time::Duration;
 use iced::Subscription;
 use iced::Task;
 use iced::futures::Stream;
-use kerframe_core::{EncoderInfo, ExportCommand, ExportStage, ExportStatus};
+use kerframe_core::{ExportCommand, ExportStage, ExportStatus};
 
 use crate::app::{App, Message};
 use crate::export_modal::{ExportBridge, ExportModalAction, ExportModalMessage, ExportModalState};
@@ -168,6 +168,18 @@ impl App {
     }
 
     pub(crate) fn export_status_event(&mut self, status: ExportStatus) -> Task<Message> {
+        if status.stage == ExportStage::Failed
+            && let Some(active) = &self.last_export_status
+            && active.job_id != status.job_id
+            && matches!(
+                active.stage,
+                ExportStage::Preparing | ExportStage::Rendering | ExportStage::Finalizing
+            )
+        {
+            self.record_action_error(status.error.unwrap_or_else(|| "Export failed".to_owned()));
+            return Task::none();
+        }
+
         self.hud.jobs.sync_export_status(&status);
         self.last_export_status = Some(status.clone());
         if let Some(state) = self.export_modal.as_mut() {
@@ -190,29 +202,6 @@ impl App {
         Task::none()
     }
 
-    pub(crate) fn export_encoders_loaded(&mut self, encoders: Vec<EncoderInfo>) -> Task<Message> {
-        self.encoders = Arc::from(encoders);
-        self.publish_export_snapshot();
-        if let Some(state) = self.export_modal.as_mut() {
-            state.refresh_validation(self.snapshot.project(), &self.encoders);
-        }
-        Task::none()
-    }
-
-    pub(crate) fn export_encoders_task(&mut self) -> Task<Message> {
-        if self.export_bridge.is_none() || !self.encoders.is_empty() {
-            return Task::none();
-        }
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(kerframe_media::detect_encoders)
-                    .await
-                    .unwrap_or_default()
-            },
-            Message::ExportEncodersLoaded,
-        )
-    }
-
     #[cfg(test)]
     pub(crate) fn attach_export_bridge_for_test(&mut self, bridge: ExportBridge) {
         self.export_bridge = Some(bridge);
@@ -229,4 +218,35 @@ fn load_templates_task() -> Task<Message> {
         },
         |templates| Message::ExportModal(ExportModalMessage::TemplatesLoaded(templates)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use kerframe_core::{CanvasSettings, ExportStage, ExportStatus, Project};
+
+    #[test]
+    fn rejected_second_start_keeps_active_export() -> Result<(), Box<dyn std::error::Error>> {
+        let project = Project::new(CanvasSettings::default());
+        let mut app = crate::app::tests::test_app_with_project(project)?;
+        app.open_export_modal_state();
+
+        let active = ExportStatus {
+            job_id: "export-1".into(),
+            stage: ExportStage::Rendering,
+            ..ExportStatus::default()
+        };
+        let _ = app.export_status_event(active.clone());
+        let _ = app.export_status_event(ExportStatus {
+            job_id: "export-2".into(),
+            stage: ExportStage::Failed,
+            error: Some("An export job is already running".into()),
+            ..ExportStatus::default()
+        });
+
+        let state = app.export_modal.as_ref().ok_or("missing export modal")?;
+        assert!(state.is_running());
+        assert_eq!(state.active_status.as_ref(), Some(&active));
+        assert_eq!(app.last_export_status.as_ref(), Some(&active));
+        Ok(())
+    }
 }

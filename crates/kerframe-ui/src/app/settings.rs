@@ -386,7 +386,6 @@ impl App {
             }
             SettingsMessage::RerunCodecProbes => self.rerun_codec_probes(),
             SettingsMessage::CodecProbesFinished(result) => {
-                let mut updated_encoders = None;
                 if let Some(state) = self.settings_modal.as_mut() {
                     state.probes_running = false;
                     match &result {
@@ -400,10 +399,8 @@ impl App {
                         }
                     }
                 }
-                if let Ok(probes) = result {
-                    updated_encoders = Some(probes);
-                }
-                if let Some(encoders) = updated_encoders {
+
+                if let Ok(encoders) = result {
                     self.encoders = Arc::from(encoders);
                     self.publish_export_snapshot();
                     if let Some(modal) = self.export_modal.as_mut() {
@@ -566,7 +563,11 @@ impl App {
         state.diagnostics_banner = Some(banner);
         state.audio_loading = true;
         state.cache_loading = true;
-        state.probes_running = true;
+        let start_probe = probe || !self.hud.probed;
+        self.hud.probed = true;
+        state.codec_probes = self.encoders.to_vec();
+        state.probes_running = start_probe || self.encoders.is_empty();
+
         let cache_task = refresh_cache_usage_task(self.hud.jobs.clone(), &self.settings);
         let identity = self.codec_probe_identity();
         state.fit_to_window(&self.tokens, self.viewport_size);
@@ -587,7 +588,11 @@ impl App {
             refresh_audio_outputs_task(),
             cache_task,
             refresh_export_templates_task(),
-            codec_probes_task(self.hud.jobs.clone(), probe, identity),
+            if start_probe {
+                codec_probes_task(self.hud.jobs.clone(), probe, identity)
+            } else {
+                Task::none()
+            },
         ])
     }
 

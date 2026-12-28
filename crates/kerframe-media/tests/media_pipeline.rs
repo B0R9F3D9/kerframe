@@ -844,7 +844,7 @@ fn peaks_cache_recovers_from_corruption_and_runs_in_background() -> TestResult {
 #[test]
 fn encoder_autodetection_uses_linked_libraries_and_caches() -> TestResult {
     let first = detect_encoders();
-    assert_eq!(first.len(), 21);
+    assert_eq!(first.len(), kerframe_media::encoder_candidate_ids().count());
     let expected = [
         "h264_nvenc",
         "hevc_nvenc",
@@ -867,6 +867,9 @@ fn encoder_autodetection_uses_linked_libraries_and_caches() -> TestResult {
         "libsvtav1",
         "libx264",
         "libx265",
+        "libvpx-vp9",
+        "prores_ks",
+        "dnxhd",
     ];
     let ids: Vec<&str> = first.iter().map(|info| info.id.as_str()).collect();
     for candidate in expected {
@@ -891,7 +894,7 @@ fn encoder_autodetection_uses_linked_libraries_and_caches() -> TestResult {
     );
     for info in &first {
         assert!(
-            ["h264", "hevc", "av1"].contains(&info.codec.as_str()),
+            ["h264", "hevc", "av1", "prores", "dnxhr", "vp9"].contains(&info.codec.as_str()),
             "unexpected codec {} for {}",
             info.codec,
             info.id
@@ -1010,7 +1013,10 @@ fn encoder_probe_respects_passed_timeout() -> TestResult {
     permissions.set_mode(0o755);
     fs::set_permissions(&script, permissions)?;
     let results = probe_encoders_with_timeout(&script, Duration::from_millis(200));
-    assert_eq!(results.len(), 21);
+    assert_eq!(
+        results.len(),
+        kerframe_media::encoder_candidate_ids().count()
+    );
     for info in &results {
         assert!(
             !info.available,

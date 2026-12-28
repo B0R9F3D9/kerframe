@@ -784,7 +784,7 @@ fn render_frames(
     let mut rate_window = RateWindow::default();
     let mut last_frame_mark = started;
     let project_fps = plan.fps.as_f64();
-    let output_format = if video.export_alpha {
+    let output_format = if video.requires_rgba_input() {
         OutputFormat::Rgba8
     } else {
         match video.pixel_format {

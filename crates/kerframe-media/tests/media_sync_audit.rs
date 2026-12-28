@@ -846,7 +846,10 @@ fn audio_sine_precision_stereo_frequency_silence_and_invalid_step() -> TestResul
 fn encoder_autodetect_has_meaningful_reasons_and_can_encode_a_real_frame() -> TestResult {
     let cached = detect_encoders();
     let fresh = detect_software_encoders();
-    assert_eq!(cached.len(), 21);
+    assert_eq!(
+        cached.len(),
+        kerframe_media::encoder_candidate_ids().count()
+    );
     assert_eq!(fresh.len(), cached.len());
     let expected = [
         "h264_nvenc",
@@ -870,6 +873,9 @@ fn encoder_autodetect_has_meaningful_reasons_and_can_encode_a_real_frame() -> Te
         "libsvtav1",
         "libx264",
         "libx265",
+        "libvpx-vp9",
+        "prores_ks",
+        "dnxhd",
     ];
     for info in &cached {
         assert!(expected.contains(&info.id.as_str()));

@@ -76,7 +76,7 @@ fn header(t: &ThemeTokens) -> View<'_> {
                 .size(style::FONT_PRIMARY * s)
                 .color(t.ui.text_primary.to_iced()),
             space::horizontal(),
-            ghost_button(t, "×", Some(ExportModalMessage::Close), false, false),
+            ghost_button(t, "×", Some(ExportModalMessage::Close), false),
         ]
         .align_y(Alignment::Center),
     )
@@ -94,14 +94,6 @@ fn rule(t: &ThemeTokens) -> View<'_> {
         .into()
 }
 
-fn section_title<'a>(t: &'a ThemeTokens, title: &'a str) -> View<'a> {
-    let s = t.ui_scale;
-    text(title)
-        .size(style::FONT_PRIMARY * s)
-        .color(t.ui.text_primary.to_iced())
-        .into()
-}
-
 fn label<'a>(t: &'a ThemeTokens, value: impl Into<String>) -> View<'a> {
     let s = t.ui_scale;
     text(value.into())
@@ -110,7 +102,7 @@ fn label<'a>(t: &'a ThemeTokens, value: impl Into<String>) -> View<'a> {
         .into()
 }
 
-fn build_body<'a>(
+pub(super) fn build_body<'a>(
     state: &'a ExportModalState,
     t: &'a ThemeTokens,
     project: &'a Project,
@@ -122,14 +114,11 @@ fn build_body<'a>(
     let audio_enabled = state.config.include_audio;
     let audio_reason = (!audio_enabled).then_some("Audio stream is disabled");
 
-    let mut body: Column<'a, ExportModalMessage> = Column::new().spacing(14. * s).width(Fill);
+    let mut body: Column<'a, ExportModalMessage> = Column::new().spacing(8. * s).width(Fill);
 
-    // 1. Preset strip.
     body = body.push(preset_strip(state, t));
     body = body.push(custom_template_row(state, t));
 
-    // 2. Basic form.
-    body = body.push(section_title(t, "Output"));
     body = body.push(field_row(
         t,
         "Output Path",
@@ -145,21 +134,19 @@ fn build_body<'a>(
             .style(move |_: &iced::Theme, status| {
                 style::input_text(t, matches!(status, text_input::Status::Focused { .. }))
             }),
-            secondary_button(t, "Browse…", ExportModalMessage::BrowseOutputPath)
+            secondary_button(t, "Browse…", Some(ExportModalMessage::BrowseOutputPath))
         ]
         .spacing(6. * s)
         .align_y(Alignment::Center)
         .into(),
     ));
+
     body = body.push(
         container(
             column![
-                row![
-                    label(t, "Container"),
-                    container_choices(state, t, video_enabled, video_reason),
-                ]
-                .spacing(8. * s)
-                .align_y(Alignment::Center),
+                row![label(t, "Container"), container_choices(state, t)]
+                    .spacing(8. * s)
+                    .align_y(Alignment::Center),
                 row![
                     label(t, "Codec"),
                     codec_pick(state, t, video_enabled, video_reason),
@@ -177,49 +164,40 @@ fn build_body<'a>(
         .style(move |_| style::card_surface(t)),
     );
 
-    body = body.push(section_title(t, "Resolution & FPS"));
-    body = body.push(resolution_row(
-        state,
-        t,
-        project,
-        video_enabled,
-        video_reason,
-    ));
-
-    body = body.push(section_title(t, "Bit Depth"));
-    body = body.push(bit_depth_row(
-        state,
-        t,
-        encoders,
-        video_enabled,
-        video_reason,
-    ));
-
-    body = body.push(section_title(t, "Rate Control"));
-    body = body.push(rate_control_section(
-        state,
-        t,
-        encoders,
-        video_enabled,
-        video_reason,
-    ));
-
-    body = body.push(section_title(t, "Range"));
-    body = body.push(range_row(state, t, project, video_enabled, video_reason));
-
-    body = body.push(section_title(t, "Streams"));
-    body = body.push(streams_row(state, t, encoders, video_enabled, video_reason));
-
-    body = body.push(section_title(t, "Audio"));
-    body = body.push(audio_section(state, t, audio_enabled, audio_reason));
-
-    body = body.push(section_title(t, "Options"));
-    body = body.push(options_section(state, t, encoders));
+    body = body
+        .push(field_row(
+            t,
+            "Resolution",
+            resolution_row(state, t, project, video_enabled, video_reason),
+        ))
+        .push(field_row(
+            t,
+            "Bit Depth",
+            bit_depth_row(state, t, encoders, video_enabled, video_reason),
+        ))
+        .push(field_row(
+            t,
+            "Rate Control",
+            rate_control_section(state, t, encoders, video_enabled, video_reason),
+        ))
+        .push(field_row(t, "Range", range_row(state, t, project)))
+        .push(field_row(
+            t,
+            "Streams",
+            streams_row(state, t, encoders, video_enabled, video_reason),
+        ))
+        .push(field_row(
+            t,
+            "Audio",
+            audio_section(state, t, audio_enabled, audio_reason),
+        ))
+        .push(field_row(t, "Options", options_section(state, t)));
 
     body = body.push(
         row![
             label(t, "Estimated File Size"),
             text(state.estimated_file_size_label(project))
+                .font(crate::fonts::GEIST_MONO)
                 .size(style::FONT_CONTROL * s)
                 .color(t.ui.accent.to_iced()),
         ]
@@ -242,11 +220,11 @@ fn preset_strip<'a>(state: &'a ExportModalState, t: &'a ThemeTokens) -> View<'a>
     let mut strip: Row<'a, ExportModalMessage> = Row::new().spacing(4. * s);
     for (preset, name) in BUILTIN_PRESETS {
         let active = state.active_preset == Some(preset) && state.selected_template.is_none();
-        strip = strip.push(preset_button(
+        strip = strip.push(segment_button(
             t,
             name,
             active,
-            ExportModalMessage::SelectPreset(preset),
+            Some(ExportModalMessage::SelectPreset(preset)),
         ));
     }
     container(strip)
@@ -254,26 +232,6 @@ fn preset_strip<'a>(state: &'a ExportModalState, t: &'a ThemeTokens) -> View<'a>
         .style(move |_| style::card_surface(t))
         .padding(4. * s)
         .into()
-}
-
-fn preset_button<'a>(
-    t: &'a ThemeTokens,
-    name: &'a str,
-    active: bool,
-    msg: ExportModalMessage,
-) -> View<'a> {
-    let s = t.ui_scale;
-    button(style::button_label(
-        name,
-        style::FONT_CONTROL * s,
-        None,
-        false,
-    ))
-    .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-    .padding([0., 8. * s])
-    .on_press(msg)
-    .style(move |_, status| style::button_segment(t, active, status))
-    .into()
 }
 
 fn custom_template_row<'a>(state: &'a ExportModalState, t: &'a ThemeTokens) -> View<'a> {
@@ -313,9 +271,13 @@ fn custom_template_row<'a>(state: &'a ExportModalState, t: &'a ThemeTokens) -> V
         .push(secondary_button(
             t,
             "Save Template",
-            ExportModalMessage::SaveTemplate,
+            Some(ExportModalMessage::SaveTemplate),
         ));
-    let delete = secondary_button(t, "Delete Template", ExportModalMessage::DeleteTemplate);
+    let delete = secondary_button(
+        t,
+        "Delete Template",
+        can_delete.then_some(ExportModalMessage::DeleteTemplate),
+    );
     row_items = row_items.push(if can_delete {
         delete
     } else {
@@ -343,12 +305,7 @@ fn field_row<'a>(t: &'a ThemeTokens, title: &'a str, control: View<'a>) -> View<
     .into()
 }
 
-fn container_choices<'a>(
-    state: &'a ExportModalState,
-    t: &'a ThemeTokens,
-    enabled: bool,
-    reason: Option<&str>,
-) -> View<'a> {
+fn container_choices<'a>(state: &'a ExportModalState, t: &'a ThemeTokens) -> View<'a> {
     let s = t.ui_scale;
     let mut choices: Row<'a, ExportModalMessage> = Row::new().spacing(2. * s);
     for (container, label) in [
@@ -362,9 +319,9 @@ fn container_choices<'a>(
             t,
             label,
             active,
-            enabled.then_some(ExportModalMessage::ContainerChanged(container)),
+            Some(ExportModalMessage::ContainerChanged(container)),
         );
-        choices = choices.push(with_disabled_reason(t, control, enabled, reason));
+        choices = choices.push(control);
     }
     choices.into()
 }
@@ -375,7 +332,11 @@ fn codec_pick<'a>(
     enabled: bool,
     reason: Option<&str>,
 ) -> View<'a> {
-    let options = vec!["h264".to_owned(), "hevc".to_owned(), "av1".to_owned()];
+    let options = ["h264", "hevc", "av1", "prores", "dnxhr", "vp9"]
+        .into_iter()
+        .filter(|codec| state.config.container.supports_video_codec(codec))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     let selected = state.config.codec.clone();
     let control: View<'a> = if enabled {
         pick_list(options, Some(selected), ExportModalMessage::CodecChanged)
@@ -421,7 +382,12 @@ fn encoder_pick<'a>(
 ) -> View<'a> {
     let auto_label = "Auto (HW)";
     let options: Vec<String> = std::iter::once(auto_label.to_owned())
-        .chain(encoders.iter().map(encoder_label))
+        .chain(
+            encoders
+                .iter()
+                .filter(|info| info.codec.eq_ignore_ascii_case(&state.config.codec))
+                .map(encoder_label),
+        )
         .collect();
     let selected = match &state.config.encoder_id {
         EncoderSelection::AutoHw => auto_label.to_owned(),
@@ -552,10 +518,10 @@ fn resolution_row<'a>(
         numeric_input(
             t,
             &state.width_text,
-            fields_enabled.then_some(ExportModalMessage::WidthChanged(String::new())),
+            fields_enabled.then_some(ExportModalMessage::WidthChanged),
             64.,
         ),
-        enabled,
+        fields_enabled,
         fields_reason,
     ));
     content = content.push(label(t, "×"));
@@ -564,10 +530,10 @@ fn resolution_row<'a>(
         numeric_input(
             t,
             &state.height_text,
-            fields_enabled.then_some(ExportModalMessage::HeightChanged(String::new())),
+            fields_enabled.then_some(ExportModalMessage::HeightChanged),
             64.,
         ),
-        enabled,
+        fields_enabled,
         fields_reason,
     ));
     content = content.push(label(t, "FPS"));
@@ -576,10 +542,10 @@ fn resolution_row<'a>(
         numeric_input(
             t,
             &state.fps_text,
-            fields_enabled.then_some(ExportModalMessage::FpsChanged(String::new())),
-            64.,
+            fields_enabled.then_some(ExportModalMessage::FpsChanged),
+            100.,
         ),
-        enabled,
+        fields_enabled,
         fields_reason,
     ));
     content
@@ -671,7 +637,7 @@ fn rate_control_section<'a>(
                     numeric_input(
                         t,
                         &state.bitrate_text,
-                        enabled.then(|| ExportModalMessage::BitrateChanged(String::new())),
+                        enabled.then_some(ExportModalMessage::BitrateChanged),
                         110.,
                     ),
                     enabled,
@@ -686,7 +652,7 @@ fn rate_control_section<'a>(
                     numeric_input(
                         t,
                         &state.bitrate_text,
-                        enabled.then(|| ExportModalMessage::BitrateChanged(String::new())),
+                        enabled.then_some(ExportModalMessage::BitrateChanged),
                         100.,
                     ),
                     enabled,
@@ -698,7 +664,7 @@ fn rate_control_section<'a>(
                     numeric_input(
                         t,
                         &state.max_bitrate_text,
-                        enabled.then(|| ExportModalMessage::MaxBitrateChanged(String::new())),
+                        enabled.then_some(ExportModalMessage::MaxBitrateChanged),
                         100.,
                     ),
                     enabled,
@@ -711,7 +677,7 @@ fn rate_control_section<'a>(
                 numeric_input(
                     t,
                     &state.qp_text,
-                    enabled.then(|| ExportModalMessage::QpChanged(String::new())),
+                    enabled.then_some(ExportModalMessage::QpChanged),
                     80.,
                 ),
                 enabled,
@@ -724,7 +690,7 @@ fn rate_control_section<'a>(
                 numeric_input(
                     t,
                     &state.crf_text,
-                    enabled.then(|| ExportModalMessage::CrfChanged(String::new())),
+                    enabled.then_some(ExportModalMessage::CrfChanged),
                     80.,
                 ),
                 enabled,
@@ -740,28 +706,18 @@ fn range_row<'a>(
     state: &'a ExportModalState,
     t: &'a ThemeTokens,
     project: &'a Project,
-    enabled: bool,
-    reason: Option<&str>,
 ) -> View<'a> {
     let s = t.ui_scale;
     let whole = state.config.range.is_none();
     let work_area = project.timeline.work_area;
-    let work_reason = if enabled && work_area.is_none() {
-        Some("Set work area (I/O) first")
-    } else {
-        reason
-    };
+    let work_reason = work_area.is_none().then_some("Set work area (I/O) first");
+
     row![
-        with_disabled_reason(
+        segment_button(
             t,
-            segment_button(
-                t,
-                "Whole Timeline",
-                whole,
-                enabled.then_some(ExportModalMessage::RangeWhole),
-            ),
-            enabled,
-            reason,
+            "Whole Timeline",
+            whole,
+            Some(ExportModalMessage::RangeWhole)
         ),
         with_disabled_reason(
             t,
@@ -892,7 +848,7 @@ fn audio_section<'a>(
             numeric_input(
                 t,
                 &state.audio_bitrate_text,
-                enabled.then(|| ExportModalMessage::AudioBitrateChanged(String::new())),
+                enabled.then_some(ExportModalMessage::AudioBitrateChanged),
                 90.,
             ),
             enabled,
@@ -902,7 +858,7 @@ fn audio_section<'a>(
             t,
             toggle_control(
                 t,
-                "Loudness Normalization (LUFS)",
+                "Normalize (LUFS)",
                 normalize,
                 enabled.then_some(ExportModalMessage::NormalizeLufsToggled(!normalize)),
             ),
@@ -915,7 +871,7 @@ fn audio_section<'a>(
             numeric_input(
                 t,
                 &state.lufs_text,
-                enabled.then(|| ExportModalMessage::LufsChanged(String::new())),
+                enabled.then_some(ExportModalMessage::LufsChanged),
                 70.,
             ),
             enabled,
@@ -925,11 +881,7 @@ fn audio_section<'a>(
     content.into()
 }
 
-fn options_section<'a>(
-    state: &'a ExportModalState,
-    t: &'a ThemeTokens,
-    _encoders: &'a [EncoderInfo],
-) -> View<'a> {
+fn options_section<'a>(state: &'a ExportModalState, t: &'a ThemeTokens) -> View<'a> {
     let s = t.ui_scale;
     let chapters_allowed = state.config.container.supports_chapters();
     let chapter_control = toggle_control(
@@ -1003,7 +955,7 @@ fn advanced_section<'a>(
                 .size(style::FONT_CONTROL * s)
                 .padding([5. * s, 8. * s])
                 .width(Length::Fixed(110. * s))
-                .on_input(ExportModalMessage::ProfileChanged)
+                .on_input_maybe(video_enabled.then_some(ExportModalMessage::ProfileChanged))
                 .style(move |_: &iced::Theme, status| {
                     style::input_text(t, matches!(status, text_input::Status::Focused { .. }))
                 }),
@@ -1012,7 +964,7 @@ fn advanced_section<'a>(
                 .size(style::FONT_CONTROL * s)
                 .padding([5. * s, 8. * s])
                 .width(Length::Fixed(90. * s))
-                .on_input(ExportModalMessage::LevelChanged)
+                .on_input_maybe(video_enabled.then_some(ExportModalMessage::LevelChanged))
                 .style(move |_: &iced::Theme, status| {
                     style::input_text(t, matches!(status, text_input::Status::Focused { .. }))
                 }),
@@ -1027,13 +979,14 @@ fn advanced_section<'a>(
                 t,
                 "Fast",
                 state.config.encoder_speed == EncoderSpeed::Fast,
-                Some(ExportModalMessage::EncoderSpeedChanged(EncoderSpeed::Fast)),
+                video_enabled
+                    .then_some(ExportModalMessage::EncoderSpeedChanged(EncoderSpeed::Fast)),
             ),
             segment_button(
                 t,
                 "Quality",
                 state.config.encoder_speed == EncoderSpeed::Quality,
-                Some(ExportModalMessage::EncoderSpeedChanged(
+                video_enabled.then_some(ExportModalMessage::EncoderSpeedChanged(
                     EncoderSpeed::Quality
                 )),
             ),
@@ -1042,7 +995,7 @@ fn advanced_section<'a>(
                 t,
                 "Fast",
                 state.config.resample_quality == ResampleQuality::Fast,
-                Some(ExportModalMessage::ResampleQualityChanged(
+                video_enabled.then_some(ExportModalMessage::ResampleQualityChanged(
                     ResampleQuality::Fast,
                 )),
             ),
@@ -1050,7 +1003,7 @@ fn advanced_section<'a>(
                 t,
                 "High Quality",
                 state.config.resample_quality == ResampleQuality::HighQuality,
-                Some(ExportModalMessage::ResampleQualityChanged(
+                video_enabled.then_some(ExportModalMessage::ResampleQualityChanged(
                     ResampleQuality::HighQuality,
                 )),
             ),
@@ -1062,18 +1015,23 @@ fn advanced_section<'a>(
         t,
         "Progressive Download (faststart)",
         state.config.progressive_download,
-        Some(ExportModalMessage::ProgressiveDownloadToggled(
+        matches!(
+            state.config.container,
+            ExportContainer::Mp4 | ExportContainer::Mov
+        )
+        .then_some(ExportModalMessage::ProgressiveDownloadToggled(
             !state.config.progressive_download,
         )),
     ));
     let keyframe_enabled = matches!(state.config.keyframe_interval, KeyframeInterval::Frames(_));
+    let keyframe_editable = video_enabled && keyframe_enabled;
     col = col.push(
         row![
             toggle_control(
                 t,
                 "Keyframe Interval (Frames)",
                 keyframe_enabled,
-                Some(ExportModalMessage::KeyframeEnabledToggled(
+                video_enabled.then_some(ExportModalMessage::KeyframeEnabledToggled(
                     !keyframe_enabled
                 )),
             ),
@@ -1082,11 +1040,11 @@ fn advanced_section<'a>(
                 numeric_input(
                     t,
                     &state.keyframe_text,
-                    keyframe_enabled.then(|| ExportModalMessage::KeyframeChanged(String::new())),
+                    keyframe_editable.then_some(ExportModalMessage::KeyframeChanged),
                     80.,
                 ),
-                keyframe_enabled,
-                (!keyframe_enabled).then_some("Auto keyframe interval"),
+                keyframe_editable,
+                video_reason.or(Some("Auto keyframe interval")),
             ),
         ]
         .spacing(6. * s)
@@ -1106,7 +1064,7 @@ fn advanced_section<'a>(
                 numeric_input(
                     t,
                     &state.b_frames_text,
-                    (b_reason.is_none()).then(|| ExportModalMessage::BFramesChanged(String::new())),
+                    (b_reason.is_none()).then_some(ExportModalMessage::BFramesChanged),
                     70.,
                 ),
                 b_reason.is_none(),
@@ -1118,8 +1076,7 @@ fn advanced_section<'a>(
                 numeric_input(
                     t,
                     &state.lookahead_text,
-                    (l_reason.is_none())
-                        .then(|| ExportModalMessage::LookaheadChanged(String::new())),
+                    (l_reason.is_none()).then_some(ExportModalMessage::LookaheadChanged),
                     70.,
                 ),
                 l_reason.is_none(),
@@ -1131,7 +1088,7 @@ fn advanced_section<'a>(
                 numeric_input(
                     t,
                     &state.aq_text,
-                    (a_reason.is_none()).then(|| ExportModalMessage::AqChanged(String::new())),
+                    (a_reason.is_none()).then_some(ExportModalMessage::AqChanged),
                     70.,
                 ),
                 a_reason.is_none(),
@@ -1176,17 +1133,16 @@ fn advanced_section<'a>(
                 "×",
                 Some(ExportModalMessage::RemoveEncoderOption(index)),
                 false,
-                false,
             ));
         options = options.push(entry);
     }
     options = options.push(
         row![
-            secondary_button(t, "+ Add", ExportModalMessage::AddEncoderOption),
+            secondary_button(t, "+ Add", Some(ExportModalMessage::AddEncoderOption)),
             secondary_button(
                 t,
                 "Copy Export Config (JSON)",
-                ExportModalMessage::CopyConfigJson
+                Some(ExportModalMessage::CopyConfigJson)
             ),
         ]
         .spacing(6. * s),
@@ -1205,14 +1161,15 @@ fn build_footer<'a>(state: &'a ExportModalState, t: &'a ThemeTokens) -> View<'a>
         "Export",
         can_export.then_some(ExportModalMessage::StartExport),
     );
-    let close = secondary_button(t, "Close", ExportModalMessage::Close);
+    let close = secondary_button(t, "Close", Some(ExportModalMessage::Close));
     let mut actions: Row<'a, ExportModalMessage> =
         Row::new().spacing(6. * s).align_y(Alignment::Center);
     if running {
-        actions = actions.push(primary_button(
+        actions = actions.push(ghost_button(
             t,
             "Cancel",
             Some(ExportModalMessage::CancelExport),
+            true,
         ));
     }
     actions = actions.push(export).push(close);
@@ -1226,6 +1183,18 @@ fn build_footer<'a>(state: &'a ExportModalState, t: &'a ThemeTokens) -> View<'a>
     }
     footer = footer.push(row![space::horizontal(), actions].align_y(Alignment::Center));
     footer.into()
+}
+
+fn control_style(
+    t: &ThemeTokens,
+    status: button::Status,
+    mut style: button::Style,
+) -> button::Style {
+    if matches!(status, button::Status::Disabled) {
+        style.text_color = t.ui.text_muted.to_iced();
+        style.border.color = t.ui.border_subtle.to_iced();
+    }
+    style
 }
 
 fn segment_button<'a>(
@@ -1244,7 +1213,7 @@ fn segment_button<'a>(
     .height(Length::Fixed(style::COMPACT_HEIGHT * s))
     .padding([0., 8. * s])
     .on_press_maybe(msg)
-    .style(move |_, status| style::button_segment(t, active, status))
+    .style(move |_, status| control_style(t, status, style::button_segment(t, active, status)))
     .into()
 }
 
@@ -1255,18 +1224,30 @@ fn toggle_control<'a>(
     msg: Option<ExportModalMessage>,
 ) -> View<'a> {
     let s = t.ui_scale;
+    let disabled = msg.is_none();
+    let marker_color = if disabled {
+        t.ui.text_muted
+    } else {
+        t.ui.accent
+    };
+    let label_color = if disabled {
+        t.ui.text_muted
+    } else if value {
+        t.ui.text_primary
+    } else {
+        t.ui.text_secondary
+    };
+
     let marker = if value { "✓" } else { " " };
     button(
         row![
             text(marker)
                 .size(style::FONT_CONTROL * s)
                 .font(crate::fonts::GEIST_MONO)
-                .color(t.ui.accent.to_iced()),
-            text(name).size(style::FONT_CONTROL * s).color(if value {
-                t.ui.text_primary.to_iced()
-            } else {
-                t.ui.text_secondary.to_iced()
-            }),
+                .color(marker_color.to_iced()),
+            text(name)
+                .size(style::FONT_CONTROL * s)
+                .color(label_color.to_iced()),
         ]
         .spacing(5. * s)
         .align_y(Alignment::Center),
@@ -1274,54 +1255,33 @@ fn toggle_control<'a>(
     .height(Length::Fixed(style::COMPACT_HEIGHT * s))
     .padding([0., 6. * s])
     .on_press_maybe(msg)
-    .style(move |_, status| style::button_toggle(t, value, status))
+    .style(move |_, status| control_style(t, status, style::button_toggle(t, value, status)))
     .into()
 }
 
 fn numeric_input<'a>(
     t: &'a ThemeTokens,
     value: &'a str,
-    msg: Option<ExportModalMessage>,
+    on_input: Option<fn(String) -> ExportModalMessage>,
     width: f32,
 ) -> View<'a> {
     let s = t.ui_scale;
-    let enabled = msg.is_some();
-    let input = text_input("", value)
+    text_input("", value)
         .size(style::FONT_CONTROL * s)
         .font(crate::fonts::GEIST_MONO)
         .padding([5. * s, 7. * s])
         .width(Length::Fixed(width * s))
-        .style(move |_: &iced::Theme, status| {
-            style::input_numeric(
-                t,
-                enabled && matches!(status, text_input::Status::Focused { .. }),
-            )
-        });
-    match msg {
-        Some(template) => input
-            .on_input(move |text| replace_input_payload(&template, text))
-            .into(),
-        None => input.into(),
-    }
-}
-
-fn replace_input_payload(template: &ExportModalMessage, text: String) -> ExportModalMessage {
-    match template {
-        ExportModalMessage::BitrateChanged(_) => ExportModalMessage::BitrateChanged(text),
-        ExportModalMessage::MaxBitrateChanged(_) => ExportModalMessage::MaxBitrateChanged(text),
-        ExportModalMessage::CrfChanged(_) => ExportModalMessage::CrfChanged(text),
-        ExportModalMessage::QpChanged(_) => ExportModalMessage::QpChanged(text),
-        ExportModalMessage::WidthChanged(_) => ExportModalMessage::WidthChanged(text),
-        ExportModalMessage::HeightChanged(_) => ExportModalMessage::HeightChanged(text),
-        ExportModalMessage::FpsChanged(_) => ExportModalMessage::FpsChanged(text),
-        ExportModalMessage::AudioBitrateChanged(_) => ExportModalMessage::AudioBitrateChanged(text),
-        ExportModalMessage::LufsChanged(_) => ExportModalMessage::LufsChanged(text),
-        ExportModalMessage::KeyframeChanged(_) => ExportModalMessage::KeyframeChanged(text),
-        ExportModalMessage::BFramesChanged(_) => ExportModalMessage::BFramesChanged(text),
-        ExportModalMessage::LookaheadChanged(_) => ExportModalMessage::LookaheadChanged(text),
-        ExportModalMessage::AqChanged(_) => ExportModalMessage::AqChanged(text),
-        _ => ExportModalMessage::Noop,
-    }
+        .on_input_maybe(on_input)
+        .style(move |_, status| {
+            let mut input =
+                style::input_numeric(t, matches!(status, text_input::Status::Focused { .. }));
+            if on_input.is_none() {
+                input.value = t.ui.text_muted.to_iced();
+                input.border.color = t.ui.border_subtle.to_iced();
+            }
+            input
+        })
+        .into()
 }
 
 fn ghost_button<'a>(
@@ -1329,7 +1289,6 @@ fn ghost_button<'a>(
     name: &'a str,
     msg: Option<ExportModalMessage>,
     danger: bool,
-    _primary: bool,
 ) -> View<'a> {
     let s = t.ui_scale;
     button(style::button_label(
@@ -1351,7 +1310,11 @@ fn ghost_button<'a>(
     .into()
 }
 
-fn secondary_button<'a>(t: &'a ThemeTokens, name: &'a str, msg: ExportModalMessage) -> View<'a> {
+fn secondary_button<'a>(
+    t: &'a ThemeTokens,
+    name: &'a str,
+    msg: Option<ExportModalMessage>,
+) -> View<'a> {
     let s = t.ui_scale;
     button(style::button_label(
         name,
@@ -1361,8 +1324,8 @@ fn secondary_button<'a>(t: &'a ThemeTokens, name: &'a str, msg: ExportModalMessa
     ))
     .height(Length::Fixed(style::COMPACT_HEIGHT * s))
     .padding([0., 8. * s])
-    .on_press(msg)
-    .style(move |_, status| style::button_secondary(t, status))
+    .on_press_maybe(msg)
+    .style(move |_, status| control_style(t, status, style::button_secondary(t, status)))
     .into()
 }
 

@@ -284,7 +284,7 @@ impl ExportModalState {
         project: &Project,
         project_dir: Option<&Path>,
         defaults: &ExportDefaults,
-        _encoders: &[EncoderInfo],
+        encoders: &[EncoderInfo],
     ) -> Self {
         let preset = defaults.default_preset;
         let range = project.timeline.work_area;
@@ -345,7 +345,7 @@ impl ExportModalState {
             start_pending: false,
         };
         state.sync_text_from_config(project);
-        state.refresh_validation(project, _encoders);
+        state.refresh_validation(project, encoders);
         state
     }
 
@@ -424,7 +424,22 @@ impl ExportModalState {
         self.config.encoder_options = options;
     }
 
-    fn parse_form(&mut self, project: &Project) -> Result<(), String> {
+    fn parse_form(&mut self) -> Result<(), String> {
+        if self.config.include_audio {
+            self.config.audio_bitrate_kbps =
+                parse_optional_u32(&self.audio_bitrate_text, "Audio bitrate")?;
+            if self.config.target_lufs.is_some() {
+                self.config.target_lufs = Some(parse_f32(&self.lufs_text, "Target LUFS")?);
+            }
+        }
+
+        if !self.config.include_video {
+            self.config.output_width = None;
+            self.config.output_height = None;
+            self.config.output_fps = None;
+            return Ok(());
+        }
+
         self.sync_options_from_rows();
         if self.match_project {
             self.config.output_width = None;
@@ -470,15 +485,7 @@ impl ExportModalState {
                 crf: parse_f32(&self.crf_text, "CRF")?,
             },
         };
-        if self.config.include_audio {
-            self.config.audio_bitrate_kbps =
-                parse_optional_u32(&self.audio_bitrate_text, "Audio bitrate")?;
-        }
-        self.config.target_lufs = if self.config.target_lufs.is_some() {
-            Some(parse_f32(&self.lufs_text, "Target LUFS")?)
-        } else {
-            None
-        };
+
         self.config.keyframe_interval = match self.config.keyframe_interval {
             KeyframeInterval::Auto => KeyframeInterval::Auto,
             KeyframeInterval::Frames(_) => KeyframeInterval::Frames(parse_positive_u32(
@@ -490,18 +497,12 @@ impl ExportModalState {
         self.config.lookahead_frames =
             parse_optional_u16(&self.lookahead_text, "Lookahead frames")?;
         self.config.aq_strength = parse_optional_u8(&self.aq_text, "AQ strength")?;
-        if !self.config.include_video {
-            self.config.output_width = None;
-            self.config.output_height = None;
-            self.config.output_fps = None;
-        }
-        let _ = project;
         Ok(())
     }
 
     /// Re-parses numeric buffers and refreshes `validation_error`.
     pub fn refresh_validation(&mut self, project: &Project, encoders: &[EncoderInfo]) {
-        if let Err(error) = self.parse_form(project) {
+        if let Err(error) = self.parse_form() {
             self.validation_error = Some(error);
             return;
         }
@@ -592,12 +593,9 @@ impl ExportModalState {
             return false;
         };
         let codec = codec_canonical(&self.config.codec);
-        let container_codec = matches!(
-            (self.config.container, codec),
-            (ExportContainer::Mov | ExportContainer::Mkv, "prores")
-                | (ExportContainer::Mkv | ExportContainer::Webm, "vp9")
-        );
-        info.capabilities.supports_alpha && container_codec
+        info.available
+            && info.capabilities.supports_alpha
+            && self.config.container.supports_alpha_codec(codec)
     }
 
     /// Non-empty tooltip reason when a field is disabled for the active encoder.
@@ -659,14 +657,7 @@ impl ExportModalState {
 
     pub fn apply_status(&mut self, status: ExportStatus) {
         self.start_pending = false;
-        let terminal = matches!(
-            status.stage,
-            ExportStage::Completed | ExportStage::Failed | ExportStage::Cancelled
-        );
         self.active_status = Some(status);
-        if terminal {
-            self.start_pending = false;
-        }
     }
 
     /// Duration represented by the active range or the whole timeline.
@@ -769,7 +760,7 @@ impl ExportModalState {
         self.refresh_validation(project, encoders);
     }
 
-    fn set_container(&mut self, container: ExportContainer) {
+    fn set_container(&mut self, container: ExportContainer, encoders: &[EncoderInfo]) {
         let old = self.config.container;
         if old == container {
             return;
@@ -793,22 +784,31 @@ impl ExportModalState {
             || audio_codec.default_bitrate_kbps().to_string(),
             |v| v.to_string(),
         );
+
+        if !container.supports_video_codec(codec_canonical(&self.config.codec)) {
+            let codec = if container == ExportContainer::Webm {
+                "vp9"
+            } else {
+                "h264"
+            };
+            self.set_codec(codec, encoders);
+        }
+        self.update_capability_cleanup(encoders);
     }
 
-    fn set_codec(&mut self, codec: &str) {
+    fn set_codec(&mut self, codec: &str, encoders: &[EncoderInfo]) {
+        if self.config.codec != codec {
+            self.config.profile = None;
+            self.config.level = None;
+        }
         self.config.codec = codec.to_owned();
-        if let EncoderSelection::Specific(id) = &self.config.encoder_id {
-            let expected = codec_canonical(codec);
-            let mismatch = !id.to_ascii_lowercase().contains(expected)
-                && !matches!(
-                    (expected, id.as_str()),
-                    ("h264", "libx264" | "libopenh264")
-                        | ("hevc", "libx265")
-                        | ("av1", "libsvtav1")
-                );
-            if mismatch && !expected.is_empty() {
-                self.config.encoder_id = EncoderSelection::AutoHw;
-            }
+
+        if let EncoderSelection::Specific(id) = &self.config.encoder_id
+            && !encoders.iter().any(|info| {
+                info.id.eq_ignore_ascii_case(id) && info.codec.eq_ignore_ascii_case(codec)
+            })
+        {
+            self.config.encoder_id = EncoderSelection::AutoHw;
         }
     }
 
@@ -857,8 +857,45 @@ impl ExportModalState {
     }
 
     fn update_capability_cleanup(&mut self, encoders: &[EncoderInfo]) {
-        if self.config.export_alpha && !self.is_alpha_allowed(encoders) {
-            self.config.export_alpha = false;
+        let container = self.config.container;
+        self.config.chapters_from_markers &= container.supports_chapters();
+        self.config.progressive_download &=
+            matches!(container, ExportContainer::Mp4 | ExportContainer::Mov);
+        self.config.export_alpha &= self.is_alpha_allowed(encoders);
+
+        let Some(info) = self.effective_encoder(encoders) else {
+            return;
+        };
+        let caps = &info.capabilities;
+
+        if !caps.supported_pixel_formats.is_empty()
+            && !caps
+                .supported_pixel_formats
+                .contains(&self.config.pixel_format)
+        {
+            let ten_bit = self.config.pixel_format.is_10bit() && self.is_10bit_allowed(encoders);
+            self.set_bit_depth(ten_bit, encoders);
+        }
+
+        if let Some(&first) = caps.supported_rate_controls.first()
+            && !caps
+                .supported_rate_controls
+                .contains(&self.config.rate_control.kind())
+        {
+            self.set_rate_control_kind(first);
+        }
+
+        if !caps.supports_b_frames {
+            self.config.b_frames = None;
+            self.b_frames_text.clear();
+        }
+        if !caps.supports_lookahead {
+            self.config.lookahead_frames = None;
+            self.lookahead_text.clear();
+        }
+        if !caps.supports_aq {
+            self.config.aq_strength = None;
+            self.aq_text.clear();
         }
     }
 
@@ -920,7 +957,6 @@ impl ExportModalState {
         if let Some(action) = self.handle_template_message(message.clone()) {
             return action;
         }
-        let mut parsed_text = false;
         match message {
             ExportModalMessage::Noop => return ExportModalAction::None,
             ExportModalMessage::Close => return ExportModalAction::Close,
@@ -940,7 +976,7 @@ impl ExportModalState {
                     self.validation_error = Some("Template name is required".to_owned());
                     return ExportModalAction::None;
                 }
-                if let Err(error) = self.parse_form(project) {
+                if let Err(error) = self.parse_form() {
                     self.validation_error = Some(error);
                     return ExportModalAction::None;
                 }
@@ -976,18 +1012,17 @@ impl ExportModalState {
                 self.config.output_path = path.to_string_lossy().into_owned();
                 let inferred = ExportContainer::from_output_path(&self.config.output_path);
                 if !self.config.output_path.trim().is_empty() {
-                    self.set_container(inferred);
+                    self.set_container(inferred, encoders);
                 }
                 self.active_preset = None;
             }
             ExportModalMessage::OutputPathPicked(None) => return ExportModalAction::None,
             ExportModalMessage::ContainerChanged(container) => {
-                self.set_container(container);
-                self.update_capability_cleanup(encoders);
+                self.set_container(container, encoders);
                 self.active_preset = None;
             }
             ExportModalMessage::CodecChanged(codec) => {
-                self.set_codec(&codec);
+                self.set_codec(&codec, encoders);
                 self.update_capability_cleanup(encoders);
                 self.active_preset = None;
             }
@@ -998,15 +1033,12 @@ impl ExportModalState {
             }
             ExportModalMessage::WidthChanged(text) => {
                 self.width_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::HeightChanged(text) => {
                 self.height_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::FpsChanged(text) => {
                 self.fps_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::MatchProjectToggled(match_project) => {
                 self.match_project = match_project;
@@ -1015,7 +1047,6 @@ impl ExportModalState {
                     self.height_text = project.canvas.height.to_string();
                     self.fps_text = format_fps(project.canvas.fps);
                 }
-                parsed_text = true;
             }
             ExportModalMessage::BitDepthChanged(ten_bit) => {
                 self.set_bit_depth(ten_bit, encoders);
@@ -1024,23 +1055,18 @@ impl ExportModalState {
             ExportModalMessage::RateControlKindChanged(kind) => {
                 self.set_rate_control_kind(kind);
                 self.active_preset = None;
-                parsed_text = true;
             }
             ExportModalMessage::BitrateChanged(text) => {
                 self.bitrate_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::MaxBitrateChanged(text) => {
                 self.max_bitrate_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::CrfChanged(text) => {
                 self.crf_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::QpChanged(text) => {
                 self.qp_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::RangeWhole => {
                 self.config.range = None;
@@ -1079,11 +1105,9 @@ impl ExportModalState {
                     self.audio_bitrate_text = codec.default_bitrate_kbps().to_string();
                 }
                 self.active_preset = None;
-                parsed_text = true;
             }
             ExportModalMessage::AudioBitrateChanged(text) => {
                 self.audio_bitrate_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::NormalizeLufsToggled(enabled) => {
                 self.config.target_lufs = if enabled {
@@ -1098,7 +1122,6 @@ impl ExportModalState {
             }
             ExportModalMessage::LufsChanged(text) => {
                 self.lufs_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::ChaptersToggled(enabled) => {
                 self.config.chapters_from_markers = enabled;
@@ -1140,23 +1163,18 @@ impl ExportModalState {
                 } else {
                     KeyframeInterval::Auto
                 };
-                parsed_text = true;
             }
             ExportModalMessage::KeyframeChanged(text) => {
                 self.keyframe_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::BFramesChanged(text) => {
                 self.b_frames_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::LookaheadChanged(text) => {
                 self.lookahead_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::AqChanged(text) => {
                 self.aq_text = text;
-                parsed_text = true;
             }
             ExportModalMessage::EncoderOptionKeyChanged(index, key) => {
                 if let Some(row) = self.encoder_options_rows.get_mut(index) {
@@ -1171,10 +1189,8 @@ impl ExportModalState {
                 self.sync_options_from_rows();
             }
             ExportModalMessage::AddEncoderOption => {
-                let index = self.encoder_options_rows.len();
                 self.encoder_options_rows
                     .push((String::new(), String::new()));
-                let _ = index;
             }
             ExportModalMessage::RemoveEncoderOption(index) => {
                 if index < self.encoder_options_rows.len() {
@@ -1183,7 +1199,7 @@ impl ExportModalState {
                 self.sync_options_from_rows();
             }
             ExportModalMessage::CopyConfigJson => {
-                if let Err(error) = self.parse_form(project) {
+                if let Err(error) = self.parse_form() {
                     self.validation_error = Some(error);
                     return ExportModalAction::None;
                 }
@@ -1208,7 +1224,6 @@ impl ExportModalState {
             | ExportModalMessage::TemplateSaved(_)
             | ExportModalMessage::TemplateDeleted { .. } => {}
         }
-        let _ = parsed_text;
         self.refresh_validation(project, encoders);
         ExportModalAction::None
     }

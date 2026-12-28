@@ -76,6 +76,12 @@ fn sample_packet(id: &str, vaapi_device: Option<&Path>) -> Result<AVCodecParamet
             Some((ffi::AV_HWDEVICE_TYPE_QSV, ffi::AV_PIX_FMT_QSV, None)),
         );
     }
+    match id {
+        "prores_ks" => return encode_sample(&codec, id, ffi::AV_PIX_FMT_YUVA444P10LE, None),
+        "dnxhd" => return encode_sample(&codec, id, ffi::AV_PIX_FMT_YUV422P, None),
+        "libvpx-vp9" => return encode_sample(&codec, id, ffi::AV_PIX_FMT_YUVA420P, None),
+        _ => {}
+    }
     if id.starts_with("lib") {
         return encode_sample(&codec, id, ffi::AV_PIX_FMT_YUV420P, None);
     }
@@ -136,6 +142,8 @@ fn encode_sample(
         frame = surface;
     }
     let options = match id {
+        "prores_ks" => Some(AVDictionary::new(c"profile", c"4444", 0)),
+        "dnxhd" => Some(AVDictionary::new(c"profile", c"dnxhr_hq", 0)),
         "libx264" => Some(AVDictionary::new(c"preset", c"ultrafast", 0)),
         "libx265" => Some(AVDictionary::new(c"preset", c"ultrafast", 0).set(
             c"x265-params",

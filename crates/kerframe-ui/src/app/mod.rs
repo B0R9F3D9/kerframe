@@ -21,6 +21,7 @@ mod telemetry_ui;
 use model::toast;
 mod top_menu;
 mod widgets;
+pub use widgets::export_modal;
 
 #[cfg(feature = "bench")]
 #[doc(hidden)]
@@ -233,7 +234,6 @@ pub enum Message {
     Palette(command_palette::Event),
     ExportModal(ExportModalMessage),
     ExportStatus(ExportStatus),
-    ExportEncodersLoaded(Vec<EncoderInfo>),
     Browser(browser::Event),
     OpenAssetSource(AssetId),
     Action(Action),

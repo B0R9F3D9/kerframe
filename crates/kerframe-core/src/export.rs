@@ -79,7 +79,8 @@ impl ExportContainer {
         }
     }
 
-    fn supports_video_codec(self, codec: &str) -> bool {
+    #[must_use]
+    pub fn supports_video_codec(self, codec: &str) -> bool {
         match self {
             Self::Mp4 => matches!(codec, "h264" | "hevc" | "av1"),
             Self::Mov => matches!(codec, "h264" | "hevc" | "av1" | "prores" | "dnxhr"),
@@ -97,7 +98,8 @@ impl ExportContainer {
         )
     }
 
-    fn supports_alpha_codec(self, codec: &str) -> bool {
+    #[must_use]
+    pub fn supports_alpha_codec(self, codec: &str) -> bool {
         matches!(
             (self, codec),
             (Self::Mov | Self::Mkv, "prores") | (Self::Mkv | Self::Webm, "vp9")

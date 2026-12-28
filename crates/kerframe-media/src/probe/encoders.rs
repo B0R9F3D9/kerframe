@@ -34,22 +34,25 @@ struct Candidate {
 impl Candidate {
     fn capabilities(self) -> EncoderCapabilities {
         let id = self.id;
-        let (supports_b_frames, supports_lookahead, supports_aq) = if id == "libopenh264" {
-            (false, false, false)
-        } else if id.ends_with("_videotoolbox") || id.ends_with("_vaapi") || id.ends_with("_vulkan")
-        {
-            (true, false, false)
-        } else if id == "libsvtav1" {
-            (true, true, false)
-        } else {
-            (true, true, true)
-        };
+        let (supports_b_frames, supports_lookahead, supports_aq) =
+            if matches!(id, "libopenh264" | "prores_ks" | "dnxhd" | "libvpx-vp9") {
+                (false, false, false)
+            } else if id.ends_with("_videotoolbox")
+                || id.ends_with("_vaapi")
+                || id.ends_with("_vulkan")
+            {
+                (true, false, false)
+            } else if id == "libsvtav1" {
+                (true, true, false)
+            } else {
+                (true, true, true)
+            };
         EncoderCapabilities {
             supported_pixel_formats: self.pixel_formats.to_vec(),
             supported_rate_controls: self.rate_controls.to_vec(),
             max_width: self.max_width,
             max_height: self.max_height,
-            supports_alpha: false,
+            supports_alpha: matches!(id, "prores_ks" | "libvpx-vp9"),
             supported_profiles: Vec::new(),
             supported_levels: Vec::new(),
             supports_b_frames,
@@ -273,6 +276,37 @@ const CANDIDATES: &[Candidate] = &[
         kind: EncoderKind::Software,
         pixel_formats: SW_10BIT_PIXELS,
         rate_controls: ALL_RATES,
+        max_width: 8192,
+        max_height: 4320,
+    },
+    Candidate {
+        id: "prores_ks",
+        codec: "prores",
+        kind: EncoderKind::Software,
+        pixel_formats: &[ExportPixelFormat::Yuv420p],
+        rate_controls: &[RateControlKind::Vbr],
+        max_width: 8192,
+        max_height: 4320,
+    },
+    Candidate {
+        id: "dnxhd",
+        codec: "dnxhr",
+        kind: EncoderKind::Software,
+        pixel_formats: &[ExportPixelFormat::Yuv420p],
+        rate_controls: &[RateControlKind::Vbr],
+        max_width: 8192,
+        max_height: 4320,
+    },
+    Candidate {
+        id: "libvpx-vp9",
+        codec: "vp9",
+        kind: EncoderKind::Software,
+        pixel_formats: &[ExportPixelFormat::Yuv420p],
+        rate_controls: &[
+            RateControlKind::Crf,
+            RateControlKind::Vbr,
+            RateControlKind::Cbr,
+        ],
         max_width: 8192,
         max_height: 4320,
     },
@@ -723,7 +757,10 @@ mod tests {
 
     #[test]
     fn catalog_has_unique_ids_and_conservative_capabilities() {
-        assert_eq!(encoder_candidate_ids().collect::<BTreeSet<_>>().len(), 21);
+        assert_eq!(
+            encoder_candidate_ids().collect::<BTreeSet<_>>().len(),
+            CANDIDATES.len()
+        );
         assert!(
             CANDIDATES
                 .iter()

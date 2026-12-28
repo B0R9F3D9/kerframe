@@ -2,7 +2,7 @@
 //! inspector, export monitor, command palette and HUD (Phase 3).
 
 pub mod app;
-pub mod export_modal;
+pub use app::export_modal;
 #[path = "support/fonts.rs"]
 pub mod fonts;
 #[path = "support/format.rs"]

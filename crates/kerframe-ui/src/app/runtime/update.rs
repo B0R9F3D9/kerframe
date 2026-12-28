@@ -270,8 +270,12 @@ impl App {
             Action::ExportStill => return,
             Action::Whole => {
                 if let Some(state) = &mut self.export_modal {
-                    state.config.range = None;
-                    state.active_preset = None;
+                    crate::export_modal::update(
+                        state,
+                        crate::export_modal::ExportModalMessage::RangeWhole,
+                        self.snapshot.project(),
+                        &self.encoders,
+                    );
                 }
                 return;
             }
@@ -792,6 +796,7 @@ impl App {
                     | Message::TransportEvent(_)
                     | Message::TransportStatus
                     | Message::PreviewInitialized
+                    | Message::ExportStatus(_)
                     | Message::PlaybackInitialized
                     | Message::TimelineMediaReady
                     | Message::DismissToast(_)
@@ -938,7 +943,6 @@ impl App {
             | Message::CancelJob(_) => self.hud_event(&message),
             Message::ExportModal(message) => self.export_modal_message(message),
             Message::ExportStatus(status) => self.export_status_event(status),
-            Message::ExportEncodersLoaded(encoders) => self.export_encoders_loaded(encoders),
             Message::Palette(event) => self.palette_event(event, Self::handle_message),
             Message::Settings(settings_message) => self.handle_settings_message(settings_message),
             Message::Browser(event) => self.browser_event(event),

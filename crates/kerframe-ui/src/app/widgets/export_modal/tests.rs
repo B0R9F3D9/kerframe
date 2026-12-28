@@ -330,3 +330,120 @@ fn container_change_updates_extension_and_default_audio_codec() {
     );
     assert_eq!(state.config.output_path, "custom.foreign");
 }
+
+#[test]
+fn encoder_switch_clears_unsupported_fields_and_validates_output_size() {
+    use kerframe_core::EncoderSelection;
+
+    let project = work_project(None);
+    let mut hardware = hevc_hw();
+    hardware.id = "h264_nvenc".to_owned();
+    hardware.codec = "h264".to_owned();
+    let encoders = [hardware, openh264()];
+    let mut state = open(&project, None, &ExportDefaults::default(), &encoders);
+
+    for message in [
+        ExportModalMessage::BitDepthChanged(true),
+        ExportModalMessage::RateControlKindChanged(RateControlKind::Crf),
+        ExportModalMessage::BFramesChanged("2".into()),
+        ExportModalMessage::LookaheadChanged("8".into()),
+        ExportModalMessage::AqChanged("5".into()),
+        ExportModalMessage::EncoderChanged(EncoderSelection::Specific("libopenh264".into())),
+    ] {
+        update(&mut state, message, &project, &encoders);
+    }
+
+    assert_eq!(state.validation_error, None);
+    assert_eq!(state.config.pixel_format, ExportPixelFormat::Yuv420p);
+    assert_eq!(state.config.rate_control.kind(), RateControlKind::Cbr);
+    assert_eq!(state.config.b_frames, None);
+    assert_eq!(state.config.lookahead_frames, None);
+    assert_eq!(state.config.aq_strength, None);
+    assert!(state.b_frames_text.is_empty());
+    assert!(state.lookahead_text.is_empty());
+    assert!(state.aq_text.is_empty());
+
+    update(
+        &mut state,
+        ExportModalMessage::WidthChanged("5000".into()),
+        &project,
+        &encoders,
+    );
+    assert!(state.validation_error.is_some());
+    assert!(
+        kerframe_render::export::resolve_export_config(&project, &state.config, &encoders).is_err()
+    );
+}
+
+#[test]
+fn webm_switch_preserves_audio_range_and_selects_compatible_video() {
+    use kerframe_core::{EncoderSelection, ExportContainer};
+
+    let project = work_project(Some((0, 2_000_000)));
+    let mut vp9 = openh264();
+    vp9.codec = "vp9".into();
+    vp9.id = "libvpx-vp9".into();
+    vp9.capabilities.supports_alpha = true;
+    let encoders = [openh264(), vp9];
+    let mut state = open(&project, None, &ExportDefaults::default(), &encoders);
+
+    for message in [
+        ExportModalMessage::EncoderChanged(EncoderSelection::Specific("libopenh264".into())),
+        ExportModalMessage::ChaptersToggled(true),
+        ExportModalMessage::IncludeAudioToggled(true),
+        ExportModalMessage::IncludeVideoToggled(false),
+        ExportModalMessage::ContainerChanged(ExportContainer::Webm),
+        ExportModalMessage::RangeWhole,
+    ] {
+        update(&mut state, message, &project, &encoders);
+    }
+
+    assert_eq!(state.validation_error, None);
+    assert_eq!(state.config.range, None);
+    assert!(!state.config.chapters_from_markers);
+    assert!(!state.config.progressive_download);
+    assert_eq!(state.config.codec, "vp9");
+    assert_eq!(state.config.encoder_id, EncoderSelection::AutoHw);
+
+    update(
+        &mut state,
+        ExportModalMessage::IncludeVideoToggled(true),
+        &project,
+        &encoders,
+    );
+    update(
+        &mut state,
+        ExportModalMessage::ExportAlphaToggled(true),
+        &project,
+        &encoders,
+    );
+    assert!(state.config.export_alpha);
+    assert_eq!(state.validation_error, None);
+}
+
+#[test]
+fn base_form_fits_full_hd_with_audio_and_pipeline() -> Result<(), Box<dyn std::error::Error>> {
+    use iced::Size;
+    use iced::advanced::{layout::Limits, widget::Tree};
+
+    crate::app::tests::ensure_test_fonts();
+    let renderer = crate::app::tests::test_renderer()?;
+    let tokens = crate::theme::ThemeRegistry::builtin()
+        .resolve("shadcn-zinc", &crate::theme::ThemeOverrides::default())?;
+    let project = work_project(Some((0, 2_000_000)));
+    let encoders = encoders();
+    let mut state = open(&project, None, &ExportDefaults::default(), &encoders);
+    state.config.include_audio = true;
+    state.config.target_lufs = Some(-14.0);
+
+    let mut body = view::build_body(&state, &tokens, &project, &encoders);
+    let mut tree = Tree::new(&body);
+    let bounds = Limits::new(Size::ZERO, Size::new(820.0 - 32.0, f32::INFINITY));
+    let node = body.as_widget_mut().layout(&mut tree, &renderer, &bounds);
+    assert!(
+        node.size().height <= 1080.0 - 160.0 - 24.0,
+        "{:?}",
+        node.size()
+    );
+    Ok(())
+}

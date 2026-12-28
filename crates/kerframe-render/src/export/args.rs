@@ -163,6 +163,9 @@ pub enum CodecFamily {
     Hevc,
     /// AV1.
     Av1,
+    ProRes,
+    DnxHr,
+    Vp9,
 }
 
 impl CodecFamily {
@@ -171,18 +174,24 @@ impl CodecFamily {
         match self {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
+            Self::ProRes => "prores",
+            Self::DnxHr => "dnxhr",
+            Self::Vp9 => "vp9",
             Self::Av1 => "av1",
         }
     }
 
-    /// Parses `ExportConfig::codec` (`h264`, `hevc`, `av1`, plus common aliases).
+    /// Parses the export codec family and common aliases.
     pub fn parse(codec: &str) -> Result<Self, RenderError> {
         match codec.trim().to_ascii_lowercase().as_str() {
             "h264" | "avc" | "h.264" => Ok(Self::H264),
             "hevc" | "h265" | "h.265" => Ok(Self::Hevc),
+            "prores" => Ok(Self::ProRes),
+            "dnxhr" => Ok(Self::DnxHr),
+            "vp9" => Ok(Self::Vp9),
             "av1" => Ok(Self::Av1),
             other => Err(RenderError::ExportConfig(format!(
-                "unsupported codec '{other}'; expected h264, hevc or av1"
+                "unsupported codec '{other}'"
             ))),
         }
     }
@@ -209,6 +218,9 @@ impl CodecFamily {
                 "hevc_videotoolbox",
                 "libx265",
             ],
+            Self::ProRes => &["prores_ks"],
+            Self::DnxHr => &["dnxhd"],
+            Self::Vp9 => &["libvpx-vp9"],
             Self::Av1 => &[
                 "av1_nvenc",
                 "av1_amf",
@@ -499,6 +511,15 @@ fn encoder_matches_codec(encoder: &str, codec: CodecFamily) -> bool {
     }
     if lower == "libx265" {
         return codec == CodecFamily::Hevc;
+    }
+    if lower == "prores_ks" {
+        return codec == CodecFamily::ProRes;
+    }
+    if lower == "dnxhd" {
+        return codec == CodecFamily::DnxHr;
+    }
+    if lower == "libvpx-vp9" {
+        return codec == CodecFamily::Vp9;
     }
     if lower == "libsvtav1" {
         return codec == CodecFamily::Av1;
@@ -1115,35 +1136,21 @@ fn profile_allowed(family: EncoderFamily, codec: CodecFamily) -> &'static [&'sta
         EncoderFamily::Libx265 => &["main", "main10", "mainstillpicture"],
         EncoderFamily::Libsvtav1 => &["main"],
         EncoderFamily::Libopenh264 => &[],
-        EncoderFamily::VideoToolbox => match codec {
+        EncoderFamily::Generic(CodecFamily::ProRes) => {
+            &["proxy", "lt", "standard", "hq", "4444", "4444xq"]
+        }
+        EncoderFamily::Generic(CodecFamily::DnxHr) => &["dnxhr_lb", "dnxhr_sq", "dnxhr_hq"],
+        _ => match codec {
+            CodecFamily::H264 if family == EncoderFamily::Amf => {
+                &["baseline", "main", "high", "constrained_baseline"]
+            }
+            CodecFamily::H264 if family == EncoderFamily::Vaapi => {
+                &["constrained_baseline", "main", "high"]
+            }
             CodecFamily::H264 => &["baseline", "main", "high"],
             CodecFamily::Hevc => &["main", "main10"],
             CodecFamily::Av1 => &["main"],
-        },
-        EncoderFamily::Nvenc => match codec {
-            CodecFamily::H264 => &["baseline", "main", "high"],
-            CodecFamily::Hevc => &["main", "main10"],
-            CodecFamily::Av1 => &["main"],
-        },
-        EncoderFamily::Amf => match codec {
-            CodecFamily::H264 => &["baseline", "main", "high", "constrained_baseline"],
-            CodecFamily::Hevc => &["main", "main10"],
-            CodecFamily::Av1 => &["main"],
-        },
-        EncoderFamily::Qsv => match codec {
-            CodecFamily::H264 => &["baseline", "main", "high"],
-            CodecFamily::Hevc => &["main", "main10"],
-            CodecFamily::Av1 => &["main"],
-        },
-        EncoderFamily::Vaapi => match codec {
-            CodecFamily::H264 => &["constrained_baseline", "main", "high"],
-            CodecFamily::Hevc => &["main", "main10"],
-            CodecFamily::Av1 => &["main"],
-        },
-        EncoderFamily::Generic(c) => match c {
-            CodecFamily::H264 => &["baseline", "main", "high"],
-            CodecFamily::Hevc => &["main", "main10"],
-            CodecFamily::Av1 => &["main"],
+            _ => &[],
         },
     }
 }

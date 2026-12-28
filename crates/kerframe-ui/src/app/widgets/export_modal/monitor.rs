@@ -60,6 +60,7 @@ pub(super) fn section<'a>(
             .size(style::FONT_PRIMARY * s)
             .color(t.ui.text_primary.to_iced()),
         text(chain)
+            .font(crate::fonts::GEIST_MONO)
             .size(style::FONT_HUD * s)
             .color(t.ui.text_secondary.to_iced()),
     ]
@@ -86,15 +87,19 @@ fn status_view<'a>(
         .girth(4. * s)
         .style(move |_| progress_bar::Style {
             background: t.ui.border_subtle.to_iced().into(),
-            bar: if status.stage == ExportStage::Failed {
-                t.ui.danger.to_iced().into()
-            } else {
-                t.ui.accent.to_iced().into()
-            },
+            bar: match status.stage {
+                ExportStage::Completed => t.ui.success,
+                ExportStage::Failed => t.ui.danger,
+                ExportStage::Cancelled => t.ui.warning,
+                _ => t.ui.accent,
+            }
+            .to_iced()
+            .into(),
             border: Default::default(),
         });
     let mut info = row![
         text(format!("{}%", (progress * 100.0).round() as u32))
+            .font(crate::fonts::GEIST_MONO)
             .size(style::FONT_HUD * s)
             .color(t.ui.text_primary.to_iced()),
         text(stage_label(status.stage))
@@ -107,6 +112,7 @@ fn status_view<'a>(
     if let Some(pass) = status.audio_pass {
         info = info.push(
             text(format!("Audio Pass {pass}/2"))
+                .font(crate::fonts::GEIST_MONO)
                 .size(style::FONT_HUD * s)
                 .color(t.ui.text_secondary.to_iced()),
         );
@@ -114,6 +120,7 @@ fn status_view<'a>(
     if status.current_fps > 0.0 {
         info = info.push(
             text(format!("{:.1} FPS", status.current_fps))
+                .font(crate::fonts::GEIST_MONO)
                 .size(style::FONT_HUD * s)
                 .color(t.ui.text_secondary.to_iced()),
         );
@@ -121,6 +128,7 @@ fn status_view<'a>(
     if status.speed > 0.0 {
         info = info.push(
             text(format!("{:.2}x", status.speed))
+                .font(crate::fonts::GEIST_MONO)
                 .size(style::FONT_HUD * s)
                 .color(t.ui.text_secondary.to_iced()),
         );
@@ -128,6 +136,7 @@ fn status_view<'a>(
     if let Some(eta_us) = status.eta_us {
         info = info.push(
             text(format!("ETA {:.1}s", eta_us as f64 / 1_000_000.0))
+                .font(crate::fonts::GEIST_MONO)
                 .size(style::FONT_HUD * s)
                 .color(t.ui.text_secondary.to_iced()),
         );
@@ -135,36 +144,26 @@ fn status_view<'a>(
     if let Some(bottleneck) = status.bottleneck {
         info = info.push(
             text(format!("Bottleneck: {}", bottleneck_label(bottleneck)))
+                .font(crate::fonts::GEIST_MONO)
                 .size(style::FONT_HUD * s)
                 .color(t.ui.text_secondary.to_iced()),
         );
     }
 
     let mut content = column![bar, info].spacing(6. * s);
-    match &status.smart_cut {
-        Some(stats) => {
-            content = content.push(
-                text(format!(
-                    "Smart Cut: v1.1 ({})",
-                    stats
-                        .fallback_reason
-                        .as_deref()
-                        .unwrap_or("fallback to GPU encode")
-                ))
+    if let Some(stats) = &status.smart_cut {
+        let reason = stats
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("fallback to GPU encode");
+        content = content.push(
+            text(format!("Smart Cut: v1.1 ({reason})"))
+                .font(crate::fonts::GEIST_MONO)
                 .size(style::FONT_HUD * s)
                 .color(t.ui.text_secondary.to_iced()),
-            );
-        }
-        None => {
-            if !status.progress.is_finite() {
-                content = content.push(
-                    text("Smart Cut: off")
-                        .size(style::FONT_HUD * s)
-                        .color(t.ui.text_secondary.to_iced()),
-                );
-            }
-        }
+        );
     }
+
     if let Some(error) = &status.error {
         content = content.push(
             text(error)

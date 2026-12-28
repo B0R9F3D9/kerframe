@@ -1627,3 +1627,56 @@ fn audio_only_entry_does_not_require_gpu() {
     assert_eq!(probe.kind, AssetKind::Audio);
     assert_eq!(probe.metadata.audio_streams.len(), 1);
 }
+
+#[test]
+fn export_prores_dnxhr_and_vp9_with_native_formats() -> Result<(), Box<dyn std::error::Error>> {
+    use kerframe_core::ExportContainer;
+    use kerframe_render::export::resolve_export_config;
+
+    let (gpu, compositor) = setup();
+    let dir = TempDir::new("native_formats");
+    let project = export_project(320, 180, 100_000);
+
+    for (id, container, alpha) in [
+        ("prores_ks", ExportContainer::Mov, true),
+        ("prores_ks", ExportContainer::Mov, false),
+        ("dnxhd", ExportContainer::Mov, false),
+        ("libvpx-vp9", ExportContainer::Webm, true),
+    ] {
+        let info =
+            kerframe_media::detect_encoder_candidate(id).ok_or("missing encoder candidate")?;
+        if !info.available {
+            eprintln!("Skipping {id}: {:?}", info.reason);
+            continue;
+        }
+
+        let path = dir.join(&format!("{id}-{alpha}.{}", container.extension()));
+        let config = ExportConfig {
+            output_path: path.to_string_lossy().into_owned(),
+            container,
+            codec: info.codec.clone(),
+            export_alpha: alpha,
+            include_audio: false,
+            progressive_download: false,
+            rate_control: RateControl::Vbr {
+                target_kbps: 800,
+                max_kbps: None,
+            },
+            ..ExportConfig::default()
+        };
+        let resolved = resolve_export_config(&project, &config, &[info])?;
+        let report = export_video(
+            &gpu,
+            &compositor,
+            &project,
+            &resolved,
+            &mut export_provider(320, 180),
+            None,
+            &mut |_| {},
+        )?;
+
+        assert_eq!(report.frames_rendered, 3);
+        assert_eq!(kerframe_media::probe_file(&path)?.kind, AssetKind::Video);
+    }
+    Ok(())
+}

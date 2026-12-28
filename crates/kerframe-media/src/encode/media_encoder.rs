@@ -53,6 +53,12 @@ pub struct ChapterSpec {
 }
 
 impl VideoEncodeSpec {
+    /// These encoders need 4:2:2 or alpha planes unavailable in the GPU 4:2:0 outputs.
+    #[must_use]
+    pub fn requires_rgba_input(&self) -> bool {
+        self.export_alpha || matches!(self.encoder.as_str(), "prores_ks" | "dnxhd")
+    }
+
     fn option(&self, key: &str) -> Option<&str> {
         self.user_options
             .get(key)
@@ -96,10 +102,10 @@ pub struct MediaEncoder {
 pub struct EncodeInputFrame {
     frame: AVFrame,
     plane_dims: Vec<(usize, usize)>,
-    alpha: Option<AlphaInput>,
+    rgba: Option<RgbaInput>,
 }
 
-struct AlphaInput {
+struct RgbaInput {
     width: i32,
     height: i32,
     source: Option<AVFrame>,
@@ -132,9 +138,10 @@ impl EncodeInputFrame {
         frame
             .alloc_buffer()
             .map_err(|error| encoding_error("allocate video input slot", error))?;
-        let alpha = if video.export_alpha {
+
+        let rgba = if video.requires_rgba_input() {
             if format == ffi::AV_PIX_FMT_RGBA {
-                Some(AlphaInput {
+                Some(RgbaInput {
                     width,
                     height,
                     source: None,
@@ -147,8 +154,8 @@ impl EncodeInputFrame {
                 source.set_height(height);
                 source
                     .alloc_buffer()
-                    .map_err(|error| encoding_error("allocate alpha source frame", error))?;
-                let scaler = SwsContext::get_context(
+                    .map_err(|error| encoding_error("allocate RGBA source frame", error))?;
+                let mut scaler = SwsContext::get_context(
                     width,
                     height,
                     ffi::AV_PIX_FMT_RGBA,
@@ -162,10 +169,12 @@ impl EncodeInputFrame {
                 )
                 .ok_or_else(|| {
                     MediaError::Unsupported(
-                        "no scale converter for alpha video pixel format".to_owned(),
+                        "no scale converter for RGBA video pixel format".to_owned(),
                     )
                 })?;
-                Some(AlphaInput {
+                configure_rgba_conversion(&mut scaler)?;
+
+                Some(RgbaInput {
                     width,
                     height,
                     source: Some(source),
@@ -175,7 +184,8 @@ impl EncodeInputFrame {
         } else {
             None
         };
-        let plane_dims = if video.export_alpha {
+
+        let plane_dims = if rgba.is_some() {
             Vec::new()
         } else {
             video_planes(video.pixel_format, width as usize, height as usize)
@@ -183,7 +193,7 @@ impl EncodeInputFrame {
         Ok(Self {
             frame,
             plane_dims,
-            alpha,
+            rgba,
         })
     }
 
@@ -192,33 +202,33 @@ impl EncodeInputFrame {
         self.frame
             .make_writable()
             .map_err(|error| encoding_error("get writable video frame", error))?;
-        if let Some(alpha) = &mut self.alpha {
-            let expected = alpha.width as usize * alpha.height as usize * 4;
+        if let Some(rgba) = &mut self.rgba {
+            let expected = rgba.width as usize * rgba.height as usize * 4;
             if packed.len() != expected {
                 return Err(MediaError::InvalidData(format!(
-                    "alpha video frame expected {expected} RGBA bytes, got {}",
+                    "RGBA video frame expected {expected} RGBA bytes, got {}",
                     packed.len()
                 )));
             }
-            if let (Some(source), Some(scaler)) = (&mut alpha.source, &mut alpha.scaler) {
+            if let (Some(source), Some(scaler)) = (&mut rgba.source, &mut rgba.scaler) {
                 source
                     .make_writable()
-                    .map_err(|error| encoding_error("get writable alpha source frame", error))?;
+                    .map_err(|error| encoding_error("get writable RGBA source frame", error))?;
                 copy_rows_into_plane(
                     source,
                     packed,
-                    alpha.width as usize * 4,
-                    alpha.height as usize,
+                    rgba.width as usize * 4,
+                    rgba.height as usize,
                 )?;
                 scaler
-                    .scale_frame(source, 0, alpha.height, &mut self.frame)
-                    .map_err(|error| encoding_error("convert alpha video frame", error))?;
+                    .scale_frame(source, 0, rgba.height, &mut self.frame)
+                    .map_err(|error| encoding_error("convert RGBA video frame", error))?;
             } else {
                 copy_rows_into_plane(
                     &mut self.frame,
                     packed,
-                    alpha.width as usize * 4,
-                    alpha.height as usize,
+                    rgba.width as usize * 4,
+                    rgba.height as usize,
                 )?;
             }
             return Ok(());
@@ -759,7 +769,12 @@ fn open_video_codec(
     context: &mut AVCodecContext,
     spec: &VideoEncodeSpec,
 ) -> Result<(), MediaError> {
-    let mut dictionary = None;
+    let mut dictionary = match (spec.encoder.as_str(), spec.option("profile")) {
+        ("prores_ks", None) if spec.export_alpha => Some(AVDictionary::new(c"profile", c"4444", 0)),
+        ("dnxhd", None) => Some(AVDictionary::new(c"profile", c"dnxhr_hq", 0)),
+        _ => None,
+    };
+
     for options in [&spec.internal_options, &spec.user_options] {
         for (key, value) in options {
             let key = checked_string(key, "encoder option name")?;
@@ -1136,9 +1151,44 @@ fn pixel_format(format: ExportPixelFormat) -> ffi::AVPixelFormat {
     }
 }
 
+fn configure_rgba_conversion(scaler: &mut SwsContext) -> Result<(), MediaError> {
+    // SAFETY: libswscale owns the static BT.709 coefficient table.
+    let matrix = unsafe { ffi::sws_getCoefficients(ffi::SWS_CS_ITU709 as i32) };
+    if matrix.is_null() {
+        return Err(MediaError::Unsupported(
+            "BT.709 matrix unavailable".to_owned(),
+        ));
+    }
+
+    // SAFETY: the live context is exclusive. Full-range RGBA maps to limited YUV
+    // with neutral brightness and unity fixed-point contrast and saturation.
+    let result = unsafe {
+        ffi::sws_setColorspaceDetails(
+            scaler.as_mut_ptr(),
+            matrix,
+            1,
+            matrix,
+            0,
+            0,
+            1 << 16,
+            1 << 16,
+        )
+    };
+    if result < 0 {
+        return Err(MediaError::Ffmpeg(format!(
+            "configure BT.709 conversion: {result}"
+        )));
+    }
+    Ok(())
+}
+
 fn spec_frame_format(spec: &VideoEncodeSpec) -> ffi::AVPixelFormat {
     if !spec.export_alpha {
-        return pixel_format(spec.pixel_format);
+        return match spec.encoder.as_str() {
+            "prores_ks" => ffi::AV_PIX_FMT_YUV422P10LE,
+            "dnxhd" => ffi::AV_PIX_FMT_YUV422P,
+            _ => pixel_format(spec.pixel_format),
+        };
     }
     let id = spec.encoder.to_ascii_lowercase();
     if id.contains("prores") {
@@ -1158,6 +1208,9 @@ fn attach_chapters(
         return Ok(());
     }
     let count = chapters.len();
+    let chapter_count = u32::try_from(count)
+        .map_err(|_| MediaError::InvalidData("too many chapters for container".to_owned()))?;
+
     // SAFETY: `av_malloc_array` returns a zero-initializable C array owned by this call;
     // FFmpeg frees `AVFormatContext.chapters` in `avformat_free_context`.
     let array = unsafe { ffi::av_malloc_array(count, size_of::<*mut ffi::AVChapter>()) }
@@ -1177,7 +1230,9 @@ fn attach_chapters(
                 "chapter range must satisfy 0 <= start < end".to_owned(),
             ));
         }
-        let title = checked_string(&chapter.title, "chapter title")?;
+        let title = checked_string(&chapter.title, "chapter title")
+            .inspect_err(|_| free_chapters(array, written))?;
+
         // SAFETY: allocate one zeroed AVChapter and fill its POD fields.
         let raw = unsafe { ffi::av_mallocz(size_of::<ffi::AVChapter>()) }.cast::<ffi::AVChapter>();
         if raw.is_null() {
@@ -1214,8 +1269,7 @@ fn attach_chapters(
     // attachment (freed by `avformat_free_context`).
     let context = unsafe { &mut *mux.as_mut_ptr() };
     context.chapters = array;
-    context.nb_chapters = u32::try_from(count)
-        .map_err(|_| MediaError::InvalidData("too many chapters for container".to_owned()))?;
+    context.nb_chapters = chapter_count;
     Ok(())
 }
 

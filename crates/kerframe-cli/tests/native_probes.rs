@@ -197,7 +197,10 @@ fn release_cli_paths_do_not_require_external_ffmpeg_tools() -> TestResult {
         String::from_utf8_lossy(&output.stderr)
     );
     let encoders: Vec<EncoderInfo> = serde_json::from_slice(&output.stdout)?;
-    assert_eq!(encoders.len(), 21);
+    assert_eq!(
+        encoders.len(),
+        kerframe_media::encoder_candidate_ids().count()
+    );
     Ok(())
 }
 

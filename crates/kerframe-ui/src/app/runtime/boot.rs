@@ -552,7 +552,6 @@ impl App {
                 self.hud.jobs.clone(),
                 &self.settings,
             ),
-            self.export_encoders_task(),
         ];
 
         if self.startup_project_path.is_some() {

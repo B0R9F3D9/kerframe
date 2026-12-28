@@ -287,3 +287,36 @@ fn native_encoder_accepts_generated_rate_control_and_user_override()
     }
     Ok(())
 }
+
+#[test]
+fn invalid_second_chapter_title_aborts_before_publication() -> Result<(), Box<dyn std::error::Error>>
+{
+    let Some(encoder) = available_encoder() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bad-chapter.mp4");
+    let chapters = [
+        ChapterSpec {
+            title: "Intro".into(),
+            start_us: 0,
+            end_us: 30_000,
+        },
+        ChapterSpec {
+            title: "Invalid\0title".into(),
+            start_us: 30_000,
+            end_us: 60_000,
+        },
+    ];
+
+    let result = encode_video(
+        &path,
+        &video_spec(encoder, 2),
+        MoovPlacement::Front,
+        &chapters,
+    );
+    let error = result.expect_err("NUL in title must be rejected");
+    assert!(error.to_string().contains("chapter title"), "{error}");
+    assert!(!path.exists());
+    Ok(())
+}
