@@ -255,9 +255,20 @@ enum MergeProperty {
     AudioPan,
     AudioFade,
     AudioMicroFade,
+    AudioChannelMode,
+    AudioStreamIndex,
+    AudioTimeStretch,
+    AudioEffectParam {
+        index: usize,
+        param: usize,
+    },
+    AudioMasterGain,
+    AudioMasterTruePeak,
+    BlendMode,
     TextClip,
     TrackGain,
     TrackName,
+    DuckingParam(u8),
     ProjectMetadata,
 }
 
@@ -265,6 +276,7 @@ enum MergeProperty {
 enum MergeEntity {
     Clip(ClipId),
     Track(TrackId),
+    ProjectAudio,
     ProjectMetadata,
 }
 
@@ -946,6 +958,71 @@ fn derive_merge_key(
             MergeProperty::AudioMicroFade,
             MergeOperation::Set,
         ),
+        PropertyChange::AudioChannelMode { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            MergeProperty::AudioChannelMode,
+            MergeOperation::Set,
+        ),
+        PropertyChange::AudioStreamIndex { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            MergeProperty::AudioStreamIndex,
+            MergeOperation::Set,
+        ),
+        PropertyChange::AudioTimeStretch { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            MergeProperty::AudioTimeStretch,
+            MergeOperation::Set,
+        ),
+        PropertyChange::ClipAudioEffects { clip_id, .. } => {
+            let before = before.find_clip(clip_id)?.2.audio.effects.as_slice();
+            let after = after.find_clip(clip_id)?.2.audio.effects.as_slice();
+            let (index, param) = audio_effect_diff(before, after)?;
+            (
+                MergeEntity::Clip(clip_id.clone()),
+                MergeProperty::AudioEffectParam { index, param },
+                MergeOperation::Set,
+            )
+        }
+        PropertyChange::TrackAudioEffects { track_id, .. } => {
+            let before = before.find_track(track_id)?.1.audio_effects.as_slice();
+            let after = after.find_track(track_id)?.1.audio_effects.as_slice();
+            let (index, param) = audio_effect_diff(before, after)?;
+            (
+                MergeEntity::Track(track_id.clone()),
+                MergeProperty::AudioEffectParam { index, param },
+                MergeOperation::Set,
+            )
+        }
+        PropertyChange::AudioMaster { .. } => {
+            let before = before.audio_master;
+            let after = after.audio_master;
+            if before.true_peak_dbtp.is_some() != after.true_peak_dbtp.is_some() {
+                return None;
+            }
+            let gain_changed = before.gain_db.to_bits() != after.gain_db.to_bits();
+            let peak_changed =
+                before.true_peak_dbtp.map(f32::to_bits) != after.true_peak_dbtp.map(f32::to_bits);
+            if gain_changed && !peak_changed {
+                (
+                    MergeEntity::ProjectAudio,
+                    MergeProperty::AudioMasterGain,
+                    MergeOperation::Set,
+                )
+            } else if !gain_changed && peak_changed {
+                (
+                    MergeEntity::ProjectAudio,
+                    MergeProperty::AudioMasterTruePeak,
+                    MergeOperation::Set,
+                )
+            } else {
+                return None;
+            }
+        }
+        PropertyChange::BlendMode { clip_id, .. } => (
+            MergeEntity::Clip(clip_id.clone()),
+            MergeProperty::BlendMode,
+            MergeOperation::Set,
+        ),
         PropertyChange::TextClip { clip_id, .. } => (
             MergeEntity::Clip(clip_id.clone()),
             MergeProperty::TextClip,
@@ -961,6 +1038,33 @@ fn derive_merge_key(
             MergeProperty::TrackName,
             MergeOperation::Set,
         ),
+        PropertyChange::TrackDucking { track_id, .. } => {
+            let before = before.find_track(track_id)?.1.ducking.as_ref()?;
+            let after = after.find_track(track_id)?.1.ducking.as_ref()?;
+            if before.source_track_id != after.source_track_id {
+                return None;
+            }
+            let mut changed = None;
+            let fields = [
+                (before.threshold_db, after.threshold_db),
+                (before.ratio, after.ratio),
+                (before.attack_ms, after.attack_ms),
+                (before.release_ms, after.release_ms),
+            ];
+            for (index, (old, new)) in fields.into_iter().enumerate() {
+                if old.to_bits() != new.to_bits() {
+                    if changed.is_some() {
+                        return None;
+                    }
+                    changed = Some(index as u8);
+                }
+            }
+            (
+                MergeEntity::Track(track_id.clone()),
+                MergeProperty::DuckingParam(changed?),
+                MergeOperation::Set,
+            )
+        }
         PropertyChange::ProjectMetadata { .. } => (
             MergeEntity::ProjectMetadata,
             MergeProperty::ProjectMetadata,
@@ -974,6 +1078,62 @@ fn derive_merge_key(
         property,
         operation,
     })
+}
+
+fn audio_effect_diff(
+    before: &[crate::audio_dsp::AudioEffect],
+    after: &[crate::audio_dsp::AudioEffect],
+) -> Option<(usize, usize)> {
+    use crate::audio_dsp::AudioEffect;
+    if before.len() != after.len() {
+        return None;
+    }
+    let values = |effect: &AudioEffect| -> ([f32; 4], usize) {
+        match effect {
+            AudioEffect::Eq3Band {
+                low_db,
+                mid_db,
+                high_db,
+            } => ([*low_db, *mid_db, *high_db, 0.], 3),
+            AudioEffect::Compressor {
+                threshold_db,
+                ratio,
+                attack_ms,
+                release_ms,
+            } => ([*threshold_db, *ratio, *attack_ms, *release_ms], 4),
+            AudioEffect::NoiseGate {
+                threshold_db,
+                reduction_db,
+                attack_ms,
+                release_ms,
+            } => ([*threshold_db, *reduction_db, *attack_ms, *release_ms], 4),
+            AudioEffect::PeakLimiter {
+                ceiling_dbfs,
+                release_ms,
+                lookahead_ms: _,
+            } => ([*ceiling_dbfs, *release_ms, 0., 0.], 2),
+        }
+    };
+    let mut changed = None;
+    for (index, (old, new)) in before.iter().zip(after).enumerate() {
+        if std::mem::discriminant(old) != std::mem::discriminant(new) {
+            return None;
+        }
+        if old.lookahead_ms() != new.lookahead_ms() {
+            return None;
+        }
+        let (old_values, len) = values(old);
+        let (new_values, _) = values(new);
+        for (param, (old, new)) in old_values.into_iter().zip(new_values).take(len).enumerate() {
+            if old.to_bits() != new.to_bits() {
+                if changed.is_some() {
+                    return None;
+                }
+                changed = Some((index, param));
+            }
+        }
+    }
+    changed
 }
 
 fn merge_changed_entities(existing: &ChangedEntities, next: &ChangedEntities) -> ChangedEntities {

@@ -69,7 +69,7 @@ pub(super) fn pick<'a, T: ToString + Clone + PartialEq + 'a>(
         shadow: Default::default(),
     })
     .into();
-    Element::new(super::wheel::WheelPickList {
+    Element::new(crate::widgets::wheel::WheelPickList {
         content,
         step: Box::new(step),
     })

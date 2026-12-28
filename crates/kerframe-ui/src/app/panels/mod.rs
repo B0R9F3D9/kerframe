@@ -17,7 +17,6 @@ use crate::app::SubmenuId;
 use crate::app::TopMenu;
 use crate::app::UnsavedDecision;
 use crate::app::browser;
-use crate::app::editor_layout_metrics;
 use crate::app::headers;
 use crate::app::top_menu;
 use crate::fonts;
@@ -38,14 +37,6 @@ mod menu_entries;
 use super::menu::{self, MenuWidth};
 
 pub(super) const PANEL_HEADER_HEIGHT: f32 = 28.;
-
-fn media_asset_name(asset: &kerframe_core::Asset) -> String {
-    std::path::Path::new(&asset.relative_path)
-        .file_name()
-        .or_else(|| std::path::Path::new(&asset.fallback_absolute_path).file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| asset.id.to_string())
-}
 
 pub(super) const FPS: [(&str, u32, u32); 8] = [
     ("23.976", 24000, 1001),
@@ -511,7 +502,7 @@ impl App {
             .style(|_, st| button_ghost(&self.tokens, st))
             .into()
     }
-    fn panel_header<'a>(
+    pub(crate) fn panel_header<'a>(
         &'a self,
         kind: PanelKind,
         tabs: Element<'a, Message>,
@@ -686,164 +677,6 @@ impl App {
         iced::widget::scrollable(list.padding([4.0 * s, 4.0 * s])).into()
     }
 
-    pub(super) fn inspector_panel<'a>(&'a self, layout: &UiLayout) -> Element<'a, Message> {
-        let s = self.tokens.ui_scale;
-        let tabs: [(&str, InspectorTab); 5] = [
-            ("Video", InspectorTab::Video),
-            ("Color", InspectorTab::Color),
-            ("Audio", InspectorTab::Audio),
-            ("Effects", InspectorTab::Effects),
-            ("Info", InspectorTab::FileInfo),
-        ];
-        let mut tab_row = row![].spacing(2.0 * s).align_y(Alignment::Center);
-        for (label, tab) in tabs {
-            tab_row = tab_row.push(self.tab(
-                label,
-                layout.active_inspector_tab == tab,
-                Message::SetInspectorTab(tab),
-            ));
-        }
-        let header = self.panel_header(PanelKind::Inspector, tab_row.into());
-        let project = self.snapshot.project();
-        let c = &project.canvas;
-        let info = |key: &'static str, value: String| {
-            row![
-                text(key)
-                    .size(style::FONT_HUD * s)
-                    .width(74. * s)
-                    .wrapping(text::Wrapping::None)
-                    .color(self.tokens.ui.text_muted.to_iced()),
-                ElidedText::new(
-                    value,
-                    style::FONT_HUD * s,
-                    fonts::GEIST_MONO,
-                    self.tokens.ui.text_primary.to_iced()
-                )
-            ]
-            .clip(true)
-            .height(18. * s)
-            .spacing(8. * s)
-            .align_y(Alignment::Center)
-        };
-        let browser_info = self.browser.selected_media_info();
-        let detail: Element<'a, Message> = match layout.active_inspector_tab {
-            InspectorTab::FileInfo
-                if self.layout.active_left_tab == LeftTab::Explorer && browser_info.is_some() =>
-            {
-                browser_info.as_ref().map_or_else(
-                    || space().into(),
-                    |m| {
-                        column![
-                            info("Resolution", format!("{}×{}", m.width, m.height)),
-                            info("Codec", m.video_codec.clone().unwrap_or_default()),
-                            info("Duration", format!("{:.3} s", m.duration_us as f64 / 1e6)),
-                            info(
-                                "Frame rate",
-                                m.fps.map(crate::format::fps).unwrap_or_default()
-                            ),
-                            info("VFR", m.is_vfr.to_string()),
-                            info("Audio", m.audio_streams.len().to_string()),
-                        ]
-                        .padding(8. * s)
-                        .spacing(3. * s)
-                        .width(Fill)
-                        .clip(true)
-                        .into()
-                    },
-                )
-            }
-            InspectorTab::FileInfo
-                if self.layout.active_left_tab == LeftTab::Media
-                    && self
-                        .asset_selection
-                        .as_ref()
-                        .and_then(|id| project.find_asset(id))
-                        .is_some() =>
-            {
-                let asset = self
-                    .asset_selection
-                    .as_ref()
-                    .and_then(|id| project.find_asset(id));
-                asset.map_or_else(
-                    || space().into(),
-                    |asset| {
-                        let m = &asset.metadata;
-                        column![
-                            info("Name", media_asset_name(asset)),
-                            info("Kind", format!("{:?}", asset.kind)),
-                            info("Resolution", format!("{}×{}", m.width, m.height)),
-                            info("Codec", m.video_codec.clone().unwrap_or_default()),
-                            info("Duration", format!("{:.3} s", m.duration_us as f64 / 1e6)),
-                            info(
-                                "Frame rate",
-                                m.fps.map(crate::format::fps).unwrap_or_default()
-                            ),
-                            info("VFR", m.is_vfr.to_string()),
-                            info("Audio", m.audio_streams.len().to_string()),
-                        ]
-                        .padding(8. * s)
-                        .spacing(3. * s)
-                        .width(Fill)
-                        .clip(true)
-                        .into()
-                    },
-                )
-            }
-            InspectorTab::FileInfo => column![
-                info("Project", project.metadata.name.clone()),
-                info("Resolution", format!("{}×{}", c.width, c.height)),
-                info("Frame rate", format!("{} fps", crate::format::fps(c.fps))),
-                info("Audio", crate::format::sample_rate_khz(c.sample_rate)),
-                info("Assets", project.assets.len().to_string()),
-                info("Tracks", project.timeline.tracks.len().to_string()),
-                info("Bins", project.bins.len().to_string()),
-                info(
-                    "Path",
-                    self.project_path
-                        .as_ref()
-                        .map_or_else(|| "Unsaved".into(), |p| p.display().to_string())
-                )
-            ]
-            .padding(8. * s)
-            .spacing(3. * s)
-            .width(Fill)
-            .clip(true)
-            .into(),
-            _ => {
-                if let Some((track, _, clip)) = self
-                    .primary_selected_clip()
-                    .and_then(|id| project.find_clip(&id))
-                {
-                    column![
-                        info("Clip", clip.id.to_string()),
-                        info("Track", track.name.clone()),
-                        info("Duration", format!("{:.3} s", clip.duration as f64 / 1e6))
-                    ]
-                    .padding(8. * s)
-                    .spacing(3. * s)
-                    .width(Fill)
-                    .clip(true)
-                    .into()
-                } else {
-                    container(
-                        text("No clip selected")
-                            .size(style::FONT_CONTROL * s)
-                            .color(self.tokens.ui.text_secondary.to_iced()),
-                    )
-                    .padding(8. * s)
-                    .center(Fill)
-                    .into()
-                }
-            }
-        };
-        container(column![header, container(detail).height(Fill)].height(Fill))
-            .width(Fill)
-            .height(Fill)
-            .clip(true)
-            .style(|_| panel_container(&self.tokens))
-            .into()
-    }
-
     // ----- Overlays -----
 
     fn dismiss_button(&self, size: f32, msg: Message) -> Element<'_, Message> {
@@ -863,115 +696,6 @@ impl App {
         .on_press(msg)
         .style(|_, status| button_ghost(&self.tokens, status))
         .into()
-    }
-    fn toast_link(&self, label: String, msg: Message) -> Element<'_, Message> {
-        let s = self.tokens.ui_scale;
-        button(
-            container(
-                text(label)
-                    .size(style::FONT_CONTROL * s)
-                    .wrapping(text::Wrapping::None)
-                    .color(self.tokens.ui.accent.to_iced()),
-            )
-            .height(Fill)
-            .align_y(Alignment::Center),
-        )
-        .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-        .padding([0., 4. * s])
-        .on_press(msg)
-        .style(|_, status| button_ghost(&self.tokens, status))
-        .into()
-    }
-    pub(super) fn toast<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
-        let mut layers = stack![base].width(Fill).height(Fill);
-        let modal_open = self.show_welcome
-            || self.project_settings.is_some()
-            || self.unsaved_prompt.is_some()
-            || self.export.is_some();
-        if let Some(msg) = self
-            .status_notice
-            .as_ref()
-            .filter(|_| self.toast_ticks > 0 && !modal_open)
-        {
-            let s = self.tokens.ui_scale;
-            let is_error = self.action_error.as_ref() == Some(msg);
-            let color = if is_error {
-                self.tokens.ui.danger
-            } else {
-                self.tokens.ui.text_primary
-            };
-            let label = |value: String| {
-                text(value)
-                    .size(style::FONT_CONTROL * s)
-                    .wrapping(text::Wrapping::None)
-                    .color(color.to_iced())
-            };
-            let mut body = row![].spacing(8. * s).align_y(Alignment::Center);
-            if let Some(path) = &self.toast_path {
-                let file_name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let split = (!file_name.is_empty())
-                    .then(|| msg.strip_suffix(file_name.as_str()))
-                    .flatten();
-                if let Some(prefix) = split {
-                    let prefix = prefix.trim_end();
-                    if !prefix.is_empty() {
-                        body = body.push(label(prefix.to_owned()));
-                    }
-                    body = body.push(self.toast_link(file_name, Message::Reveal));
-                } else {
-                    body = body.push(self.toast_link(msg.clone(), Message::Reveal));
-                }
-                body = body.push(self.toast_link("Reveal".to_owned(), Message::Reveal));
-            } else {
-                body = body.push(ElidedText::new(
-                    msg.clone(),
-                    style::FONT_CONTROL * s,
-                    fonts::GEIST,
-                    color.to_iced(),
-                ));
-            }
-            body = body.push(menu::arrows(
-                self.dismiss_button(style::COMPACT_HEIGHT, Message::DismissActionError),
-            ));
-            let card = container(body)
-                .padding([6. * s, 10. * s])
-                .width(Length::Shrink)
-                .max_width(420. * s)
-                .clip(true)
-                .style(|_| self.menu_style());
-            let toast = mouse_area(opaque(card))
-                .on_enter(Message::ToastHover(true))
-                .on_exit(Message::ToastHover(false));
-            let meter_width = if self.layout.timeline_collapsed {
-                0.0
-            } else {
-                editor_layout_metrics(
-                    self.viewport_size,
-                    s.max(0.01),
-                    self.tokens.metrics.panel_gap,
-                )
-                .meter_width
-            };
-            let right_padding = if self.layout.timeline_collapsed {
-                8. * s
-            } else {
-                meter_width + 10. * s
-            };
-            layers = layers.push(
-                container(toast)
-                    .align_right(Fill)
-                    .align_bottom(Fill)
-                    .padding(
-                        iced::Padding::default()
-                            .right(right_padding)
-                            .bottom(30. * s),
-                    ),
-            );
-        }
-        layers.into()
     }
     pub(super) fn shell_overlays<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
         let mut result = base;

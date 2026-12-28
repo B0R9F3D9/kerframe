@@ -3,17 +3,16 @@ use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, overlay};
 use iced::{Element, Length, Rectangle, Size, Theme, Vector, mouse};
 
-use super::SettingsMessage as Message;
-pub(super) struct WheelPickList<'a> {
+pub(crate) struct WheelPickList<'a, Message> {
     pub content: Element<'a, Message>,
     pub step: Box<dyn Fn(bool) -> Option<Message> + 'a>,
 }
 #[derive(Default)]
-struct Wheel {
+pub(crate) struct Wheel {
     pixels: f32,
 }
 impl Wheel {
-    fn direction(&mut self, delta: mouse::ScrollDelta) -> Option<bool> {
+    pub(crate) fn direction(&mut self, delta: mouse::ScrollDelta) -> Option<bool> {
         let y = match delta {
             mouse::ScrollDelta::Lines { y, .. } => {
                 self.pixels = 0.;
@@ -34,7 +33,7 @@ impl Wheel {
         (y != 0.).then_some(y < 0.)
     }
 }
-impl Widget<Message, Theme, iced::Renderer> for WheelPickList<'_> {
+impl<Message> Widget<Message, Theme, iced::Renderer> for WheelPickList<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Wheel>()
     }

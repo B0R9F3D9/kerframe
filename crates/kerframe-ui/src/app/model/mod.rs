@@ -7,3 +7,4 @@ pub(crate) mod session_save;
 pub(crate) mod view_mode;
 
 pub use actions::Action;
+pub(in crate::app) mod toast;

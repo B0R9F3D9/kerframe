@@ -305,7 +305,9 @@ impl App {
                         text
                     }
                 })
-                .then(iced::clipboard::write)
+                .then(|text| {
+                    Task::batch([iced::clipboard::write(text), Task::done(M::SummaryCopied)])
+                })
             }
             Run::Dispatch(message) => {
                 let m = *message;

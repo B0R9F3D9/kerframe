@@ -39,6 +39,15 @@ const MAX_FILMSTRIP_SLOTS_TOTAL: usize = 256;
 const MAX_TOTAL_PEAK_BARS: usize = 32_768;
 const MAX_PEAKS_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
+/// In-memory cache state for one asset (never touches the filesystem).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AssetCacheStatus {
+    pub peaks_cached: bool,
+    pub peaks_pending: bool,
+    pub thumbnails_cached: bool,
+    pub thumbnails_pending: bool,
+}
+
 /// GPU primitives for one timeline frame: waveform bars and filmstrip tiles.
 pub(crate) struct TimelineGpuFrame {
     pub(crate) peaks: Option<PeaksPrimitive>,
@@ -263,6 +272,27 @@ impl TimelineMediaState {
 
     fn pending_counts(&self) -> (usize, usize) {
         (self.pending_peaks.len(), self.pending_thumbnails.len())
+    }
+
+    fn asset_cache_status(&self, asset_id: &AssetId) -> AssetCacheStatus {
+        let entry = self.states.get(asset_id);
+        AssetCacheStatus {
+            peaks_cached: entry.is_some_and(|asset| !asset.peaks.is_empty()),
+            peaks_pending: self
+                .pending_peaks
+                .values()
+                .any(|pending| &pending.asset_id == asset_id),
+            thumbnails_cached: entry.is_some_and(|asset| {
+                asset
+                    .thumb_resolved
+                    .values()
+                    .any(|resolution| matches!(resolution, ThumbResolution::Ready { .. }))
+            }),
+            thumbnails_pending: self
+                .pending_thumbnails
+                .values()
+                .any(|pending| &pending.asset_id == asset_id),
+        }
     }
 
     fn cached_waveform(&self, id: &AssetId, target_blocks: usize) -> Option<Arc<PeaksLevel>> {
@@ -540,6 +570,15 @@ impl TimelineMediaService {
             .pending_counts()
     }
 
+    #[must_use]
+    pub fn asset_cache_status(&self, asset_id: &AssetId) -> AssetCacheStatus {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .asset_cache_status(asset_id)
+    }
+
     /// Schedules missing visible `.peaks` levels and filmstrip keyframe tiles. Only light
     /// in-memory checks and non-blocking pool enqueues happen here.
     pub fn sync_visible(
@@ -635,6 +674,11 @@ impl TimelineMediaService {
 
     /// Drains completed worker events and applies them to UI-side caches/atlas state.
     pub fn process_ready_events(&self) -> bool {
+        self.drain_ready_events().is_some()
+    }
+
+    /// Returns whether the first waveform became available in this cache.
+    pub(crate) fn drain_ready_events(&self) -> Option<bool> {
         let drained: Vec<MediaEvent> = {
             let mut events = self
                 .inner
@@ -644,17 +688,14 @@ impl TimelineMediaService {
             events.drain(..).collect()
         };
         if drained.is_empty() {
-            return false;
+            return None;
         }
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for event in drained {
-            state.process_event(event);
-        }
-        true
+        Some(state.apply_ready_batch(drained))
     }
 
     /// Returns the cached GPU primitives for the current timeline geometry and media state.
@@ -1553,6 +1594,14 @@ impl TimelineMediaState {
             }
         }
         (peak_jobs, thumb_jobs)
+    }
+
+    fn apply_ready_batch(&mut self, events: Vec<MediaEvent>) -> bool {
+        let empty = self.peaks_lru.is_empty();
+        for event in events {
+            self.process_event(event);
+        }
+        empty && !self.peaks_lru.is_empty()
     }
 
     fn process_event(&mut self, event: MediaEvent) {

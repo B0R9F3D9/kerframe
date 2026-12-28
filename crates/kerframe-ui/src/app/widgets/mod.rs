@@ -3,3 +3,4 @@
 pub(crate) mod controls;
 pub(crate) mod elided;
 pub(crate) mod menu;
+pub(in crate::app) mod toast;

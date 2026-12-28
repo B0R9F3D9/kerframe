@@ -433,7 +433,7 @@ impl App {
         let prepared = match result {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.record_action_error(format!("Import failed ({}): {error}", path.display()));
+                self.record_action_warning(format!("Import failed ({}): {error}", path.display()));
                 return Task::none();
             }
         };
@@ -498,11 +498,13 @@ impl App {
                     });
                     id
                 };
-                self.apply_transaction(Transaction::new(
-                    "Import LUT",
-                    EditSource::Human,
-                    commands,
-                ))?;
+                if !commands.is_empty() {
+                    self.apply_transaction(Transaction::new(
+                        "Import LUT",
+                        EditSource::Human,
+                        commands,
+                    ))?;
+                }
                 Ok(ImportOutcome {
                     message: format!("Imported LUT {}", asset_id),
                     match_canvas: None,

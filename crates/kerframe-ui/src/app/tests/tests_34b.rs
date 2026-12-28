@@ -624,11 +624,14 @@ fn import_subtitles_lut_and_image_in_one_transaction_with_match_banner()
             .map(|a| a.kind),
         Some(AssetKind::Lut)
     );
+    let lut_revision = app.snapshot().revision();
     let _ = app.update(Message::ImportFinished {
         generation,
         path: lut_path,
         result: Ok(prepared),
     });
+    assert!(app.action_error().is_none());
+    assert_eq!(app.snapshot().revision(), lut_revision);
     assert_eq!(app.snapshot().project().assets.len(), 1);
 
     // PNG image import with Ask shows the match banner and leaves canvas unchanged.
@@ -1096,8 +1099,11 @@ fn still_frame_ui_uses_full_canvas_and_never_mutates_project()
         app.status_notice()
             .is_some_and(|notice| notice.contains("Still saved") && notice.contains("still.png"))
     );
-    assert_eq!(app.toast_path.as_deref(), Some(png_path.as_path()));
-    assert!(app.toast_ticks > 0);
+    assert_eq!(
+        app.notice.as_ref().and_then(|t| t.path()),
+        Some(png_path.as_path())
+    );
+
     assert_eq!(app.snapshot().revision(), revision);
     assert_eq!(app.snapshot().project(), &project);
     assert!(!app.is_project_dirty());

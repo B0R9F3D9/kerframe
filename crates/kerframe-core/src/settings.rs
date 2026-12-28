@@ -515,6 +515,18 @@ pub enum WaveformStyle {
     Rectified,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToastPosition {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    #[default]
+    BottomRight,
+}
+
 /// Typography and timeline display preferences.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -523,6 +535,8 @@ pub struct AppearanceSettings {
     pub mono_font: Option<String>,
     pub base_font_size: f32,
     pub ui_scale: f32,
+    #[serde(default)]
+    pub toast_position: ToastPosition,
     pub show_timeline_thumbnails: bool,
     pub show_clip_badges: bool,
     pub waveform_style: WaveformStyle,
@@ -536,6 +550,7 @@ impl Default for AppearanceSettings {
             mono_font: None,
             base_font_size: 12.0,
             ui_scale: 1.0,
+            toast_position: ToastPosition::default(),
             show_timeline_thumbnails: true,
             show_clip_badges: true,
             waveform_style: WaveformStyle::default(),
@@ -894,6 +909,20 @@ mod tests {
         MatchFirstClipPolicy, MemoryLimit, ProxyCodec, ProxyScale, SessionLimit, SettingsError,
         StartupBehavior, ThreadLimit, WaveformStyle,
     };
+
+    #[test]
+    fn toast_position_legacy_and_roundtrip() -> Result<(), serde_json::Error> {
+        use super::{AppearanceSettings, ToastPosition};
+        let mut a: AppearanceSettings = serde_json::from_str("{}")?;
+        assert_eq!(a.toast_position, ToastPosition::BottomRight);
+        assert_eq!(serde_json::to_value(&a)?["toast_position"], "bottom_right");
+        a.toast_position = ToastPosition::TopCenter;
+        assert_eq!(
+            serde_json::from_value::<AppearanceSettings>(serde_json::to_value(&a)?)?,
+            a
+        );
+        Ok(())
+    }
 
     #[test]
     fn defaults_and_roundtrip_match_settings_contract() {

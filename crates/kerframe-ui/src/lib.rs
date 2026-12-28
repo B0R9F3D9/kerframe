@@ -29,6 +29,7 @@ pub mod timeline_media;
 pub mod transport;
 #[path = "support/ui_layout.rs"]
 pub mod ui_layout;
+mod widgets;
 
 pub use player::overlay::{SafeZoneMode, ViewportDisplayOptions};
 pub use preview_control::{ActiveInteractiveEdit, ActivePreviewOverride, InteractiveEditKind};

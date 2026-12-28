@@ -2,6 +2,10 @@
 
 mod browser;
 pub use runtime::command_palette;
+use runtime::inspector;
+pub use runtime::inspector::{
+    AudioEffectKind, AudioEffectTarget, HexColorTarget, InspectorEffectKind, InspectorField,
+};
 mod headers;
 mod importing;
 mod media_panel;
@@ -12,6 +16,7 @@ mod runtime;
 mod settings;
 mod settings_support;
 mod still_frame;
+use model::toast;
 mod top_menu;
 mod widgets;
 
@@ -52,9 +57,9 @@ use iced::Theme;
 use iced::widget::canvas;
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
-    ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, FitMode,
-    MarkerColor, MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId,
-    Transaction,
+    ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, EffectId,
+    FitMode, MarkerColor, MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs,
+    TrackId, Transaction,
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
@@ -79,6 +84,7 @@ use crate::timeline::{
 use crate::timeline_media::TimelineMediaService;
 use crate::transport::{Transport, TransportPlaybackEvent};
 use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
+use crate::widgets::color_picker::{ColorPickerEvent, ColorPickerState};
 
 #[derive(Default, Clone)]
 struct TimelineClipboard {
@@ -275,9 +281,10 @@ pub enum Message {
     Undo,
     Redo,
     SetTimelineTool(TimelineTool),
-    ToastTick,
-    ToastHover(bool),
-    Reveal,
+    DismissToast(u64),
+    ToastHover(u64, bool),
+    ToastAction(u64),
+    SummaryCopied,
     Revealed(Result<(), String>),
     DismissActionError,
     TimelineZoomIn,
@@ -417,6 +424,72 @@ pub enum Message {
     SetClipFit(FitMode),
     CommitGizmoEdit(Box<GizmoEdit>),
     WindowScaleFactor(f32),
+    InspectorCommit {
+        field: InspectorField,
+        value: f32,
+        gesture: bool,
+    },
+    InspectorBeginText(InspectorField),
+    InspectorText {
+        field: InspectorField,
+        text: String,
+    },
+    InspectorSubmitText(InspectorField),
+    InspectorCancelText(InspectorField),
+    InspectorCommand {
+        label: &'static str,
+        command: Box<EditCommand>,
+    },
+    InspectorAddColorGrade(ClipId),
+    InspectorColorReset {
+        clip_id: ClipId,
+        effect_id: EffectId,
+    },
+    InspectorAddEffect {
+        clip_id: ClipId,
+        kind: InspectorEffectKind,
+    },
+    InspectorReorderEffect {
+        clip_id: ClipId,
+        effect_id: EffectId,
+        direction: i32,
+    },
+    InspectorResetEffect {
+        clip_id: ClipId,
+        effect_id: EffectId,
+    },
+    InspectorRemoveEffect {
+        clip_id: ClipId,
+        effect_id: EffectId,
+    },
+    InspectorAddAudioEffect {
+        target: AudioEffectTarget,
+        kind: AudioEffectKind,
+    },
+    InspectorRemoveAudioEffect {
+        target: AudioEffectTarget,
+        index: usize,
+    },
+    InspectorDucking {
+        track_id: TrackId,
+        source_track_id: Option<TrackId>,
+    },
+    InspectorTruePeakEnabled(bool),
+    InspectorFreezeFrame(ClipId),
+    InspectorTimeRemapReverse(ClipId),
+    InspectorToggleSection(String),
+    InspectorHexInput {
+        target: HexColorTarget,
+        text: String,
+    },
+    InspectorHexSubmit(HexColorTarget),
+    InspectorTextContentInput {
+        clip_id: ClipId,
+        text: String,
+    },
+    InspectorTextContentSubmit(ClipId),
+    InspectorReveal(PathBuf),
+    ColorPicker(ColorPickerEvent),
 }
 
 impl TimelineMessage for Message {
@@ -535,6 +608,8 @@ struct TimelineKey {
 
 pub struct App {
     palette: command_palette::State,
+    inspector: inspector::State,
+    color_picker: ColorPickerState,
     browser: browser::Browser,
     cursor_tracker: Arc<Mutex<iced::Point>>,
     player_viewport: Arc<Mutex<(u32, u32)>>,
@@ -632,10 +707,10 @@ pub struct App {
     relink_generation: u64,
     still_generation: u64,
     pending_still_time_us: TimeUs,
-    toast_ticks: u8,
-    toast_hover: bool,
-    toast_path: Option<PathBuf>,
-    status_notice: Option<String>,
+
+    notice: Option<toast::Toast>,
+    notice_id: u64,
+    toast_hover_owner: Option<u64>,
 }
 
 fn resolve_theme_for(
@@ -1013,7 +1088,9 @@ impl App {
     /// Session-only marker for assets whose clips should show the `proxy` badge.
     pub fn set_asset_proxy_active(&mut self, asset_id: AssetId, active: bool) {
         if active {
-            self.proxy_assets.insert(asset_id);
+            if self.proxy_assets.insert(asset_id) {
+                self.notify("Proxy ready".into(), None);
+            }
         } else {
             self.proxy_assets.remove(&asset_id);
         }
@@ -1052,16 +1129,13 @@ impl App {
         self.set_timeline_view(next)
     }
 
-    fn notify(&mut self, notice: String, path: Option<PathBuf>) {
-        self.status_notice = Some(notice);
-        self.toast_ticks = 45;
-        self.toast_hover = false;
-        self.toast_path = path;
-    }
-    fn record_action_error(&mut self, message: String) {
-        tracing::warn!(%message, "editor action rejected");
-        self.notify(message.clone(), None);
-        self.action_error = Some(message);
+    fn toast_hidden(&self) -> bool {
+        self.show_welcome
+            || self.palette.open
+            || self.project_settings.is_some()
+            || self.unsaved_prompt.is_some()
+            || self.export.is_some()
+            || self.settings_modal.is_some()
     }
 
     fn normalize_timeline_view(&mut self) {
@@ -1241,6 +1315,7 @@ impl App {
                 return Err(error);
             }
         };
+        self.dismiss_toast(self.notice_id);
         self.browser.reset_project_state();
         self.project_generation = self.project_generation.wrapping_add(1).max(1);
         self.meter_generation
@@ -1377,6 +1452,7 @@ impl App {
     }
 
     fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
+        inspector::reset_inspector_editing(self);
         self.menu = None;
         self.gap_menu = None;
         self.marker_menu = None;
@@ -1406,6 +1482,10 @@ impl App {
                 snapshot.project(),
             );
         self.snapshot = Arc::clone(snapshot);
+        if matches!(self.notice.as_ref().and_then(|t|t.action.as_ref()),Some(toast::ToastAction::Undo{revision}) if *revision!=snapshot.revision())
+        {
+            self.dismiss_toast(self.notice_id);
+        }
         if let Some(source_snapshot) = self.browser.active_source_snapshot() {
             self.preview_controller.on_project_changed(source_snapshot);
         } else if audio_only {
@@ -1559,7 +1639,9 @@ impl App {
     }
 
     fn edit_input_blocked(&self) -> bool {
-        self.rename_active()
+        self.inspector.text_input_active()
+            || self.color_picker.is_open()
+            || self.rename_active()
             || self.marker_rename.is_some()
             || self.project_settings.is_some()
             || self.settings_modal.is_some()

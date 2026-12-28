@@ -141,6 +141,8 @@ impl App {
             boot_hardware: settings.hardware.clone(),
             settings,
             palette: Default::default(),
+            inspector: Default::default(),
+            color_picker: Default::default(),
             settings_modal: None,
             mcp_session_token: crate::settings_modal::fresh_mcp_token(),
             theme_registry,
@@ -233,10 +235,10 @@ impl App {
             relink_generation: 0,
             still_generation: 0,
             pending_still_time_us: 0,
-            toast_ticks: 0,
-            toast_hover: false,
-            toast_path: None,
-            status_notice: None,
+
+            notice: None,
+            notice_id: 0,
+            toast_hover_owner: None,
         };
         app.configure_browser_busy_probe();
         app
@@ -349,13 +351,15 @@ impl App {
         let shared_packet_rings = Arc::new(kerframe_media::SharedPacketRingCache::for_hardware(
             &settings.hardware,
         ));
-        let app = Self {
+        let mut app = Self {
             engine,
             snapshot,
             tokens,
             boot_hardware: settings.hardware.clone(),
             settings,
             palette: Default::default(),
+            inspector: Default::default(),
+            color_picker: Default::default(),
             settings_modal: None,
             mcp_session_token: crate::settings_modal::fresh_mcp_token(),
             theme_registry,
@@ -448,15 +452,18 @@ impl App {
             relink_generation: 0,
             still_generation: 0,
             pending_still_time_us: 0,
-            toast_ticks: 0,
-            toast_hover: false,
-            toast_path: None,
-            status_notice: None,
+
+            notice: None,
+            notice_id: 0,
+            toast_hover_owner: None,
         };
         app.configure_browser_busy_probe();
         let audio_config = kerframe_audio::AudioOutputConfig::from_hardware(&app.settings.hardware);
         if audio_config != kerframe_audio::AudioOutputConfig::default() {
             app.transport.reconfigure_audio(audio_config);
+        }
+        if app.project_path.is_some() {
+            app.notify_missing_media(None);
         }
         Ok(app)
     }

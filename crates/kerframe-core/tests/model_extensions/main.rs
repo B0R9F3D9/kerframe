@@ -3,6 +3,7 @@
 
 mod audio_links;
 mod content_compounds;
+mod inspector_coalescing;
 mod markers;
 mod support;
 mod time_remap;

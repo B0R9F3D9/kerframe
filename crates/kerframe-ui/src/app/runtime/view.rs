@@ -66,7 +66,8 @@ impl App {
         }
         let base = iced::widget::responsive(move |size| self.editor_view(size));
         let base = self.overlay(base.into());
-        let editor = menu::arrows(self.shell_overlays(base));
+        let base = self.shell_overlays(base);
+        let editor = menu::arrows(super::inspector::color_picker_overlay(self, base));
         let drag_guard = canvas(browser::list::DragOverlay {
             cursor_tracker: Arc::clone(&self.cursor_tracker),
             drag: self.browser.drag_handle(),
@@ -698,7 +699,7 @@ impl App {
                     max_inspector,
                 ))
                 .push(
-                    container(self.inspector_panel(&layout))
+                    container(super::inspector::inspector_panel(self, &layout))
                         .clip(true)
                         .width(Length::Fixed(layout.inspector_width_px * scale))
                         .height(Fill),

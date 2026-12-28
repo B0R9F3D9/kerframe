@@ -1227,14 +1227,8 @@ fn toast_pause_and_fps_presets_preserve_project() -> Result<(), Box<dyn std::err
     let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
     let revision = app.snapshot.revision();
     app.notify("Saved".into(), Some("frame.png".into()));
-    let _ = app.update(Message::ToastHover(true));
-    let _ = app.update(Message::ToastTick);
-    assert_eq!(app.toast_ticks, 45);
-    let _ = app.update(Message::ToastHover(false));
-    for _ in 0..45 {
-        let _ = app.update(Message::ToastTick);
-    }
-    assert!(app.status_notice.is_none() && app.toast_path.is_none());
+    let _ = app.update(Message::DismissToast(app.notice_id));
+    assert!(app.notice.is_none());
     app.open_project_settings();
     let _ = app.update(Message::Fps("29.97"));
     let draft = app.project_settings.as_ref().ok_or("draft")?;
