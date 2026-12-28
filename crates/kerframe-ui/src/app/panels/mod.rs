@@ -38,14 +38,6 @@ use super::menu::{self, MenuWidth};
 
 pub(super) const PANEL_HEADER_HEIGHT: f32 = 28.;
 
-fn media_asset_name(asset: &kerframe_core::Asset) -> String {
-    std::path::Path::new(&asset.relative_path)
-        .file_name()
-        .or_else(|| std::path::Path::new(&asset.fallback_absolute_path).file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| asset.id.to_string())
-}
-
 pub(super) const FPS: [(&str, u32, u32); 8] = [
     ("23.976", 24000, 1001),
     ("24", 24, 1),
@@ -510,7 +502,7 @@ impl App {
             .style(|_, st| button_ghost(&self.tokens, st))
             .into()
     }
-    fn panel_header<'a>(
+    pub(crate) fn panel_header<'a>(
         &'a self,
         kind: PanelKind,
         tabs: Element<'a, Message>,
@@ -683,164 +675,6 @@ impl App {
             );
         }
         iced::widget::scrollable(list.padding([4.0 * s, 4.0 * s])).into()
-    }
-
-    pub(super) fn inspector_panel<'a>(&'a self, layout: &UiLayout) -> Element<'a, Message> {
-        let s = self.tokens.ui_scale;
-        let tabs: [(&str, InspectorTab); 5] = [
-            ("Video", InspectorTab::Video),
-            ("Color", InspectorTab::Color),
-            ("Audio", InspectorTab::Audio),
-            ("Effects", InspectorTab::Effects),
-            ("Info", InspectorTab::FileInfo),
-        ];
-        let mut tab_row = row![].spacing(2.0 * s).align_y(Alignment::Center);
-        for (label, tab) in tabs {
-            tab_row = tab_row.push(self.tab(
-                label,
-                layout.active_inspector_tab == tab,
-                Message::SetInspectorTab(tab),
-            ));
-        }
-        let header = self.panel_header(PanelKind::Inspector, tab_row.into());
-        let project = self.snapshot.project();
-        let c = &project.canvas;
-        let info = |key: &'static str, value: String| {
-            row![
-                text(key)
-                    .size(style::FONT_HUD * s)
-                    .width(74. * s)
-                    .wrapping(text::Wrapping::None)
-                    .color(self.tokens.ui.text_muted.to_iced()),
-                ElidedText::new(
-                    value,
-                    style::FONT_HUD * s,
-                    fonts::GEIST_MONO,
-                    self.tokens.ui.text_primary.to_iced()
-                )
-            ]
-            .clip(true)
-            .height(18. * s)
-            .spacing(8. * s)
-            .align_y(Alignment::Center)
-        };
-        let browser_info = self.browser.selected_media_info();
-        let detail: Element<'a, Message> = match layout.active_inspector_tab {
-            InspectorTab::FileInfo
-                if self.layout.active_left_tab == LeftTab::Explorer && browser_info.is_some() =>
-            {
-                browser_info.as_ref().map_or_else(
-                    || space().into(),
-                    |m| {
-                        column![
-                            info("Resolution", format!("{}×{}", m.width, m.height)),
-                            info("Codec", m.video_codec.clone().unwrap_or_default()),
-                            info("Duration", format!("{:.3} s", m.duration_us as f64 / 1e6)),
-                            info(
-                                "Frame rate",
-                                m.fps.map(crate::format::fps).unwrap_or_default()
-                            ),
-                            info("VFR", m.is_vfr.to_string()),
-                            info("Audio", m.audio_streams.len().to_string()),
-                        ]
-                        .padding(8. * s)
-                        .spacing(3. * s)
-                        .width(Fill)
-                        .clip(true)
-                        .into()
-                    },
-                )
-            }
-            InspectorTab::FileInfo
-                if self.layout.active_left_tab == LeftTab::Media
-                    && self
-                        .asset_selection
-                        .as_ref()
-                        .and_then(|id| project.find_asset(id))
-                        .is_some() =>
-            {
-                let asset = self
-                    .asset_selection
-                    .as_ref()
-                    .and_then(|id| project.find_asset(id));
-                asset.map_or_else(
-                    || space().into(),
-                    |asset| {
-                        let m = &asset.metadata;
-                        column![
-                            info("Name", media_asset_name(asset)),
-                            info("Kind", format!("{:?}", asset.kind)),
-                            info("Resolution", format!("{}×{}", m.width, m.height)),
-                            info("Codec", m.video_codec.clone().unwrap_or_default()),
-                            info("Duration", format!("{:.3} s", m.duration_us as f64 / 1e6)),
-                            info(
-                                "Frame rate",
-                                m.fps.map(crate::format::fps).unwrap_or_default()
-                            ),
-                            info("VFR", m.is_vfr.to_string()),
-                            info("Audio", m.audio_streams.len().to_string()),
-                        ]
-                        .padding(8. * s)
-                        .spacing(3. * s)
-                        .width(Fill)
-                        .clip(true)
-                        .into()
-                    },
-                )
-            }
-            InspectorTab::FileInfo => column![
-                info("Project", project.metadata.name.clone()),
-                info("Resolution", format!("{}×{}", c.width, c.height)),
-                info("Frame rate", format!("{} fps", crate::format::fps(c.fps))),
-                info("Audio", crate::format::sample_rate_khz(c.sample_rate)),
-                info("Assets", project.assets.len().to_string()),
-                info("Tracks", project.timeline.tracks.len().to_string()),
-                info("Bins", project.bins.len().to_string()),
-                info(
-                    "Path",
-                    self.project_path
-                        .as_ref()
-                        .map_or_else(|| "Unsaved".into(), |p| p.display().to_string())
-                )
-            ]
-            .padding(8. * s)
-            .spacing(3. * s)
-            .width(Fill)
-            .clip(true)
-            .into(),
-            _ => {
-                if let Some((track, _, clip)) = self
-                    .primary_selected_clip()
-                    .and_then(|id| project.find_clip(&id))
-                {
-                    column![
-                        info("Clip", clip.id.to_string()),
-                        info("Track", track.name.clone()),
-                        info("Duration", format!("{:.3} s", clip.duration as f64 / 1e6))
-                    ]
-                    .padding(8. * s)
-                    .spacing(3. * s)
-                    .width(Fill)
-                    .clip(true)
-                    .into()
-                } else {
-                    container(
-                        text("No clip selected")
-                            .size(style::FONT_CONTROL * s)
-                            .color(self.tokens.ui.text_secondary.to_iced()),
-                    )
-                    .padding(8. * s)
-                    .center(Fill)
-                    .into()
-                }
-            }
-        };
-        container(column![header, container(detail).height(Fill)].height(Fill))
-            .width(Fill)
-            .height(Fill)
-            .clip(true)
-            .style(|_| panel_container(&self.tokens))
-            .into()
     }
 
     // ----- Overlays -----

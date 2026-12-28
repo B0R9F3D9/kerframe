@@ -39,6 +39,15 @@ const MAX_FILMSTRIP_SLOTS_TOTAL: usize = 256;
 const MAX_TOTAL_PEAK_BARS: usize = 32_768;
 const MAX_PEAKS_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
+/// In-memory cache state for one asset (never touches the filesystem).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AssetCacheStatus {
+    pub peaks_cached: bool,
+    pub peaks_pending: bool,
+    pub thumbnails_cached: bool,
+    pub thumbnails_pending: bool,
+}
+
 /// GPU primitives for one timeline frame: waveform bars and filmstrip tiles.
 pub(crate) struct TimelineGpuFrame {
     pub(crate) peaks: Option<PeaksPrimitive>,
@@ -263,6 +272,27 @@ impl TimelineMediaState {
 
     fn pending_counts(&self) -> (usize, usize) {
         (self.pending_peaks.len(), self.pending_thumbnails.len())
+    }
+
+    fn asset_cache_status(&self, asset_id: &AssetId) -> AssetCacheStatus {
+        let entry = self.states.get(asset_id);
+        AssetCacheStatus {
+            peaks_cached: entry.is_some_and(|asset| !asset.peaks.is_empty()),
+            peaks_pending: self
+                .pending_peaks
+                .values()
+                .any(|pending| &pending.asset_id == asset_id),
+            thumbnails_cached: entry.is_some_and(|asset| {
+                asset
+                    .thumb_resolved
+                    .values()
+                    .any(|resolution| matches!(resolution, ThumbResolution::Ready { .. }))
+            }),
+            thumbnails_pending: self
+                .pending_thumbnails
+                .values()
+                .any(|pending| &pending.asset_id == asset_id),
+        }
     }
 
     fn cached_waveform(&self, id: &AssetId, target_blocks: usize) -> Option<Arc<PeaksLevel>> {
@@ -538,6 +568,15 @@ impl TimelineMediaService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pending_counts()
+    }
+
+    #[must_use]
+    pub fn asset_cache_status(&self, asset_id: &AssetId) -> AssetCacheStatus {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .asset_cache_status(asset_id)
     }
 
     /// Schedules missing visible `.peaks` levels and filmstrip keyframe tiles. Only light

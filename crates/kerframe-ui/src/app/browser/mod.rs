@@ -972,10 +972,6 @@ impl Browser {
         self.cards.set_busy_probe(probe);
     }
 
-    pub(super) fn selected_media_info(&self) -> Option<kerframe_core::AssetMetadata> {
-        self.info.clone()
-    }
-
     pub(super) fn clear_drag(&mut self) {
         self.drag.store(None);
     }

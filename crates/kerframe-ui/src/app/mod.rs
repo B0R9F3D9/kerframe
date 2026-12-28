@@ -2,6 +2,10 @@
 
 mod browser;
 pub use runtime::command_palette;
+use runtime::inspector;
+pub use runtime::inspector::{
+    AudioEffectKind, AudioEffectTarget, HexColorTarget, InspectorEffectKind, InspectorField,
+};
 mod headers;
 mod importing;
 mod media_panel;
@@ -53,9 +57,9 @@ use iced::Theme;
 use iced::widget::canvas;
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
-    ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, FitMode,
-    MarkerColor, MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId,
-    Transaction,
+    ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, EffectId,
+    FitMode, MarkerColor, MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs,
+    TrackId, Transaction,
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
@@ -419,6 +423,71 @@ pub enum Message {
     SetClipFit(FitMode),
     CommitGizmoEdit(Box<GizmoEdit>),
     WindowScaleFactor(f32),
+    InspectorCommit {
+        field: InspectorField,
+        value: f32,
+        gesture: bool,
+    },
+    InspectorBeginText(InspectorField),
+    InspectorText {
+        field: InspectorField,
+        text: String,
+    },
+    InspectorSubmitText(InspectorField),
+    InspectorCancelText(InspectorField),
+    InspectorCommand {
+        label: &'static str,
+        command: Box<EditCommand>,
+    },
+    InspectorAddColorGrade(ClipId),
+    InspectorColorReset {
+        clip_id: ClipId,
+        effect_id: EffectId,
+    },
+    InspectorAddEffect {
+        clip_id: ClipId,
+        kind: InspectorEffectKind,
+    },
+    InspectorReorderEffect {
+        clip_id: ClipId,
+        effect_id: EffectId,
+        direction: i32,
+    },
+    InspectorResetEffect {
+        clip_id: ClipId,
+        effect_id: EffectId,
+    },
+    InspectorRemoveEffect {
+        clip_id: ClipId,
+        effect_id: EffectId,
+    },
+    InspectorAddAudioEffect {
+        target: AudioEffectTarget,
+        kind: AudioEffectKind,
+    },
+    InspectorRemoveAudioEffect {
+        target: AudioEffectTarget,
+        index: usize,
+    },
+    InspectorDucking {
+        track_id: TrackId,
+        source_track_id: Option<TrackId>,
+    },
+    InspectorTruePeakEnabled(bool),
+    InspectorFreezeFrame(ClipId),
+    InspectorTimeRemapReverse(ClipId),
+    InspectorToggleSection(String),
+    InspectorHexInput {
+        target: HexColorTarget,
+        text: String,
+    },
+    InspectorHexSubmit(HexColorTarget),
+    InspectorTextContentInput {
+        clip_id: ClipId,
+        text: String,
+    },
+    InspectorTextContentSubmit(ClipId),
+    InspectorReveal(PathBuf),
 }
 
 impl TimelineMessage for Message {
@@ -537,6 +606,7 @@ struct TimelineKey {
 
 pub struct App {
     palette: command_palette::State,
+    inspector: inspector::State,
     browser: browser::Browser,
     cursor_tracker: Arc<Mutex<iced::Point>>,
     player_viewport: Arc<Mutex<(u32, u32)>>,
@@ -1379,6 +1449,7 @@ impl App {
     }
 
     fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
+        inspector::reset_inspector_editing(self);
         self.menu = None;
         self.gap_menu = None;
         self.marker_menu = None;
@@ -1565,7 +1636,8 @@ impl App {
     }
 
     fn edit_input_blocked(&self) -> bool {
-        self.rename_active()
+        self.inspector.text_input_active()
+            || self.rename_active()
             || self.marker_rename.is_some()
             || self.project_settings.is_some()
             || self.settings_modal.is_some()

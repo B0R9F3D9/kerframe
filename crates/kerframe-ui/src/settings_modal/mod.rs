@@ -21,7 +21,6 @@ use kerframe_render::device::GpuDiagnosticDetails;
 
 pub mod layout;
 pub mod tabs;
-mod wheel;
 mod widgets;
 pub(crate) use tabs::keymaps::{action_label, conflict_for, effective_chord};
 

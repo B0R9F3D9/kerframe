@@ -698,7 +698,7 @@ impl App {
                     max_inspector,
                 ))
                 .push(
-                    container(self.inspector_panel(&layout))
+                    container(super::inspector::inspector_panel(self, &layout))
                         .clip(true)
                         .width(Length::Fixed(layout.inspector_width_px * scale))
                         .height(Fill),

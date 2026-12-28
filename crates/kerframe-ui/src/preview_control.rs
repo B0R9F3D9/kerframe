@@ -35,6 +35,7 @@ pub enum InteractiveEditKind {
     MarkerDrag,
     Scrub,
     Gizmo,
+    InspectorDrag,
 }
 
 /// Active interactive edit identity exposed for a future `BusyInteractiveEdit` guard.
@@ -68,6 +69,7 @@ struct ControlState {
     viewport_height: u32,
     backend: Option<Arc<dyn PreviewBackend>>,
     active_edit: Option<ActiveInteractiveEdit>,
+    preview_project: Option<Arc<ProjectSnapshot>>,
     next_generation: u64,
     interactive_scrub: bool,
     scrub_downscale_enabled: bool,
@@ -146,13 +148,21 @@ impl ControllerInner {
     }
 
     fn base_request(state: &ControlState, playhead_us: TimeUs) -> PreviewRequest {
-        let project = state.snapshot.project();
+        let use_preview_project = state
+            .active_edit
+            .is_some_and(|edit| edit.kind == InteractiveEditKind::InspectorDrag);
+        let snapshot = if use_preview_project {
+            state.preview_project.as_ref().unwrap_or(&state.snapshot)
+        } else {
+            &state.snapshot
+        };
+        let project = snapshot.project();
         let (viewport_width, viewport_height) = fit_viewport(
             (state.viewport_width, state.viewport_height),
             (project.canvas.width, project.canvas.height),
         );
         PreviewRequest {
-            snapshot: Arc::clone(&state.snapshot),
+            snapshot: Arc::clone(snapshot),
             playhead_us,
             preview_scale: state.preview_scale,
             viewport_width,
@@ -295,6 +305,7 @@ impl PreviewController {
                 viewport_height: 0,
                 backend: None,
                 active_edit: None,
+                preview_project: None,
                 next_generation: 0,
                 interactive_scrub: false,
                 scrub_downscale_enabled: true,
@@ -422,6 +433,39 @@ impl PreviewController {
         self.inner.transport.clear_track_gain_preview();
     }
 
+    /// Publishes a transient modified project snapshot for an inspector drag without touching
+    /// the engine, `Project`, `Undo/Redo` or revision.
+    pub fn preview_inspector_project(&self, token: ActiveInteractiveEdit, project: Project) {
+        let mut state = self.inner.lock_state();
+        if !ControllerInner::token_is_current(&state, token)
+            || token.kind != InteractiveEditKind::InspectorDrag
+        {
+            return;
+        }
+        state.preview_project = Some(Arc::new(ProjectSnapshot::new(
+            state.snapshot.revision(),
+            project,
+        )));
+        self.inner.submit_locked(&mut state);
+    }
+
+    /// Ends an inspector drag, discarding its transient snapshot. When `submit_base` is set
+    /// the exact base preview is requested immediately (cancel/no-op); valid commits clear the
+    /// slot and let the caller's transaction request become final.
+    pub fn finish_inspector_edit(&self, token: ActiveInteractiveEdit, submit_base: bool) {
+        let mut state = self.inner.lock_state();
+        if !ControllerInner::token_is_current(&state, token)
+            || token.kind != InteractiveEditKind::InspectorDrag
+        {
+            return;
+        }
+        state.active_edit = None;
+        state.preview_project = None;
+        if submit_base {
+            self.inner.submit_locked(&mut state);
+        }
+    }
+
     /// Live clip-volume drag update written straight into the lock-free audio override.
     pub fn preview_clip_volume(&self, clip_id: &ClipId, volume: f32) {
         self.inner.transport.preview_clip_volume(clip_id, volume);
@@ -511,6 +555,7 @@ impl PreviewController {
         let mut state = self.inner.lock_state();
         state.snapshot = snapshot;
         state.active_edit = None;
+        state.preview_project = None;
         self.inner.override_slot.store(None);
         state.clear_scrub_timer();
         self.inner.wake.notify_all();
@@ -521,6 +566,7 @@ impl PreviewController {
     pub(crate) fn cancel_interactions(&self, submit: bool) {
         let mut state = self.inner.lock_state();
         state.active_edit = None;
+        state.preview_project = None;
         self.inner.override_slot.store(None);
         state.clear_scrub_timer();
         self.inner.wake.notify_all();
@@ -566,6 +612,7 @@ impl PreviewController {
             .is_some_and(|previous| self.inner.clear_override_generation(previous.generation));
         if kind != InteractiveEditKind::Scrub {
             let restore = state.interactive_scrub || cleared;
+            state.preview_project = None;
             state.clear_scrub_timer();
             self.inner.wake.notify_all();
             if restore {
@@ -631,6 +678,7 @@ impl PreviewController {
             return;
         }
         state.active_edit = None;
+        state.preview_project = None;
         let cleared = self.inner.clear_override_generation(token.generation);
         if submit_base && cleared {
             self.inner.submit_locked(&mut state);

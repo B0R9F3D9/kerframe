@@ -765,6 +765,12 @@ impl App {
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
         if matches!(message, Message::Action(Action::Close))
+            && !self.toast_hidden()
+            && self.inspector.cancel_active_input()
+        {
+            return Task::none();
+        }
+        if matches!(message, Message::Action(Action::Close))
             && self.selected_clips.is_empty()
             && !self.toast_hidden()
             && !self.edit_input_blocked()
@@ -875,6 +881,16 @@ impl App {
             )
         {
             self.close_top_menu();
+        }
+        if matches!(
+            message,
+            Message::Select(_)
+                | Message::SelectToggle(_)
+                | Message::SelectRange(_)
+                | Message::SelectMany(..)
+                | Message::SetInspectorTab(_)
+        ) {
+            super::inspector::reset_inspector_editing(self);
         }
         if matches!(
             message,
@@ -1917,6 +1933,32 @@ impl App {
             Message::StillPickFinished { token, path } => self.handle_still_pick(token, path),
             Message::StillExportFinished { path, result } => {
                 self.handle_still_finished(&path, result)
+            }
+            message @ (Message::InspectorCommit { .. }
+            | Message::InspectorBeginText(_)
+            | Message::InspectorText { .. }
+            | Message::InspectorSubmitText(_)
+            | Message::InspectorCancelText(_)
+            | Message::InspectorCommand { .. }
+            | Message::InspectorAddColorGrade(_)
+            | Message::InspectorColorReset { .. }
+            | Message::InspectorAddEffect { .. }
+            | Message::InspectorReorderEffect { .. }
+            | Message::InspectorResetEffect { .. }
+            | Message::InspectorRemoveEffect { .. }
+            | Message::InspectorAddAudioEffect { .. }
+            | Message::InspectorRemoveAudioEffect { .. }
+            | Message::InspectorDucking { .. }
+            | Message::InspectorTruePeakEnabled(_)
+            | Message::InspectorFreezeFrame(_)
+            | Message::InspectorTimeRemapReverse(_)
+            | Message::InspectorToggleSection(_)
+            | Message::InspectorHexInput { .. }
+            | Message::InspectorHexSubmit(_)
+            | Message::InspectorTextContentInput { .. }
+            | Message::InspectorTextContentSubmit(_)
+            | Message::InspectorReveal(_)) => {
+                super::inspector::handle_inspector_message(self, message)
             }
         }
     }
