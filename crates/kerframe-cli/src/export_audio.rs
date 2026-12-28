@@ -164,7 +164,7 @@ fn read_block(
 /// work while that worker decodes, mixes and measures the selected range.
 pub fn start_export_audio(
     project: &Project,
-    project_dir: PathBuf,
+    project_dir: Option<PathBuf>,
     config: &ExportConfig,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<Option<Box<dyn AudioSampleSource>>, RenderError> {
@@ -195,7 +195,7 @@ pub fn start_export_audio(
                 let _ = ready.send(Err(RenderError::ExportCancelled));
                 return;
             }
-            let provider = MediaAudioSource::new(Some(project_dir));
+            let provider = MediaAudioSource::new(project_dir);
             let result = if let Some(target_lufs) = target {
                 let settings = NormalizationOptions {
                     target_lufs,
@@ -297,7 +297,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(true));
         let mut source = start_export_audio(
             &project,
-            std::env::temp_dir(),
+            Some(std::env::temp_dir()),
             &config,
             Some(Arc::clone(&cancel)),
         )?

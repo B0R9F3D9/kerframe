@@ -4,8 +4,10 @@
 
 mod audio_source;
 mod export_audio;
+mod export_service;
 
 pub use export_audio::start_export_audio;
+pub use export_service::ExportService;
 #[cfg(feature = "playback")]
 mod stream_source;
 

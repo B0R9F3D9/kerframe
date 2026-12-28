@@ -1,0 +1,498 @@
+//! Background export orchestration: command channel, isolated GPU context and throttled status.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use kerframe_core::{
+    ArcSwapOption, ExportCommand, ExportConfig, ExportStage, ExportStatus, HardwareSettings,
+    ProjectSnapshot,
+};
+use kerframe_media::MediaEngine;
+use kerframe_render::export::{
+    export_audio_only, export_video_prefetched_device, resolve_export_config,
+};
+use kerframe_render::{ExportOptions, GpuContext};
+use kerframe_ui::export_modal::{ExportBridge, ExportProjectSnapshot};
+use tokio::sync::mpsc;
+
+use crate::start_export_audio;
+
+const STATUS_THROTTLE: Duration = Duration::from_millis(250);
+
+/// Owns the export command worker and hands the UI a channel-only bridge.
+pub struct ExportService {
+    bridge: ExportBridge,
+    wake_tx: mpsc::Sender<ExportCommand>,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ExportService {
+    pub fn new() -> Self {
+        let (command_tx, command_rx) = mpsc::channel(16);
+        let (status_tx, status_rx) = mpsc::unbounded_channel();
+        let snapshot = Arc::new(ArcSwapOption::<ExportProjectSnapshot>::empty());
+        let bridge = ExportBridge::new(command_tx.clone(), status_rx, snapshot);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker_snapshot = Arc::clone(&bridge.snapshot);
+        let worker = std::thread::Builder::new()
+            .name("kerframe-export-service".to_owned())
+            .spawn(move || {
+                service_loop(command_rx, status_tx, worker_snapshot, worker_shutdown);
+            })
+            .ok();
+        Self {
+            bridge,
+            wake_tx: command_tx,
+            shutdown,
+            worker,
+        }
+    }
+
+    #[must_use]
+    pub fn bridge(&self) -> ExportBridge {
+        self.bridge.clone()
+    }
+}
+
+impl Default for ExportService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ExportService {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.wake_tx.try_send(ExportCommand::CancelExport);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.bridge.clear_snapshot();
+    }
+}
+
+struct ActiveJob {
+    cancel: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+fn failed_status(
+    job_id: impl Into<String>,
+    output_path: Option<&str>,
+    error: impl Into<String>,
+) -> ExportStatus {
+    ExportStatus {
+        job_id: job_id.into(),
+        stage: ExportStage::Failed,
+        error: Some(error.into()),
+        output_path: output_path.map(str::to_owned),
+        ..ExportStatus::default()
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "service thread owns its receiver, status sender and snapshot handle"
+)]
+fn service_loop(
+    mut commands: mpsc::Receiver<ExportCommand>,
+    status_tx: mpsc::UnboundedSender<ExportStatus>,
+    snapshot: Arc<ArcSwapOption<ExportProjectSnapshot>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut active: Option<ActiveJob> = None;
+    let mut next_job_id = 0_u64;
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(command) = commands.blocking_recv() else {
+            break;
+        };
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        match command {
+            ExportCommand::CancelExport => {
+                if let Some(job) = active.take() {
+                    job.cancel.store(true, Ordering::Release);
+                    let _ = job.handle.join();
+                }
+            }
+            ExportCommand::StartExport(config) => {
+                if let Some(job) = active.take() {
+                    if job.handle.is_finished() {
+                        let _ = job.handle.join();
+                    } else {
+                        active = Some(job);
+                    }
+                }
+                next_job_id = next_job_id.wrapping_add(1).max(1);
+                let job_id = format!("export-{next_job_id}");
+                if active.is_some() {
+                    let _ = status_tx.send(failed_status(
+                        job_id,
+                        Some(&config.output_path),
+                        "An export job is already running",
+                    ));
+                    continue;
+                }
+                let Some(snapshot_value) = snapshot.load_full() else {
+                    let _ = status_tx.send(failed_status(
+                        job_id,
+                        Some(&config.output_path),
+                        "No project snapshot available for export",
+                    ));
+                    continue;
+                };
+                let resolved = match resolve_export_config(
+                    snapshot_value.project.project(),
+                    &config,
+                    &snapshot_value.encoders,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        let _ = status_tx.send(failed_status(
+                            job_id,
+                            Some(&config.output_path),
+                            error.to_string(),
+                        ));
+                        continue;
+                    }
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                let thread_cancel = Arc::clone(&cancel);
+                let thread_status_tx = status_tx.clone();
+                let thread_job_id = job_id.clone();
+                let project = Arc::clone(&snapshot_value.project);
+                let project_dir = snapshot_value.project_dir.clone();
+                let hardware = snapshot_value.hardware.clone();
+                let handle = std::thread::Builder::new()
+                    .name("kerframe-export".to_owned())
+                    .spawn(move || {
+                        run_export_job(
+                            &thread_job_id,
+                            project,
+                            project_dir,
+                            hardware,
+                            resolved,
+                            thread_cancel,
+                            thread_status_tx,
+                        );
+                    });
+                match handle {
+                    Ok(handle) => active = Some(ActiveJob { cancel, handle }),
+                    Err(error) => {
+                        let _ = status_tx.send(failed_status(
+                            job_id,
+                            Some(&config.output_path),
+                            format!("failed to spawn export worker: {error}"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(job) = active.take() {
+        job.cancel.store(true, Ordering::Release);
+        let _ = job.handle.join();
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "export thread owns its snapshot/config and drops them before exit"
+)]
+fn run_export_job(
+    job_id: &str,
+    project: Arc<ProjectSnapshot>,
+    project_dir: Option<PathBuf>,
+    hardware: HardwareSettings,
+    config: ExportConfig,
+    cancel: Arc<AtomicBool>,
+    status_tx: mpsc::UnboundedSender<ExportStatus>,
+) {
+    let output_path = PathBuf::from(&config.output_path);
+    let existed_before = output_path.exists();
+    let send_failed = |error: String| {
+        let _ = status_tx.send(failed_status(job_id, Some(&config.output_path), error));
+    };
+    let audio = match start_export_audio(
+        project.project(),
+        project_dir.clone(),
+        &config,
+        Some(Arc::clone(&cancel)),
+    ) {
+        Ok(audio) => audio,
+        Err(error) => {
+            send_failed(error.to_string());
+            return;
+        }
+    };
+    let options = ExportOptions {
+        job_id: job_id.to_owned(),
+        cancel: Some(Arc::clone(&cancel)),
+        ..ExportOptions::default()
+    };
+    let result = if config.include_video {
+        let context = match GpuContext::new_for_export(&hardware) {
+            Ok(context) => context,
+            Err(error) => {
+                send_failed(error.to_string());
+                return;
+            }
+        };
+        let decode_hardware = hardware;
+        let decode_dir = project_dir;
+        let provider = move || {
+            let mut engine = MediaEngine::new().with_hardware_settings(&decode_hardware);
+            if let Some(dir) = decode_dir {
+                engine = engine.with_project_dir(dir);
+            }
+            engine
+        };
+        let mut emit = throttled_emitter(job_id, &status_tx);
+        let outcome = context.with_export_compositor(|device, queue, compositor| {
+            export_video_prefetched_device(
+                device,
+                queue,
+                compositor,
+                project.project(),
+                &config,
+                provider,
+                audio,
+                &options,
+                &mut emit,
+            )
+        });
+        drop(context);
+        outcome
+    } else {
+        let mut emit = throttled_emitter(job_id, &status_tx);
+        export_audio_only(project.project(), &config, audio, &options, &mut emit)
+    };
+    if let Err(error) = result {
+        tracing::warn!(job_id, %error, "export job failed");
+        if !existed_before && output_path.exists() {
+            let _ = std::fs::remove_file(Path::new(&config.output_path));
+        }
+    }
+}
+
+fn throttled_emitter<'a>(
+    job_id: &'a str,
+    status_tx: &'a mpsc::UnboundedSender<ExportStatus>,
+) -> impl FnMut(ExportStatus) + 'a {
+    let mut last_emit = Instant::now()
+        .checked_sub(STATUS_THROTTLE)
+        .unwrap_or_else(Instant::now);
+    let mut last_stage: Option<ExportStage> = None;
+    move |mut status: ExportStatus| {
+        status.job_id = job_id.to_owned();
+        let terminal = matches!(
+            status.stage,
+            ExportStage::Completed | ExportStage::Failed | ExportStage::Cancelled
+        );
+        let stage_changed = last_stage != Some(status.stage);
+        if terminal || stage_changed || last_emit.elapsed() >= STATUS_THROTTLE {
+            last_stage = Some(status.stage);
+            last_emit = Instant::now();
+            let _ = status_tx.send(status);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kerframe_core::{
+        CanvasSettings, EncoderCapabilities, EncoderInfo, EncoderKind, EncoderSelection,
+        ExportCommand, ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, Project,
+        ProjectSnapshot, RateControl, Rational,
+    };
+    use kerframe_media::detect_software_encoders;
+
+    use super::{ExportBridge, ExportProjectSnapshot, ExportService};
+
+    fn available_h264_encoder() -> Option<EncoderInfo> {
+        detect_software_encoders()
+            .into_iter()
+            .find(|info| info.available && info.codec == "h264")
+    }
+
+    fn test_bridge(service: &ExportService, dir: &std::path::Path) -> (ExportBridge, String) {
+        let encoder = available_h264_encoder().expect("h264 software encoder");
+        let project = Project::new(CanvasSettings {
+            width: 64,
+            height: 64,
+            fps: Rational::new(30, 1),
+            ..CanvasSettings::default()
+        });
+        let snapshot = ExportProjectSnapshot {
+            project: std::sync::Arc::new(ProjectSnapshot::new(1, project)),
+            project_dir: Some(dir.to_path_buf()),
+            hardware: kerframe_core::HardwareSettings::default(),
+            encoders: std::sync::Arc::from([encoder]),
+        };
+        let bridge = service.bridge();
+        bridge.publish(snapshot);
+        let output = dir.join("out.mp4").to_string_lossy().into_owned();
+        (bridge, output)
+    }
+
+    async fn wait_terminal(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExportStatus>,
+    ) -> ExportStatus {
+        loop {
+            let status = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("export status timeout")
+                .expect("export status channel closed");
+            if matches!(
+                status.stage,
+                ExportStage::Completed | ExportStage::Failed | ExportStage::Cancelled
+            ) {
+                return status;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn export_service_completes_and_rejects_concurrent_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if available_h264_encoder().is_none() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let service = ExportService::new();
+        let (bridge, output) = test_bridge(&service, dir.path());
+        let mut rx = bridge
+            .status_rx
+            .lock()
+            .await
+            .take()
+            .ok_or("status receiver already taken")?;
+        let config = sample_config(&output);
+        bridge
+            .command_tx
+            .send(ExportCommand::StartExport(config.clone()))
+            .await?;
+        bridge
+            .command_tx
+            .send(ExportCommand::StartExport(config))
+            .await?;
+        let mut saw_busy = false;
+        let mut completed = None;
+        while completed.is_none() {
+            let status = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await?
+                .ok_or("status channel closed")?;
+            if status.stage == ExportStage::Failed {
+                if status.error.as_deref() == Some("An export job is already running") {
+                    saw_busy = true;
+                } else {
+                    return Err(format!("export failed: {:?}", status.error).into());
+                }
+            }
+            if status.stage == ExportStage::Completed {
+                completed = Some(status);
+            }
+        }
+        assert!(saw_busy, "second StartExport must report busy error");
+        assert!(std::path::Path::new(&output).exists());
+        assert!(completed.is_some_and(|s| s.progress >= 1.0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_active_export_and_allows_next_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if available_h264_encoder().is_none() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let service = ExportService::new();
+        let (bridge, output) = test_bridge(&service, dir.path());
+        let mut rx = bridge
+            .status_rx
+            .lock()
+            .await
+            .take()
+            .ok_or("status receiver already taken")?;
+        bridge
+            .command_tx
+            .send(ExportCommand::StartExport(sample_config(&output)))
+            .await?;
+        bridge.command_tx.send(ExportCommand::CancelExport).await?;
+        let status = wait_terminal(&mut rx).await;
+        assert!(matches!(
+            status.stage,
+            ExportStage::Cancelled | ExportStage::Completed
+        ));
+        if status.stage == ExportStage::Cancelled {
+            assert!(!std::path::Path::new(&output).exists());
+        }
+        let second = dir.path().join("second.mp4").to_string_lossy().into_owned();
+        bridge
+            .command_tx
+            .send(ExportCommand::StartExport(sample_config(&second)))
+            .await?;
+        let status = wait_terminal(&mut rx).await;
+        assert_eq!(status.stage, ExportStage::Completed);
+        Ok(())
+    }
+
+    fn sample_config(output: &str) -> ExportConfig {
+        ExportConfig {
+            output_path: output.to_owned(),
+            codec: "h264".to_owned(),
+            encoder_id: EncoderSelection::AutoHw,
+            rate_control: RateControl::Vbr {
+                target_kbps: 1_500,
+                max_kbps: None,
+            },
+            ..ExportConfig::default()
+        }
+    }
+
+    #[test]
+    fn unsupported_pixel_format_is_rejected_before_spawn() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let caps = EncoderCapabilities {
+            supported_pixel_formats: vec![ExportPixelFormat::Yuv420p10le],
+            ..EncoderCapabilities::default()
+        };
+        let info = EncoderInfo {
+            id: "libopenh264".to_owned(),
+            codec: "h264".to_owned(),
+            kind: EncoderKind::Software,
+            available: true,
+            reason: None,
+            measured_ms: None,
+            capabilities: caps,
+        };
+        let project = Project::new(CanvasSettings {
+            width: 64,
+            height: 64,
+            fps: Rational::new(30, 1),
+            ..CanvasSettings::default()
+        });
+        let config = ExportConfig {
+            output_path: "bad.mp4".to_owned(),
+            codec: "h264".to_owned(),
+            encoder_id: EncoderSelection::Specific("libopenh264".to_owned()),
+            pixel_format: ExportPixelFormat::Yuv420p,
+            ..ExportConfig::default()
+        };
+        assert!(
+            kerframe_render::export::resolve_export_config(&project, &config, &[info]).is_err()
+        );
+        Ok(())
+    }
+}

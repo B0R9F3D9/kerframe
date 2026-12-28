@@ -443,13 +443,18 @@ fn run_editor(
             .map_err(|error| error.to_string())
         }),
     };
-    let result = kerframe_ui::app::run_editor_with_diagnostics(
+    let export_service = kerframe_cli::ExportService::new();
+    let export_bridge = export_service.bridge();
+    tracing::info!("export_service_ready");
+    let result = kerframe_ui::app::run_editor_with_diagnostics_and_export(
         options,
         Some(playback_factory),
         Some(Arc::clone(recovery_snapshot)),
         Some(&device_lost_handler),
         Some(Arc::new(service)),
+        Some(export_bridge),
     );
+    drop(export_service);
     let outcome = device_lost_outcome
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -721,7 +726,7 @@ fn run_render(
     let export_options = ExportOptions::default();
     let audio = kerframe_cli::start_export_audio(
         project,
-        project_dir.clone(),
+        Some(project_dir.clone()),
         &config,
         export_options.cancel.clone(),
     )?;
