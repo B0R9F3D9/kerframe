@@ -1422,3 +1422,131 @@ fn export_applies_output_geometry_fps_and_nonprogressive_m4v() {
         .collect();
     assert_eq!(media_and_index, [b"mdat", b"moov"]);
 }
+
+#[test]
+fn smart_cut_stats_follow_config_and_invalid_configs_never_create_output() {
+    require_ffmpeg();
+    let (encoder, rate_control) = pick_h264_encoder();
+    let (gpu, compositor) = setup();
+    let dir = TempDir::new("smart_cut_stats");
+    let project = export_project(160, 90, 100_000);
+
+    for (enabled, file, expect_stats) in [
+        (true, "smart_on.mp4", true),
+        (false, "smart_off.mp4", false),
+    ] {
+        let path = dir.join(file);
+        let config = ExportConfig {
+            output_path: path.to_string_lossy().into_owned(),
+            codec: "h264".to_owned(),
+            encoder_id: kerframe_core::EncoderSelection::Specific(encoder.clone()),
+            rate_control: rate_control.clone(),
+            preset: Some("ultrafast".to_owned()),
+            smart_cut: enabled,
+            ..ExportConfig::default()
+        };
+        let mut statuses = Vec::new();
+        let report = kerframe_render::export_video_prefetched(
+            &gpu,
+            &compositor,
+            &project,
+            &config,
+            || export_provider(160, 90),
+            None,
+            &ExportOptions::default(),
+            &mut |status| statuses.push(status),
+        )
+        .expect("smart cut status export");
+        let last = statuses.last().expect("terminal status");
+        assert_eq!(last.stage, ExportStage::Completed);
+        if expect_stats {
+            let stats = last.smart_cut.as_ref().expect("smart cut stats present");
+            assert_eq!(stats.total_frames, report.total_frames);
+            assert!(
+                stats
+                    .fallback_reason
+                    .as_deref()
+                    .is_some_and(|reason| !reason.is_empty())
+            );
+        } else {
+            assert!(last.smart_cut.is_none());
+        }
+    }
+
+    let invalid_path = dir.join("invalid.mp4");
+    for (label, config) in [
+        (
+            "openh264 CRF",
+            ExportConfig {
+                output_path: invalid_path.to_string_lossy().into_owned(),
+                codec: "h264".to_owned(),
+                encoder_id: kerframe_core::EncoderSelection::Specific("libopenh264".to_owned()),
+                rate_control: RateControl::Crf { crf: 18.0 },
+                ..ExportConfig::default()
+            },
+        ),
+        (
+            "openh264 10-bit",
+            ExportConfig {
+                output_path: invalid_path.to_string_lossy().into_owned(),
+                codec: "h264".to_owned(),
+                encoder_id: kerframe_core::EncoderSelection::Specific("libopenh264".to_owned()),
+                pixel_format: ExportPixelFormat::Yuv420p10le,
+                rate_control: RateControl::Cbr { bitrate_kbps: 2000 },
+                ..ExportConfig::default()
+            },
+        ),
+        (
+            "alpha without support",
+            ExportConfig {
+                output_path: invalid_path.to_string_lossy().into_owned(),
+                container: kerframe_core::ExportContainer::Mov,
+                codec: "h264".to_owned(),
+                export_alpha: true,
+                ..ExportConfig::default()
+            },
+        ),
+    ] {
+        let result = export_video(
+            &gpu,
+            &compositor,
+            &project,
+            &config,
+            &mut export_provider(160, 90),
+            None,
+            &mut |_| {},
+        );
+        assert!(
+            matches!(result, Err(RenderError::ExportConfig(_))),
+            "{label}: {result:?}"
+        );
+        assert!(!invalid_path.exists(), "{label} left an output file");
+    }
+}
+
+#[test]
+fn audio_only_entry_does_not_require_gpu() {
+    let dir = TempDir::new("audio_only_no_gpu");
+    let project = export_project(160, 90, 300_000);
+    let path = dir.join("sound.mp4");
+    let config = ExportConfig {
+        output_path: path.to_string_lossy().into_owned(),
+        include_video: false,
+        include_audio: true,
+        target_lufs: None,
+        ..ExportConfig::default()
+    };
+    let report = kerframe_render::export_audio_only(
+        &project,
+        &config,
+        Some(Box::new(SilentSource)),
+        &ExportOptions::default(),
+        &mut |_| {},
+    )
+    .expect("audio-only export without GPU");
+    assert_eq!((report.width, report.height), (0, 0));
+    assert_eq!(report.frames_rendered, 0);
+    let probe = kerframe_media::probe_file(&path).expect("probe audio-only output");
+    assert_eq!(probe.kind, AssetKind::Audio);
+    assert_eq!(probe.metadata.audio_streams.len(), 1);
+}
