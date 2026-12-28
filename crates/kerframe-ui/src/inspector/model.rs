@@ -33,28 +33,7 @@ pub enum AudioEffectKind {
     PeakLimiter,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HexColorTarget {
-    Border(ClipId),
-    Text(ClipId),
-    EffectKey {
-        clip_id: ClipId,
-        effect_id: EffectId,
-    },
-}
-
-impl HexColorTarget {
-    #[must_use]
-    pub(super) fn key(&self) -> String {
-        match self {
-            Self::Border(id) => format!("border-color:{id}"),
-            Self::Text(id) => format!("text-color:{id}"),
-            Self::EffectKey { clip_id, effect_id } => {
-                format!("effect-key-color:{clip_id}:{effect_id}")
-            }
-        }
-    }
-}
+pub use crate::widgets::color_picker::ColorPickerTarget as HexColorTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct AudioEffectParamSpec {

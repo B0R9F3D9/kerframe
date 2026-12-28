@@ -84,6 +84,7 @@ use crate::timeline::{
 use crate::timeline_media::TimelineMediaService;
 use crate::transport::{Transport, TransportPlaybackEvent};
 use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
+use crate::widgets::color_picker::{ColorPickerEvent, ColorPickerState};
 
 #[derive(Default, Clone)]
 struct TimelineClipboard {
@@ -488,6 +489,7 @@ pub enum Message {
     },
     InspectorTextContentSubmit(ClipId),
     InspectorReveal(PathBuf),
+    ColorPicker(ColorPickerEvent),
 }
 
 impl TimelineMessage for Message {
@@ -607,6 +609,7 @@ struct TimelineKey {
 pub struct App {
     palette: command_palette::State,
     inspector: inspector::State,
+    color_picker: ColorPickerState,
     browser: browser::Browser,
     cursor_tracker: Arc<Mutex<iced::Point>>,
     player_viewport: Arc<Mutex<(u32, u32)>>,
@@ -1637,6 +1640,7 @@ impl App {
 
     fn edit_input_blocked(&self) -> bool {
         self.inspector.text_input_active()
+            || self.color_picker.is_open()
             || self.rename_active()
             || self.marker_rename.is_some()
             || self.project_settings.is_some()

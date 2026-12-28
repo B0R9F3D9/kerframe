@@ -746,13 +746,8 @@ impl App {
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         let was_hidden = self.toast_hidden();
-        if matches!(
-            message,
-            Message::Settings(SettingsMessage::Open)
-                | Message::OpenProjectSettings
-                | Message::CloseRequested
-        ) {
-            self.palette.close();
+        if super::inspector::pre_update(self, &message) {
+            return Task::none();
         }
         let task = self.handle_message(message);
         if was_hidden != self.toast_hidden() {
@@ -1957,9 +1952,8 @@ impl App {
             | Message::InspectorHexSubmit(_)
             | Message::InspectorTextContentInput { .. }
             | Message::InspectorTextContentSubmit(_)
-            | Message::InspectorReveal(_)) => {
-                super::inspector::handle_inspector_message(self, message)
-            }
+            | Message::InspectorReveal(_)
+            | Message::ColorPicker(_)) => super::inspector::handle_inspector_message(self, message),
         }
     }
 }

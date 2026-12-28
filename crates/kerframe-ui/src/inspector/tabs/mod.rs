@@ -15,12 +15,13 @@ use kerframe_core::Rgba;
 
 use super::scrub::ScrubField;
 use super::{
-    field_input_id, format_field_value, format_hex_rgba, hex_input_id,
+    field_input_id, format_field_value,
     model::{HexColorTarget, InspectorField},
 };
 use crate::app::Message;
 use crate::fonts;
 use crate::style;
+use crate::widgets::color_picker::{ColorPickerEvent, color_field_row};
 use crate::widgets::wheel::WheelPickList;
 
 pub(super) fn section<'a>(
@@ -242,58 +243,20 @@ pub(super) fn hex_color_row<'a>(
     target: HexColorTarget,
     color: Rgba,
 ) -> Element<'a, Message> {
-    let s = host.insp_tokens().ui_scale;
     let key = target.key();
-    let draft = host
-        .insp_inspector()
-        .draft(&key)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format_hex_rgba(color));
-    let input_target = target.clone();
-    let submit_target = target;
-    let tokens = host.insp_tokens().clone();
-    let input = text_input("#RRGGBBAA", &draft)
-        .id(hex_input_id(&input_target))
-        .size(style::FONT_HUD * s)
-        .font(fonts::GEIST_MONO)
-        .padding([2. * s, 4. * s])
-        .on_input(move |text| Message::InspectorHexInput {
-            target: input_target.clone(),
-            text,
-        })
-        .on_submit(Message::InspectorHexSubmit(submit_target))
-        .style(move |_, status| {
-            style::input_numeric(
-                &tokens,
-                matches!(status, text_input::Status::Focused { .. }),
-            )
-        });
-    let swatch = container(space())
-        .width(Length::Fixed(18. * s))
-        .height(Length::Fixed(18. * s))
-        .style(move |_| container::Style {
-            background: Some(iced::Color::from_rgba(color.r, color.g, color.b, color.a).into()),
-            border: iced::Border {
-                color: host.insp_tokens().ui.border_strong.to_iced(),
-                width: host.insp_tokens().metrics.border_width,
-                radius: host.insp_tokens().metrics.radius_sm.into(),
-            },
-            ..Default::default()
-        });
-    row![
-        text(label)
-            .size(12. * s)
-            .width(Length::Fixed(84. * s))
-            .wrapping(text::Wrapping::None)
-            .color(host.insp_tokens().ui.text_secondary.to_iced()),
-        space().width(Length::Fixed(16. * s)),
-        container(input).width(Fill),
-        swatch,
-    ]
-    .spacing(4. * s)
-    .align_y(Alignment::Center)
-    .height(Length::Fixed(style::CONTROL_HEIGHT * s))
-    .into()
+    let draft = host.insp_inspector().draft(&key).map(str::to_owned);
+    let open = host.insp_color_picker().is_open_for(&target);
+    let on_event: Arc<dyn Fn(ColorPickerEvent) -> Message + Send + Sync> =
+        Arc::new(Message::ColorPicker);
+    color_field_row(
+        host.insp_tokens(),
+        label,
+        target,
+        color,
+        draft.as_deref(),
+        open,
+        &on_event,
+    )
 }
 
 pub(super) fn segmented_row<'a>(

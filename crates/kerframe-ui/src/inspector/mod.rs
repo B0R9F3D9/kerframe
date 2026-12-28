@@ -1,11 +1,13 @@
 //! Property inspector: tabs, drag-to-scrub controls and audio/color/effect editing.
 
+mod color_picker;
 mod model;
 mod scrub;
 mod tabs;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use color_picker::{color_picker_overlay, handle_color_picker_message, pre_update};
 pub use model::{
     AudioEffectKind, AudioEffectTarget, HexColorTarget, InspectorEffectKind, InspectorField,
 };
@@ -28,6 +30,7 @@ use crate::InspectorTab;
 use crate::UiLayout;
 use crate::app::{App, Message};
 use crate::preview_control::PreviewController;
+use crate::widgets::color_picker::{ColorPickerState, parse_hex_rgba};
 use crate::{app::PanelKind, fonts, style};
 const MAX_UI_AUDIO_EFFECTS: usize = 16;
 
@@ -38,6 +41,12 @@ pub(crate) trait InspectorHost {
     fn insp_snapshot(&self) -> &Arc<ProjectSnapshot>;
     fn insp_inspector(&self) -> &State;
     fn insp_inspector_mut(&mut self) -> &mut State;
+    fn insp_color_picker(&self) -> &ColorPickerState;
+    fn insp_color_picker_mut(&mut self) -> &mut ColorPickerState;
+    fn insp_close_palette(&mut self);
+    fn insp_prepare_color_picker_open(&mut self);
+    fn insp_effective_layout(&self, size: iced::Size) -> UiLayout;
+    fn insp_pointer_position(&self) -> Option<iced::Point>;
     fn insp_preview_controller(&self) -> &Arc<PreviewController>;
     fn insp_engine(&self) -> &ProjectEngine;
     fn insp_layout(&self) -> &UiLayout;
@@ -58,6 +67,7 @@ pub(crate) trait InspectorHost {
         &mut self,
         tx: Transaction,
     ) -> Result<ApplyOutcome, CoreError>;
+    fn insp_end_undo_coalescing_series(&mut self);
     fn insp_record_action_error(&mut self, message: String);
     fn insp_tab<'a>(&'a self, label: &'a str, active: bool, msg: Message) -> Element<'a, Message>;
     fn insp_panel_header<'a>(
@@ -116,6 +126,38 @@ impl InspectorHost for App {
 
     fn insp_inspector_mut(&mut self) -> &mut State {
         &mut self.inspector
+    }
+
+    fn insp_color_picker(&self) -> &ColorPickerState {
+        &self.color_picker
+    }
+
+    fn insp_color_picker_mut(&mut self) -> &mut ColorPickerState {
+        &mut self.color_picker
+    }
+
+    fn insp_close_palette(&mut self) {
+        self.palette.close();
+    }
+
+    fn insp_prepare_color_picker_open(&mut self) {
+        self.palette.close();
+        self.menu = None;
+        self.gap_menu = None;
+        self.marker_menu = None;
+        self.panel_menu = None;
+        self.media_menu = None;
+        self.browser.set_options_closed();
+        self.close_top_menu();
+    }
+
+    fn insp_effective_layout(&self, size: iced::Size) -> UiLayout {
+        self.effective_layout(size)
+    }
+
+    fn insp_pointer_position(&self) -> Option<iced::Point> {
+        let point = self.cursor_tracker.lock().ok().map(|point| *point)?;
+        (point != iced::Point::ORIGIN).then_some(point)
     }
 
     fn insp_preview_controller(&self) -> &Arc<PreviewController> {
@@ -178,6 +220,10 @@ impl InspectorHost for App {
         tx: Transaction,
     ) -> Result<ApplyOutcome, CoreError> {
         App::apply_gesture_transaction(self, tx)
+    }
+
+    fn insp_end_undo_coalescing_series(&mut self) {
+        self.engine.end_undo_coalescing_series();
     }
 
     fn insp_record_action_error(&mut self, message: String) {
@@ -323,11 +369,6 @@ impl State {
 #[must_use]
 fn field_input_id(field: &InspectorField) -> iced::widget::Id {
     iced::widget::Id::from(format!("inspector-field:{}", field.key()))
-}
-
-#[must_use]
-fn hex_input_id(target: &HexColorTarget) -> iced::widget::Id {
-    iced::widget::Id::from(format!("inspector-hex:{}", target.key()))
 }
 
 #[must_use]
@@ -765,28 +806,12 @@ fn handle_inspector_hex_submit(
         .to_owned();
     let current = hex_color_for(host.insp_snapshot().project(), target);
     let parsed = parse_hex_rgba(&draft).or(current);
-    let Some(color) = parsed else {
+    let Some(color) = parsed.map(|color| color_picker::normalize_target_color(target, color))
+    else {
         host.insp_record_action_error("Invalid hex color".to_owned());
         return Task::none();
     };
-    let command = match target {
-        HexColorTarget::Border(clip_id) => Some(EditCommand::SetProperty {
-            change: PropertyChange::LayerBorderColor {
-                clip_id: clip_id.clone(),
-                value: color,
-            },
-        }),
-        HexColorTarget::Text(clip_id) => {
-            text_color_command(host.insp_snapshot().project(), clip_id, color)
-        }
-        HexColorTarget::EffectKey { clip_id, effect_id } => Some(EditCommand::SetProperty {
-            change: PropertyChange::EffectKeyColor {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                value: color,
-            },
-        }),
-    };
+    let command = color_picker::color_command(host.insp_snapshot().project(), target, color);
     host.insp_inspector_mut().clear_draft(&key);
     match command {
         Some(command) => handle_inspector_command(host, "Color", vec![command]),
@@ -1082,6 +1107,7 @@ pub(super) fn handle_inspector_message(
             },
             Message::Revealed,
         ),
+        Message::ColorPicker(event) => handle_color_picker_message(host, event),
         _ => Task::none(),
     }
 }
@@ -1462,59 +1488,6 @@ fn reset_effect_commands(clip: &Clip, effect: &Effect) -> Vec<EditCommand> {
     commands
 }
 
-fn parse_hex_rgba(text: &str) -> Option<Rgba> {
-    let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
-    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let channel = |byte: &str| {
-        u8::from_str_radix(byte, 16)
-            .ok()
-            .map(|v| f32::from(v) / 255.0)
-    };
-    let digits: Vec<char> = hex.chars().collect();
-    let (r, g, b, a) = match digits.len() {
-        3 | 4 => {
-            let value = |index: usize| {
-                digits[index]
-                    .to_digit(16)
-                    .map(|v| (v * 17) as u8)
-                    .map(|v| f32::from(v) / 255.0)
-            };
-            (
-                value(0)?,
-                value(1)?,
-                value(2)?,
-                if digits.len() == 4 { value(3)? } else { 1.0 },
-            )
-        }
-        6 | 8 => (
-            channel(&hex[0..2])?,
-            channel(&hex[2..4])?,
-            channel(&hex[4..6])?,
-            if digits.len() == 8 {
-                channel(&hex[6..8])?
-            } else {
-                1.0
-            },
-        ),
-        _ => return None,
-    };
-    Some(Rgba::new(r, g, b, a))
-}
-
-#[must_use]
-fn format_hex_rgba(color: Rgba) -> String {
-    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!(
-        "#{:02x}{:02x}{:02x}{:02x}",
-        channel(color.r),
-        channel(color.g),
-        channel(color.b),
-        channel(color.a)
-    )
-}
-
 fn hex_color_for(project: &Project, target: &HexColorTarget) -> Option<Rgba> {
     match target {
         HexColorTarget::Border(id) => Some(project.find_clip(id)?.2.layer_params.border_color),
@@ -1528,18 +1501,6 @@ fn hex_color_for(project: &Project, target: &HexColorTarget) -> Option<Rgba> {
             }
         }
     }
-}
-
-/// Replaces only the color in a text clip, preserving text and other style fields.
-fn text_color_command(project: &Project, id: &ClipId, color: Rgba) -> Option<EditCommand> {
-    let mut data = project.find_clip(id)?.2.text()?.clone();
-    data.style.color = color;
-    Some(EditCommand::SetProperty {
-        change: PropertyChange::TextClip {
-            clip_id: id.clone(),
-            value: data,
-        },
-    })
 }
 
 /// Replaces only the text content in a text clip.

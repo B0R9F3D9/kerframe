@@ -1,5 +1,7 @@
 //! Inspector widget, tab and live-preview tests.
 
+mod color_picker;
+
 use std::sync::Arc;
 
 use iced::advanced::layout::{self, Layout};
@@ -14,7 +16,8 @@ use iced::{Element, Point, Rectangle, Size, mouse};
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioEffect, AudioStreamInfo,
     CanvasSettings, Clip, ClipId, ColorMatrix, ColorPrimaries, ColorRange, EffectKind, EffectParam,
-    PixelFormat, Project, Rational, TextClipData, Track, TrackId, TrackKind, TransferFunction,
+    PixelFormat, Project, Rational, Rgba, TextClipData, Track, TrackId, TrackKind,
+    TransferFunction,
 };
 
 use super::format_field_value;
@@ -210,6 +213,18 @@ fn send_event(
         cursor,
         Rectangle::new(Point::ORIGIN, SIZE),
     )
+}
+
+fn mount_in(
+    widget: &mut Element<'static, Message>,
+    tree: &mut Tree,
+    renderer: &iced::Renderer,
+    size: Size,
+) -> layout::Node {
+    tree.diff(widget.as_widget());
+    widget
+        .as_widget_mut()
+        .layout(tree, renderer, &layout::Limits::new(Size::ZERO, size))
 }
 
 fn send_event_in(
