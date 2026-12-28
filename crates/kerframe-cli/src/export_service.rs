@@ -277,7 +277,12 @@ fn run_export_job(
         export_audio_only(project.project(), &config, audio, &options, &mut emit)
     };
     if let Err(error) = result {
-        tracing::warn!(job_id, %error, "export job failed");
+        if matches!(error, kerframe_render::RenderError::ExportCancelled) {
+            tracing::info!(job_id, "export job cancelled");
+        } else {
+            tracing::warn!(job_id, %error, "export job failed");
+        }
+
         if !existed_before && output_path.exists() {
             let _ = std::fs::remove_file(Path::new(&config.output_path));
         }
@@ -334,6 +339,15 @@ mod tests {
             fps: Rational::new(30, 1),
             ..CanvasSettings::default()
         });
+        publish_project(service, dir, project, encoder)
+    }
+
+    fn publish_project(
+        service: &ExportService,
+        dir: &std::path::Path,
+        project: Project,
+        encoder: EncoderInfo,
+    ) -> (ExportBridge, String) {
         let snapshot = ExportProjectSnapshot {
             project: std::sync::Arc::new(ProjectSnapshot::new(1, project)),
             project_dir: Some(dir.to_path_buf()),
@@ -344,6 +358,94 @@ mod tests {
         bridge.publish(snapshot);
         let output = dir.join("out.mp4").to_string_lossy().into_owned();
         (bridge, output)
+    }
+
+    #[tokio::test]
+    async fn normalized_short_audio_completes_video_export()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kerframe_core::{AssetId, Clip, ClipId, Track, TrackId, TrackKind};
+        use kerframe_media::{asset_from_probe, probe_file};
+        use std::sync::Arc;
+
+        let Some(encoder) = available_h264_encoder() else {
+            return Ok(());
+        };
+
+        let dir = tempfile::tempdir()?;
+        let video = dir.path().join("video.mkv");
+        let spec = kerframe_media::VideoEncodeSpec {
+            encoder: encoder.id.clone(),
+            width: 160,
+            height: 90,
+            fps: Rational::new(30, 1),
+            pixel_format: ExportPixelFormat::Yuv420p,
+            export_alpha: false,
+            expected_frames: 60,
+            user_options: std::collections::BTreeMap::new(),
+            internal_options: std::collections::BTreeMap::new(),
+        };
+        let mut writer = kerframe_media::MediaEncoder::create(&video, &spec, None)?;
+        let mut input = kerframe_media::EncodeInputFrame::new(&spec)?;
+        let pixels = vec![128; 160 * 90 * 3 / 2];
+        for _ in 0..spec.expected_frames {
+            input.copy_from(&pixels)?;
+            writer.write_prepared_video(&mut input)?;
+        }
+        writer.finish()?;
+
+        let audio = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/offline-tones.mp4");
+
+        let mut project = Project::new(CanvasSettings {
+            width: 160,
+            height: 90,
+            fps: Rational::new(30, 1),
+            ..CanvasSettings::default()
+        });
+        for (name, kind, path, duration) in [
+            ("V2", TrackKind::Video, video, 2_000_000),
+            ("A1", TrackKind::Audio, audio, 500_000),
+        ] {
+            let id = AssetId::from(name);
+            let asset = asset_from_probe(id.clone(), &path, dir.path(), &probe_file(&path)?);
+            project.assets.insert(id.clone(), Arc::new(asset));
+            let mut track = Track::new(TrackId::from(name), kind, name);
+            track.clips.push(Arc::new(Clip::new_media(
+                ClipId::from(name),
+                id,
+                0,
+                0,
+                duration,
+            )));
+            project.timeline.tracks.push(Arc::new(track));
+        }
+
+        let service = ExportService::new();
+        let (bridge, output) = publish_project(&service, dir.path(), project, encoder);
+        let mut rx = bridge
+            .status_rx
+            .lock()
+            .await
+            .take()
+            .ok_or("missing receiver")?;
+        let config = ExportConfig {
+            include_video: true,
+            include_audio: true,
+            target_lufs: Some(-14.0),
+            ..sample_config(&output)
+        };
+        bridge
+            .command_tx
+            .send(ExportCommand::StartExport(config))
+            .await?;
+
+        let status = wait_terminal(&mut rx).await;
+        assert_eq!(status.stage, ExportStage::Completed, "{status:?}");
+        assert_eq!(status.frames_rendered, 60);
+        let probe = probe_file(std::path::Path::new(&output))?;
+        assert_eq!(probe.kind, kerframe_core::AssetKind::Video);
+        assert_eq!(probe.metadata.audio_streams.len(), 1);
+        Ok(())
     }
 
     async fn wait_terminal(

@@ -1111,6 +1111,83 @@ fn cancel_during_prefetched_export_keeps_existing_destination_intact() {
     assert_eq!(std::fs::read(path).expect("existing output"), sentinel);
 }
 
+struct ShortTone {
+    samples_left: usize,
+}
+
+impl AudioSampleSource for ShortTone {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn next_samples(&mut self, frames: usize) -> Result<Vec<f32>, RenderError> {
+        let mut block = vec![0.0; frames * 2];
+        for pair in block
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .take(self.samples_left)
+        {
+            pair.fill(if self.samples_left % 48 < 24 {
+                0.1
+            } else {
+                -0.1
+            });
+            self.samples_left -= 1;
+        }
+        Ok(block)
+    }
+}
+
+#[test]
+fn short_audio_with_normalization_and_cancel_handle_completes() {
+    let (gpu, compositor) = setup();
+    let (encoder, rate_control) = pick_h264_encoder();
+    let project = export_project(160, 90, 2_000_000);
+    let dir = TempDir::new("short_audio");
+    let path = dir.join("normalized.mp4");
+    let config = ExportConfig {
+        output_path: path.to_string_lossy().into_owned(),
+        encoder_id: kerframe_core::EncoderSelection::Specific(encoder),
+        rate_control,
+        include_video: true,
+        include_audio: true,
+        target_lufs: Some(-14.0),
+        ..ExportConfig::default()
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let options = ExportOptions {
+        cancel: Some(Arc::clone(&cancel)),
+        ..ExportOptions::default()
+    };
+    let mut stages = Vec::new();
+    export_video_with_options(
+        &gpu,
+        &compositor,
+        &project,
+        &config,
+        &mut export_provider(160, 90),
+        Some(Box::new(ShortTone {
+            samples_left: 24_000,
+        })),
+        &options,
+        &mut |status| stages.push(status.stage),
+    )
+    .expect("export with short audio");
+
+    assert!(stages.contains(&ExportStage::Finalizing));
+    assert_eq!(stages.last(), Some(&ExportStage::Completed));
+    assert!(!cancel.load(std::sync::atomic::Ordering::Acquire));
+    let probe = kerframe_media::probe_file(&path).expect("probe normalized video");
+    assert_eq!(probe.kind, AssetKind::Video);
+    assert_eq!(probe.metadata.audio_streams.len(), 1);
+}
+
 struct SlowAudio {
     polls_remaining: u32,
     polls: Arc<AtomicUsize>,

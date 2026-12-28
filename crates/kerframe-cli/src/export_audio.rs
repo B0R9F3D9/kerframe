@@ -130,7 +130,7 @@ fn read_block(
     left: &mut Vec<f32>,
     right: &mut Vec<f32>,
     count: usize,
-    cancelled: &AtomicBool,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<f32>, RenderError> {
     left.clear();
     right.clear();
@@ -138,7 +138,7 @@ fn read_block(
     right.resize(count, 0.0);
     let mut filled = 0;
     while filled < count {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled() {
             return Err(RenderError::ExportCancelled);
         }
         let written = reader.read_into(&mut left[filled..], &mut right[filled..])?;
@@ -180,8 +180,12 @@ pub fn start_export_audio(
     let (requests, queue) = mpsc::sync_channel::<Request>(1);
     let (reply_queue, replies) = mpsc::sync_channel::<Result<Vec<f32>, RenderError>>(1);
     let (ready, prepare_status) = mpsc::sync_channel(1);
-    let stop = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    let cancelled = Arc::clone(&stop);
+
+    // Dropping the PCM source also happens on successful mux completion.
+    // Only the job owner may signal cancellation to the render pipeline.
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+
     let target = config.target_lufs;
     let default_ceiling = NormalizationOptions::default().ceiling_dbtp;
     let ceiling = project
@@ -191,7 +195,14 @@ pub fn start_export_audio(
     let worker = std::thread::Builder::new()
         .name("kerframe-export-audio".to_owned())
         .spawn(move || {
-            if cancelled.load(Ordering::Acquire) {
+            let cancelled = || {
+                worker_stop.load(Ordering::Acquire)
+                    || cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+            };
+
+            if cancelled() {
                 let _ = ready.send(Err(RenderError::ExportCancelled));
                 return;
             }
@@ -203,12 +214,7 @@ pub fn start_export_audio(
                     ..NormalizationOptions::default()
                 };
                 NormalizedAudio::prepare_cancellable(
-                    &snapshot,
-                    provider,
-                    begin,
-                    finish,
-                    &settings,
-                    || cancelled.load(Ordering::Acquire),
+                    &snapshot, provider, begin, finish, &settings, cancelled,
                 )
                 .map(|pcm| AudioRead::Normalized(Box::new(pcm)))
                 .map_err(|error| {
@@ -238,7 +244,7 @@ pub fn start_export_audio(
             let mut left = Vec::new();
             let mut right = Vec::new();
             while let Ok(request) = queue.recv() {
-                if cancelled.load(Ordering::Acquire) {
+                if cancelled() {
                     let _ = reply_queue.send(Err(RenderError::ExportCancelled));
                     break;
                 }
@@ -249,7 +255,7 @@ pub fn start_export_audio(
                     request.frames,
                     &cancelled,
                 );
-                if block.is_err() && cancelled.load(Ordering::Acquire) {
+                if block.is_err() && cancelled() {
                     let _ = reply_queue.send(Err(RenderError::ExportCancelled));
                     break;
                 }
