@@ -16,7 +16,10 @@ use crate::widgets::gpu_instances::GpuInstances;
 
 static NEXT_CHART_ID: AtomicU64 = AtomicU64::new(1);
 
-const SPARKLINE_WGSL: &str = include_str!("../../shaders/telemetry_sparkline.wgsl");
+const SPARKLINE_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/telemetry_sparkline.wgsl"
+));
 
 /// Flat copyable frame timing sample consumed by the GPU sparkline.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

@@ -37,8 +37,11 @@ struct BackgroundVertex {
     color: [f32; 4],
 }
 
-const PLAYER_WGSL: &str = include_str!("../../../../../shaders/player.wgsl");
-const BACKGROUND_WGSL: &str = include_str!("../../../../../shaders/player_background.wgsl");
+const PLAYER_WGSL: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/player.wgsl"));
+const BACKGROUND_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/player_background.wgsl"
+));
 
 pub struct PlayerPipeline {
     pipeline: wgpu::RenderPipeline,

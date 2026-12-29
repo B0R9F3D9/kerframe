@@ -37,7 +37,6 @@ jobs:
           filters: |
             code:
               - 'crates/**'
-              - 'shaders/**'
               - 'scripts/**'
               - 'vendor/bindgen/**'
               - 'vendor/iced_wgpu/**'
@@ -49,12 +48,12 @@ jobs:
               - 'deny.toml'
               - '.github/**'
             gpu:
+              - 'crates/kerframe-design/**'
               - 'crates/kerframe-ui/**'
               - 'crates/kerframe-render/**'
               - 'crates/kerframe-media/**'
               - 'crates/kerframe-cli/**'
               - 'crates/kerframe-core/Cargo.toml'
-              - 'shaders/**'
               - 'scripts/**'
               - 'vendor/bindgen/**'
               - 'vendor/iced_wgpu/**'

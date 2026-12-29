@@ -2,7 +2,7 @@
 //!
 //! The renderer is shared by GUI preview, MCP `render_frame`, background export and headless
 //! golden tests (100% WYSIWYG): every path composites the same way into a linear-light,
-//! premultiplied `Rgba16Float` work texture using pure WGSL shaders from the workspace
+//! premultiplied `Rgba16Float` work texture using pure WGSL shaders from this crate’s
 //! `shaders/` directory (`include_str!`, no WESL), driven by the caller's `wgpu::Device` and
 //! `wgpu::Queue`.
 //!
