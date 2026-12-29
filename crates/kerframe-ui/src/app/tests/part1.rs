@@ -1,7 +1,6 @@
 //! Test group.
 
 use super::*;
-use kerframe_design::widgets::menu;
 
 #[test]
 fn shrink_buttons_leave_room_for_siblings() -> Result<(), Box<dyn std::error::Error>> {
@@ -14,9 +13,21 @@ fn shrink_buttons_leave_room_for_siblings() -> Result<(), Box<dyn std::error::Er
     ))
     .ok_or("missing renderer")?;
     let mut row: Element<'_, Message> = iced::widget::row![
-        app.control_button("Play", false, true, Message::TogglePlayback),
+        app.control_button(
+            "Play",
+            kerframe_design::widgets::controls::ButtonVariant::Ghost,
+            kerframe_design::widgets::controls::ButtonSize::Control,
+            true,
+            Message::TogglePlayback
+        ),
         app.compact_button("Lock", false, Message::TogglePlayback),
-        app.control_button("Loop", false, true, Message::ToggleLoop)
+        app.control_button(
+            "Loop",
+            kerframe_design::widgets::controls::ButtonVariant::Ghost,
+            kerframe_design::widgets::controls::ButtonSize::Control,
+            true,
+            Message::ToggleLoop
+        )
     ]
     .into();
     let mut tree = Tree::new(&row);
@@ -62,7 +73,8 @@ fn scrolled_tracks_and_headers_publish_window_menu_coordinates()
         height: 160.,
         ..bounds
     };
-    let header = menu::right_click_area(112., text("V3"), |p| Message::Menu(p, None, None, 0));
+    let header =
+        controls::scrolled_right_click_area(112., text("V3"), |p| Message::Menu(p, None, None, 0));
     for (mut element, rect) in [
         (Element::from(widget), bounds),
         (

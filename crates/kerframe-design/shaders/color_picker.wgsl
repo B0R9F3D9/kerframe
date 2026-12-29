@@ -125,8 +125,10 @@ fn apply_handle_ring(
     dark: vec4f,
 ) -> vec3f {
     let outer = filled_circle(center, p, radius, aa);
-    let dark_inner = filled_circle(center, p, max(radius - 1.1 * scale, 0.0), aa);
-    let white_inner = filled_circle(center, p, max(radius - 1.85 * scale, 0.0), aa);
+    let dark_radius = max(radius - 1.1 * scale, 0.0);
+    let dark_inner = filled_circle(center, p, dark_radius, aa);
+    let white_width = max(1.35 * scale, aa * 2.0);
+    let white_inner = filled_circle(center, p, max(dark_radius - white_width, 0.0), aa);
     let dark_mask = clamp(outer - dark_inner, 0.0, 1.0) * dark.a;
     var out = mix(base, dark.rgb, dark_mask);
     let white_mask = clamp(dark_inner - white_inner, 0.0, 1.0) * light.a;

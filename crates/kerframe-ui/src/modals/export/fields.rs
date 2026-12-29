@@ -4,7 +4,7 @@ use super::{
 };
 use kerframe_design::{
     fonts,
-    style::{self, divider, hint, segments, toggle},
+    style::{self, divider, hint, segments, toggle, toggle_maybe},
     theme::ThemeTokens as Theme,
 };
 use std::rc::Rc;
@@ -114,7 +114,7 @@ impl<'a> Form<'a> {
     fn switch(&self, value: bool, edit: fn(bool) -> M, reason: Option<String>) -> View<'a> {
         hint(
             self.t,
-            toggle(self.t, value, reason.is_none().then_some(edit)),
+            toggle_maybe(self.t, value, reason.is_none().then_some(edit)),
             reason,
         )
     }
@@ -347,11 +347,11 @@ impl<'a> Form<'a> {
         let (label, switch) = match self.state.active_tab {
             ExportTab::Video => (
                 "Include Video",
-                toggle(t, c.include_video, Some(M::IncludeVideoToggled)),
+                toggle(t, c.include_video, M::IncludeVideoToggled),
             ),
             ExportTab::Audio => (
                 "Include Audio",
-                toggle(t, c.include_audio, Some(M::IncludeAudioToggled)),
+                toggle(t, c.include_audio, M::IncludeAudioToggled),
             ),
             ExportTab::File => return tabs,
         };
@@ -437,7 +437,7 @@ impl<'a> Form<'a> {
             .push(self.field(
                 "Match project",
                 &desc,
-                toggle(t, a.match_project, Some(M::MatchProjectToggled)),
+                toggle(t, a.match_project, M::MatchProjectToggled),
             ))
             .push(self.field("Resolution & FPS", "", size))
             .push(self.field("Bit depth", "", depth))
@@ -569,7 +569,7 @@ impl<'a> Form<'a> {
         let enabled = c.target_lufs.is_some();
         let mut loudness = self
             .line()
-            .push(toggle(self.t, enabled, Some(M::NormalizeLufsToggled)));
+            .push(toggle(self.t, enabled, M::NormalizeLufsToggled));
         if enabled {
             loudness = loudness
                 .push(self.number(&a.lufs_text, 72., M::LufsChanged, None))
@@ -588,7 +588,7 @@ impl<'a> Form<'a> {
         let reason = (!c.container.supports_chapters())
             .then(|| "This container does not support chapters".to_owned());
         let chapters = self.switch(c.chapters_from_markers, M::ChaptersToggled, reason);
-        let cache = toggle(t, c.use_render_cache, Some(M::UseRenderCacheToggled));
+        let cache = toggle(t, c.use_render_cache, M::UseRenderCacheToggled);
         let reason = (!matches!(c.container, ExportContainer::Mp4 | ExportContainer::Mov))
             .then(|| "Available for MP4 and MOV".to_owned());
         let progressive = self.switch(

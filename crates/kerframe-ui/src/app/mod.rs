@@ -182,6 +182,7 @@ pub struct App {
     pub(crate) mcp_bridge: Option<Bridge>,
     pub(crate) theme_registry: ThemeRegistry,
     pub(crate) theme_generation: u64,
+    pub(crate) cached_theme: RefCell<Option<(u64, Theme)>>,
     pub(crate) timeline_cache: canvas::Cache,
     pub(crate) timeline_label_cache: canvas::Cache,
     pub(crate) ruler_cache: canvas::Cache,

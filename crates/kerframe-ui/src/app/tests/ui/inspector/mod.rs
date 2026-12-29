@@ -217,8 +217,8 @@ fn send_event(
     )
 }
 
-fn mount_in(
-    widget: &mut Element<'static, Message>,
+fn mount_in<'a>(
+    widget: &mut Element<'a, Message>,
     tree: &mut Tree,
     renderer: &iced::Renderer,
     size: Size,
@@ -229,8 +229,8 @@ fn mount_in(
         .layout(tree, renderer, &layout::Limits::new(Size::ZERO, size))
 }
 
-fn send_event_in(
-    widget: &mut Element<'static, Message>,
+fn send_event_in<'a>(
+    widget: &mut Element<'a, Message>,
     tree: &mut Tree,
     node: &layout::Node,
     renderer: &iced::Renderer,

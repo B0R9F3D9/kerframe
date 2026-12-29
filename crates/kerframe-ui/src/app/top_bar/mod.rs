@@ -23,8 +23,8 @@ use kerframe_design::fonts;
 use kerframe_design::style;
 use kerframe_design::style::button_ghost;
 use kerframe_design::style::panel_container;
-use kerframe_design::theme::HexColor;
 use kerframe_design::theme::ThemeTokens;
+use kerframe_design::theme::{HexColor, PaletteColor};
 use kerframe_design::widgets::elided;
 use kerframe_design::widgets::menu;
 use kerframe_session::playback::preview_control::{

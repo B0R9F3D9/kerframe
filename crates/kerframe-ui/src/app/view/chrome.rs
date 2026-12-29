@@ -489,6 +489,6 @@ impl App {
             background: Some(self.tokens.ui.bg_surface.to_iced().into()),
             ..Default::default()
         });
-        menu::right_click_area(0., content, move |point| Message::PanelMenu(point, kind))
+        menu::right_click_area(content, move |point| Message::PanelMenu(point, kind))
     }
 }

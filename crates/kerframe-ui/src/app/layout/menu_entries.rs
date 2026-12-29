@@ -103,7 +103,7 @@ impl App {
                 .wrapping(text::Wrapping::None)
                 .color(self.tokens.ui.text_muted.to_iced()),
         );
-        let tokens = self.tokens.clone();
+        let tokens = &self.tokens;
         button(
             container(content.width(Fill))
                 .height(Fill)
@@ -115,9 +115,9 @@ impl App {
         .on_press_maybe(enabled.then_some(msg))
         .style(move |_, st| {
             if highlighted {
-                button_ghost(&tokens, button::Status::Hovered)
+                button_ghost(tokens, button::Status::Hovered)
             } else {
-                button_ghost(&tokens, st)
+                button_ghost(tokens, st)
             }
         })
         .into()

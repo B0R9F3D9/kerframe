@@ -11,7 +11,7 @@ use iced::{Alignment, Element, Fill, Length};
 use kerframe_core::{ActiveRenderPath, ZeroCopyPath, ZeroCopyPolicy};
 use kerframe_design::fonts;
 use kerframe_design::style;
-use kerframe_design::theme::HexColor;
+use kerframe_design::theme::{HexColor, PaletteColor};
 use kerframe_design::widgets::elided::{self, ElidedText};
 use kerframe_design::widgets::sparkline::{self, SparklineSample};
 use kerframe_session::control::McpBridgeStatus as Mcp;
@@ -311,11 +311,11 @@ impl App {
         let n = &self.tokens.nle;
 
         let colors = [
-            n.track_color_blue,
-            n.track_color_teal,
-            n.track_color_purple,
-            n.track_color_orange,
-            n.track_color_green,
+            n.track_color(PaletteColor::Blue),
+            n.track_color(PaletteColor::Teal),
+            n.track_color(PaletteColor::Purple),
+            n.track_color(PaletteColor::Orange),
+            n.track_color(PaletteColor::Green),
             ui.warning,
             ui.danger,
             ui.border_subtle,
@@ -440,7 +440,7 @@ impl App {
                     .girth(4. * s)
                     .style(|_| iced::widget::progress_bar::Style {
                         background: ui.border_subtle.to_iced().into(),
-                        bar: n.track_color_green.to_iced().into(),
+                        bar: n.track_color(PaletteColor::Green).to_iced().into(),
                         border: Default::default()
                     }),
                 space::horizontal(),

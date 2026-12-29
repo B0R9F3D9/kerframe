@@ -9,21 +9,18 @@ use iced::{Element, Length, Point, Rectangle, Size, Theme, Vector, mouse};
 /// Wraps a widget and emits a context-menu message with the pointer position on right click,
 /// while delegating every other interaction (including cursor shape) to the wrapped content.
 struct RightClickArea<'a, Message> {
-    track_top: f32,
     content: Element<'a, Message>,
-    on_right_press: Option<Box<dyn Fn(Point) -> Message + 'a>>,
+    on_right_press: Box<dyn Fn(Point) -> Message + 'a>,
 }
 
 impl<'a, Message> RightClickArea<'a, Message> {
     fn new(
-        track_top: f32,
         content: impl Into<Element<'a, Message>>,
         on_right_press: impl Fn(Point) -> Message + 'a,
     ) -> Self {
         Self {
-            track_top,
             content: content.into(),
-            on_right_press: Some(Box::new(on_right_press)),
+            on_right_press: Box::new(on_right_press),
         }
     }
 }
@@ -31,7 +28,7 @@ impl<'a, Message> RightClickArea<'a, Message> {
 #[derive(Default)]
 struct RightClickState;
 
-impl<'a, Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a, Message> {
+impl<Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<RightClickState>()
     }
@@ -105,15 +102,10 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a, 
         ) && cursor.is_over(layout.bounds())
             && let Some(position) = cursor.position()
         {
-            if !viewport.contains(position) {
+            if !viewport.contains(position) || !position.x.is_finite() || !position.y.is_finite() {
                 return;
             }
-            let origin = layout.bounds().y - self.track_top;
-            let scroll_y = (viewport.y - origin).max(0.);
-            let Some(handler) = &self.on_right_press else {
-                return;
-            };
-            shell.publish(handler(position - Vector::new(0., scroll_y)));
+            shell.publish((self.on_right_press)(position));
             shell.capture_event();
         }
     }
@@ -126,18 +118,13 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a, 
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        let interaction = self.content.as_widget().mouse_interaction(
+        self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout,
             cursor,
             viewport,
             renderer,
-        );
-        if interaction == mouse::Interaction::Pointer {
-            mouse::Interaction::None
-        } else {
-            interaction
-        }
+        )
     }
 
     fn draw(
@@ -180,19 +167,10 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a, 
 }
 
 pub fn right_click_area<'a, Message: 'a>(
-    track_top: f32,
     content: impl Into<Element<'a, Message>>,
     on_right_press: impl Fn(Point) -> Message + 'a,
 ) -> Element<'a, Message> {
-    Element::new(RightClickArea::new(track_top, content, on_right_press))
-}
-
-pub fn arrows<'a, Message: 'a>(content: Element<'a, Message>) -> Element<'a, Message> {
-    Element::new(RightClickArea {
-        track_top: 0.,
-        content,
-        on_right_press: None,
-    })
+    Element::new(RightClickArea::new(content, on_right_press))
 }
 
 const MENU_CONTAINER_PAD_X: f32 = 8.0;
@@ -249,5 +227,58 @@ impl MenuWidth {
             width += MENU_SHORTCUT_GAP * self.scale + self.max_hint;
         }
         width.clamp(MENU_MIN_WIDTH * self.scale, MENU_MAX_WIDTH * self.scale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::renderer::Headless;
+    use iced::widget::{button, row, space};
+    use mouse::{Cursor, Interaction};
+
+    #[test]
+    fn context_area_preserves_button_and_empty_space_cursors() -> Result<(), &'static str> {
+        let renderer = iced::futures::executor::block_on(iced::Renderer::new(
+            fonts::GEIST,
+            iced::Pixels(14.),
+            Some("tiny-skia"),
+        ))
+        .ok_or("missing renderer")?;
+        let mut area = right_click_area(
+            row![
+                button(space()).width(40.).height(30.).on_press(()),
+                space().width(60.).height(30.)
+            ],
+            |_| (),
+        );
+        let mut tree = Tree::new(&area);
+        let node = area.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(200., 100.)),
+        );
+        let layout = Layout::new(&node);
+
+        for (cursor, expected) in [
+            (
+                Cursor::Available(Point::new(20., 15.)),
+                Interaction::Pointer,
+            ),
+            (Cursor::Available(Point::new(80., 15.)), Interaction::None),
+            (Cursor::Available(Point::new(120., 15.)), Interaction::None),
+            (Cursor::Unavailable, Interaction::None),
+        ] {
+            let actual = area.as_widget().mouse_interaction(
+                &tree,
+                layout,
+                cursor,
+                &layout.bounds(),
+                &renderer,
+            );
+
+            assert_eq!(actual, expected, "{cursor:?}");
+        }
+        Ok(())
     }
 }

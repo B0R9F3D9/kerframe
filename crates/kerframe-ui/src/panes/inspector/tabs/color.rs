@@ -42,7 +42,8 @@ pub(crate) fn inspector_color_tab<'a>(host: &'a impl InspectorHost) -> Element<'
                     .into(),
                 host.insp_control_button(
                     "Enable Color Grade",
-                    true,
+                    kerframe_design::widgets::controls::ButtonVariant::Segment,
+                    kerframe_design::widgets::controls::ButtonSize::Control,
                     true,
                     Message::InspectorAddColorGrade(clip_id.clone()),
                 ),

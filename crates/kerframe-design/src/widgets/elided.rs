@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use iced::advanced::layout::{self, Layout};
@@ -8,6 +11,7 @@ use iced::widget::container;
 use iced::{
     Color, Element, Length, Pixels, Point, Rectangle, Size, Vector, alignment, mouse, overlay,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 type IcedParagraph = <iced::Renderer as text::Renderer>::Paragraph;
 
@@ -72,6 +76,8 @@ struct ElidedState {
     height: f32,
     display_width: f32,
     truncated: bool,
+    full_paragraph: Option<IcedParagraph>,
+    ellipsis_width: f32,
     paragraph: Option<IcedParagraph>,
     tooltip_paragraph: Option<IcedParagraph>,
     tooltip_source: String,
@@ -127,6 +133,98 @@ impl ElidedText {
         self.tooltip = Some(tooltip);
         self
     }
+
+    fn rebuild_state(
+        &self,
+        state: &mut ElidedState,
+        bounded: bool,
+        bounded_width: f32,
+        line_bounds: f32,
+        full_changed: bool,
+    ) {
+        if full_changed {
+            let full = build_paragraph(
+                &self.single_line,
+                full_bounds_for(self.size),
+                self.size,
+                self.font,
+                alignment::Vertical::Top,
+                text::Wrapping::None,
+            );
+            state.ellipsis_width = measure_text("…", self.size, self.font);
+            state.full_paragraph = Some(full);
+        }
+        let Some(full) = state.full_paragraph.as_ref() else {
+            return;
+        };
+        let full_width = full.min_bounds().width;
+        let (content, display_width, truncated, paragraph) =
+            if !bounded || full_width <= bounded_width {
+                (self.single_line.clone(), full_width, false, full.clone())
+            } else if state.ellipsis_width > bounded_width {
+                (
+                    String::new(),
+                    0.0,
+                    true,
+                    build_paragraph(
+                        "",
+                        Size::new(bounded_width.max(1.0), line_bounds),
+                        self.size,
+                        self.font,
+                        alignment::Vertical::Top,
+                        text::Wrapping::None,
+                    ),
+                )
+            } else {
+                let bounds = Size::new(bounded_width.max(1.0), line_bounds);
+                let mut content = elided_candidate(
+                    &self.single_line,
+                    full,
+                    bounded_width - state.ellipsis_width,
+                );
+                let mut paragraph = build_paragraph(
+                    &content,
+                    bounds,
+                    self.size,
+                    self.font,
+                    alignment::Vertical::Top,
+                    text::Wrapping::None,
+                );
+                while paragraph.min_bounds().width > bounded_width && content != "…" {
+                    let prefix = &content[..content.len().saturating_sub("…".len())];
+                    let shorter = remove_last_grapheme(prefix).trim_end();
+                    content = format!("{shorter}…");
+                    paragraph = build_paragraph(
+                        &content,
+                        bounds,
+                        self.size,
+                        self.font,
+                        alignment::Vertical::Top,
+                        text::Wrapping::None,
+                    );
+                }
+                let width = paragraph.min_bounds().width.min(bounded_width);
+                (content, width, true, paragraph)
+            };
+        state.height = paragraph.min_bounds().height.max(1.0);
+        state.display_width = display_width.max(0.0);
+        state.truncated = truncated;
+        state.source.clone_from(&self.single_line);
+        state.content = content;
+        state.bounded = bounded;
+        state.max_width = bounded_width;
+        state.size = self.size;
+        state.font = Some(self.font);
+        state.paragraph = Some(paragraph);
+    }
+}
+
+fn line_bounds_for(size: f32) -> f32 {
+    (size * 2.0).max(1.0)
+}
+
+fn full_bounds_for(size: f32) -> Size {
+    Size::new(1_000_000.0, line_bounds_for(size))
 }
 
 fn build_paragraph(
@@ -145,56 +243,121 @@ fn build_paragraph(
         font,
         align_x: text::Alignment::Default,
         align_y,
-        shaping: text::Shaping::default(),
+        shaping: text::Shaping::Advanced,
         wrapping,
     })
+}
+
+thread_local! {
+    static MEASURE_CACHE: RefCell<BTreeMap<(u64, usize, u32, usize), f32>> =
+        const { RefCell::new(BTreeMap::new()) };
 }
 
 pub fn measure_text(content: &str, size: f32, font: iced::Font) -> f32 {
     if content.is_empty() {
         return 0.0;
     }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    iced_wgpu::graphics::text::version().hash(&mut hasher);
+    content.hash(&mut hasher);
+    font.hash(&mut hasher);
+    let key = (
+        hasher.finish(),
+        content.len(),
+        size.to_bits(),
+        content.chars().count(),
+    );
+    if let Some(width) = MEASURE_CACHE.with(|cache| cache.borrow().get(&key).copied()) {
+        return width;
+    }
     let paragraph = build_paragraph(
         content,
-        Size::new(1_000_000.0, (size * 2.0).max(1.0)),
+        full_bounds_for(size),
         size,
         font,
         alignment::Vertical::Top,
         text::Wrapping::None,
     );
-    paragraph.min_bounds().width
+    let width = paragraph.min_bounds().width;
+    MEASURE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        cache.insert(key, width);
+    });
+    width
 }
 
-pub fn elide_text(content: &str, size: f32, font: iced::Font, max_width: f32) -> String {
-    if max_width <= 0.0 {
-        return String::new();
-    }
-    if measure_text(content, size, font) <= max_width {
-        return content.to_owned();
-    }
-    let ellipsis = "…";
-    if measure_text(ellipsis, size, font) > max_width {
-        return String::new();
-    }
-    let chars: Vec<char> = content.chars().collect();
-    let mut low = 0;
-    let mut high = chars.len();
-    while low < high {
-        let mid = (low + high).div_ceil(2);
-        let mut candidate: String = chars[..mid].iter().collect();
-        candidate.push('…');
-        if measure_text(&candidate, size, font) <= max_width {
-            low = mid;
+fn grapheme_boundary_at_or_before(source: &str, byte_limit: usize) -> usize {
+    let mut boundary = 0;
+    for (start, grapheme) in source.grapheme_indices(true) {
+        let end = start + grapheme.len();
+        if end <= byte_limit {
+            boundary = end;
         } else {
-            high = mid - 1;
+            break;
         }
     }
-    let mut output: String = chars[..low].iter().collect();
-    while output.chars().last().is_some_and(char::is_whitespace) {
-        output.pop();
-    }
+    boundary
+}
+
+fn remove_last_grapheme(prefix: &str) -> &str {
+    prefix
+        .grapheme_indices(true)
+        .next_back()
+        .map_or("", |(index, _)| &prefix[..index])
+}
+
+fn elided_candidate(source: &str, full: &IcedParagraph, available: f32) -> String {
+    let byte_limit = if !available.is_finite() || available <= 0.0 {
+        0
+    } else {
+        full.hit_test(Point::new(available, 0.0))
+            .map_or(source.len(), text::Hit::cursor)
+            .min(source.len())
+    };
+    let boundary = grapheme_boundary_at_or_before(source, byte_limit);
+    let prefix = source[..boundary].trim_end();
+    let mut output = String::with_capacity(prefix.len() + "…".len());
+    output.push_str(prefix);
     output.push('…');
     output
+}
+
+/// Elides a single line at a grapheme boundary using one full-string shaping pass.
+pub fn elide_text(content: &str, size: f32, font: iced::Font, max_width: f32) -> String {
+    if max_width <= 0.0 || content.is_empty() {
+        return String::new();
+    }
+    let full = build_paragraph(
+        content,
+        full_bounds_for(size),
+        size,
+        font,
+        alignment::Vertical::Top,
+        text::Wrapping::None,
+    );
+    if full.min_bounds().width <= max_width {
+        return content.to_owned();
+    }
+    let ellipsis_width = measure_text("…", size, font);
+    if ellipsis_width > max_width {
+        return String::new();
+    }
+    let mut candidate = elided_candidate(content, &full, max_width - ellipsis_width);
+    loop {
+        let width = measure_text(&candidate, size, font);
+        if width <= max_width || candidate == "…" {
+            return candidate;
+        }
+        let prefix = &candidate[..candidate.len().saturating_sub("…".len())];
+        let shorter = remove_last_grapheme(prefix).trim_end();
+        let mut next = String::with_capacity(shorter.len() + "…".len());
+        next.push_str(shorter);
+        next.push('…');
+        candidate = next;
+    }
 }
 
 impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for ElidedText
@@ -223,17 +386,11 @@ where
         let requested = limits.max().width;
         let bounded = requested.is_finite();
         let bounded_width = if bounded { requested.max(0.0) } else { 0.0 };
-        let line_bounds = (self.size * 2.0).max(1.0);
+        let line_bounds = line_bounds_for(self.size);
         let meta_bounds = if bounded {
             Size::new(bounded_width.max(1.0), line_bounds)
         } else {
-            Size::new(
-                state
-                    .paragraph
-                    .as_ref()
-                    .map_or(1.0, |paragraph| paragraph.bounds().width),
-                line_bounds,
-            )
+            Size::new(state.display_width.max(1.0), line_bounds)
         };
         let meta = Text {
             content: (),
@@ -243,52 +400,21 @@ where
             font: self.font,
             align_x: text::Alignment::Default,
             align_y: alignment::Vertical::Top,
-            shaping: text::Shaping::default(),
+            shaping: text::Shaping::Advanced,
             wrapping: text::Wrapping::None,
         };
-        let source_changed = state.paragraph.is_none()
-            || state.source != self.single_line
+        let source_changed = state.source != self.single_line
             || state.size != self.size
-            || state.font != Some(self.font)
-            || state.bounded != bounded
+            || state.font != Some(self.font);
+        let bounds_changed = state.bounded != bounded
             || (bounded && (state.max_width - bounded_width).abs() > f32::EPSILON);
         let font_changed = state
             .paragraph
             .as_ref()
-            .is_some_and(|paragraph| !matches!(paragraph.compare(meta), text::Difference::None));
-        if source_changed || font_changed {
-            let (content, display_width, truncated) = if bounded {
-                let content = elide_text(&self.single_line, self.size, self.font, bounded_width);
-                let truncated = content != self.single_line;
-                let width = measure_text(&content, self.size, self.font).min(bounded_width);
-                (content, width, truncated)
-            } else {
-                let width = measure_text(&self.single_line, self.size, self.font);
-                (self.single_line.clone(), width, false)
-            };
-            let paragraph_width = if bounded {
-                bounded_width
-            } else {
-                display_width
-            };
-            let paragraph = build_paragraph(
-                &content,
-                Size::new(paragraph_width.max(1.0), line_bounds),
-                self.size,
-                self.font,
-                alignment::Vertical::Top,
-                text::Wrapping::None,
-            );
-            state.height = paragraph.min_bounds().height.max(1.0);
-            state.display_width = display_width.max(0.0);
-            state.truncated = truncated;
-            state.source.clone_from(&self.single_line);
-            state.content = content;
-            state.bounded = bounded;
-            state.max_width = bounded_width;
-            state.size = self.size;
-            state.font = Some(self.font);
-            state.paragraph = Some(paragraph);
+            .is_some_and(|paragraph| matches!(paragraph.compare(meta), text::Difference::Shape));
+        if state.paragraph.is_none() || source_changed || bounds_changed || font_changed {
+            let full_changed = source_changed || font_changed || state.full_paragraph.is_none();
+            self.rebuild_state(state, bounded, bounded_width, line_bounds, full_changed);
             state.hover = HoverState::Idle;
         }
         layout::Node::new(limits.resolve(
@@ -307,7 +433,7 @@ where
         _renderer: &iced::Renderer,
         _clipboard: &mut dyn iced::advanced::Clipboard,
         shell: &mut iced::advanced::Shell<'_, Message>,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
         let Some(tooltip) = self.tooltip.as_ref() else {
             return;
@@ -345,7 +471,10 @@ where
             width: state.display_width,
             height: bounds.height,
         };
-        let over = cursor.position_over(text_bounds);
+        let over = cursor
+            .position()
+            .filter(|position| viewport.contains(*position))
+            .filter(|position| text_bounds.contains(*position));
         match (state.hover, over) {
             (HoverState::Idle, Some(_)) => {
                 state.hover = HoverState::Hovered { at: now };
@@ -443,7 +572,7 @@ where
             font: tooltip.font,
             align_x: text::Alignment::Default,
             align_y: alignment::Vertical::Top,
-            shaping: text::Shaping::default(),
+            shaping: text::Shaping::Advanced,
             wrapping: text::Wrapping::WordOrGlyph,
         };
         let cache_miss = state.tooltip_paragraph.is_none()
@@ -482,6 +611,7 @@ where
             },
             paragraph,
             bounds: viewport.size(),
+            max_text_width,
         })))
     }
 }
@@ -491,15 +621,15 @@ struct TooltipOverlay {
     anchor: Rectangle,
     paragraph: IcedParagraph,
     bounds: Size,
+    max_text_width: f32,
 }
 
 impl<Message, Theme> Overlay<Message, Theme, iced::Renderer> for TooltipOverlay {
     fn layout(&mut self, _renderer: &iced::Renderer, bounds: Size) -> layout::Node {
         self.bounds = bounds;
         let padding = self.tooltip.padding;
-        let max_text_width = (bounds.width - padding * 2.0).max(1.0);
         let min = self.paragraph.min_bounds();
-        let text_width = min.width.clamp(1.0, max_text_width);
+        let text_width = min.width.clamp(1.0, self.max_text_width);
         let text_height = min.height.max(1.0);
         let box_width = text_width + padding * 2.0;
         let box_height = text_height + padding * 2.0;
@@ -615,6 +745,19 @@ mod tests {
             viewport,
         );
         messages
+    }
+
+    #[test]
+    fn elision_preserves_combining_marks_and_joined_emoji() {
+        for cluster in ["é", "👩‍💻"] {
+            let source = format!("a{cluster}b");
+            let end = 1 + cluster.len();
+
+            for limit in 1..end {
+                assert_eq!(grapheme_boundary_at_or_before(&source, limit), 1);
+            }
+            assert_eq!(grapheme_boundary_at_or_before(&source, end), end);
+        }
     }
 
     #[test]
@@ -787,7 +930,7 @@ mod tests {
             font: crate::fonts::GEIST,
             align_x: text::Alignment::Default,
             align_y: alignment::Vertical::Top,
-            shaping: text::Shaping::default(),
+            shaping: text::Shaping::Advanced,
             wrapping: text::Wrapping::None,
         };
         {
@@ -802,7 +945,9 @@ mod tests {
             let mut font_system = iced::advanced::graphics::text::font_system()
                 .write()
                 .expect("font system");
-            font_system.load_font(std::borrow::Cow::Owned(crate::fonts::INTER_BYTES.to_vec()));
+            font_system.load_font(std::borrow::Cow::Owned(
+                crate::fonts::GEIST_MONO_BYTES.to_vec(),
+            ));
         }
         {
             let state = tree.state.downcast_ref::<ElidedState>();

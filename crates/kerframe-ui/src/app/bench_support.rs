@@ -64,10 +64,7 @@ fn benchmark_renderer() -> Result<iced::Renderer, String> {
     .ok_or_else(|| "missing renderer".to_owned())
 }
 
-/// Runs the explorer large-directory layout/scroll/static-frame benchmark.
-pub fn run_explorer_large_directory() -> Result<ExplorerLargeDirectoryReport, String> {
-    ensure_fonts();
-    let mut renderer = benchmark_renderer()?;
+fn prepare_explorer() -> Result<(tempfile::TempDir, App, Duration), String> {
     let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
     for index in 0..BENCH_ENTRIES {
         std::fs::write(temp.path().join(format!("OBS Recording {index}.mkv")), [])
@@ -93,6 +90,15 @@ pub fn run_explorer_large_directory() -> Result<ExplorerLargeDirectoryReport, St
     assert_eq!(app.browser.explorer_indices().len(), BENCH_ENTRIES);
     app.browser.benchmark_seed_visible_covers();
 
+    Ok((temp, app, listing))
+}
+
+/// Runs the explorer large-directory layout/scroll/static-frame benchmark.
+pub fn run_explorer_large_directory() -> Result<ExplorerLargeDirectoryReport, String> {
+    ensure_fonts();
+    let mut renderer = benchmark_renderer()?;
+    let (_directory, app, listing) = prepare_explorer()?;
+
     let mut element = app.explorer(320.);
     let mut tree = Tree::new(&element);
     let limits = Limits::new(iced::Size::ZERO, iced::Size::new(320., 720.));
@@ -105,27 +111,30 @@ pub fn run_explorer_large_directory() -> Result<ExplorerLargeDirectoryReport, St
     let style = iced::advanced::renderer::Style::default();
     let mut clipboard = iced::advanced::clipboard::Null;
     let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 140.0));
-    let mut times = Vec::with_capacity(SCROLL_SAMPLES);
-    for row in 0..SCROLL_SAMPLES {
-        let started = Instant::now();
+    let mut frame = |scroll: Option<f32>, warmup: bool| {
         let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
-                delta: iced::mouse::ScrollDelta::Lines {
-                    x: 0.0,
-                    y: if row % 2 == 0 { -1.0 } else { 1.0 },
-                },
-            }),
-            Layout::new(&node),
-            cursor,
-            &renderer,
-            &mut clipboard,
-            &mut shell,
-            &bounds,
-        );
-        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+        if let Some(y) = scroll {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                    delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y },
+                }),
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &bounds,
+            );
+        }
+        let now = Instant::now();
+        let at = if warmup {
+            now + Duration::from_secs(1)
+        } else {
+            now
+        };
+        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(at));
         let mut shell = Shell::new(&mut messages);
         element.as_widget_mut().update(
             &mut tree,
@@ -137,6 +146,10 @@ pub fn run_explorer_large_directory() -> Result<ExplorerLargeDirectoryReport, St
             &mut shell,
             &bounds,
         );
+        if warmup {
+            return;
+        }
+
         element.as_widget().draw(
             &tree,
             &mut renderer,
@@ -147,54 +160,24 @@ pub fn run_explorer_large_directory() -> Result<ExplorerLargeDirectoryReport, St
             &bounds,
         );
         assert!(messages.is_empty());
+    };
+
+    let mut times = Vec::with_capacity(SCROLL_SAMPLES);
+    for row in 0..SCROLL_SAMPLES {
+        let started = Instant::now();
+        frame(Some(if row % 2 == 0 { -1. } else { 1. }), false);
         times.push(started.elapsed());
     }
     times.sort_unstable();
 
-    let mut messages = Vec::new();
     for _ in 0..2 {
-        messages.clear();
-        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
-            Instant::now() + Duration::from_secs(1),
-        ));
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &redraw,
-            Layout::new(&node),
-            cursor,
-            &renderer,
-            &mut clipboard,
-            &mut shell,
-            &bounds,
-        );
+        frame(None, true);
     }
+
     let mut static_times = Vec::with_capacity(STATIC_FRAMES);
     for _ in 0..STATIC_FRAMES {
         let started = Instant::now();
-        let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
-        let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &redraw,
-            Layout::new(&node),
-            cursor,
-            &renderer,
-            &mut clipboard,
-            &mut shell,
-            &bounds,
-        );
-        element.as_widget().draw(
-            &tree,
-            &mut renderer,
-            &Theme::Dark,
-            &style,
-            Layout::new(&node),
-            cursor,
-            &bounds,
-        );
-        assert!(messages.is_empty());
+        frame(None, false);
         static_times.push(started.elapsed());
     }
     static_times.sort_unstable();

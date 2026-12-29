@@ -79,7 +79,7 @@ kerframe/
 ├── README.md
 ├── shaders/                 # WGSL-исходники и общие модули (build-time склейка)
 ├── assets/
-│   ├── fonts/               # Geist / Geist Mono (fallback Inter / JetBrains Mono)
+│   ├── fonts/               # Geist / Geist Mono
 │   └── themes/              # Встроенные JSON-темы
 ├── scripts/
 │   ├── ffmpeg8_rpath.rs         # общий build.rs-хелпер link-search/rpath для Linux-таргета

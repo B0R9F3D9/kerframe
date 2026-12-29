@@ -112,7 +112,7 @@ impl App {
                     background: Some(indicator_color.into()),
                     ..Default::default()
                 });
-            let badge_tokens = self.tokens.clone();
+            let badge_tokens = &self.tokens;
             let badge = container(
                 text(tag)
                     .size(9.0 * s)

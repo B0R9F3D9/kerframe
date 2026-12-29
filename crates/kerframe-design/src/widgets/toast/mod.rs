@@ -8,8 +8,10 @@ use iced::{
 };
 use std::time::{Duration, Instant};
 
+use crate::fonts;
 use crate::style;
 use crate::theme::ThemeTokens;
+use crate::widgets::elided;
 
 pub const CLOSE_SIZE: f32 = 24.;
 
@@ -125,11 +127,26 @@ pub fn toast_card<'a, M: Clone + 'a>(
     let gap = 8. * s;
     let padding = 10. * s;
     let stripe = 3. * s;
-    let action_width = 58. * s;
-    let badge_width = content.repeats.map_or(0., |label| {
-        (label.chars().count() as f32 * style::FONT_HUD * 0.65 + 8.) * s
+    let action_width = content.action_label.map_or(0., |label| {
+        (elided::measure_text(label, style::FONT_CONTROL * s, fonts::GEIST) + 12. * s).max(34. * s)
     });
-    let reserved = toast_reserved(content, s);
+    let badge_width = content.repeats.map_or(0., |label| {
+        (elided::measure_text(label, style::FONT_HUD * s, fonts::GEIST) + 10. * s).max(22. * s)
+    });
+    let reserved = padding * 2.
+        + if content.repeats.is_some() {
+            badge_width + gap
+        } else {
+            0.
+        }
+        + stripe
+        + gap * 2.
+        + CLOSE_SIZE * s
+        + if content.action_label.is_some() {
+            action_width + gap
+        } else {
+            0.
+        };
     let mut lines = iced::widget::column![
         text(content.message)
             .size(style::FONT_CONTROL * s)
@@ -146,11 +163,13 @@ pub fn toast_card<'a, M: Clone + 'a>(
         );
     }
     // The width constraint must not participate in spacing between text lines.
+    let card_width = max_width.min(240. * s);
+    let message_width = (card_width - reserved - 0.01).max(0.0);
     let message = container(iced::widget::column![
-        Space::new().width((240. * s - reserved).max(0.)),
+        Space::new().width(message_width),
         lines
     ])
-    .max_width((max_width - reserved).max(0.));
+    .max_width(message_width);
     let mut body = iced::widget::row![Space::new().width(stripe), message]
         .spacing(gap)
         .align_y(Alignment::Center);
@@ -248,28 +267,4 @@ fn toast_close_button<'a, M: Clone + 'a>(
             style
         })
         .into()
-}
-
-fn toast_reserved(content: ToastContent<'_>, s: f32) -> f32 {
-    let gap = 8. * s;
-    let padding = 10. * s;
-    let stripe = 3. * s;
-    let action_width = 58. * s;
-    let badge_width = content.repeats.map_or(0., |label| {
-        (label.chars().count() as f32 * style::FONT_HUD * 0.65 + 8.) * s
-    });
-    padding * 2.
-        + if content.repeats.is_some() {
-            badge_width + gap
-        } else {
-            0.
-        }
-        + stripe
-        + gap * 2.
-        + CLOSE_SIZE * s
-        + if content.action_label.is_some() {
-            action_width + gap
-        } else {
-            0.
-        }
 }

@@ -82,19 +82,16 @@ fn border_color(app: &App, clip_id: &ClipId) -> Option<Rgba> {
         .map(|(_, _, clip)| clip.layer_params.border_color)
 }
 
-struct PickerHarness {
-    widget: Element<'static, Message>,
+struct PickerHarness<'a> {
+    widget: Element<'a, Message>,
     tree: Tree,
     node: layout::Node,
     bounds: Rectangle,
     renderer: iced::Renderer,
 }
 
-impl PickerHarness {
-    fn new(
-        widget: Element<'static, Message>,
-        size: Size,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+impl<'a> PickerHarness<'a> {
+    fn new(widget: Element<'a, Message>, size: Size) -> Result<Self, Box<dyn std::error::Error>> {
         ensure_test_fonts();
         let renderer = test_renderer()?;
         let mut widget = widget;
@@ -603,17 +600,18 @@ fn channel_returning_drag_to_start_still_commits() -> Result<(), Box<dyn std::er
     let channel_size = Size::new(120.0, 24.0);
     let channel = ChannelId::R;
     let mode = ChannelMode::Rgb;
-    let input: Element<'static, Message> = iced::widget::space().into();
-    let widget: Element<'static, Message> = Element::new(ChannelField {
-        tokens: app.tokens.clone(),
+    let tokens = app.tokens.clone();
+    let input: Element<'_, Message> = iced::widget::space().into();
+    let widget: Element<'_, Message> = Element::new(ChannelField::new(
+        &tokens,
         channel,
         mode,
-        hsva: start,
-        value: channel.display_value(start, mode),
-        editing: false,
+        start,
+        channel.display_value(start, mode),
+        false,
         input,
-        on_event: Arc::new(Message::ColorPicker),
-    });
+        Arc::new(Message::ColorPicker),
+    ));
     let mut harness = PickerHarness::new(widget, channel_size)?;
     let bounds = harness.bounds;
     let press = Point::new(bounds.x + 90.0, bounds.y + 12.0);

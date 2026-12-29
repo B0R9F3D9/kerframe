@@ -19,6 +19,10 @@ impl Wheel {
                 y
             }
             mouse::ScrollDelta::Pixels { y, .. } => {
+                if !y.is_finite() {
+                    self.pixels = 0.;
+                    return None;
+                }
                 if y * self.pixels < 0. {
                     self.pixels = 0.;
                 }
@@ -30,7 +34,7 @@ impl Wheel {
                 y
             }
         };
-        (y != 0.).then_some(y < 0.)
+        (y.is_finite() && y != 0.).then_some(y < 0.)
     }
 }
 impl<Message> Widget<Message, Theme, iced::Renderer> for WheelPickList<'_, Message> {
@@ -106,13 +110,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for WheelPickList<'_, Messa
                     Vector::ZERO,
                 )
                 .is_none()
+            && let Some(next) = tree.state.downcast_mut::<Wheel>().direction(*delta)
+            && let Some(message) = (self.step)(next)
         {
             shell.capture_event();
-            if let Some(next) = tree.state.downcast_mut::<Wheel>().direction(*delta)
-                && let Some(message) = (self.step)(next)
-            {
-                shell.publish(message);
-            }
+            shell.publish(message);
             return;
         }
         self.content.as_widget_mut().update(
@@ -219,6 +221,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nonfinite_scroll_resets_partial_step() {
+        let mut wheel = Wheel::default();
+        let pixels = |y| mouse::ScrollDelta::Pixels { x: 0., y };
+
+        assert_eq!(wheel.direction(pixels(20.)), None);
+        assert_eq!(wheel.direction(pixels(f32::NAN)), None);
+        assert_eq!(wheel.direction(pixels(4.)), None);
+        assert_eq!(wheel.direction(pixels(20.)), Some(false));
+        assert_eq!(
+            wheel.direction(mouse::ScrollDelta::Lines {
+                x: 0.,
+                y: f32::INFINITY
+            }),
+            None
+        );
+    }
+
     #[test]
     fn wheel_steps_and_reverses_without_residual_motion() {
         let mut wheel = Wheel::default();

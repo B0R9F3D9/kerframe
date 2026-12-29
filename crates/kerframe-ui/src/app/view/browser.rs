@@ -112,7 +112,7 @@ impl App {
         ]
         .width(Fill);
         let (insert, overwrite) = self.source_place_buttons();
-        let tokens = self.tokens.clone();
+        let tokens = &self.tokens;
         container(
             row![info, self.source_scope_button(src.scope), insert, overwrite]
                 .spacing(3. * s)
@@ -122,13 +122,13 @@ impl App {
         .height(Length::Shrink)
         .padding([5.0 * s, 8.0 * s])
         .clip(true)
-        .style(move |_| panel_container(&tokens))
+        .style(move |_| panel_container(tokens))
         .into()
     }
 
     fn moving_source_controls<'a>(&'a self, src: &'a Source) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
-        let tokens = self.tokens.clone();
+        let tokens = &self.tokens;
         let scrubber = Element::new(monitor::SourceScrubber::new(
             src,
             &self.tokens,
@@ -182,7 +182,7 @@ impl App {
         .height(Length::Shrink)
         .padding([5.0 * s, 8.0 * s])
         .clip(true)
-        .style(move |_| panel_container(&tokens))
+        .style(move |_| panel_container(tokens))
         .into()
     }
 
@@ -831,7 +831,7 @@ impl App {
         .spacing(3.0 * s)
         .align_y(Alignment::Center)
         .into();
-        let header = right_click_area(0.0, header_buttons, |point| {
+        let header = right_click_area(header_buttons, |point| {
             Message::MediaMenu(point, MediaMenuTarget::Empty)
         });
         let mut body: iced::widget::Column<'a, Message> = column![].spacing(2.0 * s);

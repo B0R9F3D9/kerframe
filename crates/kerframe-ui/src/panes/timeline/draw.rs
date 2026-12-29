@@ -17,7 +17,7 @@ use super::{
 };
 use crate::panes::timeline::geometry::{TimelineGeometry, TimelineViewport};
 use kerframe_design::fonts;
-use kerframe_design::theme::{HexColor, ThemeTokens};
+use kerframe_design::theme::{HexColor, PaletteColor, ThemeTokens};
 
 // Canvas text wraps vertically with no height limit. Reserve a single line of
 // Geist Mono, including padding, even when a split leaves a very short clip.
@@ -401,18 +401,18 @@ fn draw_snap_guide(
 }
 
 pub(crate) fn marker_color(tokens: &ThemeTokens, color: Option<MarkerColor>) -> HexColor {
-    let nle = &tokens.nle;
-    match color {
-        Some(MarkerColor::Blue) => nle.marker_color_blue,
-        Some(MarkerColor::Teal) => nle.marker_color_teal,
-        Some(MarkerColor::Green) => nle.marker_color_green,
-        Some(MarkerColor::Yellow) => nle.marker_color_yellow,
-        Some(MarkerColor::Orange) => nle.marker_color_orange,
-        Some(MarkerColor::Purple) => nle.marker_color_purple,
-        Some(MarkerColor::Red) => nle.marker_color_red,
-        Some(MarkerColor::Gray) => nle.marker_color_gray,
-        None => nle.keyframe_diamond,
-    }
+    let palette = match color {
+        Some(MarkerColor::Blue) => PaletteColor::Blue,
+        Some(MarkerColor::Teal) => PaletteColor::Teal,
+        Some(MarkerColor::Green) => PaletteColor::Green,
+        Some(MarkerColor::Yellow) => PaletteColor::Yellow,
+        Some(MarkerColor::Orange) => PaletteColor::Orange,
+        Some(MarkerColor::Purple) => PaletteColor::Purple,
+        Some(MarkerColor::Red) => PaletteColor::Red,
+        Some(MarkerColor::Gray) => PaletteColor::Gray,
+        None => return tokens.nle.keyframe_diamond,
+    };
+    tokens.nle.marker_color(palette)
 }
 
 pub(crate) fn marker_flag_geometry(tokens: &ThemeTokens) -> (f32, f32, f32) {
