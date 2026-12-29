@@ -553,11 +553,36 @@ fn gizmo_cover_keeps_true_frame_and_visible_edge_handles() {
         assert!((actual.x - expected.x).abs() < 1e-4);
         assert!((actual.y - expected.y).abs() < 1e-4);
     }
-    // The outward rotate handle would sit above the widget top; it flips inward.
+}
+
+#[test]
+fn gizmo_cover_hit_testing_prioritizes_rotate_scale_crop_and_move() {
+    let mut transform = identity_transform();
+    transform.scale = 1.0;
+    transform.fit = FitMode::Cover;
+    let geometry = LayerScreenGeometry::compute(
+        180.0,
+        320.0,
+        320.0,
+        180.0,
+        Rational::new(1, 1),
+        &transform,
+        &Crop::NONE,
+    )
+    .expect("cover geometry");
+    let mapping = CanvasMapping::new(Size::new(320.0, 320.0), (180, 320), false, 1.0);
+    let layout = super::gizmos::screen_layout(&geometry, &mapping, 1.0);
+    let top = layout.crop_centers[0].expect("top crop handle");
     let rotate = layout.rotate_center.expect("rotate handle");
     assert!((rotate.x - 160.0).abs() < 1e-4);
     assert!((rotate.y - 22.0).abs() < 1e-4);
     assert!(hit_test_gizmo(&geometry, &mapping, rotate, 1.0) == Some(GizmoHandle::Rotate));
+    let expected_corners = [
+        Vec2::new(75.0, 5.0),
+        Vec2::new(245.0, 5.0),
+        Vec2::new(245.0, 315.0),
+        Vec2::new(75.0, 315.0),
+    ];
     assert!(
         hit_test_gizmo(&geometry, &mapping, expected_corners[0], 1.0)
             == Some(GizmoHandle::ScaleCorner(0))
@@ -577,8 +602,13 @@ fn gizmo_cover_keeps_true_frame_and_visible_edge_handles() {
         hit_test_gizmo(&geometry, &mapping, Vec2::new(160.0, 160.0), 1.0)
             == Some(GizmoHandle::Move)
     );
+}
 
-    // Rotated oversized cover: true frame stays untouched, handles stay distinct and visible.
+#[test]
+fn gizmo_rotated_cover_keeps_handles_distinct_and_visible() {
+    let mut transform = identity_transform();
+    transform.scale = 1.0;
+    transform.fit = FitMode::Cover;
     transform.rotation = 45.0;
     let rotated = LayerScreenGeometry::compute(
         180.0,
@@ -590,6 +620,7 @@ fn gizmo_cover_keeps_true_frame_and_visible_edge_handles() {
         &Crop::NONE,
     )
     .expect("rotated cover geometry");
+    let mapping = CanvasMapping::new(Size::new(320.0, 320.0), (180, 320), false, 1.0);
     let layout = super::gizmos::screen_layout(&rotated, &mapping, 1.0);
     let expected = rotated
         .corners
@@ -877,9 +908,11 @@ fn gizmo_scale_rotation_and_crop_math_respects_clamps_and_modifiers() {
         "rotation across -X should move 2°, not -358°: {}",
         wrapped.transform.rotation
     );
+}
 
-    // Crop applies local axes rotation; flips only mirror UVs and never swap crop handles.
-    // Clamp keeps opposite-side sums < 1.
+#[test]
+fn gizmo_crop_update_respects_rotation_flips_and_clamps() {
+    let transform = identity_transform();
     let mut rotated = transform;
     rotated.rotation = 90.0;
     rotated.scale = 1.0;

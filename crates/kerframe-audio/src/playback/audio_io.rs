@@ -198,6 +198,98 @@ pub(super) fn same_output_device(
     current.and_then(|device| device.id().ok()) == old.id
 }
 
+fn resolve_sample_format(
+    device: &cpal::Device,
+    config: &AudioOutputConfig,
+    preferred: &cpal::SupportedStreamConfig,
+) -> Option<(SampleFormat, u16, u32)> {
+    let requested_rate = config.sample_rate?;
+    let sample_format = preferred.sample_format();
+    let channels = preferred.channels();
+    let device_rate = preferred.sample_rate();
+    if !(8_000..=192_000).contains(&requested_rate) {
+        tracing::warn!(
+            requested_rate,
+            "audio sample rate out of range; using device default"
+        );
+        return None;
+    }
+    if requested_rate == device_rate {
+        return Some((sample_format, channels, requested_rate));
+    }
+
+    let mut selected = None;
+    if let Ok(ranges) = device.supported_output_configs() {
+        for range in ranges {
+            if range.min_sample_rate() <= requested_rate
+                && requested_rate <= range.max_sample_rate()
+            {
+                let score = u8::from(range.channels() == channels) * 2
+                    + u8::from(range.sample_format() == sample_format);
+                if selected.is_none_or(|(best, _, _)| score > best) {
+                    selected = Some((score, range.sample_format(), range.channels()));
+                }
+            }
+        }
+    }
+    if let Some((_, format, selected_channels)) = selected {
+        Some((format, selected_channels, requested_rate))
+    } else {
+        tracing::warn!(
+            requested_rate,
+            device_rate,
+            "audio sample rate unsupported; using device default"
+        );
+        None
+    }
+}
+
+fn resolve_buffer_size(
+    configured: Option<u32>,
+    device_default: cpal::BufferSize,
+) -> cpal::BufferSize {
+    let Some(frames) = configured else {
+        return device_default;
+    };
+    if (32..=8192).contains(&frames) {
+        return cpal::BufferSize::Fixed(frames);
+    }
+    tracing::warn!(
+        frames,
+        "audio buffer size out of range; using device default"
+    );
+    device_default
+}
+
+fn resolve_stream_config(
+    device: &cpal::Device,
+    config: &AudioOutputConfig,
+) -> Result<(SampleFormat, cpal::StreamConfig), PlaybackError> {
+    let preferred = device.default_output_config()?;
+    let mut sample_format = preferred.sample_format();
+    let mut channels = preferred.channels();
+    let mut sample_rate = preferred.sample_rate();
+
+    if let Some((format, selected_channels, rate)) =
+        resolve_sample_format(device, config, &preferred)
+    {
+        sample_format = format;
+        channels = selected_channels;
+        sample_rate = rate;
+    }
+
+    let buffer_size = resolve_buffer_size(config.buffer_frames, preferred.config().buffer_size);
+    if channels == 0 {
+        return Err(PlaybackError::Config("output has no channels"));
+    }
+    let stream_config = cpal::StreamConfig {
+        channels,
+        sample_rate,
+        buffer_size,
+    };
+    Ok((sample_format, stream_config))
+}
+
 pub(super) fn open_output(
     telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
     host: &cpal::Host,
@@ -208,63 +300,9 @@ pub(super) fn open_output(
 ) -> Result<(Outlet, DeviceInfo), PlaybackError> {
     let device = choose_output_device(host, &config.device)?;
     let id = device.id().ok();
-    let preferred = device.default_output_config()?;
-    let mut sample_format = preferred.sample_format();
-    let mut channels = preferred.channels();
-    let mut sample_rate = preferred.sample_rate();
-    let mut buffer_size = preferred.config().buffer_size;
-    if let Some(requested_rate) = config.sample_rate {
-        if !(8_000..=192_000).contains(&requested_rate) {
-            tracing::warn!(
-                requested_rate,
-                "audio sample rate out of range; using device default"
-            );
-        } else if requested_rate != sample_rate {
-            let mut selected = None;
-            if let Ok(ranges) = device.supported_output_configs() {
-                for range in ranges {
-                    if range.min_sample_rate() <= requested_rate
-                        && requested_rate <= range.max_sample_rate()
-                    {
-                        let score = u8::from(range.channels() == channels) * 2
-                            + u8::from(range.sample_format() == sample_format);
-                        if selected.is_none_or(|(best, _, _)| score > best) {
-                            selected = Some((score, range.sample_format(), range.channels()));
-                        }
-                    }
-                }
-            }
-            if let Some((_, format, selected_channels)) = selected {
-                sample_format = format;
-                channels = selected_channels;
-                sample_rate = requested_rate;
-            } else {
-                tracing::warn!(
-                    requested_rate,
-                    device_rate = sample_rate,
-                    "audio sample rate unsupported; using device default"
-                );
-            }
-        }
-    }
-    if let Some(frames) = config.buffer_frames {
-        if (32..=8192).contains(&frames) {
-            buffer_size = cpal::BufferSize::Fixed(frames);
-        } else {
-            tracing::warn!(
-                frames,
-                "audio buffer size out of range; using device default"
-            );
-        }
-    }
-    if channels == 0 {
-        return Err(PlaybackError::Config("output has no channels"));
-    }
-    let stream_config = cpal::StreamConfig {
-        channels,
-        sample_rate,
-        buffer_size,
-    };
+    let (sample_format, stream_config) = resolve_stream_config(&device, config)?;
+    let channels = stream_config.channels;
+    let sample_rate = stream_config.sample_rate;
     let ring_frames = ((sample_rate as usize / 10)
         .max(config.buffer_frames.unwrap_or(0) as usize * 4))
     .clamp(RING_FRAMES, MAX_RING_FRAMES);

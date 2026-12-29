@@ -1,5 +1,6 @@
 use super::{App, Arc, Element, Fill, Message, bytes, container, row, scrollable, sparkline, text};
 use iced::widget::{column, space};
+use kerframe_core::{ActiveRenderPath, ZeroCopyPolicy};
 
 impl App {
     pub(super) fn drawer<'a>(&'a self) -> Element<'a, Message> {
@@ -160,7 +161,6 @@ impl App {
         let title = |name: &str| self.label(name).color(ui.text_primary.to_iced());
         let g = &t.gpu;
         let a = &t.audio;
-        use kerframe_core::{ActiveRenderPath, ZeroCopyPolicy};
         let path = match t.frame.active_render_path {
             ActiveRenderPath::None => "—",
             ActiveRenderPath::Raster => "Raster",

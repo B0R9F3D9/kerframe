@@ -25,9 +25,10 @@ fn color_grade_effect() -> Effect {
 
 #[test]
 fn bypass_all_fx_affects_preview_only_and_matches_effect_free_scene() {
-    let (gpu, compositor) = setup();
     const W: u32 = 64;
     const H: u32 = 36;
+
+    let (gpu, compositor) = setup();
     let mut project = project_with_tracks(
         W,
         H,
@@ -212,14 +213,34 @@ fn contain_and_cover_fill_golden_difference() {
     );
 }
 
-#[test]
-fn preview_geometry_override_matches_committed_transaction() {
-    let (gpu, compositor) = setup();
-    const W: u32 = 64;
-    const H: u32 = 36;
+const GEOMETRY_WIDTH: u32 = 64;
+const GEOMETRY_HEIGHT: u32 = 36;
+
+struct GeometryEdits {
+    crop: Crop,
+    position: Vec2,
+    scale: f32,
+    rotation: f32,
+}
+
+fn geometry_edits() -> GeometryEdits {
+    GeometryEdits {
+        crop: Crop {
+            left: 0.1,
+            right: 0.15,
+            top: 0.05,
+            bottom: 0.1,
+        },
+        position: Vec2::new(0.12, -0.08),
+        scale: 0.75,
+        rotation: 22.0,
+    }
+}
+
+fn geometry_project_and_provider() -> (Project, MockProvider) {
     let mut project = project_with_tracks(
-        W,
-        H,
+        GEOMETRY_WIDTH,
+        GEOMETRY_HEIGHT,
         vec![track(
             "v",
             TrackKind::Video,
@@ -228,7 +249,7 @@ fn preview_geometry_override_matches_committed_transaction() {
     );
     project.assets.insert(
         AssetId::from("src"),
-        media_asset("src", AssetKind::Image, W, H, 0),
+        media_asset("src", AssetKind::Image, GEOMETRY_WIDTH, GEOMETRY_HEIGHT, 0),
     );
     let colors = [
         [230, 40, 40, 255],
@@ -236,17 +257,16 @@ fn preview_geometry_override_matches_committed_transaction() {
         [50, 70, 230, 255],
         [240, 220, 50, 255],
     ];
-    let mut provider = MockProvider::new().with("src", quadrant_rgba(W, H, colors));
-    let crop = Crop {
-        left: 0.1,
-        right: 0.15,
-        top: 0.05,
-        bottom: 0.1,
-    };
-    let position = Vec2::new(0.12, -0.08);
-    let scale = 0.75;
-    let rotation = 22.0;
-    let preview_override = PreviewOverride {
+    let provider = MockProvider::new().with(
+        "src",
+        quadrant_rgba(GEOMETRY_WIDTH, GEOMETRY_HEIGHT, colors),
+    );
+
+    (project, provider)
+}
+
+fn geometry_preview_override(edits: &GeometryEdits) -> PreviewOverride {
+    PreviewOverride {
         trim: None,
         clip_id: ClipId::from("clip"),
         source_start: 0,
@@ -254,12 +274,58 @@ fn preview_geometry_override_matches_committed_transaction() {
         timeline_start: 0,
         video_fade: None,
         group: Vec::new(),
-        position: Some(position),
-        scale: Some(scale),
-        rotation: Some(rotation),
-        crop: Some(crop),
+        position: Some(edits.position),
+        scale: Some(edits.scale),
+        rotation: Some(edits.rotation),
+        crop: Some(edits.crop),
         fit: Some(FitMode::Contain),
-    };
+    }
+}
+
+fn geometry_transaction(edits: &GeometryEdits) -> Transaction {
+    let clip_id = ClipId::from("clip");
+
+    Transaction::new(
+        "gizmo geometry",
+        EditSource::Human,
+        vec![
+            EditCommand::SetProperty {
+                change: PropertyChange::TransformPosition {
+                    clip_id: clip_id.clone(),
+                    value: edits.position,
+                },
+            },
+            EditCommand::SetProperty {
+                change: PropertyChange::TransformScale {
+                    clip_id: clip_id.clone(),
+                    value: edits.scale,
+                },
+            },
+            EditCommand::SetProperty {
+                change: PropertyChange::TransformRotation {
+                    clip_id: clip_id.clone(),
+                    value: edits.rotation,
+                },
+            },
+            EditCommand::SetProperty {
+                change: PropertyChange::Crop {
+                    clip_id,
+                    value: edits.crop,
+                },
+            },
+        ],
+    )
+}
+
+#[test]
+fn preview_geometry_override_matches_committed_transaction() {
+    const W: u32 = 64;
+    const H: u32 = 36;
+
+    let (gpu, compositor) = setup();
+    let (project, mut provider) = geometry_project_and_provider();
+    let edits = geometry_edits();
+    let preview_override = geometry_preview_override(&edits);
     let transient = compositor
         .render_rgba8_frame_with_override(
             &gpu.device,
@@ -274,38 +340,8 @@ fn preview_geometry_override_matches_committed_transaction() {
         .expect("transient geometry frame");
     let before = project.clone();
     let mut engine = ProjectEngine::new(project.clone()).expect("engine");
-    let clip_id = ClipId::from("clip");
     let outcome = engine
-        .apply(Transaction::new(
-            "gizmo geometry",
-            EditSource::Human,
-            vec![
-                EditCommand::SetProperty {
-                    change: PropertyChange::TransformPosition {
-                        clip_id: clip_id.clone(),
-                        value: position,
-                    },
-                },
-                EditCommand::SetProperty {
-                    change: PropertyChange::TransformScale {
-                        clip_id: clip_id.clone(),
-                        value: scale,
-                    },
-                },
-                EditCommand::SetProperty {
-                    change: PropertyChange::TransformRotation {
-                        clip_id: clip_id.clone(),
-                        value: rotation,
-                    },
-                },
-                EditCommand::SetProperty {
-                    change: PropertyChange::Crop {
-                        clip_id,
-                        value: crop,
-                    },
-                },
-            ],
-        ))
+        .apply(geometry_transaction(&edits))
         .expect("commit geometry");
     let committed = compositor
         .render_rgba8_frame(
@@ -335,9 +371,10 @@ fn preview_geometry_override_matches_committed_transaction() {
 
 #[test]
 fn color_grade_does_not_tint_missing_media_placeholder() {
-    let (gpu, compositor) = setup();
     const W: u32 = 64;
     const H: u32 = 36;
+
+    let (gpu, compositor) = setup();
     let mut project = project_with_tracks(
         W,
         H,

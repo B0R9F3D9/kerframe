@@ -3,6 +3,8 @@
 use super::*;
 use crate::app::runtime::update::next_shuttle_rate;
 use crate::timeline::{TimelineMode, TimelineProgram, TimelineState, TimelineViewport};
+use iced::advanced::graphics::geometry::Renderer as _;
+use iced::advanced::renderer::{Headless, Renderer as _};
 use iced::keyboard::{Key, Modifiers, key::Code, key::Physical};
 use kerframe_audio::ShuttleRate;
 use kerframe_core::{EditCommand, Marker, MarkerColor, MarkerId, TrackId};
@@ -318,8 +320,6 @@ fn marker_ruler_only_mode_draws_markers_on_the_ruler() -> Result<(), Box<dyn std
         &cache,
     )
     .with_mode(TimelineMode::RulerOnly);
-    use iced::advanced::graphics::geometry::Renderer as _;
-    use iced::advanced::renderer::{Headless, Renderer as _};
     let mut renderer = pollster::block_on(iced::Renderer::new(
         fonts::GEIST,
         iced::Pixels(16.),

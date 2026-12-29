@@ -1,4 +1,5 @@
 use super::{App, Message};
+use crate::jobs::JobKind;
 use crate::{fonts, jobs::JobStatus, style};
 use iced::{
     Element, Fill, Subscription, Task,
@@ -286,7 +287,6 @@ impl App {
 
     fn job_row(&self, job: &crate::jobs::BackgroundJob) -> Element<'_, Message> {
         let s = self.tokens.ui_scale;
-        use crate::jobs::JobKind;
         let kind = match job.kind {
             JobKind::Peaks => "Peaks",
             JobKind::Thumbnails => "Thumbnails",

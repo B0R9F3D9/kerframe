@@ -68,10 +68,11 @@ fn starts(project: &Project, track_id: &str) -> Vec<TimeUs> {
         .map(|track| track.clips.iter().map(|clip| clip.timeline_start).collect())
         .unwrap_or_default()
 }
-
-#[test]
-fn link_and_unlink_commands_validate_assign_and_cleanup_groups()
--> Result<(), Box<dyn std::error::Error>> {
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn linkable_engine() -> ProjectEngine {
     let mut project = Project::new(canvas());
     add_text_track(
         &mut project,
@@ -82,7 +83,12 @@ fn link_and_unlink_commands_validate_assign_and_cleanup_groups()
         ],
     );
     add_text_track(&mut project, "t2", vec![text_clip("x", 0, 1_000_000)]);
-    let mut engine = ProjectEngine::new(project)?;
+    ProjectEngine::new(project).unwrap()
+}
+
+#[test]
+fn link_and_unlink_commands_assign_and_cleanup_groups() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = linkable_engine();
 
     let outcome = engine.apply(tx(
         "Link",
@@ -147,8 +153,12 @@ fn link_and_unlink_commands_validate_assign_and_cleanup_groups()
     let json = serde_json::to_string(&commands)?;
     let decoded: Vec<EditCommand> = serde_json::from_str(&json)?;
     assert_eq!(decoded, commands);
+    Ok(())
+}
 
-    // Validation errors reject the whole transaction.
+#[test]
+fn link_commands_reject_invalid_and_locked() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = linkable_engine();
     let before = engine.project().clone();
     for command in [
         EditCommand::LinkClips {
@@ -204,7 +214,7 @@ fn link_and_unlink_commands_validate_assign_and_cleanup_groups()
 }
 
 #[test]
-fn ripple_delete_scopes_lock_and_atomicity() -> Result<(), Box<dyn std::error::Error>> {
+fn ripple_delete_scopes_cover_track_all_and_linked() -> Result<(), Box<dyn std::error::Error>> {
     // TrackOnly removes the clip and closes the gap only on its track.
     let mut engine = ProjectEngine::new(linked_project())?;
     let outcome = engine.apply(tx(
@@ -262,7 +272,12 @@ fn ripple_delete_scopes_lock_and_atomicity() -> Result<(), Box<dyn std::error::E
         "y shares the suffix group with b"
     );
     assert_eq!(starts(engine.project(), "t3"), vec![3_000_000]);
+    Ok(())
+}
 
+#[test]
+fn ripple_delete_rejects_locked_and_collisions_and_serializes_scope()
+-> Result<(), Box<dyn std::error::Error>> {
     // Deleting a clip on a locked track fails without mutation.
     let mut project = linked_project();
     Arc::make_mut(&mut project.timeline.tracks[0]).locked = true;
@@ -321,8 +336,7 @@ fn ripple_delete_scopes_lock_and_atomicity() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
-fn ripple_trim_edits_duration_and_shifts_subsequent_clips() -> Result<(), Box<dyn std::error::Error>>
-{
+fn ripple_trim_end_shifts_or_pulls_suffix() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = ProjectEngine::new(linked_project())?;
 
     // Trim end shorter by 0.4s: b starts at 3s, c at 5s; b duration 0.6s; c shifts left 0.4s.
@@ -366,9 +380,12 @@ fn ripple_trim_edits_duration_and_shifts_subsequent_clips() -> Result<(), Box<dy
         starts(engine.project(), "t1"),
         vec![0, 3_000_000, 5_500_000]
     );
+    Ok(())
+}
 
-    // Trim start shorter by 0.2s keeps b at 3s and pulls c left; source_in advances.
-    engine.undo()?;
+#[test]
+fn ripple_trim_start_advances_source_and_preview_matches() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut project = linked_project();
     project.insert_asset(Asset::new(
         AssetId::from("v"),
@@ -406,6 +423,8 @@ fn ripple_trim_edits_duration_and_shifts_subsequent_clips() -> Result<(), Box<dy
     ));
     project.push_track(track);
     let mut engine = ProjectEngine::new(project)?;
+
+    // Trim start shorter by 0.2s keeps the anchor and pulls next left; source_in advances.
     engine.apply(tx(
         "ripple trim start",
         vec![EditCommand::RippleTrimClip {
@@ -421,6 +440,7 @@ fn ripple_trim_edits_duration_and_shifts_subsequent_clips() -> Result<(), Box<dy
     assert_eq!(clip.duration, 2_500_000);
     let next = engine.project().find_clip(&ClipId::from("next")).unwrap().2;
     assert_eq!(next.timeline_start, 4_500_000);
+
     // Preview helper agrees with the committed ripple placement on the pre-edit project.
     engine.undo()?;
     let (preview, delta) =
@@ -996,9 +1016,7 @@ fn ripple_delete_clips_track_only_and_linked_tracks_shift_all_target_tracks()
     Ok(())
 }
 
-#[test]
-fn ripple_trim_clips_trims_linked_pair_shrinks_extends_clamps_and_undoes()
--> Result<(), Box<dyn std::error::Error>> {
+fn linked_pair_project() -> Project {
     let mut project = Project::new(canvas());
     let mut v1 = Track::new(TrackId::from("v1"), TrackKind::OverlayText, "V1");
     let mut video = text_clip("video", 0, 2_000_000);
@@ -1015,7 +1033,12 @@ fn ripple_trim_clips_trims_linked_pair_shrinks_extends_clamps_and_undoes()
     let mut t1 = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
     t1.push_clip(text_clip("sub", 2_000_000, 1_000_000));
     project.push_track(t1);
-    let mut engine = ProjectEngine::new(project)?;
+    project
+}
+
+#[test]
+fn ripple_trim_clips_shrink_and_extend_pair() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = ProjectEngine::new(linked_pair_project())?;
     let pair = [ClipId::from("video"), ClipId::from("audio")];
 
     // Shrink end of both linked clips together.
@@ -1075,6 +1098,14 @@ fn ripple_trim_clips_trims_linked_pair_shrinks_extends_clamps_and_undoes()
     assert_eq!(starts(engine.project(), "a1"), vec![0, 2_500_000]);
     assert_eq!(starts(engine.project(), "t1"), vec![2_500_000]);
     engine.undo()?;
+    Ok(())
+}
+
+#[test]
+fn ripple_trim_clips_start_keeps_anchor_and_shifts_suffix() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut engine = ProjectEngine::new(linked_pair_project())?;
+    let pair = [ClipId::from("video"), ClipId::from("audio")];
 
     // Start trim keeps both starts at 0 and shifts the suffix left.
     engine.apply(tx(
@@ -1102,14 +1133,21 @@ fn ripple_trim_clips_trims_linked_pair_shrinks_extends_clamps_and_undoes()
     assert_eq!(audio.duration, 1_500_000);
     assert_eq!(starts(engine.project(), "v1"), vec![0, 1_500_000]);
     engine.undo()?;
+    Ok(())
+}
 
-    // Clamp against a collision on another track for the whole target slice.
-    let mut project = engine.project().clone();
+#[test]
+fn ripple_trim_clips_clamps_pair_against_other_track_collision()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut project = linked_pair_project();
     let mut t2 = Track::new(TrackId::from("t2"), TrackKind::OverlayText, "T2");
     t2.push_clip(text_clip("c", 0, 1_500_000));
     t2.push_clip(text_clip("d", 2_000_000, 1_000_000));
     project.push_track(t2);
     let mut engine = ProjectEngine::new(project)?;
+    let pair = [ClipId::from("video"), ClipId::from("audio")];
+
+    // Clamp against a collision on another track for the whole target slice.
     let (clamped, trimmed, delta) = engine.project().clamp_ripple_trim_boundary(
         &pair,
         TrimEdge::End,

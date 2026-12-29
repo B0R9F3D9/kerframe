@@ -6,8 +6,8 @@ use std::sync::Arc;
 use kerframe_core::{
     ApplyOutcome, Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, ChangedEntities, Clip,
     ClipId, ColorSpace, CoreError, EditCommand, EditSource, Effect, EffectId, EffectKind,
-    HistoryEntry, HistoryState, MAX_UNDO_STEPS, Project, ProjectEngine, ProjectEvent,
-    PropertyChange, Rational, Track, TrackId, TrackKind, Transaction,
+    HistoryEntry, HistoryState, LinkGroupId, MAX_UNDO_STEPS, Project, ProjectEngine, ProjectEvent,
+    PropertyChange, Rational, RippleScope, Track, TrackId, TrackKind, Transaction,
 };
 
 fn canvas() -> CanvasSettings {
@@ -128,8 +128,39 @@ fn assert_tracks(entities: &ChangedEntities, expected: &[&str]) {
     assert_eq!(entities.tracks, tracks);
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn three_step_history() -> (ProjectEngine, [Project; 4]) {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    let s0 = engine.project().clone();
+    apply(
+        &mut engine,
+        "step one",
+        EditSource::Human,
+        vec![add_track("t1")],
+    );
+    let s1 = engine.project().clone();
+    apply(
+        &mut engine,
+        "step two",
+        EditSource::Agent,
+        vec![add_asset("v1")],
+    );
+    let s2 = engine.project().clone();
+    apply(
+        &mut engine,
+        "step three",
+        EditSource::Human,
+        vec![set_work_area(0, 2_000_000)],
+    );
+    let s3 = engine.project().clone();
+    (engine, [s0, s1, s2, s3])
+}
+
 #[test]
-fn history_entries_are_chronological_with_exact_metadata_and_states() {
+fn history_entries_are_chronological_with_exact_metadata() {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
     let initial = engine.project().clone();
     assert!(engine.history_entries().is_empty());
@@ -195,16 +226,19 @@ fn history_entries_are_chronological_with_exact_metadata_and_states() {
     assert_eq!(entries[2].revision, 3);
     assert!(entries[2].changed_entities.work_area_changed);
     assert!(entries[2].changed_entities.tracks.is_empty());
+}
+
+#[test]
+fn undo_and_redo_preserve_history_order_and_states() {
+    let (mut engine, snapshots) = three_step_history();
+    let [_, s1, s2, s3] = snapshots;
 
     // Undo moves the top applied step to the redoable tail without changing metadata order.
     let undone = engine.undo().unwrap();
     assert_eq!(undone.revision, 4);
     assert_eq!(engine.project(), &s2);
     let entries = engine.history_entries();
-    assert_eq!(
-        labels(&entries),
-        ["add first track", "agent imports asset", "set work area"]
-    );
+    assert_eq!(labels(&entries), ["step one", "step two", "step three"]);
     assert_eq!(
         states(&entries),
         [
@@ -235,10 +269,7 @@ fn history_entries_are_chronological_with_exact_metadata_and_states() {
     engine.undo().unwrap();
     assert_eq!(engine.project(), &s1);
     let entries = engine.history_entries();
-    assert_eq!(
-        labels(&entries),
-        ["add first track", "agent imports asset", "set work area"]
-    );
+    assert_eq!(labels(&entries), ["step one", "step two", "step three"]);
     assert_eq!(
         states(&entries),
         [
@@ -261,30 +292,9 @@ fn history_entries_are_chronological_with_exact_metadata_and_states() {
 }
 
 #[test]
-fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
-    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
-    let s0 = engine.project().clone();
-    apply(
-        &mut engine,
-        "step one",
-        EditSource::Human,
-        vec![add_track("t1")],
-    );
-    let s1 = engine.project().clone();
-    apply(
-        &mut engine,
-        "step two",
-        EditSource::Agent,
-        vec![add_asset("v1")],
-    );
-    let s2 = engine.project().clone();
-    apply(
-        &mut engine,
-        "step three",
-        EditSource::Human,
-        vec![set_work_area(0, 2_000_000)],
-    );
-    let s3 = engine.project().clone();
+fn jump_backward_transfers_snapshot_and_publishes_event() {
+    let (mut engine, snapshots) = three_step_history();
+    let [_, s1, _, _] = snapshots;
     let events = engine.subscribe();
     let before_snapshot = engine.snapshot();
 
@@ -323,6 +333,14 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
     assert_eq!(notification.snapshot.revision(), 4);
     assert_eq!(notification.snapshot.project(), &s1);
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn jump_forward_to_last_transfers_snapshot_and_clears_redo() {
+    let (mut engine, snapshots) = three_step_history();
+    let [_, _, _, s3] = snapshots;
+    assert_eq!(engine.jump_to_history(0).unwrap(), 4);
+    let events = engine.subscribe();
 
     // Jump forward to the last step: state after step three, Redo becomes empty.
     let revision = engine.jump_to_history(2).unwrap();
@@ -351,10 +369,17 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
     );
     assert_eq!(notification.snapshot.project(), &s3);
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn jump_to_middle_keeps_both_directions_available() {
+    let (mut engine, snapshots) = three_step_history();
+    let [_, _, s2, _] = snapshots;
+    let events = engine.subscribe();
 
     // Jump to a middle step with both directions still available.
     let revision = engine.jump_to_history(1).unwrap();
-    assert_eq!(revision, 6);
+    assert_eq!(revision, 4);
     assert_eq!(engine.project(), &s2);
     assert_eq!(engine.undo_depth(), 2);
     assert_eq!(engine.redo_depth(), 1);
@@ -370,7 +395,7 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
     assert_eq!(
         notification.event,
         ProjectEvent::HistoryJumped {
-            revision: 6,
+            revision: 4,
             from_index: Some(2),
             to_index: 1,
             label: "step two".to_owned(),
@@ -379,6 +404,14 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
     );
     assert_eq!(notification.snapshot.project(), &s2);
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn jump_between_middle_zero_and_end_emits_events() {
+    let (mut engine, snapshots) = three_step_history();
+    let [_, s1, _, s3] = snapshots;
+    engine.jump_to_history(1).unwrap();
+    let events = engine.subscribe();
 
     // Jump from the middle to zero and back to the end again.
     engine.jump_to_history(0).unwrap();
@@ -392,7 +425,7 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
             label,
             source,
         } => {
-            assert_eq!(revision, 7);
+            assert_eq!(revision, 5);
             assert_eq!(from_index, Some(1));
             assert_eq!(to_index, 0);
             assert_eq!(label, "step one");
@@ -406,6 +439,13 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
     assert_eq!(engine.redo_depth(), 0);
     assert!(events.try_recv().is_ok());
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn jump_to_current_step_is_noop() {
+    let (mut engine, snapshots) = three_step_history();
+    let [_, _, _, s3] = snapshots;
+    let events = engine.subscribe();
 
     // Jumping to the current step is a no-op: no revision, snapshot, event or stack change.
     let entries_before = engine.history_entries();
@@ -420,14 +460,16 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
     assert_eq!(engine.history_entries(), entries_before);
     assert!(Arc::ptr_eq(&snapshot_before, &engine.snapshot()));
     assert!(events.try_recv().is_err());
+}
 
-    // The initial snapshot is not a history entry; jumping from the undone baseline forward works.
+#[test]
+fn jump_from_undone_baseline_forward_works() {
+    let (mut engine, snapshots) = three_step_history();
+    let [s0, _, s2, _] = snapshots;
     engine.undo().unwrap();
     engine.undo().unwrap();
     engine.undo().unwrap();
-    for _ in 0..3 {
-        assert!(events.try_recv().is_ok());
-    }
+    let events = engine.subscribe();
     assert_eq!(engine.project(), &s0);
     assert_eq!(engine.undo_depth(), 0);
     assert_eq!(engine.redo_depth(), 3);
@@ -441,6 +483,8 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
         ]
     );
     assert_eq!(labels(&entries), ["step one", "step two", "step three"]);
+
+    // The initial snapshot is not a history entry; jumping from the undone baseline forward works.
     let revision = engine.jump_to_history(1).unwrap();
     assert_eq!(revision, engine.revision());
     assert_eq!(engine.project(), &s2);
@@ -469,7 +513,7 @@ fn jump_backward_and_forward_transfers_snapshots_with_one_revision_and_event() {
 }
 
 #[test]
-fn jump_from_fully_undone_history_publishes_while_current_index_is_noop() {
+fn jump_from_fully_undone_history_publishes_event() {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
     let s0 = engine.project().clone();
     apply(
@@ -516,14 +560,35 @@ fn jump_from_fully_undone_history_publishes_while_current_index_is_noop() {
     assert_eq!(first.snapshot.revision(), revision_from_none);
     assert_eq!(first.snapshot.project(), &s1);
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn jump_to_current_index_after_undone_jump_is_noop() {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    apply(
+        &mut engine,
+        "step one",
+        EditSource::Human,
+        vec![add_track("t1")],
+    );
+    let s1 = engine.project().clone();
+    apply(
+        &mut engine,
+        "step two",
+        EditSource::Agent,
+        vec![add_asset("v1")],
+    );
+    engine.undo().unwrap();
+    engine.undo().unwrap();
+    engine.jump_to_history(0).unwrap();
+    let events = engine.subscribe();
 
     // Repeating the jump at the current index is a no-op distinct from None -> 0.
     let entries_before = engine.history_entries();
     let snapshot_before = engine.snapshot();
+    let revision_before = engine.revision();
     let revision_from_current = engine.jump_to_history(0).unwrap();
-    assert_eq!(revision_from_current, revision_from_none);
-    assert_eq!(revision_from_current, engine.revision());
-    assert_ne!(revision_from_current, revision_before);
+    assert_eq!(revision_from_current, revision_before);
     assert_eq!(engine.project(), &s1);
     assert_eq!(engine.undo_depth(), 1);
     assert_eq!(engine.redo_depth(), 1);
@@ -534,7 +599,7 @@ fn jump_from_fully_undone_history_publishes_while_current_index_is_noop() {
 }
 
 #[test]
-fn jump_errors_are_typed_and_leave_state_and_subscribers_untouched() {
+fn jump_on_empty_history_is_typed_and_leaves_state_untouched() {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
     let events = engine.subscribe();
     let initial_snapshot = engine.snapshot();
@@ -547,7 +612,12 @@ fn jump_errors_are_typed_and_leave_state_and_subscribers_untouched() {
     assert!(engine.history_entries().is_empty());
     assert!(Arc::ptr_eq(&initial_snapshot, &engine.snapshot()));
     assert!(events.try_recv().is_err());
+}
 
+#[test]
+fn jump_out_of_bounds_after_undo_keeps_state_and_events_untouched() {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    let events = engine.subscribe();
     apply(
         &mut engine,
         "only step",
@@ -583,6 +653,18 @@ fn jump_errors_are_typed_and_leave_state_and_subscribers_untouched() {
     assert_eq!(engine.redo_depth(), 0);
     assert!(events.try_recv().is_ok());
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn load_project_clears_history_and_jump_reports_empty() {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    apply(
+        &mut engine,
+        "only step",
+        EditSource::Human,
+        vec![add_track("t1")],
+    );
+    let events = engine.subscribe();
 
     // Loading another project clears history; jumping then reports an empty history error.
     let loaded = engine.project().clone();
@@ -601,19 +683,9 @@ fn jump_errors_are_typed_and_leave_state_and_subscribers_untouched() {
 }
 
 #[test]
-fn undo_redo_and_new_transactions_work_after_jump() {
-    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
-    apply(&mut engine, "t1", EditSource::Human, vec![add_track("t1")]);
-    let s1 = engine.project().clone();
-    apply(&mut engine, "t2", EditSource::Agent, vec![add_asset("v1")]);
-    let s2 = engine.project().clone();
-    apply(
-        &mut engine,
-        "t3",
-        EditSource::Human,
-        vec![set_work_area(0, 3_000_000)],
-    );
-    let s3 = engine.project().clone();
+fn undo_redo_work_after_jump() {
+    let (mut engine, snapshots) = three_step_history();
+    let [_, s1, s2, s3] = snapshots;
 
     // Jump one step back, then undo/redo operate on the transferred snapshots.
     engine.jump_to_history(1).unwrap();
@@ -626,7 +698,7 @@ fn undo_redo_and_new_transactions_work_after_jump() {
             ref label,
             source: EditSource::Agent,
             ..
-        } if label == "t2"
+        } if label == "step two"
     ));
     assert_eq!(engine.undo_depth(), 1);
     assert_eq!(engine.redo_depth(), 2);
@@ -638,19 +710,25 @@ fn undo_redo_and_new_transactions_work_after_jump() {
             ref label,
             source: EditSource::Agent,
             ..
-        } if label == "t2"
+        } if label == "step two"
     ));
     let redone = engine.redo().unwrap();
     assert_eq!(engine.project(), &s3);
     assert!(matches!(
         redone.event,
-        ProjectEvent::Redone { ref label, .. } if label == "t3"
+        ProjectEvent::Redone { ref label, .. } if label == "step three"
     ));
+}
 
-    // Jump back to the first step and apply a new transaction: Redo is cleared, Undo keeps t1.
+#[test]
+fn new_transaction_after_jump_clears_redo() {
+    let (mut engine, snapshots) = three_step_history();
+    let [_, s1, _, _] = snapshots;
     engine.jump_to_history(0).unwrap();
     assert_eq!(engine.project(), &s1);
     assert_eq!(engine.redo_depth(), 2);
+
+    // Jump back to the first step and apply a new transaction: Redo is cleared, Undo keeps t1.
     let revision_before = engine.revision();
     let outcome = apply(
         &mut engine,
@@ -663,7 +741,7 @@ fn undo_redo_and_new_transactions_work_after_jump() {
     assert!(!engine.can_redo());
     assert_eq!(engine.undo_depth(), 2);
     let entries = engine.history_entries();
-    assert_eq!(labels(&entries), ["t1", "after jump"]);
+    assert_eq!(labels(&entries), ["step one", "after jump"]);
     assert_eq!(
         states(&entries),
         [HistoryState::Applied, HistoryState::Current]
@@ -679,8 +757,11 @@ fn undo_redo_and_new_transactions_work_after_jump() {
     assert!(engine.project().timeline.tracks.is_empty());
 }
 
-#[test]
-fn history_limit_truncation_and_jump_boundaries_hold() {
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn full_history_engine() -> ProjectEngine {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
     // Alternating sources keeps every step separate under the coalescing contract (4.2).
     for step in 0..205_u32 {
@@ -695,6 +776,12 @@ fn history_limit_truncation_and_jump_boundaries_hold() {
             vec![set_work_area(0, i64::from(step + 1) * 1_000)],
         );
     }
+    engine
+}
+
+#[test]
+fn history_limit_truncates_oldest_steps() {
+    let engine = full_history_engine();
     assert_eq!(engine.revision(), 205);
     let entries = engine.history_entries();
     assert_eq!(entries.len(), MAX_UNDO_STEPS);
@@ -710,6 +797,11 @@ fn history_limit_truncation_and_jump_boundaries_hold() {
             .iter()
             .all(|entry| entry.state == HistoryState::Applied)
     );
+}
+
+#[test]
+fn history_jump_boundaries_hold_with_truncated_history() {
+    let mut engine = full_history_engine();
 
     assert!(engine.jump_to_history(MAX_UNDO_STEPS).is_err());
     assert_eq!(engine.jump_to_history(0).unwrap(), 206);
@@ -742,8 +834,11 @@ fn history_limit_truncation_and_jump_boundaries_hold() {
     );
 }
 
-#[test]
-fn human_agent_human_alternation_metadata_and_jumps_between_independent_steps() {
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn human_agent_history() -> (ProjectEngine, [Project; 4]) {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
     apply(
         &mut engine,
@@ -783,7 +878,12 @@ fn human_agent_human_alternation_metadata_and_jumps_between_independent_steps() 
         vec![set_work_area(0, 1_000_000)],
     );
     let s3 = engine.project().clone();
+    (engine, [s0, s1, s2, s3])
+}
 
+#[test]
+fn human_agent_human_alternation_metadata_and_changes() {
+    let (engine, _) = human_agent_history();
     let entries = engine.history_entries();
     assert_eq!(
         labels(&entries),
@@ -823,6 +923,12 @@ fn human_agent_human_alternation_metadata_and_jumps_between_independent_steps() 
     assert!(!entries[2].changed_entities.work_area_changed);
     assert!(entries[3].changed_entities.work_area_changed);
     assert!(entries[3].changed_entities.tracks.is_empty());
+}
+
+#[test]
+fn jumps_between_human_agent_steps_transfer_snapshots() {
+    let (mut engine, snapshots) = human_agent_history();
+    let [_, s1, _, s3] = snapshots;
 
     // Jumps across independent steps transfer snapshots without coalescing or rewriting metadata.
     assert_eq!(engine.jump_to_history(1).unwrap(), 5);
@@ -849,8 +955,16 @@ fn human_agent_human_alternation_metadata_and_jumps_between_independent_steps() 
     assert!(engine.project().timeline.tracks[0].mute);
     assert!(engine.project().timeline.tracks[0].hidden);
     assert_eq!(engine.project().timeline.work_area, Some((0, 1_000_000)));
+}
 
-    assert_eq!(engine.jump_to_history(2).unwrap(), 7);
+#[test]
+fn jumps_back_to_middle_and_zero_restore_snapshots() {
+    let (mut engine, snapshots) = human_agent_history();
+    let [s0, _, s2, s3] = snapshots;
+    assert_eq!(engine.jump_to_history(3).unwrap(), 4);
+    assert_eq!(engine.project(), &s3);
+
+    assert_eq!(engine.jump_to_history(2).unwrap(), 5);
     assert_eq!(engine.project(), &s2);
     assert!(engine.project().timeline.tracks[0].mute);
     assert!(engine.project().timeline.tracks[0].hidden);
@@ -858,7 +972,7 @@ fn human_agent_human_alternation_metadata_and_jumps_between_independent_steps() 
     assert_eq!(engine.undo_depth(), 3);
     assert_eq!(engine.redo_depth(), 1);
 
-    assert_eq!(engine.jump_to_history(0).unwrap(), 8);
+    assert_eq!(engine.jump_to_history(0).unwrap(), 6);
     assert_eq!(engine.project(), &s0);
     assert!(!engine.project().timeline.tracks[0].mute);
     assert!(!engine.project().timeline.tracks[0].hidden);
@@ -869,8 +983,65 @@ fn human_agent_human_alternation_metadata_and_jumps_between_independent_steps() 
     assert_tracks(&entries[2].changed_entities, &["t1"]);
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn forward_jumped_engine() -> ProjectEngine {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    apply(
+        &mut engine,
+        "setup",
+        EditSource::Human,
+        vec![
+            add_asset("v1"),
+            add_track("t1"),
+            add_clip("t1", media_clip("c1", "v1", 0, 1_000_000)),
+            add_effect("c1", "fx1"),
+        ],
+    );
+    apply(
+        &mut engine,
+        "remove effect",
+        EditSource::Human,
+        vec![EditCommand::RemoveEffect {
+            clip_id: ClipId::from("c1"),
+            effect_id: EffectId::from("fx1"),
+        }],
+    );
+    apply(
+        &mut engine,
+        "remove clip",
+        EditSource::Human,
+        vec![EditCommand::RemoveClip {
+            clip_id: ClipId::from("c1"),
+        }],
+    );
+    apply(
+        &mut engine,
+        "remove asset",
+        EditSource::Human,
+        vec![EditCommand::RemoveAsset {
+            asset_id: AssetId::from("v1"),
+        }],
+    );
+    apply(
+        &mut engine,
+        "remove track",
+        EditSource::Human,
+        vec![EditCommand::RemoveTrack {
+            track_id: TrackId::from("t1"),
+        }],
+    );
+    for _ in 0..4 {
+        engine.undo().unwrap();
+    }
+    engine.jump_to_history(4).unwrap();
+    engine
+}
+
 #[test]
-fn forward_jump_preserves_retired_ids_and_rejects_reuse() {
+fn forward_jump_preserves_retired_ids() {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
     apply(
         &mut engine,
@@ -958,6 +1129,12 @@ fn forward_jump_preserves_retired_ids_and_rejects_reuse() {
     assert_eq!(engine.fresh_track_id("t1").as_str(), "t1_2");
     assert_eq!(engine.fresh_clip_id("c1").as_str(), "c1_2");
     assert_eq!(engine.fresh_effect_id("fx1").as_str(), "fx1_2");
+}
+
+#[test]
+fn forward_jump_retired_ids_reject_reuse() {
+    let mut engine = forward_jumped_engine();
+    let events = engine.subscribe();
 
     // Seed active entities while the IDs removed by the forward jump stay retired.
     apply(
@@ -1256,10 +1433,7 @@ fn insert_plus_overwrite_pair_keeps_shared_fresh_link_group() -> Result<(), Core
     Ok(())
 }
 
-#[test]
-fn linked_video_audio_insert_shifts_once_and_avoids_link_group_collision() -> Result<(), CoreError>
-{
-    use kerframe_core::{LinkGroupId, RippleScope};
+fn linked_insert_engine() -> Result<ProjectEngine, CoreError> {
     let mut engine = ProjectEngine::new(Project::new(canvas()))?;
     let mut old_v = media_clip("old_v", "asset", 0, 1_000_000);
     old_v.link_group = Some(LinkGroupId::from("g"));
@@ -1285,7 +1459,7 @@ fn linked_video_audio_insert_shifts_once_and_avoids_link_group_collision() -> Re
     new_v.link_group = Some(LinkGroupId::from("incoming"));
     let mut new_a = media_clip("new_a", "asset", 500_000, 500_000);
     new_a.link_group = Some(LinkGroupId::from("incoming"));
-    let outcome = engine.apply(tx(
+    engine.apply(tx(
         "Place source",
         EditSource::Human,
         vec![
@@ -1305,7 +1479,15 @@ fn linked_video_audio_insert_shifts_once_and_avoids_link_group_collision() -> Re
             },
         ],
     ))?;
-    let tracks = &outcome.snapshot.project().timeline.tracks;
+    Ok(engine)
+}
+
+#[test]
+fn linked_video_audio_insert_shifts_once_and_avoids_link_group_collision() -> Result<(), CoreError>
+{
+    let engine = linked_insert_engine()?;
+    let project = engine.project();
+    let tracks = &project.timeline.tracks;
     let v1 = tracks
         .iter()
         .find(|track| track.id.as_str() == "v1")

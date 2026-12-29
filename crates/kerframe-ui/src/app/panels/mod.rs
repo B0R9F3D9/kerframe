@@ -50,6 +50,9 @@ pub(super) const FPS: [(&str, u32, u32); 8] = [
 ];
 pub(super) const SPLITTER_THICKNESS: f32 = 6.0;
 
+type TopMenuEntry = (&'static str, Message, Option<bool>, Option<String>);
+type TopMenuGroup = Vec<TopMenuEntry>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SplitterOrientation {
     Vertical,
@@ -415,6 +418,101 @@ impl iced::advanced::Overlay<Message, Theme, iced::Renderer> for Guide {
         });
     }
 }
+fn top_menu_cmd_hint(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+fn top_menu_shift_hint(key: &str) -> String {
+    format!("Shift+{key}")
+}
+
+fn top_menu_file_groups() -> Vec<TopMenuGroup> {
+    vec![
+        vec![
+            ("New Project", Message::NewProject, None, None),
+            ("Open…", Message::OpenProject, None, None),
+            (
+                "Open Recent",
+                Message::OpenRecentMenu,
+                None,
+                Some("›".to_owned()),
+            ),
+        ],
+        vec![
+            ("Save", Message::RequestSave, None, None),
+            ("Save As…", Message::RequestSaveAs, None, None),
+        ],
+        vec![(
+            "Project Settings…",
+            Message::OpenProjectSettings,
+            None,
+            None,
+        )],
+        vec![
+            ("Export…", Message::Action(Action::Export), None, None),
+            (
+                "Export Still Frame…",
+                Message::Action(Action::ExportStill),
+                None,
+                None,
+            ),
+            ("Open Logs Folder", Message::OpenLogs, None, None),
+            (
+                "Export Diagnostic Bundle…",
+                Message::ExportDiagnostics,
+                None,
+                None,
+            ),
+        ],
+    ]
+}
+
+fn top_menu_edit_groups() -> Vec<TopMenuGroup> {
+    vec![
+        vec![
+            ("Undo", Message::Undo, None, None),
+            ("Redo", Message::Redo, None, None),
+        ],
+        vec![
+            ("Cut", Message::Action(Action::Cut), None, None),
+            ("Copy", Message::Action(Action::Copy), None, None),
+            ("Paste", Message::Action(Action::Paste), None, None),
+        ],
+        vec![
+            (
+                "Copy Attributes",
+                Message::Action(Action::CopyAttributes),
+                None,
+                None,
+            ),
+            (
+                "Paste Attributes",
+                Message::Action(Action::PasteAttributes),
+                None,
+                None,
+            ),
+        ],
+    ]
+}
+
+fn format_recovery_time(ts: u64) -> String {
+    let Ok(timestamp) = i64::try_from(ts) else {
+        return ts.to_string();
+    };
+    let Ok(datetime) = time::OffsetDateTime::from_unix_timestamp(timestamp) else {
+        return ts.to_string();
+    };
+    datetime
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second] UTC"
+        ))
+        .unwrap_or_else(|_| ts.to_string())
+}
+
 impl App {
     pub(super) fn splitter_handle<'a>(
         &'a self,
@@ -698,180 +796,11 @@ impl App {
         .into()
     }
     pub(super) fn shell_overlays<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
-        let mut result = base;
-        if let Some(active) = self.active_menu {
-            let s = self.tokens.ui_scale;
-            let cmd_hint = |key: &str| {
-                if cfg!(target_os = "macos") {
-                    format!("⌘{key}")
-                } else {
-                    format!("Ctrl+{key}")
-                }
-            };
-            let shift_hint = |key: &str| format!("Shift+{key}");
-            let effective = self.effective_layout(self.viewport_size);
-            let groups: Vec<Vec<(&'static str, Message, Option<bool>, Option<String>)>> =
-                match active {
-                    TopMenu::File => vec![
-                        vec![
-                            ("New Project", Message::NewProject, None, None),
-                            ("Open…", Message::OpenProject, None, None),
-                            (
-                                "Open Recent",
-                                Message::OpenRecentMenu,
-                                None,
-                                Some("›".to_owned()),
-                            ),
-                        ],
-                        vec![
-                            ("Save", Message::RequestSave, None, None),
-                            ("Save As…", Message::RequestSaveAs, None, None),
-                        ],
-                        vec![(
-                            "Project Settings…",
-                            Message::OpenProjectSettings,
-                            None,
-                            None,
-                        )],
-                        vec![
-                            ("Export…", Message::Action(Action::Export), None, None),
-                            (
-                                "Export Still Frame…",
-                                Message::Action(Action::ExportStill),
-                                None,
-                                None,
-                            ),
-                            ("Open Logs Folder", Message::OpenLogs, None, None),
-                            (
-                                "Export Diagnostic Bundle…",
-                                Message::ExportDiagnostics,
-                                None,
-                                None,
-                            ),
-                        ],
-                    ],
-                    TopMenu::Edit => vec![
-                        vec![
-                            ("Undo", Message::Undo, None, None),
-                            ("Redo", Message::Redo, None, None),
-                        ],
-                        vec![
-                            ("Cut", Message::Action(Action::Cut), None, None),
-                            ("Copy", Message::Action(Action::Copy), None, None),
-                            ("Paste", Message::Action(Action::Paste), None, None),
-                        ],
-                        vec![
-                            (
-                                "Copy Attributes",
-                                Message::Action(Action::CopyAttributes),
-                                None,
-                                None,
-                            ),
-                            (
-                                "Paste Attributes",
-                                Message::Action(Action::PasteAttributes),
-                                None,
-                                None,
-                            ),
-                        ],
-                    ],
-                    TopMenu::View => vec![
-                        vec![
-                            (
-                                "Left panel",
-                                Message::TogglePanel(PanelKind::Left),
-                                Some(!effective.left_collapsed),
-                                Some(shift_hint("1")),
-                            ),
-                            (
-                                "Inspector",
-                                Message::TogglePanel(PanelKind::Inspector),
-                                Some(!effective.inspector_collapsed),
-                                Some(shift_hint("2")),
-                            ),
-                            (
-                                "Timeline",
-                                Message::TogglePanel(PanelKind::Timeline),
-                                Some(!effective.timeline_collapsed),
-                                Some(shift_hint("3")),
-                            ),
-                            ("Reset layout", Message::ResetLayout, Some(false), None),
-                        ],
-                        vec![
-                            (
-                                "Full resolution",
-                                Message::SetPreviewScale(PreviewScale::Full),
-                                Some(self.preview_scale == PreviewScale::Full),
-                                Some(cmd_hint("1")),
-                            ),
-                            (
-                                "Half resolution",
-                                Message::SetPreviewScale(PreviewScale::Half),
-                                Some(self.preview_scale == PreviewScale::Half),
-                                Some(cmd_hint("2")),
-                            ),
-                            (
-                                "Quarter resolution",
-                                Message::SetPreviewScale(PreviewScale::Quarter),
-                                Some(self.preview_scale == PreviewScale::Quarter),
-                                Some(cmd_hint("3")),
-                            ),
-                            (
-                                "Eighth resolution",
-                                Message::SetPreviewScale(PreviewScale::Eighth),
-                                Some(self.preview_scale == PreviewScale::Eighth),
-                                Some(cmd_hint("4")),
-                            ),
-                        ],
-                    ],
-                };
-            let mut items = column![];
-            let mut widths = MenuWidth::new(s);
-            for (group_index, group) in groups.into_iter().enumerate() {
-                if group_index > 0 {
-                    items = items.push(self.menu_rule());
-                }
-                for (title, msg, checked, hint) in group {
-                    let resolved_hint = Self::menu_hint(title, hint.as_deref());
-                    widths.add(title, Some(&resolved_hint), checked.is_some());
-                    let highlighted = matches!(msg, Message::OpenRecentMenu)
-                        && self.submenu_open == Some(SubmenuId::OpenRecent);
-                    items = items.push(self.menu_entry_stated_highlighted(
-                        title.to_owned(),
-                        msg,
-                        checked,
-                        hint.as_deref(),
-                        highlighted,
-                    ));
-                }
-            }
-            let popup = container(items)
-                .padding(4. * s)
-                .width(widths.width())
-                .clip(true)
-                .style(|_| self.menu_style());
-            let backdrop = opaque(
-                mouse_area(space().width(Fill).height(Fill))
-                    .on_press(Message::CloseTopMenu)
-                    .on_right_press(Message::CloseTopMenu),
-            );
-            let mut layers = stack![
-                result,
-                backdrop,
-                pin(opaque(popup))
-                    .x(active.popup_x() * s)
-                    .y(top_menu::TOP_MENU_BAR_HEIGHT * s)
-            ];
-            if active == TopMenu::File && self.submenu_open == Some(SubmenuId::OpenRecent) {
-                let metrics = self.open_recent_metrics();
-                let layout = self.top_menu_layout();
-                let submenu = self.open_recent_submenu(&metrics);
-                layers = layers.push(pin(opaque(submenu)).x(layout.submenu.x).y(layout.submenu.y));
-            }
-            result = layers.width(Fill).height(Fill).into();
+        let mut result = if let Some(active) = self.active_menu {
+            self.top_menu_overlay(base, active)
         } else {
-            result = stack![result].width(Fill).height(Fill).into();
-        }
+            stack![base].width(Fill).height(Fill).into()
+        };
         if self.panel_menu.is_some() {
             result = self.panel_menu_overlay(result);
         }
@@ -907,6 +836,120 @@ impl App {
             );
         }
         result
+    }
+
+    fn top_menu_overlay<'a>(
+        &'a self,
+        base: Element<'a, Message>,
+        active: TopMenu,
+    ) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let groups = self.top_menu_groups(active);
+        let mut items = column![];
+        let mut widths = MenuWidth::new(s);
+        for (group_index, group) in groups.into_iter().enumerate() {
+            if group_index > 0 {
+                items = items.push(self.menu_rule());
+            }
+            for (title, msg, checked, hint) in group {
+                let resolved_hint = Self::menu_hint(title, hint.as_deref());
+                widths.add(title, Some(&resolved_hint), checked.is_some());
+                let highlighted = matches!(msg, Message::OpenRecentMenu)
+                    && self.submenu_open == Some(SubmenuId::OpenRecent);
+                items = items.push(self.menu_entry_stated_highlighted(
+                    title.to_owned(),
+                    msg,
+                    checked,
+                    hint.as_deref(),
+                    highlighted,
+                ));
+            }
+        }
+        let popup = container(items)
+            .padding(4. * s)
+            .width(widths.width())
+            .clip(true)
+            .style(|_| self.menu_style());
+        let backdrop = opaque(
+            mouse_area(space().width(Fill).height(Fill))
+                .on_press(Message::CloseTopMenu)
+                .on_right_press(Message::CloseTopMenu),
+        );
+        let mut layers = stack![
+            base,
+            backdrop,
+            pin(opaque(popup))
+                .x(active.popup_x() * s)
+                .y(top_menu::TOP_MENU_BAR_HEIGHT * s)
+        ];
+        if active == TopMenu::File && self.submenu_open == Some(SubmenuId::OpenRecent) {
+            let metrics = self.open_recent_metrics();
+            let layout = self.top_menu_layout();
+            let submenu = self.open_recent_submenu(&metrics);
+            layers = layers.push(pin(opaque(submenu)).x(layout.submenu.x).y(layout.submenu.y));
+        }
+        layers.width(Fill).height(Fill).into()
+    }
+
+    fn top_menu_groups(&self, active: TopMenu) -> Vec<TopMenuGroup> {
+        match active {
+            TopMenu::File => top_menu_file_groups(),
+            TopMenu::Edit => top_menu_edit_groups(),
+            TopMenu::View => self.top_menu_view_groups(),
+        }
+    }
+
+    fn top_menu_view_groups(&self) -> Vec<TopMenuGroup> {
+        let effective = self.effective_layout(self.viewport_size);
+        vec![
+            vec![
+                (
+                    "Left panel",
+                    Message::TogglePanel(PanelKind::Left),
+                    Some(!effective.left_collapsed),
+                    Some(top_menu_shift_hint("1")),
+                ),
+                (
+                    "Inspector",
+                    Message::TogglePanel(PanelKind::Inspector),
+                    Some(!effective.inspector_collapsed),
+                    Some(top_menu_shift_hint("2")),
+                ),
+                (
+                    "Timeline",
+                    Message::TogglePanel(PanelKind::Timeline),
+                    Some(!effective.timeline_collapsed),
+                    Some(top_menu_shift_hint("3")),
+                ),
+                ("Reset layout", Message::ResetLayout, Some(false), None),
+            ],
+            vec![
+                (
+                    "Full resolution",
+                    Message::SetPreviewScale(PreviewScale::Full),
+                    Some(self.preview_scale == PreviewScale::Full),
+                    Some(top_menu_cmd_hint("1")),
+                ),
+                (
+                    "Half resolution",
+                    Message::SetPreviewScale(PreviewScale::Half),
+                    Some(self.preview_scale == PreviewScale::Half),
+                    Some(top_menu_cmd_hint("2")),
+                ),
+                (
+                    "Quarter resolution",
+                    Message::SetPreviewScale(PreviewScale::Quarter),
+                    Some(self.preview_scale == PreviewScale::Quarter),
+                    Some(top_menu_cmd_hint("3")),
+                ),
+                (
+                    "Eighth resolution",
+                    Message::SetPreviewScale(PreviewScale::Eighth),
+                    Some(self.preview_scale == PreviewScale::Eighth),
+                    Some(top_menu_cmd_hint("4")),
+                ),
+            ],
+        ]
     }
 
     pub(super) fn modal_shell<'a>(
@@ -1059,128 +1102,9 @@ impl App {
         let Some(prompt) = self.recovery_prompt.as_ref() else {
             return base;
         };
-        let format_time = |ts: u64| -> String {
-            let Ok(timestamp) = i64::try_from(ts) else {
-                return ts.to_string();
-            };
-            let Ok(datetime) = time::OffsetDateTime::from_unix_timestamp(timestamp) else {
-                return ts.to_string();
-            };
-            datetime
-                .format(time::macros::format_description!(
-                    "[year]-[month]-[day] [hour]:[minute]:[second] UTC"
-                ))
-                .unwrap_or_else(|_| ts.to_string())
-        };
         let mut list = column![].spacing(10. * s).width(Fill);
         for (index, candidate) in prompt.candidates.iter().enumerate() {
-            let meta = &candidate.meta;
-            let name = if meta.project_name.trim().is_empty() {
-                "Untitled Project".to_owned()
-            } else {
-                meta.project_name.clone()
-            };
-            let reason = match meta.state {
-                kerframe_core::SessionState::Panic => "Unexpected termination",
-                kerframe_core::SessionState::DeviceLost => "GPU device was lost",
-                kerframe_core::SessionState::Active => "Editor session ended unexpectedly",
-                kerframe_core::SessionState::CleanExit => "Clean exit",
-            };
-            let path_label = meta.original_project_path.as_ref().map_or_else(
-                || "Unsaved project".to_owned(),
-                |path| path.display().to_string(),
-            );
-            let replay = match candidate.source {
-                kerframe_core::RecoverySource::CheckpointWithJournal { replayed_ops, .. } => {
-                    format!(" · {replayed_ops} journal ops")
-                }
-                kerframe_core::RecoverySource::CheckpointOnly => " · checkpoint".to_owned(),
-                kerframe_core::RecoverySource::EmergencyDump => " · emergency dump".to_owned(),
-                kerframe_core::RecoverySource::RollingAutosave => " · rolling autosave".to_owned(),
-            };
-            let mut info = column![
-                row![
-                    text(name)
-                        .size(style::FONT_PRIMARY * s)
-                        .font(iced::Font {
-                            weight: iced::font::Weight::Semibold,
-                            ..fonts::GEIST
-                        })
-                        .color(self.tokens.ui.text_primary.to_iced()),
-                    space::horizontal(),
-                    text(format!("rev {}", candidate.effective_revision))
-                        .size(style::FONT_HUD * s)
-                        .font(fonts::GEIST_MONO)
-                        .color(self.tokens.ui.text_secondary.to_iced()),
-                ]
-                .align_y(Alignment::Center)
-                .width(Fill),
-                text(format!(
-                    "{reason} · {} · {}{}",
-                    format_time(candidate.updated_at_unix_s),
-                    path_label,
-                    replay
-                ))
-                .size(style::FONT_HUD * s)
-                .font(fonts::GEIST_MONO)
-                .color(self.tokens.ui.text_secondary.to_iced())
-                .width(Fill),
-            ]
-            .spacing(4. * s)
-            .width(Fill);
-            if candidate.original_modified_externally {
-                let warning = container(
-                    text("Original project file changed on disk since this backup was created")
-                        .size(style::FONT_HUD * s)
-                        .color(self.tokens.ui.warning.to_iced()),
-                )
-                .padding([4. * s, 7. * s])
-                .width(Fill)
-                .style(|_| container::Style {
-                    border: Border {
-                        color: self.tokens.ui.warning.to_iced(),
-                        width: self.tokens.metrics.border_width,
-                        radius: self.tokens.metrics.radius_sm.into(),
-                    },
-                    ..Default::default()
-                });
-                info = info.push(warning);
-            }
-            let tokens = self.tokens.clone();
-            let recover_label = "Recover";
-            let discard_label = "Discard";
-            let recover_button: Element<'a, Message> = button(style::button_label(
-                recover_label,
-                style::FONT_CONTROL * s,
-                None,
-                false,
-            ))
-            .height(Length::Fixed(style::MODAL_HEIGHT * s))
-            .padding([0., 12. * s])
-            .on_press(Message::RecoveryRecover(index))
-            .style(move |_, status| style::button_primary(&tokens, status))
-            .into();
-            let discard_button: Element<'a, Message> = button(style::button_label(
-                discard_label,
-                style::FONT_CONTROL * s,
-                None,
-                false,
-            ))
-            .height(Length::Fixed(style::MODAL_HEIGHT * s))
-            .padding([0., 12. * s])
-            .on_press(Message::RecoveryDiscard(index))
-            .style(move |_, status| style::button_danger(&self.tokens, status))
-            .into();
-            info = info.push(
-                row![space::horizontal(), discard_button, recover_button]
-                    .spacing(8. * s)
-                    .align_y(Alignment::Center),
-            );
-            let card = container(info)
-                .padding(10. * s)
-                .width(Fill)
-                .style(|_| style::card_surface(&self.tokens));
-            list = list.push(card);
+            list = list.push(self.recovery_candidate_card(index, candidate, s));
         }
         let header = text("Crash recovery detected")
             .size(style::FONT_PRIMARY * s)
@@ -1236,6 +1160,128 @@ impl App {
             .style(move |_| style::modal_backdrop(&self.tokens));
         let overlay: Element<'a, Message> = stack![backdrop, layer].width(Fill).height(Fill).into();
         stacked(base, overlay)
+    }
+
+    fn recovery_candidate_card<'a>(
+        &'a self,
+        index: usize,
+        candidate: &'a kerframe_core::RecoveryCandidate,
+        s: f32,
+    ) -> Element<'a, Message> {
+        let meta = &candidate.meta;
+        let name = if meta.project_name.trim().is_empty() {
+            "Untitled Project".to_owned()
+        } else {
+            meta.project_name.clone()
+        };
+        let reason = match meta.state {
+            kerframe_core::SessionState::Panic => "Unexpected termination",
+            kerframe_core::SessionState::DeviceLost => "GPU device was lost",
+            kerframe_core::SessionState::Active => "Editor session ended unexpectedly",
+            kerframe_core::SessionState::CleanExit => "Clean exit",
+        };
+        let path_label = meta.original_project_path.as_ref().map_or_else(
+            || "Unsaved project".to_owned(),
+            |path| path.display().to_string(),
+        );
+        let replay = match candidate.source {
+            kerframe_core::RecoverySource::CheckpointWithJournal { replayed_ops, .. } => {
+                format!(" · {replayed_ops} journal ops")
+            }
+            kerframe_core::RecoverySource::CheckpointOnly => " · checkpoint".to_owned(),
+            kerframe_core::RecoverySource::EmergencyDump => " · emergency dump".to_owned(),
+            kerframe_core::RecoverySource::RollingAutosave => " · rolling autosave".to_owned(),
+        };
+        let mut info = column![
+            row![
+                text(name)
+                    .size(style::FONT_PRIMARY * s)
+                    .font(iced::Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..fonts::GEIST
+                    })
+                    .color(self.tokens.ui.text_primary.to_iced()),
+                space::horizontal(),
+                text(format!("rev {}", candidate.effective_revision))
+                    .size(style::FONT_HUD * s)
+                    .font(fonts::GEIST_MONO)
+                    .color(self.tokens.ui.text_secondary.to_iced()),
+            ]
+            .align_y(Alignment::Center)
+            .width(Fill),
+            text(format!(
+                "{reason} · {} · {}{}",
+                format_recovery_time(candidate.updated_at_unix_s),
+                path_label,
+                replay
+            ))
+            .size(style::FONT_HUD * s)
+            .font(fonts::GEIST_MONO)
+            .color(self.tokens.ui.text_secondary.to_iced())
+            .width(Fill),
+        ]
+        .spacing(4. * s)
+        .width(Fill);
+        if candidate.original_modified_externally {
+            let warning = container(
+                text("Original project file changed on disk since this backup was created")
+                    .size(style::FONT_HUD * s)
+                    .color(self.tokens.ui.warning.to_iced()),
+            )
+            .padding([4. * s, 7. * s])
+            .width(Fill)
+            .style(|_| container::Style {
+                border: Border {
+                    color: self.tokens.ui.warning.to_iced(),
+                    width: self.tokens.metrics.border_width,
+                    radius: self.tokens.metrics.radius_sm.into(),
+                },
+                ..Default::default()
+            });
+            info = info.push(warning);
+        }
+        let (recover_button, discard_button) = self.recovery_action_buttons(index, s);
+        info = info.push(
+            row![space::horizontal(), discard_button, recover_button]
+                .spacing(8. * s)
+                .align_y(Alignment::Center),
+        );
+        container(info)
+            .padding(10. * s)
+            .width(Fill)
+            .style(|_| style::card_surface(&self.tokens))
+            .into()
+    }
+
+    fn recovery_action_buttons<'a>(
+        &'a self,
+        index: usize,
+        s: f32,
+    ) -> (Element<'a, Message>, Element<'a, Message>) {
+        let tokens = self.tokens.clone();
+        let recover: Element<'a, Message> = button(style::button_label(
+            "Recover",
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(style::MODAL_HEIGHT * s))
+        .padding([0., 12. * s])
+        .on_press(Message::RecoveryRecover(index))
+        .style(move |_, status| style::button_primary(&tokens, status))
+        .into();
+        let discard: Element<'a, Message> = button(style::button_label(
+            "Discard",
+            style::FONT_CONTROL * s,
+            None,
+            false,
+        ))
+        .height(Length::Fixed(style::MODAL_HEIGHT * s))
+        .padding([0., 12. * s])
+        .on_press(Message::RecoveryDiscard(index))
+        .style(|_, status| style::button_danger(&self.tokens, status))
+        .into();
+        (recover, discard)
     }
 
     fn unsaved_overlay<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
@@ -1330,28 +1376,57 @@ impl App {
         let Some(draft) = self.project_settings.as_ref() else {
             return base;
         };
-        let field = |label: &'a str, value: &'a str, kind: ProjectSettingsField, is_mono: bool| {
-            let input = text_input("", value)
-                .size(style::FONT_CONTROL * s)
-                .width(Fill)
-                .padding([4.0 * s, 6.0 * s])
-                .on_input(move |value| Message::ProjectSettingsInput(kind, value))
-                .style(|_, status| {
-                    style::input_numeric(
-                        &self.tokens,
-                        matches!(status, text_input::Status::Focused { .. }),
-                    )
-                });
-            let _ = is_mono;
-            column![
-                text(label)
-                    .size(style::FONT_HUD * s)
-                    .color(self.tokens.ui.text_secondary.to_iced()),
-                input,
-            ]
-            .spacing(2.0 * s)
+        let body = self.project_settings_body(draft, s);
+        let footer = row![
+            self.control_button("Cancel", false, true, Message::CancelProjectSettings),
+            self.control_button("Apply", true, true, Message::ApplyProjectSettings)
+        ]
+        .spacing(8. * s);
+        stacked(
+            base,
+            self.modal_shell(
+                "Project Settings",
+                body,
+                footer.into(),
+                Message::CancelProjectSettings,
+            ),
+        )
+    }
+
+    fn project_settings_field<'a>(
+        &'a self,
+        label: &'a str,
+        value: &'a str,
+        kind: ProjectSettingsField,
+        s: f32,
+    ) -> Element<'a, Message> {
+        let input = text_input("", value)
+            .size(style::FONT_CONTROL * s)
             .width(Fill)
-        };
+            .padding([4.0 * s, 6.0 * s])
+            .on_input(move |value| Message::ProjectSettingsInput(kind, value))
+            .style(|_, status| {
+                style::input_numeric(
+                    &self.tokens,
+                    matches!(status, text_input::Status::Focused { .. }),
+                )
+            });
+        column![
+            text(label)
+                .size(style::FONT_HUD * s)
+                .color(self.tokens.ui.text_secondary.to_iced()),
+            input,
+        ]
+        .spacing(2.0 * s)
+        .width(Fill)
+        .into()
+    }
+
+    fn project_settings_fps_section<'a>(
+        &'a self,
+        draft: &'a crate::app::ProjectSettingsDraft,
+        s: f32,
+    ) -> Element<'a, Message> {
         let current = FPS
             .iter()
             .find(|(_, n, d)| {
@@ -1383,124 +1458,125 @@ impl App {
         if current == "Custom" {
             fps = fps.push(
                 row![
-                    field(
+                    self.project_settings_field(
                         "Numerator",
                         &draft.fps_num,
                         ProjectSettingsField::FpsNum,
-                        true
+                        s
                     ),
-                    field(
+                    self.project_settings_field(
                         "Denominator",
                         &draft.fps_den,
                         ProjectSettingsField::FpsDen,
-                        true
+                        s
                     )
                 ]
                 .spacing(8. * s),
             );
         }
+        fps.into()
+    }
+
+    fn project_settings_aspect_row<'a>(
+        &'a self,
+        draft: &'a crate::app::ProjectSettingsDraft,
+        s: f32,
+    ) -> Element<'a, Message> {
         let ratio = draft.width.parse::<u32>().unwrap_or_default() as f64
             / draft.height.parse::<u32>().unwrap_or_default() as f64;
-        let body = column![
+        self.segment(
+            row![
+                self.segment_button(
+                    "16:9",
+                    (ratio - 16. / 9.).abs() < 0.001,
+                    Message::ProjectSettingsAspect(AspectPreset::Widescreen16x9)
+                ),
+                self.segment_button(
+                    "9:16",
+                    (ratio - 9. / 16.).abs() < 0.001,
+                    Message::ProjectSettingsAspect(AspectPreset::Vertical9x16)
+                ),
+                self.segment_button(
+                    "1:1",
+                    (ratio - 1.).abs() < 0.001,
+                    Message::ProjectSettingsAspect(AspectPreset::Square1x1)
+                ),
+            ]
+            .spacing(s)
+            .into(),
+        )
+    }
+
+    fn project_settings_match_first_row(&self, s: f32) -> Element<'_, Message> {
+        let policy = |value: kerframe_core::MatchFirstClipPolicy, label: &'static str| {
+            self.segment_button(
+                label,
+                self.settings.general.match_first_clip == value,
+                Message::SetMatchFirstClipPolicy(value),
+            )
+        };
+        row![
+            text("Match First Clip:")
+                .size(style::FONT_HUD * s)
+                .color(self.tokens.ui.text_secondary.to_iced()),
             self.segment(
                 row![
-                    self.segment_button(
-                        "16:9",
-                        (ratio - 16. / 9.).abs() < 0.001,
-                        Message::ProjectSettingsAspect(AspectPreset::Widescreen16x9)
-                    ),
-                    self.segment_button(
-                        "9:16",
-                        (ratio - 9. / 16.).abs() < 0.001,
-                        Message::ProjectSettingsAspect(AspectPreset::Vertical9x16)
-                    ),
-                    self.segment_button(
-                        "1:1",
-                        (ratio - 1.).abs() < 0.001,
-                        Message::ProjectSettingsAspect(AspectPreset::Square1x1)
-                    ),
+                    policy(kerframe_core::MatchFirstClipPolicy::Ask, "Ask"),
+                    policy(kerframe_core::MatchFirstClipPolicy::Always, "Always"),
+                    policy(kerframe_core::MatchFirstClipPolicy::Never, "Never"),
                 ]
                 .spacing(s)
                 .into()
-            ),
+            )
+        ]
+        .spacing(8. * s)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn project_settings_body<'a>(
+        &'a self,
+        draft: &'a crate::app::ProjectSettingsDraft,
+        s: f32,
+    ) -> Element<'a, Message> {
+        let error = if let Some(error) = self.action_error.as_ref() {
+            text(error.as_str())
+                .size(style::FONT_HUD * s)
+                .color(self.tokens.ui.danger.to_iced())
+        } else {
+            text("")
+                .size(style::FONT_HUD * s)
+                .color(self.tokens.ui.text_muted.to_iced())
+        };
+        column![
+            self.project_settings_aspect_row(draft, s),
             row![
-                field("Width", &draft.width, ProjectSettingsField::Width, true),
-                field("Height", &draft.height, ProjectSettingsField::Height, true),
+                self.project_settings_field("Width", &draft.width, ProjectSettingsField::Width, s),
+                self.project_settings_field(
+                    "Height",
+                    &draft.height,
+                    ProjectSettingsField::Height,
+                    s
+                ),
             ]
             .spacing(8.0 * s),
-            fps,
-            field(
+            self.project_settings_fps_section(draft, s),
+            self.project_settings_field(
                 "Sample rate (Hz)",
                 &draft.sample_rate,
                 ProjectSettingsField::SampleRate,
-                true,
+                s,
             ),
             text("Color space: BT.709")
                 .size(style::FONT_HUD * s)
                 .color(self.tokens.ui.text_secondary.to_iced()),
-            row![
-                text("Match First Clip:")
-                    .size(style::FONT_HUD * s)
-                    .color(self.tokens.ui.text_secondary.to_iced()),
-                self.segment(
-                    row![
-                        self.segment_button(
-                            "Ask",
-                            self.settings.general.match_first_clip
-                                == kerframe_core::MatchFirstClipPolicy::Ask,
-                            Message::SetMatchFirstClipPolicy(
-                                kerframe_core::MatchFirstClipPolicy::Ask
-                            )
-                        ),
-                        self.segment_button(
-                            "Always",
-                            self.settings.general.match_first_clip
-                                == kerframe_core::MatchFirstClipPolicy::Always,
-                            Message::SetMatchFirstClipPolicy(
-                                kerframe_core::MatchFirstClipPolicy::Always
-                            )
-                        ),
-                        self.segment_button(
-                            "Never",
-                            self.settings.general.match_first_clip
-                                == kerframe_core::MatchFirstClipPolicy::Never,
-                            Message::SetMatchFirstClipPolicy(
-                                kerframe_core::MatchFirstClipPolicy::Never
-                            )
-                        ),
-                    ]
-                    .spacing(s)
-                    .into()
-                )
-            ]
-            .spacing(8. * s)
-            .align_y(Alignment::Center),
-            if let Some(error) = self.action_error.as_ref() {
-                text(error.as_str())
-                    .size(style::FONT_HUD * s)
-                    .color(self.tokens.ui.danger.to_iced())
-            } else {
-                text("")
-                    .size(style::FONT_HUD * s)
-                    .color(self.tokens.ui.text_muted.to_iced())
-            },
+            self.project_settings_match_first_row(s),
+            error,
         ]
-        .spacing(10. * s);
-        let footer = row![
-            self.control_button("Cancel", false, true, Message::CancelProjectSettings),
-            self.control_button("Apply", true, true, Message::ApplyProjectSettings)
-        ]
-        .spacing(8. * s);
-        stacked(
-            base,
-            self.modal_shell(
-                "Project Settings",
-                body.into(),
-                footer.into(),
-                Message::CancelProjectSettings,
-            ),
-        )
+        .spacing(10. * s)
+        .into()
     }
+
     fn open_recent_submenu<'a>(
         &'a self,
         metrics: &top_menu::OpenRecentMetrics,

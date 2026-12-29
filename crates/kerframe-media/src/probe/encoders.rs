@@ -792,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_encoders_expose_validated_profiles_and_levels() {
+    fn linked_software_encoders_expose_validated_profiles_and_levels() {
         let software = detect_software_encoders();
         let find = |id: &str| software.iter().find(|info| info.id == id);
         if let Some(info) = find("libopenh264").filter(|info| info.available) {
@@ -838,6 +838,15 @@ mod tests {
                     .any(|level| level == "7.0")
             );
         }
+        if let Some(info) = find("libvpx-vp9").filter(|info| info.available) {
+            assert!(info.capabilities.supported_levels.is_empty());
+        }
+    }
+
+    #[test]
+    fn linked_prores_dnxhd_and_nvenc_expose_validated_profiles_and_levels() {
+        let software = detect_software_encoders();
+        let find = |id: &str| software.iter().find(|info| info.id == id);
         if let Some(info) = find("prores_ks").filter(|info| info.available) {
             for expected in ["proxy", "lt", "standard", "hq", "4444"] {
                 assert!(
@@ -874,9 +883,6 @@ mod tests {
                     .iter()
                     .any(|profile| profile == "dnxhr_hqx")
             );
-        }
-        if let Some(info) = find("libvpx-vp9").filter(|info| info.available) {
-            assert!(info.capabilities.supported_levels.is_empty());
         }
         for (id, expected_profile) in [("h264_nvenc", "main"), ("hevc_nvenc", "main10")] {
             if let Some(info) = crate::probe::encoders::detect_encoder_candidate(id)

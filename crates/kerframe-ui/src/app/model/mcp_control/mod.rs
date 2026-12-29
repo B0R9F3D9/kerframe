@@ -31,20 +31,25 @@ impl App {
     pub(in crate::app) fn mcp_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Request(request) => return self.mcp_request(request),
+
             UiEvent::Status { generation, status } => {
                 if generation < self.mcp.generation {
                     return;
                 }
+
                 self.mcp.generation = generation;
                 self.mcp.status = status;
             }
+
             UiEvent::Log(line) => {
                 if self.mcp.recent.len() >= 50 {
                     self.mcp.recent.pop_back();
                 }
+
                 self.mcp.recent.push_front(line);
             }
         }
+
         if let Some(modal) = &mut self.settings_modal {
             modal.mcp = self.mcp.clone();
         }
@@ -53,10 +58,12 @@ impl App {
     fn mcp_request(&mut self, request: UiMcpRequest) {
         let revision = self.engine.revision();
         let busy = self.recovery_prompt.is_some() || self.active_interactive_edit().is_some();
+
         match request {
             UiMcpRequest::GetSnapshot { reply } => {
                 let _ = reply.send((Arc::clone(&self.snapshot), self.project_dir.clone()));
             }
+
             UiMcpRequest::ApplyTransaction {
                 mut tx,
                 expected_revision,
@@ -65,6 +72,7 @@ impl App {
                 if reply.is_closed() {
                     return;
                 }
+
                 let result = if busy {
                     Err(UiControlError::BusyInteractiveEdit { revision })
                 } else if let Some(expected) = expected_revision
@@ -78,17 +86,21 @@ impl App {
                     tx.source = EditSource::Agent;
                     self.apply_gesture_transaction(tx).map_err(Into::into)
                 };
+
                 let _ = reply.send(result);
             }
+
             UiMcpRequest::Undo { reply } => {
                 if reply.is_closed() {
                     return;
                 }
+
                 let result = if busy {
                     Err(UiControlError::BusyInteractiveEdit { revision })
                 } else {
                     self.undo().map_err(Into::into)
                 };
+
                 let _ = reply.send(result);
             }
         }

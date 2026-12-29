@@ -1,6 +1,7 @@
 //! Tests for the parent module.
 
 use super::*;
+use crate::app::App;
 use crate::app::browser::directory;
 use crate::app::tests::{test_app_with_project, test_renderer};
 use iced::advanced::layout;
@@ -135,16 +136,16 @@ impl CardListModel for TooltipModel<'_> {
     }
 }
 
-#[test]
-fn cached_tooltip_zone_change_keeps_row_debounces_exact_and_overlay_is_read_only()
--> Result<(), Box<dyn std::error::Error>> {
-    let renderer = test_renderer()?;
-    let app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+fn missing_media_path() -> Result<(tempfile::TempDir, PathBuf), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("missing.mp4");
+    Ok((dir, path))
+}
+
+fn seeded_tooltip_service(path: &Path) -> Arc<BrowserCardsService> {
     let service = Arc::new(BrowserCardsService::new());
     service.seed_test_details(
-        &path,
+        path,
         kerframe_core::AssetMetadata {
             duration_us: 1_000_000,
             ..Default::default()
@@ -153,7 +154,7 @@ fn cached_tooltip_zone_change_keeps_row_debounces_exact_and_overlay_is_read_only
     );
     service.seed_full_preview(
         PreviewKey {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source: 0,
             time: 0,
             fast: false,
@@ -162,6 +163,45 @@ fn cached_tooltip_zone_change_keeps_row_debounces_exact_and_overlay_is_read_only
         },
         cards::test_picture(),
     );
+    service
+}
+
+fn seed_tooltip_state(
+    tree: &mut Tree,
+    model: &TooltipModel<'_>,
+    node: &layout::Node,
+    base: Instant,
+) {
+    let state = tree.state.downcast_mut::<ListState>();
+    let bounds = ListLayout::new(node.bounds(), model).content;
+    state.epoch = 1;
+    state.content_revision = 1;
+    state.render.borrow_mut().visual_key = Some(VisualKey {
+        revision: 1,
+        cards_version: 0,
+        hover: None,
+        scroll_bits: 0.0_f32.to_bits(),
+        width_bits: bounds.width.to_bits(),
+        height_bits: bounds.height.to_bits(),
+    });
+    state.visible_dirty = false;
+    state.visible_due = None;
+    state.tooltip = Some(Tooltip {
+        item: (0, 0),
+        due: base,
+        prefetch_due: base,
+        point: Point::new(20.0, 10.0),
+    });
+    state.hover = Some((0, 0, 1));
+}
+
+#[test]
+fn cached_tooltip_zone_change_keeps_row_debounces_exact_and_overlay_is_read_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    let renderer = test_renderer()?;
+    let app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+    let (_dir, path) = missing_media_path()?;
+    let service = seeded_tooltip_service(&path);
     let model = TooltipModel {
         path,
         tokens: &app.tokens,
@@ -182,29 +222,7 @@ fn cached_tooltip_zone_change_keeps_row_debounces_exact_and_overlay_is_read_only
         &layout::Limits::new(Size::ZERO, Size::new(300.0, 240.0)),
     );
     let base = Instant::now();
-    {
-        let state = tree.state.downcast_mut::<ListState>();
-        let bounds = ListLayout::new(node.bounds(), &model).content;
-        state.epoch = 1;
-        state.content_revision = 1;
-        state.render.borrow_mut().visual_key = Some(VisualKey {
-            revision: 1,
-            cards_version: 0,
-            hover: None,
-            scroll_bits: 0.0_f32.to_bits(),
-            width_bits: bounds.width.to_bits(),
-            height_bits: bounds.height.to_bits(),
-        });
-        state.visible_dirty = false;
-        state.visible_due = None;
-        state.tooltip = Some(Tooltip {
-            item: (0, 0),
-            due: base,
-            prefetch_due: base,
-            point: Point::new(20.0, 10.0),
-        });
-        state.hover = Some((0, 0, 1));
-    }
+    seed_tooltip_state(&mut tree, &model, &node, base);
     let send_redraw = |element: &mut Element<'_, Message>, tree: &mut Tree, at: Instant| {
         let mut messages = Vec::new();
         let mut shell = Shell::new(&mut messages);
@@ -451,6 +469,61 @@ impl CardListModel for TestModel {
     }
 }
 
+struct TestListHarness<'a> {
+    element: Element<'a, Message>,
+    tree: Tree,
+    node: layout::Node,
+    bounds: Rectangle,
+}
+
+impl<'a> TestListHarness<'a> {
+    fn new(app: &'a App, renderer: &iced::Renderer, model: impl CardListModel + 'a) -> Self {
+        let widget = CardListWidget::new(
+            model,
+            Arc::new(BrowserCardsService::new()),
+            app.snapshot(),
+            None,
+            Arc::default(),
+        );
+        let mut element: Element<'a, Message> = widget.into();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(300.0, 240.0)),
+        );
+        let bounds = node.bounds();
+        Self {
+            element,
+            tree,
+            node,
+            bounds,
+        }
+    }
+
+    fn send(
+        &mut self,
+        renderer: &iced::Renderer,
+        event: &iced::Event,
+        cursor: iced::mouse::Cursor,
+    ) -> Vec<Message> {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let mut clipboard = iced::advanced::clipboard::Null;
+        self.element.as_widget_mut().update(
+            &mut self.tree,
+            event,
+            Layout::new(&self.node),
+            cursor,
+            renderer,
+            &mut clipboard,
+            &mut shell,
+            &self.bounds,
+        );
+        messages
+    }
+}
+
 #[test]
 fn draw_updates_scroll_without_redraw_event() -> Result<(), Box<dyn std::error::Error>> {
     let mut renderer = test_renderer()?;
@@ -501,133 +574,126 @@ fn draw_updates_scroll_without_redraw_event() -> Result<(), Box<dyn std::error::
 fn wheel_scrolling_and_4000_cursor_moves_stay_local() -> Result<(), Box<dyn std::error::Error>> {
     let mut renderer = test_renderer()?;
     let app = test_app_with_project(Project::new(CanvasSettings::default()))?;
-    let widget = CardListWidget::new(
-        TestModel {
-            rows: 1000,
-            row_height: 24.0,
-            revision: 1,
-        },
-        Arc::new(BrowserCardsService::new()),
-        app.snapshot(),
-        None,
-        Arc::default(),
-    );
-    let mut element: Element<'_, Message> = widget.into();
-    let mut tree = Tree::new(&element);
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(300.0, 240.0)),
-    );
-    let bounds = node.bounds();
-    let viewport = bounds;
+    let model = TestModel {
+        rows: 1000,
+        row_height: 24.0,
+        revision: 1,
+    };
+    let mut harness = TestListHarness::new(&app, &renderer, model);
     {
         let style = iced::advanced::renderer::Style::default();
-        element.as_widget().draw(
-            &tree,
+        harness.element.as_widget().draw(
+            &harness.tree,
             &mut renderer,
             &Theme::Dark,
             &style,
-            Layout::new(&node),
+            Layout::new(&harness.node),
             iced::mouse::Cursor::Unavailable,
-            &viewport,
+            &harness.bounds,
         );
     }
-    let mut clipboard = iced::advanced::clipboard::Null;
-    let mut messages = Vec::new();
-    let mut send = |tree: &mut Tree,
-                    event: iced::Event,
-                    cursor: iced::mouse::Cursor,
-                    messages: &mut Vec<Message>| {
-        let mut shell = Shell::new(messages);
-        element.as_widget_mut().update(
-            tree,
-            &event,
-            Layout::new(&node),
-            cursor,
-            &renderer,
-            &mut clipboard,
-            &mut shell,
-            &viewport,
-        );
-        shell.redraw_request()
-    };
     let cursor = iced::mouse::Cursor::Available(Point::new(20.0, 20.0));
-    let _ = send(
-        &mut tree,
-        iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+    let messages = harness.send(
+        &renderer,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
             delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -2.0 },
         }),
         cursor,
-        &mut messages,
     );
     assert!(messages.is_empty());
-    let scrolled = tree.state.downcast_ref::<ListState>().scroll;
+    let scrolled = harness.tree.state.downcast_ref::<ListState>().scroll;
     assert_eq!(scrolled, 120.);
     assert!(
-        tree.state
+        harness
+            .tree
+            .state
             .downcast_ref::<ListState>()
             .pending_cursor
             .is_none()
     );
+    let mut all_messages = Vec::new();
     for index in 0..4000u32 {
         let x = 10.0 + (index % 8) as f32;
         let y = 10.0 + ((index / 8) % 8) as f32;
         let cursor = iced::mouse::Cursor::Available(Point::new(x, y));
-        let _ = send(
-            &mut tree,
-            iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+        all_messages.extend(harness.send(
+            &renderer,
+            &iced::Event::Mouse(iced::mouse::Event::CursorMoved {
                 position: Point::new(x, y),
             }),
             cursor,
-            &mut messages,
-        );
+        ));
     }
     assert!(
-        messages.is_empty(),
+        all_messages.is_empty(),
         "cursor motion must not publish App messages"
     );
-    let after = tree.state.downcast_ref::<ListState>().scroll;
+    let after = harness.tree.state.downcast_ref::<ListState>().scroll;
     assert!((after - scrolled).abs() < f32::EPSILON);
-    let redraw = send(
-        &mut tree,
-        iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+    let messages = harness.send(
+        &renderer,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
         cursor,
-        &mut messages,
     );
     assert!(messages.is_empty());
-    let _ = redraw;
-    let after_redraw = tree.state.downcast_ref::<ListState>().scroll;
+    let after_redraw = harness.tree.state.downcast_ref::<ListState>().scroll;
     assert!((after_redraw - scrolled).abs() < f32::EPSILON);
-    let point = Point::new(bounds.width - 4., bounds.height * 0.75);
+    Ok(())
+}
+
+#[test]
+fn scrollbar_grab_drag_releases_and_updates_scroll() -> Result<(), Box<dyn std::error::Error>> {
+    let renderer = test_renderer()?;
+    let app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+    let model = TestModel {
+        rows: 1000,
+        row_height: 24.0,
+        revision: 1,
+    };
+    let mut harness = TestListHarness::new(&app, &renderer, model);
+    let point = Point::new(harness.bounds.width - 4., harness.bounds.height * 0.75);
     let cursor = iced::mouse::Cursor::Available(point);
-    send(
-        &mut tree,
-        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+    let messages = harness.send(
+        &renderer,
+        &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
         cursor,
-        &mut messages,
     );
-    assert!(tree.state.downcast_ref::<ListState>().grab.is_some());
+    assert!(messages.is_empty());
+    assert!(
+        harness
+            .tree
+            .state
+            .downcast_ref::<ListState>()
+            .grab
+            .is_some()
+    );
     let top = Point::new(point.x, 0.);
-    send(
-        &mut tree,
-        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: top }),
+    let messages = harness.send(
+        &renderer,
+        &iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: top }),
         iced::mouse::Cursor::Available(top),
-        &mut messages,
     );
-    assert_eq!(tree.state.downcast_ref::<ListState>().scroll, 0.);
-    send(
-        &mut tree,
-        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+    assert!(messages.is_empty());
+    assert_eq!(harness.tree.state.downcast_ref::<ListState>().scroll, 0.);
+    let messages = harness.send(
+        &renderer,
+        &iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
             iced::mouse::Button::Left,
         )),
         cursor,
-        &mut messages,
     );
-    assert!(tree.state.downcast_ref::<ListState>().grab.is_none());
     assert!(messages.is_empty());
+    assert!(
+        harness
+            .tree
+            .state
+            .downcast_ref::<ListState>()
+            .grab
+            .is_none()
+    );
     Ok(())
 }
+
 #[test]
 fn drag_overlay_only_redraws_on_cursor_moves_and_outside_cursor_stays_idle()
 -> Result<(), Box<dyn std::error::Error>> {

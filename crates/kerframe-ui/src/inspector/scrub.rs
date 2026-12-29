@@ -182,6 +182,163 @@ impl ScrubField<'_> {
         self.controller.finish_inspector_edit(token, !live_audio);
     }
 
+    fn handle_double_click(
+        &self,
+        state: &mut State,
+        position: Point,
+        now: Instant,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        let double = state.last_click.is_some_and(|(at, last)| {
+            now.saturating_duration_since(at) <= DOUBLE_CLICK_WINDOW
+                && (last.x - position.x).abs() <= 6.0
+                && (last.y - position.y).abs() <= 6.0
+        });
+        if !double {
+            return false;
+        }
+        state.last_click = None;
+        state.reset_gesture();
+        let reset = self.field.reset_value_in(self.snapshot.project());
+        shell.publish(Message::InspectorCommit {
+            field: self.field.clone(),
+            value: reset,
+            gesture: false,
+        });
+        shell.capture_event();
+        true
+    }
+
+    fn handle_editing_event(
+        &mut self,
+        state: &mut State,
+        event: &iced::Event,
+        cursor: mouse::Cursor,
+        inside: bool,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        if let iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) = event
+        {
+            shell.publish(Message::InspectorCancelText(self.field.clone()));
+            shell.capture_event();
+            return true;
+        }
+        let iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event else {
+            return false;
+        };
+        if !inside {
+            shell.publish(Message::InspectorSubmitText(self.field.clone()));
+            shell.request_redraw();
+            return true;
+        }
+        let Some(position) = cursor.position() else {
+            return false;
+        };
+        let now = Instant::now();
+        if self.handle_double_click(state, position, now, shell) {
+            return true;
+        }
+        state.last_click = Some((now, position));
+        false
+    }
+
+    fn handle_press(
+        &mut self,
+        state: &mut State,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Some(position) = cursor.position() else {
+            return;
+        };
+        let now = Instant::now();
+        if self.handle_double_click(state, position, now, shell) {
+            return;
+        }
+        state.last_click = Some((now, position));
+        state.drag = Some(Drag {
+            start: position,
+            start_value: self.value,
+            current: self.value,
+            moved: false,
+        });
+        state.pending_cursor = None;
+        state.current = None;
+        shell.request_redraw();
+        shell.capture_event();
+    }
+
+    fn handle_wheel(
+        &self,
+        state: &mut State,
+        delta: mouse::ScrollDelta,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if let Some(down) = state.wheel.direction(delta) {
+            let value = match (&self.field, down) {
+                (InspectorField::AudioMicroFade(_), false) if self.value == 0. => 5.,
+                (InspectorField::AudioMicroFade(_), true) if self.value <= 5. => 0.,
+                _ => self.value_for(if down { -1. } else { 1. }, 0., self.value, state.shift),
+            };
+            if (value - self.value).abs() > f32::EPSILON {
+                shell.publish(Message::InspectorCommit {
+                    field: self.field.clone(),
+                    value,
+                    gesture: false,
+                });
+            }
+        }
+    }
+
+    fn handle_release(
+        &self,
+        state: &mut State,
+        event: &iced::Event,
+        inside: bool,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        state.apply_pending(self);
+        let Some(drag) = state.drag.take() else {
+            return;
+        };
+        let changed = (drag.current - drag.start_value).abs() > f32::EPSILON;
+        if let Some(token) = state.token.take() {
+            if changed {
+                self.controller.finish_inspector_edit(token, false);
+            } else {
+                self.cancel_preview(token);
+            }
+        }
+        state.reset_gesture();
+        if drag.moved {
+            state.last_click = None;
+        }
+        if changed {
+            shell.publish(Message::InspectorCommit {
+                field: self.field.clone(),
+                value: drag.current,
+                gesture: true,
+            });
+        } else if !drag.moved && inside && matches!(event, iced::Event::Mouse(_)) {
+            shell.publish(Message::InspectorBeginText(self.field.clone()));
+        }
+        shell.request_redraw();
+        shell.capture_event();
+    }
+
+    fn handle_cancel_drag(&self, state: &mut State, shell: &mut Shell<'_, Message>) {
+        let token = state.token.take();
+        state.reset_gesture();
+        if let Some(token) = token {
+            self.cancel_preview(token);
+        }
+        shell.request_redraw();
+        shell.capture_event();
+    }
+
     fn draw_normal(
         &self,
         renderer: &mut iced::Renderer,
@@ -329,110 +486,30 @@ impl Widget<Message, Theme, iced::Renderer> for ScrubField<'_> {
             .is_some_and(|position| bounds.contains(position) && viewport.contains(position));
 
         if self.editing {
-            if let iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                ..
-            }) = event
-            {
-                shell.publish(Message::InspectorCancelText(self.field.clone()));
-                shell.capture_event();
-                return;
+            if !self.handle_editing_event(state, event, cursor, inside, shell) {
+                self.input.as_widget_mut().update(
+                    &mut tree.children[0],
+                    event,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
             }
-            if let iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
-                if inside {
-                    if let Some(position) = cursor.position() {
-                        let now = Instant::now();
-                        if state.last_click.is_some_and(|(at, last)| {
-                            now.saturating_duration_since(at) <= DOUBLE_CLICK_WINDOW
-                                && (last.x - position.x).abs() <= 6.0
-                                && (last.y - position.y).abs() <= 6.0
-                        }) {
-                            state.last_click = None;
-                            state.reset_gesture();
-                            let reset = self.field.reset_value_in(self.snapshot.project());
-                            shell.publish(Message::InspectorCommit {
-                                field: self.field.clone(),
-                                value: reset,
-                                gesture: false,
-                            });
-                            shell.capture_event();
-                            return;
-                        }
-                        state.last_click = Some((now, position));
-                    }
-                } else {
-                    shell.publish(Message::InspectorSubmitText(self.field.clone()));
-                    shell.request_redraw();
-                    return;
-                }
-            }
-            self.input.as_widget_mut().update(
-                &mut tree.children[0],
-                event,
-                layout,
-                cursor,
-                renderer,
-                clipboard,
-                shell,
-                viewport,
-            );
             return;
         }
 
         match event {
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if inside => {
-                let Some(position) = cursor.position() else {
-                    return;
-                };
-                let now = Instant::now();
-                if state.last_click.is_some_and(|(at, last)| {
-                    now.saturating_duration_since(at) <= DOUBLE_CLICK_WINDOW
-                        && (last.x - position.x).abs() <= 6.0
-                        && (last.y - position.y).abs() <= 6.0
-                }) {
-                    state.last_click = None;
-                    state.reset_gesture();
-                    let reset = self.field.reset_value_in(self.snapshot.project());
-                    shell.publish(Message::InspectorCommit {
-                        field: self.field.clone(),
-                        value: reset,
-                        gesture: false,
-                    });
-                    shell.capture_event();
-                    return;
-                }
-                state.last_click = Some((now, position));
-                state.drag = Some(Drag {
-                    start: position,
-                    start_value: self.value,
-                    current: self.value,
-                    moved: false,
-                });
-                state.pending_cursor = None;
-                state.current = None;
-                shell.request_redraw();
-                shell.capture_event();
+                self.handle_press(state, cursor, shell);
             }
             iced::Event::Mouse(mouse::Event::WheelScrolled { delta })
                 if inside && !state.is_dragging() =>
             {
                 shell.capture_event();
-                if let Some(down) = state.wheel.direction(*delta) {
-                    let value = match (&self.field, down) {
-                        (InspectorField::AudioMicroFade(_), false) if self.value == 0. => 5.,
-                        (InspectorField::AudioMicroFade(_), true) if self.value <= 5. => 0.,
-                        _ => {
-                            self.value_for(if down { -1. } else { 1. }, 0., self.value, state.shift)
-                        }
-                    };
-                    if (value - self.value).abs() > f32::EPSILON {
-                        shell.publish(Message::InspectorCommit {
-                            field: self.field.clone(),
-                            value,
-                            gesture: false,
-                        });
-                    }
-                }
+                self.handle_wheel(state, *delta, shell);
             }
             iced::Event::Mouse(mouse::Event::CursorMoved { position }) if state.drag.is_some() => {
                 state.pending_cursor = Some(*position);
@@ -448,33 +525,7 @@ impl Widget<Message, Theme, iced::Renderer> for ScrubField<'_> {
             | iced::Event::Window(iced::window::Event::Unfocused)
                 if state.is_dragging() =>
             {
-                state.apply_pending(self);
-                let Some(drag) = state.drag.take() else {
-                    return;
-                };
-                let changed = (drag.current - drag.start_value).abs() > f32::EPSILON;
-                if let Some(token) = state.token.take() {
-                    if changed {
-                        self.controller.finish_inspector_edit(token, false);
-                    } else {
-                        self.cancel_preview(token);
-                    }
-                }
-                state.reset_gesture();
-                if drag.moved {
-                    state.last_click = None;
-                }
-                if changed {
-                    shell.publish(Message::InspectorCommit {
-                        field: self.field.clone(),
-                        value: drag.current,
-                        gesture: true,
-                    });
-                } else if !drag.moved && inside && matches!(event, iced::Event::Mouse(_)) {
-                    shell.publish(Message::InspectorBeginText(self.field.clone()));
-                }
-                shell.request_redraw();
-                shell.capture_event();
+                self.handle_release(state, event, inside, shell);
             }
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -483,13 +534,7 @@ impl Widget<Message, Theme, iced::Renderer> for ScrubField<'_> {
             | iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
                 if state.drag.is_some() =>
             {
-                let token = state.token.take();
-                state.reset_gesture();
-                if let Some(token) = token {
-                    self.cancel_preview(token);
-                }
-                shell.request_redraw();
-                shell.capture_event();
+                self.handle_cancel_drag(state, shell);
             }
             _ => {}
         }

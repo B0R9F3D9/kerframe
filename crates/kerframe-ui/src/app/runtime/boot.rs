@@ -38,6 +38,29 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+struct BootState {
+    hud: crate::app::telemetry_ui::Hud,
+    engine: ProjectEngine,
+    snapshot: Arc<ProjectSnapshot>,
+    tokens: crate::theme::ThemeTokens,
+    settings: Settings,
+    theme_registry: ThemeRegistry,
+    timeline_media: Arc<TimelineMediaService>,
+    timeline_view: TimelineView,
+    transport: Arc<Transport>,
+    preview_controller: Arc<PreviewController>,
+    shared_packet_rings: Arc<kerframe_media::SharedPacketRingCache>,
+    gpu_slot: Arc<GpuContextSlot>,
+    device_lost_monitor: Arc<DeviceLostMonitor>,
+    device_lost_handler: Option<DeviceLostHandler>,
+    export_bridge: Option<ExportBridge>,
+    project_dir: Option<std::path::PathBuf>,
+    playback_factory: Option<PlaybackFactory>,
+    project_path: Option<std::path::PathBuf>,
+    startup_project_path: Option<std::path::PathBuf>,
+    show_welcome: bool,
+}
+
 impl App {
     /// Boots state from `settings.json`, user themes and a blank project canvas.
     #[must_use]
@@ -88,7 +111,6 @@ impl App {
         recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
     ) -> Self {
         let tokens = resolve_theme(&registry, &settings);
-        let theme_registry = registry;
         let engine = match recovery_snapshot {
             Some(slot) => {
                 match ProjectEngine::new_with_recovery_snapshot(
@@ -129,133 +151,109 @@ impl App {
             } else {
                 None
             };
-        let saved_project = Some(snapshot.project().clone());
         let show_welcome = startup_project_path.is_none()
             || settings.general.startup == kerframe_core::StartupBehavior::Welcome;
         let shared_packet_rings = Arc::new(kerframe_media::SharedPacketRingCache::for_hardware(
             &settings.hardware,
         ));
-        let app = Self {
-            hud: crate::app::telemetry_ui::Hud::new(
-                &settings.hardware,
-                timeline_media.jobs.clone(),
-            ),
+        let hud =
+            crate::app::telemetry_ui::Hud::new(&settings.hardware, timeline_media.jobs.clone());
+        let app = Self::assemble_app(BootState {
+            hud,
             engine,
             snapshot,
             tokens,
-            boot_hardware: settings.hardware.clone(),
             settings,
-            palette: Default::default(),
-            inspector: Default::default(),
-            color_picker: Default::default(),
-            settings_modal: None,
-            mcp: Default::default(),
-            mcp_bridge: None,
-            theme_registry,
-            theme_generation: 0,
-            timeline_cache: canvas::Cache::new(),
-            timeline_label_cache: canvas::Cache::new(),
-            ruler_cache: canvas::Cache::new(),
-            timeline_key: RefCell::new(None),
-            timeline_view,
-            timeline_tool: TimelineTool::Move,
-            selected_clips: BTreeSet::new(),
-            selection_anchor: None,
-            attributes_clipboard: None,
-            proxy_assets: BTreeSet::new(),
-            clipboard: TimelineClipboard::default(),
-            menu: None,
-            gap_menu: None,
-            marker_menu: None,
-            marker_rename: None,
-            track_heights: std::collections::BTreeMap::new(),
-            export_modal: None,
-            export_bridge: None,
-            last_export_status: None,
-            encoders: Arc::from(Vec::<kerframe_core::EncoderInfo>::new()),
-            rename: None,
-            rename_focus: None,
+            theme_registry: registry,
             timeline_media,
-            timeline_bounds: (0.0, 0.0),
-            system_fonts: Arc::new(fonts::SystemFontLoader::new()),
-            system_fonts_scan_started: false,
-            system_fonts_reloaded: false,
-            action_error: None,
-            window: None,
-            srgb_configured: !cfg!(target_os = "macos"),
-            color_space_attempts: 0,
+            timeline_view,
             transport,
-            preview: None,
             preview_controller,
-            preview_scale: PreviewScale::Full,
-            preview_error: None,
-            project_generation: 1,
-            meter_generation: Arc::new(AtomicU64::new(1)),
-            project_dir: None,
-            playback_factory: None,
             shared_packet_rings,
-            preview_slot: Arc::new(Mutex::new(None)),
-            playback_slot: Arc::new(Mutex::new(None)),
-            preview_init_started: false,
-
-            diagnostics: None,
             gpu_slot,
             device_lost_monitor,
             device_lost_handler,
-            device_lost_handled: false,
+            export_bridge: None,
+            project_dir: None,
+            playback_factory: None,
             project_path: None,
-            saved_project,
-            recovered: false,
-            recovery_prompt: None,
-            autosave: None,
-            autosave_target: crate::autosave::active_recovery_target_slot(),
-            recovery_root: None,
-            show_welcome,
-            unsaved_prompt: None,
-            pending_destructive: None,
-            project_settings: None,
-            save_generation: 0,
-            save_latest: Arc::new(AtomicU64::new(0)),
-            save_lock: Arc::new(tokio::sync::Mutex::new(())),
-            save_as_generation: 0,
-            pending_save_as_intent: None,
-            open_generation: 0,
             startup_project_path,
-            layout: UiLayout::default(),
-            layout_writer: None,
-            settings_writer: None,
-            viewport_size: iced::Size::new(1280.0, 800.0),
-            panel_menu: None,
-            active_menu: None,
-            submenu_open: None,
-            cursor_pos: iced::Point::ORIGIN,
-            safe_triangle: None,
-            submenu_timer_gen: 0,
-            pending_parent_hover: None,
-            submenu_timer_pending: false,
-            snap_enabled: true,
-            link_selection: true,
-            viewport_display: crate::player::overlay::ViewportDisplayOptions::default(),
-            native_zoom: false,
-            window_scale_factor: 1.0,
-            overlay_primitive_id: crate::player::overlay::allocate_overlay_id(),
-            match_banner: None,
-            browser: Default::default(),
-            cursor_tracker: Arc::new(Mutex::new(iced::Point::ORIGIN)),
-            player_viewport: Arc::new(Mutex::new((0, 0))),
-            asset_selection: None,
-            bin_rename: None,
-            media_menu: None,
-            relink_generation: 0,
-            still_generation: 0,
-            pending_still_time_us: 0,
-
-            notice: None,
-            notice_id: 0,
-            toast_hover_owner: None,
-        };
+            show_welcome,
+        });
         app.configure_browser_busy_probe();
         app
+    }
+
+    #[rustfmt::skip]
+    fn assemble_app(state: BootState) -> Self {
+        let BootState {
+            hud, engine, snapshot, tokens, settings, theme_registry, timeline_media,
+            timeline_view, transport, preview_controller, shared_packet_rings, gpu_slot,
+            device_lost_monitor, device_lost_handler, export_bridge, project_dir,
+            playback_factory, project_path, startup_project_path, show_welcome,
+        } = state;
+        let saved_project = Some(snapshot.project().clone());
+
+        Self {
+            hud, engine, snapshot, tokens,
+            boot_hardware: settings.hardware.clone(), settings,
+            palette: Default::default(), inspector: Default::default(),
+            color_picker: Default::default(), settings_modal: None,
+            mcp: Default::default(), mcp_bridge: None,
+            theme_registry, theme_generation: 0,
+            timeline_cache: canvas::Cache::new(),
+            timeline_label_cache: canvas::Cache::new(),
+            ruler_cache: canvas::Cache::new(),
+            timeline_key: RefCell::new(None), timeline_view,
+            timeline_tool: TimelineTool::Move,
+            selected_clips: BTreeSet::new(), selection_anchor: None,
+            attributes_clipboard: None, proxy_assets: BTreeSet::new(),
+            clipboard: TimelineClipboard::default(), menu: None, gap_menu: None,
+            marker_menu: None, marker_rename: None,
+            track_heights: std::collections::BTreeMap::new(),
+            export_modal: None, export_bridge, last_export_status: None,
+            encoders: Arc::from(Vec::<kerframe_core::EncoderInfo>::new()),
+            rename: None, rename_focus: None, timeline_media,
+            timeline_bounds: (0.0, 0.0),
+            system_fonts: Arc::new(fonts::SystemFontLoader::new()),
+            system_fonts_scan_started: false, system_fonts_reloaded: false,
+            action_error: None, window: None,
+            srgb_configured: !cfg!(target_os = "macos"), color_space_attempts: 0,
+            transport, preview: None, preview_controller,
+            preview_scale: PreviewScale::Full, preview_error: None,
+            project_generation: 1,
+            meter_generation: Arc::new(AtomicU64::new(1)),
+            project_dir, playback_factory, shared_packet_rings,
+            preview_slot: Arc::new(Mutex::new(None)),
+            playback_slot: Arc::new(Mutex::new(None)),
+            preview_init_started: false,
+            diagnostics: None, gpu_slot, device_lost_monitor,
+            device_lost_handler, device_lost_handled: false,
+            project_path, saved_project,
+            recovered: false, recovery_prompt: None, autosave: None,
+            autosave_target: crate::autosave::active_recovery_target_slot(),
+            recovery_root: None, show_welcome, unsaved_prompt: None,
+            pending_destructive: None, project_settings: None,
+            save_generation: 0, save_latest: Arc::new(AtomicU64::new(0)),
+            save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            save_as_generation: 0, pending_save_as_intent: None,
+            open_generation: 0, startup_project_path,
+            layout: UiLayout::default(), layout_writer: None, settings_writer: None,
+            viewport_size: iced::Size::new(1280.0, 800.0),
+            panel_menu: None, active_menu: None, submenu_open: None,
+            cursor_pos: iced::Point::ORIGIN, safe_triangle: None,
+            submenu_timer_gen: 0, pending_parent_hover: None,
+            submenu_timer_pending: false, snap_enabled: true, link_selection: true,
+            viewport_display: crate::player::overlay::ViewportDisplayOptions::default(),
+            native_zoom: false, window_scale_factor: 1.0,
+            overlay_primitive_id: crate::player::overlay::allocate_overlay_id(),
+            match_banner: None, browser: Default::default(),
+            cursor_tracker: Arc::new(Mutex::new(iced::Point::ORIGIN)),
+            player_viewport: Arc::new(Mutex::new((0, 0))),
+            asset_selection: None, bin_rename: None, media_menu: None,
+            relink_generation: 0, still_generation: 0, pending_still_time_us: 0,
+            notice: None, notice_id: 0, toast_hover_owner: None,
+        }
     }
 
     pub(crate) fn configure_browser_busy_probe(&self) {
@@ -347,7 +345,6 @@ impl App {
             settings.record_recent_project(path.clone(), current_unix_s());
         }
         let tokens = resolve_theme(&registry, &settings);
-        let theme_registry = registry;
         let engine = match recovery_snapshot {
             Some(slot) => ProjectEngine::new_with_recovery_snapshot(project, slot)?,
             None => ProjectEngine::new(project)?,
@@ -368,7 +365,6 @@ impl App {
             transport.set_status("Audio: starting");
         }
         transport.update_project(Arc::clone(&snapshot));
-
         timeline_media.set_show_thumbnails(settings.appearance.show_timeline_thumbnails);
         let preview_controller = PreviewController::new(
             Arc::clone(&snapshot),
@@ -392,129 +388,34 @@ impl App {
         } else {
             None
         };
-        let saved_project = Some(snapshot.project().clone());
         let show_welcome = !explicit_project
             && (settings.general.startup == kerframe_core::StartupBehavior::Welcome
                 || startup_project_path.is_none());
         let shared_packet_rings = Arc::new(kerframe_media::SharedPacketRingCache::for_hardware(
             &settings.hardware,
         ));
-        let mut app = Self {
+        let mut app = Self::assemble_app(BootState {
             hud,
             engine,
             snapshot,
             tokens,
-            boot_hardware: settings.hardware.clone(),
             settings,
-            palette: Default::default(),
-            inspector: Default::default(),
-            color_picker: Default::default(),
-            settings_modal: None,
-            mcp: Default::default(),
-            mcp_bridge: None,
-            theme_registry,
-            theme_generation: 0,
-            timeline_cache: canvas::Cache::new(),
-            timeline_label_cache: canvas::Cache::new(),
-            ruler_cache: canvas::Cache::new(),
-            timeline_key: RefCell::new(None),
-            timeline_view,
-            timeline_tool: TimelineTool::Move,
-            selected_clips: BTreeSet::new(),
-            selection_anchor: None,
-            attributes_clipboard: None,
-            proxy_assets: BTreeSet::new(),
-            clipboard: TimelineClipboard::default(),
-            menu: None,
-            gap_menu: None,
-            marker_menu: None,
-            marker_rename: None,
-            track_heights: std::collections::BTreeMap::new(),
-            export_modal: None,
-            export_bridge,
-            last_export_status: None,
-            encoders: Arc::from(Vec::<kerframe_core::EncoderInfo>::new()),
-            rename: None,
-            rename_focus: None,
+            theme_registry: registry,
             timeline_media,
-            timeline_bounds: (0.0, 0.0),
-            system_fonts: Arc::new(fonts::SystemFontLoader::new()),
-            system_fonts_scan_started: false,
-            system_fonts_reloaded: false,
-            action_error: None,
-            window: None,
-            srgb_configured: !cfg!(target_os = "macos"),
-            color_space_attempts: 0,
+            timeline_view,
             transport,
-            preview: None,
             preview_controller,
-            preview_scale: PreviewScale::Full,
-            preview_error: None,
-            project_generation: 1,
-            meter_generation: Arc::new(AtomicU64::new(1)),
-            project_dir,
-            playback_factory,
             shared_packet_rings,
-            preview_slot: Arc::new(Mutex::new(None)),
-            playback_slot: Arc::new(Mutex::new(None)),
-            preview_init_started: false,
-
-            diagnostics: None,
             gpu_slot,
             device_lost_monitor,
             device_lost_handler,
-            device_lost_handled: false,
+            export_bridge,
+            project_dir,
+            playback_factory,
             project_path,
-            saved_project,
-            recovered: false,
-            recovery_prompt: None,
-            autosave: None,
-            autosave_target: crate::autosave::active_recovery_target_slot(),
-            recovery_root: None,
-            show_welcome,
-            unsaved_prompt: None,
-            pending_destructive: None,
-            project_settings: None,
-            save_generation: 0,
-            save_latest: Arc::new(AtomicU64::new(0)),
-            save_lock: Arc::new(tokio::sync::Mutex::new(())),
-            save_as_generation: 0,
-            pending_save_as_intent: None,
-            open_generation: 0,
             startup_project_path,
-            layout: UiLayout::default(),
-            layout_writer: None,
-            settings_writer: None,
-            viewport_size: iced::Size::new(1280.0, 800.0),
-            panel_menu: None,
-            active_menu: None,
-            submenu_open: None,
-            cursor_pos: iced::Point::ORIGIN,
-            safe_triangle: None,
-            submenu_timer_gen: 0,
-            pending_parent_hover: None,
-            submenu_timer_pending: false,
-            snap_enabled: true,
-            link_selection: true,
-            viewport_display: crate::player::overlay::ViewportDisplayOptions::default(),
-            native_zoom: false,
-            window_scale_factor: 1.0,
-            overlay_primitive_id: crate::player::overlay::allocate_overlay_id(),
-            match_banner: None,
-            browser: Default::default(),
-            cursor_tracker: Arc::new(Mutex::new(iced::Point::ORIGIN)),
-            player_viewport: Arc::new(Mutex::new((0, 0))),
-            asset_selection: None,
-            bin_rename: None,
-            media_menu: None,
-            relink_generation: 0,
-            still_generation: 0,
-            pending_still_time_us: 0,
-
-            notice: None,
-            notice_id: 0,
-            toast_hover_owner: None,
-        };
+            show_welcome,
+        });
         app.configure_browser_busy_probe();
         app.configure_export_bridge();
         let audio_config = kerframe_audio::AudioOutputConfig::from_hardware(&app.settings.hardware);

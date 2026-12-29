@@ -546,6 +546,244 @@ impl FreshInsertGroups {
     }
 }
 
+struct CommandContext<'a> {
+    project: &'a mut crate::model::Project,
+    retired: &'a RetiredIds,
+    insert_link_group: Option<LinkGroupId>,
+    split_link_group: Option<&'a LinkGroupId>,
+    fresh_groups: &'a mut FreshInsertGroups,
+}
+
+impl CommandContext<'_> {
+    fn apply(&mut self, command: &EditCommand) -> Result<(), CoreError> {
+        if let Some(result) = self.apply_lifecycle(command) {
+            return result;
+        }
+        if let Some(result) = self.apply_ripple(command) {
+            return result;
+        }
+        if let Some(result) = self.apply_asset_track(command) {
+            return result;
+        }
+        if let Some(result) = self.apply_marker_bin(command) {
+            return result;
+        }
+        self.apply_effect_keyframe(command)
+            .unwrap_or_else(|| Err(CoreError::validation("unhandled edit command")))
+    }
+
+    fn apply_lifecycle(&mut self, command: &EditCommand) -> Option<Result<(), CoreError>> {
+        Some(match command {
+            EditCommand::DuplicateClips {
+                clip_ids,
+                delta_us,
+                target_track_offset,
+            } => clip::duplicate(
+                self.project,
+                clip_ids,
+                *delta_us,
+                *target_track_offset,
+                self.retired,
+            ),
+            EditCommand::InsertClip {
+                track_id,
+                clip,
+                ripple_scope,
+            } => clip::insert(
+                self.project,
+                track_id,
+                clip,
+                *ripple_scope,
+                self.retired,
+                self.insert_link_group.clone(),
+                self.fresh_groups,
+            ),
+            EditCommand::OverwriteClip { track_id, clip } => clip::overwrite(
+                self.project,
+                track_id,
+                clip,
+                self.retired,
+                self.insert_link_group.clone(),
+            ),
+            EditCommand::LinkClips {
+                clip_ids,
+                link_group,
+            } => links::apply_link_clips(self.project, clip_ids, link_group.as_ref()),
+            EditCommand::UnlinkClips { clip_ids } => {
+                links::apply_unlink_clips(self.project, clip_ids)
+            }
+            EditCommand::AddClip { track_id, clip } => {
+                clip::apply_add_clip(self.project, track_id, clip)
+            }
+            EditCommand::RemoveClip { clip_id } => clip::apply_remove_clip(self.project, clip_id),
+            EditCommand::SplitClip { clip_id, at_us } => clip::apply_split_clip(
+                self.project,
+                clip_id,
+                *at_us,
+                self.retired,
+                self.split_link_group,
+            ),
+            EditCommand::TrimClip {
+                clip_id,
+                edge,
+                new_boundary,
+            } => clip::apply_trim_clip(self.project, clip_id, *edge, *new_boundary),
+            EditCommand::MoveClip {
+                clip_id,
+                target_track_id,
+                timeline_start,
+            } => clip::apply_move_clip(self.project, clip_id, target_track_id, *timeline_start),
+            EditCommand::ImportSubtitles { track_id, clips } => {
+                clip::apply_import_subtitles(self.project, track_id, clips)
+            }
+            _ => return None,
+        })
+    }
+
+    fn apply_ripple(&mut self, command: &EditCommand) -> Option<Result<(), CoreError>> {
+        Some(match command {
+            EditCommand::RippleDeleteGap {
+                track_id,
+                start_us,
+                ripple_scope,
+            } => ripple::apply_ripple_delete_gap(self.project, track_id, *start_us, *ripple_scope),
+            EditCommand::RippleDelete {
+                clip_id,
+                ripple_scope,
+            } => ripple::apply_ripple_delete(self.project, clip_id, *ripple_scope),
+            EditCommand::RippleDeleteClips {
+                clip_ids,
+                ripple_scope,
+            } => ripple::apply_ripple_delete_clips(self.project, clip_ids, *ripple_scope),
+            EditCommand::RippleTrimClip {
+                clip_id,
+                edge,
+                new_boundary,
+                ripple_scope,
+            } => ripple::apply_ripple_trim_clip(
+                self.project,
+                clip_id,
+                *edge,
+                *new_boundary,
+                *ripple_scope,
+            ),
+            EditCommand::RippleTrimClips {
+                clip_ids,
+                edge,
+                new_boundary,
+                ripple_scope,
+            } => ripple::apply_ripple_trim_clips(
+                self.project,
+                clip_ids,
+                *edge,
+                *new_boundary,
+                *ripple_scope,
+            ),
+            _ => return None,
+        })
+    }
+
+    fn apply_asset_track(&mut self, command: &EditCommand) -> Option<Result<(), CoreError>> {
+        Some(match command {
+            EditCommand::AddAsset { asset } => asset_track::apply_add_asset(self.project, asset),
+            EditCommand::RemoveAsset { asset_id } => {
+                asset_track::apply_remove_asset(self.project, asset_id)
+            }
+            EditCommand::RelinkAsset {
+                asset_id,
+                relative_path,
+                fallback_absolute_path,
+                metadata,
+            } => asset_track::apply_relink_asset(
+                self.project,
+                asset_id,
+                relative_path,
+                fallback_absolute_path,
+                metadata,
+            ),
+            EditCommand::AddTrack { track } => asset_track::apply_add_track(self.project, track),
+            EditCommand::RemoveTrack { track_id } => {
+                asset_track::apply_remove_track(self.project, track_id)
+            }
+            EditCommand::ReorderTrack {
+                track_id,
+                new_index,
+            } => asset_track::apply_reorder_track(self.project, track_id, *new_index),
+            EditCommand::SetWorkArea { range } => {
+                self.project.timeline.work_area = *range;
+                Ok(())
+            }
+            EditCommand::SetCanvasSettings { canvas } => {
+                asset_track::apply_set_canvas(self.project, canvas)
+            }
+            _ => return None,
+        })
+    }
+
+    fn apply_marker_bin(&mut self, command: &EditCommand) -> Option<Result<(), CoreError>> {
+        Some(match command {
+            EditCommand::AddMarker { marker } => markers::apply_add_marker(self.project, marker),
+            EditCommand::RemoveMarker { marker_id } => {
+                markers::apply_remove_marker(self.project, marker_id)
+            }
+            EditCommand::MoveMarker { marker_id, time_us } => {
+                markers::apply_move_marker(self.project, marker_id, *time_us)
+            }
+            EditCommand::SetMarkerLabel { marker_id, name } => {
+                markers::apply_set_marker_label(self.project, marker_id, name)
+            }
+            EditCommand::SetMarkerColor { marker_id, color } => {
+                markers::apply_set_marker_color(self.project, marker_id, *color)
+            }
+            EditCommand::CreateBin {
+                bin_id,
+                name,
+                parent_id,
+            } => bins::apply_create_bin(self.project, bin_id, name, parent_id.as_ref()),
+            EditCommand::RenameBin { bin_id, name } => {
+                bins::apply_rename_bin(self.project, bin_id, name)
+            }
+            EditCommand::RemoveBin { bin_id } => bins::apply_remove_bin(self.project, bin_id),
+            EditCommand::MoveAssetToBin { asset_id, bin_id } => {
+                bins::apply_move_asset_to_bin(self.project, asset_id, bin_id.as_ref())
+            }
+            _ => return None,
+        })
+    }
+
+    fn apply_effect_keyframe(&mut self, command: &EditCommand) -> Option<Result<(), CoreError>> {
+        Some(match command {
+            EditCommand::SetProperty { change } => {
+                property::apply_set_property(self.project, change)
+            }
+            EditCommand::AddEffect {
+                clip_id,
+                effect,
+                index,
+            } => clip::apply_add_effect(self.project, clip_id, effect, *index),
+            EditCommand::RemoveEffect { clip_id, effect_id } => {
+                clip::apply_remove_effect(self.project, clip_id, effect_id)
+            }
+            EditCommand::ReorderEffect {
+                clip_id,
+                effect_id,
+                new_index,
+            } => clip::apply_reorder_effect(self.project, clip_id, effect_id, *new_index),
+            EditCommand::AddKeyframe {
+                clip_id,
+                property,
+                keyframe,
+            } => keyframe::apply_add_keyframe(self.project, clip_id, property, keyframe),
+            EditCommand::RemoveKeyframe {
+                clip_id,
+                property,
+                time_us,
+            } => keyframe::apply_remove_keyframe(self.project, clip_id, property, *time_us),
+            _ => return None,
+        })
+    }
+}
+
 pub(crate) fn apply_command(
     project: &mut crate::model::Project,
     command: &EditCommand,
@@ -554,149 +792,14 @@ pub(crate) fn apply_command(
     split_link_group: Option<&LinkGroupId>,
     fresh_groups: &mut FreshInsertGroups,
 ) -> Result<(), CoreError> {
-    match command {
-        EditCommand::AddAsset { asset } => asset_track::apply_add_asset(project, asset),
-        EditCommand::RemoveAsset { asset_id } => asset_track::apply_remove_asset(project, asset_id),
-        EditCommand::RelinkAsset {
-            asset_id,
-            relative_path,
-            fallback_absolute_path,
-            metadata,
-        } => asset_track::apply_relink_asset(
-            project,
-            asset_id,
-            relative_path,
-            fallback_absolute_path,
-            metadata,
-        ),
-        EditCommand::AddTrack { track } => asset_track::apply_add_track(project, track),
-        EditCommand::RemoveTrack { track_id } => asset_track::apply_remove_track(project, track_id),
-        EditCommand::ReorderTrack {
-            track_id,
-            new_index,
-        } => asset_track::apply_reorder_track(project, track_id, *new_index),
-        EditCommand::SetWorkArea { range } => {
-            project.timeline.work_area = *range;
-            Ok(())
-        }
-        EditCommand::AddMarker { marker } => markers::apply_add_marker(project, marker),
-        EditCommand::RemoveMarker { marker_id } => markers::apply_remove_marker(project, marker_id),
-        EditCommand::MoveMarker { marker_id, time_us } => {
-            markers::apply_move_marker(project, marker_id, *time_us)
-        }
-        EditCommand::SetMarkerLabel { marker_id, name } => {
-            markers::apply_set_marker_label(project, marker_id, name)
-        }
-        EditCommand::SetMarkerColor { marker_id, color } => {
-            markers::apply_set_marker_color(project, marker_id, *color)
-        }
-        EditCommand::DuplicateClips {
-            clip_ids,
-            delta_us,
-            target_track_offset,
-        } => clip::duplicate(project, clip_ids, *delta_us, *target_track_offset, retired),
-        EditCommand::InsertClip {
-            track_id,
-            clip,
-            ripple_scope,
-        } => clip::insert(
-            project,
-            track_id,
-            clip,
-            *ripple_scope,
-            retired,
-            insert_link_group,
-            fresh_groups,
-        ),
-        EditCommand::OverwriteClip { track_id, clip } => {
-            clip::overwrite(project, track_id, clip, retired, insert_link_group)
-        }
-        EditCommand::RippleDeleteGap {
-            track_id,
-            start_us,
-            ripple_scope,
-        } => ripple::apply_ripple_delete_gap(project, track_id, *start_us, *ripple_scope),
-        EditCommand::LinkClips {
-            clip_ids,
-            link_group,
-        } => links::apply_link_clips(project, clip_ids, link_group.as_ref()),
-        EditCommand::UnlinkClips { clip_ids } => links::apply_unlink_clips(project, clip_ids),
-        EditCommand::RippleDelete {
-            clip_id,
-            ripple_scope,
-        } => ripple::apply_ripple_delete(project, clip_id, *ripple_scope),
-        EditCommand::RippleDeleteClips {
-            clip_ids,
-            ripple_scope,
-        } => ripple::apply_ripple_delete_clips(project, clip_ids, *ripple_scope),
-        EditCommand::RippleTrimClip {
-            clip_id,
-            edge,
-            new_boundary,
-            ripple_scope,
-        } => ripple::apply_ripple_trim_clip(project, clip_id, *edge, *new_boundary, *ripple_scope),
-        EditCommand::RippleTrimClips {
-            clip_ids,
-            edge,
-            new_boundary,
-            ripple_scope,
-        } => {
-            ripple::apply_ripple_trim_clips(project, clip_ids, *edge, *new_boundary, *ripple_scope)
-        }
-        EditCommand::AddClip { track_id, clip } => clip::apply_add_clip(project, track_id, clip),
-        EditCommand::RemoveClip { clip_id } => clip::apply_remove_clip(project, clip_id),
-        EditCommand::SplitClip { clip_id, at_us } => {
-            clip::apply_split_clip(project, clip_id, *at_us, retired, split_link_group)
-        }
-        EditCommand::TrimClip {
-            clip_id,
-            edge,
-            new_boundary,
-        } => clip::apply_trim_clip(project, clip_id, *edge, *new_boundary),
-        EditCommand::MoveClip {
-            clip_id,
-            target_track_id,
-            timeline_start,
-        } => clip::apply_move_clip(project, clip_id, target_track_id, *timeline_start),
-        EditCommand::SetCanvasSettings { canvas } => asset_track::apply_set_canvas(project, canvas),
-        EditCommand::SetProperty { change } => property::apply_set_property(project, change),
-        EditCommand::AddEffect {
-            clip_id,
-            effect,
-            index,
-        } => clip::apply_add_effect(project, clip_id, effect, *index),
-        EditCommand::RemoveEffect { clip_id, effect_id } => {
-            clip::apply_remove_effect(project, clip_id, effect_id)
-        }
-        EditCommand::ReorderEffect {
-            clip_id,
-            effect_id,
-            new_index,
-        } => clip::apply_reorder_effect(project, clip_id, effect_id, *new_index),
-        EditCommand::AddKeyframe {
-            clip_id,
-            property,
-            keyframe,
-        } => keyframe::apply_add_keyframe(project, clip_id, property, keyframe),
-        EditCommand::RemoveKeyframe {
-            clip_id,
-            property,
-            time_us,
-        } => keyframe::apply_remove_keyframe(project, clip_id, property, *time_us),
-        EditCommand::ImportSubtitles { track_id, clips } => {
-            clip::apply_import_subtitles(project, track_id, clips)
-        }
-        EditCommand::CreateBin {
-            bin_id,
-            name,
-            parent_id,
-        } => bins::apply_create_bin(project, bin_id, name, parent_id.as_ref()),
-        EditCommand::RenameBin { bin_id, name } => bins::apply_rename_bin(project, bin_id, name),
-        EditCommand::RemoveBin { bin_id } => bins::apply_remove_bin(project, bin_id),
-        EditCommand::MoveAssetToBin { asset_id, bin_id } => {
-            bins::apply_move_asset_to_bin(project, asset_id, bin_id.as_ref())
-        }
-    }
+    let mut context = CommandContext {
+        project,
+        retired,
+        insert_link_group,
+        split_link_group,
+        fresh_groups,
+    };
+    context.apply(command)
 }
 
 pub(super) fn locate_track(

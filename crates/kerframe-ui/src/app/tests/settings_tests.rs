@@ -1,5 +1,7 @@
 //! Task 3.10a end-to-end Settings coverage.
 
+use crate::mcp_bridge::{McpBridgeStatus, UiEvent};
+use SettingsMessage as M;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -119,14 +121,19 @@ fn ctrl_comma_opens_settings_and_escape_closes_with_test_tone_stop()
     Ok(())
 }
 
-#[test]
-fn settings_valid_changes_apply_runtime_persist_and_reset_tab()
--> Result<(), Box<dyn std::error::Error>> {
+fn settings_app_with_persistence()
+-> Result<(tempfile::TempDir, std::path::PathBuf, App), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("settings.json");
     let mut app = settings_app(Settings::default())?;
     app.enable_persistence_paths(Some(path.clone()), None);
     let _ = app.view();
+    Ok((dir, path, app))
+}
+
+#[test]
+fn settings_valid_changes_apply_runtime_and_persist() -> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, path, mut app) = settings_app_with_persistence()?;
     assert!(app.timeline_key.borrow().is_some());
     let generation_before = app.theme_generation;
     let _ = app.update(Message::Settings(SettingsMessage::Open));
@@ -190,8 +197,26 @@ fn settings_valid_changes_apply_runtime_persist_and_reset_tab()
     assert!(!saved.lock_viewport_neutral);
     assert_eq!(saved.appearance.waveform_style, WaveformStyle::Rectified);
     assert!(raw.contains("\"ui_scale\": 1.25"));
+    Ok(())
+}
 
-    // Reset Tab restores only the active tab's defaults and persists them atomically.
+#[test]
+fn settings_reset_tab_restores_active_tab_defaults_and_persists()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, path, mut app) = settings_app_with_persistence()?;
+    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    let _ = app.update(Message::Settings(SettingsMessage::SetTheme(
+        "tokyo-night".to_owned(),
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::SetToastPosition(
+        kerframe_core::ToastPosition::TopCenter,
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::SetWaveformStyle(
+        WaveformStyle::Rectified,
+    )));
+    let writer = app.settings_writer.clone().ok_or("persistence writer")?;
+    assert!(writer.wait_idle(Duration::from_secs(2)));
+
     let _ = app.update(Message::Settings(SettingsMessage::SelectTab(
         SettingsTab::Appearance,
     )));
@@ -423,7 +448,6 @@ fn mcp_session_token_is_memory_only_and_never_serialized() -> Result<(), Box<dyn
     let path = dir.path().join("settings.json");
     let mut app = settings_app(Settings::default())?;
     app.enable_persistence_paths(Some(path.clone()), None);
-    use crate::mcp_bridge::{McpBridgeStatus, UiEvent};
     let token = "ab".repeat(32);
     let _ = app.update(Message::OpenMcp);
     let state = app.settings_modal_state().ok_or("modal state")?;
@@ -687,7 +711,6 @@ fn settings_modal_layout_contract_and_eleven_tabs() -> Result<(), Box<dyn std::e
 
 #[test]
 fn settings_escape_dismisses_one_layer_at_a_time() -> Result<(), Box<dyn std::error::Error>> {
-    use SettingsMessage as M;
     let mut app = settings_app(Settings::default())?;
     for message in [
         M::Open,
@@ -723,7 +746,6 @@ fn settings_escape_dismisses_one_layer_at_a_time() -> Result<(), Box<dyn std::er
 
 #[test]
 fn settings_presets_and_gpu_revert_survive_reopening() -> Result<(), Box<dyn std::error::Error>> {
-    use SettingsMessage as M;
     let mut app = settings_app(Settings::default())?;
     for msg in [
         M::Open,
@@ -824,7 +846,6 @@ fn closing_settings_during_playback_keeps_transport_and_preview_running()
 
 #[test]
 fn shortcut_search_and_binding_capture_are_exclusive() -> Result<(), Box<dyn std::error::Error>> {
-    use SettingsMessage as M;
     let mut app = settings_app(Settings::default())?;
     for msg in [
         M::Open,

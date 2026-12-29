@@ -1144,61 +1144,162 @@ impl ExportModalState {
                 | ExportModalMessage::LocationChanged(_)
                 | ExportModalMessage::OutputPathChanged(_)
         );
-
         match message {
             ExportModalMessage::Noop => return ExportModalAction::None,
             ExportModalMessage::Close => return ExportModalAction::Close,
+            message @ (ExportModalMessage::SelectCustom
+            | ExportModalMessage::SelectPreset(_)
+            | ExportModalMessage::SelectTemplate(_)
+            | ExportModalMessage::CustomPresetName(_)
+            | ExportModalMessage::SaveTemplate
+            | ExportModalMessage::DeleteTemplate) => {
+                if let Some(action) = self.handle_preset_update(message, project, encoders) {
+                    return action;
+                }
+            }
+            message @ (ExportModalMessage::OutputPathChanged(_)
+            | ExportModalMessage::TabChanged(_)
+            | ExportModalMessage::FileNameChanged(_)
+            | ExportModalMessage::LocationChanged(_)
+            | ExportModalMessage::BrowseOutputPath
+            | ExportModalMessage::OutputPathPicked(_)
+            | ExportModalMessage::ContainerChanged(_)
+            | ExportModalMessage::CodecChanged(_)
+            | ExportModalMessage::EncoderChanged(_)) => {
+                if let Some(action) = self.handle_path_update(message, encoders) {
+                    return action;
+                }
+            }
+            message @ (ExportModalMessage::WidthChanged(_)
+            | ExportModalMessage::HeightChanged(_)
+            | ExportModalMessage::FpsChanged(_)
+            | ExportModalMessage::MatchProjectToggled(_)
+            | ExportModalMessage::BitDepthChanged(_)
+            | ExportModalMessage::RateControlKindChanged(_)
+            | ExportModalMessage::BitrateChanged(_)
+            | ExportModalMessage::MaxBitrateChanged(_)
+            | ExportModalMessage::CrfChanged(_)
+            | ExportModalMessage::QpChanged(_)
+            | ExportModalMessage::RangeWhole
+            | ExportModalMessage::RangeWorkArea
+            | ExportModalMessage::IncludeVideoToggled(_)
+            | ExportModalMessage::ExportAlphaToggled(_)) => {
+                self.handle_video_update(message, project, encoders);
+            }
+            message @ (ExportModalMessage::IncludeAudioToggled(_)
+            | ExportModalMessage::AudioCodecChanged(_)
+            | ExportModalMessage::AudioBitrateChanged(_)
+            | ExportModalMessage::NormalizeLufsToggled(_)
+            | ExportModalMessage::LufsChanged(_)
+            | ExportModalMessage::ChaptersToggled(_)
+            | ExportModalMessage::UseRenderCacheToggled(_)) => {
+                self.handle_audio_update(message);
+            }
+            message @ (ExportModalMessage::ToggleAdvanced
+            | ExportModalMessage::ProfileChanged(_)
+            | ExportModalMessage::LevelChanged(_)
+            | ExportModalMessage::EncoderSpeedChanged(_)
+            | ExportModalMessage::ResampleQualityChanged(_)
+            | ExportModalMessage::ProgressiveDownloadToggled(_)
+            | ExportModalMessage::KeyframeEnabledToggled(_)
+            | ExportModalMessage::KeyframeChanged(_)
+            | ExportModalMessage::BFramesChanged(_)
+            | ExportModalMessage::LookaheadChanged(_)
+            | ExportModalMessage::AqChanged(_)
+            | ExportModalMessage::EncoderOptionKeyChanged(..)
+            | ExportModalMessage::EncoderOptionValueChanged(..)
+            | ExportModalMessage::AddEncoderOption
+            | ExportModalMessage::RemoveEncoderOption(_)
+            | ExportModalMessage::CopyConfigJson
+            | ExportModalMessage::StartExport
+            | ExportModalMessage::CancelExport
+            | ExportModalMessage::TemplatesLoaded(_)
+            | ExportModalMessage::TemplateSaved(_)
+            | ExportModalMessage::TemplateDeleted { .. }) => {
+                if let Some(action) = self.handle_advanced_update(message, project, encoders) {
+                    return action;
+                }
+            }
+            ExportModalMessage::Dropdown(_) => {}
+        }
+        if !editing_path {
+            self.active_preset = None;
+            self.config.export_preset = None;
+        }
+        self.refresh_validation(project, encoders);
+        ExportModalAction::None
+    }
+
+    fn handle_preset_update(
+        &mut self,
+        message: ExportModalMessage,
+        project: &Project,
+        encoders: &[EncoderInfo],
+    ) -> Option<ExportModalAction> {
+        match message {
             ExportModalMessage::SelectCustom => {
                 self.selected_template = None;
                 self.template_notice = None;
+                return None;
             }
             ExportModalMessage::SelectPreset(preset) => {
                 self.apply_builtin_preset(preset, project, encoders);
-                return ExportModalAction::None;
+                return Some(ExportModalAction::None);
             }
             ExportModalMessage::SelectTemplate(name) => {
                 self.select_template(&name, project, encoders);
-                return ExportModalAction::None;
+                return Some(ExportModalAction::None);
             }
             ExportModalMessage::CustomPresetName(name) => {
                 self.custom_preset_name = name;
-                return ExportModalAction::None;
+                return Some(ExportModalAction::None);
             }
             ExportModalMessage::SaveTemplate => {
                 if sanitize_name(&self.custom_preset_name).is_none() {
                     self.validation_error = Some("Template name is required".to_owned());
-                    return ExportModalAction::None;
+                    return Some(ExportModalAction::None);
                 }
                 if let Err(error) = self.parse_form(encoders) {
                     self.validation_error = Some(error);
-                    return ExportModalAction::None;
+                    return Some(ExportModalAction::None);
                 }
-                return ExportModalAction::SaveTemplate {
+                return Some(ExportModalAction::SaveTemplate {
                     name: self.custom_preset_name.trim().to_owned(),
                     config: self.config.clone(),
-                };
+                });
             }
             ExportModalMessage::DeleteTemplate => {
                 let Some(name) = self.selected_template.clone() else {
-                    return ExportModalAction::None;
+                    return Some(ExportModalAction::None);
                 };
                 if let Some(template) = self.templates.iter().find(|t| t.name == name) {
-                    return ExportModalAction::DeleteTemplate {
+                    return Some(ExportModalAction::DeleteTemplate {
                         path: template.path.clone(),
-                    };
+                    });
                 }
-                return ExportModalAction::None;
+                return Some(ExportModalAction::None);
             }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_path_update(
+        &mut self,
+        message: ExportModalMessage,
+        encoders: &[EncoderInfo],
+    ) -> Option<ExportModalAction> {
+        match message {
             ExportModalMessage::OutputPathChanged(path) => {
                 self.config.output_path = path;
             }
             ExportModalMessage::TabChanged(tab) => {
                 self.active_tab = tab;
-                return ExportModalAction::None;
+                return Some(ExportModalAction::None);
             }
             ExportModalMessage::FileNameChanged(name) => {
                 if name.contains(std::path::is_separator) {
-                    return ExportModalAction::None;
+                    return Some(ExportModalAction::None);
                 }
                 self.config.output_path = format!("{}{name}", self.output_parts().0);
             }
@@ -1209,9 +1310,9 @@ impl ExportModalState {
                     .into_owned();
             }
             ExportModalMessage::BrowseOutputPath => {
-                return ExportModalAction::BrowseOutputPath {
+                return Some(ExportModalAction::BrowseOutputPath {
                     directory: self.output_parts().0.into(),
-                };
+                });
             }
             ExportModalMessage::OutputPathPicked(Some(path)) => {
                 self.config.output_path = path.to_string_lossy().into_owned();
@@ -1220,7 +1321,7 @@ impl ExportModalState {
                     self.set_container(inferred, encoders);
                 }
             }
-            ExportModalMessage::OutputPathPicked(None) => return ExportModalAction::None,
+            ExportModalMessage::OutputPathPicked(None) => return Some(ExportModalAction::None),
             ExportModalMessage::ContainerChanged(container) => {
                 self.set_container(container, encoders);
             }
@@ -1232,6 +1333,18 @@ impl ExportModalState {
                 self.config.encoder_id = selection;
                 self.update_capability_cleanup(encoders);
             }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_video_update(
+        &mut self,
+        message: ExportModalMessage,
+        project: &Project,
+        encoders: &[EncoderInfo],
+    ) {
+        match message {
             ExportModalMessage::WidthChanged(text) => {
                 self.width_text = text;
             }
@@ -1280,6 +1393,16 @@ impl ExportModalState {
                     self.config.export_alpha = false;
                 }
             }
+            ExportModalMessage::ExportAlphaToggled(enabled) => {
+                self.config.export_alpha = enabled;
+                self.update_capability_cleanup(encoders);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_audio_update(&mut self, message: ExportModalMessage) {
+        match message {
             ExportModalMessage::IncludeAudioToggled(enabled) => {
                 self.config.include_audio = enabled;
                 if enabled {
@@ -1291,10 +1414,6 @@ impl ExportModalState {
                         })
                         .to_string();
                 }
-            }
-            ExportModalMessage::ExportAlphaToggled(enabled) => {
-                self.config.export_alpha = enabled;
-                self.update_capability_cleanup(encoders);
             }
             ExportModalMessage::AudioCodecChanged(codec) => {
                 self.config.audio_codec = Some(codec);
@@ -1324,9 +1443,20 @@ impl ExportModalState {
             ExportModalMessage::UseRenderCacheToggled(enabled) => {
                 self.config.use_render_cache = enabled;
             }
+            _ => {}
+        }
+    }
+
+    fn handle_advanced_update(
+        &mut self,
+        message: ExportModalMessage,
+        project: &Project,
+        encoders: &[EncoderInfo],
+    ) -> Option<ExportModalAction> {
+        match message {
             ExportModalMessage::ToggleAdvanced => {
                 self.advanced_open = !self.advanced_open;
-                return ExportModalAction::None;
+                return Some(ExportModalAction::None);
             }
             ExportModalMessage::ProfileChanged(text) => {
                 let trimmed = text.trim();
@@ -1399,38 +1529,28 @@ impl ExportModalState {
             ExportModalMessage::CopyConfigJson => {
                 if let Err(error) = self.parse_form(encoders) {
                     self.validation_error = Some(error);
-                    return ExportModalAction::None;
+                    return Some(ExportModalAction::None);
                 }
                 match serde_json::to_string_pretty(&self.config) {
-                    Ok(json) => return ExportModalAction::CopyConfigJson(json),
+                    Ok(json) => return Some(ExportModalAction::CopyConfigJson(json)),
                     Err(error) => {
                         self.validation_error = Some(error.to_string());
-                        return ExportModalAction::None;
+                        return Some(ExportModalAction::None);
                     }
                 }
             }
             ExportModalMessage::StartExport => {
                 self.refresh_validation(project, encoders);
                 if self.validation_error.is_some() || self.is_running() {
-                    return ExportModalAction::None;
+                    return Some(ExportModalAction::None);
                 }
                 self.start_pending = true;
-                return ExportModalAction::StartExport(self.config.clone());
+                return Some(ExportModalAction::StartExport(self.config.clone()));
             }
-            ExportModalMessage::CancelExport => return ExportModalAction::CancelExport,
-            ExportModalMessage::TemplatesLoaded(_)
-            | ExportModalMessage::TemplateSaved(_)
-            | ExportModalMessage::TemplateDeleted { .. }
-            | ExportModalMessage::Dropdown(_) => {}
+            ExportModalMessage::CancelExport => return Some(ExportModalAction::CancelExport),
+            _ => {}
         }
-
-        if !editing_path {
-            self.active_preset = None;
-            self.config.export_preset = None;
-        }
-
-        self.refresh_validation(project, encoders);
-        ExportModalAction::None
+        None
     }
 }
 

@@ -166,17 +166,6 @@ fn make_color_video(path: &Path, color: &str) -> Result<(), Box<dyn Error>> {
 }
 
 fn make_hevc_main10(path: &Path) -> Result<bool, Box<dyn Error>> {
-    let raw = path.with_extension("yuv");
-    let width = 32usize;
-    let height = 32usize;
-    let mut bytes = Vec::new();
-    for _ in 0..width * height {
-        bytes.extend_from_slice(&700u16.to_le_bytes());
-    }
-    for _ in 0..(width / 2) * (height / 2) * 2 {
-        bytes.extend_from_slice(&512u16.to_le_bytes());
-    }
-    fs::write(&raw, &bytes)?;
     const CANDIDATES: &[&[&str]] = &[
         &[
             "-c:v",
@@ -198,6 +187,18 @@ fn make_hevc_main10(path: &Path) -> Result<bool, Box<dyn Error>> {
         &["-c:v", "hevc_qsv", "-b:v", "2M", "-profile:v", "main10"],
         &["-c:v", "hevc_amf", "-b:v", "2M", "-profile:v", "main10"],
     ];
+
+    let raw = path.with_extension("yuv");
+    let width = 32usize;
+    let height = 32usize;
+    let mut bytes = Vec::new();
+    for _ in 0..width * height {
+        bytes.extend_from_slice(&700u16.to_le_bytes());
+    }
+    for _ in 0..(width / 2) * (height / 2) * 2 {
+        bytes.extend_from_slice(&512u16.to_le_bytes());
+    }
+    fs::write(&raw, &bytes)?;
     for encoder_args in CANDIDATES {
         let mut args = strs(&[
             "-f",
@@ -367,10 +368,7 @@ fn p010_hevc_main10_words_stay_msb_aligned() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn mpegts_nonzero_start_time_normalizes_video_and_audio() -> TestResult {
-    let dir = TestDir::new("mpegts")?;
-    let ts = dir.join("clip.ts");
+fn encode_mpegts_with_aac_lead(ts: &Path) -> Result<i64, Box<dyn Error>> {
     let encoder = h264_choice()?;
     let mut args = strs(&[
         "-f",
@@ -397,10 +395,10 @@ fn mpegts_nonzero_start_time_normalizes_video_and_audio() -> TestResult {
         "128k",
         "-f",
         "mpegts",
-        path_str(&ts)?,
+        path_str(ts)?,
     ]));
     run_ffmpeg(&args)?;
-    let json = run_ffprobe_json(&ts)?;
+    let json = run_ffprobe_json(ts)?;
     let format_start = parse_ffprobe_seconds(&json["format"]["start_time"])?;
     let video_start = json["streams"]
         .as_array()
@@ -418,11 +416,17 @@ fn mpegts_nonzero_start_time_normalizes_video_and_audio() -> TestResult {
         (0..=40_000).contains(&offset_us),
         "unexpected AAC priming lead: video_start={video_start} format_start={format_start}"
     );
+    Ok(offset_us)
+}
 
+#[test]
+fn mpegts_nonzero_start_time_normalizes_video_frames() -> TestResult {
+    let dir = TestDir::new("mpegts-video")?;
+    let ts = dir.join("clip.ts");
+    let offset_us = encode_mpegts_with_aac_lead(&ts)?;
     let asset = probe_asset(&dir, "ts", &ts)?;
     assert_eq!(asset.kind, AssetKind::Video);
     assert!(!asset.metadata.audio_streams.is_empty());
-    let audio_index = asset.metadata.audio_streams[0].stream_index;
 
     let cache_dir = dir.join("pts-cache");
     let index = FramePtsIndex::open(&ts, None, Some(&cache_dir))?;
@@ -486,6 +490,16 @@ fn mpegts_nonzero_start_time_normalizes_video_and_audio() -> TestResult {
     assert_eq!(held.frames[0].meta.pts_us, index.pts_us()[0]);
     assert_eq!(held.frames[1].meta.pts_us, index.pts_us()[0]);
     assert_eq!(held.frames[2].meta.pts_us, index.pts_us()[1]);
+    Ok(())
+}
+
+#[test]
+fn mpegts_nonzero_start_time_normalizes_audio_chunks() -> TestResult {
+    let dir = TestDir::new("mpegts-audio")?;
+    let ts = dir.join("clip.ts");
+    let _offset_us = encode_mpegts_with_aac_lead(&ts)?;
+    let asset = probe_asset(&dir, "ts", &ts)?;
+    let audio_index = asset.metadata.audio_streams[0].stream_index;
 
     for start_us in [0i64, 500_000, 1_500_000] {
         let chunk = decode_audio_chunk(&asset, audio_index, start_us, 200_000)?;

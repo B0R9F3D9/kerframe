@@ -482,9 +482,29 @@ fn clock_jitter_and_reverse_decreasing_steps_keep_epoch_while_big_jump_resets()
     Ok(())
 }
 
+fn wait_for_frame_pts(
+    renderer: &PreviewRenderer<RgbaFrame>,
+    pts: i64,
+    missing: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    loop {
+        if renderer
+            .frame_for_current(pts)
+            .is_some_and(|frame| frame.pts_us == pts)
+        {
+            return Ok(());
+        }
+        if deadline.expired() {
+            return Err(missing.into());
+        }
+        crate::test_support::pause(Duration::from_millis(2));
+    }
+}
+
 #[test]
-fn reverse_playback_uses_floor_frame_evicts_high_pts_and_clears_on_pause()
--> Result<(), Box<dyn std::error::Error>> {
+fn reverse_playback_uses_floor_frame_and_evicts_high_pts() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut project = project_with_canvas(16, 16);
     project.canvas.fps = Rational::new(30, 1);
     let project = snapshot(project);
@@ -530,19 +550,11 @@ fn reverse_playback_uses_floor_frame_evicts_high_pts_and_clears_on_pause()
 
     clock.set_with_speed(966_667, true, -1, 1);
     renderer.wake();
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
-    loop {
-        if renderer
-            .frame_for_current(933_333)
-            .is_some_and(|frame| frame.pts_us == 933_333)
-        {
-            break;
-        }
-        if deadline.expired() {
-            return Err("reverse next lookahead frame was not published".into());
-        }
-        crate::test_support::pause(Duration::from_millis(2));
-    }
+    wait_for_frame_pts(
+        &renderer,
+        933_333,
+        "reverse next lookahead frame was not published",
+    )?;
     {
         let state = renderer
             .shared
@@ -554,19 +566,11 @@ fn reverse_playback_uses_floor_frame_evicts_high_pts_and_clears_on_pause()
     }
     clock.set_with_speed(933_333, true, -1, 1);
     renderer.wake();
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
-    loop {
-        if renderer
-            .frame_for_current(900_000)
-            .is_some_and(|frame| frame.pts_us == 900_000)
-        {
-            break;
-        }
-        if deadline.expired() {
-            return Err("reverse third lookahead frame was not published".into());
-        }
-        crate::test_support::pause(Duration::from_millis(2));
-    }
+    wait_for_frame_pts(
+        &renderer,
+        900_000,
+        "reverse third lookahead frame was not published",
+    )?;
     {
         let state = renderer
             .shared
@@ -587,7 +591,28 @@ fn reverse_playback_uses_floor_frame_evicts_high_pts_and_clears_on_pause()
             .pts_us,
         966_667
     );
+    Ok(())
+}
 
+#[test]
+fn reverse_playback_pause_clears_stale_reverse_flag() -> Result<(), Box<dyn std::error::Error>> {
+    let mut project = project_with_canvas(16, 16);
+    project.canvas.fps = Rational::new(30, 1);
+    let project = snapshot(project);
+    let clock = Arc::new(TestClock::new(1_000_000, true));
+    clock.set_with_speed(1_000_000, true, -1, 1);
+    let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
+    let renderer = PreviewRenderer::spawn_with_config(
+        raster,
+        PreviewRendererConfig {
+            clock: Some(clock_trait),
+            vsync_interval: Duration::from_nanos(16_666_667),
+        },
+    )?;
+    renderer.request(request(&project, 1_000_000, PreviewScale::Full));
+    if renderer.wait_rendered(2, Duration::from_secs(2)).is_none() {
+        return Err("reverse current + lookahead frames did not publish".into());
+    }
     clock.set_with_speed(983_334, false, 0, 1);
     renderer.wake();
     let deadline = crate::test_support::deadline(Duration::from_secs(2));
@@ -672,18 +697,13 @@ fn worker_panic_sets_closed_wakes_waiters_and_reports_error()
     Ok(())
 }
 
-#[test]
-fn worker_lookahead_failure_clears_activity_and_playback_recovers()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut project = project_with_canvas(16, 16);
-    project.canvas.fps = Rational::new(30, 1);
-    let project = snapshot(project);
-    let clock = Arc::new(TestClock::new(0, true));
-    let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
+fn lookahead_failing_renderer(
+    clock: &Arc<TestClock>,
+) -> Result<(PreviewRenderer<RgbaFrame>, Arc<Mutex<Vec<bool>>>), Box<dyn std::error::Error>> {
     let (transitions, hook) = recording_activity();
-    let failed_lookahead = Arc::new(AtomicBool::new(false));
-    let failed_renderer = Arc::clone(&failed_lookahead);
-    let clock_renderer = Arc::clone(&clock);
+    let failed_renderer = Arc::new(AtomicBool::new(false));
+    let clock_renderer = Arc::clone(clock);
+    let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(clock);
     let renderer = PreviewRenderer::<RgbaFrame>::spawn_with_config_and_shutdown(
         move |request: &PreviewRequest| {
             if request.playhead_us == 33_333 && !failed_renderer.swap(true, Ordering::AcqRel) {
@@ -702,6 +722,21 @@ fn worker_lookahead_failure_clears_activity_and_playback_recovers()
         Some(hook),
         None,
     )?;
+    Ok((renderer, transitions))
+}
+
+fn lookahead_failure_project() -> Arc<ProjectSnapshot> {
+    let mut project = project_with_canvas(16, 16);
+    project.canvas.fps = Rational::new(30, 1);
+    snapshot(project)
+}
+
+#[test]
+fn worker_lookahead_failure_preserves_current_and_clears_activity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = lookahead_failure_project();
+    let clock = Arc::new(TestClock::new(0, true));
+    let (renderer, transitions) = lookahead_failing_renderer(&clock)?;
     let initial = request(&project, 0, PreviewScale::Full);
     renderer.request(initial);
     let deadline = crate::test_support::deadline(Duration::from_secs(2));
@@ -738,14 +773,49 @@ fn worker_lookahead_failure_clears_activity_and_playback_recovers()
         }
         crate::test_support::pause(Duration::from_millis(2));
     }
+    let recorded = transitions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        recorded.windows(2).any(|pair| pair == [true, false]),
+        "activity must transition true -> false on lookahead failure: {recorded:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn worker_lookahead_failure_recovers_playback_without_new_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = lookahead_failure_project();
+    let clock = Arc::new(TestClock::new(0, true));
+    let (renderer, transitions) = lookahead_failing_renderer(&clock)?;
+    let initial = request(&project, 0, PreviewScale::Full);
+    renderer.request(initial);
+    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    while !renderer
+        .last_error()
+        .as_deref()
+        .is_some_and(|error| error.contains("injected lookahead failure"))
     {
-        let recorded = transitions
+        if deadline.expired() {
+            return Err("lookahead failure was not reported".into());
+        }
+        crate::test_support::pause(Duration::from_millis(2));
+    }
+    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    loop {
+        let last = transitions
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(
-            recorded.windows(2).any(|pair| pair == [true, false]),
-            "activity must transition true -> false on lookahead failure: {recorded:?}"
-        );
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last()
+            .copied();
+        if last == Some(false) {
+            break;
+        }
+        if deadline.expired() {
+            return Err("lookahead failure did not release foreground activity".into());
+        }
+        crate::test_support::pause(Duration::from_millis(2));
     }
 
     // Active playback recovers on the next valid frame without a new request.
@@ -860,21 +930,18 @@ fn worker_lookahead_error_with_epoch_change_is_stale_and_keeps_activity()
     Ok(())
 }
 
-#[test]
-fn ring_image_keeps_two_ready_frames_during_blocked_render_and_error()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut project = project_with_canvas(16, 16);
-    project.canvas.fps = Rational::new(30, 1);
-    let project = snapshot(project);
-    let clock = Arc::new(TestClock::new(0, true));
-    let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
-    let gate = Arc::new((Mutex::new(false), Condvar::new()));
-    let started = Arc::new((Mutex::new(false), Condvar::new()));
-    let fail = Arc::new(AtomicBool::new(false));
+type BlockGate = Arc<(Mutex<bool>, Condvar)>;
+
+fn spawn_blocking_ring_renderer(
+    clock_trait: Arc<dyn MasterClock>,
+    gate: &BlockGate,
+    started: &BlockGate,
+    fail: &Arc<AtomicBool>,
+) -> Result<(PreviewRenderer<RingTestImage>, Arc<AtomicUsize>), Box<dyn std::error::Error>> {
     let calls = Arc::new(AtomicUsize::new(0));
-    let gate_worker = Arc::clone(&gate);
-    let started_worker = Arc::clone(&started);
-    let fail_worker = Arc::clone(&fail);
+    let gate_worker = Arc::clone(gate);
+    let started_worker = Arc::clone(started);
+    let fail_worker = Arc::clone(fail);
     let calls_worker = Arc::clone(&calls);
     let renderer = PreviewRenderer::spawn_with_config(
         move |request: &PreviewRequest| {
@@ -909,6 +976,41 @@ fn ring_image_keeps_two_ready_frames_during_blocked_render_and_error()
             vsync_interval: Duration::from_millis(40),
         },
     )?;
+    Ok((renderer, calls))
+}
+
+fn wait_ring_render_started(started: &BlockGate) {
+    let (lock, ready) = &**started;
+    let mut state = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !*state {
+        state = ready
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+fn release_ring_gate(gate: &BlockGate) {
+    let (lock, ready) = &**gate;
+    *lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    ready.notify_all();
+}
+
+#[test]
+fn ring_image_keeps_two_ready_frames_during_blocked_render()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut project = project_with_canvas(16, 16);
+    project.canvas.fps = Rational::new(30, 1);
+    let project = snapshot(project);
+    let clock = Arc::new(TestClock::new(0, true));
+    let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
+    let gate: BlockGate = Arc::new((Mutex::new(false), Condvar::new()));
+    let started: BlockGate = Arc::new((Mutex::new(false), Condvar::new()));
+    let fail = Arc::new(AtomicBool::new(false));
+    let (renderer, _calls) = spawn_blocking_ring_renderer(clock_trait, &gate, &started, &fail)?;
     let initial = request(&project, 0, PreviewScale::Full);
     renderer.request(initial);
     if renderer.wait_rendered(2, Duration::from_secs(2)).is_none() {
@@ -926,17 +1028,7 @@ fn ring_image_keeps_two_ready_frames_during_blocked_render_and_error()
     fail.store(true, Ordering::Release);
     clock.set(100_000, true);
     renderer.wake();
-    {
-        let (lock, ready) = &*started;
-        let mut state = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !*state {
-            state = ready
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
+    wait_ring_render_started(&started);
     {
         let state = renderer
             .shared
@@ -949,13 +1041,33 @@ fn ring_image_keeps_two_ready_frames_during_blocked_render_and_error()
             "blocked render must not evict ready frames before publishing"
         );
     }
-    {
-        let (lock, ready) = &*gate;
-        *lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        ready.notify_all();
+    fail.store(false, Ordering::Release);
+    release_ring_gate(&gate);
+    drop(renderer);
+    Ok(())
+}
+
+#[test]
+fn ring_image_preserves_ready_frames_on_render_error() -> Result<(), Box<dyn std::error::Error>> {
+    let mut project = project_with_canvas(16, 16);
+    project.canvas.fps = Rational::new(30, 1);
+    let project = snapshot(project);
+    let clock = Arc::new(TestClock::new(0, true));
+    let clock_trait: Arc<dyn MasterClock> = Arc::<TestClock>::clone(&clock);
+    let gate: BlockGate = Arc::new((Mutex::new(false), Condvar::new()));
+    let started: BlockGate = Arc::new((Mutex::new(false), Condvar::new()));
+    let fail = Arc::new(AtomicBool::new(false));
+    let (renderer, _calls) = spawn_blocking_ring_renderer(clock_trait, &gate, &started, &fail)?;
+    let initial = request(&project, 0, PreviewScale::Full);
+    renderer.request(initial);
+    if renderer.wait_rendered(2, Duration::from_secs(2)).is_none() {
+        return Err("current + lookahead ring frames did not publish".into());
     }
+    fail.store(true, Ordering::Release);
+    clock.set(100_000, true);
+    renderer.wake();
+    wait_ring_render_started(&started);
+    release_ring_gate(&gate);
     let deadline = crate::test_support::deadline(Duration::from_secs(2));
     loop {
         if renderer

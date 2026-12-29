@@ -399,6 +399,100 @@ impl MediaScheduler {
             .map(FrameSet::single)
     }
 
+    fn preempt_cached_worker(&self, request: &MediaRequest, id: u64) {
+        if !request.latest_wins {
+            return;
+        }
+        let key = request.stream_key();
+        let worker = self
+            .inner
+            .workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        if let Some(worker) = worker {
+            let mut queue = worker.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.preempt(id, request.priority, &self.inner.counters);
+            queue.last_foreground_pts_us = Some(request.target_pts_us);
+        }
+    }
+
+    fn supersede_duplicate_pending(&self, queue: &mut WorkerQueue, request: &MediaRequest) {
+        // Deduplicate identical cancellable pending frame requests: replace the old entry
+        // and cancel its waiter so callers observe the newest submission. Independent
+        // non-cancellable waiters keep their own queued entry.
+        if let Some(existing_index) = queue.pending.iter().position(|old| {
+            (old.request.latest_wins || old.request.priority == MediaPriority::PlaybackPrefetch)
+                && old.request.target_pts_us == request.target_pts_us
+                && old.request.mode == request.mode
+                && old.request.offsets == request.offsets
+                && old.request.priority == request.priority
+        }) && let Some(old) = queue.pending.remove(existing_index)
+        {
+            old.cancel.store(true, Ordering::Release);
+            Counters::inc(&self.inner.counters.superseded);
+            Counters::inc(&self.inner.counters.cancelled);
+            let _ = old.reply.try_send(Err(MediaError::Cancelled(
+                "superseded duplicate".to_owned(),
+            )));
+        }
+    }
+
+    fn evict_stale_prefetch(&self, queue: &mut WorkerQueue, request: &MediaRequest) {
+        // A foreground exact frame supersedes pending playback prefetch targets that are
+        // already behind it in the current playback direction (for example after decoding
+        // lag or during reverse playback). Targets at the current frame are kept and hit
+        // the frame cache after the foreground decode.
+        if request.priority < MediaPriority::PlaybackCurrent {
+            return;
+        }
+        let cutoff = request.target_pts_us;
+        let forward = queue
+            .last_foreground_pts_us
+            .is_none_or(|previous| cutoff >= previous);
+        queue.last_foreground_pts_us = Some(cutoff);
+        if request.mode != MediaDecodeMode::Exact {
+            return;
+        }
+        let mut retained = VecDeque::with_capacity(queue.pending.len());
+        while let Some(old) = queue.pending.pop_front() {
+            let stale = old.request.priority == MediaPriority::PlaybackPrefetch
+                && if forward {
+                    old.request.target_pts_us < cutoff
+                } else {
+                    old.request.target_pts_us > cutoff
+                };
+            if stale {
+                old.cancel.store(true, Ordering::Release);
+                Counters::inc(&self.inner.counters.superseded);
+                Counters::inc(&self.inner.counters.cancelled);
+                let _ = old.reply.try_send(Err(MediaError::Cancelled(
+                    "stale playback prefetch behind foreground frame".to_owned(),
+                )));
+            } else {
+                retained.push_back(old);
+            }
+        }
+        queue.pending = retained;
+    }
+
+    fn enforce_pending_limit(&self, queue: &mut WorkerQueue) {
+        while queue.pending.len() > MAX_PENDING_REQUESTS_PER_STREAM {
+            let Some(evict_index) = evict_pending_index(&queue.pending) else {
+                break;
+            };
+            if let Some(evicted) = queue.pending.remove(evict_index) {
+                evicted.cancel.store(true, Ordering::Release);
+                Counters::inc(&self.inner.counters.superseded);
+                Counters::inc(&self.inner.counters.cancelled);
+                let _ = evicted.reply.try_send(Err(MediaError::Cancelled(
+                    "evicted by bounded per-stream queue".to_owned(),
+                )));
+            }
+        }
+    }
+
     /// Submits an asynchronous request and returns a handle for latest-wins/cancellation.
     pub fn submit(&self, request: MediaRequest) -> MediaRequestHandle {
         let id = self.inner.next_request_id.fetch_add(1, Ordering::Relaxed);
@@ -417,20 +511,7 @@ impl MediaScheduler {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel_bounded(1);
         if let Some(frames) = self.cached(&request) {
-            if request.latest_wins {
-                let worker = self
-                    .inner
-                    .workers
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&key)
-                    .cloned();
-                if let Some(worker) = worker {
-                    let mut queue = worker.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                    queue.preempt(id, priority, &self.inner.counters);
-                    queue.last_foreground_pts_us = Some(request.target_pts_us);
-                }
-            }
+            self.preempt_cached_worker(&request, id);
             Counters::inc(&self.inner.counters.completed);
             let _ = tx.try_send(Ok(frames));
             return MediaRequestHandle {
@@ -470,74 +551,13 @@ impl MediaScheduler {
                 .take()
                 .unwrap_or_else(|| unreachable!("queued request is retained across retries"));
             queue.last_used = id;
-            // Deduplicate identical cancellable pending frame requests: replace the old entry
-            // and cancel its waiter so callers observe the newest submission. Independent
-            // non-cancellable waiters keep their own queued entry.
-            if let Some(existing_index) = queue.pending.iter().position(|old| {
-                (old.request.latest_wins || old.request.priority == MediaPriority::PlaybackPrefetch)
-                    && old.request.target_pts_us == queued.request.target_pts_us
-                    && old.request.mode == queued.request.mode
-                    && old.request.offsets == queued.request.offsets
-                    && old.request.priority == queued.request.priority
-            }) && let Some(old) = queue.pending.remove(existing_index)
-            {
-                old.cancel.store(true, Ordering::Release);
-                Counters::inc(&self.inner.counters.superseded);
-                Counters::inc(&self.inner.counters.cancelled);
-                let _ = old.reply.try_send(Err(MediaError::Cancelled(
-                    "superseded duplicate".to_owned(),
-                )));
-            }
+            self.supersede_duplicate_pending(&mut queue, &queued.request);
             if queued.request.latest_wins {
                 queue.preempt(id, priority, &self.inner.counters);
             }
-            // A foreground exact frame supersedes pending playback prefetch targets that are
-            // already behind it in the current playback direction (for example after decoding
-            // lag or during reverse playback). Targets at the current frame are kept and hit
-            // the frame cache after the foreground decode.
-            if queued.request.priority >= MediaPriority::PlaybackCurrent {
-                let cutoff = queued.request.target_pts_us;
-                let forward = queue
-                    .last_foreground_pts_us
-                    .is_none_or(|previous| cutoff >= previous);
-                queue.last_foreground_pts_us = Some(cutoff);
-                if queued.request.mode == MediaDecodeMode::Exact {
-                    let mut retained = VecDeque::with_capacity(queue.pending.len());
-                    while let Some(old) = queue.pending.pop_front() {
-                        let stale = old.request.priority == MediaPriority::PlaybackPrefetch
-                            && if forward {
-                                old.request.target_pts_us < cutoff
-                            } else {
-                                old.request.target_pts_us > cutoff
-                            };
-                        if stale {
-                            old.cancel.store(true, Ordering::Release);
-                            Counters::inc(&self.inner.counters.superseded);
-                            Counters::inc(&self.inner.counters.cancelled);
-                            let _ = old.reply.try_send(Err(MediaError::Cancelled(
-                                "stale playback prefetch behind foreground frame".to_owned(),
-                            )));
-                        } else {
-                            retained.push_back(old);
-                        }
-                    }
-                    queue.pending = retained;
-                }
-            }
+            self.evict_stale_prefetch(&mut queue, &queued.request);
             queue.pending.push_back(queued);
-            while queue.pending.len() > MAX_PENDING_REQUESTS_PER_STREAM {
-                let Some(evict_index) = evict_pending_index(&queue.pending) else {
-                    break;
-                };
-                if let Some(evicted) = queue.pending.remove(evict_index) {
-                    evicted.cancel.store(true, Ordering::Release);
-                    Counters::inc(&self.inner.counters.superseded);
-                    Counters::inc(&self.inner.counters.cancelled);
-                    let _ = evicted.reply.try_send(Err(MediaError::Cancelled(
-                        "evicted by bounded per-stream queue".to_owned(),
-                    )));
-                }
-            }
+            self.enforce_pending_limit(&mut queue);
             worker.ready.notify_all();
             return MediaRequestHandle {
                 id,

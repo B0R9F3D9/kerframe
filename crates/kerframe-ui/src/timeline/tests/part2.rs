@@ -1,5 +1,6 @@
 //! Test group.
 
+use super::move_drag::clip_compatible_with_track;
 use super::*;
 use crate::timeline::move_drag::ClipMoveCandidate;
 use crate::timeline::widget::clipped_bounds;
@@ -53,7 +54,7 @@ fn move_snap_prefers_free_side_of_neighbor_for_short_clips()
 }
 
 #[test]
-fn clip_move_snaps_both_edges_playhead_markers_keyframes_and_pixel_radius()
+fn clip_move_snaps_edges_playhead_markers_and_pixel_radius()
 -> Result<(), Box<dyn std::error::Error>> {
     let viewport = TimelineViewport::new(0, 10_000_000, 1000.0)?;
     let project = snap_project();
@@ -64,9 +65,7 @@ fn clip_move_snaps_both_edges_playhead_markers_keyframes_and_pixel_radius()
                 markers: &[Marker],
                 playhead: TimeUs,
                 proposed: TimeUs,
-                duration: TimeUs,
-                radius: f32,
-                scale: f32| {
+                duration: TimeUs| {
         move_drag::snap_clip_move_start(
             project,
             &target,
@@ -75,51 +74,58 @@ fn clip_move_snaps_both_edges_playhead_markers_keyframes_and_pixel_radius()
             &id,
             i128::from(proposed),
             duration,
-            radius,
+            threshold_radius,
             &viewport,
-            scale,
+            1.0,
         )
     };
 
-    let (start, snap_info) = snap(&project, &[], 0, 3_940_000, 500_000, threshold_radius, 1.0);
+    let (start, snap_info) = snap(&project, &[], 0, 3_940_000, 500_000);
     assert_eq!(start, 4_000_000);
     assert_eq!(snap_info.map(|snap| snap.time_us), Some(4_000_000));
 
-    let (start, snap_info) = snap(&project, &[], 0, 3_550_000, 500_000, threshold_radius, 1.0);
+    let (start, snap_info) = snap(&project, &[], 0, 3_550_000, 500_000);
     assert_eq!(start, 3_500_000, "end edge snaps to the other clip start");
     assert_eq!(snap_info.map(|snap| snap.time_us), Some(4_000_000));
 
-    let (start, snap_info) = snap(&project, &[], 0, 3_900_000, 500_000, threshold_radius, 1.0);
+    let (start, snap_info) = snap(&project, &[], 0, 3_900_000, 500_000);
     assert_eq!(start, 3_900_000, "outside pixel radius keeps raw position");
     assert!(snap_info.is_none());
 
-    let (start, snap_info) = snap(
-        &project,
-        &[],
-        1_000_000,
-        1_060_000,
-        200_000,
-        threshold_radius,
-        1.0,
-    );
+    let (start, snap_info) = snap(&project, &[], 1_000_000, 1_060_000, 200_000);
     assert_eq!(start, 1_000_000, "start edge snaps to playhead");
     assert_eq!(snap_info.map(|snap| snap.time_us), Some(1_000_000));
 
     let markers = vec![Marker::new(MarkerId::from("m1"), 2_500_000, "marker")];
-    let (start, snap_info) = snap(
-        &project,
-        &markers,
-        0,
-        2_460_000,
-        100_000,
-        threshold_radius,
-        1.0,
-    );
+    let (start, snap_info) = snap(&project, &markers, 0, 2_460_000, 100_000);
     assert_eq!(start, 2_500_000, "marker is a snap target");
     assert_eq!(snap_info.map(|snap| snap.time_us), Some(2_500_000));
+    Ok(())
+}
 
+#[test]
+fn clip_move_snaps_other_keyframes_and_ignores_own_keyframe_and_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let viewport = TimelineViewport::new(0, 10_000_000, 1000.0)?;
+    let id = ClipId::from("drag");
+    let threshold_radius = move_drag::SNAP_RADIUS_PX;
+    let target = text_track("empty", &[]);
+    let snap = |project: &Project, proposed: TimeUs, duration: TimeUs| {
+        move_drag::snap_clip_move_start(
+            project,
+            &target,
+            &[],
+            0,
+            &id,
+            i128::from(proposed),
+            duration,
+            threshold_radius,
+            &viewport,
+            1.0,
+        )
+    };
     let keyed = keyed_project()?;
-    let (start, snap_info) = snap(&keyed, &[], 0, 6_460_000, 100_000, threshold_radius, 1.0);
+    let (start, snap_info) = snap(&keyed, 6_460_000, 100_000);
     assert_eq!(start, 6_500_000, "other clip keyframe is a snap target");
     assert_eq!(snap_info.map(|snap| snap.time_us), Some(6_500_000));
 
@@ -138,34 +144,55 @@ fn clip_move_snaps_both_edges_playhead_markers_keyframes_and_pixel_radius()
     let mut own_track = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "t1");
     own_track.clips.push(Arc::new(own_clip));
     bare.push_track(own_track);
-    let (start, snap_info) = snap(&bare, &[], 0, 1_980_000, 100_000, threshold_radius, 1.0);
+    let (start, snap_info) = snap(&bare, 1_980_000, 100_000);
     assert_eq!(
         start, 1_980_000,
         "dragged clip must not self-snap to its old end"
     );
     assert!(snap_info.is_none());
-    let (start, snap_info) = snap(&bare, &[], 0, 1_470_000, 100_000, threshold_radius, 1.0);
+    let (start, snap_info) = snap(&bare, 1_470_000, 100_000);
     assert_eq!(
         start, 1_470_000,
         "dragged clip must not self-snap to its own keyframe"
     );
     assert!(snap_info.is_none());
+    Ok(())
+}
 
-    let (start, snap_info) = snap(
-        &bare,
-        &[],
-        8_000_000,
-        -500_000,
-        500_000,
-        threshold_radius,
-        1.0,
-    );
+#[test]
+fn clip_move_clamps_timeline_extremes_and_scales_pixel_radius()
+-> Result<(), Box<dyn std::error::Error>> {
+    let viewport = TimelineViewport::new(0, 10_000_000, 1000.0)?;
+    let project = snap_project();
+    let id = ClipId::from("drag");
+    let threshold_radius = move_drag::SNAP_RADIUS_PX;
+    let target = text_track("empty", &[]);
+    let snap = |project: &Project,
+                playhead: TimeUs,
+                proposed: TimeUs,
+                duration: TimeUs,
+                radius: f32,
+                scale: f32| {
+        move_drag::snap_clip_move_start(
+            project,
+            &target,
+            &[],
+            playhead,
+            &id,
+            i128::from(proposed),
+            duration,
+            radius,
+            &viewport,
+            scale,
+        )
+    };
+    let bare = Project::new(CanvasSettings::default());
+    let (start, snap_info) = snap(&bare, 8_000_000, -500_000, 500_000, threshold_radius, 1.0);
     assert_eq!(start, 0, "negative proposed start clamps to zero");
     assert!(snap_info.is_none());
     let max_start = TimeUs::MAX - 1_000_000;
     let (start, snap_info) = snap(
         &bare,
-        &[],
         8_000_000,
         TimeUs::MAX,
         1_000_000,
@@ -180,7 +207,6 @@ fn clip_move_snaps_both_edges_playhead_markers_keyframes_and_pixel_radius()
     assert_eq!(start.checked_add(1_000_000), Some(TimeUs::MAX));
     let (start, snap_info) = snap(
         &bare,
-        &[],
         TimeUs::MAX,
         max_start - 50_000,
         1_000_000,
@@ -193,12 +219,12 @@ fn clip_move_snaps_both_edges_playhead_markers_keyframes_and_pixel_radius()
     );
     assert_eq!(snap_info.map(|snap| snap.time_us), Some(TimeUs::MAX));
 
-    let (_, scaled_small) = snap(&project, &[], 0, 3_900_000, 500_000, threshold_radius, 0.5);
+    let (_, scaled_small) = snap(&project, 0, 3_900_000, 500_000, threshold_radius, 0.5);
     assert!(
         scaled_small.is_none(),
         "half ui_scale halves the pixel radius"
     );
-    let (start, scaled_large) = snap(&project, &[], 0, 3_900_000, 500_000, threshold_radius, 2.0);
+    let (start, scaled_large) = snap(&project, 0, 3_900_000, 500_000, threshold_radius, 2.0);
     assert_eq!(start, 4_000_000, "double ui_scale doubles the pixel radius");
     assert!(scaled_large.is_some());
     Ok(())
@@ -351,23 +377,45 @@ fn return_to_origin_and_drop_below_tracks_do_not_move_clip()
     Ok(())
 }
 
+struct MoveDragFixture {
+    tokens: ThemeTokens,
+    snapshot: Arc<ProjectSnapshot>,
+    viewport: TimelineViewport,
+    cache: canvas::Cache,
+}
+
+impl MoveDragFixture {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let tokens = tokens_for_timeline()?;
+        let snapshot = Arc::new(ProjectSnapshot::new(1, move_project()));
+        let viewport = TimelineViewport::new(0, 10_000_000, 1000.0)?;
+        let cache = canvas::Cache::new();
+        Ok(Self {
+            tokens,
+            snapshot,
+            viewport,
+            cache,
+        })
+    }
+
+    fn program(&self) -> TimelineProgram<'_> {
+        move_program(
+            Arc::clone(&self.snapshot),
+            &self.tokens,
+            &self.viewport,
+            &self.cache,
+            &BTreeSet::new(),
+            Vec::new(),
+            0,
+        )
+    }
+}
+
 #[test]
-fn move_tool_cancels_on_escape_unfocus_outside_and_stale_snapshot()
--> Result<(), Box<dyn std::error::Error>> {
-    let tokens = tokens_for_timeline()?;
-    let snapshot = Arc::new(ProjectSnapshot::new(1, move_project()));
-    let viewport = TimelineViewport::new(0, 10_000_000, 1000.0)?;
-    let cache = canvas::Cache::new();
-    let locked = BTreeSet::new();
-    let program = move_program(
-        Arc::clone(&snapshot),
-        &tokens,
-        &viewport,
-        &cache,
-        &locked,
-        Vec::new(),
-        0,
-    );
+fn move_tool_escape_and_unfocus_cancel_preview_and_drag() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = MoveDragFixture::new()?;
+    let program = fixture.program();
     let bounds = move_bounds();
     let mut state = TimelineState::default();
     let active_point = point_at(bounds, 310.0, 50.0);
@@ -378,17 +426,9 @@ fn move_tool_cancels_on_escape_unfocus_outside_and_stale_snapshot()
         assert_eq!(result, Some((None, iced::event::Status::Ignored)));
         assert!(program_preview(&program).is_some());
     };
+    let escape = escape_key_event();
 
     activate(&mut state);
-    let escape = canvas::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-        modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-        physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
-        location: iced::keyboard::Location::Standard,
-        modifiers: iced::keyboard::Modifiers::NONE,
-        text: None,
-        repeat: false,
-    });
     let (message, status) = test_update(
         &program,
         &mut state,
@@ -429,6 +469,25 @@ fn move_tool_cancels_on_escape_unfocus_outside_and_stale_snapshot()
     assert_eq!(status, iced::event::Status::Ignored);
     assert_no_move_preview(&program);
     assert!(state.clip_drag.is_none());
+    Ok(())
+}
+
+#[test]
+fn move_tool_cursor_left_and_outside_move_keep_drag_until_escape()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = MoveDragFixture::new()?;
+    let program = fixture.program();
+    let bounds = move_bounds();
+    let mut state = TimelineState::default();
+    let active_point = point_at(bounds, 310.0, 50.0);
+    let press_point = point_at(bounds, 120.0, 50.0);
+    let activate = |state: &mut TimelineState| {
+        let _ = move_press(&program, state, bounds, press_point);
+        let result = move_move(&program, state, bounds, active_point);
+        assert_eq!(result, Some((None, iced::event::Status::Ignored)));
+        assert!(program_preview(&program).is_some());
+    };
+    let escape = escape_key_event();
 
     activate(&mut state);
     state.pending_cursor = Some(active_point);
@@ -480,8 +539,21 @@ fn move_tool_cancels_on_escape_unfocus_outside_and_stale_snapshot()
     );
     assert_no_move_preview(&program);
     assert!(!state.has_clip_drag());
+    Ok(())
+}
 
-    activate(&mut state);
+#[test]
+fn move_tool_release_outside_emits_move_action() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = MoveDragFixture::new()?;
+    let program = fixture.program();
+    let bounds = move_bounds();
+    let mut state = TimelineState::default();
+    let active_point = point_at(bounds, 310.0, 50.0);
+    let press_point = point_at(bounds, 120.0, 50.0);
+    let _ = move_press(&program, &mut state, bounds, press_point);
+    let result = move_move(&program, &mut state, bounds, active_point);
+    assert_eq!(result, Some((None, iced::event::Status::Ignored)));
+    assert!(program_preview(&program).is_some());
     let (message, status) = move_release(
         &program,
         &mut state,
@@ -499,11 +571,24 @@ fn move_tool_cancels_on_escape_unfocus_outside_and_stale_snapshot()
     );
     assert_eq!(status, iced::event::Status::Captured);
     assert!(!state.has_clip_drag());
+    Ok(())
+}
 
-    activate(&mut state);
+#[test]
+fn move_tool_stale_snapshot_cancels_drag_and_release() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = MoveDragFixture::new()?;
+    let program = fixture.program();
+    let bounds = move_bounds();
+    let mut state = TimelineState::default();
+    let active_point = point_at(bounds, 310.0, 50.0);
+    let press_point = point_at(bounds, 120.0, 50.0);
+    let _ = move_press(&program, &mut state, bounds, press_point);
+    let _ = move_move(&program, &mut state, bounds, active_point);
+    assert!(program_preview(&program).is_some());
+
     let switched = Arc::new(ProjectSnapshot::new(
-        snapshot.revision(),
-        snapshot.project().clone(),
+        fixture.snapshot.revision(),
+        fixture.snapshot.project().clone(),
     ));
     let shared_controller = Arc::clone(
         program
@@ -512,11 +597,12 @@ fn move_tool_cancels_on_escape_unfocus_outside_and_stale_snapshot()
             .ok_or("program controller")?,
     );
     shared_controller.on_project_changed(Arc::clone(&switched));
+    let locked = BTreeSet::new();
     let stale_program = move_program_with_controller(
         switched,
-        &tokens,
-        &viewport,
-        &cache,
+        &fixture.tokens,
+        &fixture.viewport,
+        &fixture.cache,
         &locked,
         0,
         Arc::clone(&shared_controller),
@@ -536,15 +622,15 @@ fn move_tool_cancels_on_escape_unfocus_outside_and_stale_snapshot()
     assert_eq!(status, iced::event::Status::Ignored);
     assert!(program_preview(&stale_program).is_some());
     let final_snapshot = Arc::new(ProjectSnapshot::new(
-        snapshot.revision(),
-        snapshot.project().clone(),
+        fixture.snapshot.revision(),
+        fixture.snapshot.project().clone(),
     ));
     shared_controller.on_project_changed(Arc::clone(&final_snapshot));
     let final_program = move_program_with_controller(
         final_snapshot,
-        &tokens,
-        &viewport,
-        &cache,
+        &fixture.tokens,
+        &fixture.viewport,
+        &fixture.cache,
         &locked,
         0,
         shared_controller,
@@ -650,36 +736,125 @@ fn move_tool_rejects_locked_tracks_without_emitting_move() -> Result<(), Box<dyn
     Ok(())
 }
 
-#[test]
-fn move_tool_rejects_incompatible_and_overlapping_tracks_and_checks_media_compatibility()
--> Result<(), Box<dyn std::error::Error>> {
-    let tokens = tokens_for_timeline()?;
-    let mut project = Project::new(CanvasSettings {
-        fps: Rational::new(30, 1),
-        ..CanvasSettings::default()
-    });
-    project.push_track(text_track(
-        "t1",
-        &[("a", 1_000_000, 2_000_000), ("b", 5_000_000, 1_000_000)],
-    ));
-    project.push_track(text_track("t2", &[("c", 4_000_000, 1_000_000)]));
-    project.push_track(Track::new(TrackId::from("t3"), TrackKind::Video, "Video"));
-    let snapshot = Arc::new(ProjectSnapshot::new(1, project));
-    let viewport = TimelineViewport::new(0, 10_000_000, 1000.0)?;
-    let cache = canvas::Cache::new();
-    let locked = BTreeSet::new();
-    let bounds = move_bounds();
-    let program = move_program(
-        Arc::clone(&snapshot),
-        &tokens,
-        &viewport,
-        &cache,
-        &locked,
-        Vec::new(),
-        2_930_000,
-    );
-    let mut state = TimelineState::default();
+struct MoveRejectFixture {
+    tokens: ThemeTokens,
+    snapshot: Arc<ProjectSnapshot>,
+    viewport: TimelineViewport,
+    cache: canvas::Cache,
+}
 
+impl MoveRejectFixture {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let tokens = tokens_for_timeline()?;
+        let mut project = Project::new(CanvasSettings {
+            fps: Rational::new(30, 1),
+            ..CanvasSettings::default()
+        });
+        project.push_track(text_track(
+            "t1",
+            &[("a", 1_000_000, 2_000_000), ("b", 5_000_000, 1_000_000)],
+        ));
+        project.push_track(text_track("t2", &[("c", 4_000_000, 1_000_000)]));
+        project.push_track(Track::new(TrackId::from("t3"), TrackKind::Video, "Video"));
+        let snapshot = Arc::new(ProjectSnapshot::new(1, project));
+        let viewport = TimelineViewport::new(0, 10_000_000, 1000.0)?;
+        let cache = canvas::Cache::new();
+        Ok(Self {
+            tokens,
+            snapshot,
+            viewport,
+            cache,
+        })
+    }
+
+    fn program(&self) -> TimelineProgram<'_> {
+        move_program(
+            Arc::clone(&self.snapshot),
+            &self.tokens,
+            &self.viewport,
+            &self.cache,
+            &BTreeSet::new(),
+            Vec::new(),
+            2_930_000,
+        )
+    }
+}
+
+fn preview_override(target_track_id: TrackId, timeline_start: TimeUs) -> PreviewOverride {
+    PreviewOverride {
+        video_fade: None,
+        group: Vec::new(),
+        trim: None,
+        clip_id: ClipId::from("a"),
+        source_start: 1_000_000,
+        target_track_id,
+        timeline_start,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
+    }
+}
+
+fn compatibility_project() -> Project {
+    let video_meta = AssetMetadata {
+        duration_us: 10_000_000,
+        width: 320,
+        height: 180,
+        audio_streams: vec![kerframe_core::AudioStreamInfo {
+            stream_index: 0,
+            codec: "aac".to_owned(),
+            sample_rate: 48_000,
+            channels: 2,
+            language: None,
+        }],
+        ..AssetMetadata::default()
+    };
+    let mut project = Project::new(CanvasSettings::default());
+    project.assets.insert(
+        AssetId::from("video"),
+        Arc::new(Asset::new(
+            AssetId::from("video"),
+            AssetKind::Video,
+            "v.mp4",
+            "",
+            video_meta.clone(),
+        )),
+    );
+    project.assets.insert(
+        AssetId::from("audio"),
+        Arc::new(Asset::new(
+            AssetId::from("audio"),
+            AssetKind::Audio,
+            "a.wav",
+            "",
+            video_meta,
+        )),
+    );
+    project.assets.insert(
+        AssetId::from("image"),
+        Arc::new(Asset::new(
+            AssetId::from("image"),
+            AssetKind::Image,
+            "i.png",
+            "",
+            AssetMetadata {
+                width: 320,
+                height: 180,
+                ..AssetMetadata::default()
+            },
+        )),
+    );
+    project
+}
+
+#[test]
+fn move_tool_rejects_incompatible_track_target() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = MoveRejectFixture::new()?;
+    let program = fixture.program();
+    let bounds = move_bounds();
+    let mut state = TimelineState::default();
     let _ = move_press(&program, &mut state, bounds, point_at(bounds, 120.0, 50.0))
         .ok_or("incompatible press")?;
     let (message, _) = move_move(&program, &mut state, bounds, point_at(bounds, 310.0, 160.0))
@@ -706,29 +881,21 @@ fn move_tool_rejects_incompatible_and_overlapping_tracks_and_checks_media_compat
     assert_eq!(message, None);
     assert_no_move_preview(&program);
     assert!(!matches!(message, Some(TestAction::Move { .. })));
+    Ok(())
+}
 
+#[test]
+fn move_tool_overwrites_cross_track_target_clip() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = MoveRejectFixture::new()?;
+    let program = fixture.program();
+    let bounds = move_bounds();
+    let mut state = TimelineState::default();
     let _ = move_press(&program, &mut state, bounds, point_at(bounds, 120.0, 50.0))
         .ok_or("overlap press")?;
     let (message, _) = move_move(&program, &mut state, bounds, point_at(bounds, 310.0, 106.0))
         .ok_or("overlap move")?;
     assert_eq!(message, None);
-    assert_move_preview(
-        &program,
-        &PreviewOverride {
-            video_fade: None,
-            group: Vec::new(),
-            trim: None,
-            clip_id: ClipId::from("a"),
-            source_start: 1_000_000,
-            target_track_id: TrackId::from("t2"),
-            timeline_start: 2_900_000,
-            position: None,
-            scale: None,
-            rotation: None,
-            crop: None,
-            fit: None,
-        },
-    );
+    assert_move_preview(&program, &preview_override(TrackId::from("t2"), 2_900_000));
     assert_eq!(
         state
             .clip_drag
@@ -748,29 +915,21 @@ fn move_tool_rejects_incompatible_and_overlapping_tracks_and_checks_media_compat
             ])
     ));
     assert_no_move_preview(&program);
+    Ok(())
+}
 
+#[test]
+fn move_tool_overwrites_same_track_overlap() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = MoveRejectFixture::new()?;
+    let program = fixture.program();
+    let bounds = move_bounds();
+    let mut state = TimelineState::default();
     let _ = move_press(&program, &mut state, bounds, point_at(bounds, 120.0, 50.0))
         .ok_or("same-track overlap press")?;
     let (message, _) = move_move(&program, &mut state, bounds, point_at(bounds, 470.0, 50.0))
         .ok_or("same-track overlap move")?;
     assert_eq!(message, None);
-    assert_move_preview(
-        &program,
-        &PreviewOverride {
-            video_fade: None,
-            group: Vec::new(),
-            trim: None,
-            clip_id: ClipId::from("a"),
-            source_start: 1_000_000,
-            target_track_id: TrackId::from("t1"),
-            timeline_start: 4_500_000,
-            position: None,
-            scale: None,
-            rotation: None,
-            crop: None,
-            fit: None,
-        },
-    );
+    assert_move_preview(&program, &preview_override(TrackId::from("t1"), 4_500_000));
     assert_eq!(
         state
             .clip_drag
@@ -789,55 +948,12 @@ fn move_tool_rejects_incompatible_and_overlapping_tracks_and_checks_media_compat
                 kerframe_core::EditCommand::OverwriteClip { .. }
             ])
     ));
+    Ok(())
+}
 
-    let video_meta = AssetMetadata {
-        duration_us: 10_000_000,
-        width: 320,
-        height: 180,
-        audio_streams: vec![kerframe_core::AudioStreamInfo {
-            stream_index: 0,
-            codec: "aac".to_owned(),
-            sample_rate: 48_000,
-            channels: 2,
-            language: None,
-        }],
-        ..AssetMetadata::default()
-    };
-    let mut compat_project = Project::new(CanvasSettings::default());
-    compat_project.assets.insert(
-        AssetId::from("video"),
-        Arc::new(Asset::new(
-            AssetId::from("video"),
-            AssetKind::Video,
-            "v.mp4",
-            "",
-            video_meta.clone(),
-        )),
-    );
-    compat_project.assets.insert(
-        AssetId::from("audio"),
-        Arc::new(Asset::new(
-            AssetId::from("audio"),
-            AssetKind::Audio,
-            "a.wav",
-            "",
-            video_meta,
-        )),
-    );
-    compat_project.assets.insert(
-        AssetId::from("image"),
-        Arc::new(Asset::new(
-            AssetId::from("image"),
-            AssetKind::Image,
-            "i.png",
-            "",
-            AssetMetadata {
-                width: 320,
-                height: 180,
-                ..AssetMetadata::default()
-            },
-        )),
-    );
+#[test]
+fn clip_compatibility_checks_media_kinds_and_text() -> Result<(), Box<dyn std::error::Error>> {
+    let compat_project = compatibility_project();
     let video_clip = Clip::new_media(
         ClipId::from("video-clip"),
         AssetId::from("video"),
@@ -865,7 +981,6 @@ fn move_tool_rejects_incompatible_and_overlapping_tracks_and_checks_media_compat
         0,
         1_000_000,
     );
-    use super::move_drag::clip_compatible_with_track;
     assert!(clip_compatible_with_track(
         &compat_project,
         &video_clip,

@@ -174,8 +174,7 @@ fn fit_control_commits_one_transaction_and_respects_locked_and_source_guards()
 }
 
 #[test]
-fn gizmo_drag_coalesces_cursor_moves_commits_once_and_cancels_on_escape()
--> Result<(), Box<dyn std::error::Error>> {
+fn gizmo_drag_coalesces_cursor_moves_and_commits_once() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = test_app_with_project(gizmo_project())?;
     app.show_welcome = false;
     let clip_id = ClipId::from("clip");
@@ -191,7 +190,6 @@ fn gizmo_drag_coalesces_cursor_moves_commits_once_and_cancels_on_escape()
         iced::Event::Window(iced::window::Event::RedrawRequested(test_redraw_instant()));
     let program = build_overlay_program(&app);
     let mut state = OverlayState::default();
-
     let press = update_overlay(
         &program,
         &mut state,
@@ -226,7 +224,7 @@ fn gizmo_drag_coalesces_cursor_moves_commits_once_and_cancels_on_escape()
     let _ = update_overlay(
         &program,
         &mut state,
-        draw_redraw.clone(),
+        draw_redraw,
         bounds,
         mouse::Cursor::Unavailable,
     );
@@ -265,8 +263,25 @@ fn gizmo_drag_coalesces_cursor_moves_commits_once_and_cancels_on_escape()
     let snapshot = app.snapshot();
     let restored = snapshot.project().find_clip(&clip_id).unwrap().2;
     assert!(matches!(restored.transform.position, Animated::Static(value) if value == Vec2::ZERO));
+    Ok(())
+}
 
-    // Second drag cancelled by Escape: no transaction and override cleared with generation guard.
+#[test]
+fn gizmo_drag_escape_cancels_and_release_after_escape_is_ignored()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(gizmo_project())?;
+    app.show_welcome = false;
+    let clip_id = ClipId::from("clip");
+    let _ = app.update(Message::Select(Some(clip_id)));
+    let bounds = Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 640.0,
+        height: 360.0,
+    };
+    let center = Point::new(320.0, 180.0);
+    let draw_redraw =
+        iced::Event::Window(iced::window::Event::RedrawRequested(test_redraw_instant()));
     let program = build_overlay_program(&app);
     let mut state = OverlayState::default();
     let revision = app.snapshot().revision();

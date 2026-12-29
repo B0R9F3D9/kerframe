@@ -1,13 +1,16 @@
 use super::super::LimitField as Limit;
+use super::super::SettingsModalState;
 use super::super::widgets::{busy, numeric_stepper};
 use super::{
-    Alignment, F, Fill, M, Page, action, choices, container, path, reset, row, segments, style,
-    text,
+    Alignment, F, Fill, M, Page, Theme, action, choices, container, path, reset, row, segments,
+    style, text,
 };
+use crate::theme::HexColor;
 use kerframe_core::{
     AutoProxyPolicy as Auto, CacheScope as Scope, L3Category as Category, MemoryLimit,
     ProxyCodec as Codec, ProxyScale as Scale,
 };
+use kerframe_media::CacheUsageSnapshot;
 fn bytes(n: u64) -> String {
     for (power, label) in [(30, "GiB"), (20, "MiB"), (10, "KiB")] {
         if n >= 1 << power {
@@ -16,11 +19,7 @@ fn bytes(n: u64) -> String {
     }
     format!("{n} B")
 }
-fn segment_tip<'a>(
-    t: &'a super::Theme,
-    segment: super::View<'a>,
-    label: String,
-) -> super::View<'a> {
+fn segment_tip<'a>(t: &'a Theme, segment: super::View<'a>, label: String) -> super::View<'a> {
     iced::widget::tooltip(
         segment,
         text(label).size(12. * t.ui_scale),
@@ -50,133 +49,165 @@ pub(super) fn cache(p: &mut Page<'_>) {
         .style(move |_| style::tooltip_box(t))
         .into(),
     );
-    if p.matches(
+    cache_disk_usage(p);
+    cache_budgets(p);
+    cache_location(p);
+}
+
+fn cache_disk_usage(p: &mut Page<'_>) {
+    if !p.matches(
         "Disk usage",
         "Free space",
         "refresh clear purge thumbnails conform proxies render cache",
     ) {
-        if let Some(u) = a.cache_usage {
-            let q = &a.draft.hardware.l3_quotas;
-            let categories = [
-                (
-                    "Audio Conform",
-                    u.audio_conform_bytes,
-                    t.ui.accent,
-                    q.audio_conform,
-                ),
-                ("Proxies", u.proxies_bytes, t.ui.success, q.proxies),
-                ("Thumbnails", u.thumbnails_bytes, t.ui.warning, q.thumbnails),
-                (
-                    "Render Cache",
-                    u.render_cache_bytes,
-                    t.ui.text_secondary,
-                    a.draft.hardware.l3_total_limit,
-                ),
-            ];
-            let bar = iced::widget::Responsive::new(move |size| {
-                let mut bar = row![].height(Fill).width(Fill);
-                let total = u.total_bytes();
-                let mut remaining = size.width;
-                let mut left = categories.iter().filter(|v| v.1 > 0).count();
-                for (label, n, color, quota) in categories {
-                    if n == 0 {
-                        continue;
-                    }
-                    left -= 1;
-                    let share = n as f64 / total as f64;
-                    let width = if left == 0 {
-                        remaining
-                    } else {
-                        (size.width * share as f32)
-                            .max(4.)
-                            .min(remaining - 4. * left as f32)
-                    };
-                    remaining -= width;
-                    let segment = container(iced::widget::space())
+        return;
+    }
+    cache_usage_panel(p);
+    cache_actions(p);
+}
+
+fn cache_categories(
+    a: &SettingsModalState,
+    u: &CacheUsageSnapshot,
+    t: &Theme,
+) -> [(&'static str, u64, HexColor, MemoryLimit); 4] {
+    let q = &a.draft.hardware.l3_quotas;
+    [
+        (
+            "Audio Conform",
+            u.audio_conform_bytes,
+            t.ui.accent,
+            q.audio_conform,
+        ),
+        ("Proxies", u.proxies_bytes, t.ui.success, q.proxies),
+        ("Thumbnails", u.thumbnails_bytes, t.ui.warning, q.thumbnails),
+        (
+            "Render Cache",
+            u.render_cache_bytes,
+            t.ui.text_secondary,
+            a.draft.hardware.l3_total_limit,
+        ),
+    ]
+}
+
+fn cache_usage_panel(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
+    let s = t.ui_scale;
+    if let Some(u) = a.cache_usage {
+        let categories = cache_categories(a, &u, t);
+        let bar = iced::widget::Responsive::new(move |size| {
+            let mut bar = row![].height(Fill).width(Fill);
+            let total = u.total_bytes();
+            let mut remaining = size.width;
+            let mut left = categories.iter().filter(|v| v.1 > 0).count();
+            for (label, n, color, quota) in categories {
+                if n == 0 {
+                    continue;
+                }
+                left -= 1;
+                let share = n as f64 / total as f64;
+                let width = if left == 0 {
+                    remaining
+                } else {
+                    (size.width * share as f32)
+                        .max(4.)
+                        .min(remaining - 4. * left as f32)
+                };
+                remaining -= width;
+                let segment = container(iced::widget::space())
+                    .height(Fill)
+                    .width(width.max(0.))
+                    .style(move |_| container::Style {
+                        background: Some(color.to_iced().into()),
+                        ..Default::default()
+                    });
+                let limit = quota
+                    .mib()
+                    .map_or_else(|| "Auto".into(), |n| format!("{n} MiB"));
+                let kind = if label == "Render Cache" {
+                    "L3 total"
+                } else {
+                    "Quota"
+                };
+                bar = bar.push(segment_tip(
+                    t,
+                    segment.into(),
+                    format!(
+                        "{label} · {} ({:.1}%)\n{kind}: {limit}",
+                        bytes(n),
+                        share * 100.
+                    ),
+                ));
+            }
+            if total == 0 {
+                return segment_tip(
+                    t,
+                    container(iced::widget::space())
+                        .width(Fill)
                         .height(Fill)
-                        .width(width.max(0.))
-                        .style(move |_| container::Style {
-                            background: Some(color.to_iced().into()),
-                            ..Default::default()
-                        });
-                    let limit = quota
-                        .mib()
-                        .map_or_else(|| "Auto".into(), |n| format!("{n} MiB"));
-                    let kind = if label == "Render Cache" {
-                        "L3 total"
-                    } else {
-                        "Quota"
-                    };
-                    bar = bar.push(segment_tip(
-                        t,
-                        segment.into(),
-                        format!(
-                            "{label} · {} ({:.1}%)\n{kind}: {limit}",
-                            bytes(n),
-                            share * 100.
-                        ),
-                    ));
-                }
-                if total == 0 {
-                    return segment_tip(
-                        t,
-                        container(iced::widget::space())
-                            .width(Fill)
-                            .height(Fill)
-                            .style(|_| style::card_surface(t))
-                            .into(),
-                        "Cache is empty · 0 B".into(),
-                    );
-                }
-                bar.into()
-            })
-            .height(10. * s);
-            let mut legend = row![].spacing(14. * s);
-            for (label, n, color, _) in categories {
-                legend = legend.push(
-                    text(format!("● {label}  {}", bytes(n)))
-                        .shaping(text::Shaping::Advanced)
-                        .size(11.5 * s)
-                        .color(color.to_iced()),
+                        .style(|_| style::card_surface(t))
+                        .into(),
+                    "Cache is empty · 0 B".into(),
                 );
             }
-            if let Some(n) = u.free_bytes {
-                legend = legend.push(text(format!("Free  {}", bytes(n))).size(11.5 * s));
-            }
-            p.push(
-                container(
-                    iced::widget::column![
-                        container(bar).style(|_| style::card_surface(t)),
-                        legend.wrap()
-                    ]
-                    .spacing(10. * s),
-                )
-                .padding(12. * s)
-                .width(Fill)
-                .style(|_| style::card_surface(t))
-                .into(),
+            bar.into()
+        })
+        .height(10. * s);
+        let mut legend = row![].spacing(14. * s);
+        for (label, n, color, _) in categories {
+            legend = legend.push(
+                text(format!("● {label}  {}", bytes(n)))
+                    .shaping(text::Shaping::Advanced)
+                    .size(11.5 * s)
+                    .color(color.to_iced()),
             );
         }
-        let mut actions = row![].spacing(5. * s);
-        for (label, scope) in [
-            ("Purge L1", Scope::L1),
-            ("Purge L2", Scope::L2),
-            ("Clear Thumbnails", Scope::L3(Category::Thumbnails)),
-            ("Clear Conform", Scope::L3(Category::AudioConform)),
-            ("Clear All L3", Scope::AllL3),
-        ] {
-            actions = actions.push(action(t, label, Some(M::PurgeCache(scope)), false));
+        if let Some(n) = u.free_bytes {
+            legend = legend.push(text(format!("Free  {}", bytes(n))).size(11.5 * s));
         }
         p.push(
-            container(actions.wrap())
-                .align_right(Fill)
-                .padding([8. * s, 0.])
-                .into(),
+            container(
+                iced::widget::column![
+                    container(bar).style(|_| style::card_surface(t)),
+                    legend.wrap()
+                ]
+                .spacing(10. * s),
+            )
+            .padding(12. * s)
+            .width(Fill)
+            .style(|_| style::card_surface(t))
+            .into(),
         );
-        if let Some(msg) = a.cache_error.as_ref().or(a.cache_status.as_ref()) {
-            p.note(msg);
-        }
     }
+}
+
+fn cache_actions(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
+    let s = t.ui_scale;
+    let mut actions = row![].spacing(5. * s);
+    for (label, scope) in [
+        ("Purge L1", Scope::L1),
+        ("Purge L2", Scope::L2),
+        ("Clear Thumbnails", Scope::L3(Category::Thumbnails)),
+        ("Clear Conform", Scope::L3(Category::AudioConform)),
+        ("Clear All L3", Scope::AllL3),
+    ] {
+        actions = actions.push(action(t, label, Some(M::PurgeCache(scope)), false));
+    }
+    p.push(
+        container(actions.wrap())
+            .align_right(Fill)
+            .padding([8. * s, 0.])
+            .into(),
+    );
+    if let Some(msg) = a.cache_error.as_ref().or(a.cache_status.as_ref()) {
+        p.note(msg);
+    }
+}
+
+fn cache_budgets(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
+    let s = t.ui_scale;
     p.group("Memory & Disk Budgets");
     for field in [
         Limit::L1Vram,
@@ -202,6 +233,10 @@ pub(super) fn cache(p: &mut Page<'_>) {
             control.into(),
         );
     }
+}
+
+fn cache_location(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
     p.group("Cache Location");
     p.field(
         "Cache directory",
@@ -219,6 +254,7 @@ pub(super) fn cache(p: &mut Page<'_>) {
         ),
     );
 }
+
 pub(super) fn proxies(p: &mut Page<'_>) {
     let (a, t) = (p.a, p.t);
     let h = &a.draft.hardware;

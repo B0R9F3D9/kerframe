@@ -5,6 +5,7 @@
 //! word-boundary cuts and overshoot clamping on constrained properties.
 
 use super::support::*;
+
 fn kf_command(
     clip_id: &str,
     property: AnimatedProperty,
@@ -19,15 +20,51 @@ fn kf_command(
     }
 }
 
-#[test]
-fn trim_clip_respects_non_unit_speeds() {
-    // speed = 2.0: clip [2s, 4s) reads source [2s, 6s) of a 10s asset.
-    let mut clip = media_clip("c1", "v1", 2_000_000, 2_000_000, 2_000_000);
+fn move_cmd(clip: &str, target: &str, start: i64) -> EditCommand {
+    EditCommand::MoveClip {
+        clip_id: ClipId::from(clip),
+        target_track_id: TrackId::from(target),
+        timeline_start: start,
+    }
+}
+
+fn first_track_clip_names(engine: &ProjectEngine) -> Vec<String> {
+    engine.project().timeline.tracks[0]
+        .clips
+        .iter()
+        .map(|clip| clip.id.to_string())
+        .collect()
+}
+
+fn text_payload(words: Vec<WordTiming>, style: TextStyle) -> TextClipData {
+    TextClipData {
+        text: "payload".to_owned(),
+        style,
+        words,
+    }
+}
+
+fn word_timing(text: &str, start_us: i64, end_us: i64) -> WordTiming {
+    WordTiming {
+        text: text.to_owned(),
+        start_us,
+        end_us,
+    }
+}
+
+fn video_speed_engine(
+    speed: f64,
+    timeline_start: i64,
+    source_in: i64,
+    duration: i64,
+) -> ProjectEngine {
+    let mut clip = media_clip("c1", "v1", timeline_start, source_in, duration);
     clip.time_remap = TimeRemap::Constant {
-        speed: 2.0,
+        speed,
         reverse: false,
     };
-    let mut engine = engine_with(vec![
+
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -35,8 +72,14 @@ fn trim_clip_respects_non_unit_speeds() {
             track: track("t1", TrackKind::Video),
         },
         add_clip("t1", clip),
-    ]);
+    ])
+}
+
+#[test]
+fn trim_speed_two_source_range_and_asset_limit() {
+    let mut engine = video_speed_engine(2.0, 2_000_000, 2_000_000, 2_000_000);
     let original = engine.project().clone();
+
     apply(
         &mut engine,
         "speed 2 trim start",
@@ -75,23 +118,13 @@ fn trim_clip_respects_non_unit_speeds() {
     let error = apply_err(&mut engine, vec![trim("c1", TrimEdge::End, 6_000_001)]);
     assert!(matches!(error, CoreError::Validation(_)));
     assert_eq!(engine.project(), &original);
+}
 
-    // speed = 0.5: clip [0s, 4s) reads source [2s, 4s); max end is 16s.
-    let mut clip = media_clip("c1", "v1", 0, 2_000_000, 4_000_000);
-    clip.time_remap = TimeRemap::Constant {
-        speed: 0.5,
-        reverse: false,
-    };
-    let mut engine = engine_with(vec![
-        EditCommand::AddAsset {
-            asset: video_asset("v1", 10_000_000),
-        },
-        EditCommand::AddTrack {
-            track: track("t1", TrackKind::Video),
-        },
-        add_clip("t1", clip),
-    ]);
+#[test]
+fn trim_speed_half_source_range_and_asset_limit() {
+    let mut engine = video_speed_engine(0.5, 0, 2_000_000, 4_000_000);
     let original = engine.project().clone();
+
     apply(
         &mut engine,
         "speed 0.5 trim start",
@@ -114,23 +147,13 @@ fn trim_clip_respects_non_unit_speeds() {
     let error = apply_err(&mut engine, vec![trim("c1", TrimEdge::End, 16_000_001)]);
     assert!(matches!(error, CoreError::Validation(_)));
     assert_eq!(engine.project(), &original);
+}
 
-    // speed = 1.5: rounding follows scale_time_us; exact max end is 1s + 5_333_333us.
-    let mut clip = media_clip("c1", "v1", 1_000_000, 2_000_000, 2_000_000);
-    clip.time_remap = TimeRemap::Constant {
-        speed: 1.5,
-        reverse: false,
-    };
-    let mut engine = engine_with(vec![
-        EditCommand::AddAsset {
-            asset: video_asset("v1", 10_000_000),
-        },
-        EditCommand::AddTrack {
-            track: track("t1", TrackKind::Video),
-        },
-        add_clip("t1", clip),
-    ]);
+#[test]
+fn trim_speed_one_and_half_rounding_bounds() {
+    let mut engine = video_speed_engine(1.5, 1_000_000, 2_000_000, 2_000_000);
     let original = engine.project().clone();
+
     apply(
         &mut engine,
         "speed 1.5 trim start",
@@ -151,22 +174,12 @@ fn trim_clip_respects_non_unit_speeds() {
     let error = apply_err(&mut engine, vec![trim("c1", TrimEdge::End, 6_333_334)]);
     assert!(matches!(error, CoreError::Validation(_)));
     assert_eq!(engine.project(), &original);
+}
 
-    // speed = 0.333 fractional rounding on Trim Start.
-    let mut clip = media_clip("c1", "v1", 0, 2_000_000, 4_000_000);
-    clip.time_remap = TimeRemap::Constant {
-        speed: 0.333,
-        reverse: false,
-    };
-    let mut engine = engine_with(vec![
-        EditCommand::AddAsset {
-            asset: video_asset("v1", 10_000_000),
-        },
-        EditCommand::AddTrack {
-            track: track("t1", TrackKind::Video),
-        },
-        add_clip("t1", clip),
-    ]);
+#[test]
+fn trim_fractional_speed_source_in_rounding() {
+    let mut engine = video_speed_engine(0.333, 0, 2_000_000, 4_000_000);
+
     apply(
         &mut engine,
         "speed 0.333 trim start",
@@ -175,8 +188,10 @@ fn trim_clip_respects_non_unit_speeds() {
     let clip = clip_ref(&engine, "c1").clone();
     assert_eq!(clip.source_in, 2_333_000);
     assert_eq!(clip.duration, 3_000_000);
+}
 
-    // Audio clips follow the same speed-aware source_in calculation.
+#[test]
+fn trim_audio_clip_respects_speed_source_in() {
     let mut audio = media_clip("ac", "a1", 2_000_000, 0, 4_000_000);
     audio.time_remap = TimeRemap::Constant {
         speed: 2.0,
@@ -192,6 +207,7 @@ fn trim_clip_respects_non_unit_speeds() {
         },
         add_clip("a1", audio),
     ]);
+
     apply(
         &mut engine,
         "audio speed trim start",
@@ -203,9 +219,8 @@ fn trim_clip_respects_non_unit_speeds() {
     assert_eq!(clip.audio.stream_index, 1);
 }
 
-#[test]
-fn trim_and_split_boundary_keys_use_non_linear_interpolation() {
-    let mut engine = engine_with(vec![
+fn non_linear_key_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -253,10 +268,14 @@ fn trim_and_split_boundary_keys_use_non_linear_interpolation() {
             AnimatedValue::Float(40.0),
             Interpolation::Linear,
         ),
-    ]);
+    ])
+}
+
+#[test]
+fn trim_boundary_keys_use_non_linear_interpolation() {
+    let mut engine = non_linear_key_engine();
     let original = engine.project().clone();
 
-    // Trim End at 1s inside the EaseIn segment [0, 2s]: 0 -> 10 at progress 0.5 = 2.5.
     apply(
         &mut engine,
         "trim end in ease-in segment",
@@ -274,7 +293,6 @@ fn trim_and_split_boundary_keys_use_non_linear_interpolation() {
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
 
-    // Trim Start at 3s inside the EaseOut segment [2s, 4s]: progress 0.5 -> 10 + 10*0.75 = 17.5.
     apply(
         &mut engine,
         "trim start in ease-out segment",
@@ -295,8 +313,13 @@ fn trim_and_split_boundary_keys_use_non_linear_interpolation() {
     assert_eq!((keys[3].time_us, keys[3].value), (5_000_000, 40.0));
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+}
 
-    // Split at 5s inside the EaseInOut segment [4s, 6s]: progress 0.5 -> 25.
+#[test]
+fn split_ease_in_out_boundary_key_interpolation() {
+    let mut engine = non_linear_key_engine();
+    let original = engine.project().clone();
+
     apply(
         &mut engine,
         "split in ease-in-out segment",
@@ -340,8 +363,12 @@ fn trim_and_split_boundary_keys_use_non_linear_interpolation() {
     }
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+}
 
-    // Split at 7s inside the CubicBezier segment [6s, 8s]: 30 + 10 * bezier(0.5).
+#[test]
+fn split_cubic_bezier_boundary_key_interpolation() {
+    let mut engine = non_linear_key_engine();
+
     apply(
         &mut engine,
         "split in cubic segment",
@@ -380,13 +407,13 @@ fn trim_and_split_boundary_keys_use_non_linear_interpolation() {
     }
 }
 
-#[test]
-fn split_clip_splits_keyframes_for_all_animated_properties() {
+fn all_animated_properties_engine() -> ProjectEngine {
     let effect_prop = AnimatedProperty::EffectParam {
         effect_id: EffectId::from("grade"),
         param: EffectParam::Exposure,
     };
-    let mut engine = engine_with(vec![
+
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -453,7 +480,12 @@ fn split_clip_splits_keyframes_for_all_animated_properties() {
         ),
         float_kf("c1", effect_prop.clone(), 0, -1.0),
         float_kf("c1", effect_prop, 4_000_000, 3.0),
-    ]);
+    ])
+}
+
+#[test]
+fn split_clip_splits_keyframes_for_all_animated_properties() {
+    let mut engine = all_animated_properties_engine();
     let original = engine.project().clone();
     apply(
         &mut engine,
@@ -593,9 +625,8 @@ fn audio_fades_are_preserved_when_trimmed_or_split_shorter_than_fades() {
     assert_eq!(engine.project(), &original);
 }
 
-#[test]
-fn move_clip_within_same_track_handles_self_overlap_sorting_and_bounds() {
-    let mut engine = engine_with(vec![
+fn same_track_move_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -608,28 +639,20 @@ fn move_clip_within_same_track_handles_self_overlap_sorting_and_bounds() {
         add_clip("t1", media_clip("a", "v1", 1_000_000, 0, 1_000_000)),
         add_clip("t1", media_clip("b", "v1", 3_000_000, 0, 1_000_000)),
         add_clip("t1", media_clip("c", "v1", 5_000_000, 0, 1_000_000)),
-    ]);
-    let original = engine.project().clone();
-    let move_cmd = |clip: &str, target: &str, start: i64| EditCommand::MoveClip {
-        clip_id: ClipId::from(clip),
-        target_track_id: TrackId::from(target),
-        timeline_start: start,
-    };
-    let order = |engine: &ProjectEngine| {
-        engine.project().timeline.tracks[0]
-            .clips
-            .iter()
-            .map(|clip| clip.id.to_string())
-            .collect::<Vec<_>>()
-    };
+    ])
+}
 
-    // Partially overlapping its own old position is allowed.
+#[test]
+fn move_clip_same_track_self_overlap_sorting_and_undo() {
+    let mut engine = same_track_move_engine();
+    let original = engine.project().clone();
+
     apply(
         &mut engine,
         "self overlap move",
         vec![move_cmd("a", "t1", 1_500_000)],
     );
-    assert_eq!(order(&engine), vec!["a", "b", "c"]);
+    assert_eq!(first_track_clip_names(&engine), vec!["a", "b", "c"]);
     let a = clip_ref(&engine, "a").clone();
     assert_eq!(a.timeline_start, 1_500_000);
     assert_eq!(a.duration, 1_000_000);
@@ -637,9 +660,8 @@ fn move_clip_within_same_track_handles_self_overlap_sorting_and_bounds() {
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
 
-    // Move to abut b exactly, then move past b, then aborting on overlap with b.
     apply(&mut engine, "abut b", vec![move_cmd("a", "t1", 2_000_000)]);
-    assert_eq!(order(&engine), vec!["a", "b", "c"]);
+    assert_eq!(first_track_clip_names(&engine), vec!["a", "b", "c"]);
     let error = apply_err(&mut engine, vec![move_cmd("a", "t1", 2_500_001)]);
     assert!(matches!(error, CoreError::Overlap { .. }));
     assert_eq!(clip_ref(&engine, "a").timeline_start, 2_000_000);
@@ -649,28 +671,31 @@ fn move_clip_within_same_track_handles_self_overlap_sorting_and_bounds() {
         "move a past c",
         vec![move_cmd("a", "t1", 7_000_000)],
     );
-    assert_eq!(order(&engine), vec!["b", "c", "a"]);
+    assert_eq!(first_track_clip_names(&engine), vec!["b", "c", "a"]);
     assert_eq!(clip_ref(&engine, "a").timeline_start, 7_000_000);
     assert_eq!(clip_ref(&engine, "a").duration, 1_000_000);
     assert_eq!(clip_ref(&engine, "a").source_in, 0);
 
-    // Moving `a` from the end (7s) back to 0 genuinely re-sorts the track from [b, c, a] to
-    // [a, b, c]; undo/redo restore both orderings.
     apply(
         &mut engine,
         "move a back to zero",
         vec![move_cmd("a", "t1", 0)],
     );
-    assert_eq!(order(&engine), vec!["a", "b", "c"]);
+    assert_eq!(first_track_clip_names(&engine), vec!["a", "b", "c"]);
     assert_eq!(clip_ref(&engine, "a").timeline_start, 0);
     engine.undo().unwrap();
-    assert_eq!(order(&engine), vec!["b", "c", "a"]);
+    assert_eq!(first_track_clip_names(&engine), vec!["b", "c", "a"]);
     engine.undo().unwrap();
-    assert_eq!(order(&engine), vec!["a", "b", "c"]);
+    assert_eq!(first_track_clip_names(&engine), vec!["a", "b", "c"]);
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+}
 
-    // Error paths: wrong track compatibility and unknown targets.
+#[test]
+fn move_clip_same_track_rejects_incompatible_and_unknown_targets() {
+    let mut engine = same_track_move_engine();
+    let original = engine.project().clone();
+
     let error = apply_err(&mut engine, vec![move_cmd("a", "a1", 0)]);
     assert!(matches!(error, CoreError::Validation(_)));
     let error = apply_err(&mut engine, vec![move_cmd("a", "missing", 0)]);
@@ -833,9 +858,8 @@ fn reorder_track_noop_agent_source_and_changed_entities() {
     assert!(matches!(error, CoreError::Validation(_)));
 }
 
-#[test]
-fn effect_param_boundaries_and_lut_path_validation() {
-    let mut engine = engine_with(vec![
+fn effect_boundary_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -863,7 +887,12 @@ fn effect_param_boundaries_and_lut_path_validation() {
             effect: chroma_key_effect("key"),
             index: None,
         },
-    ]);
+    ])
+}
+
+#[test]
+fn effect_param_boundaries_validate_edges() {
+    let mut engine = effect_boundary_engine();
     let original = engine.project().clone();
     let cases: &[(&str, EffectParam, &[f32], &[f32])] = &[
         ("blur", EffectParam::Radius, &[0.0, 256.0], &[-0.1, 256.1]),
@@ -899,6 +928,7 @@ fn effect_param_boundaries_and_lut_path_validation() {
         ("key", EffectParam::Smoothness, &[0.0, 1.0], &[-0.01, 1.01]),
         ("key", EffectParam::Spill, &[0.0, 1.0], &[-0.01, 1.01]),
     ];
+
     for (effect_id, param, valid_values, invalid_values) in cases {
         for value in *invalid_values {
             let error = apply_err(
@@ -937,8 +967,13 @@ fn effect_param_boundaries_and_lut_path_validation() {
             assert_eq!(engine.project(), &original);
         }
     }
+}
 
-    // Wrong effect/param pairing is rejected.
+#[test]
+fn effect_param_wrong_pairing_and_blur_radius_update() {
+    let mut engine = effect_boundary_engine();
+    let original = engine.project().clone();
+
     let error = apply_err(
         &mut engine,
         vec![set_prop(PropertyChange::EffectParam {
@@ -950,7 +985,6 @@ fn effect_param_boundaries_and_lut_path_validation() {
     );
     assert!(matches!(error, CoreError::Validation(_)));
 
-    // DualKawaseBlur Radius specifically works through SetProperty and Undo.
     apply(
         &mut engine,
         "blur radius update",
@@ -968,8 +1002,11 @@ fn effect_param_boundaries_and_lut_path_validation() {
     );
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+}
 
-    // ColorGrade LUT asset: add LUT asset, set/reset lut_asset_id, reject empty/unknown/wrong kind.
+#[test]
+fn effect_lut_asset_validation_matrix() {
+    let mut engine = effect_boundary_engine();
     apply(
         &mut engine,
         "add lut asset",
@@ -978,6 +1015,7 @@ fn effect_param_boundaries_and_lut_path_validation() {
         }],
     );
     let with_lut = engine.project().clone();
+
     for (asset_id, should_pass) in [
         (Some(AssetId::from("lut_film")), true),
         (None, true),
@@ -1228,22 +1266,20 @@ fn audio_stream_index_on_video_tracks_and_long_fades() {
     assert_eq!(engine.project(), &original);
 }
 
-#[test]
-fn text_style_and_word_timing_edge_validation() {
-    let mut engine = engine_with(vec![
+fn text_validation_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddTrack {
             track: track("subs", TrackKind::OverlayText),
         },
         add_clip("subs", plain_text_clip("sub", "hello", 0, 2_000_000)),
-    ]);
+    ])
+}
+
+#[test]
+fn text_style_rejects_invalid_outline_and_colors() {
+    let mut engine = text_validation_engine();
     let original = engine.project().clone();
-    let text_payload = |words: Vec<WordTiming>, style: TextStyle| TextClipData {
-        text: "payload".to_owned(),
-        style,
-        words,
-    };
     let invalid_texts = vec![
-        // Negative / oversized outline width.
         text_payload(
             vec![],
             TextStyle {
@@ -1258,7 +1294,6 @@ fn text_style_and_word_timing_edge_validation() {
                 ..TextStyle::default()
             },
         ),
-        // Invalid text colors.
         text_payload(
             vec![],
             TextStyle {
@@ -1280,58 +1315,8 @@ fn text_style_and_word_timing_edge_validation() {
                 ..TextStyle::default()
             },
         ),
-        // Zero-length word interval.
-        text_payload(
-            vec![WordTiming {
-                text: "zero".to_owned(),
-                start_us: 100,
-                end_us: 100,
-            }],
-            TextStyle::default(),
-        ),
-        // Empty word text.
-        text_payload(
-            vec![WordTiming {
-                text: String::new(),
-                start_us: 0,
-                end_us: 100,
-            }],
-            TextStyle::default(),
-        ),
-        // Whitespace-only word text.
-        text_payload(
-            vec![WordTiming {
-                text: "   ".to_owned(),
-                start_us: 0,
-                end_us: 100,
-            }],
-            TextStyle::default(),
-        ),
-        // Overlapping words and word beyond clip duration.
-        text_payload(
-            vec![
-                WordTiming {
-                    text: "a".to_owned(),
-                    start_us: 0,
-                    end_us: 1_000,
-                },
-                WordTiming {
-                    text: "b".to_owned(),
-                    start_us: 900,
-                    end_us: 2_000,
-                },
-            ],
-            TextStyle::default(),
-        ),
-        text_payload(
-            vec![WordTiming {
-                text: "late".to_owned(),
-                start_us: 1_900_000,
-                end_us: 2_000_001,
-            }],
-            TextStyle::default(),
-        ),
     ];
+
     for bad in invalid_texts {
         let error = apply_err(
             &mut engine,
@@ -1343,8 +1328,43 @@ fn text_style_and_word_timing_edge_validation() {
         assert!(matches!(error, CoreError::Validation(_)));
         assert_eq!(engine.project(), &original);
     }
+}
 
-    // Valid rich text payload is accepted and undo restores the original clip.
+#[test]
+fn text_words_reject_invalid_intervals_and_bounds() {
+    let mut engine = text_validation_engine();
+    let original = engine.project().clone();
+    let invalid_texts = vec![
+        text_payload(vec![word_timing("zero", 100, 100)], TextStyle::default()),
+        text_payload(vec![word_timing("", 0, 100)], TextStyle::default()),
+        text_payload(vec![word_timing("   ", 0, 100)], TextStyle::default()),
+        text_payload(
+            vec![word_timing("a", 0, 1_000), word_timing("b", 900, 2_000)],
+            TextStyle::default(),
+        ),
+        text_payload(
+            vec![word_timing("late", 1_900_000, 2_000_001)],
+            TextStyle::default(),
+        ),
+    ];
+
+    for bad in invalid_texts {
+        let error = apply_err(
+            &mut engine,
+            vec![set_prop(PropertyChange::TextClip {
+                clip_id: ClipId::from("sub"),
+                value: bad,
+            })],
+        );
+        assert!(matches!(error, CoreError::Validation(_)));
+        assert_eq!(engine.project(), &original);
+    }
+}
+
+#[test]
+fn valid_rich_text_updates_and_undo() {
+    let mut engine = text_validation_engine();
+    let original = engine.project().clone();
     let valid = TextClipData {
         text: "hello world".to_owned(),
         style: TextStyle {
@@ -1358,18 +1378,11 @@ fn text_style_and_word_timing_edge_validation() {
             align: kerframe_core::TextAlign::Right,
         },
         words: vec![
-            WordTiming {
-                text: "hello".to_owned(),
-                start_us: 0,
-                end_us: 900_000,
-            },
-            WordTiming {
-                text: "world".to_owned(),
-                start_us: 900_000,
-                end_us: 1_800_000,
-            },
+            word_timing("hello", 0, 900_000),
+            word_timing("world", 900_000, 1_800_000),
         ],
     };
+
     apply(
         &mut engine,
         "valid rich text",
@@ -1544,8 +1557,7 @@ fn split_and_trim_exactly_on_word_boundary_do_not_create_zero_length_words() {
     assert_eq!(engine.project(), &original);
 }
 
-#[test]
-fn cubic_bezier_overshoot_on_constrained_properties_clamps_boundary_keys() {
+fn overshoot_engine() -> ProjectEngine {
     let overshoot = Interpolation::CubicBezier {
         x1: 0.1,
         y1: 1.5,
@@ -1558,7 +1570,8 @@ fn cubic_bezier_overshoot_on_constrained_properties_clamps_boundary_keys() {
         x2: 0.2,
         y2: 0.5,
     };
-    let mut engine = engine_with(vec![
+
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -1637,10 +1650,14 @@ fn cubic_bezier_overshoot_on_constrained_properties_clamps_boundary_keys() {
             AnimatedValue::Float(1.0),
             Interpolation::Linear,
         ),
-    ]);
-    let original = engine.project().clone();
-    // At 950ms (progress 0.2375) the raw easing values overshoot their property ranges.
+    ])
+}
+
+#[test]
+fn cubic_bezier_overshoot_samples_exceed_unclamped_ranges() {
+    let engine = overshoot_engine();
     let cut_us = 950_000;
+
     assert!(clip_ref(&engine, "c1").transform.opacity.sample(cut_us) > 1.0);
     assert!(clip_ref(&engine, "c1").transform.scale.sample(cut_us) < 0.0);
     assert!(
@@ -1653,8 +1670,14 @@ fn cubic_bezier_overshoot_on_constrained_properties_clamps_boundary_keys() {
     assert!(
         effect_param(clip_ref(&engine, "c1"), "shadow", EffectParam::Opacity).sample(cut_us) > 1.0
     );
+}
 
-    // Trim End inside the overshoot segment clamps the inserted boundary key instead of failing.
+#[test]
+fn trim_end_clamps_overshoot_boundary_key_values() {
+    let mut engine = overshoot_engine();
+    let original = engine.project().clone();
+    let cut_us = 950_000;
+
     apply(
         &mut engine,
         "trim end inside overshoot",
@@ -1689,8 +1712,14 @@ fn cubic_bezier_overshoot_on_constrained_properties_clamps_boundary_keys() {
     }
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+}
 
-    // Split inside the overshoot segment clamps both boundary keys and keeps the project valid.
+#[test]
+fn split_clamps_overshoot_boundary_keys_on_both_halves() {
+    let mut engine = overshoot_engine();
+    let original = engine.project().clone();
+    let cut_us = 950_000;
+
     apply(
         &mut engine,
         "split inside overshoot",

@@ -5,6 +5,7 @@ use kerframe_ui::mcp_bridge::{
     UiMcpRequest as Request,
 };
 use std::{sync::Arc, time::Duration};
+use tokio::io::{AsyncWriteExt, copy};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::{mpsc, oneshot, watch},
@@ -21,6 +22,7 @@ fn control_error(error: UiControlError) -> McpError {
         UiControlError::BusyInteractiveEdit { revision } => {
             McpError::BusyInteractiveEdit { revision }
         }
+
         UiControlError::Core(
             e @ (CoreError::NothingToUndo
             | CoreError::UnknownAsset(_)
@@ -29,6 +31,7 @@ fn control_error(error: UiControlError) -> McpError {
             | CoreError::UnknownEffect(_)
             | CoreError::UnknownMarker(_)),
         ) => McpError::NotFound(e.to_string()),
+
         UiControlError::Core(e) => McpError::Validation(e.to_string()),
     }
 }
@@ -54,6 +57,7 @@ impl McpHost for GuiMcpHost {
             project_dir,
         })
     }
+
     async fn apply_transaction(
         &self,
         tx: Transaction,
@@ -67,6 +71,7 @@ impl McpHost for GuiMcpHost {
         .await?
         .map_err(control_error)
     }
+
     async fn undo(&self) -> Result<ApplyOutcome, McpError> {
         self.request(|reply| Request::Undo { reply })
             .await?
@@ -89,6 +94,7 @@ impl Supervisor {
                 result => tracing::warn!(?result, "MCP supervisor shutdown failed"),
             }
         });
+
         self.runtime.shutdown_background();
     }
 }
@@ -105,6 +111,7 @@ pub(super) fn spawn_mcp_supervisor() -> (Option<Supervisor>, Bridge) {
         .build()
     {
         Ok(runtime) => runtime,
+
         Err(error) => {
             let _ = events.try_send(UiEvent::Status {
                 generation: 0,
@@ -113,6 +120,7 @@ pub(super) fn spawn_mcp_supervisor() -> (Option<Supervisor>, Bridge) {
             return (None, bridge);
         }
     };
+
     let stop = CancellationToken::new();
     let task = runtime.spawn(supervise(rx, control, events, stop.clone()));
     (
@@ -126,7 +134,7 @@ pub(super) fn spawn_mcp_supervisor() -> (Option<Supervisor>, Bridge) {
 }
 
 fn failure(error: &std::io::Error) -> Status {
-    tracing::warn!(%error,"MCP bridge unavailable");
+    tracing::warn!(%error, "MCP bridge unavailable");
     Status::Error(error.to_string())
 }
 
@@ -145,9 +153,11 @@ async fn reconfigure(
     log: &mpsc::Sender<McpCommandLogEntry>,
 ) -> Status {
     stop_server(active.take()).await;
+
     if !config.enabled {
         return Status::Disabled;
     }
+
     match kerframe_mcp::start_server(config, Arc::clone(host), log.clone()).await {
         Ok((server, bound)) => {
             let endpoint = bound.endpoint;
@@ -158,6 +168,7 @@ async fn reconfigure(
             *active = Some(server);
             status
         }
+
         Err(error) => failure(&error),
     }
 }
@@ -172,6 +183,7 @@ async fn supervise(
     let (log, mut logs) = mpsc::channel(50);
     let mut active: Option<McpServerHandle> = None;
     let mut generation = 0;
+
     loop {
         let listener = async {
             match &mut active {
@@ -179,13 +191,20 @@ async fn supervise(
                 None => std::future::pending().await,
             }
         };
+
         let status = tokio::select! {
             biased;
             () = stop.cancelled() => break,
             changed = settings.changed() => {
-                if changed.is_err() { break; }
-                let Some(config) = settings.borrow_and_update().clone() else { continue };
-                generation=config.generation;
+                if changed.is_err() {
+                    break;
+                }
+
+                let Some(config) = settings.borrow_and_update().clone() else {
+                    continue;
+                };
+
+                generation = config.generation;
                 reconfigure(&mut active, &config.settings, &host, &log).await
             }
             result = listener => {
@@ -198,11 +217,17 @@ async fn supervise(
                 continue;
             }
         };
+
         tokio::select! {
             () = stop.cancelled() => break,
-            result = events.send(UiEvent::Status{generation,status}) => if result.is_err() { break; },
+            result = events.send(UiEvent::Status { generation, status }) => {
+                if result.is_err() {
+                    break;
+                }
+            }
         }
     }
+
     stop_server(active).await;
 }
 
@@ -217,6 +242,7 @@ fn command_line(entry: &McpCommandLogEntry) -> String {
             .ok()
         })
         .unwrap_or_else(|| "--:--:--".to_owned());
+
     format!(
         "{clock} · {} · {} · {} ms",
         entry.tool, entry.status, entry.duration_ms
@@ -226,6 +252,7 @@ fn command_line(entry: &McpCommandLogEntry) -> String {
 #[cfg(any(windows, test))]
 async fn open_pipe<T>(mut open: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     const ERROR_PIPE_BUSY: i32 = 231;
+
     for _ in 0..20 {
         match open() {
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
@@ -234,6 +261,7 @@ async fn open_pipe<T>(mut open: impl FnMut() -> std::io::Result<T>) -> std::io::
             result => return result,
         }
     }
+
     open()
 }
 
@@ -242,7 +270,6 @@ async fn relay(
     mut stdin: impl tokio::io::AsyncRead + Unpin,
     mut stdout: impl tokio::io::AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
-    use tokio::io::{AsyncWriteExt, copy};
     let (mut reader, mut writer) = tokio::io::split(stream);
     let finished = CancellationToken::new();
     let upload = async {
@@ -253,13 +280,16 @@ async fn relay(
             result?;
             writer.shutdown().await?;
         }
+
         Ok::<_, std::io::Error>(())
     };
+
     let download = async {
         copy(&mut reader, &mut stdout).await?;
         finished.cancel();
         stdout.flush().await
     };
+
     tokio::try_join!(upload, download)?;
     Ok(())
 }
@@ -274,8 +304,10 @@ pub(super) fn connect(endpoint: &str) -> anyhow::Result<()> {
             open_pipe(|| tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint))
                 .await?;
         relay(stream, tokio::io::stdin(), tokio::io::stdout()).await?;
+
         Ok(())
     });
+
     runtime.shutdown_background();
     result
 }
@@ -285,6 +317,29 @@ mod tests {
     use super::*;
     use kerframe_core::McpTransport;
 
+    async fn configure(
+        settings: &watch::Sender<Option<BridgeConfig>>,
+        ui: &mut mpsc::Receiver<UiEvent>,
+        generation: u64,
+        config: McpSettings,
+    ) -> anyhow::Result<Status> {
+        settings.send(Some(BridgeConfig {
+            generation,
+            settings: config,
+        }))?;
+
+        let Some(UiEvent::Status {
+            generation: actual,
+            status,
+        }) = ui.recv().await
+        else {
+            anyhow::bail!("missing bridge status")
+        };
+
+        assert_eq!(actual, generation);
+        Ok(status)
+    }
+
     #[tokio::test]
     async fn reconfigure_releases_listeners_and_rotates_credentials() -> anyhow::Result<()> {
         let (settings, rx) = watch::channel(None);
@@ -292,63 +347,45 @@ mod tests {
         let (control, _rx) = mpsc::channel(1);
         let stop = CancellationToken::new();
         let task = tokio::spawn(supervise(rx, control, events, stop.clone()));
+
         let tcp = McpSettings {
             enabled: true,
             transport: McpTransport::LoopbackTcp,
             loopback_port: 0,
         };
-        settings.send(Some(BridgeConfig {
-            generation: 1,
-            settings: tcp.clone(),
-        }))?;
-        let Some(UiEvent::Status {
-            generation: 1,
-            status: Status::Loopback { endpoint, token },
-        }) = ui.recv().await
+
+        let Status::Loopback { endpoint, token } =
+            configure(&settings, &mut ui, 1, tcp.clone()).await?
         else {
             anyhow::bail!("missing HTTP endpoint")
         };
-        settings.send(Some(BridgeConfig {
-            generation: 2,
-            settings: McpSettings {
-                enabled: false,
-                ..tcp.clone()
-            },
-        }))?;
-        assert!(matches!(
-            ui.recv().await,
-            Some(UiEvent::Status {
-                generation: 2,
-                status: Status::Disabled
-            })
-        ));
+
+        let disabled = McpSettings {
+            enabled: false,
+            ..tcp.clone()
+        };
+
+        let status = configure(&settings, &mut ui, 2, disabled).await?;
+
+        assert!(matches!(status, Status::Disabled));
         let _released = tokio::net::TcpListener::bind(endpoint).await?;
-        settings.send(Some(BridgeConfig {
-            generation: 3,
-            settings: McpSettings::default(),
-        }))?;
-        let Some(UiEvent::Status {
-            generation: 3,
-            status: Status::Socket(path),
-        }) = ui.recv().await
+
+        let Status::Socket(path) = configure(&settings, &mut ui, 3, McpSettings::default()).await?
         else {
             anyhow::bail!("missing IPC endpoint")
         };
+
         assert!(!path.is_empty());
-        settings.send(Some(BridgeConfig {
-            generation: 4,
-            settings: tcp,
-        }))?;
-        let Some(UiEvent::Status {
-            generation: 4,
-            status: Status::Loopback { token: next, .. },
-        }) = ui.recv().await
+
+        let Status::Loopback { token: next, .. } = configure(&settings, &mut ui, 4, tcp).await?
         else {
             anyhow::bail!("missing second HTTP endpoint")
         };
+
         assert!(token.as_str() != next.as_str());
         #[cfg(unix)]
         assert!(!std::path::Path::new(&path).exists());
+
         stop.cancel();
         task.await?;
         Ok(())
@@ -358,6 +395,7 @@ mod tests {
     async fn closed_editor_replies_with_internal_error() {
         let (events, rx) = mpsc::channel(1);
         drop(rx);
+
         assert!(matches!(
             GuiMcpHost(events).undo().await,
             Err(McpError::Internal(_))
@@ -385,6 +423,7 @@ mod tests {
             status: "ok",
             duration_ms: 52,
         };
+
         assert_eq!(command_line(&entry), "01:01:01 · test · ok · 52 ms");
     }
 
@@ -393,6 +432,7 @@ mod tests {
         let mut calls = 0;
         open_pipe(|| {
             calls += 1;
+
             if calls < 3 {
                 Err(std::io::Error::from_raw_os_error(231))
             } else {
@@ -400,12 +440,14 @@ mod tests {
             }
         })
         .await?;
+
         assert_eq!(calls, 3);
         let result = open_pipe::<()>(|| {
             calls += 1;
             Err(std::io::ErrorKind::PermissionDenied.into())
         })
         .await;
+
         assert!(result.is_err());
         assert_eq!(calls, 4);
         Ok(())
@@ -421,6 +463,7 @@ mod tests {
             relay(client, stdin, tokio::io::sink()),
         )
         .await??;
+
         Ok(())
     }
 }

@@ -17,6 +17,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -801,7 +802,6 @@ pub(crate) fn run_ffmpeg(args: &[&str], stdin_bytes: Option<&[u8]>) -> Vec<u8> {
         let Some(mut stdin) = child.stdin.take() else {
             panic!("ffmpeg stdin pipe was not created");
         };
-        use std::io::Write as _;
         if let Err(error) = stdin.write_all(bytes) {
             panic!("failed to write ffmpeg stdin: {error}");
         }

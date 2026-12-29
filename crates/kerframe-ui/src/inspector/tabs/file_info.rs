@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Fill, Length};
-use kerframe_core::{Asset, AssetStatus, ClipContent, PixelFormat};
+use kerframe_core::{
+    Asset, AssetId, AssetMetadata, AssetStatus, ClipContent, PixelFormat, Project,
+};
 
 use super::super::model::HexColorTarget;
 use super::super::{
@@ -92,6 +94,14 @@ pub(crate) fn inspector_file_info_tab<'a>(host: &'a impl InspectorHost) -> Eleme
     {
         return asset_info(host, asset_id, asset, s);
     }
+    project_info(host, project, s)
+}
+
+fn project_info<'a>(
+    host: &'a impl InspectorHost,
+    project: &Project,
+    s: f32,
+) -> Element<'a, Message> {
     let c = &project.canvas;
     let rows: Vec<Element<'a, Message>> = vec![
         section_label(host, "Project", s),
@@ -136,7 +146,7 @@ pub(crate) fn inspector_file_info_tab<'a>(host: &'a impl InspectorHost) -> Eleme
 }
 fn asset_info<'a>(
     host: &'a impl InspectorHost,
-    asset_id: &'a kerframe_core::AssetId,
+    asset_id: &'a AssetId,
     asset: &'a Asset,
     s: f32,
 ) -> Element<'a, Message> {
@@ -199,93 +209,113 @@ fn asset_info<'a>(
         || metadata.video_codec.is_some()
         || metadata.pixel_format != PixelFormat::Unknown;
     if has_video {
-        rows.push(section_label(host, "Video", s));
-        rows.push(info_row(
+        rows.extend(asset_video_format_rows(host, metadata, s));
+        rows.extend(asset_color_rows(host, metadata));
+    }
+    rows.extend(asset_audio_rows(host, metadata, s));
+    rows.extend(asset_cache_rows(host, asset_id, asset, s));
+    column(rows).spacing(3. * s).width(Fill).into()
+}
+
+fn asset_video_format_rows<'a>(
+    host: &'a impl InspectorHost,
+    metadata: &AssetMetadata,
+    s: f32,
+) -> Vec<Element<'a, Message>> {
+    let mut rows = vec![
+        section_label(host, "Video", s),
+        info_row(
             host,
             "Resolution",
             format!("{}×{}", metadata.width, metadata.height),
             None,
-        ));
-        if metadata.sar.num != metadata.sar.den {
-            rows.push(info_row(
-                host,
-                "SAR",
-                format!("{}:{}", metadata.sar.num, metadata.sar.den),
-                None,
-            ));
-        }
+        ),
+    ];
+    if metadata.sar.num != metadata.sar.den {
         rows.push(info_row(
             host,
-            "Frame rate",
-            metadata
-                .fps
-                .map_or_else(|| "—".to_owned(), crate::format::fps),
+            "SAR",
+            format!("{}:{}", metadata.sar.num, metadata.sar.den),
             None,
         ));
-        rows.push(info_row(
-            host,
-            "Scan",
-            if metadata.is_vfr { "VFR" } else { "CFR" },
-            None,
-        ));
-        rows.push(info_row(
-            host,
-            "Codec",
-            metadata
-                .video_codec
-                .clone()
-                .unwrap_or_else(|| "—".to_owned()),
-            None,
-        ));
-        rows.push(info_row(
-            host,
-            "Pixel",
-            metadata.pixel_format.as_str().to_owned(),
-            None,
-        ));
-        rows.push(info_row(
-            host,
-            "Bit depth",
-            if metadata.color.bit_depth == 0 {
-                "—".to_owned()
-            } else {
-                format!("{}-bit", metadata.color.bit_depth)
-            },
-            None,
-        ));
-        rows.push(info_row(
-            host,
-            "Alpha",
-            if metadata.has_alpha || metadata.pixel_format.is_alpha() {
-                "Yes"
-            } else {
-                "No"
-            },
-            None,
-        ));
-        rows.push(info_row(
-            host,
-            "Rotation",
-            format!("{}°", metadata.rotation_deg),
-            None,
-        ));
-        rows.push(section_label(host, "Color", s));
-        rows.push(info_row(
-            host,
-            "Primaries",
-            color_primaries(metadata.color),
-            None,
-        ));
-        rows.push(info_row(
-            host,
-            "Transfer",
-            transfer_function(metadata.color),
-            None,
-        ));
-        rows.push(info_row(host, "Matrix", color_matrix(metadata.color), None));
-        rows.push(info_row(host, "Range", color_range(metadata.color), None));
     }
-    rows.push(section_label(host, "Audio Streams", s));
+    rows.push(info_row(
+        host,
+        "Frame rate",
+        metadata
+            .fps
+            .map_or_else(|| "—".to_owned(), crate::format::fps),
+        None,
+    ));
+    rows.push(info_row(
+        host,
+        "Scan",
+        if metadata.is_vfr { "VFR" } else { "CFR" },
+        None,
+    ));
+    rows.push(info_row(
+        host,
+        "Codec",
+        metadata
+            .video_codec
+            .clone()
+            .unwrap_or_else(|| "—".to_owned()),
+        None,
+    ));
+    rows.push(info_row(
+        host,
+        "Pixel",
+        metadata.pixel_format.as_str().to_owned(),
+        None,
+    ));
+    rows.push(info_row(
+        host,
+        "Bit depth",
+        if metadata.color.bit_depth == 0 {
+            "—".to_owned()
+        } else {
+            format!("{}-bit", metadata.color.bit_depth)
+        },
+        None,
+    ));
+    rows.push(info_row(
+        host,
+        "Alpha",
+        if metadata.has_alpha || metadata.pixel_format.is_alpha() {
+            "Yes"
+        } else {
+            "No"
+        },
+        None,
+    ));
+    rows.push(info_row(
+        host,
+        "Rotation",
+        format!("{}°", metadata.rotation_deg),
+        None,
+    ));
+    rows
+}
+
+fn asset_color_rows<'a>(
+    host: &'a impl InspectorHost,
+    metadata: &AssetMetadata,
+) -> Vec<Element<'a, Message>> {
+    vec![
+        section_label(host, "Color", host.insp_tokens().ui_scale),
+        info_row(host, "Primaries", color_primaries(metadata.color), None),
+        info_row(host, "Transfer", transfer_function(metadata.color), None),
+        info_row(host, "Matrix", color_matrix(metadata.color), None),
+        info_row(host, "Range", color_range(metadata.color), None),
+    ]
+}
+
+fn asset_audio_rows<'a>(
+    host: &'a impl InspectorHost,
+    metadata: &AssetMetadata,
+    s: f32,
+) -> Vec<Element<'a, Message>> {
+    let mut rows = vec![section_label(host, "Audio Streams", s)];
     if metadata.audio_streams.is_empty() {
         rows.push(info_row(host, "Streams", "None", None));
     }
@@ -308,54 +338,66 @@ fn asset_info<'a>(
             None,
         ));
     }
-    rows.push(section_label(host, "Cache", s));
-    let cache = host.insp_asset_cache_status(asset_id);
-    rows.push(info_row(
-        host,
-        ".peaks",
-        if cache.peaks_pending {
-            "pending"
-        } else if cache.peaks_cached {
-            "cached"
-        } else {
-            "on demand"
-        },
-        None,
-    ));
-    rows.push(info_row(
-        host,
-        ".tpack",
-        if cache.thumbnails_pending {
-            "pending"
-        } else if cache.thumbnails_cached {
-            "cached"
-        } else {
-            "on demand"
-        },
-        None,
-    ));
-    rows.push(info_row(
-        host,
-        ".conform",
-        if metadata.audio_streams.is_empty() {
-            "n/a"
-        } else {
-            "on demand"
-        },
-        None,
-    ));
-    rows.push(info_row(
-        host,
-        "Proxy",
-        if host.insp_proxy_assets().contains(asset_id) {
-            "active"
-        } else {
-            "none"
-        },
-        None,
-    ));
-    column(rows).spacing(3. * s).width(Fill).into()
+    rows
 }
+
+fn asset_cache_rows<'a>(
+    host: &'a impl InspectorHost,
+    asset_id: &AssetId,
+    asset: &Asset,
+    s: f32,
+) -> Vec<Element<'a, Message>> {
+    let metadata = &asset.metadata;
+    let cache = host.insp_asset_cache_status(asset_id);
+    vec![
+        section_label(host, "Cache", s),
+        info_row(
+            host,
+            ".peaks",
+            if cache.peaks_pending {
+                "pending"
+            } else if cache.peaks_cached {
+                "cached"
+            } else {
+                "on demand"
+            },
+            None,
+        ),
+        info_row(
+            host,
+            ".tpack",
+            if cache.thumbnails_pending {
+                "pending"
+            } else if cache.thumbnails_cached {
+                "cached"
+            } else {
+                "on demand"
+            },
+            None,
+        ),
+        info_row(
+            host,
+            ".conform",
+            if metadata.audio_streams.is_empty() {
+                "n/a"
+            } else {
+                "on demand"
+            },
+            None,
+        ),
+        info_row(
+            host,
+            "Proxy",
+            if host.insp_proxy_assets().contains(asset_id) {
+                "active"
+            } else {
+                "none"
+            },
+            None,
+        ),
+    ]
+}
+
 fn path_row<'a>(
     host: &'a impl InspectorHost,
     key: &'a str,

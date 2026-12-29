@@ -134,49 +134,8 @@ pub(super) fn view(p: &mut Page<'_>) {
         ),
     );
     p.modified |= !x.keymap_overrides.is_empty();
-    if p.query.is_empty() {
-        let recording = a.keymap_search_recording;
-        let field: super::View<'_> = if recording {
-            iced::widget::text_input("Press shortcut…", "")
-                .size(12. * s)
-                .width(300. * s)
-                .padding([6. * s, 8. * s])
-                .style(move |_, _| style::input_numeric(t, true))
-                .into()
-        } else {
-            input(a, t, F::KeymapSearch, "Search actions or shortcuts…", 300.)
-        };
-        let key = iced::widget::button(
-            container(text("⌨").size(16. * s).shaping(text::Shaping::Advanced)).center(Fill),
-        )
-        .height(28. * s)
-        .width(32. * s)
-        .padding(0)
-        .on_press(M::ToggleShortcutSearch)
-        .style(move |_, status| {
-            if recording {
-                style::button_primary(t, status)
-            } else {
-                style::button_secondary(t, status)
-            }
-        });
-        let hint = iced::widget::tooltip(
-            key,
-            text("Search by key combination").size(12. * s),
-            iced::widget::tooltip::Position::Top,
-        )
-        .style(move |_| style::tooltip_box(t));
-        p.push(
-            row![field, hint]
-                .align_y(Alignment::Center)
-                .spacing(6. * s)
-                .padding([12. * s, 0.])
-                .into(),
-        );
-    }
+    keymap_search_row(p);
     let filter = a.text(F::KeymapSearch).to_lowercase();
-    let editing = a.keymap_editing.as_deref();
-    let conflict = editing.and_then(|id| conflict_for(x, id, a.text(F::KeymapChord)));
     p.group("Bindings");
     let mut first = true;
     for id in action_rows(x) {
@@ -204,52 +163,108 @@ pub(super) fn view(p: &mut Page<'_>) {
                 .into(),
             );
         }
-        let recording = editing == Some(&id);
-        let warning = if recording {
-            conflict.as_deref()
-        } else if conflict.as_ref() == Some(&id) {
-            editing
-        } else {
-            None
-        };
-        let mut line = row![text(name).size(13. * s).width(Fill)]
-            .align_y(Alignment::Center)
-            .spacing(10. * s);
-        if let Some(other) = warning {
-            line = line.push(
-                text(format!("Conflicts with {}", action_label(other)))
-                    .color(t.ui.warning.to_iced())
-                    .size(12. * s),
-            );
-        }
-        let badge = container(
-            text(if recording {
-                "Press keys…".into()
-            } else if chord.is_empty() {
-                "Unassigned".into()
-            } else {
-                chord
-            })
-            .font(fonts::GEIST_MONO)
-            .size(11. * s),
-        )
-        .padding([4. * s, 8. * s])
-        .style(move |_| {
-            let mut b = style::card_surface(t);
-            b.border.color = t.ui.border_strong.to_iced();
-            b
-        });
-        let edit = iced::widget::button(line.push(badge).height(Fill))
-            .height(40. * s)
-            .padding([0., 6. * s])
-            .width(Fill)
-            .on_press(M::EditKeymapAction(id.clone()))
-            .style(move |_, status| style::button_ghost(t, status));
-        let mut r = row![edit].align_y(Alignment::Center);
-        if x.keymap_overrides.contains_key(&id) {
-            r = r.push(action(t, "Reset", Some(M::RemoveKeymapOverride(id)), true));
-        }
-        p.push(r.into());
-        p.push(divider(t, false));
+        keymap_binding_row(p, id, s);
     }
+}
+
+fn keymap_search_row(p: &mut Page<'_>) {
+    if !p.query.is_empty() {
+        return;
+    }
+    let (a, t) = (p.a, p.t);
+    let s = t.ui_scale;
+    let recording = a.keymap_search_recording;
+    let field: super::View<'_> = if recording {
+        iced::widget::text_input("Press shortcut…", "")
+            .size(12. * s)
+            .width(300. * s)
+            .padding([6. * s, 8. * s])
+            .style(move |_, _| style::input_numeric(t, true))
+            .into()
+    } else {
+        input(a, t, F::KeymapSearch, "Search actions or shortcuts…", 300.)
+    };
+    let key = iced::widget::button(
+        container(text("⌨").size(16. * s).shaping(text::Shaping::Advanced)).center(Fill),
+    )
+    .height(28. * s)
+    .width(32. * s)
+    .padding(0)
+    .on_press(M::ToggleShortcutSearch)
+    .style(move |_, status| {
+        if recording {
+            style::button_primary(t, status)
+        } else {
+            style::button_secondary(t, status)
+        }
+    });
+    let hint = iced::widget::tooltip(
+        key,
+        text("Search by key combination").size(12. * s),
+        iced::widget::tooltip::Position::Top,
+    )
+    .style(move |_| style::tooltip_box(t));
+    p.push(
+        row![field, hint]
+            .align_y(Alignment::Center)
+            .spacing(6. * s)
+            .padding([12. * s, 0.])
+            .into(),
+    );
+}
+
+fn keymap_binding_row(p: &mut Page<'_>, id: String, s: f32) {
+    let (a, t) = (p.a, p.t);
+    let x = &a.draft;
+    let name = action_label(&id);
+    let chord = effective_chord(x, &id).unwrap_or_default();
+    let editing = a.keymap_editing.as_deref();
+    let conflict = editing.and_then(|current| conflict_for(x, current, a.text(F::KeymapChord)));
+    let recording = editing == Some(&id);
+    let warning = if recording {
+        conflict.as_deref()
+    } else if conflict.as_ref() == Some(&id) {
+        editing
+    } else {
+        None
+    };
+    let mut line = row![text(name).size(13. * s).width(Fill)]
+        .align_y(Alignment::Center)
+        .spacing(10. * s);
+    if let Some(other) = warning {
+        line = line.push(
+            text(format!("Conflicts with {}", action_label(other)))
+                .color(t.ui.warning.to_iced())
+                .size(12. * s),
+        );
+    }
+    let badge = container(
+        text(if recording {
+            "Press keys…".into()
+        } else if chord.is_empty() {
+            "Unassigned".into()
+        } else {
+            chord
+        })
+        .font(fonts::GEIST_MONO)
+        .size(11. * s),
+    )
+    .padding([4. * s, 8. * s])
+    .style(move |_| {
+        let mut b = style::card_surface(t);
+        b.border.color = t.ui.border_strong.to_iced();
+        b
+    });
+    let edit = iced::widget::button(line.push(badge).height(Fill))
+        .height(40. * s)
+        .padding([0., 6. * s])
+        .width(Fill)
+        .on_press(M::EditKeymapAction(id.clone()))
+        .style(move |_, status| style::button_ghost(t, status));
+    let mut r = row![edit].align_y(Alignment::Center);
+    if x.keymap_overrides.contains_key(&id) {
+        r = r.push(action(t, "Reset", Some(M::RemoveKeymapOverride(id)), true));
+    }
+    p.push(r.into());
+    p.push(divider(t, false));
 }

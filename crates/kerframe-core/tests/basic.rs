@@ -1,6 +1,7 @@
 //! Basic integration tests for `kerframe-core`: project validation, JSON round-trips, atomic
 //! transactions, undo/redo, split/trim behaviour, effects, shared DTO serialization and
-//! keyframe interpolation.
+use std::sync::Arc;
+
 use kerframe_core::export::{
     EncoderInfo, EncoderKind, ExportCommand, ExportConfig, ExportPixelFormat, ExportStage,
     ExportStatus, RateControl,
@@ -8,11 +9,12 @@ use kerframe_core::export::{
 use kerframe_core::media::{AudioPeak, AudioPeaks};
 use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, Asset, AssetId, AssetKind, AssetMetadata,
-    AssetStatus, AudioStreamInfo, CanvasSettings, Clip, ClipId, CoreError, Crop, EditCommand,
-    EditSource, Effect, EffectId, EffectKind, ExportContainer, Interpolation, Keyframe, LayerParam,
-    PixelFormat, Project, ProjectEngine, ProjectEvent, PropertyChange, Rational, TextClipData,
-    TextStyle, TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge, Vec2, WordTiming,
-    from_json_str, online_asset, to_json_string,
+    AssetStatus, AudioCodec, AudioStreamInfo, CanvasSettings, Clip, ClipId, CoreError, Crop,
+    EditCommand, EditSource, Effect, EffectId, EffectKind, EncoderCapabilities, EncoderSpeed,
+    ExportContainer, ExportPreset, Interpolation, Keyframe, LayerParam, MAX_UNDO_STEPS,
+    PixelFormat, Project, ProjectEngine, ProjectEvent, PropertyChange, RateControlKind, Rational,
+    TextClipData, TextStyle, TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge, Vec2,
+    WordTiming, from_json_str, online_asset, to_json_string,
 };
 
 fn video_metadata(duration_us: i64) -> AssetMetadata {
@@ -86,6 +88,70 @@ fn engine_with_video() -> (ProjectEngine, Project) {
         .unwrap();
     let project = engine.project().clone();
     (engine, project)
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn video_and_text_engine() -> ProjectEngine {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    engine
+        .apply(tx(
+            "setup",
+            vec![
+                EditCommand::AddAsset {
+                    asset: video_asset("v1", 5_000_000),
+                },
+                EditCommand::AddTrack {
+                    track: Track::new(TrackId::from("v1"), TrackKind::Video, "V1"),
+                },
+                EditCommand::AddTrack {
+                    track: Track::new(TrackId::from("txt"), TrackKind::OverlayText, "Text"),
+                },
+                EditCommand::AddClip {
+                    track_id: TrackId::from("v1"),
+                    clip: Box::new(Clip::new_media(
+                        ClipId::from("c1"),
+                        AssetId::from("v1"),
+                        0,
+                        0,
+                        4_000_000,
+                    )),
+                },
+                EditCommand::AddClip {
+                    track_id: TrackId::from("txt"),
+                    clip: Box::new(Clip::new_text(
+                        ClipId::from("sub"),
+                        TextClipData {
+                            text: "hello brave world".to_owned(),
+                            style: TextStyle::default(),
+                            words: vec![
+                                WordTiming {
+                                    text: "hello".to_owned(),
+                                    start_us: 0,
+                                    end_us: 400_000,
+                                },
+                                WordTiming {
+                                    text: "brave".to_owned(),
+                                    start_us: 400_000,
+                                    end_us: 1_200_000,
+                                },
+                                WordTiming {
+                                    text: "world".to_owned(),
+                                    start_us: 1_200_000,
+                                    end_us: 2_000_000,
+                                },
+                            ],
+                        },
+                        0,
+                        2_000_000,
+                    )),
+                },
+            ],
+        ))
+        .unwrap();
+    engine
 }
 
 #[test]
@@ -205,64 +271,8 @@ fn apply_is_atomic_and_undo_redo_restore_history() {
 }
 
 #[test]
-fn split_and_trim_text_and_video_clips() {
-    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
-    engine
-        .apply(tx(
-            "setup",
-            vec![
-                EditCommand::AddAsset {
-                    asset: video_asset("v1", 5_000_000),
-                },
-                EditCommand::AddTrack {
-                    track: Track::new(TrackId::from("v1"), TrackKind::Video, "V1"),
-                },
-                EditCommand::AddTrack {
-                    track: Track::new(TrackId::from("txt"), TrackKind::OverlayText, "Text"),
-                },
-                EditCommand::AddClip {
-                    track_id: TrackId::from("v1"),
-                    clip: Box::new(Clip::new_media(
-                        ClipId::from("c1"),
-                        AssetId::from("v1"),
-                        0,
-                        0,
-                        4_000_000,
-                    )),
-                },
-                EditCommand::AddClip {
-                    track_id: TrackId::from("txt"),
-                    clip: Box::new(Clip::new_text(
-                        ClipId::from("sub"),
-                        TextClipData {
-                            text: "hello brave world".to_owned(),
-                            style: TextStyle::default(),
-                            words: vec![
-                                WordTiming {
-                                    text: "hello".to_owned(),
-                                    start_us: 0,
-                                    end_us: 400_000,
-                                },
-                                WordTiming {
-                                    text: "brave".to_owned(),
-                                    start_us: 400_000,
-                                    end_us: 1_200_000,
-                                },
-                                WordTiming {
-                                    text: "world".to_owned(),
-                                    start_us: 1_200_000,
-                                    end_us: 2_000_000,
-                                },
-                            ],
-                        },
-                        0,
-                        2_000_000,
-                    )),
-                },
-            ],
-        ))
-        .unwrap();
-
+fn split_video_clip_interpolates_boundary_keyframe() {
+    let mut engine = video_and_text_engine();
     engine
         .apply(tx(
             "keyframes",
@@ -288,7 +298,6 @@ fn split_and_trim_text_and_video_clips() {
             ],
         ))
         .unwrap();
-
     engine
         .apply(tx(
             "split video",
@@ -298,6 +307,7 @@ fn split_and_trim_text_and_video_clips() {
             }],
         ))
         .unwrap();
+
     let project = engine.project();
     let (_, _, left) = project.find_clip(&ClipId::from("c1")).unwrap();
     assert_eq!(left.duration, 1_000_000);
@@ -312,7 +322,11 @@ fn split_and_trim_text_and_video_clips() {
     assert!((left_pos.x - -2.0625).abs() < 1e-4);
     let right_pos = right.transform.position.sample(0);
     assert!((right_pos.x - -1.625).abs() < 1e-4);
+}
 
+#[test]
+fn split_and_trim_subtitle_words_are_rebased() {
+    let mut engine = video_and_text_engine();
     engine
         .apply(tx(
             "split subtitle",
@@ -350,7 +364,45 @@ fn split_and_trim_text_and_video_clips() {
     assert_eq!(trimmed.duration, 800_000);
     assert_eq!(trimmed.text().unwrap().words[0].start_us, 0);
     assert_eq!(trimmed.text().unwrap().words[0].end_us, 200_000);
+}
 
+#[test]
+fn trim_video_start_and_undo_redo_restore_previous_splits() {
+    let mut engine = video_and_text_engine();
+    engine
+        .apply(tx(
+            "keyframes",
+            vec![
+                EditCommand::AddKeyframe {
+                    clip_id: ClipId::from("c1"),
+                    property: AnimatedProperty::TransformPosition,
+                    keyframe: Keyframe::new(
+                        0,
+                        AnimatedValue::Vec2(Vec2::new(-2.5, 3.0)),
+                        Interpolation::Linear,
+                    ),
+                },
+                EditCommand::AddKeyframe {
+                    clip_id: ClipId::from("c1"),
+                    property: AnimatedProperty::TransformPosition,
+                    keyframe: Keyframe::new(
+                        4_000_000,
+                        AnimatedValue::Vec2(Vec2::new(1.0, -1.0)),
+                        Interpolation::Linear,
+                    ),
+                },
+            ],
+        ))
+        .unwrap();
+    engine
+        .apply(tx(
+            "split video",
+            vec![EditCommand::SplitClip {
+                clip_id: ClipId::from("c1"),
+                at_us: 1_000_000,
+            }],
+        ))
+        .unwrap();
     engine
         .apply(tx(
             "trim video start",
@@ -368,7 +420,7 @@ fn split_and_trim_text_and_video_clips() {
     assert_eq!(trimmed_video.source_in, 1_500_000);
     assert_eq!(trimmed_video.duration, 2_500_000);
 
-    for _ in 0..4 {
+    for _ in 0..3 {
         engine.undo().unwrap();
     }
     assert!(engine.undo().is_ok());
@@ -378,11 +430,14 @@ fn split_and_trim_text_and_video_clips() {
             .find_clip(&ClipId::from("c1_split_1000000"))
             .is_none()
     );
-    assert_eq!(engine.redo_depth(), 5);
+    assert_eq!(engine.redo_depth(), 4);
 }
 
-#[test]
-fn effects_properties_subtitles_and_assets() {
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn effects_engine() -> ProjectEngine {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
     engine
         .apply(tx(
@@ -391,23 +446,8 @@ fn effects_properties_subtitles_and_assets() {
                 EditCommand::AddAsset {
                     asset: video_asset("v1", 2_000_000),
                 },
-                EditCommand::AddAsset {
-                    asset: online_asset(Asset::new(
-                        AssetId::from("a1"),
-                        AssetKind::Audio,
-                        "a1.wav",
-                        "/media/a1.wav",
-                        audio_metadata(3_000_000),
-                    )),
-                },
                 EditCommand::AddTrack {
                     track: Track::new(TrackId::from("v1"), TrackKind::Video, "V1"),
-                },
-                EditCommand::AddTrack {
-                    track: Track::new(TrackId::from("a1"), TrackKind::Audio, "A1"),
-                },
-                EditCommand::AddTrack {
-                    track: Track::new(TrackId::from("subs"), TrackKind::OverlayText, "Subs"),
                 },
                 EditCommand::AddClip {
                     track_id: TrackId::from("v1"),
@@ -435,7 +475,7 @@ fn effects_properties_subtitles_and_assets() {
             vec![
                 EditCommand::AddEffect {
                     clip_id: ClipId::from("c1"),
-                    effect: effect.clone(),
+                    effect,
                     index: None,
                 },
                 EditCommand::AddEffect {
@@ -478,11 +518,21 @@ fn effects_properties_subtitles_and_assets() {
             ],
         ))
         .unwrap();
+    engine
+}
+
+#[test]
+fn effects_and_properties_apply() {
+    let engine = effects_engine();
     let (_, _, clip) = engine.project().find_clip(&ClipId::from("c1")).unwrap();
     assert_eq!(clip.effects.len(), 2);
     assert_eq!(clip.transform.opacity.sample(0), 0.75);
     assert_eq!(clip.crop.left, 0.1);
+}
 
+#[test]
+fn effects_reorder_remove_and_undo() {
+    let mut engine = effects_engine();
     engine
         .apply(tx(
             "reorder",
@@ -508,7 +558,7 @@ fn effects_properties_subtitles_and_assets() {
         expected.enabled = true;
         expected
     });
-    assert_eq!(effect.id, EffectId::from("blur1"));
+    assert_eq!(clip.effects[1].id, EffectId::from("blur1"));
 
     engine
         .apply(tx(
@@ -522,6 +572,46 @@ fn effects_properties_subtitles_and_assets() {
     engine.undo().unwrap();
     let (_, _, clip) = engine.project().find_clip(&ClipId::from("c1")).unwrap();
     assert_eq!(clip.effects[0].id, EffectId::from("shadow1"));
+}
+
+#[test]
+fn asset_removal_and_audio_stream_selection_validate() {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    engine
+        .apply(tx(
+            "setup",
+            vec![
+                EditCommand::AddAsset {
+                    asset: video_asset("v1", 2_000_000),
+                },
+                EditCommand::AddAsset {
+                    asset: online_asset(Asset::new(
+                        AssetId::from("a1"),
+                        AssetKind::Audio,
+                        "a1.wav",
+                        "/media/a1.wav",
+                        audio_metadata(3_000_000),
+                    )),
+                },
+                EditCommand::AddTrack {
+                    track: Track::new(TrackId::from("v1"), TrackKind::Video, "V1"),
+                },
+                EditCommand::AddTrack {
+                    track: Track::new(TrackId::from("a1"), TrackKind::Audio, "A1"),
+                },
+                EditCommand::AddClip {
+                    track_id: TrackId::from("v1"),
+                    clip: Box::new(Clip::new_media(
+                        ClipId::from("c1"),
+                        AssetId::from("v1"),
+                        0,
+                        0,
+                        2_000_000,
+                    )),
+                },
+            ],
+        ))
+        .unwrap();
 
     // Referenced asset cannot be removed.
     let error = engine
@@ -559,6 +649,30 @@ fn effects_properties_subtitles_and_assets() {
             ))
             .is_err()
     );
+}
+
+#[test]
+fn subtitles_import_and_asset_relink_undo() {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    engine
+        .apply(tx(
+            "setup",
+            vec![
+                EditCommand::AddAsset {
+                    asset: online_asset(Asset::new(
+                        AssetId::from("a1"),
+                        AssetKind::Audio,
+                        "a1.wav",
+                        "/media/a1.wav",
+                        audio_metadata(3_000_000),
+                    )),
+                },
+                EditCommand::AddTrack {
+                    track: Track::new(TrackId::from("subs"), TrackKind::OverlayText, "Subs"),
+                },
+            ],
+        ))
+        .unwrap();
 
     engine
         .apply(tx(
@@ -579,7 +693,7 @@ fn effects_properties_subtitles_and_assets() {
     // Relink updates path/metadata and restores Online status.
     {
         let mut project = engine.project().clone();
-        let asset = std::sync::Arc::make_mut(project.assets.get_mut(&AssetId::from("a1")).unwrap());
+        let asset = Arc::make_mut(project.assets.get_mut(&AssetId::from("a1")).unwrap());
         asset.status = AssetStatus::MissingMedia;
         engine.load_project(project).unwrap();
     }
@@ -721,11 +835,7 @@ fn absolute_frame_and_audio_sample_boundaries_are_drift_free() {
 }
 
 #[test]
-fn snapshot_undo_history_is_capped_at_200_shares_cow_arcs_and_updates_recovery() {
-    use kerframe_core::MAX_UNDO_STEPS;
-    use std::sync::Arc;
-
-    assert_eq!(MAX_UNDO_STEPS, 200);
+fn snapshot_undo_history_shares_cow_arcs_and_updates_recovery() {
     let mut engine = ProjectEngine::new(Project::new(CanvasSettings::default())).unwrap();
     let recovery = engine.recovery_snapshot();
     assert_eq!(recovery.load_full().unwrap().revision(), 0);
@@ -813,6 +923,48 @@ fn snapshot_undo_history_is_capped_at_200_shares_cow_arcs_and_updates_recovery()
         after_snapshot.assets.get(&AssetId::from("v1")).unwrap(),
     ));
     assert_eq!(recovery.load_full().unwrap().revision(), engine.revision());
+}
+
+#[test]
+fn undo_history_is_capped_at_200() {
+    assert_eq!(MAX_UNDO_STEPS, 200);
+    let mut engine = ProjectEngine::new(Project::new(CanvasSettings::default())).unwrap();
+    engine
+        .apply(Transaction::new(
+            "setup",
+            EditSource::Human,
+            vec![
+                EditCommand::AddAsset {
+                    asset: online_asset_fixture("v1", 10_000_000),
+                },
+                EditCommand::AddTrack {
+                    track: Track::new(TrackId::from("t1"), TrackKind::Video, "V1"),
+                },
+                EditCommand::AddClip {
+                    track_id: TrackId::from("t1"),
+                    clip: Box::new(Clip::new_media(
+                        ClipId::from("c1"),
+                        AssetId::from("v1"),
+                        0,
+                        0,
+                        2_000_000,
+                    )),
+                },
+            ],
+        ))
+        .unwrap();
+    engine
+        .apply(Transaction::new(
+            "edit c1",
+            EditSource::Human,
+            vec![EditCommand::SetProperty {
+                change: PropertyChange::ClipEnabled {
+                    clip_id: ClipId::from("c1"),
+                    enabled: false,
+                },
+            }],
+        ))
+        .unwrap();
 
     // Push past 200 undo steps; depth must stay bounded at 200 while revisions advance cleanly.
     for step in 0..205_u32 {
@@ -910,16 +1062,8 @@ fn cow_shares_599_subtitles_when_editing_one_of_600() {
 }
 
 #[test]
-fn lut_asset_color_grade_defaults_relink_and_remove_cascade() {
-    let mut engine = ProjectEngine::new(Project::new(CanvasSettings::default())).unwrap();
-    let lut = Asset::new(
-        AssetId::from("lut1"),
-        AssetKind::Lut,
-        "look.cube",
-        "/luts/look.cube",
-        AssetMetadata::default(),
-    );
-    let mut non_lut_grade = Effect::new(EffectId::from("g1"), EffectKind::color_grade());
+fn color_grade_defaults_match_animated_fixture() {
+    let non_lut_grade = Effect::new(EffectId::from("g1"), EffectKind::color_grade());
     if let EffectKind::ColorGrade {
         exposure,
         contrast,
@@ -944,8 +1088,22 @@ fn lut_asset_color_grade_defaults_relink_and_remove_cascade() {
     } else {
         panic!("expected color grade");
     }
-    non_lut_grade.kind = EffectKind::color_grade();
+}
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn lut_engine() -> ProjectEngine {
+    let mut engine = ProjectEngine::new(Project::new(CanvasSettings::default())).unwrap();
+    let lut = Asset::new(
+        AssetId::from("lut1"),
+        AssetKind::Lut,
+        "look.cube",
+        "/luts/look.cube",
+        AssetMetadata::default(),
+    );
+    let grade = Effect::new(EffectId::from("g1"), EffectKind::color_grade());
     engine
         .apply(Transaction::new(
             "add clip and lut",
@@ -970,7 +1128,7 @@ fn lut_asset_color_grade_defaults_relink_and_remove_cascade() {
                 },
                 EditCommand::AddEffect {
                     clip_id: ClipId::from("c1"),
-                    effect: non_lut_grade,
+                    effect: grade,
                     index: None,
                 },
                 EditCommand::SetProperty {
@@ -983,6 +1141,12 @@ fn lut_asset_color_grade_defaults_relink_and_remove_cascade() {
             ],
         ))
         .unwrap();
+    engine
+}
+
+#[test]
+fn lut_asset_reference_blocks_removal_and_relinks() {
+    let mut engine = lut_engine();
 
     // RemoveAsset must fail while referenced by ColorGrade.lut_asset_id.
     assert!(matches!(
@@ -1017,6 +1181,11 @@ fn lut_asset_color_grade_defaults_relink_and_remove_cascade() {
             .relative_path,
         "luts/teal.cube"
     );
+}
+
+#[test]
+fn clearing_lut_reference_allows_remove_and_undo() {
+    let mut engine = lut_engine();
 
     // Clearing lut_asset_id and removing the asset succeeds in one transaction and cleanly undoes.
     engine
@@ -1053,11 +1222,7 @@ fn lut_asset_color_grade_defaults_relink_and_remove_cascade() {
 }
 
 #[test]
-fn export_presets_defaults_and_encoder_capability_validation() {
-    use kerframe_core::{
-        AudioCodec, EncoderCapabilities, EncoderSpeed, ExportPreset, RateControlKind,
-    };
-
+fn export_preset_defaults_and_youtube_master_presets() {
     let mp4 = ExportConfig {
         output_path: "video.mp4".to_owned(),
         ..ExportConfig::default()
@@ -1109,7 +1274,10 @@ fn export_presets_defaults_and_encoder_capability_validation() {
     assert!(master.pixel_format.is_10bit());
     assert_eq!(master.encoder_speed, EncoderSpeed::Quality);
     master.validate().unwrap();
+}
 
+#[test]
+fn discord_preset_mute_and_bitrate_calculation() {
     let discord = ExportPreset::Discord10Mb
         .build_config("discord.mp4", 60_000_000, true)
         .unwrap();
@@ -1146,7 +1314,10 @@ fn export_presets_defaults_and_encoder_capability_validation() {
     assert!(ExportPreset::calculate_bitrate_kbps(1_000_000, -100, 96).is_err());
     assert!(ExportPreset::calculate_bitrate_kbps(10 * 1024 * 1024, 3_600_000_000, 96).is_err());
     assert!(ExportPreset::calculate_bitrate_kbps(10 * 1024 * 1024, 1_000, 96).is_ok());
+}
 
+#[test]
+fn export_config_rejects_invalid_rate_audio_loudness_options_and_range() {
     let mut invalid = ExportConfig {
         rate_control: RateControl::Crf { crf: f32::NAN },
         ..ExportConfig::default()
@@ -1194,7 +1365,14 @@ fn export_presets_defaults_and_encoder_capability_validation() {
     assert!(invalid.validate().is_err());
     invalid.range = Some((200, 100));
     assert!(invalid.validate().is_err());
+}
 
+#[test]
+fn encoder_capabilities_reject_crf_and_oversized_output() {
+    let mp4 = ExportConfig {
+        output_path: "video.mp4".to_owned(),
+        ..ExportConfig::default()
+    };
     let openh264 = EncoderInfo {
         id: "libopenh264".to_owned(),
         codec: "h264".to_owned(),

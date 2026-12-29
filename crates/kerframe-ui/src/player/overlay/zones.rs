@@ -83,106 +83,120 @@ pub fn safe_zone_instances(
     match mode {
         SafeZoneMode::Off => {}
         SafeZoneMode::Broadcast16x9 => {
-            let action = inset_rect(canvas, 0.05, 0.05);
-            rect_segments(&mut out, action, token_color(guide, 1.0), thickness, 0.0);
-            let title = inset_rect(canvas, 0.10, 0.10);
-            rect_segments(
-                &mut out,
-                title,
-                token_color(guide, 0.9),
-                thickness,
-                6.0 * scale,
-            );
-            let center = Vec2::new(
-                canvas.x + canvas.width * 0.5,
-                canvas.y + canvas.height * 0.5,
-            );
-            let arm = 6.0 * scale;
-            out.push(OverlayInstance::segment(
-                Vec2::new(center.x - arm, center.y),
-                Vec2::new(center.x + arm, center.y),
-                thickness,
-                0.0,
-                token_color(guide, 1.0),
-            ));
-            out.push(OverlayInstance::segment(
-                Vec2::new(center.x, center.y - arm),
-                Vec2::new(center.x, center.y + arm),
-                thickness,
-                0.0,
-                token_color(guide, 1.0),
-            ));
+            broadcast_zone_instances(&mut out, canvas, guide, thickness, scale);
         }
         SafeZoneMode::VerticalShorts9x16 => {
-            let vertical_canvas = canvas.height > canvas.width;
-            let zone = if vertical_canvas {
-                canvas
-            } else {
-                let width = (canvas.height * 9.0 / 16.0).min(canvas.width);
-                let x = canvas.x + (canvas.width - width) * 0.5;
-                let zone = Rectangle {
-                    x,
-                    y: canvas.y,
-                    width,
-                    height: canvas.height,
-                };
-                // Vertical 9:16 crop boundaries.
-                out.push(OverlayInstance::segment(
-                    Vec2::new(zone.x, canvas.y),
-                    Vec2::new(zone.x, canvas.y + canvas.height),
-                    thickness,
-                    0.0,
-                    token_color(guide, 0.9),
-                ));
-                out.push(OverlayInstance::segment(
-                    Vec2::new(zone.x + zone.width, canvas.y),
-                    Vec2::new(zone.x + zone.width, canvas.y + canvas.height),
-                    thickness,
-                    0.0,
-                    token_color(guide, 0.9),
-                ));
-                zone
-            };
-            let fill = token_color(guide, 0.18);
-            let border = token_color(guide, 0.85);
-            let top = Rectangle {
-                x: zone.x,
-                y: zone.y,
-                width: zone.width,
-                height: zone.height * 0.12,
-            };
-            let right = Rectangle {
-                x: zone.x + zone.width * 0.82,
-                y: zone.y + zone.height * 0.45,
-                width: zone.width * 0.18,
-                height: zone.height * 0.33,
-            };
-            let bottom = Rectangle {
-                x: zone.x,
-                y: zone.y + zone.height * 0.78,
-                width: zone.width,
-                height: zone.height * 0.22,
-            };
-            filled_zone(&mut out, top, fill, border, thickness);
-            filled_zone(&mut out, right, fill, border, thickness);
-            filled_zone(&mut out, bottom, fill, border, thickness);
-            // Content safe contour inside the free area.
-            let content = Rectangle {
-                x: zone.x + zone.width * 0.05,
-                y: zone.y + zone.height * 0.15,
-                width: zone.width * 0.72,
-                height: zone.height * 0.60,
-            };
-            rect_segments(
-                &mut out,
-                content,
-                token_color(guide, 0.95),
-                thickness,
-                5.0 * scale,
-            );
+            shorts_zone_instances(&mut out, canvas, guide, thickness, scale);
         }
     }
     out
+}
+
+fn broadcast_zone_instances(
+    out: &mut Vec<OverlayInstance>,
+    canvas: Rectangle,
+    guide: HexColor,
+    thickness: f32,
+    scale: f32,
+) {
+    let action = inset_rect(canvas, 0.05, 0.05);
+    rect_segments(out, action, token_color(guide, 1.0), thickness, 0.0);
+    let title = inset_rect(canvas, 0.10, 0.10);
+    rect_segments(out, title, token_color(guide, 0.9), thickness, 6.0 * scale);
+    let center = Vec2::new(
+        canvas.x + canvas.width * 0.5,
+        canvas.y + canvas.height * 0.5,
+    );
+    let arm = 6.0 * scale;
+    out.push(OverlayInstance::segment(
+        Vec2::new(center.x - arm, center.y),
+        Vec2::new(center.x + arm, center.y),
+        thickness,
+        0.0,
+        token_color(guide, 1.0),
+    ));
+    out.push(OverlayInstance::segment(
+        Vec2::new(center.x, center.y - arm),
+        Vec2::new(center.x, center.y + arm),
+        thickness,
+        0.0,
+        token_color(guide, 1.0),
+    ));
+}
+
+fn shorts_zone_instances(
+    out: &mut Vec<OverlayInstance>,
+    canvas: Rectangle,
+    guide: HexColor,
+    thickness: f32,
+    scale: f32,
+) {
+    let vertical_canvas = canvas.height > canvas.width;
+    let zone = if vertical_canvas {
+        canvas
+    } else {
+        let width = (canvas.height * 9.0 / 16.0).min(canvas.width);
+        let x = canvas.x + (canvas.width - width) * 0.5;
+        let zone = Rectangle {
+            x,
+            y: canvas.y,
+            width,
+            height: canvas.height,
+        };
+        // Vertical 9:16 crop boundaries.
+        out.push(OverlayInstance::segment(
+            Vec2::new(zone.x, canvas.y),
+            Vec2::new(zone.x, canvas.y + canvas.height),
+            thickness,
+            0.0,
+            token_color(guide, 0.9),
+        ));
+        out.push(OverlayInstance::segment(
+            Vec2::new(zone.x + zone.width, canvas.y),
+            Vec2::new(zone.x + zone.width, canvas.y + canvas.height),
+            thickness,
+            0.0,
+            token_color(guide, 0.9),
+        ));
+        zone
+    };
+    let fill = token_color(guide, 0.18);
+    let border = token_color(guide, 0.85);
+    let top = Rectangle {
+        x: zone.x,
+        y: zone.y,
+        width: zone.width,
+        height: zone.height * 0.12,
+    };
+    let right = Rectangle {
+        x: zone.x + zone.width * 0.82,
+        y: zone.y + zone.height * 0.45,
+        width: zone.width * 0.18,
+        height: zone.height * 0.33,
+    };
+    let bottom = Rectangle {
+        x: zone.x,
+        y: zone.y + zone.height * 0.78,
+        width: zone.width,
+        height: zone.height * 0.22,
+    };
+    filled_zone(out, top, fill, border, thickness);
+    filled_zone(out, right, fill, border, thickness);
+    filled_zone(out, bottom, fill, border, thickness);
+    // Content safe contour inside the free area.
+    let content = Rectangle {
+        x: zone.x + zone.width * 0.05,
+        y: zone.y + zone.height * 0.15,
+        width: zone.width * 0.72,
+        height: zone.height * 0.60,
+    };
+    rect_segments(
+        out,
+        content,
+        token_color(guide, 0.95),
+        thickness,
+        5.0 * scale,
+    );
 }
 
 fn inset_rect(rect: Rectangle, fx: f32, fy: f32) -> Rectangle {

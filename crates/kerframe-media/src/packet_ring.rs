@@ -471,6 +471,17 @@ struct RingInner {
 }
 
 /// One shared demuxer with a bounded compressed-packet ring.
+#[derive(Clone, Copy)]
+struct SessionWindowQuery {
+    stream_index: u32,
+    stream_i32: i32,
+    is_video: bool,
+    target: TimeUs,
+    span_us: TimeUs,
+    keyframe_only: bool,
+    require_full_span: bool,
+}
+
 pub struct SharedPacketRing {
     inner: Arc<RingInner>,
 }
@@ -658,7 +669,15 @@ impl SharedPacketRing {
                 self.inner.path.display()
             ))
         })?;
-        let is_video = timing.is_video;
+        let query = SessionWindowQuery {
+            stream_index,
+            stream_i32,
+            is_video: timing.is_video,
+            target,
+            span_us,
+            keyframe_only,
+            require_full_span,
+        };
 
         if let Some(cursor) = after {
             if let Some(reason) = state.cursor_stale_reason(cursor) {
@@ -666,103 +685,180 @@ impl SharedPacketRing {
             }
             return self.continue_session_window(
                 &mut state,
-                stream_i32,
-                is_video,
-                target,
-                span_us,
-                keyframe_only,
+                query.stream_i32,
+                query.is_video,
+                query.target,
+                query.span_us,
+                query.keyframe_only,
                 cursor,
                 timing,
-                require_full_span,
+                query.require_full_span,
             );
         }
 
-        if state.initial_cache_hit(
-            stream_i32,
-            is_video,
-            target,
-            span_us,
-            keyframe_only,
-            require_full_span,
-        ) {
-            let (packets, last_seq) = collect_cached_with_last_seq(
-                &state,
-                &[],
-                stream_i32,
-                target,
-                span_us,
-                keyframe_only,
-            )?;
-            if !packets.is_empty() {
-                self.inner.hits.fetch_add(1, Ordering::Relaxed);
-                let cursor = last_seq.map(|seq| PacketRingCursor {
-                    generation: state.generation,
-                    seq,
-                });
-                let eof = state.eof
-                    && !last_seq.is_some_and(|seq| state.stream_has_packets_after(stream_i32, seq));
-                return Ok(SessionRingWindow {
-                    window: RingWindow {
-                        packets,
-                        seeked: false,
-                        read: false,
-                        cache_hit: true,
-                    },
-                    cursor,
-                    eof,
-                });
-            }
+        if let Some(window) = self.cached_session_window(&state, &query)? {
+            return Ok(window);
         }
 
         self.inner.misses.fetch_add(1, Ordering::Relaxed);
-        let mut seeked = false;
-        let mut read_any = false;
+        let seeked = self.prepare_fresh_window(&mut state, &query, timing)?;
+        let (prefix, read_any) = self.read_fresh_window(&mut state, &query, timing)?;
+        if prefix.trimmed {
+            state.compute_spans();
+        }
+        self.publish_cache_span(&state);
+        let (packets, last_seq) = collect_cached_with_last_seq(
+            &state,
+            &prefix.packets,
+            query.stream_i32,
+            query.target,
+            query.span_us,
+            query.keyframe_only,
+        )?;
+        if packets.is_empty() {
+            return Err(MediaError::Decode(format!(
+                "shared packet reader found no packets for stream {} near {}us",
+                query.stream_index, query.target
+            )));
+        }
+        let cursor = last_seq.map(|seq| PacketRingCursor {
+            generation: state.generation,
+            seq,
+        });
+        let eof = state.eof
+            && !last_seq.is_some_and(|seq| state.stream_has_packets_after(query.stream_i32, seq));
+        state.trim_to_budget();
+        self.publish_cache_span(&state);
+        Ok(SessionRingWindow {
+            window: RingWindow {
+                packets,
+                seeked,
+                read: read_any,
+                cache_hit: false,
+            },
+            cursor,
+            eof,
+        })
+    }
 
-        let stream_span = state.stream_spans.get(&stream_i32).copied();
-        let has_start = if is_video {
-            state.cached_keyframe_before(stream_i32, target).is_some()
+    fn cached_session_window(
+        &self,
+        state: &RingState,
+        query: &SessionWindowQuery,
+    ) -> Result<Option<SessionRingWindow>, MediaError> {
+        if !state.initial_cache_hit(
+            query.stream_i32,
+            query.is_video,
+            query.target,
+            query.span_us,
+            query.keyframe_only,
+            query.require_full_span,
+        ) {
+            return Ok(None);
+        }
+        let (packets, last_seq) = collect_cached_with_last_seq(
+            state,
+            &[],
+            query.stream_i32,
+            query.target,
+            query.span_us,
+            query.keyframe_only,
+        )?;
+        if packets.is_empty() {
+            return Ok(None);
+        }
+        self.inner.hits.fetch_add(1, Ordering::Relaxed);
+        let cursor = last_seq.map(|seq| PacketRingCursor {
+            generation: state.generation,
+            seq,
+        });
+        let eof = state.eof
+            && !last_seq.is_some_and(|seq| state.stream_has_packets_after(query.stream_i32, seq));
+        Ok(Some(SessionRingWindow {
+            window: RingWindow {
+                packets,
+                seeked: false,
+                read: false,
+                cache_hit: true,
+            },
+            cursor,
+            eof,
+        }))
+    }
+
+    fn prepare_fresh_window(
+        &self,
+        state: &mut RingState,
+        query: &SessionWindowQuery,
+        timing: StreamTiming,
+    ) -> Result<bool, MediaError> {
+        let stream_span = state.stream_spans.get(&query.stream_i32).copied();
+        let has_start = if query.is_video {
+            state
+                .cached_keyframe_before(query.stream_i32, query.target)
+                .is_some()
         } else {
             state.from_start
-                || stream_span.is_some_and(|(min, _)| min <= frame_target_ceiling(target))
+                || stream_span.is_some_and(|(min, _)| min <= frame_target_ceiling(query.target))
         };
-        let can_continue_forward = !keyframe_only
+        let can_continue_forward = !query.keyframe_only
             && !state.cache.is_empty()
             && !state.eof
             && has_start
             && stream_span
-                .is_some_and(|(_, max)| target <= max.saturating_add(PACKET_TIME_CLUSTER_US));
-
-        if !can_continue_forward {
-            // A fresh demuxer is already positioned at the container start; reading forward
-            // reaches any target inside the first ring window without an av_seek_frame call.
-            let already_at_start = state.at_start && target <= span_us && !keyframe_only;
-            state.clear_cache();
-            self.publish_cache_span(&state);
-            state.eof = false;
-            if !already_at_start {
-                state.at_start = false;
-                let seek_ts =
-                    seek_target_ts(state.base_us, timing.time_base, target.saturating_add(1));
-                let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
-                if state.format.seek(stream_i32, seek_ts, flags).is_err() {
-                    let fallback_ts = base_stream_ts(state.base_us, timing.time_base).min(0);
-                    if state.format.seek(stream_i32, fallback_ts, flags).is_err() {
-                        return Err(MediaError::Decode(format!(
-                            "shared packet reader could not seek {} stream {stream_index} near {target}us",
-                            self.inner.path.display()
-                        )));
-                    }
-                }
-                seeked = true;
-                self.inner.seeks.fetch_add(1, Ordering::Relaxed);
-            }
-            state.from_start = already_at_start || (target == 0 && !keyframe_only);
+                .is_some_and(|(_, max)| query.target <= max.saturating_add(PACKET_TIME_CLUSTER_US));
+        if can_continue_forward {
+            return Ok(false);
         }
+        // A fresh demuxer is already positioned at the container start; reading forward
+        // reaches any target inside the first ring window without an av_seek_frame call.
+        let already_at_start =
+            state.at_start && query.target <= query.span_us && !query.keyframe_only;
+        state.clear_cache();
+        self.publish_cache_span(state);
+        state.eof = false;
+        let mut seeked = false;
+        if !already_at_start {
+            state.at_start = false;
+            let seek_ts = seek_target_ts(
+                state.base_us,
+                timing.time_base,
+                query.target.saturating_add(1),
+            );
+            let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
+            if state.format.seek(query.stream_i32, seek_ts, flags).is_err() {
+                let fallback_ts = base_stream_ts(state.base_us, timing.time_base).min(0);
+                if state
+                    .format
+                    .seek(query.stream_i32, fallback_ts, flags)
+                    .is_err()
+                {
+                    return Err(MediaError::Decode(format!(
+                        "shared packet reader could not seek {} stream {} near {}us",
+                        self.inner.path.display(),
+                        query.stream_index,
+                        query.target
+                    )));
+                }
+            }
+            seeked = true;
+            self.inner.seeks.fetch_add(1, Ordering::Relaxed);
+        }
+        state.from_start = already_at_start || (query.target == 0 && !query.keyframe_only);
+        Ok(seeked)
+    }
 
-        let ceiling = frame_target_ceiling(target);
-        let window_end = target.saturating_add(span_us);
-        let mut prefix = WindowPrefix::new(stream_i32, 0);
+    fn read_fresh_window(
+        &self,
+        state: &mut RingState,
+        query: &SessionWindowQuery,
+        timing: StreamTiming,
+    ) -> Result<(WindowPrefix, bool), MediaError> {
+        let ceiling = frame_target_ceiling(query.target);
+        let window_end = query.target.saturating_add(query.span_us);
+        let mut prefix = WindowPrefix::new(query.stream_i32, 0);
         let mut found_keyframe_only = false;
+        let mut read_any = false;
         let mut max_packets = PACKET_RING_PACKET_LIMIT.saturating_mul(2);
         while max_packets > 0 && !state.eof {
             max_packets -= 1;
@@ -774,7 +870,11 @@ impl SharedPacketRing {
                     break;
                 }
                 Err(error) => {
-                    if state.cache.iter().any(|c| c.stream_index == stream_i32) {
+                    if state
+                        .cache
+                        .iter()
+                        .any(|c| c.stream_index == query.stream_i32)
+                    {
                         tracing::debug!(%error, "shared packet reader read error after cached packets");
                         state.eof = true;
                         break;
@@ -794,9 +894,9 @@ impl SharedPacketRing {
             let packet_pts = pts_us;
             state
                 .push_packet(&mut prefix, packet, index, pts_us, key)
-                .inspect_err(|_| self.publish_cache_span(&state))?;
-            if index == stream_i32 {
-                if keyframe_only {
+                .inspect_err(|_| self.publish_cache_span(state))?;
+            if index == query.stream_i32 {
+                if query.keyframe_only {
                     if key && packet_pts.is_some_and(|pts| pts <= ceiling) {
                         found_keyframe_only = true;
                         break;
@@ -811,44 +911,10 @@ impl SharedPacketRing {
                 }
             }
         }
-        if keyframe_only && !found_keyframe_only {
+        if query.keyframe_only && !found_keyframe_only {
             // Fall back to whatever keyframe/packet the cache collected.
         }
-        if prefix.trimmed {
-            state.compute_spans();
-        }
-        self.publish_cache_span(&state);
-        let (packets, last_seq) = collect_cached_with_last_seq(
-            &state,
-            &prefix.packets,
-            stream_i32,
-            target,
-            span_us,
-            keyframe_only,
-        )?;
-        if packets.is_empty() {
-            return Err(MediaError::Decode(format!(
-                "shared packet reader found no packets for stream {stream_index} near {target}us"
-            )));
-        }
-        let cursor = last_seq.map(|seq| PacketRingCursor {
-            generation: state.generation,
-            seq,
-        });
-        let eof = state.eof
-            && !last_seq.is_some_and(|seq| state.stream_has_packets_after(stream_i32, seq));
-        state.trim_to_budget();
-        self.publish_cache_span(&state);
-        Ok(SessionRingWindow {
-            window: RingWindow {
-                packets,
-                seeked,
-                read: read_any,
-                cache_hit: false,
-            },
-            cursor,
-            eof,
-        })
+        Ok((prefix, read_any))
     }
 
     #[expect(

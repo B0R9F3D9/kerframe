@@ -3,7 +3,9 @@
 use super::super::InspectorHost;
 use iced::widget::{column, row, text_input};
 use iced::{Alignment, Element, Fill};
-use kerframe_core::{BlendMode, FitMode, PropertyChange, TextAlign, TimeRemap};
+use kerframe_core::{
+    BlendMode, Clip, ClipId, FitMode, Project, PropertyChange, TextAlign, TextClipData, TimeRemap,
+};
 
 use super::super::model::{HexColorTarget, InspectorField};
 use super::super::{
@@ -29,103 +31,137 @@ pub(crate) fn inspector_video_tab<'a>(host: &'a impl InspectorHost) -> Element<'
         return inspector_empty_state(host, "Select a video or text clip");
     }
     let id = clip_id.clone();
-    let enabled = clip.enabled;
+    let mut sections = vec![
+        section(
+            host,
+            "video.transform",
+            "Transform",
+            video_transform_rows(host, &id, clip),
+        ),
+        section(host, "video.crop", "Crop", video_crop_rows(host, &id)),
+        section(
+            host,
+            "video.compositing",
+            "Compositing & Fades",
+            video_compositing_rows(host, &id, clip),
+        ),
+        section(
+            host,
+            "video.style",
+            "Style",
+            video_style_rows(host, &id, clip),
+        ),
+        section(
+            host,
+            "video.speed",
+            "Speed",
+            video_speed_rows(host, &id, clip),
+        ),
+    ];
+    if let Some(text_section) = video_text_section(host, &id, clip, project, s) {
+        sections.push(text_section);
+    }
+    column(sections).spacing(6. * s).width(Fill).into()
+}
+
+fn video_transform_rows<'a>(
+    host: &'a impl InspectorHost,
+    id: &ClipId,
+    clip: &Clip,
+) -> Vec<Element<'a, Message>> {
     let fit = clip.transform.fit;
     let flip_x = clip.transform.flip_x;
     let flip_y = clip.transform.flip_y;
-    let blend = clip.transform.blend_mode;
-    let remap = clip.time_remap.clone();
-    let border_color = clip.layer_params.border_color;
-    let mut sections: Vec<Element<'a, Message>> = Vec::new();
-    sections.push(section(
-        host,
-        "video.transform",
-        "Transform",
-        vec![
-            scrub_row(
+    vec![
+        scrub_row(
+            host,
+            "Position X",
+            InspectorField::PositionX(id.clone()),
+            0.005,
+        ),
+        scrub_row(
+            host,
+            "Position Y",
+            InspectorField::PositionY(id.clone()),
+            0.005,
+        ),
+        scrub_row(host, "Scale", InspectorField::Scale(id.clone()), 0.5),
+        scrub_row(host, "Rotation", InspectorField::Rotation(id.clone()), 0.5),
+        scrub_row(host, "Anchor X", InspectorField::AnchorX(id.clone()), 0.005),
+        scrub_row(host, "Anchor Y", InspectorField::AnchorY(id.clone()), 0.005),
+        selector_row(
+            host,
+            "Fit",
+            segmented_row(
                 host,
-                "Position X",
-                InspectorField::PositionX(id.clone()),
-                0.005,
+                vec![
+                    host.insp_segment_button(
+                        "Contain",
+                        fit == FitMode::Contain,
+                        Message::Property(Box::new(PropertyChange::TransformFit {
+                            clip_id: id.clone(),
+                            value: FitMode::Contain,
+                        })),
+                    ),
+                    host.insp_segment_button(
+                        "Cover",
+                        fit == FitMode::Cover,
+                        Message::Property(Box::new(PropertyChange::TransformFit {
+                            clip_id: id.clone(),
+                            value: FitMode::Cover,
+                        })),
+                    ),
+                ],
             ),
-            scrub_row(
+        ),
+        selector_row(
+            host,
+            "Flip",
+            segmented_row(
                 host,
-                "Position Y",
-                InspectorField::PositionY(id.clone()),
-                0.005,
-            ),
-            scrub_row(host, "Scale", InspectorField::Scale(id.clone()), 0.5),
-            scrub_row(host, "Rotation", InspectorField::Rotation(id.clone()), 0.5),
-            scrub_row(host, "Anchor X", InspectorField::AnchorX(id.clone()), 0.005),
-            scrub_row(host, "Anchor Y", InspectorField::AnchorY(id.clone()), 0.005),
-            selector_row(
-                host,
-                "Fit",
-                segmented_row(
-                    host,
-                    vec![
-                        host.insp_segment_button(
-                            "Contain",
-                            fit == FitMode::Contain,
-                            Message::Property(Box::new(PropertyChange::TransformFit {
-                                clip_id: id.clone(),
-                                value: FitMode::Contain,
-                            })),
-                        ),
-                        host.insp_segment_button(
-                            "Cover",
-                            fit == FitMode::Cover,
-                            Message::Property(Box::new(PropertyChange::TransformFit {
-                                clip_id: id.clone(),
-                                value: FitMode::Cover,
-                            })),
-                        ),
-                    ],
-                ),
-            ),
-            selector_row(
-                host,
-                "Flip",
-                segmented_row(
-                    host,
-                    vec![
-                        host.insp_segment_button(
-                            "Flip H",
-                            flip_x,
-                            Message::Property(Box::new(PropertyChange::TransformFlip {
-                                clip_id: id.clone(),
-                                flip_x: !flip_x,
-                                flip_y,
-                            })),
-                        ),
-                        host.insp_segment_button(
-                            "Flip V",
+                vec![
+                    host.insp_segment_button(
+                        "Flip H",
+                        flip_x,
+                        Message::Property(Box::new(PropertyChange::TransformFlip {
+                            clip_id: id.clone(),
+                            flip_x: !flip_x,
                             flip_y,
-                            Message::Property(Box::new(PropertyChange::TransformFlip {
-                                clip_id: id.clone(),
-                                flip_x,
-                                flip_y: !flip_y,
-                            })),
-                        ),
-                    ],
-                ),
+                        })),
+                    ),
+                    host.insp_segment_button(
+                        "Flip V",
+                        flip_y,
+                        Message::Property(Box::new(PropertyChange::TransformFlip {
+                            clip_id: id.clone(),
+                            flip_x,
+                            flip_y: !flip_y,
+                        })),
+                    ),
+                ],
             ),
-        ],
-    ));
-    sections.push(section(
-        host,
-        "video.crop",
-        "Crop",
-        vec![
-            scrub_row(host, "Left", InspectorField::CropLeft(id.clone()), 0.2),
-            scrub_row(host, "Right", InspectorField::CropRight(id.clone()), 0.2),
-            scrub_row(host, "Top", InspectorField::CropTop(id.clone()), 0.2),
-            scrub_row(host, "Bottom", InspectorField::CropBottom(id.clone()), 0.2),
-        ],
-    ));
+        ),
+    ]
+}
+
+fn video_crop_rows<'a>(host: &'a impl InspectorHost, id: &ClipId) -> Vec<Element<'a, Message>> {
+    vec![
+        scrub_row(host, "Left", InspectorField::CropLeft(id.clone()), 0.2),
+        scrub_row(host, "Right", InspectorField::CropRight(id.clone()), 0.2),
+        scrub_row(host, "Top", InspectorField::CropTop(id.clone()), 0.2),
+        scrub_row(host, "Bottom", InspectorField::CropBottom(id.clone()), 0.2),
+    ]
+}
+
+fn video_compositing_rows<'a>(
+    host: &'a impl InspectorHost,
+    id: &ClipId,
+    clip: &Clip,
+) -> Vec<Element<'a, Message>> {
+    let enabled = clip.enabled;
+    let blend = clip.transform.blend_mode;
     let blend_labels = ["Normal", "Add", "Screen", "Multiply"];
     let blend_current = blend_label(blend).to_owned();
-    let blend_clip = id.clone();
     let options: Vec<String> = blend_labels.iter().map(|v| (*v).to_owned()).collect();
     let pick = pick_list_control(host, options, Some(blend_current), {
         let clip_id = id.clone();
@@ -136,11 +172,11 @@ pub(crate) fn inspector_video_tab<'a>(host: &'a impl InspectorHost) -> Element<'
             }))
         }
     });
-    let current_blend = blend;
+    let blend_clip = id.clone();
     let blend_wheel = wheel_pick(
         pick,
         Box::new(move |forward| {
-            let next = match (current_blend, forward) {
+            let next = match (blend, forward) {
                 (BlendMode::Normal, true) => BlendMode::Add,
                 (BlendMode::Add, true) => BlendMode::Screen,
                 (BlendMode::Screen, true) => BlendMode::Multiply,
@@ -156,66 +192,71 @@ pub(crate) fn inspector_video_tab<'a>(host: &'a impl InspectorHost) -> Element<'
             })))
         }),
     );
-    sections.push(section(
-        host,
-        "video.compositing",
-        "Compositing & Fades",
-        vec![
-            scrub_row(host, "Opacity", InspectorField::Opacity(id.clone()), 0.5),
-            selector_row(host, "Blend Mode", blend_wheel),
-            scrub_row(
-                host,
-                "Fade In",
-                InspectorField::VideoFadeIn(id.clone()),
-                100.0,
+    vec![
+        scrub_row(host, "Opacity", InspectorField::Opacity(id.clone()), 0.5),
+        selector_row(host, "Blend Mode", blend_wheel),
+        scrub_row(
+            host,
+            "Fade In",
+            InspectorField::VideoFadeIn(id.clone()),
+            100.0,
+        ),
+        scrub_row(
+            host,
+            "Fade Out",
+            InspectorField::VideoFadeOut(id.clone()),
+            100.0,
+        ),
+        selector_row(
+            host,
+            "Enabled",
+            host.insp_segment_button(
+                "Clip Enabled",
+                enabled,
+                Message::Property(Box::new(PropertyChange::ClipEnabled {
+                    clip_id: id.clone(),
+                    enabled: !enabled,
+                })),
             ),
-            scrub_row(
-                host,
-                "Fade Out",
-                InspectorField::VideoFadeOut(id.clone()),
-                100.0,
-            ),
-            selector_row(
-                host,
-                "Enabled",
-                host.insp_segment_button(
-                    "Clip Enabled",
-                    enabled,
-                    Message::Property(Box::new(PropertyChange::ClipEnabled {
-                        clip_id: id.clone(),
-                        enabled: !enabled,
-                    })),
-                ),
-            ),
-        ],
-    ));
-    sections.push(section(
-        host,
-        "video.style",
-        "Style",
-        vec![
-            scrub_row(
-                host,
-                "Corner Radius",
-                InspectorField::CornerRadius(id.clone()),
-                0.002,
-            ),
-            scrub_row(
-                host,
-                "Border Width",
-                InspectorField::BorderWidth(id.clone()),
-                0.002,
-            ),
-            hex_color_row(
-                host,
-                "Border Color",
-                HexColorTarget::Border(id.clone()),
-                border_color,
-            ),
-        ],
-    ));
-    let mut speed_rows = vec![info_row(host, "Mode", time_remap_label(&remap), None)];
-    if let TimeRemap::Constant { .. } = &remap {
+        ),
+    ]
+}
+
+fn video_style_rows<'a>(
+    host: &'a impl InspectorHost,
+    id: &ClipId,
+    clip: &Clip,
+) -> Vec<Element<'a, Message>> {
+    vec![
+        scrub_row(
+            host,
+            "Corner Radius",
+            InspectorField::CornerRadius(id.clone()),
+            0.002,
+        ),
+        scrub_row(
+            host,
+            "Border Width",
+            InspectorField::BorderWidth(id.clone()),
+            0.002,
+        ),
+        hex_color_row(
+            host,
+            "Border Color",
+            HexColorTarget::Border(id.clone()),
+            clip.layer_params.border_color,
+        ),
+    ]
+}
+
+fn video_speed_rows<'a>(
+    host: &'a impl InspectorHost,
+    id: &ClipId,
+    clip: &Clip,
+) -> Vec<Element<'a, Message>> {
+    let remap = &clip.time_remap;
+    let mut speed_rows = vec![info_row(host, "Mode", time_remap_label(remap), None)];
+    if let TimeRemap::Constant { .. } = remap {
         speed_rows.push(scrub_row(
             host,
             "Speed",
@@ -223,7 +264,7 @@ pub(crate) fn inspector_video_tab<'a>(host: &'a impl InspectorHost) -> Element<'
             0.01,
         ));
     }
-    let reverse_active = match &remap {
+    let reverse_active = match remap {
         TimeRemap::Constant { reverse, .. } | TimeRemap::SpeedCurve { reverse, .. } => *reverse,
         TimeRemap::FreezeFrame { .. } => false,
     };
@@ -249,115 +290,154 @@ pub(crate) fn inspector_video_tab<'a>(host: &'a impl InspectorHost) -> Element<'
             ],
         ),
     ));
-    sections.push(section(host, "video.speed", "Speed", speed_rows));
-    if let Some(data) = text_clip_data(clip) {
-        let key = super::super::text_content_key(&id);
-        let draft = host
-            .insp_inspector()
-            .draft(&key)
-            .map(str::to_owned)
-            .unwrap_or_else(|| data.text.clone());
-        let clip_for_input = id.clone();
-        let clip_for_submit = id.clone();
-        let tokens = host.insp_tokens().clone();
-        let text_input = text_input("Text", &draft)
-            .size(style::FONT_HUD * s)
-            .padding([3. * s, 5. * s])
-            .on_input(move |text| Message::InspectorTextContentInput {
-                clip_id: clip_for_input.clone(),
-                text,
-            })
-            .on_submit(Message::InspectorTextContentSubmit(clip_for_submit))
-            .style(move |_, status| {
-                style::input_numeric(
-                    &tokens,
-                    matches!(status, text_input::Status::Focused { .. }),
-                )
-            });
-        let bold = data.style.bold;
-        let italic = data.style.italic;
-        let align = data.style.align;
-        let bold_cmd = text_style_command(project, &id, |style| style.bold = !bold);
-        let italic_cmd = text_style_command(project, &id, |style| style.italic = !italic);
-        let align_left = text_style_command(project, &id, |style| style.align = TextAlign::Left);
-        let align_center =
-            text_style_command(project, &id, |style| style.align = TextAlign::Center);
-        let align_right = text_style_command(project, &id, |style| style.align = TextAlign::Right);
-        let mut style_row = row![].spacing(2. * s).align_y(Alignment::Center);
-        if let Some(command) = bold_cmd {
-            style_row = style_row.push(host.insp_segment_button(
-                "Bold",
-                bold,
-                Message::InspectorCommand {
-                    label: "Text style",
-                    command: Box::new(command),
-                },
-            ));
-        }
-        if let Some(command) = italic_cmd {
-            style_row = style_row.push(host.insp_segment_button(
-                "Italic",
-                italic,
-                Message::InspectorCommand {
-                    label: "Text style",
-                    command: Box::new(command),
-                },
-            ));
-        }
-        let mut align_row = row![].spacing(2. * s).align_y(Alignment::Center);
-        if let Some(command) = align_left {
-            align_row = align_row.push(host.insp_segment_button(
-                "Left",
-                align == TextAlign::Left,
-                Message::InspectorCommand {
-                    label: "Text style",
-                    command: Box::new(command),
-                },
-            ));
-        }
-        if let Some(command) = align_center {
-            align_row = align_row.push(host.insp_segment_button(
-                "Center",
-                align == TextAlign::Center,
-                Message::InspectorCommand {
-                    label: "Text style",
-                    command: Box::new(command),
-                },
-            ));
-        }
-        if let Some(command) = align_right {
-            align_row = align_row.push(host.insp_segment_button(
-                "Right",
-                align == TextAlign::Right,
-                Message::InspectorCommand {
-                    label: "Text style",
-                    command: Box::new(command),
-                },
-            ));
-        }
-        sections.push(section(
-            host,
-            "video.text",
-            "Text",
-            vec![
-                selector_row(host, "Content", text_input.into()),
-                scrub_row(
-                    host,
-                    "Font Size",
-                    InspectorField::TextFontSize(id.clone()),
-                    0.002,
-                ),
-                scrub_row(
-                    host,
-                    "Outline",
-                    InspectorField::TextOutlineWidth(id.clone()),
-                    0.002,
-                ),
-                hex_color_row(host, "Color", HexColorTarget::Text(id), data.style.color),
-                selector_row(host, "Style", segmented_row(host, vec![style_row.into()])),
-                selector_row(host, "Align", segmented_row(host, vec![align_row.into()])),
-            ],
+    speed_rows
+}
+
+fn text_content_input<'a>(
+    host: &'a impl InspectorHost,
+    id: &ClipId,
+    data: &TextClipData,
+    s: f32,
+) -> Element<'a, Message> {
+    let key = super::super::text_content_key(id);
+    let draft = host
+        .insp_inspector()
+        .draft(&key)
+        .map(str::to_owned)
+        .unwrap_or_else(|| data.text.clone());
+    let clip_for_input = id.clone();
+    let clip_for_submit = id.clone();
+    let tokens = host.insp_tokens().clone();
+    text_input("Text", &draft)
+        .size(style::FONT_HUD * s)
+        .padding([3. * s, 5. * s])
+        .on_input(move |text| Message::InspectorTextContentInput {
+            clip_id: clip_for_input.clone(),
+            text,
+        })
+        .on_submit(Message::InspectorTextContentSubmit(clip_for_submit))
+        .style(move |_, status| {
+            style::input_numeric(
+                &tokens,
+                matches!(status, text_input::Status::Focused { .. }),
+            )
+        })
+        .into()
+}
+
+fn text_style_row<'a>(
+    host: &'a impl InspectorHost,
+    id: &ClipId,
+    data: &TextClipData,
+    project: &Project,
+    s: f32,
+) -> Element<'a, Message> {
+    let bold = data.style.bold;
+    let italic = data.style.italic;
+    let bold_cmd = text_style_command(project, id, |style| style.bold = !bold);
+    let italic_cmd = text_style_command(project, id, |style| style.italic = !italic);
+    let mut style_row = row![].spacing(2. * s).align_y(Alignment::Center);
+    if let Some(command) = bold_cmd {
+        style_row = style_row.push(host.insp_segment_button(
+            "Bold",
+            bold,
+            Message::InspectorCommand {
+                label: "Text style",
+                command: Box::new(command),
+            },
         ));
     }
-    column(sections).spacing(6. * s).width(Fill).into()
+    if let Some(command) = italic_cmd {
+        style_row = style_row.push(host.insp_segment_button(
+            "Italic",
+            italic,
+            Message::InspectorCommand {
+                label: "Text style",
+                command: Box::new(command),
+            },
+        ));
+    }
+    style_row.into()
+}
+
+fn text_align_row<'a>(
+    host: &'a impl InspectorHost,
+    id: &ClipId,
+    data: &TextClipData,
+    project: &Project,
+    s: f32,
+) -> Element<'a, Message> {
+    let align = data.style.align;
+    let commands = [
+        (
+            "Left",
+            TextAlign::Left,
+            text_style_command(project, id, |style| style.align = TextAlign::Left),
+        ),
+        (
+            "Center",
+            TextAlign::Center,
+            text_style_command(project, id, |style| style.align = TextAlign::Center),
+        ),
+        (
+            "Right",
+            TextAlign::Right,
+            text_style_command(project, id, |style| style.align = TextAlign::Right),
+        ),
+    ];
+    let mut align_row = row![].spacing(2. * s).align_y(Alignment::Center);
+    for (label, value, command) in commands {
+        if let Some(command) = command {
+            align_row = align_row.push(host.insp_segment_button(
+                label,
+                align == value,
+                Message::InspectorCommand {
+                    label: "Text style",
+                    command: Box::new(command),
+                },
+            ));
+        }
+    }
+    align_row.into()
+}
+
+fn video_text_section<'a>(
+    host: &'a impl InspectorHost,
+    id: &ClipId,
+    clip: &Clip,
+    project: &Project,
+    s: f32,
+) -> Option<Element<'a, Message>> {
+    let data = text_clip_data(clip)?;
+    let input = text_content_input(host, id, data, s);
+    let style_row = text_style_row(host, id, data, project, s);
+    let align_row = text_align_row(host, id, data, project, s);
+    Some(section(
+        host,
+        "video.text",
+        "Text",
+        vec![
+            selector_row(host, "Content", input),
+            scrub_row(
+                host,
+                "Font Size",
+                InspectorField::TextFontSize(id.clone()),
+                0.002,
+            ),
+            scrub_row(
+                host,
+                "Outline",
+                InspectorField::TextOutlineWidth(id.clone()),
+                0.002,
+            ),
+            hex_color_row(
+                host,
+                "Color",
+                HexColorTarget::Text(id.clone()),
+                data.style.color,
+            ),
+            selector_row(host, "Style", segmented_row(host, vec![style_row])),
+            selector_row(host, "Align", segmented_row(host, vec![align_row])),
+        ],
+    ))
 }

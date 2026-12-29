@@ -633,6 +633,87 @@ pub(crate) fn build_diagnostic_bundle(
     build_diagnostic_bundle_with_env(output_zip, paths, options, home_dir, username.as_deref())
 }
 
+fn write_bundle_settings(
+    zip: &mut ZipWriter<File>,
+    paths: &DiagnosticPaths,
+    scrub: &impl Fn(&str) -> String,
+) -> Result<()> {
+    if let Some(cache) = paths
+        .codec_cache
+        .as_deref()
+        .and_then(kerframe_media::probe::codecs::diagnostic_cache_json)
+    {
+        write_zip_text(zip, "encoder_cache.json", &scrub(&cache))?;
+    }
+
+    if let Some(mut settings) = paths
+        .settings
+        .as_deref()
+        .and_then(|path| kerframe_core::AppSettings::load_from(path).ok())
+    {
+        settings.recent_projects.clear();
+        settings.hardware.l3_cache_dir = None;
+        settings.hardware.proxy_dir = None;
+        settings.export_defaults.output_dir = None;
+        write_zip_text(
+            zip,
+            "settings.sanitized.json",
+            &scrub(&serde_json::to_string_pretty(&settings)?),
+        )?;
+    }
+
+    if let Some(mut layout) = paths
+        .layout
+        .as_deref()
+        .and_then(|path| kerframe_ui::UiLayout::load_from(path).ok())
+    {
+        layout.explorer_favorites.clear();
+        write_zip_text(
+            zip,
+            "ui_layout.json",
+            &scrub(&serde_json::to_string_pretty(&layout)?),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn write_bundle_logs(
+    zip: &mut ZipWriter<File>,
+    paths: &DiagnosticPaths,
+    current_log: Option<&Path>,
+    scrub: &impl Fn(&str) -> String,
+) -> Result<(Vec<String>, Option<String>)> {
+    let mut logs = Vec::new();
+    let mut crash_dump = None;
+
+    let mut recent_logs = list_matching_files(&paths.logs_dir, "kerframe-", ".log")?;
+    if let Some(current) = current_log {
+        recent_logs.retain(|path| path.as_path() <= current);
+    }
+    recent_logs.drain(..recent_logs.len().saturating_sub(BUNDLE_RECENT_LOGS));
+
+    for log_path in recent_logs {
+        if let Some(name) = log_path.file_name().and_then(|s| s.to_str()) {
+            let content = fs::read_to_string(&log_path).unwrap_or_default();
+            write_zip_text(zip, &format!("logs/{name}"), &scrub_log(&scrub(&content)))?;
+            logs.push(name.to_owned());
+        }
+    }
+
+    if let Some(crash_path) = recent_files(&paths.crash_dir, "crash-", ".txt", 1)?
+        .into_iter()
+        .next()
+        && let Some(name) = crash_path.file_name().and_then(|s| s.to_str())
+    {
+        let content = fs::read_to_string(&crash_path).unwrap_or_default();
+        write_zip_text(zip, &format!("crash/{name}"), &scrub(&content))?;
+        crash_dump = Some(name.to_owned());
+    }
+
+    Ok((logs, crash_dump))
+}
+
 fn build_diagnostic_bundle_with_env(
     output_zip: &Path,
     paths: &DiagnosticPaths,
@@ -686,84 +767,23 @@ fn build_diagnostic_bundle_with_env(
         let file = File::create(&temp_zip)
             .with_context(|| format!("failed to create temporary zip {}", temp_zip.display()))?;
         let mut zip = ZipWriter::new(file);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
         let banner_json = serde_json::to_string_pretty(&banner)
             .context("failed to serialize diagnostic banner")?;
-        write_zip_text(&mut zip, "banner.json", &scrub(&banner_json), opts)?;
+        write_zip_text(&mut zip, "banner.json", &scrub(&banner_json))?;
 
         let summary = format_doctor_summary(&banner);
-        write_zip_text(&mut zip, "doctor_summary.txt", &scrub(&summary), opts)?;
+        write_zip_text(&mut zip, "doctor_summary.txt", &scrub(&summary))?;
 
-        if let Some(cache) = paths
-            .codec_cache
-            .as_deref()
-            .and_then(kerframe_media::probe::codecs::diagnostic_cache_json)
-        {
-            write_zip_text(&mut zip, "encoder_cache.json", &scrub(&cache), opts)?;
-        }
-        if let Some(mut settings) = paths
-            .settings
-            .as_deref()
-            .and_then(|path| kerframe_core::AppSettings::load_from(path).ok())
-        {
-            settings.recent_projects.clear();
-            settings.hardware.l3_cache_dir = None;
-            settings.hardware.proxy_dir = None;
-            settings.export_defaults.output_dir = None;
-            write_zip_text(
-                &mut zip,
-                "settings.sanitized.json",
-                &scrub(&serde_json::to_string_pretty(&settings)?),
-                opts,
-            )?;
-        }
-        if let Some(mut layout) = paths
-            .layout
-            .as_deref()
-            .and_then(|path| kerframe_ui::UiLayout::load_from(path).ok())
-        {
-            layout.explorer_favorites.clear();
-            write_zip_text(
-                &mut zip,
-                "ui_layout.json",
-                &scrub(&serde_json::to_string_pretty(&layout)?),
-                opts,
-            )?;
-        }
-        let mut recent_logs = list_matching_files(&paths.logs_dir, "kerframe-", ".log")?;
-        if let Some(current) = options.current_log {
-            recent_logs.retain(|path| path.as_path() <= current);
-        }
-        recent_logs.drain(..recent_logs.len().saturating_sub(BUNDLE_RECENT_LOGS));
-        for log_path in recent_logs {
-            if let Some(name) = log_path.file_name().and_then(|s| s.to_str()) {
-                let content = fs::read_to_string(&log_path).unwrap_or_default();
-                write_zip_text(
-                    &mut zip,
-                    &format!("logs/{name}"),
-                    &scrub_log(&scrub(&content)),
-                    opts,
-                )?;
-                report.logs_included.push(name.to_owned());
-            }
-        }
-
-        if let Some(crash_path) = recent_files(&paths.crash_dir, "crash-", ".txt", 1)?
-            .into_iter()
-            .next()
-            && let Some(name) = crash_path.file_name().and_then(|s| s.to_str())
-        {
-            let content = fs::read_to_string(&crash_path).unwrap_or_default();
-            write_zip_text(&mut zip, &format!("crash/{name}"), &scrub(&content), opts)?;
-            report.crash_dump_included = Some(name.to_owned());
-        }
+        write_bundle_settings(&mut zip, paths, &scrub)?;
+        (report.logs_included, report.crash_dump_included) =
+            write_bundle_logs(&mut zip, paths, options.current_log, &scrub)?;
 
         if let Some(config) = options.export_config {
             let safe_config = sanitize_export_config(config);
             let json = serde_json::to_string_pretty(&safe_config)
                 .context("failed to serialize sanitized export config")?;
-            write_zip_text(&mut zip, "export_config.json", &scrub(&json), opts)?;
+            write_zip_text(&mut zip, "export_config.json", &scrub(&json))?;
             report.included_export_config = true;
         }
 
@@ -771,12 +791,7 @@ fn build_diagnostic_bundle_with_env(
             let safe_project = sanitize_project_for_bundle(project);
             let json =
                 to_json_string(&safe_project).context("failed to serialize sanitized project")?;
-            write_zip_text(
-                &mut zip,
-                "project.sanitized.kerframe.json",
-                &scrub(&json),
-                opts,
-            )?;
+            write_zip_text(&mut zip, "project.sanitized.kerframe.json", &scrub(&json))?;
             report.included_project = true;
         }
 
@@ -794,12 +809,8 @@ fn build_diagnostic_bundle_with_env(
     Ok(report)
 }
 
-fn write_zip_text(
-    zip: &mut ZipWriter<File>,
-    entry_name: &str,
-    content: &str,
-    options: SimpleFileOptions,
-) -> Result<()> {
+fn write_zip_text(zip: &mut ZipWriter<File>, entry_name: &str, content: &str) -> Result<()> {
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     zip.start_file(entry_name, options)
         .with_context(|| format!("failed to start zip entry {entry_name}"))?;
     zip.write_all(content.as_bytes())

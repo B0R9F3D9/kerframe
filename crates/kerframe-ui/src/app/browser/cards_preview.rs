@@ -1,4 +1,5 @@
 use crate::app::browser::BrowserCardsService;
+use crate::app::browser::cards::BrowserCardsInner;
 use crate::app::browser::cards::CardSource;
 use crate::app::browser::cards::Job;
 use crate::app::browser::cards::WorkerPool;
@@ -158,83 +159,116 @@ impl BrowserCardsService {
             source: CardSource::File(key.path.clone()),
             token: 0,
             owner: std::sync::Weak::new(),
-            run: Box::new(move || {
-                if job_cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let metadata = match inner.summary(&key.path, &job_cancel) {
-                    Ok((_, metadata)) => metadata,
-                    Err(error) => {
-                        if !job_cancel.load(Ordering::Acquire) {
-                            tracing::debug!(
-                                path = %key.path.display(),
-                                %error,
-                                "browser preview metadata probe failed; keeping placeholder"
-                            );
-                        }
-                        return;
-                    }
-                };
-                let (width, height, bytes) = match kerframe_media::thumbnails::preview_rgba(
-                    &key.path,
-                    &metadata,
-                    key.time,
-                    key.fast,
-                    key.max_width,
-                    key.max_height,
-                    &job_cancel,
-                ) {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        if !job_cancel.load(Ordering::Acquire) {
-                            tracing::warn!(
-                                path = %key.path.display(),
-                                time = key.time,
-                                %error,
-                                "browser preview decode failed; keeping placeholder"
-                            );
-                        }
-                        return;
-                    }
-                };
-                if job_cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let expected = (width as usize)
-                    .checked_mul(height as usize)
-                    .and_then(|pixels| pixels.checked_mul(4));
-                if width == 0 || height == 0 || expected != Some(bytes.len()) {
-                    tracing::warn!(
-                        path = %key.path.display(),
-                        width,
-                        height,
-                        bytes = bytes.len(),
-                        "browser preview returned invalid RGBA dimensions; keeping placeholder"
-                    );
-                    return;
-                }
-                let picture = Picture {
-                    handle: Handle::from_rgba(width, height, bytes),
-                    width,
-                    height,
-                };
-                {
-                    let mut cache = inner
-                        .pictures
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if job_cancel.load(Ordering::Acquire) {
-                        return;
-                    }
-                    cache.insert(key, picture);
-                }
-                inner.cards_version.fetch_add(1, Ordering::AcqRel);
-                inner.wake();
-            }),
+            run: Box::new(move || run_full_preview(&inner, key, &job_cancel)),
         };
         WorkerPool::get().replace_preview(job);
         ticket
     }
+}
+
+fn run_full_preview(inner: &BrowserCardsInner, key: PreviewKey, cancel: &AtomicBool) {
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(metadata) = probe_preview_metadata(inner, &key, cancel) else {
+        return;
+    };
+    let Some(frame) = decode_full_preview(&key, &metadata, cancel) else {
+        return;
+    };
+    store_full_preview(inner, key, frame, cancel);
+}
+
+fn probe_preview_metadata(
+    inner: &BrowserCardsInner,
+    key: &PreviewKey,
+    cancel: &AtomicBool,
+) -> Option<Arc<kerframe_core::AssetMetadata>> {
+    match inner.summary(&key.path, cancel) {
+        Ok((_, metadata)) => Some(metadata),
+        Err(error) => {
+            if !cancel.load(Ordering::Acquire) {
+                tracing::debug!(
+                    path = %key.path.display(),
+                    %error,
+                    "browser preview metadata probe failed; keeping placeholder"
+                );
+            }
+            None
+        }
+    }
+}
+
+fn decode_full_preview(
+    key: &PreviewKey,
+    metadata: &kerframe_core::AssetMetadata,
+    cancel: &AtomicBool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let frame = match kerframe_media::thumbnails::preview_rgba(
+        &key.path,
+        metadata,
+        key.time,
+        key.fast,
+        key.max_width,
+        key.max_height,
+        cancel,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => {
+            if !cancel.load(Ordering::Acquire) {
+                tracing::warn!(
+                    path = %key.path.display(),
+                    time = key.time,
+                    %error,
+                    "browser preview decode failed; keeping placeholder"
+                );
+            }
+            return None;
+        }
+    };
+    let (width, height, bytes) = frame;
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if width == 0 || height == 0 || expected != Some(bytes.len()) {
+        tracing::warn!(
+            path = %key.path.display(),
+            width,
+            height,
+            bytes = bytes.len(),
+            "browser preview returned invalid RGBA dimensions; keeping placeholder"
+        );
+        return None;
+    }
+    Some((width, height, bytes))
+}
+
+fn store_full_preview(
+    inner: &BrowserCardsInner,
+    key: PreviewKey,
+    frame: (u32, u32, Vec<u8>),
+    cancel: &AtomicBool,
+) {
+    let (width, height, bytes) = frame;
+    let picture = Picture {
+        handle: Handle::from_rgba(width, height, bytes),
+        width,
+        height,
+    };
+    let mut cache = inner
+        .pictures
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    cache.insert(key, picture);
+    drop(cache);
+    inner.cards_version.fetch_add(1, Ordering::AcqRel);
+    inner.wake();
 }
 
 #[cfg(test)]

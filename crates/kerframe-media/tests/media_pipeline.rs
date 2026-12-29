@@ -105,6 +105,123 @@ struct Fixtures {
     corrupt_bin: PathBuf,
 }
 
+fn create_corrupt_fixture(dir: &TestDir) -> Result<PathBuf, Box<dyn Error>> {
+    let corrupt_bin = dir.join("corrupt.bin");
+    fs::write(&corrupt_bin, b"this is definitely not a media container")?;
+    Ok(corrupt_bin)
+}
+
+fn render_fixture(dir: &TestDir, name: &str, args: &[&str]) -> Result<PathBuf, Box<dyn Error>> {
+    let path = dir.join(name);
+    let mut full = strs(args);
+    full.push(path_str(&path)?.to_owned());
+    run_ffmpeg(&full)?;
+    Ok(path)
+}
+
+fn create_video_fixture(dir: &TestDir, encoder: H264Choice) -> Result<PathBuf, Box<dyn Error>> {
+    let video = dir.join("video.mp4");
+    let mut args = strs(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=30:duration=2",
+        "-pix_fmt",
+        "yuv420p",
+    ]);
+    args.extend(strs(encoder.base));
+    args.extend(strs(&[
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        path_str(&video)?,
+    ]));
+    run_ffmpeg(&args)?;
+    Ok(video)
+}
+
+fn create_video_audio_fixture(
+    dir: &TestDir,
+    encoder: H264Choice,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let video_audio = dir.join("video_audio.mp4");
+    let mut args = strs(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=30:duration=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:sample_rate=44100:duration=2",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-ac",
+        "2",
+        "-pix_fmt",
+        "yuv420p",
+    ]);
+    args.extend(strs(encoder.base));
+    args.extend(strs(&[
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-metadata:s:a:0",
+        "language=eng",
+        path_str(&video_audio)?,
+    ]));
+    run_ffmpeg(&args)?;
+    Ok(video_audio)
+}
+
+fn create_vfr_fixture(dir: &TestDir, encoder: H264Choice) -> Result<PathBuf, Box<dyn Error>> {
+    let vfr = dir.join("vfr.mp4");
+    let mut args = strs(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=30:duration=2",
+        "-vf",
+        "setpts='if(lt(N,20),N/30/TB,(N/30+0.4)/TB)'",
+        "-fps_mode",
+        "vfr",
+        "-pix_fmt",
+        "yuv420p",
+    ]);
+    args.extend(strs(encoder.base));
+    args.push(path_str(&vfr)?.to_owned());
+    run_ffmpeg(&args)?;
+    Ok(vfr)
+}
+
+fn create_rotated_fixture(dir: &TestDir, video: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let rotated = dir.join("rotated.mp4");
+    run_ffmpeg(&[
+        "-display_rotation",
+        "90",
+        "-i",
+        path_str(video)?,
+        "-c",
+        "copy",
+        path_str(&rotated)?,
+    ])?;
+    Ok(rotated)
+}
+
 impl Fixtures {
     fn join_missing_sequence(&self) -> PathBuf {
         self.dir.join("seq_missing").join("missing_%04d.png")
@@ -113,168 +230,89 @@ impl Fixtures {
     fn create() -> Result<Self, Box<dyn Error>> {
         let dir = TestDir::new("pipeline")?;
         let encoder = h264_choice()?;
-        let video = dir.join("video.mp4");
-        let mut args = strs(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=160x90:rate=30:duration=2",
-            "-pix_fmt",
-            "yuv420p",
-        ]);
-        args.extend(strs(encoder.base));
-        args.extend(strs(&[
-            "-color_range",
-            "tv",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            path_str(&video)?,
-        ]));
-        run_ffmpeg(&args)?;
-
-        let video_audio = dir.join("video_audio.mp4");
-        let mut args = strs(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=160x90:rate=30:duration=2",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=48000:duration=2",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=880:sample_rate=44100:duration=2",
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-            "-map",
-            "2:a",
-            "-ac",
-            "2",
-            "-pix_fmt",
-            "yuv420p",
-        ]);
-        args.extend(strs(encoder.base));
-        args.extend(strs(&[
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-metadata:s:a:0",
-            "language=eng",
-            path_str(&video_audio)?,
-        ]));
-        run_ffmpeg(&args)?;
-
-        let vfr = dir.join("vfr.mp4");
-        let mut args = strs(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=160x90:rate=30:duration=2",
-            "-vf",
-            "setpts='if(lt(N,20),N/30/TB,(N/30+0.4)/TB)'",
-            "-fps_mode",
-            "vfr",
-            "-pix_fmt",
-            "yuv420p",
-        ]);
-        args.extend(strs(encoder.base));
-        args.push(path_str(&vfr)?.to_owned());
-        run_ffmpeg(&args)?;
-
-        let rotated = dir.join("rotated.mp4");
-        run_ffmpeg(&[
-            "-display_rotation",
-            "90",
-            "-i",
-            path_str(&video)?,
-            "-c",
-            "copy",
-            path_str(&rotated)?,
-        ])?;
-
-        let alpha_png = dir.join("alpha.png");
-        run_ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=red@0.5:s=32x32,format=rgba",
-            "-frames:v",
-            "1",
-            path_str(&alpha_png)?,
-        ])?;
-
-        let opaque_png = dir.join("opaque.png");
-        run_ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=blue:s=32x32,format=rgb24",
-            "-frames:v",
-            "1",
-            path_str(&opaque_png)?,
-        ])?;
-
-        let still_jpg = dir.join("still.jpg");
-        run_ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=64x48:rate=30:duration=1",
-            "-frames:v",
-            "1",
-            path_str(&still_jpg)?,
-        ])?;
-
+        let video = create_video_fixture(&dir, encoder)?;
+        let video_audio = create_video_audio_fixture(&dir, encoder)?;
+        let vfr = create_vfr_fixture(&dir, encoder)?;
+        let rotated = create_rotated_fixture(&dir, &video)?;
+        let alpha_png = render_fixture(
+            &dir,
+            "alpha.png",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red@0.5:s=32x32,format=rgba",
+                "-frames:v",
+                "1",
+            ],
+        )?;
+        let opaque_png = render_fixture(
+            &dir,
+            "opaque.png",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=32x32,format=rgb24",
+                "-frames:v",
+                "1",
+            ],
+        )?;
+        let still_jpg = render_fixture(
+            &dir,
+            "still.jpg",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=30:duration=1",
+                "-frames:v",
+                "1",
+            ],
+        )?;
         let sequence_dir = dir.join("seq");
         fs::create_dir_all(&sequence_dir)?;
-        let sequence_pattern = sequence_dir.join("frame_%04d.png");
-        run_ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=64x48:rate=30:duration=1",
-            "-frames:v",
-            "5",
-            path_str(&sequence_pattern)?,
-        ])?;
-
-        let sine_wav = dir.join("sine.wav");
-        run_ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=48000:duration=1",
-            "-ac",
-            "2",
-            "-c:a",
-            "pcm_s16le",
-            path_str(&sine_wav)?,
-        ])?;
-
-        let silence_wav = dir.join("silence.wav");
-        run_ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "anullsrc=r=48000:cl=stereo",
-            "-t",
-            "1",
-            "-c:a",
-            "pcm_s16le",
-            path_str(&silence_wav)?,
-        ])?;
-
-        let corrupt_bin = dir.join("corrupt.bin");
-        fs::write(&corrupt_bin, b"this is definitely not a media container")?;
+        let sequence_pattern = render_fixture(
+            &dir,
+            "seq/frame_%04d.png",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=30:duration=1",
+                "-frames:v",
+                "5",
+            ],
+        )?;
+        let sine_wav = render_fixture(
+            &dir,
+            "sine.wav",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+            ],
+        )?;
+        let silence_wav = render_fixture(
+            &dir,
+            "silence.wav",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo",
+                "-t",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+            ],
+        )?;
+        let corrupt_bin = create_corrupt_fixture(&dir)?;
 
         Ok(Self {
             dir,
@@ -387,7 +425,7 @@ fn probe_reports_real_audio_stream_indices() -> TestResult {
 }
 
 #[test]
-fn probe_detects_vfr_rotation_alpha_and_image_sequences() -> TestResult {
+fn probe_detects_vfr_rotation_and_alpha_images() -> TestResult {
     let fixtures = Fixtures::create()?;
 
     let vfr = probe_file(&fixtures.vfr)?;
@@ -440,7 +478,12 @@ fn probe_detects_vfr_rotation_alpha_and_image_sequences() -> TestResult {
     assert_eq!(jpeg.metadata.pixel_format, PixelFormat::Yuv420p);
     assert_eq!(jpeg.metadata.color.range, ColorRange::Full);
     assert_eq!((jpeg.metadata.width, jpeg.metadata.height), (64, 48));
+    Ok(())
+}
 
+#[test]
+fn probe_detects_image_sequences_from_pattern_and_directory() -> TestResult {
+    let fixtures = Fixtures::create()?;
     let sequence = probe_file(&fixtures.sequence_pattern)?;
     assert_eq!(sequence.kind, AssetKind::ImageSequence);
     assert_eq!(
@@ -680,7 +723,7 @@ fn frame_cache_hits_and_evicts_deterministically() -> TestResult {
 }
 
 #[test]
-fn computes_peaks_and_decodes_audio_chunks() -> TestResult {
+fn computes_peaks_and_decodes_sine_audio_chunks() -> TestResult {
     let fixtures = Fixtures::create()?;
     let sine = probe_asset(&fixtures, "sine", &fixtures.sine_wav)?;
     let peaks = compute_peaks(&sine, 0, 10)?;
@@ -721,7 +764,12 @@ fn computes_peaks_and_decodes_audio_chunks() -> TestResult {
     );
     assert!(later.samples.iter().any(|sample| sample.abs() > 0.05));
 
-    let empty = decode_audio_chunk(&sine, 0, 0, 0)?;
+    assert_sine_chunk_edge_cases(&sine)?;
+    Ok(())
+}
+
+fn assert_sine_chunk_edge_cases(sine: &Asset) -> TestResult {
+    let empty = decode_audio_chunk(sine, 0, 0, 0)?;
     assert!(empty.samples.is_empty());
     assert_eq!(empty.channel_stride, 0);
     assert_eq!(empty.start_us, 0);
@@ -729,14 +777,19 @@ fn computes_peaks_and_decodes_audio_chunks() -> TestResult {
     assert_eq!(empty.channels, 2);
 
     assert!(matches!(
-        decode_audio_chunk(&sine, 9, 0, 100_000),
+        decode_audio_chunk(sine, 9, 0, 100_000),
         Err(MediaError::AudioStreamNotFound(9))
     ));
     assert!(matches!(
-        compute_peaks(&sine, 9, 10),
+        compute_peaks(sine, 9, 10),
         Err(MediaError::AudioStreamNotFound(9))
     ));
+    Ok(())
+}
 
+#[test]
+fn silence_and_multistream_video_audio_decode_chunks() -> TestResult {
+    let fixtures = Fixtures::create()?;
     let silence = probe_asset(&fixtures, "silence", &fixtures.silence_wav)?;
     let silent_peaks = compute_peaks(&silence, 0, 10)?;
     assert!(!silent_peaks.peaks.is_empty());
@@ -841,38 +894,93 @@ fn peaks_cache_recovers_from_corruption_and_runs_in_background() -> TestResult {
     Ok(())
 }
 
+fn assert_valid_encoder_reason(info: &kerframe_core::EncoderInfo) -> TestResult {
+    if info.available {
+        assert!(
+            info.reason.is_none(),
+            "available encoder has reason: {info:?}"
+        );
+        return Ok(());
+    }
+
+    let reason = info
+        .reason
+        .as_deref()
+        .filter(|reason| !reason.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::other(format!("unavailable encoder has no reason: {info:?}"))
+        })?;
+
+    assert!(
+        !reason.contains('\0') && reason.chars().count() <= 320,
+        "garbage reason for {}: {reason:?}",
+        info.id
+    );
+
+    let meaningful = [
+        "Unknown encoder",
+        "Error opening output",
+        "No capable devices",
+        "not found",
+        "not available",
+        "failed",
+        "Error",
+        "Cannot",
+        "No such",
+        "timed out",
+        "unsupported",
+        "Unsupported",
+        "Device creation failed",
+        "No device",
+        "Invalid argument",
+        "Function not implemented",
+        "error code:",
+    ]
+    .iter()
+    .any(|needle| reason.contains(needle));
+
+    assert!(
+        meaningful,
+        "unhelpful encoder reason for {}: {reason}",
+        info.id
+    );
+
+    Ok(())
+}
+
+const EXPECTED_ENCODER_IDS: [&str; 24] = [
+    "h264_nvenc",
+    "hevc_nvenc",
+    "av1_nvenc",
+    "h264_amf",
+    "hevc_amf",
+    "av1_amf",
+    "h264_qsv",
+    "hevc_qsv",
+    "av1_qsv",
+    "h264_videotoolbox",
+    "hevc_videotoolbox",
+    "av1_videotoolbox",
+    "h264_vaapi",
+    "hevc_vaapi",
+    "av1_vaapi",
+    "h264_vulkan",
+    "hevc_vulkan",
+    "libopenh264",
+    "libsvtav1",
+    "libx264",
+    "libx265",
+    "libvpx-vp9",
+    "prores_ks",
+    "dnxhd",
+];
+
 #[test]
-fn encoder_autodetection_uses_linked_libraries_and_caches() -> TestResult {
+fn encoder_autodetection_uses_linked_libraries() -> TestResult {
     let first = detect_encoders();
     assert_eq!(first.len(), kerframe_media::encoder_candidate_ids().count());
-    let expected = [
-        "h264_nvenc",
-        "hevc_nvenc",
-        "av1_nvenc",
-        "h264_amf",
-        "hevc_amf",
-        "av1_amf",
-        "h264_qsv",
-        "hevc_qsv",
-        "av1_qsv",
-        "h264_videotoolbox",
-        "hevc_videotoolbox",
-        "av1_videotoolbox",
-        "h264_vaapi",
-        "hevc_vaapi",
-        "av1_vaapi",
-        "h264_vulkan",
-        "hevc_vulkan",
-        "libopenh264",
-        "libsvtav1",
-        "libx264",
-        "libx265",
-        "libvpx-vp9",
-        "prores_ks",
-        "dnxhd",
-    ];
     let ids: Vec<&str> = first.iter().map(|info| info.id.as_str()).collect();
-    for candidate in expected {
+    for candidate in EXPECTED_ENCODER_IDS {
         assert!(
             ids.contains(&candidate),
             "missing encoder candidate {candidate}"
@@ -881,15 +989,10 @@ fn encoder_autodetection_uses_linked_libraries_and_caches() -> TestResult {
     assert!(
         first
             .iter()
-            .all(|info| expected.contains(&info.id.as_str()))
+            .all(|info| EXPECTED_ENCODER_IDS.contains(&info.id.as_str()))
     );
-    let available: Vec<&str> = first
-        .iter()
-        .filter(|info| info.available)
-        .map(|info| info.id.as_str())
-        .collect();
     assert!(
-        !available.is_empty(),
+        first.iter().any(|info| info.available),
         "no encoder worked with active ffmpeg: {first:?}"
     );
     for info in &first {
@@ -912,60 +1015,14 @@ fn encoder_autodetection_uses_linked_libraries_and_caches() -> TestResult {
             "invalid timing {measured} for {}",
             info.id
         );
-    }
-
-    fn assert_valid_encoder_reason(info: &kerframe_core::EncoderInfo) -> TestResult {
-        if info.available {
-            assert!(
-                info.reason.is_none(),
-                "available encoder has reason: {info:?}"
-            );
-            return Ok(());
-        }
-        let reason = info
-            .reason
-            .as_deref()
-            .filter(|reason| !reason.is_empty())
-            .ok_or_else(|| {
-                std::io::Error::other(format!("unavailable encoder has no reason: {info:?}"))
-            })?;
-        assert!(
-            !reason.contains('\0') && reason.chars().count() <= 320,
-            "garbage reason for {}: {reason:?}",
-            info.id
-        );
-        let meaningful = [
-            "Unknown encoder",
-            "Error opening output",
-            "No capable devices",
-            "not found",
-            "not available",
-            "failed",
-            "Error",
-            "Cannot",
-            "No such",
-            "timed out",
-            "unsupported",
-            "Unsupported",
-            "Device creation failed",
-            "No device",
-            "Invalid argument",
-            "Function not implemented",
-            "error code:",
-        ]
-        .iter()
-        .any(|needle| reason.contains(needle));
-        assert!(
-            meaningful,
-            "unhelpful encoder reason for {}: {reason}",
-            info.id
-        );
-        Ok(())
-    }
-
-    for info in &first {
         assert_valid_encoder_reason(info)?;
     }
+    Ok(())
+}
+
+#[test]
+fn encoder_autodetection_caches_and_encodes_a_real_frame() -> TestResult {
+    let first = detect_encoders();
     let cached_again = detect_encoders();
     assert_eq!(cached_again, first);
     let engine = MediaEngine::new();
@@ -982,6 +1039,11 @@ fn encoder_autodetection_uses_linked_libraries_and_caches() -> TestResult {
         assert!(fresh_info.measured_ms.is_some());
     }
 
+    let available: Vec<&str> = first
+        .iter()
+        .filter(|info| info.available)
+        .map(|info| info.id.as_str())
+        .collect();
     let chosen = available
         .iter()
         .find(|id| {

@@ -14,8 +14,8 @@ use crate::theme::{HexColor, ThemeTokens};
 
 use super::gizmos::{
     CropEdge, GizmoDragStart, GizmoDragUpdate, GizmoEdit, GizmoEditValue, GizmoHandle,
-    GizmoModifiers, SnapAxis, SnapGuide, find_gizmo_target, geometry_for_clip, hit_test_gizmo,
-    screen_layout, wrap_angle_pi,
+    GizmoModifiers, GizmoScreenLayout, GizmoTarget, SnapAxis, SnapGuide, find_gizmo_target,
+    geometry_for_clip, hit_test_gizmo, screen_layout, wrap_angle_pi,
 };
 use super::shader::{OverlayInstance, PlayerOverlayPrimitive, allocate_overlay_id};
 use super::zones::safe_zone_instances;
@@ -212,7 +212,7 @@ impl<Message> PlayerOverlayProgram<Message> {
         )
     }
 
-    fn target_for(&self, state: &OverlayState) -> Option<super::gizmos::GizmoTarget> {
+    fn target_for(&self, state: &OverlayState) -> Option<GizmoTarget> {
         let project = self.snapshot.project();
         let playhead = (self.playhead)();
         let canvas = &project.canvas;
@@ -372,15 +372,49 @@ impl<Message> PlayerOverlayProgram<Message> {
         let Some(target) = self.target_for(state) else {
             return instances;
         };
-        let selection = self.tokens.nle.selection_ring;
-        let accent = self.tokens.ui.accent;
-        let surface = self.tokens.ui.bg_surface;
         let border_width = (self.tokens.metrics.border_width * scale).max(1.0);
         let layout = screen_layout(&target.geometry, &mapping, scale);
         if !layout.visible {
             return instances;
         }
-        let corners = layout.corners;
+        self.push_selection_frame(&mut instances, &target, &layout, border_width);
+        if target.locked {
+            return instances;
+        }
+        let active = self.active_handle(state);
+        self.push_anchor_rotate(
+            &mut instances,
+            &target,
+            &layout,
+            &mapping,
+            active,
+            border_width,
+        );
+        self.push_transform_handles(&mut instances, &layout, active, border_width);
+        self.push_snap_guides(&mut instances, state, &mapping, border_width);
+        instances
+    }
+
+    fn active_handle(&self, state: &OverlayState) -> Option<GizmoHandle> {
+        if self.drag_is_stale(state) {
+            return None;
+        }
+        let hover_active = !self.source_active && !(self.is_playing)() && !self.selected.is_empty();
+        state
+            .drag
+            .as_ref()
+            .map(|drag| drag.handle)
+            .or_else(|| hover_active.then_some(state.hover).flatten())
+    }
+
+    fn push_selection_frame(
+        &self,
+        instances: &mut Vec<OverlayInstance>,
+        target: &GizmoTarget,
+        layout: &GizmoScreenLayout,
+        border_width: f32,
+    ) {
+        let selection = self.tokens.nle.selection_ring;
         let frame_color = if target.locked {
             token_color(selection, 0.45)
         } else {
@@ -406,20 +440,21 @@ impl<Message> PlayerOverlayProgram<Message> {
                 ));
             }
         }
-        if target.locked {
-            return instances;
-        }
-        let drag_stale = self.drag_is_stale(state);
-        let hover_active = !self.source_active && !(self.is_playing)() && !self.selected.is_empty();
-        let active = if drag_stale {
-            None
-        } else {
-            state
-                .drag
-                .as_ref()
-                .map(|drag| drag.handle)
-                .or_else(|| hover_active.then_some(state.hover).flatten())
-        };
+    }
+
+    fn push_anchor_rotate(
+        &self,
+        instances: &mut Vec<OverlayInstance>,
+        target: &GizmoTarget,
+        layout: &GizmoScreenLayout,
+        mapping: &CanvasMapping,
+        active: Option<GizmoHandle>,
+        border_width: f32,
+    ) {
+        let selection = self.tokens.nle.selection_ring;
+        let accent = self.tokens.ui.accent;
+        let surface = self.tokens.ui.bg_surface;
+        let scale = self.tokens.ui_scale;
         let anchor = mapping.canvas_to_screen(target.geometry.anchor_canvas);
         let arm = 6.0 * scale;
         instances.push(OverlayInstance::segment(
@@ -436,17 +471,6 @@ impl<Message> PlayerOverlayProgram<Message> {
             0.0,
             token_color(selection, 0.9),
         ));
-        let edge_angle = |index: usize| {
-            let a = corners[index];
-            let b = corners[(index + 1) % 4];
-            let dx = b.x - a.x;
-            let dy = b.y - a.y;
-            if dx == 0.0 && dy == 0.0 {
-                0.0
-            } else {
-                dy.atan2(dx)
-            }
-        };
         if let (Some(anchor), Some(rotate_center)) = (layout.rotate_anchor, layout.rotate_center) {
             let rotate_active = active == Some(GizmoHandle::Rotate);
             instances.push(OverlayInstance::segment(
@@ -464,6 +488,31 @@ impl<Message> PlayerOverlayProgram<Message> {
                 token_color(if rotate_active { accent } else { selection }, 1.0),
             ));
         }
+    }
+
+    fn push_transform_handles(
+        &self,
+        instances: &mut Vec<OverlayInstance>,
+        layout: &GizmoScreenLayout,
+        active: Option<GizmoHandle>,
+        border_width: f32,
+    ) {
+        let selection = self.tokens.nle.selection_ring;
+        let accent = self.tokens.ui.accent;
+        let surface = self.tokens.ui.bg_surface;
+        let scale = self.tokens.ui_scale;
+        let corners = layout.corners;
+        let edge_angle = |index: usize| {
+            let a = corners[index];
+            let b = corners[(index + 1) % 4];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            if dx == 0.0 && dy == 0.0 {
+                0.0
+            } else {
+                dy.atan2(dx)
+            }
+        };
         let angle_x = edge_angle(0);
         for (index, center) in layout.scale_centers.iter().enumerate() {
             let Some(center) = center else {
@@ -498,6 +547,16 @@ impl<Message> PlayerOverlayProgram<Message> {
                 token_color(if edge_active { accent } else { selection }, 1.0),
             ));
         }
+    }
+
+    fn push_snap_guides(
+        &self,
+        instances: &mut Vec<OverlayInstance>,
+        state: &OverlayState,
+        mapping: &CanvasMapping,
+        border_width: f32,
+    ) {
+        let scale = self.tokens.ui_scale;
         let canvas_rect = mapping.canvas_rect();
         let snap_color = token_color(self.tokens.nle.snap_guide, 1.0);
         let active_drag = state.drag.is_some() && !self.drag_is_stale(state);
@@ -529,7 +588,171 @@ impl<Message> PlayerOverlayProgram<Message> {
                 }
             }
         }
-        instances
+    }
+    fn handle_cursor_moved(
+        &self,
+        state: &mut OverlayState,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
+        position: Point,
+    ) -> Option<Action<Message>> {
+        let local = cursor.position().map_or(
+            Point::new(position.x - bounds.x, position.y - bounds.y),
+            |point| Point::new(point.x - bounds.x, point.y - bounds.y),
+        );
+        if state.drag.is_some() {
+            state.pending_cursor = Some(local);
+            return Some(Action::request_redraw().and_capture());
+        }
+        if self.source_active || (self.is_playing)() || self.selected.is_empty() {
+            state.pending_cursor = None;
+            if state.hover.take().is_some() {
+                return Some(Action::request_redraw());
+            }
+            return None;
+        }
+        let inside =
+            local.x >= 0.0 && local.y >= 0.0 && local.x <= bounds.width && local.y <= bounds.height;
+        if !inside {
+            state.pending_cursor = None;
+            if state.hover.take().is_some() {
+                return Some(Action::request_redraw());
+            }
+            return None;
+        }
+        state.pending_cursor = Some(local);
+        Some(Action::request_redraw())
+    }
+
+    fn press_hit(
+        &self,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<(Point, GizmoTarget, GizmoHandle)> {
+        let position = cursor.position_over(bounds)?;
+        let local = Point::new(position.x - bounds.x, position.y - bounds.y);
+        let project = self.snapshot.project();
+        let canvas = &project.canvas;
+        let playhead = (self.playhead)();
+        let target = find_gizmo_target(
+            project,
+            &self.selected,
+            playhead,
+            canvas.width as f32,
+            canvas.height as f32,
+        )?;
+        if target.locked {
+            return None;
+        }
+        let mapping = self.mapping(bounds);
+        let handle = hit_test_gizmo(
+            &target.geometry,
+            &mapping,
+            vec2_from_point(local),
+            self.tokens.ui_scale,
+        )?;
+        Some((local, target, handle))
+    }
+
+    fn handle_press(
+        &self,
+        state: &mut OverlayState,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        if state.drag.is_some() {
+            return Some(Action::capture());
+        }
+        if self.source_active || (self.is_playing)() {
+            return None;
+        }
+        let (local, target, handle) = self.press_hit(bounds, cursor)?;
+        let token = self.controller.begin_interactive_edit(
+            InteractiveEditKind::Gizmo,
+            self.snapshot.identity(),
+            self.snapshot.revision(),
+        );
+        if !self.controller.is_edit_active(token) {
+            return None;
+        }
+        let canvas_size = {
+            let project = self.snapshot.project();
+            let canvas = &project.canvas;
+            Vec2::new(canvas.width as f32, canvas.height as f32)
+        };
+        let mapping = self.mapping(bounds);
+        let start = GizmoDragStart {
+            handle,
+            start_cursor_canvas: mapping.screen_to_canvas(vec2_from_point(local)),
+            start_transform: target.transform,
+            start_crop: target.crop,
+            geometry: target.geometry,
+            canvas_size,
+        };
+        let last_rotation_angle = if handle == GizmoHandle::Rotate {
+            cursor_angle(start.geometry.anchor_canvas, start.start_cursor_canvas)
+        } else {
+            None
+        };
+        state.drag = Some(DragState {
+            token,
+            clip_id: target.clip_id,
+            source_start: target.source_start,
+            target_track_id: target.track_id,
+            local_time_us: target.local_time_us,
+            handle,
+            last_rotation_angle,
+            rotation_delta_rad: 0.0,
+            start,
+            transform: target.transform,
+            crop: target.crop,
+            moved: false,
+        });
+        state.pending_cursor = None;
+        state.hover = Some(handle);
+        state.snap_guides.clear();
+        Some(Action::capture())
+    }
+
+    fn handle_release(
+        &self,
+        state: &mut OverlayState,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        let drag = state.drag.take()?;
+        state.drag = Some(drag);
+        let final_local = cursor
+            .position()
+            .map(|point| Point::new(point.x - bounds.x, point.y - bounds.y))
+            .or_else(|| state.pending_cursor.take());
+        if let Some(local) = final_local {
+            self.apply_cursor(state, local, bounds, false);
+        }
+        let drag = state.drag.take()?;
+        let moved = drag.moved;
+        let commit = drag.commit_value();
+        let token = drag.token;
+        let clip_id = drag.clip_id.clone();
+        let local_time_us = drag.local_time_us;
+        state.pending_cursor = None;
+        state.snap_guides.clear();
+        let active = self.controller.is_edit_active(token);
+        if active {
+            if let Some(value) = commit {
+                self.controller.finish_move_edit(token, false);
+                let edit = GizmoEdit {
+                    snapshot_id: token.identity,
+                    revision: token.revision,
+                    clip_id,
+                    local_time_us,
+                    value,
+                };
+                return Some(Action::publish((self.on_commit)(edit)).and_capture());
+            }
+            self.controller.finish_move_edit(token, moved);
+        }
+        Some(Action::request_redraw().and_capture())
     }
 }
 
@@ -580,138 +803,13 @@ impl<Message: 'static> shader::Program<Message> for PlayerOverlayProgram<Message
         }
         match event {
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
-                let local = cursor.position().map_or(
-                    Point::new(position.x - bounds.x, position.y - bounds.y),
-                    |point| Point::new(point.x - bounds.x, point.y - bounds.y),
-                );
-                if state.drag.is_some() {
-                    state.pending_cursor = Some(local);
-                    return Some(Action::request_redraw().and_capture());
-                }
-                if self.source_active || (self.is_playing)() || self.selected.is_empty() {
-                    state.pending_cursor = None;
-                    if state.hover.take().is_some() {
-                        return Some(Action::request_redraw());
-                    }
-                    return None;
-                }
-                let inside = local.x >= 0.0
-                    && local.y >= 0.0
-                    && local.x <= bounds.width
-                    && local.y <= bounds.height;
-                if !inside {
-                    state.pending_cursor = None;
-                    if state.hover.take().is_some() {
-                        return Some(Action::request_redraw());
-                    }
-                    return None;
-                }
-                state.pending_cursor = Some(local);
-                Some(Action::request_redraw())
+                self.handle_cursor_moved(state, bounds, cursor, *position)
             }
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
-                if state.drag.is_some() {
-                    return Some(Action::capture());
-                }
-                if self.source_active || (self.is_playing)() {
-                    return None;
-                }
-                let position = cursor.position_over(bounds)?;
-                let local = Point::new(position.x - bounds.x, position.y - bounds.y);
-                let project = self.snapshot.project();
-                let canvas = &project.canvas;
-                let playhead = (self.playhead)();
-                let target = find_gizmo_target(
-                    project,
-                    &self.selected,
-                    playhead,
-                    canvas.width as f32,
-                    canvas.height as f32,
-                )?;
-                if target.locked {
-                    return None;
-                }
-                let mapping = self.mapping(bounds);
-                let handle = hit_test_gizmo(
-                    &target.geometry,
-                    &mapping,
-                    vec2_from_point(local),
-                    self.tokens.ui_scale,
-                )?;
-                let token = self.controller.begin_interactive_edit(
-                    InteractiveEditKind::Gizmo,
-                    self.snapshot.identity(),
-                    self.snapshot.revision(),
-                );
-                if !self.controller.is_edit_active(token) {
-                    return None;
-                }
-                let start = GizmoDragStart {
-                    handle,
-                    start_cursor_canvas: mapping.screen_to_canvas(vec2_from_point(local)),
-                    start_transform: target.transform,
-                    start_crop: target.crop,
-                    geometry: target.geometry,
-                    canvas_size: Vec2::new(canvas.width as f32, canvas.height as f32),
-                };
-                let last_rotation_angle = if handle == GizmoHandle::Rotate {
-                    cursor_angle(start.geometry.anchor_canvas, start.start_cursor_canvas)
-                } else {
-                    None
-                };
-                state.drag = Some(DragState {
-                    token,
-                    clip_id: target.clip_id,
-                    source_start: target.source_start,
-                    target_track_id: target.track_id,
-                    local_time_us: target.local_time_us,
-                    handle,
-                    last_rotation_angle,
-                    rotation_delta_rad: 0.0,
-                    start,
-                    transform: target.transform,
-                    crop: target.crop,
-                    moved: false,
-                });
-                state.pending_cursor = None;
-                state.hover = Some(handle);
-                state.snap_guides.clear();
-                Some(Action::capture())
+                self.handle_press(state, bounds, cursor)
             }
             iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
-                let drag = state.drag.take()?;
-                state.drag = Some(drag);
-                let final_local = cursor
-                    .position()
-                    .map(|point| Point::new(point.x - bounds.x, point.y - bounds.y))
-                    .or_else(|| state.pending_cursor.take());
-                if let Some(local) = final_local {
-                    self.apply_cursor(state, local, bounds, false);
-                }
-                let drag = state.drag.take()?;
-                let moved = drag.moved;
-                let commit = drag.commit_value();
-                let token = drag.token;
-                let clip_id = drag.clip_id.clone();
-                let local_time_us = drag.local_time_us;
-                state.pending_cursor = None;
-                state.snap_guides.clear();
-                let active = self.controller.is_edit_active(token);
-                if active {
-                    if let Some(value) = commit {
-                        self.controller.finish_move_edit(token, false);
-                        let edit = GizmoEdit {
-                            snapshot_id: token.identity,
-                            revision: token.revision,
-                            clip_id,
-                            local_time_us,
-                            value,
-                        };
-                        return Some(Action::publish((self.on_commit)(edit)).and_capture());
-                    }
-                    self.controller.finish_move_edit(token, moved);
-                }
-                Some(Action::request_redraw().and_capture())
+                self.handle_release(state, bounds, cursor)
             }
             iced::Event::Mouse(iced::mouse::Event::CursorLeft) => {
                 if state.drag.is_some() {

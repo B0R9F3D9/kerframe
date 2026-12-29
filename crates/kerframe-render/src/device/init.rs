@@ -216,43 +216,7 @@ impl RenderDevice {
         on_device_lost: Option<DeviceLostHandler>,
     ) -> Result<Self, RenderError> {
         let info = adapter.get_info();
-        let available_features = adapter.features();
-        let desired_features = desired_features(info.backend);
-        let missing_optional = desired_features - available_features;
-        if !missing_optional.is_empty() {
-            tracing::debug!(
-                missing = ?missing_optional,
-                "optional wgpu render features unavailable; using documented fallbacks"
-            );
-        }
-        if !available_features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
-            tracing::warn!(
-                "TEXTURE_FORMAT_16BIT_NORM unavailable; P010 uses R16Uint/Rg16Uint shader fallback"
-            );
-        }
-        if !available_features.intersects(
-            wgpu::Features::EXTERNAL_TEXTURE
-                | wgpu::Features::TEXTURE_FORMAT_NV12
-                | wgpu::Features::TEXTURE_FORMAT_P010,
-        ) {
-            tracing::warn!(
-                "external texture/multiplanar video features unavailable; zero-copy video input falls back to RAM frames"
-            );
-        }
-        let experimental_requested =
-            (desired_features | ui_features) & wgpu::Features::all_experimental_mask();
-        if !experimental_requested.is_empty() {
-            return Err(RenderError::DeviceRequest(format!(
-                "experimental wgpu features {experimental_requested:?} are disabled (ExperimentalFeatures::disabled())"
-            )));
-        }
-        let missing_ui_features = ui_features - available_features;
-        if !missing_ui_features.is_empty() {
-            return Err(RenderError::DeviceRequest(format!(
-                "adapter does not support requested UI features: {missing_ui_features:?}"
-            )));
-        }
-        let required_features = (desired_features & available_features) | ui_features;
+        let required_features = resolve_adapter_features(adapter, info.backend, ui_features)?;
         let adapter_limits = adapter.limits();
         if !ui_limits.check_limits(&adapter_limits) {
             tracing::warn!(
@@ -288,52 +252,14 @@ impl RenderDevice {
         );
 
         let memory_hints = wgpu::MemoryHints::Performance;
-        let (device, queue) = match open_device_via_hal(
+        let (device, queue) = open_adapter_device(
             adapter,
             required_features,
             &required_limits,
             &memory_hints,
-        ) {
-            Ok(pair) => pair,
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    backend = ?backend,
-                    "wgpu::hal device creation failed; falling back to adapter.request_device"
-                );
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    label: Some(label),
-                    required_features,
-                    required_limits,
-                    memory_hints,
-                    trace: wgpu::Trace::Off,
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                }))
-                .map_err(|error| RenderError::DeviceRequest(error.to_string()))?
-            }
-        };
-
-        let lost = Arc::new(AtomicBool::new(false));
-        let closing = Arc::new(AtomicBool::new(false));
-        device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
-            tracing::error!(error = %error, "wgpu uncaptured GPU error");
-        }));
-        let lost_flag = Arc::clone(&lost);
-        let closing_flag = Arc::clone(&closing);
-        device.set_device_lost_callback(move |reason, message| {
-            if reason == wgpu::DeviceLostReason::Destroyed && closing_flag.load(Ordering::Acquire) {
-                tracing::debug!(
-                    ?reason,
-                    "wgpu device destroyed during explicit teardown; ignoring crash recovery"
-                );
-                return;
-            }
-            lost_flag.store(true, Ordering::Release);
-            tracing::error!(?reason, %message, "wgpu GPU device lost");
-            if let Some(handler) = on_device_lost.as_ref() {
-                handler(reason, message);
-            }
-        });
+            label,
+        )?;
+        let (lost, closing) = install_lost_handler(&device, on_device_lost);
 
         tracing::debug!(
             adapter = ?info.name,
@@ -364,6 +290,107 @@ impl RenderDevice {
             closing,
         })
     }
+}
+
+fn resolve_adapter_features(
+    adapter: &wgpu::Adapter,
+    backend: wgpu::Backend,
+    ui_features: wgpu::Features,
+) -> Result<wgpu::Features, RenderError> {
+    let available_features = adapter.features();
+    let desired_features = desired_features(backend);
+    let missing_optional = desired_features - available_features;
+    if !missing_optional.is_empty() {
+        tracing::debug!(
+            missing = ?missing_optional,
+            "optional wgpu render features unavailable; using documented fallbacks"
+        );
+    }
+    if !available_features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+        tracing::warn!(
+            "TEXTURE_FORMAT_16BIT_NORM unavailable; P010 uses R16Uint/Rg16Uint shader fallback"
+        );
+    }
+    if !available_features.intersects(
+        wgpu::Features::EXTERNAL_TEXTURE
+            | wgpu::Features::TEXTURE_FORMAT_NV12
+            | wgpu::Features::TEXTURE_FORMAT_P010,
+    ) {
+        tracing::warn!(
+            "external texture/multiplanar video features unavailable; zero-copy video input falls back to RAM frames"
+        );
+    }
+    let experimental_requested =
+        (desired_features | ui_features) & wgpu::Features::all_experimental_mask();
+    if !experimental_requested.is_empty() {
+        return Err(RenderError::DeviceRequest(format!(
+            "experimental wgpu features {experimental_requested:?} are disabled (ExperimentalFeatures::disabled())"
+        )));
+    }
+    let missing_ui_features = ui_features - available_features;
+    if !missing_ui_features.is_empty() {
+        return Err(RenderError::DeviceRequest(format!(
+            "adapter does not support requested UI features: {missing_ui_features:?}"
+        )));
+    }
+    Ok((desired_features & available_features) | ui_features)
+}
+
+fn open_adapter_device(
+    adapter: &wgpu::Adapter,
+    required_features: wgpu::Features,
+    required_limits: &wgpu::Limits,
+    memory_hints: &wgpu::MemoryHints,
+    label: &str,
+) -> Result<(wgpu::Device, wgpu::Queue), RenderError> {
+    let backend = adapter.get_info().backend;
+    match open_device_via_hal(adapter, required_features, required_limits, memory_hints) {
+        Ok(pair) => Ok(pair),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                backend = ?backend,
+                "wgpu::hal device creation failed; falling back to adapter.request_device"
+            );
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some(label),
+                required_features,
+                required_limits: required_limits.clone(),
+                memory_hints: memory_hints.clone(),
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            }))
+            .map_err(|error| RenderError::DeviceRequest(error.to_string()))
+        }
+    }
+}
+
+fn install_lost_handler(
+    device: &wgpu::Device,
+    on_device_lost: Option<DeviceLostHandler>,
+) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+    let lost = Arc::new(AtomicBool::new(false));
+    let closing = Arc::new(AtomicBool::new(false));
+    device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
+        tracing::error!(error = %error, "wgpu uncaptured GPU error");
+    }));
+    let lost_flag = Arc::clone(&lost);
+    let closing_flag = Arc::clone(&closing);
+    device.set_device_lost_callback(move |reason, message| {
+        if reason == wgpu::DeviceLostReason::Destroyed && closing_flag.load(Ordering::Acquire) {
+            tracing::debug!(
+                ?reason,
+                "wgpu device destroyed during explicit teardown; ignoring crash recovery"
+            );
+            return;
+        }
+        lost_flag.store(true, Ordering::Release);
+        tracing::error!(?reason, %message, "wgpu GPU device lost");
+        if let Some(handler) = on_device_lost.as_ref() {
+            handler(reason, message);
+        }
+    });
+    (lost, closing)
 }
 
 /// Tier-2 GPU planar copy support is derived independently per output format from backend

@@ -234,9 +234,6 @@ pub enum ProjectAudioUpdateKind {
 /// previews and re-anchoring playback for commits that only touch these values.
 #[must_use]
 pub fn projects_equivalent_ignoring_audio_mix_params(previous: &Project, next: &Project) -> bool {
-    if previous == next {
-        return true;
-    }
     fn normalized(mut project: Project) -> Project {
         for track in &mut project.timeline.tracks {
             let track = Arc::make_mut(track);
@@ -249,6 +246,10 @@ pub fn projects_equivalent_ignoring_audio_mix_params(previous: &Project, next: &
             }
         }
         project
+    }
+
+    if previous == next {
+        return true;
     }
     normalized(previous.clone()) == normalized(next.clone())
 }

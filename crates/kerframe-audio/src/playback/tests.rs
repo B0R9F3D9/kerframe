@@ -7,6 +7,8 @@ use super::{
     AudioOutputConfig, CommandQueue, CommandQueueState, CommandReceiver, CommandSender,
     DevicePlayback, PlaybackCommand, PlaybackEvent, coalesce_commands,
 };
+use crate::{AudioError, PlaybackSource, ShuttleRate};
+use kerframe_core::TimeUs;
 
 static PLAYBACK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -15,8 +17,18 @@ fn playback_test_guard() -> std::sync::MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
-use crate::{AudioError, PlaybackSource, ShuttleRate};
-use kerframe_core::TimeUs;
+
+fn send_ok(sender: &CommandSender, command: PlaybackCommand, id: u64) {
+    assert!(sender.try_send(command, id).is_ok());
+}
+
+fn take_commands(receiver: &CommandReceiver) -> Vec<(u64, PlaybackCommand)> {
+    let mut received = Vec::new();
+    while let Ok(command) = receiver.try_recv() {
+        received.push((command.command_id, command.command));
+    }
+    received
+}
 
 struct SilentSource;
 
@@ -59,85 +71,54 @@ fn command_queue() -> (CommandSender, CommandReceiver) {
 fn arm_and_start_armed_preserve_order_across_locate_coalescing()
 -> Result<(), Box<dyn std::error::Error>> {
     let (sender, receiver) = command_queue();
-    assert!(
-        sender
-            .try_send(
-                PlaybackCommand::Locate {
-                    timeline_us: 100,
-                    rate: ShuttleRate::NORMAL,
-                },
-                1,
-            )
-            .is_ok()
+    send_ok(
+        &sender,
+        PlaybackCommand::Locate {
+            timeline_us: 100,
+            rate: ShuttleRate::NORMAL,
+        },
+        1,
     );
-    assert!(
-        sender
-            .try_send(
-                PlaybackCommand::Locate {
-                    timeline_us: 200,
-                    rate: ShuttleRate::NORMAL,
-                },
-                2,
-            )
-            .is_ok()
+    send_ok(
+        &sender,
+        PlaybackCommand::Locate {
+            timeline_us: 200,
+            rate: ShuttleRate::NORMAL,
+        },
+        2,
     );
-    assert!(
-        sender
-            .try_send(
-                PlaybackCommand::Arm {
-                    timeline_us: 300,
-                    rate: ShuttleRate::NORMAL,
-                    token: 7,
-                },
-                3,
-            )
-            .is_ok()
+    send_ok(
+        &sender,
+        PlaybackCommand::Arm {
+            timeline_us: 300,
+            rate: ShuttleRate::NORMAL,
+            token: 7,
+        },
+        3,
     );
-    assert!(
-        sender
-            .try_send(PlaybackCommand::StartArmed { token: 7 }, 4)
-            .is_ok()
+    send_ok(&sender, PlaybackCommand::StartArmed { token: 7 }, 4);
+    send_ok(
+        &sender,
+        PlaybackCommand::Arm {
+            timeline_us: 400,
+            rate: ShuttleRate::NORMAL,
+            token: 8,
+        },
+        5,
     );
-    assert!(
-        sender
-            .try_send(
-                PlaybackCommand::Arm {
-                    timeline_us: 400,
-                    rate: ShuttleRate::NORMAL,
-                    token: 8,
-                },
-                5,
-            )
-            .is_ok()
+    send_ok(&sender, PlaybackCommand::StartArmed { token: 7 }, 6);
+    send_ok(
+        &sender,
+        PlaybackCommand::Locate {
+            timeline_us: 500,
+            rate: ShuttleRate::NORMAL,
+        },
+        7,
     );
-    assert!(
-        sender
-            .try_send(PlaybackCommand::StartArmed { token: 7 }, 6)
-            .is_ok()
-    );
-    assert!(
-        sender
-            .try_send(
-                PlaybackCommand::Locate {
-                    timeline_us: 500,
-                    rate: ShuttleRate::NORMAL,
-                },
-                7,
-            )
-            .is_ok()
-    );
-    assert!(sender.try_send(PlaybackCommand::Pause, 8).is_ok());
+    send_ok(&sender, PlaybackCommand::Pause, 8);
     drop(sender);
-    let mut received = Vec::new();
-    while let Ok(command) = receiver.try_recv() {
-        received.push(command);
-    }
-    let summary: Vec<(u64, PlaybackCommand)> = received
-        .into_iter()
-        .map(|queued| (queued.command_id, queued.command))
-        .collect();
     assert_eq!(
-        summary,
+        take_commands(&receiver),
         vec![
             (
                 2,

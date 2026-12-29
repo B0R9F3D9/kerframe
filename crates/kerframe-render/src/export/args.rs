@@ -672,174 +672,225 @@ pub fn build_ffmpeg_args(
         return Ok(audio_only_args(config).1);
     }
     let encoder = validate_explicit_encoder(encoder, codec)?;
-    let encoder = encoder.as_str();
     let canvas = &project.canvas;
     let (width, height) = config.resolved_dimensions(canvas.width, canvas.height);
     let fps = config.resolved_fps(canvas.fps);
-    validate_encoder_capabilities(encoder, config, canvas.width, canvas.height)?;
-    let family = encoder_family(encoder, codec);
-    let fps_f64 = fps.as_f64();
-    let is_vaapi = family == EncoderFamily::Vaapi;
-    let mut args: Vec<String> = Vec::new();
-
-    push_args(
-        &mut args,
-        &["-y", "-hide_banner", "-loglevel", "error", "-nostats"],
-    );
-    if is_vaapi {
-        let init_device = format!("vaapi=va:{}", resolve_vaapi_device());
-        push_args(
-            &mut args,
-            &[
-                "-init_hw_device",
-                init_device.as_str(),
-                "-filter_hw_device",
-                VAAPI_FILTER_DEVICE,
-            ],
-        );
-    }
-    push_args(
-        &mut args,
-        &[
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            raw_pixel_format.as_str(),
-            "-s",
-        ],
-    );
-    args.push(format!("{width}x{height}"));
-    push_args(&mut args, &["-r"]);
-    args.push(format!("{}/{}", fps.num, fps.den));
-    push_args(
-        &mut args,
-        &[
-            "-color_range",
-            "tv",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-        ],
-    );
-    push_args(&mut args, &["-i", "pipe:0", "-an", "-c:v", encoder]);
-
-    let rate_start = args.len();
-    append_rate_control(
-        &mut args,
-        &config.rate_control,
+    validate_encoder_capabilities(encoder.as_str(), config, canvas.width, canvas.height)?;
+    let family = encoder_family(encoder.as_str(), codec);
+    let context = FfmpegArgsContext {
+        config,
+        encoder: encoder.as_str(),
+        codec,
         family,
+        raw_pixel_format,
         width,
         height,
-        fps_f64,
-    )?;
-    let rate_options = rate_start..args.len();
-    append_preset(&mut args, config.preset.as_deref(), family)?;
-    if config.encoder_speed == EncoderSpeed::Quality && family == EncoderFamily::Nvenc {
-        if config.preset.is_none() && !has_encoder_option(&config.encoder_options, "preset") {
-            push_args(&mut args, &["-preset", "p6"]);
-        }
-        if !has_encoder_option(&config.encoder_options, "multipass") {
-            let multipass = if matches!(config.rate_control, RateControl::Cqp { .. }) {
-                "disabled"
-            } else {
-                "qres"
-            };
-            push_args(&mut args, &["-multipass", multipass]);
-        }
-        if !has_encoder_option(&config.encoder_options, "rc-lookahead") {
-            push_args(&mut args, &["-rc-lookahead", "24"]);
-        }
-    }
-    if let Some(profile) = validate_profile(
-        config.profile.as_deref(),
-        family,
-        codec,
-        config.pixel_format,
-    )? {
-        args.push("-profile:v".to_owned());
-        args.push(profile);
-    }
-    if let Some(level) = config
-        .level
-        .as_deref()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-    {
-        args.push("-level:v".to_owned());
-        args.push(level.to_owned());
-    }
-    if let Some(frames) = config.keyframe_interval.frames() {
-        args.push("-g".to_owned());
-        args.push(frames.to_string());
-    }
-    if let Some(b_frames) = config.b_frames {
-        args.push("-bf".to_owned());
-        args.push(b_frames.to_string());
-    }
-    if let Some(lookahead) = config.lookahead_frames {
-        args.push("-rc-lookahead".to_owned());
-        args.push(lookahead.to_string());
-    }
-    if let Some(aq) = config.aq_strength {
-        args.push("-aq-strength".to_owned());
-        args.push(aq.to_string());
-    }
-    if is_vaapi {
-        let filter = match config.pixel_format {
-            ExportPixelFormat::Nv12 | ExportPixelFormat::Yuv420p => "format=nv12,hwupload",
-            ExportPixelFormat::P010le | ExportPixelFormat::Yuv420p10le => "format=p010le,hwupload",
-        };
-        push_args(&mut args, &["-vf", filter]);
-    } else {
-        push_args(&mut args, &["-pix_fmt", config.pixel_format.as_str()]);
-    }
-    push_args(
-        &mut args,
-        &[
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
-        ],
-    );
-    append_mux_options(&mut args, config);
-    for (key, value) in &config.encoder_options {
-        let trimmed = key.trim();
-        if is_flags_option(trimmed) {
-            return Err(RenderError::ExportConfig(
-                "flags is not a native codec option".to_owned(),
-            ));
-        }
-        let flag = if trimmed.starts_with('-') {
-            trimmed.to_owned()
-        } else {
-            format!("-{trimmed}")
-        };
-        let params = flag.trim_end_matches(":v");
-        if params.ends_with("-params")
-            && let Some(pair) = args[rate_options.clone()]
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .find(|pair| pair[0] == params)
-        {
-            append_user_params(&mut pair[1], value);
-            continue;
-        }
-        args.push(flag);
-        if !value.is_empty() {
-            args.push(value.clone());
-        }
-    }
+        fps,
+        is_vaapi: family == EncoderFamily::Vaapi,
+    };
+    let mut args: Vec<String> = Vec::new();
+    context.append_input(&mut args);
+    let rate_options = context.append_codec_options(&mut args)?;
+    context.append_video_format(&mut args);
+    context.append_encoder_options(&mut args, rate_options)?;
     args.push(config.output_path.clone());
     Ok(args)
+}
+
+struct FfmpegArgsContext<'a> {
+    config: &'a ExportConfig,
+    encoder: &'a str,
+    codec: CodecFamily,
+    family: EncoderFamily,
+    raw_pixel_format: RawVideoFormat,
+    width: u32,
+    height: u32,
+    fps: Rational,
+    is_vaapi: bool,
+}
+
+impl FfmpegArgsContext<'_> {
+    fn append_input(&self, args: &mut Vec<String>) {
+        push_args(
+            args,
+            &["-y", "-hide_banner", "-loglevel", "error", "-nostats"],
+        );
+        if self.is_vaapi {
+            let init_device = format!("vaapi=va:{}", resolve_vaapi_device());
+            push_args(
+                args,
+                &[
+                    "-init_hw_device",
+                    init_device.as_str(),
+                    "-filter_hw_device",
+                    VAAPI_FILTER_DEVICE,
+                ],
+            );
+        }
+        push_args(
+            args,
+            &[
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                self.raw_pixel_format.as_str(),
+                "-s",
+            ],
+        );
+        args.push(format!("{}x{}", self.width, self.height));
+        push_args(args, &["-r"]);
+        args.push(format!("{}/{}", self.fps.num, self.fps.den));
+        push_args(
+            args,
+            &[
+                "-color_range",
+                "tv",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+            ],
+        );
+        push_args(args, &["-i", "pipe:0", "-an", "-c:v", self.encoder]);
+    }
+
+    fn append_codec_options(
+        &self,
+        args: &mut Vec<String>,
+    ) -> Result<std::ops::Range<usize>, RenderError> {
+        let rate_start = args.len();
+        append_rate_control(
+            args,
+            &self.config.rate_control,
+            self.family,
+            self.width,
+            self.height,
+            self.fps.as_f64(),
+        )?;
+        let rate_options = rate_start..args.len();
+        append_preset(args, self.config.preset.as_deref(), self.family)?;
+        if self.config.encoder_speed == EncoderSpeed::Quality && self.family == EncoderFamily::Nvenc
+        {
+            if self.config.preset.is_none()
+                && !has_encoder_option(&self.config.encoder_options, "preset")
+            {
+                push_args(args, &["-preset", "p6"]);
+            }
+            if !has_encoder_option(&self.config.encoder_options, "multipass") {
+                let multipass = if matches!(self.config.rate_control, RateControl::Cqp { .. }) {
+                    "disabled"
+                } else {
+                    "qres"
+                };
+                push_args(args, &["-multipass", multipass]);
+            }
+            if !has_encoder_option(&self.config.encoder_options, "rc-lookahead") {
+                push_args(args, &["-rc-lookahead", "24"]);
+            }
+        }
+        if let Some(profile) = validate_profile(
+            self.config.profile.as_deref(),
+            self.family,
+            self.codec,
+            self.config.pixel_format,
+        )? {
+            args.push("-profile:v".to_owned());
+            args.push(profile);
+        }
+        if let Some(level) = self
+            .config
+            .level
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            args.push("-level:v".to_owned());
+            args.push(level.to_owned());
+        }
+        if let Some(frames) = self.config.keyframe_interval.frames() {
+            args.push("-g".to_owned());
+            args.push(frames.to_string());
+        }
+        if let Some(b_frames) = self.config.b_frames {
+            args.push("-bf".to_owned());
+            args.push(b_frames.to_string());
+        }
+        if let Some(lookahead) = self.config.lookahead_frames {
+            args.push("-rc-lookahead".to_owned());
+            args.push(lookahead.to_string());
+        }
+        if let Some(aq) = self.config.aq_strength {
+            args.push("-aq-strength".to_owned());
+            args.push(aq.to_string());
+        }
+        Ok(rate_options)
+    }
+
+    fn append_video_format(&self, args: &mut Vec<String>) {
+        if self.is_vaapi {
+            let filter = match self.config.pixel_format {
+                ExportPixelFormat::Nv12 | ExportPixelFormat::Yuv420p => "format=nv12,hwupload",
+                ExportPixelFormat::P010le | ExportPixelFormat::Yuv420p10le => {
+                    "format=p010le,hwupload"
+                }
+            };
+            push_args(args, &["-vf", filter]);
+        } else {
+            push_args(args, &["-pix_fmt", self.config.pixel_format.as_str()]);
+        }
+        push_args(
+            args,
+            &[
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_range",
+                "tv",
+            ],
+        );
+        append_mux_options(args, self.config);
+    }
+
+    fn append_encoder_options(
+        &self,
+        args: &mut Vec<String>,
+        rate_options: std::ops::Range<usize>,
+    ) -> Result<(), RenderError> {
+        for (key, value) in &self.config.encoder_options {
+            let trimmed = key.trim();
+            if is_flags_option(trimmed) {
+                return Err(RenderError::ExportConfig(
+                    "flags is not a native codec option".to_owned(),
+                ));
+            }
+            let flag = if trimmed.starts_with('-') {
+                trimmed.to_owned()
+            } else {
+                format!("-{trimmed}")
+            };
+            let params = flag.trim_end_matches(":v");
+            if params.ends_with("-params")
+                && let Some(pair) = args[rate_options.clone()]
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .find(|pair| pair[0] == params)
+            {
+                append_user_params(&mut pair[1], value);
+                continue;
+            }
+            args.push(flag);
+            if !value.is_empty() {
+                args.push(value.clone());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn audio_only_args(config: &ExportConfig) -> (String, Vec<String>) {
@@ -944,195 +995,224 @@ fn append_rate_control(
     height: u32,
     fps: f64,
 ) -> Result<(), RenderError> {
+    let mut writer = RateControlArgs {
+        args,
+        family,
+        width,
+        height,
+        fps,
+    };
     match rate_control {
-        RateControl::Crf { crf } => {
-            if !crf.is_finite() || *crf < 0.0 {
-                return Err(RenderError::ExportConfig(format!(
-                    "CRF value must be finite and non-negative, got {crf}"
-                )));
-            }
-            let max = max_crf(family);
-            if *crf > max {
-                return Err(RenderError::ExportConfig(format!(
-                    "CRF value {crf} is out of range 0..={max} for encoder family {family:?}"
-                )));
-            }
-            let crf_text = format_rate_value(*crf)?;
-            let crf_qp = crf.round().clamp(0.0, 51.0) as u32;
-            match family {
-                EncoderFamily::Libx264
-                | EncoderFamily::Libx265
-                | EncoderFamily::Libsvtav1
-                | EncoderFamily::Generic(_) => {
-                    args.push("-crf".to_owned());
-                    args.push(crf_text);
-                }
-                EncoderFamily::Libopenh264 => {
-                    args.push("-b:v".to_owned());
-                    args.push(format!(
-                        "{}k",
-                        estimated_bitrate_kbps(width, height, fps, *crf)
-                    ));
-                }
-                EncoderFamily::VideoToolbox => {
-                    let quality = (100.0 - crf * 2.0).round().clamp(1.0, 100.0);
-                    args.push("-q:v".to_owned());
-                    args.push(format!("{quality}"));
-                }
-                EncoderFamily::Nvenc => {
-                    args.push("-rc".to_owned());
-                    args.push("vbr".to_owned());
-                    args.push("-cq".to_owned());
-                    args.push(crf_text);
-                    args.push("-b:v".to_owned());
-                    args.push("0".to_owned());
-                }
-                EncoderFamily::Amf => {
-                    args.push("-rc".to_owned());
-                    args.push("cqp".to_owned());
-                    args.push("-qp_i".to_owned());
-                    args.push(crf_qp.to_string());
-                    args.push("-qp_p".to_owned());
-                    args.push(crf_qp.to_string());
-                }
-                EncoderFamily::Qsv | EncoderFamily::Vaapi => {
-                    args.push("-global_quality".to_owned());
-                    args.push(crf_text);
-                }
-            }
-        }
-        RateControl::Cbr { bitrate_kbps } => {
-            if *bitrate_kbps == 0 {
-                return Err(RenderError::ExportConfig(
-                    "CBR bitrate_kbps must be greater than zero".to_owned(),
-                ));
-            }
-            // The wrappers select different rate-control modes even with identical VBV limits.
-            match family {
-                EncoderFamily::Nvenc | EncoderFamily::Amf => push_args(args, &["-rc", "cbr"]),
-                EncoderFamily::Vaapi => push_args(args, &["-rc_mode", "CBR"]),
-                EncoderFamily::VideoToolbox => push_args(args, &["-constant_bit_rate", "1"]),
-                EncoderFamily::Libopenh264 => push_args(args, &["-rc_mode", "bitrate"]),
-                EncoderFamily::Libx264 => {
-                    push_args(args, &["-x264-params", "nal-hrd=cbr:filler=1"])
-                }
-                EncoderFamily::Libx265 => push_args(args, &["-x265-params", "strict-cbr=1"]),
-                EncoderFamily::Libsvtav1 => {
-                    push_args(args, &["-svtav1-params", "rc=2:pred-struct=1"])
-                }
-                EncoderFamily::Qsv | EncoderFamily::Generic(_) => {}
-            }
-            let rate = format!("{bitrate_kbps}k");
-            push_args(args, &["-b:v", &rate]);
-
-            // SVT maps maxrate to mbr, which is only valid in CRF mode.
-            if family != EncoderFamily::Libsvtav1 {
-                let buffer = format!("{}k", u64::from(*bitrate_kbps) * 2);
-                push_args(
-                    args,
-                    &["-minrate", &rate, "-maxrate", &rate, "-bufsize", &buffer],
-                );
-            }
-        }
+        RateControl::Crf { crf } => writer.append_crf(*crf),
+        RateControl::Cbr { bitrate_kbps } => writer.append_cbr(*bitrate_kbps),
         RateControl::Vbr {
             target_kbps,
             max_kbps,
-        } => {
-            if *target_kbps == 0 {
-                return Err(RenderError::ExportConfig(
-                    "VBR target_kbps must be greater than zero".to_owned(),
-                ));
-            }
-            if let Some(max) = max_kbps
-                && *max == 0
-            {
-                return Err(RenderError::ExportConfig(
-                    "VBR max_kbps must be greater than zero when set".to_owned(),
-                ));
-            }
-            if let Some(max) = max_kbps
-                && *max < *target_kbps
-            {
-                return Err(RenderError::ExportConfig(
-                    "VBR max_kbps must be >= target_kbps".to_owned(),
-                ));
-            }
-            match family {
-                EncoderFamily::Nvenc | EncoderFamily::Amf => {
-                    args.push("-rc".to_owned());
-                    args.push(if family == EncoderFamily::Nvenc {
-                        "vbr".to_owned()
-                    } else {
-                        "vbr_peak".to_owned()
-                    });
-                }
-                _ => {}
-            }
-            args.push("-b:v".to_owned());
-            args.push(format!("{target_kbps}k"));
-            if family != EncoderFamily::Libsvtav1
-                && let Some(max) = max_kbps
-            {
-                args.push("-maxrate".to_owned());
-                args.push(format!("{max}k"));
-                args.push("-bufsize".to_owned());
-                args.push(format!("{}k", max.saturating_mul(2)));
-            }
-        }
-        RateControl::Cqp { qp } => {
-            let max = max_qp(family);
-            if *qp > max {
-                return Err(RenderError::ExportConfig(format!(
-                    "CQP qp must be within 0..={max} for encoder family {family:?}, got {qp}"
-                )));
-            }
-            match family {
-                EncoderFamily::Libx264
-                | EncoderFamily::Libx265
-                | EncoderFamily::Libsvtav1
-                | EncoderFamily::Vaapi
-                | EncoderFamily::Generic(_) => {
-                    args.push("-qp".to_owned());
-                    args.push(qp.to_string());
-                }
-                EncoderFamily::Libopenh264 => {
-                    args.push("-b:v".to_owned());
-                    args.push(format!(
-                        "{}k",
-                        estimated_bitrate_kbps(width, height, fps, *qp as f32 + 6.0)
-                    ));
-                }
-                EncoderFamily::VideoToolbox => {
-                    let quality = (100.0 - *qp as f32 * 2.0).round().clamp(1.0, 100.0);
-                    args.push("-q:v".to_owned());
-                    args.push(format!("{quality}"));
-                }
-                EncoderFamily::Nvenc => {
-                    args.push("-rc".to_owned());
-                    args.push("constqp".to_owned());
-                    args.push("-qp".to_owned());
-                    args.push(qp.to_string());
-                }
-                EncoderFamily::Amf => {
-                    args.push("-rc".to_owned());
-                    args.push("cqp".to_owned());
-                    args.push("-qp_i".to_owned());
-                    args.push(qp.to_string());
-                    args.push("-qp_p".to_owned());
-                    args.push(qp.to_string());
-                }
-                EncoderFamily::Qsv => {
-                    // FFmpeg QSV wrappers do not accept `-rc/-qp_i/-qp_p`; global_quality is the
-                    // valid quality-driven control exposed by QSV encoders.
-                    args.push("-global_quality".to_owned());
-                    args.push(qp.to_string());
-                }
-            }
-        }
+        } => writer.append_vbr(*target_kbps, *max_kbps),
+        RateControl::Cqp { qp } => writer.append_cqp(*qp),
     }
-    Ok(())
 }
 
+struct RateControlArgs<'a> {
+    args: &'a mut Vec<String>,
+    family: EncoderFamily,
+    width: u32,
+    height: u32,
+    fps: f64,
+}
+
+impl RateControlArgs<'_> {
+    fn append_crf(&mut self, crf: f32) -> Result<(), RenderError> {
+        if !crf.is_finite() || crf < 0.0 {
+            return Err(RenderError::ExportConfig(format!(
+                "CRF value must be finite and non-negative, got {crf}"
+            )));
+        }
+        let max = max_crf(self.family);
+        if crf > max {
+            return Err(RenderError::ExportConfig(format!(
+                "CRF value {crf} is out of range 0..={max} for encoder family {:?}",
+                self.family
+            )));
+        }
+        let crf_text = format_rate_value(crf)?;
+        let crf_qp = crf.round().clamp(0.0, 51.0) as u32;
+        match self.family {
+            EncoderFamily::Libx264
+            | EncoderFamily::Libx265
+            | EncoderFamily::Libsvtav1
+            | EncoderFamily::Generic(_) => {
+                self.args.push("-crf".to_owned());
+                self.args.push(crf_text);
+            }
+            EncoderFamily::Libopenh264 => {
+                self.args.push("-b:v".to_owned());
+                self.args.push(format!(
+                    "{}k",
+                    estimated_bitrate_kbps(self.width, self.height, self.fps, crf)
+                ));
+            }
+            EncoderFamily::VideoToolbox => {
+                let quality = (100.0 - crf * 2.0).round().clamp(1.0, 100.0);
+                self.args.push("-q:v".to_owned());
+                self.args.push(format!("{quality}"));
+            }
+            EncoderFamily::Nvenc => {
+                self.args.push("-rc".to_owned());
+                self.args.push("vbr".to_owned());
+                self.args.push("-cq".to_owned());
+                self.args.push(crf_text);
+                self.args.push("-b:v".to_owned());
+                self.args.push("0".to_owned());
+            }
+            EncoderFamily::Amf => {
+                self.args.push("-rc".to_owned());
+                self.args.push("cqp".to_owned());
+                self.args.push("-qp_i".to_owned());
+                self.args.push(crf_qp.to_string());
+                self.args.push("-qp_p".to_owned());
+                self.args.push(crf_qp.to_string());
+            }
+            EncoderFamily::Qsv | EncoderFamily::Vaapi => {
+                self.args.push("-global_quality".to_owned());
+                self.args.push(crf_text);
+            }
+        }
+        Ok(())
+    }
+
+    fn append_cbr(&mut self, bitrate_kbps: u32) -> Result<(), RenderError> {
+        if bitrate_kbps == 0 {
+            return Err(RenderError::ExportConfig(
+                "CBR bitrate_kbps must be greater than zero".to_owned(),
+            ));
+        }
+        // The wrappers select different rate-control modes even with identical VBV limits.
+        match self.family {
+            EncoderFamily::Nvenc | EncoderFamily::Amf => push_args(self.args, &["-rc", "cbr"]),
+            EncoderFamily::Vaapi => push_args(self.args, &["-rc_mode", "CBR"]),
+            EncoderFamily::VideoToolbox => push_args(self.args, &["-constant_bit_rate", "1"]),
+            EncoderFamily::Libopenh264 => push_args(self.args, &["-rc_mode", "bitrate"]),
+            EncoderFamily::Libx264 => {
+                push_args(self.args, &["-x264-params", "nal-hrd=cbr:filler=1"])
+            }
+            EncoderFamily::Libx265 => push_args(self.args, &["-x265-params", "strict-cbr=1"]),
+            EncoderFamily::Libsvtav1 => {
+                push_args(self.args, &["-svtav1-params", "rc=2:pred-struct=1"])
+            }
+            EncoderFamily::Qsv | EncoderFamily::Generic(_) => {}
+        }
+        let rate = format!("{bitrate_kbps}k");
+        push_args(self.args, &["-b:v", &rate]);
+
+        // SVT maps maxrate to mbr, which is only valid in CRF mode.
+        if self.family != EncoderFamily::Libsvtav1 {
+            let buffer = format!("{}k", u64::from(bitrate_kbps) * 2);
+            push_args(
+                self.args,
+                &["-minrate", &rate, "-maxrate", &rate, "-bufsize", &buffer],
+            );
+        }
+        Ok(())
+    }
+
+    fn append_vbr(&mut self, target_kbps: u32, max_kbps: Option<u32>) -> Result<(), RenderError> {
+        if target_kbps == 0 {
+            return Err(RenderError::ExportConfig(
+                "VBR target_kbps must be greater than zero".to_owned(),
+            ));
+        }
+        if let Some(max) = max_kbps
+            && max == 0
+        {
+            return Err(RenderError::ExportConfig(
+                "VBR max_kbps must be greater than zero when set".to_owned(),
+            ));
+        }
+        if let Some(max) = max_kbps
+            && max < target_kbps
+        {
+            return Err(RenderError::ExportConfig(
+                "VBR max_kbps must be >= target_kbps".to_owned(),
+            ));
+        }
+        match self.family {
+            EncoderFamily::Nvenc | EncoderFamily::Amf => {
+                self.args.push("-rc".to_owned());
+                self.args.push(if self.family == EncoderFamily::Nvenc {
+                    "vbr".to_owned()
+                } else {
+                    "vbr_peak".to_owned()
+                });
+            }
+            _ => {}
+        }
+        self.args.push("-b:v".to_owned());
+        self.args.push(format!("{target_kbps}k"));
+        if self.family != EncoderFamily::Libsvtav1
+            && let Some(max) = max_kbps
+        {
+            self.args.push("-maxrate".to_owned());
+            self.args.push(format!("{max}k"));
+            self.args.push("-bufsize".to_owned());
+            self.args.push(format!("{}k", max.saturating_mul(2)));
+        }
+        Ok(())
+    }
+
+    fn append_cqp(&mut self, qp: u32) -> Result<(), RenderError> {
+        let max = max_qp(self.family);
+        if qp > max {
+            return Err(RenderError::ExportConfig(format!(
+                "CQP qp must be within 0..={max} for encoder family {:?}, got {qp}",
+                self.family
+            )));
+        }
+        match self.family {
+            EncoderFamily::Libx264
+            | EncoderFamily::Libx265
+            | EncoderFamily::Libsvtav1
+            | EncoderFamily::Vaapi
+            | EncoderFamily::Generic(_) => {
+                self.args.push("-qp".to_owned());
+                self.args.push(qp.to_string());
+            }
+            EncoderFamily::Libopenh264 => {
+                self.args.push("-b:v".to_owned());
+                self.args.push(format!(
+                    "{}k",
+                    estimated_bitrate_kbps(self.width, self.height, self.fps, qp as f32 + 6.0)
+                ));
+            }
+            EncoderFamily::VideoToolbox => {
+                let quality = (100.0 - qp as f32 * 2.0).round().clamp(1.0, 100.0);
+                self.args.push("-q:v".to_owned());
+                self.args.push(format!("{quality}"));
+            }
+            EncoderFamily::Nvenc => {
+                self.args.push("-rc".to_owned());
+                self.args.push("constqp".to_owned());
+                self.args.push("-qp".to_owned());
+                self.args.push(qp.to_string());
+            }
+            EncoderFamily::Amf => {
+                self.args.push("-rc".to_owned());
+                self.args.push("cqp".to_owned());
+                self.args.push("-qp_i".to_owned());
+                self.args.push(qp.to_string());
+                self.args.push("-qp_p".to_owned());
+                self.args.push(qp.to_string());
+            }
+            EncoderFamily::Qsv => {
+                // FFmpeg QSV wrappers do not accept `-rc/-qp_i/-qp_p`; global_quality is the
+                // valid quality-driven control exposed by QSV encoders.
+                self.args.push("-global_quality".to_owned());
+                self.args.push(qp.to_string());
+            }
+        }
+        Ok(())
+    }
+}
 fn profile_allowed(family: EncoderFamily, codec: CodecFamily) -> &'static [&'static str] {
     match family {
         // The export pipeline always feeds 4:2:0 (8-bit or 10-bit), so 4:2:2/4:4:4 H.264/HEVC
@@ -1367,6 +1447,43 @@ pub fn native_video_spec(
 ) -> Result<kerframe_media::VideoEncodeSpec, RenderError> {
     let codec = CodecFamily::parse(&config.codec)?;
     let family = encoder_family(&plan.encoder, codec);
+    let defaults = build_native_defaults(plan, config, family, codec)?;
+    let (internal_options, user_options) = native_codec_options(&defaults, config)?;
+    let hardware_planes = matches!(
+        family,
+        EncoderFamily::Vaapi
+            | EncoderFamily::Qsv
+            | EncoderFamily::Amf
+            | EncoderFamily::Nvenc
+            | EncoderFamily::VideoToolbox
+    ) || plan.encoder.ends_with("_vulkan");
+    let pixel_format = if hardware_planes {
+        match config.pixel_format {
+            ExportPixelFormat::Yuv420p | ExportPixelFormat::Nv12 => ExportPixelFormat::Nv12,
+            ExportPixelFormat::Yuv420p10le | ExportPixelFormat::P010le => ExportPixelFormat::P010le,
+        }
+    } else {
+        config.pixel_format
+    };
+    Ok(kerframe_media::VideoEncodeSpec {
+        encoder: plan.encoder.clone(),
+        width: plan.width,
+        height: plan.height,
+        fps: plan.fps,
+        pixel_format,
+        export_alpha: config.export_alpha,
+        expected_frames: plan.total_frames,
+        user_options,
+        internal_options,
+    })
+}
+
+fn build_native_defaults(
+    plan: &ExportPlan,
+    config: &ExportConfig,
+    family: EncoderFamily,
+    codec: CodecFamily,
+) -> Result<Vec<String>, RenderError> {
     let mut defaults = Vec::new();
     append_rate_control(
         &mut defaults,
@@ -1444,6 +1561,19 @@ pub fn native_video_spec(
     if family == EncoderFamily::VideoToolbox {
         push_args(&mut defaults, &["-realtime", "0"]);
     }
+    Ok(defaults)
+}
+
+fn native_codec_options(
+    defaults: &[String],
+    config: &ExportConfig,
+) -> Result<
+    (
+        std::collections::BTreeMap<String, String>,
+        std::collections::BTreeMap<String, String>,
+    ),
+    RenderError,
+> {
     let (default_pairs, default_tail) = defaults.as_chunks::<2>();
     if !default_tail.is_empty() {
         return Err(RenderError::ExportConfig(
@@ -1469,36 +1599,8 @@ pub fn native_video_spec(
             *value = defaults;
         }
     }
-    let internal_options = default_options;
-    let hardware_planes = matches!(
-        family,
-        EncoderFamily::Vaapi
-            | EncoderFamily::Qsv
-            | EncoderFamily::Amf
-            | EncoderFamily::Nvenc
-            | EncoderFamily::VideoToolbox
-    ) || plan.encoder.ends_with("_vulkan");
-    let pixel_format = if hardware_planes {
-        match config.pixel_format {
-            ExportPixelFormat::Yuv420p | ExportPixelFormat::Nv12 => ExportPixelFormat::Nv12,
-            ExportPixelFormat::Yuv420p10le | ExportPixelFormat::P010le => ExportPixelFormat::P010le,
-        }
-    } else {
-        config.pixel_format
-    };
-    Ok(kerframe_media::VideoEncodeSpec {
-        encoder: plan.encoder.clone(),
-        width: plan.width,
-        height: plan.height,
-        fps: plan.fps,
-        pixel_format,
-        export_alpha: config.export_alpha,
-        expected_frames: plan.total_frames,
-        user_options,
-        internal_options,
-    })
+    Ok((default_options, user_options))
 }
-
 fn is_flags_option(key: &str) -> bool {
     let key = key.trim().trim_start_matches('-').trim_end_matches(":v");
     key.eq_ignore_ascii_case("flags")

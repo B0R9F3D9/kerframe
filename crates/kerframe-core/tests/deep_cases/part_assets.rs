@@ -2,6 +2,24 @@
 
 use super::support::*;
 
+fn assert_track_order(engine: &ProjectEngine, expected: &[&str]) {
+    assert_eq!(
+        track_ids(engine),
+        expected
+            .iter()
+            .map(|id| TrackId::from(*id))
+            .collect::<Vec<_>>()
+    );
+}
+
+fn move_clip_cmd(clip_id: &str, track_id: &str, timeline_start: i64) -> EditCommand {
+    EditCommand::MoveClip {
+        clip_id: ClipId::from(clip_id),
+        target_track_id: TrackId::from(track_id),
+        timeline_start,
+    }
+}
+
 #[test]
 fn add_remove_asset_roundtrip_and_reference_rejection() {
     let mut engine = engine_with(vec![]);
@@ -93,25 +111,50 @@ fn add_remove_asset_roundtrip_and_reference_rejection() {
     assert!(matches!(error, CoreError::UnknownAsset(_)));
 }
 
-#[test]
-fn relink_asset_updates_and_undo_restores_exact_state() {
+fn relink_engine() -> Result<(ProjectEngine, Asset), CoreError> {
     let mut project = Project::new(canvas());
     let mut old_asset = video_asset("v1", 5_000_000);
     old_asset.status = AssetStatus::MissingMedia;
     old_asset.relative_path = "old/v1.mp4".to_owned();
     old_asset.fallback_absolute_path = "/old/v1.mp4".to_owned();
     project.insert_asset(old_asset.clone());
-    let mut engine = ProjectEngine::new(project).unwrap();
-    let events = engine.subscribe();
 
-    let new_metadata = AssetMetadata {
+    Ok((ProjectEngine::new(project)?, old_asset))
+}
+
+fn relink_metadata() -> AssetMetadata {
+    AssetMetadata {
         duration_us: 8_000_000,
         width: 1280,
         height: 720,
         fps: Some(Rational::new(60, 1)),
         audio_streams: vec![audio_stream(1)],
         ..AssetMetadata::default()
-    };
+    }
+}
+
+fn relinked_engine() -> Result<ProjectEngine, CoreError> {
+    let (mut engine, _) = relink_engine()?;
+    apply(
+        &mut engine,
+        "relink",
+        vec![EditCommand::RelinkAsset {
+            asset_id: AssetId::from("v1"),
+            relative_path: "new/v1.mp4".to_owned(),
+            fallback_absolute_path: "/new/v1.mp4".to_owned(),
+            metadata: relink_metadata(),
+        }],
+    );
+
+    Ok(engine)
+}
+
+#[test]
+fn relink_asset_updates_and_undo_restores_exact_state() {
+    let (mut engine, old_asset) = relink_engine().unwrap();
+    let events = engine.subscribe();
+    let new_metadata = relink_metadata();
+
     let outcome = apply(
         &mut engine,
         "relink",
@@ -147,11 +190,15 @@ fn relink_asset_updates_and_undo_restores_exact_state() {
     assert_eq!(relinked.status, AssetStatus::Online);
     assert_eq!(relinked.relative_path, "new/v1.mp4");
     assert_eq!(relinked.metadata, new_metadata);
+}
 
+#[test]
+fn relink_asset_rejects_invalid_paths_and_metadata() {
+    let mut engine = relinked_engine().unwrap();
     let before_invalid = engine.project().clone();
     let revision = engine.revision();
     let invalid_relinks = vec![
-        ("".to_owned(), "".to_owned(), new_metadata),
+        ("".to_owned(), "".to_owned(), relink_metadata()),
         (
             "x.mp4".to_owned(),
             "".to_owned(),
@@ -173,6 +220,7 @@ fn relink_asset_updates_and_undo_restores_exact_state() {
             },
         ),
     ];
+
     for (relative_path, fallback_absolute_path, metadata) in invalid_relinks {
         let error = apply_err(
             &mut engine,
@@ -197,9 +245,13 @@ fn relink_asset_updates_and_undo_restores_exact_state() {
         }],
     );
     assert!(matches!(error, CoreError::UnknownAsset(_)));
+}
 
-    // Relinking an Online asset and undoing restores the previous Online state exactly.
+#[test]
+fn relink_online_asset_undo_restores_previous_state() {
+    let mut engine = relinked_engine().unwrap();
     let before_second = engine.project().clone();
+
     apply(
         &mut engine,
         "relink online",
@@ -323,9 +375,8 @@ fn add_remove_track_restores_clips_and_original_index() {
     assert_eq!(engine.project(), &before);
 }
 
-#[test]
-fn reorder_track_bounds_composition_order_and_undo() {
-    let mut engine = engine_with(vec![
+fn reorder_track_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddTrack {
             track: track("bottom", TrackKind::Video),
         },
@@ -335,8 +386,14 @@ fn reorder_track_bounds_composition_order_and_undo() {
         EditCommand::AddTrack {
             track: track("top", TrackKind::Video),
         },
-    ]);
+    ])
+}
+
+#[test]
+fn reorder_track_rejects_out_of_bounds_and_unknown() {
+    let mut engine = reorder_track_engine();
     let original = engine.project().clone();
+
     for bad in [3usize, 4, usize::MAX] {
         let error = apply_err(
             &mut engine,
@@ -357,8 +414,13 @@ fn reorder_track_bounds_composition_order_and_undo() {
         }],
     );
     assert!(matches!(error, CoreError::UnknownTrack(_)));
+}
 
-    // Timeline order is bottom-to-top composition order.
+#[test]
+fn reorder_track_composition_order_and_noop() {
+    let mut engine = reorder_track_engine();
+    let original = engine.project().clone();
+
     apply(
         &mut engine,
         "bottom to top",
@@ -367,25 +429,11 @@ fn reorder_track_bounds_composition_order_and_undo() {
             new_index: 2,
         }],
     );
-    assert_eq!(
-        track_ids(&engine),
-        vec![
-            TrackId::from("middle"),
-            TrackId::from("top"),
-            TrackId::from("bottom")
-        ]
-    );
+    assert_track_order(&engine, &["middle", "top", "bottom"]);
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
     engine.redo().unwrap();
-    assert_eq!(
-        track_ids(&engine),
-        vec![
-            TrackId::from("middle"),
-            TrackId::from("top"),
-            TrackId::from("bottom")
-        ]
-    );
+    assert_track_order(&engine, &["middle", "top", "bottom"]);
 
     apply(
         &mut engine,
@@ -395,14 +443,7 @@ fn reorder_track_bounds_composition_order_and_undo() {
             new_index: 1,
         }],
     );
-    assert_eq!(
-        track_ids(&engine),
-        vec![
-            TrackId::from("middle"),
-            TrackId::from("bottom"),
-            TrackId::from("top")
-        ]
-    );
+    assert_track_order(&engine, &["middle", "bottom", "top"]);
     apply(
         &mut engine,
         "top to bottom",
@@ -411,14 +452,7 @@ fn reorder_track_bounds_composition_order_and_undo() {
             new_index: 0,
         }],
     );
-    assert_eq!(
-        track_ids(&engine),
-        vec![
-            TrackId::from("top"),
-            TrackId::from("middle"),
-            TrackId::from("bottom")
-        ]
-    );
+    assert_track_order(&engine, &["top", "middle", "bottom"]);
     apply(
         &mut engine,
         "noop same index",
@@ -427,19 +461,11 @@ fn reorder_track_bounds_composition_order_and_undo() {
             new_index: 0,
         }],
     );
-    assert_eq!(
-        track_ids(&engine),
-        vec![
-            TrackId::from("top"),
-            TrackId::from("middle"),
-            TrackId::from("bottom")
-        ]
-    );
+    assert_track_order(&engine, &["top", "middle", "bottom"]);
 }
 
-#[test]
-fn add_remove_move_clip_validation_sorted_insert_and_undo() {
-    let mut engine = engine_with(vec![
+fn clip_edit_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -461,7 +487,55 @@ fn add_remove_move_clip_validation_sorted_insert_and_undo() {
         EditCommand::AddTrack {
             track: track("txt2", TrackKind::OverlayText),
         },
-    ]);
+    ])
+}
+
+fn clip_edit_engine_with_clips() -> ProjectEngine {
+    let mut engine = clip_edit_engine();
+    apply(
+        &mut engine,
+        "add c2",
+        vec![add_clip(
+            "v1",
+            media_clip("c2", "v1", 3_000_000, 0, 1_000_000),
+        )],
+    );
+    apply(
+        &mut engine,
+        "add c1",
+        vec![add_clip(
+            "v1",
+            media_clip("c1", "v1", 1_000_000, 0, 1_000_000),
+        )],
+    );
+
+    engine
+}
+
+fn populated_clip_engine() -> ProjectEngine {
+    let mut engine = clip_edit_engine_with_clips();
+    let mut good_audio = media_clip("ga", "a1", 0, 0, 1_000_000);
+    good_audio.audio.stream_index = 1;
+    apply(
+        &mut engine,
+        "add audio clip",
+        vec![add_clip("a1", good_audio)],
+    );
+    apply(
+        &mut engine,
+        "add text",
+        vec![add_clip(
+            "txt",
+            plain_text_clip("t1", "hello", 0, 1_000_000),
+        )],
+    );
+
+    engine
+}
+
+#[test]
+fn add_clip_validation_and_sorted_insert() {
+    let mut engine = clip_edit_engine();
     let base = engine.project().clone();
 
     let error = apply_err(
@@ -486,7 +560,6 @@ fn add_remove_move_clip_validation_sorted_insert_and_undo() {
     assert!(matches!(error, CoreError::Validation(_)));
     assert_eq!(engine.project(), &base);
 
-    // Clips are inserted sorted by timeline_start.
     apply(
         &mut engine,
         "add c2",
@@ -508,8 +581,13 @@ fn add_remove_move_clip_validation_sorted_insert_and_undo() {
         clips.iter().map(|clip| clip.id.clone()).collect::<Vec<_>>(),
         vec![ClipId::from("c1"), ClipId::from("c2")]
     );
+}
 
+#[test]
+fn add_clip_overlap_duplicate_and_media_validation() {
+    let mut engine = clip_edit_engine_with_clips();
     let before = engine.project().clone();
+
     let error = apply_err(
         &mut engine,
         vec![add_clip(
@@ -554,83 +632,36 @@ fn add_remove_move_clip_validation_sorted_insert_and_undo() {
         )],
     );
     assert!(matches!(error, CoreError::Overlap { .. }));
+}
 
+#[test]
+fn move_clip_validation_rejects_invalid_targets() {
+    let mut engine = populated_clip_engine();
     let before_move = engine.project().clone();
-    let error = apply_err(
-        &mut engine,
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("missing"),
-            target_track_id: TrackId::from("v2"),
-            timeline_start: 0,
-        }],
-    );
+
+    let error = apply_err(&mut engine, vec![move_clip_cmd("missing", "v2", 0)]);
     assert!(matches!(error, CoreError::UnknownClip(_)));
-    let error = apply_err(
-        &mut engine,
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("c1"),
-            target_track_id: TrackId::from("missing"),
-            timeline_start: 0,
-        }],
-    );
+    let error = apply_err(&mut engine, vec![move_clip_cmd("c1", "missing", 0)]);
     assert!(matches!(error, CoreError::UnknownTrack(_)));
-    let error = apply_err(
-        &mut engine,
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("c1"),
-            target_track_id: TrackId::from("v2"),
-            timeline_start: -1,
-        }],
-    );
+    let error = apply_err(&mut engine, vec![move_clip_cmd("c1", "v2", -1)]);
     assert!(matches!(error, CoreError::Validation(_)));
-    let error = apply_err(
-        &mut engine,
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("c1"),
-            target_track_id: TrackId::from("v1"),
-            timeline_start: 2_500_000,
-        }],
-    );
+    let error = apply_err(&mut engine, vec![move_clip_cmd("c1", "v1", 2_500_000)]);
     assert!(matches!(error, CoreError::Overlap { .. }));
-    let error = apply_err(
-        &mut engine,
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("c1"),
-            target_track_id: TrackId::from("a1"),
-            timeline_start: 0,
-        }],
-    );
+    let error = apply_err(&mut engine, vec![move_clip_cmd("c1", "a1", 0)]);
     assert!(matches!(error, CoreError::Validation(_)));
-    let error = apply_err(
-        &mut engine,
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("ga"),
-            target_track_id: TrackId::from("v2"),
-            timeline_start: 0,
-        }],
-    );
+    let error = apply_err(&mut engine, vec![move_clip_cmd("ga", "v2", 0)]);
     assert!(matches!(error, CoreError::Validation(_)));
-    let error = apply_err(
-        &mut engine,
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("t1"),
-            target_track_id: TrackId::from("v2"),
-            timeline_start: 0,
-        }],
-    );
+    let error = apply_err(&mut engine, vec![move_clip_cmd("t1", "v2", 0)]);
     assert!(matches!(error, CoreError::Validation(_)));
-    let error = apply_err(
-        &mut engine,
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("c1"),
-            target_track_id: TrackId::from("v2"),
-            timeline_start: i64::MAX,
-        }],
-    );
+    let error = apply_err(&mut engine, vec![move_clip_cmd("c1", "v2", i64::MAX)]);
     assert!(matches!(error, CoreError::Validation(_)));
     assert_eq!(engine.project(), &before_move);
+}
 
-    // Move across compatible tracks preserves source_in/duration and clip-local animation.
+#[test]
+fn move_clip_preserves_source_animation_and_undo() {
+    let mut engine = populated_clip_engine();
+
     apply(
         &mut engine,
         "animate c1",
@@ -653,11 +684,7 @@ fn add_remove_move_clip_validation_sorted_insert_and_undo() {
     apply(
         &mut engine,
         "move c1 to v2",
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("c1"),
-            target_track_id: TrackId::from("v2"),
-            timeline_start: 250_000,
-        }],
+        vec![move_clip_cmd("c1", "v2", 250_000)],
     );
     let (moved_track, _, moved) = engine.project().find_clip(&ClipId::from("c1")).unwrap();
     assert_eq!(moved_track.id, TrackId::from("v2"));
@@ -691,11 +718,7 @@ fn add_remove_move_clip_validation_sorted_insert_and_undo() {
     apply(
         &mut engine,
         "move text",
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("t1"),
-            target_track_id: TrackId::from("txt2"),
-            timeline_start: 5_000_000,
-        }],
+        vec![move_clip_cmd("t1", "txt2", 5_000_000)],
     );
     assert_eq!(
         engine
@@ -716,6 +739,11 @@ fn add_remove_move_clip_validation_sorted_insert_and_undo() {
             .id,
         TrackId::from("txt")
     );
+}
+
+#[test]
+fn remove_clip_undo_and_unknown() {
+    let mut engine = populated_clip_engine();
 
     let error = apply_err(&mut engine, vec![remove_clip("missing")]);
     assert!(matches!(error, CoreError::UnknownClip(_)));
@@ -728,9 +756,8 @@ fn add_remove_move_clip_validation_sorted_insert_and_undo() {
     assert!(engine.project().find_clip(&ClipId::from("c2")).is_none());
 }
 
-#[test]
-fn set_canvas_settings_validation_undo_and_normalized_values_unchanged() {
-    let mut engine = engine_with(vec![
+fn canvas_settings_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -798,16 +825,26 @@ fn set_canvas_settings_validation_undo_and_normalized_values_unchanged() {
             4_000_000,
             9.0,
         ),
-    ]);
-    let clip_before = clip_ref(&engine, "c1").clone();
-    let canvas_before = engine.project().canvas.clone();
-    let new_canvas = CanvasSettings {
+    ])
+}
+
+fn portrait_canvas() -> CanvasSettings {
+    CanvasSettings {
         width: 1080,
         height: 1920,
         fps: Rational::new(24_000, 1001),
         sample_rate: 44_100,
         color_space: ColorSpace::Bt709,
-    };
+    }
+}
+
+#[test]
+fn canvas_settings_update_undo_preserves_clip_values() {
+    let mut engine = canvas_settings_engine();
+    let clip_before = clip_ref(&engine, "c1").clone();
+    let canvas_before = engine.project().canvas.clone();
+    let new_canvas = portrait_canvas();
+
     apply(
         &mut engine,
         "portrait canvas",
@@ -822,42 +859,46 @@ fn set_canvas_settings_validation_undo_and_normalized_values_unchanged() {
     assert_eq!(clip_ref(&engine, "c1"), &clip_before);
     engine.redo().unwrap();
     assert_eq!(engine.project().canvas, new_canvas);
+}
 
+#[test]
+fn canvas_settings_validation_and_min_canvas() {
+    let mut engine = canvas_settings_engine();
+    let clip_before = clip_ref(&engine, "c1").clone();
+    let new_canvas = portrait_canvas();
     let invalid_canvases = vec![
         CanvasSettings {
             width: 0,
-            ..new_canvas.clone()
+            ..new_canvas
         },
         CanvasSettings {
             height: 0,
-            ..new_canvas.clone()
+            ..new_canvas
         },
         CanvasSettings {
             width: 641,
-            ..new_canvas.clone()
+            ..new_canvas
         },
         CanvasSettings {
             height: 361,
-            ..new_canvas.clone()
+            ..new_canvas
         },
         CanvasSettings {
             fps: Rational::new(0, 1),
-            ..new_canvas.clone()
+            ..new_canvas
         },
         CanvasSettings {
             fps: Rational::new(30, 0),
-            ..new_canvas.clone()
+            ..new_canvas
         },
         CanvasSettings {
-            width: new_canvas.width,
-            height: new_canvas.height,
-            fps: new_canvas.fps,
             sample_rate: 0,
-            color_space: new_canvas.color_space,
+            ..new_canvas
         },
     ];
     let before_invalid = engine.project().clone();
     let revision = engine.revision();
+
     for invalid in invalid_canvases {
         let error = apply_err(
             &mut engine,
@@ -888,9 +929,8 @@ fn set_canvas_settings_validation_undo_and_normalized_values_unchanged() {
     assert_eq!(clip_ref(&engine, "c1"), &clip_before);
 }
 
-#[test]
-fn add_remove_reorder_effect_bounds_uniqueness_and_undo() {
-    let mut engine = engine_with(vec![
+fn effect_edit_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -902,8 +942,47 @@ fn add_remove_reorder_effect_bounds_uniqueness_and_undo() {
         },
         add_clip("t1", media_clip("c1", "v1", 0, 0, 4_000_000)),
         add_clip("t2", media_clip("c2", "v1", 0, 0, 4_000_000)),
-    ]);
+    ])
+}
+
+fn effects_inserted_engine() -> ProjectEngine {
+    let mut engine = effect_edit_engine();
+    apply(
+        &mut engine,
+        "add fx1",
+        vec![EditCommand::AddEffect {
+            clip_id: ClipId::from("c1"),
+            effect: blur_effect("fx1"),
+            index: None,
+        }],
+    );
+    apply(
+        &mut engine,
+        "add fx3",
+        vec![EditCommand::AddEffect {
+            clip_id: ClipId::from("c1"),
+            effect: shadow_effect("fx3"),
+            index: None,
+        }],
+    );
+    apply(
+        &mut engine,
+        "insert fx2 at 1",
+        vec![EditCommand::AddEffect {
+            clip_id: ClipId::from("c1"),
+            effect: color_grade_effect("fx2"),
+            index: Some(1),
+        }],
+    );
+
+    engine
+}
+
+#[test]
+fn add_effect_validates_payload_bounds_and_kind() {
+    let mut engine = effect_edit_engine();
     let base = engine.project().clone();
+
     let error = apply_err(
         &mut engine,
         vec![EditCommand::AddEffect {
@@ -970,34 +1049,12 @@ fn add_remove_reorder_effect_bounds_uniqueness_and_undo() {
     );
     assert!(matches!(error, CoreError::Validation(_)));
     assert_eq!(engine.project(), &base);
+}
 
-    apply(
-        &mut engine,
-        "add fx1",
-        vec![EditCommand::AddEffect {
-            clip_id: ClipId::from("c1"),
-            effect: blur_effect("fx1"),
-            index: None,
-        }],
-    );
-    apply(
-        &mut engine,
-        "add fx3",
-        vec![EditCommand::AddEffect {
-            clip_id: ClipId::from("c1"),
-            effect: shadow_effect("fx3"),
-            index: None,
-        }],
-    );
-    apply(
-        &mut engine,
-        "insert fx2 at 1",
-        vec![EditCommand::AddEffect {
-            clip_id: ClipId::from("c1"),
-            effect: color_grade_effect("fx2"),
-            index: Some(1),
-        }],
-    );
+#[test]
+fn add_effect_sorted_insert_and_duplicate_rejection() {
+    let mut engine = effects_inserted_engine();
+
     assert_eq!(
         effect_ids(&engine, "c1"),
         vec![
@@ -1006,7 +1063,6 @@ fn add_remove_reorder_effect_bounds_uniqueness_and_undo() {
             EffectId::from("fx3")
         ]
     );
-
     let error = apply_err(
         &mut engine,
         vec![EditCommand::AddEffect {
@@ -1019,6 +1075,11 @@ fn add_remove_reorder_effect_bounds_uniqueness_and_undo() {
         error,
         CoreError::DuplicateId { kind: "effect", .. }
     ));
+}
+
+#[test]
+fn remove_effect_validation_and_undo() {
+    let mut engine = effects_inserted_engine();
 
     let error = apply_err(
         &mut engine,
@@ -1056,7 +1117,11 @@ fn add_remove_reorder_effect_bounds_uniqueness_and_undo() {
         effect_ids(&engine, "c1"),
         vec![EffectId::from("fx1"), EffectId::from("fx3")]
     );
-    engine.undo().unwrap();
+}
+
+#[test]
+fn reorder_effect_bounds_and_undo() {
+    let mut engine = effects_inserted_engine();
 
     let error = apply_err(
         &mut engine,
@@ -1116,9 +1181,8 @@ fn add_remove_reorder_effect_bounds_uniqueness_and_undo() {
     );
 }
 
-#[test]
-fn import_subtitles_validation_sorted_insert_and_undo() {
-    let mut engine = engine_with(vec![
+fn subtitle_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -1129,10 +1193,15 @@ fn import_subtitles_validation_sorted_insert_and_undo() {
             track: track("txt", TrackKind::OverlayText),
         },
         add_clip("txt", plain_text_clip("existing", "existing", 0, 1_000_000)),
-    ]);
+    ])
+}
+
+#[test]
+fn import_subtitles_rejects_incompatible_tracks_and_clips() {
+    let mut engine = subtitle_engine();
     let base = engine.project().clone();
     let s1 = plain_text_clip("s1", "one", 2_000_000, 1_000_000);
-    let s2 = plain_text_clip("s2", "two", 1_000_000, 500_000);
+
     let error = apply_err(
         &mut engine,
         vec![EditCommand::ImportSubtitles {
@@ -1153,7 +1222,7 @@ fn import_subtitles_validation_sorted_insert_and_undo() {
         &mut engine,
         vec![EditCommand::ImportSubtitles {
             track_id: TrackId::from("missing"),
-            clips: vec![s1.clone()],
+            clips: vec![s1],
         }],
     );
     assert!(matches!(error, CoreError::UnknownTrack(_)));
@@ -1185,11 +1254,21 @@ fn import_subtitles_validation_sorted_insert_and_undo() {
         }],
     );
     assert!(matches!(error, CoreError::Validation(_)));
+    assert_eq!(engine.project(), &base);
+    assert_eq!(engine.revision(), 1);
+}
+
+#[test]
+fn import_subtitles_rejects_duplicates_and_overlaps() {
+    let mut engine = subtitle_engine();
+    let base = engine.project().clone();
+    let s1 = plain_text_clip("s1", "one", 2_000_000, 1_000_000);
+
     let error = apply_err(
         &mut engine,
         vec![EditCommand::ImportSubtitles {
             track_id: TrackId::from("txt"),
-            clips: vec![s1.clone(), s1.clone()],
+            clips: vec![s1.clone(), s1],
         }],
     );
     assert!(matches!(error, CoreError::DuplicateId { kind: "clip", .. }));
@@ -1221,7 +1300,14 @@ fn import_subtitles_validation_sorted_insert_and_undo() {
     );
     assert!(matches!(error, CoreError::Overlap { .. }));
     assert_eq!(engine.project(), &base);
-    assert_eq!(engine.revision(), 1);
+}
+
+#[test]
+fn import_subtitles_sorted_insert_and_undo() {
+    let mut engine = subtitle_engine();
+    let base = engine.project().clone();
+    let s1 = plain_text_clip("s1", "one", 2_000_000, 1_000_000);
+    let s2 = plain_text_clip("s2", "two", 1_000_000, 500_000);
 
     apply(
         &mut engine,

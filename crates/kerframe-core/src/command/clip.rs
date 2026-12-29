@@ -11,9 +11,10 @@ use super::{
     RetiredIds, TrimEdge, ensure_clip_id_unique, ensure_effect_id_unique, locate_effect,
     writable_track,
 };
+use crate::RippleScope;
 use crate::effects::Effect;
 use crate::error::CoreError;
-use crate::ids::{AssetId, ClipId, CompoundId, EffectId, TrackId};
+use crate::ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId, TrackId};
 use crate::model::trim::{
     rebuild_text_from_words, split_speed_curve, split_words_left, split_words_right,
     trim_clip_animations_end, trim_clip_animations_start,
@@ -321,9 +322,88 @@ pub(super) fn apply_split_clip(
     clip_id: &ClipId,
     at_us: TimeUs,
     retired: &RetiredIds,
-    split_link_group: Option<&crate::ids::LinkGroupId>,
+    split_link_group: Option<&LinkGroupId>,
 ) -> Result<(), CoreError> {
     split_clip(project, clip_id, at_us, retired, split_link_group).map(|_| ())
+}
+
+struct SplitRemap {
+    left_remap: TimeRemap,
+    right_remap: TimeRemap,
+    left_source_in: TimeUs,
+    right_source_in: TimeUs,
+}
+
+fn split_time_remap(
+    original: &Clip,
+    cut: TimeUs,
+    right_duration: TimeUs,
+    time_dependent: bool,
+) -> Result<SplitRemap, CoreError> {
+    let mut result = SplitRemap {
+        left_remap: original.time_remap.clone(),
+        right_remap: original.time_remap.clone(),
+        left_source_in: original.source_in,
+        right_source_in: original.source_in,
+    };
+    match &original.time_remap {
+        TimeRemap::FreezeFrame { .. } => {}
+        TimeRemap::Constant { speed, reverse } => {
+            if !time_dependent {
+                result.right_source_in = 0;
+            } else {
+                let right_consumed = scale_time_us(right_duration, *speed)
+                    .ok_or_else(|| CoreError::validation("split source range overflows"))?;
+                if *reverse {
+                    result.left_source_in = original
+                        .source_in
+                        .checked_add(right_consumed)
+                        .ok_or_else(|| CoreError::validation("split source range overflows"))?;
+                } else {
+                    let consumed = scale_time_us(cut, *speed)
+                        .ok_or_else(|| CoreError::validation("split source range overflows"))?;
+                    result.right_source_in = original
+                        .source_in
+                        .checked_add(consumed)
+                        .ok_or_else(|| CoreError::validation("split source range overflows"))?;
+                }
+            }
+        }
+        TimeRemap::SpeedCurve { curve, reverse } => {
+            let (left_curve, right_curve) = split_speed_curve(curve, cut);
+            let left_consumed = curve
+                .integral_us(cut)
+                .ok_or_else(|| CoreError::validation("split source range overflows"))?;
+            let total = curve
+                .integral_us(original.duration)
+                .ok_or_else(|| CoreError::validation("split source range overflows"))?;
+            let right_consumed = total
+                .checked_sub(left_consumed)
+                .ok_or_else(|| CoreError::validation("split source range overflows"))?;
+            if !time_dependent {
+                result.right_source_in = 0;
+            } else if *reverse {
+                result.left_source_in = original
+                    .source_in
+                    .checked_add(right_consumed)
+                    .ok_or_else(|| CoreError::validation("split source range overflows"))?;
+            } else {
+                result.right_source_in = original
+                    .source_in
+                    .checked_add(left_consumed)
+                    .ok_or_else(|| CoreError::validation("split source range overflows"))?;
+            }
+            result.left_remap = TimeRemap::SpeedCurve {
+                curve: left_curve,
+                reverse: *reverse,
+            };
+            result.right_remap = TimeRemap::SpeedCurve {
+                curve: right_curve,
+                reverse: *reverse,
+            };
+        }
+    }
+    Ok(result)
 }
 
 fn split_clip(
@@ -331,7 +411,7 @@ fn split_clip(
     clip_id: &ClipId,
     at_us: TimeUs,
     retired: &RetiredIds,
-    split_link_group: Option<&crate::ids::LinkGroupId>,
+    split_link_group: Option<&LinkGroupId>,
 ) -> Result<ClipId, CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let track = project
@@ -356,15 +436,22 @@ fn split_clip(
         )));
     }
     let right_id = generate_right_clip_id(project, &original, at_us, retired);
-    let time_dependent = project.clip_is_time_dependent(&original);
     let right_duration = original
         .duration
         .checked_sub(cut)
         .ok_or_else(|| CoreError::validation("split duration overflows"))?;
+    let split_remap = split_time_remap(
+        &original,
+        cut,
+        right_duration,
+        project.clip_is_time_dependent(&original),
+    )?;
 
     let mut left = (*original).clone();
     left.duration = cut;
     left.audio.crossfade_out = None;
+    left.time_remap = split_remap.left_remap;
+    left.source_in = split_remap.left_source_in;
     trim_clip_animations_end(&mut left, cut);
     if let Some(text) = left.text_mut() {
         let had_words = !text.words.is_empty();
@@ -377,69 +464,8 @@ fn split_clip(
     right.timeline_start = at_us;
     right.duration = right_duration;
     right.link_group = split_link_group.cloned();
-    match &original.time_remap {
-        TimeRemap::FreezeFrame { .. } => {}
-        TimeRemap::Constant { speed, reverse } => {
-            if time_dependent {
-                let right_consumed = scale_time_us(right_duration, *speed)
-                    .ok_or_else(|| CoreError::validation("split source range overflows"))?;
-                if *reverse {
-                    left.source_in = original
-                        .source_in
-                        .checked_add(right_consumed)
-                        .ok_or_else(|| CoreError::validation("split source range overflows"))?;
-                    right.source_in = original.source_in;
-                } else {
-                    let consumed = scale_time_us(cut, *speed)
-                        .ok_or_else(|| CoreError::validation("split source range overflows"))?;
-                    right.source_in = original
-                        .source_in
-                        .checked_add(consumed)
-                        .ok_or_else(|| CoreError::validation("split source range overflows"))?;
-                    left.source_in = original.source_in;
-                }
-            } else {
-                right.source_in = 0;
-            }
-        }
-        TimeRemap::SpeedCurve { curve, reverse } => {
-            let (left_curve, right_curve) = split_speed_curve(curve, cut);
-            let left_consumed = curve
-                .integral_us(cut)
-                .ok_or_else(|| CoreError::validation("split source range overflows"))?;
-            let total = curve
-                .integral_us(original.duration)
-                .ok_or_else(|| CoreError::validation("split source range overflows"))?;
-            let right_consumed = total
-                .checked_sub(left_consumed)
-                .ok_or_else(|| CoreError::validation("split source range overflows"))?;
-            if time_dependent {
-                if *reverse {
-                    left.source_in = original
-                        .source_in
-                        .checked_add(right_consumed)
-                        .ok_or_else(|| CoreError::validation("split source range overflows"))?;
-                    right.source_in = original.source_in;
-                } else {
-                    right.source_in = original
-                        .source_in
-                        .checked_add(left_consumed)
-                        .ok_or_else(|| CoreError::validation("split source range overflows"))?;
-                    left.source_in = original.source_in;
-                }
-            } else {
-                right.source_in = 0;
-            }
-            left.time_remap = TimeRemap::SpeedCurve {
-                curve: left_curve,
-                reverse: *reverse,
-            };
-            right.time_remap = TimeRemap::SpeedCurve {
-                curve: right_curve,
-                reverse: *reverse,
-            };
-        }
-    }
+    right.time_remap = split_remap.right_remap;
+    right.source_in = split_remap.right_source_in;
     assign_unique_split_effect_ids(project, retired, &mut right, &right_id);
     trim_clip_animations_start(&mut right, cut);
     if let Some(text) = right.text_mut() {
@@ -780,11 +806,11 @@ pub(super) fn duplicate(
                     .entry(group)
                     .or_insert_with(|| {
                         let base = format!("group_{fresh}");
-                        let mut candidate = crate::LinkGroupId::new(base.clone());
+                        let mut candidate = LinkGroupId::new(base.clone());
                         let mut suffix = 1u32;
                         while project.link_group_exists(&candidate) {
                             suffix = suffix.saturating_add(1);
-                            candidate = crate::LinkGroupId::new(format!("{base}_{suffix}"));
+                            candidate = LinkGroupId::new(format!("{base}_{suffix}"));
                             if suffix == u32::MAX {
                                 break;
                             }
@@ -806,7 +832,7 @@ pub(super) fn overwrite(
     target: &TrackId,
     clip: &Clip,
     retired: &RetiredIds,
-    link_override: Option<crate::ids::LinkGroupId>,
+    link_override: Option<LinkGroupId>,
 ) -> Result<(), CoreError> {
     let i = writable_track(project, target)?;
     ensure_clip_id_unique(project, &clip.id)?;
@@ -847,35 +873,19 @@ pub(super) fn overwrite(
     Ok(())
 }
 
-pub(super) fn insert(
-    project: &mut Project,
-    target: &TrackId,
-    clip: &Clip,
-    scope: crate::RippleScope,
-    retired: &RetiredIds,
-    link_group: Option<crate::ids::LinkGroupId>,
-    fresh_groups: &mut super::FreshInsertGroups,
-) -> Result<(), CoreError> {
-    use crate::RippleScope;
-    let index = writable_track(project, target)?;
-    ensure_clip_id_unique(project, &clip.id)?;
-    for effect in &clip.effects {
-        ensure_effect_id_unique(project, &effect.id)?;
-    }
-    let at = clip.timeline_start;
-    if at < 0 || clip.duration <= 0 || at.checked_add(clip.duration).is_none() {
-        return Err(CoreError::validation("invalid insert interval"));
-    }
-    let target_groups: BTreeSet<_> = project.timeline.tracks[index]
-        .clips
-        .iter()
-        .filter(|c| c.timeline_end() > at)
-        .filter_map(|c| c.link_group.clone())
-        .collect();
-    let mut affected: Vec<(usize, bool, bool)> = Vec::new();
-    for (i, track) in project.timeline.tracks.iter().enumerate() {
-        if i == index {
-            affected.push((i, true, false));
+type InsertAffectedTrack = (usize, bool, bool);
+
+fn insert_affected_tracks(
+    project: &Project,
+    target_index: usize,
+    at: TimeUs,
+    scope: RippleScope,
+    target_groups: &BTreeSet<LinkGroupId>,
+) -> Vec<InsertAffectedTrack> {
+    let mut affected = Vec::new();
+    for (index, track) in project.timeline.tracks.iter().enumerate() {
+        if index == target_index {
+            affected.push((index, true, false));
             continue;
         }
         if track.locked {
@@ -883,34 +893,45 @@ pub(super) fn insert(
         }
         match scope {
             RippleScope::TrackOnly => {}
-            RippleScope::AllUnlockedTracks => affected.push((i, false, false)),
+            RippleScope::AllUnlockedTracks => affected.push((index, false, false)),
             RippleScope::LinkedTracks => {
-                let relevant = track.clips.iter().any(|c| {
-                    c.link_group
+                let relevant = track.clips.iter().any(|clip| {
+                    clip.link_group
                         .as_ref()
-                        .is_some_and(|g| target_groups.contains(g))
-                        && (c.timeline_end() > at || c.timeline_start >= at)
+                        .is_some_and(|group| target_groups.contains(group))
+                        && (clip.timeline_end() > at || clip.timeline_start >= at)
                 });
                 if relevant {
-                    affected.push((i, false, true));
+                    affected.push((index, false, true));
                 }
             }
         }
     }
-    let mut right_halves: Vec<(crate::ids::LinkGroupId, ClipId)> = Vec::new();
-    for &(i, is_target, linked_only) in &affected {
-        let cuts: Vec<(ClipId, Option<crate::ids::LinkGroupId>)> = project.timeline.tracks[i]
+    affected
+}
+
+fn split_insert_halves(
+    project: &mut Project,
+    at: TimeUs,
+    retired: &RetiredIds,
+    affected: &[InsertAffectedTrack],
+    target_groups: &BTreeSet<LinkGroupId>,
+) -> Result<Vec<(LinkGroupId, ClipId)>, CoreError> {
+    let mut right_halves = Vec::new();
+    for &(index, is_target, linked_only) in affected {
+        let cuts: Vec<(ClipId, Option<LinkGroupId>)> = project.timeline.tracks[index]
             .clips
             .iter()
-            .filter(|c| c.timeline_start < at && at < c.timeline_end())
-            .filter(|c| {
+            .filter(|clip| clip.timeline_start < at && at < clip.timeline_end())
+            .filter(|clip| {
                 is_target
                     || !linked_only
-                    || c.link_group
+                    || clip
+                        .link_group
                         .as_ref()
-                        .is_some_and(|g| target_groups.contains(g))
+                        .is_some_and(|group| target_groups.contains(group))
             })
-            .map(|c| (c.id.clone(), c.link_group.clone()))
+            .map(|clip| (clip.id.clone(), clip.link_group.clone()))
             .collect();
         for (id, group) in cuts {
             let right_id = split_clip(project, &id, at, retired, None)?;
@@ -920,11 +941,21 @@ pub(super) fn insert(
             }
         }
     }
-    for &(i, is_target, linked_only) in &affected {
+    Ok(right_halves)
+}
+
+fn shift_insert_tracks(
+    project: &mut Project,
+    at: TimeUs,
+    duration: TimeUs,
+    affected: &[InsertAffectedTrack],
+    target_groups: &BTreeSet<LinkGroupId>,
+) -> Result<(), CoreError> {
+    for &(index, is_target, linked_only) in affected {
         let track = project
             .timeline
             .tracks
-            .get_mut(i)
+            .get_mut(index)
             .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
         for slot in &mut Arc::make_mut(track).clips {
             let should_shift = slot.timeline_start >= at
@@ -933,21 +964,28 @@ pub(super) fn insert(
                     || slot
                         .link_group
                         .as_ref()
-                        .is_some_and(|g| target_groups.contains(g)));
+                        .is_some_and(|group| target_groups.contains(group)));
             if should_shift {
                 slot.timeline_end()
-                    .checked_add(clip.duration)
+                    .checked_add(duration)
                     .ok_or_else(|| CoreError::validation("insert shift overflow"))?;
-                Arc::make_mut(slot).timeline_start += clip.duration;
+                Arc::make_mut(slot).timeline_start += duration;
             }
         }
     }
+    Ok(())
+}
+
+fn reassign_right_halves(
+    project: &mut Project,
+    right_halves: Vec<(LinkGroupId, ClipId)>,
+    fresh_groups: &mut super::FreshInsertGroups,
+) {
     let mut right_counts = BTreeMap::new();
     for (group, _) in &right_halves {
         *right_counts.entry(group.clone()).or_insert(0usize) += 1;
     }
-    let mut reassigned: BTreeMap<crate::ids::LinkGroupId, crate::ids::LinkGroupId> =
-        BTreeMap::new();
+    let mut reassigned = BTreeMap::new();
     for (group, right_id) in right_halves {
         if right_counts.get(&group).copied().unwrap_or(0) < 2 {
             set_clip_link_group(project, &right_id, None);
@@ -958,22 +996,49 @@ pub(super) fn insert(
             .or_insert_with(|| fresh_groups.next(project));
         set_clip_link_group(project, &right_id, Some(fresh.clone()));
     }
+}
+
+pub(super) fn insert(
+    project: &mut Project,
+    target: &TrackId,
+    clip: &Clip,
+    scope: RippleScope,
+    retired: &RetiredIds,
+    link_group: Option<LinkGroupId>,
+    fresh_groups: &mut super::FreshInsertGroups,
+) -> Result<(), CoreError> {
+    let index = writable_track(project, target)?;
+    ensure_clip_id_unique(project, &clip.id)?;
+    for effect in &clip.effects {
+        ensure_effect_id_unique(project, &effect.id)?;
+    }
+    let at = clip.timeline_start;
+    if at < 0 || clip.duration <= 0 || at.checked_add(clip.duration).is_none() {
+        return Err(CoreError::validation("invalid insert interval"));
+    }
+    let target_groups: BTreeSet<LinkGroupId> = project.timeline.tracks[index]
+        .clips
+        .iter()
+        .filter(|clip| clip.timeline_end() > at)
+        .filter_map(|clip| clip.link_group.clone())
+        .collect();
+    let affected = insert_affected_tracks(project, index, at, scope, &target_groups);
+    let right_halves = split_insert_halves(project, at, retired, &affected, &target_groups)?;
+    shift_insert_tracks(project, at, clip.duration, &affected, &target_groups)?;
+    reassign_right_halves(project, right_halves, fresh_groups);
+
     let mut inserted = clip.clone();
     inserted.audio.crossfade_out = None;
     inserted.link_group = link_group;
     apply_add_clip(project, target, &inserted)?;
-    for &(i, _, _) in &affected {
-        repair_track_crossfades(project, i);
-        project.repair_track_transitions(i);
+    for &(index, _, _) in &affected {
+        repair_track_crossfades(project, index);
+        project.repair_track_transitions(index);
     }
     Ok(())
 }
 
-fn set_clip_link_group(
-    project: &mut Project,
-    clip_id: &ClipId,
-    link_group: Option<crate::ids::LinkGroupId>,
-) {
+fn set_clip_link_group(project: &mut Project, clip_id: &ClipId, link_group: Option<LinkGroupId>) {
     for track in &mut project.timeline.tracks {
         let Some(slot) = track.clips.iter().position(|clip| &clip.id == clip_id) else {
             continue;

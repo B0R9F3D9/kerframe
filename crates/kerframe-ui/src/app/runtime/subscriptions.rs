@@ -636,6 +636,110 @@ pub fn run_editor_with_diagnostics_and_export(
 
 impl App {
     pub(crate) fn subscription(&self) -> Subscription<Message> {
+        let mut subscriptions = self.shell_subscriptions();
+        subscriptions.push(self.input_subscription());
+        subscriptions.extend(self.window_subscriptions());
+        subscriptions.extend(self.event_stream_subscriptions());
+        Subscription::batch(subscriptions)
+    }
+
+    fn shell_subscriptions(&self) -> Vec<Subscription<Message>> {
+        let mut subscriptions = vec![
+            self.mcp_bridge
+                .as_ref()
+                .map_or_else(Subscription::none, |bridge| {
+                    bridge.subscription().map(Message::Mcp)
+                }),
+            self.hud_subscription(),
+        ];
+        #[cfg(target_os = "macos")]
+        subscriptions
+            .push(Subscription::run(crate::macos::quit_events).map(|()| Message::CloseRequested));
+        subscriptions.push(if self.layout.active_left_tab == LeftTab::Explorer {
+            self.browser.watcher()
+        } else {
+            Subscription::none()
+        });
+        subscriptions.push(
+            if self
+                .settings_modal
+                .as_ref()
+                .is_some_and(|a| a.probes_running || a.cache_loading)
+            {
+                iced::time::every(Duration::from_millis(100)).map(|_| {
+                    Message::Settings(crate::settings_modal::SettingsMessage::LoadingFrame)
+                })
+            } else {
+                Subscription::none()
+            },
+        );
+        subscriptions
+    }
+
+    fn input_subscription(&self) -> Subscription<Message> {
+        if self.palette.open {
+            iced::event::listen_with(|event, _, _| {
+                if matches!(
+                    event,
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+                ) {
+                    Some(event)
+                } else {
+                    None
+                }
+            })
+            .with(
+                crate::settings_modal::tabs::keymaps::effective_chord(
+                    &self.settings,
+                    "command_palette",
+                )
+                .unwrap_or_default(),
+            )
+            .filter_map(|(toggle, event)| {
+                crate::app::command_palette::key(event, &toggle).map(Message::Palette)
+            })
+        } else if let Some(modal) = &self.settings_modal {
+            if modal.keymap_editing.is_some() || modal.keymap_search_recording {
+                iced::event::listen_with(|event, _, _| {
+                    crate::settings_modal::key_event(event, false).map(Message::Settings)
+                })
+            } else {
+                iced::event::listen_with(|event, _, _| {
+                    match crate::settings_modal::key_event(event, true)? {
+                        crate::settings_modal::SettingsMessage::Record(_) => None,
+                        msg => Some(Message::Settings(msg)),
+                    }
+                })
+            }
+        } else {
+            iced::event::listen_with(|event, status, window| {
+                (matches!(
+                    event,
+                    iced::Event::Window(iced::window::Event::FileDropped(_))
+                ) || (status == iced::event::Status::Ignored
+                    && matches!(
+                        event,
+                        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+                    )))
+                .then_some((event, status, window))
+            })
+            .with((
+                self.settings.keymap_layout == kerframe_core::KeymapLayout::Vegas,
+                self.settings.keymap_overrides.clone(),
+            ))
+            .filter_map(|((vegas, bindings), (event, status, window))| {
+                if let Some(crate::settings_modal::SettingsMessage::Record(chord)) =
+                    crate::settings_modal::key_event(event.clone(), false)
+                    && let Some(mapped) = update::custom_shortcut(&chord, vegas, &bindings)
+                {
+                    return mapped;
+                }
+                runtime_event_message(event, status, window)
+            })
+        }
+    }
+
+    fn window_subscriptions(&self) -> Vec<Subscription<Message>> {
         let window_open = iced::window::open_events().map(Message::WindowOpened);
         let window_close = iced::window::close_requests().map(|_| Message::CloseRequested);
         let window_resize =
@@ -648,6 +752,10 @@ impl App {
         } else {
             Subscription::none()
         };
+        vec![window_open, window_close, window_resize, color_space]
+    }
+
+    fn event_stream_subscriptions(&self) -> Vec<Subscription<Message>> {
         let transport_events = transport_event_subscription(Arc::clone(&self.transport));
         let media_events = timeline_media_event_subscription(Arc::clone(&self.timeline_media));
         let cards_events = if matches!(
@@ -692,95 +800,7 @@ impl App {
         } else {
             Subscription::none()
         };
-        Subscription::batch([
-            self.mcp_bridge
-                .as_ref()
-                .map_or_else(Subscription::none, |bridge| {
-                    bridge.subscription().map(Message::Mcp)
-                }),
-            self.hud_subscription(),
-            #[cfg(target_os = "macos")]
-            Subscription::run(crate::macos::quit_events).map(|()| Message::CloseRequested),
-            if self.layout.active_left_tab == LeftTab::Explorer {
-                self.browser.watcher()
-            } else {
-                Subscription::none()
-            },
-            if self
-                .settings_modal
-                .as_ref()
-                .is_some_and(|a| a.probes_running || a.cache_loading)
-            {
-                iced::time::every(Duration::from_millis(100)).map(|_| {
-                    Message::Settings(crate::settings_modal::SettingsMessage::LoadingFrame)
-                })
-            } else {
-                Subscription::none()
-            },
-            if self.palette.open {
-                iced::event::listen_with(|event, _, _| {
-                    if matches!(
-                        event,
-                        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
-                    ) {
-                        Some(event)
-                    } else {
-                        None
-                    }
-                })
-                .with(
-                    crate::settings_modal::tabs::keymaps::effective_chord(
-                        &self.settings,
-                        "command_palette",
-                    )
-                    .unwrap_or_default(),
-                )
-                .filter_map(|(toggle, event)| {
-                    crate::app::command_palette::key(event, &toggle).map(Message::Palette)
-                })
-            } else if let Some(modal) = &self.settings_modal {
-                if modal.keymap_editing.is_some() || modal.keymap_search_recording {
-                    iced::event::listen_with(|event, _, _| {
-                        crate::settings_modal::key_event(event, false).map(Message::Settings)
-                    })
-                } else {
-                    iced::event::listen_with(|event, _, _| match crate::settings_modal::key_event(
-                        event, true,
-                    )? {
-                        crate::settings_modal::SettingsMessage::Record(_) => None,
-                        msg => Some(Message::Settings(msg)),
-                    })
-                }
-            } else {
-                iced::event::listen_with(|event, status, window| {
-                    (matches!(
-                        event,
-                        iced::Event::Window(iced::window::Event::FileDropped(_))
-                    ) || (status == iced::event::Status::Ignored
-                        && matches!(
-                            event,
-                            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
-                        )))
-                    .then_some((event, status, window))
-                })
-                .with((
-                    self.settings.keymap_layout == kerframe_core::KeymapLayout::Vegas,
-                    self.settings.keymap_overrides.clone(),
-                ))
-                .filter_map(|((vegas, bindings), (event, status, window))| {
-                    if let Some(crate::settings_modal::SettingsMessage::Record(chord)) =
-                        crate::settings_modal::key_event(event.clone(), false)
-                        && let Some(mapped) = update::custom_shortcut(&chord, vegas, &bindings)
-                    {
-                        return mapped;
-                    }
-                    runtime_event_message(event, status, window)
-                })
-            },
-            window_open,
-            window_close,
-            window_resize,
-            color_space,
+        vec![
             transport_events,
             media_events,
             cards_events,
@@ -790,6 +810,6 @@ impl App {
             autosave_events,
             export_status,
             top_menu_cursor,
-        ])
+        ]
     }
 }

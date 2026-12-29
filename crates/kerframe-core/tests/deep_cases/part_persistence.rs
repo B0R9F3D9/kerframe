@@ -7,6 +7,7 @@
 
 use super::support::*;
 use std::fs;
+use std::path::PathBuf;
 
 use kerframe_core::{
     from_json_str, load_project_file, resolve_asset_path, save_project_atomic, to_json_string,
@@ -163,16 +164,15 @@ fn unknown_fields_ignored_and_asset_status_not_serialized() {
     assert_eq!(to_json_string(&parsed).unwrap(), json);
 }
 
-#[test]
-fn persistence_load_priority_status_atomic_save_and_roundtrip() {
+fn persistence_fixture() -> (TempDir, PathBuf, Project) {
     let dir = TempDir::new("deep-persistence");
     let project_dir = dir.join("nested").join("projects");
-    fs::create_dir_all(&project_dir).unwrap();
+    assert!(fs::create_dir_all(&project_dir).is_ok());
     let relative_file = project_dir.join("rel.mp4");
     let fallback_file = dir.join("fallback.mp4");
     let missing_fallback = dir.join("missing.mp4");
-    fs::write(&relative_file, b"relative").unwrap();
-    fs::write(&fallback_file, b"fallback").unwrap();
+    assert!(fs::write(&relative_file, b"relative").is_ok());
+    assert!(fs::write(&fallback_file, b"fallback").is_ok());
 
     let mut project = Project::new(canvas());
     let mut rel_asset = Asset::new(
@@ -207,13 +207,22 @@ fn persistence_load_priority_status_atomic_save_and_roundtrip() {
         author: Some("Author".to_owned()),
         description: Some("Desc".to_owned()),
     };
-    project.push_track(track("t1", TrackKind::Video));
-    project
-        .track_mut(0)
-        .unwrap()
-        .push_clip(media_clip("c1", "missing", 0, 0, 1_000_000));
+    let mut video_track = track("t1", TrackKind::Video);
+    video_track
+        .clips
+        .push(Arc::new(media_clip("c1", "missing", 0, 0, 1_000_000)));
+    project.push_track(video_track);
 
+    (dir, project_dir, project)
+}
+
+#[test]
+fn persistence_load_priority_status_and_roundtrip() {
+    let (dir, project_dir, project) = persistence_fixture();
+    let relative_file = project_dir.join("rel.mp4");
+    let fallback_file = dir.join("fallback.mp4");
     let project_path = project_dir.join("my.kerframe.json");
+
     save_project_atomic(&project, &project_path).unwrap();
     let entries: BTreeSet<String> = fs::read_dir(&project_dir)
         .unwrap()
@@ -241,25 +250,23 @@ fn persistence_load_priority_status_atomic_save_and_roundtrip() {
         loaded.assets.get(&AssetId::from("missing")).unwrap().status,
         AssetStatus::MissingMedia
     );
-    // Clips referencing missing media stay in the model.
     assert!(loaded.find_clip(&ClipId::from("c1")).is_some());
     assert_eq!(loaded.metadata, project.metadata);
     assert_eq!(loaded.canvas, project.canvas);
     assert_eq!(loaded.timeline, project.timeline);
-    // Relative path has priority over fallback; fallback is used when the relative file is absent.
     assert_eq!(
         resolve_asset_path(
             &project_dir,
             loaded.assets.get(&AssetId::from("rel")).unwrap()
         ),
-        Some(relative_file.clone())
+        Some(relative_file)
     );
     assert_eq!(
         resolve_asset_path(
             &project_dir,
             loaded.assets.get(&AssetId::from("fallback")).unwrap()
         ),
-        Some(fallback_file.clone())
+        Some(fallback_file)
     );
     assert_eq!(
         resolve_asset_path(
@@ -277,6 +284,15 @@ fn persistence_load_priority_status_atomic_save_and_roundtrip() {
     }
     assert_eq!(parsed, expected_roundtrip);
     assert_eq!(to_json_string(&parsed).unwrap(), json);
+}
+
+#[test]
+fn persistence_resolution_tracks_deleted_files_and_atomic_overwrite() {
+    let (dir, project_dir, mut updated) = persistence_fixture();
+    let relative_file = project_dir.join("rel.mp4");
+    let fallback_file = dir.join("fallback.mp4");
+    let project_path = project_dir.join("my.kerframe.json");
+    save_project_atomic(&updated, &project_path).unwrap();
 
     fs::remove_file(&relative_file).unwrap();
     let loaded = load_project_file(&project_path).unwrap();
@@ -289,9 +305,9 @@ fn persistence_load_priority_status_atomic_save_and_roundtrip() {
             &project_dir,
             loaded.assets.get(&AssetId::from("rel")).unwrap()
         ),
-        Some(fallback_file.clone())
+        Some(fallback_file)
     );
-    fs::remove_file(&fallback_file).unwrap();
+    fs::remove_file(dir.join("fallback.mp4")).unwrap();
     let loaded = load_project_file(&project_path).unwrap();
     assert_eq!(
         loaded.assets.get(&AssetId::from("rel")).unwrap().status,
@@ -306,8 +322,6 @@ fn persistence_load_priority_status_atomic_save_and_roundtrip() {
         AssetStatus::MissingMedia
     );
 
-    // Overwrite existing file atomically without temp leftovers.
-    let mut updated = project.clone();
     updated.metadata.name = "Updated".to_owned();
     save_project_atomic(&updated, &project_path).unwrap();
     let entries: BTreeSet<String> = fs::read_dir(&project_dir)
@@ -317,8 +331,15 @@ fn persistence_load_priority_status_atomic_save_and_roundtrip() {
     assert_eq!(entries, BTreeSet::from(["my.kerframe.json".to_owned()]));
     let loaded = load_project_file(&project_path).unwrap();
     assert_eq!(loaded.metadata.name, "Updated");
+}
 
-    // Invalid project is rejected before touching the disk.
+#[test]
+fn persistence_rejects_invalid_projects_and_broken_files() {
+    let (dir, project_dir, mut updated) = persistence_fixture();
+    let project_path = project_dir.join("my.kerframe.json");
+    updated.metadata.name = "Updated".to_owned();
+    save_project_atomic(&updated, &project_path).unwrap();
+
     let before_bad_save = fs::read_to_string(&project_path).unwrap();
     let mut invalid = updated.clone();
     invalid.canvas.width = 641;
@@ -335,7 +356,6 @@ fn persistence_load_priority_status_atomic_save_and_roundtrip() {
     ));
     assert!(!bad_dir.exists());
 
-    // Missing and broken project files yield explicit errors.
     assert!(matches!(
         load_project_file(&dir.join("absent.kerframe.json")),
         Err(CoreError::Io(_))
@@ -346,14 +366,13 @@ fn persistence_load_priority_status_atomic_save_and_roundtrip() {
         Err(CoreError::Json(_))
     ));
 
-    // save_project_atomic creates missing parent directories.
     let nested_path = dir.join("created").join("deep").join("p.kerframe.json");
     save_project_atomic(&updated, &nested_path).unwrap();
     assert!(nested_path.is_file());
 }
 
 #[test]
-fn canvas_and_asset_validation_matrix() {
+fn canvas_validation_matrix() {
     assert!(canvas().validate().is_ok());
     for invalid in [
         CanvasSettings {
@@ -400,9 +419,21 @@ fn canvas_and_asset_validation_matrix() {
         .validate()
         .is_ok()
     );
+}
 
-    let mut engine = engine_with(vec![]);
+fn assert_invalid_assets_rejected(engine: &mut ProjectEngine, assets: Vec<Asset>) {
     let revision = engine.revision();
+    for asset in assets {
+        let error = apply_err(engine, vec![EditCommand::AddAsset { asset }]);
+        assert!(matches!(error, CoreError::Validation(_)));
+        assert!(engine.project().assets.is_empty());
+        assert_eq!(engine.revision(), revision);
+    }
+}
+
+#[test]
+fn asset_validation_rejects_invalid_identity_and_dimensions() {
+    let mut engine = engine_with(vec![]);
     let invalid_assets = vec![
         Asset::new(
             AssetId::from(""),
@@ -469,6 +500,15 @@ fn canvas_and_asset_validation_matrix() {
                 ..AssetMetadata::default()
             },
         ),
+    ];
+
+    assert_invalid_assets_rejected(&mut engine, invalid_assets);
+}
+
+#[test]
+fn asset_validation_rejects_invalid_fps_streams_and_negative_duration() {
+    let mut engine = engine_with(vec![]);
+    let invalid_assets = vec![
         Asset::new(
             AssetId::from("bad_fps"),
             AssetKind::Video,
@@ -520,15 +560,13 @@ fn canvas_and_asset_validation_matrix() {
             },
         ),
     ];
-    for asset in invalid_assets {
-        let error = apply_err(&mut engine, vec![EditCommand::AddAsset { asset }]);
-        assert!(matches!(error, CoreError::Validation(_)));
-        assert!(engine.project().assets.is_empty());
-        assert_eq!(engine.revision(), revision);
-    }
 
-    // Image with zero duration is valid; ImageSequence requires positive duration and supports
-    // non-zero source_in like video.
+    assert_invalid_assets_rejected(&mut engine, invalid_assets);
+}
+
+#[test]
+fn static_image_and_sequence_asset_clip_validation() {
+    let mut engine = engine_with(vec![]);
     let image = image_asset("img");
     assert_eq!(image.metadata.duration_us, 0);
     let seq = image_sequence_asset("seq", 5_000_000);
@@ -566,7 +604,6 @@ fn canvas_and_asset_validation_matrix() {
     seq_clip.source_in = 4_000_000;
     let error = apply_err(&mut engine, vec![add_clip("v1", seq_clip)]);
     assert!(matches!(error, CoreError::Validation(_)));
-    // Static image accepts arbitrary duration beyond its (zero) metadata duration.
     apply(
         &mut engine,
         "long image",
@@ -578,19 +615,8 @@ fn canvas_and_asset_validation_matrix() {
     assert_eq!(clip_ref(&engine, "img_long").duration, 30_000_000);
 }
 
-#[test]
-fn clip_exclusivity_text_track_and_audio_stream_invariants() {
-    let mut multi_audio_clip = media_clip("mv_stream1", "mv", 0, 0, 2_000_000);
-    multi_audio_clip.audio.stream_index = 1;
-    let mut multi_audio_clip2 = media_clip("mv_stream2", "mv", 3_000_000, 0, 1_000_000);
-    multi_audio_clip2.audio.stream_index = 2;
-    let mut stream0 = media_clip("mv_stream0", "mv", 5_000_000, 0, 1_000_000);
-    stream0.audio.stream_index = 0;
-    let mut stream3 = media_clip("mv_stream3", "mv", 5_000_000, 0, 1_000_000);
-    stream3.audio.stream_index = 3;
-    let mut audio_stream1 = media_clip("a_stream1", "a1", 5_000_000, 0, 1_000_000);
-    audio_stream1.audio.stream_index = 1;
-    let mut engine = engine_with(vec![
+fn exclusivity_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: multi_stream_video_asset("mv", 5_000_000, &[1, 2]),
         },
@@ -606,7 +632,19 @@ fn clip_exclusivity_text_track_and_audio_stream_invariants() {
         EditCommand::AddTrack {
             track: track("txt", TrackKind::OverlayText),
         },
-    ]);
+    ])
+}
+
+fn stream_clip(id: &str, asset_id: &str, stream_index: u32) -> Clip {
+    let mut clip = media_clip(id, asset_id, 5_000_000, 0, 1_000_000);
+    clip.audio.stream_index = stream_index;
+
+    clip
+}
+
+#[test]
+fn clip_content_exclusivity_and_stream_validation() {
+    let mut engine = exclusivity_engine();
     let base = engine.project().clone();
     let mut neither = plain_text_clip("neither", "neither", 0, 1_000_000);
     neither.content = ClipContent::Adjustment;
@@ -614,6 +652,8 @@ fn clip_exclusivity_text_track_and_audio_stream_invariants() {
     both.content = ClipContent::Compound {
         compound_id: CompoundId::from("missing"),
     };
+    let audio_stream1 = stream_clip("a_stream1", "a1", 1);
+
     let error = apply_err(&mut engine, vec![add_clip("a1", neither)]);
     assert!(matches!(error, CoreError::Validation(_)));
     let error = apply_err(&mut engine, vec![add_clip("txt", both)]);
@@ -627,13 +667,19 @@ fn clip_exclusivity_text_track_and_audio_stream_invariants() {
     bad_text_source.source_in = 1;
     let error = apply_err(&mut engine, vec![add_clip("txt", bad_text_source)]);
     assert!(matches!(error, CoreError::Validation(_)));
-    let error = apply_err(&mut engine, vec![add_clip("a1", stream0)]);
+    let error = apply_err(
+        &mut engine,
+        vec![add_clip("a1", stream_clip("mv_stream0", "mv", 0))],
+    );
     assert!(matches!(error, CoreError::Validation(_)));
-    let error = apply_err(&mut engine, vec![add_clip("a1", stream3)]);
+    let error = apply_err(
+        &mut engine,
+        vec![add_clip("a1", stream_clip("mv_stream3", "mv", 3))],
+    );
     assert!(matches!(error, CoreError::Validation(_)));
     let error = apply_err(&mut engine, vec![add_clip("txt", audio_stream1.clone())]);
     assert!(matches!(error, CoreError::Validation(_)));
-    let error = apply_err(&mut engine, vec![add_clip("v1", audio_stream1.clone())]);
+    let error = apply_err(&mut engine, vec![add_clip("v1", audio_stream1)]);
     assert!(matches!(error, CoreError::Validation(_)));
     assert_eq!(engine.project(), &base);
     assert_eq!(engine.revision(), 1);
@@ -646,6 +692,17 @@ fn clip_exclusivity_text_track_and_audio_stream_invariants() {
         )],
     );
     assert!(matches!(error, CoreError::Validation(_)));
+}
+
+#[test]
+fn clip_audio_streams_insert_and_effect_duplicate_validation() {
+    let mut engine = exclusivity_engine();
+    let mut multi_audio_clip = media_clip("mv_stream1", "mv", 0, 0, 2_000_000);
+    multi_audio_clip.audio.stream_index = 1;
+    let mut multi_audio_clip2 = media_clip("mv_stream2", "mv", 3_000_000, 0, 1_000_000);
+    multi_audio_clip2.audio.stream_index = 2;
+    let audio_stream1 = stream_clip("a_stream1", "a1", 1);
+
     apply(
         &mut engine,
         "valid clips",
@@ -694,8 +751,11 @@ fn clip_exclusivity_text_track_and_audio_stream_invariants() {
         error,
         CoreError::DuplicateId { kind: "effect", .. }
     ));
+}
 
-    // Direct Project::validate enforces sorted, non-overlapping clips per track.
+#[test]
+fn project_validate_enforces_clip_order_overlap_and_key_uniqueness() {
+    let engine = exclusivity_engine();
     let mut project = engine.project().clone();
     let track_index = project
         .timeline
@@ -705,6 +765,7 @@ fn clip_exclusivity_text_track_and_audio_stream_invariants() {
         .unwrap();
     let c_late = media_clip("late", "mv", 5_000_000, 0, 500_000);
     let c_early = media_clip("early", "mv", 0, 0, 500_000);
+
     project.track_mut(track_index).unwrap().clips = vec![Arc::new(c_late), Arc::new(c_early)];
     assert!(matches!(project.validate(), Err(CoreError::Validation(_))));
     project.track_mut(track_index).unwrap().clips = vec![
@@ -730,8 +791,7 @@ fn clip_exclusivity_text_track_and_audio_stream_invariants() {
     ));
 }
 
-#[test]
-fn coordinate_contract_survives_canvas_aspect_and_proxy_metadata_changes() {
+fn coordinate_engine() -> ProjectEngine {
     let mut clip = media_clip("c1", "v1", 0, 0, 4_000_000);
     clip.transform.position = Animated::Keyframed(vec![
         Keyframe::new(0, Vec2::new(-2.75, 3.5), Interpolation::Linear),
@@ -748,7 +808,8 @@ fn coordinate_contract_survives_canvas_aspect_and_proxy_metadata_changes() {
         top: 0.0,
         bottom: 0.5,
     };
-    let mut engine = engine_with(vec![
+
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -756,7 +817,12 @@ fn coordinate_contract_survives_canvas_aspect_and_proxy_metadata_changes() {
             track: track("t1", TrackKind::Video),
         },
         add_clip("t1", clip),
-    ]);
+    ])
+}
+
+#[test]
+fn coordinate_contract_survives_canvas_aspect_and_proxy_metadata_changes() {
+    let mut engine = coordinate_engine();
     let original_clip = clip_ref(&engine, "c1").clone();
     assert_eq!(
         original_clip.transform.sample(0).position,

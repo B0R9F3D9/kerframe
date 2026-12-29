@@ -1,7 +1,7 @@
 use super::support::*;
 
 #[test]
-fn time_remap_validation_math_and_pitch_preservation() {
+fn constant_and_curve_remap_validation() {
     for speed in [1.0, 0.5, 8.0, 1000.0] {
         let remap = TimeRemap::Constant {
             speed,
@@ -67,7 +67,10 @@ fn time_remap_validation_math_and_pitch_preservation() {
         };
         assert_curve_invalid(&invalid_speed);
     }
+}
 
+#[test]
+fn speed_curve_sampling_integral_and_inverse() {
     let curve = SpeedCurve {
         points: vec![
             SpeedPoint {
@@ -92,7 +95,22 @@ fn time_remap_validation_math_and_pitch_preservation() {
     assert_eq!(curve.inverse_integral_us(750_000), Some(500_000));
     assert_eq!(curve.inverse_integral_us(2_000_000), Some(1_000_000));
     assert_eq!(curve.inverse_integral_us(5_000_000), Some(2_000_000));
+}
 
+#[test]
+fn clip_source_time_mapping_matches_remap() {
+    let curve = SpeedCurve {
+        points: vec![
+            SpeedPoint {
+                time_us: 0,
+                speed: 1.0,
+            },
+            SpeedPoint {
+                time_us: 1_000_000,
+                speed: 3.0,
+            },
+        ],
+    };
     let mut clip = media_clip("c", "v1", 0, 100_000, 1_000_000);
     clip.time_remap = TimeRemap::Constant {
         speed: 2.0,
@@ -121,7 +139,10 @@ fn time_remap_validation_math_and_pitch_preservation() {
     assert_eq!(clip.source_time_at(0), Some(700_000));
     assert_eq!(clip.source_time_at(999_999), Some(700_000));
     assert_eq!(clip.source_end(), Some(100_000));
+}
 
+#[test]
+fn freeze_frame_bounds_and_source_bounds_account_for_remap() {
     // Freeze-frame bounds follow the referenced asset.
     let freeze = |source_time_us| {
         let mut frozen = media_clip("f", "v1", 0, 0, 1_000_000);
@@ -153,7 +174,10 @@ fn time_remap_validation_math_and_pitch_preservation() {
         .validate()
         .is_err()
     );
+}
 
+#[test]
+fn pitch_preserved_stretch_limits() {
     // Pitch-preserving stretch is limited to 0.125x..=8x constant forward playback.
     let pitch_project = |remap: TimeRemap| {
         let mut audio = media_clip("a", "a1", 0, 0, 1_000_000);
@@ -198,8 +222,11 @@ fn time_remap_validation_math_and_pitch_preservation() {
     }
 }
 
-#[test]
-fn split_and_trim_time_remap_edge_cases() {
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn remap_engine() -> ProjectEngine {
     let mut project = Project::new(CanvasSettings::default());
     project.insert_asset(video_asset("v1", 20_000_000));
     let mut curve_clip = media_clip("curve", "v1", 0, 0, 4_000_000);
@@ -232,8 +259,12 @@ fn split_and_trim_time_remap_edge_cases() {
         TrackKind::Video,
         vec![curve_clip, reverse_clip, frozen_clip],
     ));
-    let mut engine = ProjectEngine::new(project).unwrap();
+    ProjectEngine::new(project).unwrap()
+}
 
+#[test]
+fn speed_curve_split_inserts_knot_and_advances_source() {
+    let mut engine = remap_engine();
     // SpeedCurve split inserts a boundary knot and advances the right source_in by S(cut).
     engine
         .apply(Transaction::new(
@@ -273,7 +304,11 @@ fn split_and_trim_time_remap_edge_cases() {
             if curve.points == vec![SpeedPoint { time_us: 0, speed: 3.0 }]
     ));
     engine.undo().unwrap();
+}
 
+#[test]
+fn speed_curve_trim_start_and_end_update_source_and_curve() {
+    let mut engine = remap_engine();
     engine
         .apply(Transaction::new(
             "trim curve start",
@@ -331,7 +366,11 @@ fn split_and_trim_time_remap_edge_cases() {
             ]
     ));
     engine.undo().unwrap();
+}
 
+#[test]
+fn reversed_constant_split_preserves_high_source_end() {
+    let mut engine = remap_engine();
     // Reversed constant-speed split preserves the high end on the left half.
     engine
         .apply(Transaction::new(
@@ -357,7 +396,11 @@ fn split_and_trim_time_remap_edge_cases() {
     assert_eq!(left.source_time_at(1_000_000), Some(6_000_000));
     assert_eq!(right.source_time_at(3_000_000), Some(0));
     engine.undo().unwrap();
+}
 
+#[test]
+fn reversed_constant_end_trim_updates_source_in_and_clamps() {
+    let mut engine = remap_engine();
     // Reversed end trim updates source_in from the fixed source_end; overlong trims clamp duration.
     engine
         .apply(Transaction::new(
@@ -401,8 +444,12 @@ fn split_and_trim_time_remap_edge_cases() {
     assert_eq!(rev.duration, 4_000_000);
     assert_eq!(rev.source_in, 0);
     engine.undo().unwrap();
+}
 
-    // Freeze-frame split and trim preserve source_time_us and source_in.
+#[test]
+fn freeze_frame_split_preserves_source_time_and_source_in() {
+    let mut engine = remap_engine();
+    // Freeze-frame split preserves source_time_us and source_in.
     engine
         .apply(Transaction::new(
             "split frozen",
@@ -436,8 +483,11 @@ fn split_and_trim_time_remap_edge_cases() {
         assert_eq!(clip.source_time_at(clip.duration), Some(1_500_000));
     }
     engine.undo().unwrap();
+}
 
-    // Setting via PropertyChange validates through the engine.
+#[test]
+fn time_remap_property_change_validates_through_engine() {
+    let mut engine = remap_engine();
     engine
         .apply(Transaction::new(
             "set remap",
@@ -487,8 +537,11 @@ fn split_and_trim_time_remap_edge_cases() {
     assert_eq!(engine.project(), &before);
 }
 
-#[test]
-fn trim_speed_curve_mid_segment_preserves_curve_and_reverse_end() {
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn speed_curve_pair_engine() -> ProjectEngine {
     let mut project = Project::new(CanvasSettings::default());
     project.insert_asset(video_asset("v1", 20_000_000));
     let mut forward = media_clip("fwd", "v1", 0, 0, 4_000_000);
@@ -524,7 +577,12 @@ fn trim_speed_curve_mid_segment_preserves_curve_and_reverse_end() {
         reverse: true,
     };
     project.push_track(track_with("v", TrackKind::Video, vec![forward, reversed]));
-    let mut engine = ProjectEngine::new(project).unwrap();
+    ProjectEngine::new(project).unwrap()
+}
+
+#[test]
+fn trim_forward_speed_curve_mid_segment_and_at_knot() {
+    let mut engine = speed_curve_pair_engine();
 
     engine
         .apply(Transaction::new(
@@ -553,6 +611,39 @@ fn trim_speed_curve_mid_segment_preserves_curve_and_reverse_end() {
     ));
     assert_eq!(forward.source_end(), Some(1_500_000));
     engine.undo().unwrap();
+
+    // Trimming exactly at the last knot does not duplicate it.
+    engine
+        .apply(Transaction::new(
+            "trim curve at knot",
+            EditSource::Human,
+            vec![EditCommand::TrimClip {
+                clip_id: ClipId::from("fwd"),
+                edge: TrimEdge::End,
+                new_boundary: 2_000_000,
+            }],
+        ))
+        .unwrap();
+    let forward = engine
+        .project()
+        .find_clip(&ClipId::from("fwd"))
+        .unwrap()
+        .2
+        .clone();
+    assert!(matches!(
+        &forward.time_remap,
+        TimeRemap::SpeedCurve { curve, .. }
+            if curve.points == vec![
+                SpeedPoint { time_us: 0, speed: 1.0 },
+                SpeedPoint { time_us: 2_000_000, speed: 3.0 },
+            ]
+    ));
+    assert_eq!(forward.source_end(), Some(4_000_000));
+}
+
+#[test]
+fn trim_reversed_speed_curve_end_inside_ramp() {
+    let mut engine = speed_curve_pair_engine();
 
     engine
         .apply(Transaction::new(
@@ -587,34 +678,6 @@ fn trim_speed_curve_mid_segment_preserves_curve_and_reverse_end() {
     assert_eq!(reversed.source_time_at(0), Some(10_000_000));
     assert_eq!(reversed.source_time_at(1_000_000), Some(8_500_000));
     engine.undo().unwrap();
-
-    // Trimming exactly at the last knot does not duplicate it.
-    engine
-        .apply(Transaction::new(
-            "trim curve at knot",
-            EditSource::Human,
-            vec![EditCommand::TrimClip {
-                clip_id: ClipId::from("fwd"),
-                edge: TrimEdge::End,
-                new_boundary: 2_000_000,
-            }],
-        ))
-        .unwrap();
-    let forward = engine
-        .project()
-        .find_clip(&ClipId::from("fwd"))
-        .unwrap()
-        .2
-        .clone();
-    assert!(matches!(
-        &forward.time_remap,
-        TimeRemap::SpeedCurve { curve, .. }
-            if curve.points == vec![
-                SpeedPoint { time_us: 0, speed: 1.0 },
-                SpeedPoint { time_us: 2_000_000, speed: 3.0 },
-            ]
-    ));
-    assert_eq!(forward.source_end(), Some(4_000_000));
 }
 
 #[test]

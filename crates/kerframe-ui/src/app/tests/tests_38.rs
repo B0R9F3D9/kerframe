@@ -623,9 +623,7 @@ fn drop_existing_obs_asset_anchors_audio_streams_to_target_audio_track()
     Ok(())
 }
 
-#[test]
-fn obs_layout_reuses_free_tracks_and_never_overwrites_locked_or_occupied_tracks()
--> Result<(), Box<dyn std::error::Error>> {
+fn occupied_obs_fixture() -> Result<(App, tempfile::TempDir), Box<dyn std::error::Error>> {
     let existing_metadata = obs_metadata(AssetKind::Video, 1, 1, 3_000_000);
     let mut project = Project::new(CanvasSettings::default());
     project.insert_asset(Asset {
@@ -664,7 +662,6 @@ fn obs_layout_reuses_free_tracks_and_never_overwrites_locked_or_occupied_tracks(
     project.push_track(audio);
     project.push_track(free_audio);
     project.push_track(locked_video);
-
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("obs-occupied.mkv");
     let metadata = obs_metadata(AssetKind::Video, 3, 1, 4_000_000);
@@ -673,7 +670,13 @@ fn obs_layout_reuses_free_tracks_and_never_overwrites_locked_or_occupied_tracks(
     settings.general.match_first_clip = MatchFirstClipPolicy::Never;
     let mut app = obs_app(project, settings)?;
     import_media(&mut app, path, prepared);
+    Ok((app, dir))
+}
 
+#[test]
+fn obs_layout_reuses_free_tracks_and_never_overwrites_locked_or_occupied_tracks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, _dir) = occupied_obs_fixture()?;
     assert_eq!(app.engine.undo_depth(), 1);
     let snapshot = app.snapshot();
     let project = snapshot.project();
@@ -697,7 +700,6 @@ fn obs_layout_reuses_free_tracks_and_never_overwrites_locked_or_occupied_tracks(
     let reused_audio = find_track("a2")?;
     assert_eq!(reused_audio.clips.len(), 1);
     assert_eq!(reused_audio.clips[0].audio.stream_index, 1);
-
     let asset_id = AssetId::from("media_obs-occupied");
     let groups = group_members(project);
     assert_eq!(groups.len(), 1);
@@ -734,7 +736,6 @@ fn obs_layout_reuses_free_tracks_and_never_overwrites_locked_or_occupied_tracks(
         assert_eq!(clip.duration, 4_000_000);
         assert!(clip.link_group.is_some());
     }
-
     app.undo()?;
     let undone = app.snapshot();
     assert_eq!(undone.project().timeline.tracks.len(), 5);

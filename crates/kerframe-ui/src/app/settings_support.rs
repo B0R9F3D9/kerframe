@@ -16,6 +16,49 @@ pub(super) fn apply_text_field(
     field: SettingsField,
     value: &str,
 ) -> Result<(), String> {
+    match field {
+        SettingsField::AutosaveInterval
+        | SettingsField::AutosaveDepth
+        | SettingsField::DefaultWidth
+        | SettingsField::DefaultHeight
+        | SettingsField::DefaultFpsNum
+        | SettingsField::DefaultFpsDen
+        | SettingsField::DefaultSampleRate
+        | SettingsField::UiLanguage => apply_general_text_field(candidate, field, value),
+        SettingsField::UiFont
+        | SettingsField::MonoFont
+        | SettingsField::BaseFontSize
+        | SettingsField::UiScale => apply_appearance_text_field(candidate, field, value),
+        SettingsField::ScrubDebounce
+        | SettingsField::HwDecodeSessions
+        | SettingsField::CpuDecodeThreads
+        | SettingsField::CpuExportThreads
+        | SettingsField::L1VramLimit
+        | SettingsField::L2RamLimit
+        | SettingsField::L3TotalLimit
+        | SettingsField::L3QuotaAudio
+        | SettingsField::L3QuotaProxies
+        | SettingsField::L3QuotaThumbnails
+        | SettingsField::L3CacheDir
+        | SettingsField::ProxyDir
+        | SettingsField::AudioSampleRate
+        | SettingsField::AudioBufferFrames
+        | SettingsField::AudioMicroFade => apply_hardware_text_field(candidate, field, value),
+        SettingsField::ExportOutputDir
+        | SettingsField::ExportTargetLufs
+        | SettingsField::McpLoopbackPort => apply_output_text_field(candidate, field, value),
+        SettingsField::EffectFavoriteInput
+        | SettingsField::KeymapSearch
+        | SettingsField::KeymapAction
+        | SettingsField::KeymapChord => Ok(()),
+    }
+}
+
+fn apply_general_text_field(
+    candidate: &mut AppSettings,
+    field: SettingsField,
+    value: &str,
+) -> Result<(), String> {
     let trimmed = value.trim();
     match field {
         SettingsField::AutosaveInterval => {
@@ -54,6 +97,18 @@ pub(super) fn apply_text_field(
         SettingsField::UiLanguage => {
             candidate.general.ui_language = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_appearance_text_field(
+    candidate: &mut AppSettings,
+    field: SettingsField,
+    value: &str,
+) -> Result<(), String> {
+    let trimmed = value.trim();
+    match field {
         SettingsField::UiFont => {
             candidate.appearance.ui_font = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
@@ -70,6 +125,18 @@ pub(super) fn apply_text_field(
             }
             candidate.appearance.ui_scale = percent / 100.;
         }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_hardware_text_field(
+    candidate: &mut AppSettings,
+    field: SettingsField,
+    value: &str,
+) -> Result<(), String> {
+    let trimmed = value.trim();
+    match field {
         SettingsField::ScrubDebounce => {
             candidate.hardware.scrub_debounce_ms = parse_whole(value)?;
         }
@@ -149,6 +216,18 @@ pub(super) fn apply_text_field(
                 (ms * 1000.).round() as i64
             };
         }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_output_text_field(
+    candidate: &mut AppSettings,
+    field: SettingsField,
+    value: &str,
+) -> Result<(), String> {
+    let trimmed = value.trim();
+    match field {
         SettingsField::ExportOutputDir => {
             candidate.export_defaults.output_dir = path_from_text(value);
         }
@@ -165,10 +244,7 @@ pub(super) fn apply_text_field(
                 .parse::<u16>()
                 .map_err(|_| "Enter a whole number between 1 and 65535.".to_owned())?;
         }
-        SettingsField::EffectFavoriteInput
-        | SettingsField::KeymapSearch
-        | SettingsField::KeymapAction
-        | SettingsField::KeymapChord => {}
+        _ => {}
     }
     Ok(())
 }

@@ -10,10 +10,12 @@ pub struct HostProjectSnapshot {
 #[async_trait::async_trait]
 pub trait McpHost: Send + Sync + 'static {
     async fn project_snapshot(&self) -> Result<HostProjectSnapshot, McpError>;
+
     async fn apply_transaction(
         &self,
         tx: Transaction,
         expected_revision: Option<u64>,
     ) -> Result<ApplyOutcome, McpError>;
+
     async fn undo(&self) -> Result<ApplyOutcome, McpError>;
 }

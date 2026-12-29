@@ -78,9 +78,8 @@ fn swap_clips_across_tracks_in_atomic_transaction_and_undo() {
     assert_eq!(engine.undo_depth(), undo_depth);
 }
 
-#[test]
-fn failed_transaction_leaves_revision_history_and_subscribers_untouched() {
-    let mut engine = engine_with(vec![
+fn history_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -88,8 +87,11 @@ fn failed_transaction_leaves_revision_history_and_subscribers_untouched() {
             track: track("t1", TrackKind::Video),
         },
         add_clip("t1", media_clip("c1", "v1", 0, 0, 4_000_000)),
-    ]);
-    let events = engine.subscribe();
+    ])
+}
+
+fn history_with_redo() -> ProjectEngine {
+    let mut engine = history_engine();
     apply(
         &mut engine,
         "opacity",
@@ -106,11 +108,15 @@ fn failed_transaction_leaves_revision_history_and_subscribers_untouched() {
             enabled: false,
         })],
     );
-    engine.undo().unwrap();
-    for _ in 0..3 {
-        assert!(events.try_recv().is_ok());
-    }
-    assert!(events.try_recv().is_err());
+    assert!(engine.undo().is_ok());
+
+    engine
+}
+
+#[test]
+fn failed_transaction_preserves_state_history_and_subscribers() {
+    let mut engine = history_with_redo();
+    let events = engine.subscribe();
 
     let project_before = engine.project().clone();
     let revision_before = engine.revision();
@@ -149,8 +155,16 @@ fn failed_transaction_leaves_revision_history_and_subscribers_untouched() {
     );
     assert!(Arc::ptr_eq(&snapshot_before, &engine.snapshot()));
     assert!(events.try_recv().is_err());
+}
 
-    // Transaction-level validation errors also leave everything untouched.
+#[test]
+fn transaction_validation_errors_leave_state_and_redo_untouched() {
+    let mut engine = history_with_redo();
+    let events = engine.subscribe();
+    let project_before = engine.project().clone();
+    let revision_before = engine.revision();
+    let snapshot_before = engine.snapshot();
+
     let error = expect_err(engine.apply(Transaction::new(
         "   ",
         EditSource::Human,
@@ -166,7 +180,6 @@ fn failed_transaction_leaves_revision_history_and_subscribers_untouched() {
     assert!(Arc::ptr_eq(&snapshot_before, &engine.snapshot()));
     assert!(events.try_recv().is_err());
 
-    // A valid transaction afterwards still works and clears the redo stack.
     apply(
         &mut engine,
         "valid after failure",
@@ -184,13 +197,60 @@ fn failed_transaction_leaves_revision_history_and_subscribers_untouched() {
     ));
 }
 
+fn engine_at_revision_five() -> ProjectEngine {
+    let mut engine = engine_with(vec![EditCommand::AddTrack {
+        track: track("t1", TrackKind::Video),
+    }]);
+    apply(
+        &mut engine,
+        "add second track",
+        vec![EditCommand::AddTrack {
+            track: track("t2", TrackKind::Video),
+        }],
+    );
+    assert!(engine.undo().is_ok());
+    assert!(engine.redo().is_ok());
+    assert!(engine.undo().is_ok());
+
+    engine
+}
+
+fn engine_at_revision_six() -> ProjectEngine {
+    let mut engine = engine_at_revision_five();
+    apply(
+        &mut engine,
+        "add third track",
+        vec![EditCommand::AddTrack {
+            track: track("t3", TrackKind::Video),
+        }],
+    );
+
+    engine
+}
+
+fn engine_at_revision_eight() -> ProjectEngine {
+    let mut engine = engine_at_revision_six();
+    apply(
+        &mut engine,
+        "add temp",
+        vec![EditCommand::AddTrack {
+            track: track("temp-track", TrackKind::Video),
+        }],
+    );
+    apply(
+        &mut engine,
+        "remove temp",
+        vec![EditCommand::RemoveTrack {
+            track_id: TrackId::from("temp-track"),
+        }],
+    );
+
+    engine
+}
+
 #[test]
-fn events_revisions_redo_clearing_and_load_project() {
+fn initial_engine_state_and_undo_redo_errors() {
     let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
-    let events = engine.subscribe();
-    let events2 = engine.subscribe();
-    let dropped = engine.subscribe();
-    drop(dropped);
     assert_eq!(engine.revision(), 0);
     assert_eq!(engine.snapshot().revision(), 0);
     assert_eq!(engine.snapshot().project(), engine.project());
@@ -201,7 +261,17 @@ fn events_revisions_redo_clearing_and_load_project() {
     assert!(matches!(engine.undo(), Err(CoreError::NothingToUndo)));
     assert!(matches!(engine.redo(), Err(CoreError::NothingToRedo)));
     let initial_snapshot = engine.snapshot();
+    assert_eq!(initial_snapshot.revision(), 0);
+    assert!(initial_snapshot.timeline.tracks.is_empty());
+}
 
+#[test]
+fn first_apply_emits_transaction_applied_event() {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    let events = engine.subscribe();
+    let events2 = engine.subscribe();
+    let dropped = engine.subscribe();
+    drop(dropped);
     let outcome1 = engine
         .apply(Transaction::new(
             "add track",
@@ -211,6 +281,7 @@ fn events_revisions_redo_clearing_and_load_project() {
             }],
         ))
         .unwrap();
+
     assert_eq!(outcome1.revision, 1);
     assert_eq!(engine.revision(), 1);
     match &outcome1.event {
@@ -233,11 +304,26 @@ fn events_revisions_redo_clearing_and_load_project() {
     assert_eq!(note1.snapshot.revision(), 1);
     assert_eq!(note1.snapshot.project(), engine.project());
     assert_eq!(events2.try_recv().unwrap().event, outcome1.event);
-    assert_eq!(initial_snapshot.revision(), 0);
-    assert!(initial_snapshot.timeline.tracks.is_empty());
     assert_eq!(engine.undo_label(), Some("add track"));
     assert_eq!(engine.redo_label(), None);
+}
 
+#[test]
+fn undo_emits_event_labels_and_notifications() {
+    let mut engine = ProjectEngine::new(Project::new(canvas())).unwrap();
+    assert!(
+        engine
+            .apply(Transaction::new(
+                "add track",
+                EditSource::Agent,
+                vec![EditCommand::AddTrack {
+                    track: track("t1", TrackKind::Video),
+                }],
+            ))
+            .is_ok()
+    );
+    let events = engine.subscribe();
+    let events2 = engine.subscribe();
     let outcome2 = apply(
         &mut engine,
         "add second track",
@@ -248,6 +334,7 @@ fn events_revisions_redo_clearing_and_load_project() {
     assert_eq!(outcome2.revision, 2);
     assert_eq!(events.try_recv().unwrap().event, outcome2.event);
     assert_eq!(events2.try_recv().unwrap().event, outcome2.event);
+
     let undone = engine.undo().unwrap();
     assert_eq!(undone.revision, 3);
     match &undone.event {
@@ -267,6 +354,24 @@ fn events_revisions_redo_clearing_and_load_project() {
     assert_eq!(events2.try_recv().unwrap().event, undone.event);
     assert_eq!(engine.redo_label(), Some("add second track"));
     assert_eq!(engine.undo_label(), Some("add track"));
+}
+
+#[test]
+fn redo_emits_event_and_notifies_subscribers() {
+    let mut engine = engine_with(vec![EditCommand::AddTrack {
+        track: track("t1", TrackKind::Video),
+    }]);
+    apply(
+        &mut engine,
+        "add second track",
+        vec![EditCommand::AddTrack {
+            track: track("t2", TrackKind::Video),
+        }],
+    );
+    assert!(engine.undo().is_ok());
+    let events = engine.subscribe();
+    let events2 = engine.subscribe();
+
     let redone = engine.redo().unwrap();
     assert_eq!(redone.revision, 4);
     assert!(matches!(
@@ -279,12 +384,15 @@ fn events_revisions_redo_clearing_and_load_project() {
     ));
     assert_eq!(events.try_recv().unwrap().event, redone.event);
     assert_eq!(events2.try_recv().unwrap().event, redone.event);
+}
 
-    let undone2 = engine.undo().unwrap();
-    assert_eq!(undone2.revision, 5);
-    assert_eq!(events.try_recv().unwrap().event, undone2.event);
-    assert_eq!(events2.try_recv().unwrap().event, undone2.event);
+#[test]
+fn new_apply_after_undo_clears_redo_stack_and_emits_event() {
+    let mut engine = engine_at_revision_five();
+    let events = engine.subscribe();
+    let events2 = engine.subscribe();
     assert!(engine.can_redo());
+
     let outcome3 = apply(
         &mut engine,
         "add third track",
@@ -299,6 +407,17 @@ fn events_revisions_redo_clearing_and_load_project() {
     assert!(matches!(engine.redo(), Err(CoreError::NothingToRedo)));
     assert_eq!(events.try_recv().unwrap().event, outcome3.event);
     assert_eq!(events2.try_recv().unwrap().event, outcome3.event);
+    assert_eq!(
+        track_ids(&engine),
+        vec![TrackId::from("t1"), TrackId::from("t3")]
+    );
+}
+
+#[test]
+fn temp_track_add_remove_and_duplicate_after_revision_six() {
+    let mut engine = engine_at_revision_six();
+    let events = engine.subscribe();
+    let events2 = engine.subscribe();
     assert_eq!(
         track_ids(&engine),
         vec![TrackId::from("t1"), TrackId::from("t3")]
@@ -335,7 +454,13 @@ fn events_revisions_redo_clearing_and_load_project() {
         CoreError::DuplicateId { kind: "track", .. }
     ));
     assert_eq!(engine.revision(), 8);
+}
 
+#[test]
+fn load_project_replaces_state_resets_history_and_emits_notice() {
+    let mut engine = engine_at_revision_eight();
+    let events = engine.subscribe();
+    let events2 = engine.subscribe();
     let mut replacement = Project::new(CanvasSettings {
         width: 1280,
         height: 720,
@@ -343,6 +468,7 @@ fn events_revisions_redo_clearing_and_load_project() {
     });
     replacement.metadata.name = "Loaded".to_owned();
     replacement.push_track(track("loaded-track", TrackKind::Video));
+
     let snapshot = engine.load_project(replacement.clone()).unwrap();
     assert_eq!(snapshot.revision(), 9);
     assert_eq!(engine.revision(), 9);
@@ -363,6 +489,7 @@ fn events_revisions_redo_clearing_and_load_project() {
         events2.try_recv().unwrap().event,
         ProjectEvent::ProjectLoaded { revision: 9 }
     );
+
     let mut invalid = replacement.clone();
     invalid.canvas.width = 641;
     assert!(matches!(
@@ -391,9 +518,8 @@ fn events_revisions_redo_clearing_and_load_project() {
     assert_eq!(events2.try_recv().unwrap().event, after_load.event);
 }
 
-#[test]
-fn retired_ids_for_clip_asset_track_and_effect_and_undo_redo() {
-    let mut engine = engine_with(vec![
+fn retired_ids_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -413,7 +539,13 @@ fn retired_ids_for_clip_asset_track_and_effect_and_undo_redo() {
             effect: blur_effect("fx1"),
             index: None,
         },
-    ]);
+    ])
+}
+
+#[test]
+fn retired_effect_id_blocks_reuse_across_clips_and_effects() {
+    let mut engine = retired_ids_engine();
+
     apply(
         &mut engine,
         "remove effect",
@@ -456,9 +588,14 @@ fn retired_ids_for_clip_asset_track_and_effect_and_undo_redo() {
         error,
         CoreError::DuplicateId { kind: "effect", .. }
     ));
-
     engine.undo().unwrap();
     assert_eq!(effect_ids(&engine, "c1"), vec![EffectId::from("fx1")]);
+}
+
+#[test]
+fn retired_track_id_blocks_readd_and_undo_restores_contents() {
+    let mut engine = retired_ids_engine();
+
     apply(
         &mut engine,
         "remove track t1",
@@ -525,8 +662,12 @@ fn retired_ids_for_clip_asset_track_and_effect_and_undo_redo() {
         error,
         CoreError::DuplicateId { kind: "track", .. }
     ));
+}
 
-    engine.undo().unwrap();
+#[test]
+fn retired_clip_id_blocks_readd_after_clip_removal() {
+    let mut engine = retired_ids_engine();
+
     apply(&mut engine, "remove clip c1", vec![remove_clip("c1")]);
     let error = apply_err(
         &mut engine,
@@ -539,6 +680,12 @@ fn retired_ids_for_clip_asset_track_and_effect_and_undo_redo() {
     engine.undo().unwrap();
     assert!(engine.project().find_clip(&ClipId::from("c1")).is_some());
     engine.redo().unwrap();
+}
+
+#[test]
+fn retired_asset_id_blocks_readd_and_temp_clip_ids_regenerate() {
+    let mut engine = retired_ids_engine();
+    apply(&mut engine, "remove clip c1", vec![remove_clip("c1")]);
 
     apply(
         &mut engine,
@@ -590,7 +737,6 @@ fn retired_ids_for_clip_asset_track_and_effect_and_undo_redo() {
         CoreError::DuplicateId { kind: "asset", .. }
     ));
 
-    // IDs created by an undone transaction are not retired and may be regenerated.
     apply(
         &mut engine,
         "add temp clip",

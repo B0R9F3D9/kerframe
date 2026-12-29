@@ -303,14 +303,7 @@ fn build_media_rows(
     stats: BTreeMap<AssetId, (u64, i64)>,
 ) -> MediaRows {
     let search_lower = search.to_lowercase();
-    let mut usage: BTreeMap<AssetId, u32> = BTreeMap::new();
-    for track in &project.timeline.tracks {
-        for clip in &track.clips {
-            if let Some(asset_id) = clip.asset_id() {
-                *usage.entry(asset_id.clone()).or_default() += 1;
-            }
-        }
-    }
+    let usage = asset_usage(project);
     let subtree: Option<BTreeSet<MediaBinId>> = selected_bin.map(|bin| bin_subtree(project, bin));
     let mut rows: Vec<MediaRow> = Vec::new();
     let mut grouped: BTreeSet<AssetId> = BTreeSet::new();
@@ -383,20 +376,7 @@ fn build_media_rows(
             &usage,
         );
     }
-    let mut tops = Vec::with_capacity(rows.len());
-    let mut total = 0.0f32;
-    let mut before = Vec::new();
-    let mut count = 0;
-    for row in &rows {
-        before.push(count);
-        if view == ViewMode::Grid && matches!(row.kind, MediaRowKind::Assets) {
-            count += 1;
-        }
-        tops.push(total);
-        total += row.height_logical;
-    }
-    before.push(count);
-    tops.push(total);
+    let (before, tops) = media_row_layout(&rows, view);
     MediaRows {
         before,
         epoch: hash_epoch(identity, "", view, sort, reverse, selected_bin),
@@ -409,6 +389,36 @@ fn build_media_rows(
         tops,
         usage,
     }
+}
+
+fn asset_usage(project: &Project) -> BTreeMap<AssetId, u32> {
+    let mut usage: BTreeMap<AssetId, u32> = BTreeMap::new();
+    for track in &project.timeline.tracks {
+        for clip in &track.clips {
+            if let Some(asset_id) = clip.asset_id() {
+                *usage.entry(asset_id.clone()).or_default() += 1;
+            }
+        }
+    }
+    usage
+}
+
+fn media_row_layout(rows: &[MediaRow], view: ViewMode) -> (Vec<usize>, Vec<f32>) {
+    let mut tops = Vec::with_capacity(rows.len() + 1);
+    let mut total = 0.0f32;
+    let mut before = Vec::with_capacity(rows.len() + 1);
+    let mut count = 0;
+    for row in rows {
+        before.push(count);
+        if view == ViewMode::Grid && matches!(row.kind, MediaRowKind::Assets) {
+            count += 1;
+        }
+        tops.push(total);
+        total += row.height_logical;
+    }
+    before.push(count);
+    tops.push(total);
+    (before, tops)
 }
 
 fn bin_depth(project: &Project, bin_id: &MediaBinId) -> usize {

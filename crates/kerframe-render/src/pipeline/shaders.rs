@@ -222,6 +222,10 @@ mod tests {
             assert!(source.contains("@fragment"));
             assert!(source.contains("@vertex"));
         }
+    }
+
+    #[test]
+    fn output_shader_declares_entry_points_and_sdr_transfer() {
         assert!(OUTPUT_WGSL.contains("@compute"));
         assert!(OUTPUT_WGSL.contains("@workgroup_size(32, 4)"));
         assert!(OUTPUT_WGSL.contains("@workgroup_size(16, 4)"));
@@ -235,6 +239,17 @@ mod tests {
         // SDR output path must not use the BT.709 camera OETF.
         assert!(!OUTPUT_WGSL.contains("bt709_oetf"));
         assert!(OUTPUT_WGSL.contains("srgb_oetf_v3"));
+        assert!(OUTPUT_WGSL.contains("quantize_luma4"));
+        assert!(OUTPUT_WGSL.contains("quantize_chroma4"));
+        assert!(OUTPUT_WGSL.contains("pack4x8unorm"));
+        assert!(OUTPUT_WGSL.contains("round-half-up"));
+        assert!(OUTPUT_WGSL.contains("IGN_V_SHIFT"));
+        assert!(OUTPUT_WGSL.contains("exp2(log2("));
+        assert!(!OUTPUT_WGSL.contains("out_pairs"));
+    }
+
+    #[test]
+    fn output_shader_is_atomic_free_with_single_barrier() {
         // Common aligned path must be atomic-free, use a single workgroup barrier per entry
         // point and parameterized range constants (no hardcoded limited-range code steps).
         assert!(!OUTPUT_WGSL.contains("atomic<u32>"));
@@ -249,30 +264,14 @@ mod tests {
             .count();
         assert_eq!(barrier_calls, 1);
         assert_eq!(OUTPUT_WGSL.matches("compute_4x2(").count(), 4);
-        for surface_wgsl in [OUTPUT_SURFACE_NV12_WGSL, OUTPUT_SURFACE_P010_WGSL] {
-            assert!(surface_wgsl.contains("@workgroup_size(16, 4)"));
-            assert!(surface_wgsl.contains("smem_right_cb"));
-            assert_eq!(
-                surface_wgsl
-                    .lines()
-                    .filter(|line| !line.trim_start().starts_with("//"))
-                    .filter(|line| line.contains("workgroupBarrier()"))
-                    .count(),
-                1
-            );
-        }
         assert!(!OUTPUT_WGSL.contains("smem_pack_"));
         assert!(OUTPUT_WGSL.contains("smem_right_cb"));
         assert!(OUTPUT_WGSL.contains("smem_right_cr"));
         assert!(!OUTPUT_WGSL.contains("pack2x16float"));
-        assert!(OUTPUT_WGSL.contains("quantize_luma4"));
-        assert!(OUTPUT_WGSL.contains("quantize_chroma4"));
-        assert!(OUTPUT_WGSL.contains("pack4x8unorm"));
-        assert!(OUTPUT_WGSL.contains("round-half-up"));
-        assert!(OUTPUT_WGSL.contains("IGN_V_SHIFT"));
-        assert!(OUTPUT_WGSL.contains("exp2(log2("));
-        assert!(!OUTPUT_WGSL.contains("out_pairs"));
-        // Atomic fallback must share the same color/OETF/IGN math and compact params layout.
+    }
+
+    #[test]
+    fn output_atomic_shader_shares_color_math_and_params_layout() {
         assert!(OUTPUT_ATOMIC_WGSL.contains("fma("));
         assert!(OUTPUT_ATOMIC_WGSL.contains("exp2(log2("));
         assert!(OUTPUT_ATOMIC_WGSL.contains("IGN_V_SHIFT"));
@@ -291,11 +290,31 @@ mod tests {
         assert!(OUTPUT_ATOMIC_WGSL.contains("fn cs_yuv420p"));
         assert!(OUTPUT_ATOMIC_WGSL.contains("fn cs_yuv420p10"));
         assert!(OUTPUT_ATOMIC_WGSL.contains("array<atomic<u32>>"));
+    }
+
+    #[test]
+    fn surface_shaders_write_planar_storage_textures() {
+        for surface_wgsl in [OUTPUT_SURFACE_NV12_WGSL, OUTPUT_SURFACE_P010_WGSL] {
+            assert!(surface_wgsl.contains("@workgroup_size(16, 4)"));
+            assert!(surface_wgsl.contains("smem_right_cb"));
+            assert_eq!(
+                surface_wgsl
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .filter(|line| line.contains("workgroupBarrier()"))
+                    .count(),
+                1
+            );
+        }
         // Tier-1 surface shaders write directly to planar storage textures.
         assert!(OUTPUT_SURFACE_NV12_WGSL.contains("fn cs_nv12_storage"));
         assert!(OUTPUT_SURFACE_NV12_WGSL.contains("texture_storage_2d<r8unorm, write>"));
         assert!(OUTPUT_SURFACE_P010_WGSL.contains("fn cs_p010_storage"));
         assert!(OUTPUT_SURFACE_P010_WGSL.contains("texture_storage_2d<r16unorm, write>"));
+    }
+
+    #[test]
+    fn layer_shader_combines_overrides_and_w3c_multiply_backdrop() {
         // Layer shader combines specialization overrides with the W3C Multiply backdrop path.
         for token in [
             "override FAST_PATH",
@@ -321,6 +340,10 @@ mod tests {
         assert!(!LAYER_WGSL.contains("IS_PLACEHOLDER ||"));
         assert!(!LAYER_WGSL.contains("layer.row3.w > 0.5"));
         assert!(!LAYER_WGSL.contains("fwidth(phase)"));
+    }
+
+    #[test]
+    fn input_shaders_share_hlg_gain_and_rgba_drops_uniform() {
         // HLG OOTF is a scalar luminance gain, not per-channel pow(scene, 1.2).
         for source in [INPUT_YUV8_WGSL, INPUT_P010_WGSL, INPUT_P010_U32_WGSL] {
             assert!(source.contains("dot(scene, vec3<f32>(0.2627, 0.6780, 0.0593))"));

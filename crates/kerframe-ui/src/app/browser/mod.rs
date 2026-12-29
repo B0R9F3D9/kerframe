@@ -203,6 +203,19 @@ pub(super) struct SourcePlacement {
     pub timeline_start: TimeUs,
 }
 
+fn keeps_options_open(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Options
+            | Event::CardsReady
+            | Event::Info(..)
+            | Event::Listed(..)
+            | Event::Columns(..)
+            | Event::SortedStats(..)
+            | Event::MediaStats(..)
+    )
+}
+
 impl Browser {
     pub(super) fn reset_media_stats(&mut self) {
         self.media_stats.clear();
@@ -369,35 +382,11 @@ impl Browser {
 
     pub(super) fn handle_event(&mut self, event: Event) -> Result<Task<Message>, Event> {
         use Event::*;
-        if !matches!(
-            event,
-            Options
-                | CardsReady
-                | Info(..)
-                | Listed(..)
-                | Columns(..)
-                | SortedStats(..)
-                | MediaStats(..)
-        ) {
+        if !keeps_options_open(&event) {
             self.options = false;
         }
         match event {
-            Browse(path) => {
-                if self.dir != path && !self.dir.as_os_str().is_empty() {
-                    self.back.push(self.dir.clone());
-                    if self.back.len() > 64 {
-                        self.back.remove(0);
-                    }
-                    self.forward.clear();
-                }
-                if self.dir != path
-                    && let Some(cached) = self.take_cached(&path)
-                {
-                    self.apply_snapshot(path.clone(), cached, false);
-                    return Ok(self.load(path));
-                }
-                Ok(self.load(path))
-            }
+            Browse(path) => Ok(self.browse_to(path)),
             Invalidate(paths) => {
                 self.cards.invalidate_paths(&paths);
                 Ok(Task::none())
@@ -410,43 +399,8 @@ impl Browser {
                 }
             }
             Back(forward) => Ok(self.navigate_back(forward)),
-            Listed(n, r) => {
-                if n == self.listing {
-                    match r {
-                        Ok(files) => {
-                            let path = self.dir.clone();
-                            self.apply_snapshot(path, files, true);
-                            if matches!(self.sort, 1 | 3) && !self.stats_loaded {
-                                return Ok(self.sort_stats());
-                            }
-                        }
-                        Err(err) => self.error = Some(err),
-                    }
-                }
-                Ok(Task::none())
-            }
-            Select(path) => {
-                self.open = self.open.wrapping_add(1);
-                self.info = None;
-                self.selected = Some(path.clone());
-                if matches!(directory::category(&path), "Video" | "Audio" | "Images") {
-                    let file = path.clone();
-                    return Ok(Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                kerframe_media::probe_summary_by_path(&file)
-                                    .ok()
-                                    .map(|p| p.metadata)
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                        },
-                        move |info| Message::Browser(Info(path, Box::new(info))),
-                    ));
-                }
-                Ok(Task::none())
-            }
+            Listed(n, r) => Ok(self.handle_listed(n, r)),
+            Select(path) => Ok(self.handle_select(path)),
             Info(path, info) => {
                 if self.selected.as_ref() == Some(&path) {
                     self.info = *info;
@@ -479,23 +433,8 @@ impl Browser {
                 }
                 Ok(Task::none())
             }
-            MediaView(view) => {
-                self.media_view = view;
-                if view == ViewMode::Table && self.media_sort == 1 {
-                    Err(MediaView(view))
-                } else {
-                    Ok(Task::none())
-                }
-            }
-            MediaSort(i) => {
-                self.media_reverse = self.media_sort == i && !self.media_reverse;
-                self.media_sort = i;
-                if i == 1 {
-                    Err(MediaSort(i))
-                } else {
-                    Ok(Task::none())
-                }
-            }
+            MediaView(view) => self.handle_media_view(view),
+            MediaSort(i) => self.handle_media_sort(i),
             MediaStats(generation, stats) => {
                 if generation == self.media_stats_generation {
                     self.media_stats = stats;
@@ -503,15 +442,7 @@ impl Browser {
                 }
                 Ok(Task::none())
             }
-            Sort(i) => {
-                self.reverse = self.sort == i && !self.reverse;
-                self.sort = i;
-                if matches!(i, 1 | 3) && !self.stats_loaded {
-                    return Ok(self.sort_stats());
-                }
-                self.filter_entries();
-                Ok(Task::none())
-            }
+            Sort(i) => Ok(self.handle_sort(i)),
             SortedStats(n, files) => {
                 if n == self.listing && files.dir == self.dir {
                     self.dir_snapshot = files;
@@ -545,6 +476,91 @@ impl Browser {
             }
             other => Err(other),
         }
+    }
+
+    fn browse_to(&mut self, path: PathBuf) -> Task<Message> {
+        if self.dir != path && !self.dir.as_os_str().is_empty() {
+            self.back.push(self.dir.clone());
+            if self.back.len() > 64 {
+                self.back.remove(0);
+            }
+            self.forward.clear();
+        }
+        if self.dir != path
+            && let Some(cached) = self.take_cached(&path)
+        {
+            self.apply_snapshot(path.clone(), cached, false);
+            return self.load(path);
+        }
+        self.load(path)
+    }
+
+    fn handle_listed(&mut self, n: u64, r: Result<Arc<DirSnapshot>, String>) -> Task<Message> {
+        if n == self.listing {
+            match r {
+                Ok(files) => {
+                    let path = self.dir.clone();
+                    self.apply_snapshot(path, files, true);
+                    if matches!(self.sort, 1 | 3) && !self.stats_loaded {
+                        return self.sort_stats();
+                    }
+                }
+                Err(err) => self.error = Some(err),
+            }
+        }
+        Task::none()
+    }
+
+    fn handle_select(&mut self, path: PathBuf) -> Task<Message> {
+        self.open = self.open.wrapping_add(1);
+        self.info = None;
+        self.selected = Some(path.clone());
+        if !matches!(directory::category(&path), "Video" | "Audio" | "Images") {
+            return Task::none();
+        }
+        let file = path.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    kerframe_media::probe_summary_by_path(&file)
+                        .ok()
+                        .map(|p| p.metadata)
+                })
+                .await
+                .ok()
+                .flatten()
+            },
+            move |info| Message::Browser(Event::Info(path, Box::new(info))),
+        )
+    }
+
+    fn handle_media_view(&mut self, view: ViewMode) -> Result<Task<Message>, Event> {
+        self.media_view = view;
+        if view == ViewMode::Table && self.media_sort == 1 {
+            Err(Event::MediaView(view))
+        } else {
+            Ok(Task::none())
+        }
+    }
+
+    fn handle_media_sort(&mut self, index: usize) -> Result<Task<Message>, Event> {
+        self.media_reverse = self.media_sort == index && !self.media_reverse;
+        self.media_sort = index;
+        if index == 1 {
+            Err(Event::MediaSort(index))
+        } else {
+            Ok(Task::none())
+        }
+    }
+
+    fn handle_sort(&mut self, index: usize) -> Task<Message> {
+        self.reverse = self.sort == index && !self.reverse;
+        self.sort = index;
+        if matches!(index, 1 | 3) && !self.stats_loaded {
+            return self.sort_stats();
+        }
+        self.filter_entries();
+        Task::none()
     }
 
     fn navigate_back(&mut self, forward: bool) -> Task<Message> {

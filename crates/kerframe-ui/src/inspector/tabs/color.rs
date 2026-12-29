@@ -3,7 +3,7 @@
 use super::super::InspectorHost;
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Fill};
-use kerframe_core::{AssetId, EffectKind, EffectParam, PropertyChange};
+use kerframe_core::{AssetId, ClipId, EffectId, EffectKind, EffectParam, Project, PropertyChange};
 
 use super::super::model::InspectorField;
 use crate::app::Message;
@@ -52,7 +52,51 @@ pub(crate) fn inspector_color_tab<'a>(host: &'a impl InspectorHost) -> Element<'
         .width(Fill)
         .into();
     };
-    let header = row![
+    let header = color_grade_header(host, &clip_id, &effect_id, enabled, s);
+    let scalar = |label: &'a str, param: EffectParam, step: f32| {
+        scrub_row(
+            host,
+            label,
+            InspectorField::EffectParam {
+                clip_id: clip_id.clone(),
+                effect_id: effect_id.clone(),
+                param,
+            },
+            step,
+        )
+    };
+    let lift_rows = color_channel_rows(host, &clip_id, &effect_id, "Lift", EffectParam::Lift);
+    let gamma_rows = color_channel_rows(host, &clip_id, &effect_id, "Gamma", EffectParam::Gamma);
+    let gain_rows = color_channel_rows(host, &clip_id, &effect_id, "Gain", EffectParam::Gain);
+    let lut_row = color_lut_row(host, project, &clip_id, &effect_id, lut_id.as_ref(), s);
+    let mut tab = column![header].spacing(6. * s).width(Fill);
+    tab = tab.push(section(
+        host,
+        "color.light",
+        "Light & Color",
+        vec![
+            scalar("Exposure", EffectParam::Exposure, 0.02),
+            scalar("Contrast", EffectParam::Contrast, 0.02),
+            scalar("Saturation", EffectParam::Saturation, 0.02),
+            scalar("Temperature", EffectParam::Temperature, 0.01),
+            scalar("Tint", EffectParam::Tint, 0.01),
+        ],
+    ));
+    tab = tab.push(section(host, "color.lift", "Lift", lift_rows));
+    tab = tab.push(section(host, "color.gamma", "Gamma", gamma_rows));
+    tab = tab.push(section(host, "color.gain", "Gain", gain_rows));
+    tab = tab.push(section(host, "color.lut", "3D LUT", vec![lut_row]));
+    tab.into()
+}
+
+fn color_grade_header<'a>(
+    host: &'a impl InspectorHost,
+    clip_id: &ClipId,
+    effect_id: &EffectId,
+    enabled: bool,
+    s: f32,
+) -> Element<'a, Message> {
+    row![
         iced::widget::container(
             text(clip_id.to_string())
                 .size(style::FONT_CONTROL * s)
@@ -85,150 +129,72 @@ pub(crate) fn inspector_color_tab<'a>(host: &'a impl InspectorHost) -> Element<'
         .style(move |_| style::tooltip_box(host.insp_tokens())),
     ]
     .spacing(4. * s)
-    .align_y(Alignment::Center);
-    let scalar = |label: &'a str, param: EffectParam, step: f32| {
-        scrub_row(
-            host,
-            label,
-            InspectorField::EffectParam {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param,
-            },
-            step,
-        )
-    };
-    let lift_rows = vec![
-        scrub_row(
-            host,
-            "Lift R",
-            InspectorField::EffectColor {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param: EffectParam::Lift,
-                channel: 0,
-            },
-            0.02,
-        ),
-        scrub_row(
-            host,
-            "Lift G",
-            InspectorField::EffectColor {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param: EffectParam::Lift,
-                channel: 1,
-            },
-            0.02,
-        ),
-        scrub_row(
-            host,
-            "Lift B",
-            InspectorField::EffectColor {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param: EffectParam::Lift,
-                channel: 2,
-            },
-            0.02,
-        ),
-    ];
-    let gamma_rows = vec![
-        scrub_row(
-            host,
-            "Gamma R",
-            InspectorField::EffectColor {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param: EffectParam::Gamma,
-                channel: 0,
-            },
-            0.02,
-        ),
-        scrub_row(
-            host,
-            "Gamma G",
-            InspectorField::EffectColor {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param: EffectParam::Gamma,
-                channel: 1,
-            },
-            0.02,
-        ),
-        scrub_row(
-            host,
-            "Gamma B",
-            InspectorField::EffectColor {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param: EffectParam::Gamma,
-                channel: 2,
-            },
-            0.02,
-        ),
-    ];
-    let gain_rows = vec![
-        scrub_row(
-            host,
-            "Gain R",
-            InspectorField::EffectColor {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param: EffectParam::Gain,
-                channel: 0,
-            },
-            0.02,
-        ),
-        scrub_row(
-            host,
-            "Gain G",
-            InspectorField::EffectColor {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param: EffectParam::Gain,
-                channel: 1,
-            },
-            0.02,
-        ),
-        scrub_row(
-            host,
-            "Gain B",
-            InspectorField::EffectColor {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
-                param: EffectParam::Gain,
-                channel: 2,
-            },
-            0.02,
-        ),
-    ];
-    let lut_assets: Vec<(String, Option<AssetId>)> =
-        std::iter::once(("LUT: None".to_owned(), None::<AssetId>))
-            .chain(
-                project
-                    .assets
-                    .values()
-                    .filter(|asset| asset.kind == kerframe_core::AssetKind::Lut)
-                    .map(|asset| {
-                        let name = std::path::Path::new(&asset.relative_path)
-                            .file_name()
-                            .map_or_else(
-                                || asset.id.to_string(),
-                                |name| name.to_string_lossy().into_owned(),
-                            );
-                        let missing = if asset.status == kerframe_core::AssetStatus::MissingMedia {
-                            " · Missing"
-                        } else {
-                            ""
-                        };
-                        (format!("LUT: {name}{missing}"), Some(asset.id.clone()))
-                    }),
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn color_channel_rows<'a>(
+    host: &'a impl InspectorHost,
+    clip_id: &ClipId,
+    effect_id: &EffectId,
+    prefix: &str,
+    param: EffectParam,
+) -> Vec<Element<'a, Message>> {
+    ["R", "G", "B"]
+        .into_iter()
+        .enumerate()
+        .map(|(channel, channel_name)| {
+            scrub_row(
+                host,
+                format!("{prefix} {channel_name}"),
+                InspectorField::EffectColor {
+                    clip_id: clip_id.clone(),
+                    effect_id: effect_id.clone(),
+                    param,
+                    channel,
+                },
+                0.02,
             )
-            .collect();
+        })
+        .collect()
+}
+
+fn color_lut_assets(project: &Project) -> Vec<(String, Option<AssetId>)> {
+    std::iter::once(("LUT: None".to_owned(), None::<AssetId>))
+        .chain(
+            project
+                .assets
+                .values()
+                .filter(|asset| asset.kind == kerframe_core::AssetKind::Lut)
+                .map(|asset| {
+                    let name = std::path::Path::new(&asset.relative_path)
+                        .file_name()
+                        .map_or_else(
+                            || asset.id.to_string(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                    let missing = if asset.status == kerframe_core::AssetStatus::MissingMedia {
+                        " · Missing"
+                    } else {
+                        ""
+                    };
+                    (format!("LUT: {name}{missing}"), Some(asset.id.clone()))
+                }),
+        )
+        .collect()
+}
+
+fn color_lut_row<'a>(
+    host: &'a impl InspectorHost,
+    project: &Project,
+    clip_id: &ClipId,
+    effect_id: &EffectId,
+    lut_id: Option<&AssetId>,
+    s: f32,
+) -> Element<'a, Message> {
+    let lut_assets = color_lut_assets(project);
     let options: Vec<String> = lut_assets.iter().map(|(label, _)| label.clone()).collect();
     let current_index = lut_id
-        .as_ref()
         .and_then(|id| {
             lut_assets
                 .iter()
@@ -276,12 +242,11 @@ pub(crate) fn inspector_color_tab<'a>(host: &'a impl InspectorHost) -> Element<'
             )))
         }),
     );
-    let lut_row = if lut_id
-        .as_ref()
+    let missing = lut_id
         .and_then(|id| project.assets.get(id))
-        .is_some_and(|asset| asset.status == kerframe_core::AssetStatus::MissingMedia)
-    {
-        let missing = row![
+        .is_some_and(|asset| asset.status == kerframe_core::AssetStatus::MissingMedia);
+    if missing {
+        row![
             selector_row(host, "3D LUT", lut_wheel),
             text("LUT source is missing")
                 .size(style::FONT_HUD * s)
@@ -289,27 +254,9 @@ pub(crate) fn inspector_color_tab<'a>(host: &'a impl InspectorHost) -> Element<'
                 .color(host.insp_tokens().ui.danger.to_iced()),
         ]
         .spacing(4. * s)
-        .align_y(Alignment::Center);
-        missing.into()
+        .align_y(Alignment::Center)
+        .into()
     } else {
         selector_row(host, "3D LUT", lut_wheel)
-    };
-    let mut tab = column![header].spacing(6. * s).width(Fill);
-    tab = tab.push(section(
-        host,
-        "color.light",
-        "Light & Color",
-        vec![
-            scalar("Exposure", EffectParam::Exposure, 0.02),
-            scalar("Contrast", EffectParam::Contrast, 0.02),
-            scalar("Saturation", EffectParam::Saturation, 0.02),
-            scalar("Temperature", EffectParam::Temperature, 0.01),
-            scalar("Tint", EffectParam::Tint, 0.01),
-        ],
-    ));
-    tab = tab.push(section(host, "color.lift", "Lift", lift_rows));
-    tab = tab.push(section(host, "color.gamma", "Gamma", gamma_rows));
-    tab = tab.push(section(host, "color.gain", "Gain", gain_rows));
-    tab = tab.push(section(host, "color.lut", "3D LUT", vec![lut_row]));
-    tab.into()
+    }
 }

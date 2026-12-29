@@ -330,6 +330,51 @@ impl Primitive for PeaksPrimitive {
     }
 }
 
+struct WaveformGeometry {
+    y_origin: f64,
+    height: f64,
+    center_y: f64,
+    half_height: f64,
+    min_height: f64,
+}
+
+impl WaveformGeometry {
+    fn new(y_origin: f64, height: f64) -> Self {
+        Self {
+            y_origin,
+            height,
+            center_y: y_origin + height * 0.5,
+            half_height: height * 0.46,
+            min_height: 1.0_f64.min(height),
+        }
+    }
+
+    fn y_range(&self, style: WaveformStyle, min: f64, max: f64) -> (f64, f64) {
+        let min = min.clamp(-1.0, 1.0);
+        let max = max.clamp(-1.0, 1.0);
+        let (mut y_top, mut y_bottom) = match style {
+            WaveformStyle::Bipolar => (
+                self.center_y - max * self.half_height,
+                self.center_y - min * self.half_height,
+            ),
+            WaveformStyle::Rectified => {
+                let amplitude = max.abs().max(min.abs());
+                let bottom = self.y_origin + self.height;
+                (bottom - amplitude * self.height, bottom)
+            }
+        };
+        if y_bottom - y_top < self.min_height {
+            let middle = (y_top + y_bottom) * 0.5;
+            y_top = middle - self.min_height * 0.5;
+            y_bottom = middle + self.min_height * 0.5;
+        }
+        (
+            y_top.clamp(self.y_origin, self.y_origin + self.height),
+            y_bottom.clamp(self.y_origin, self.y_origin + self.height),
+        )
+    }
+}
+
 /// Encodes visible audio peaks into clip-space GPU bars, mapping source peaks through
 /// `clip.source_in` and clipping bars to the viewport/clip rectangle.
 #[must_use]
@@ -421,8 +466,7 @@ pub fn encode_peak_bars_with_style(
     let viewport_y0 = f64::from(viewport_x.y);
     let width = f64::from(viewport_x.width);
     let height = f64::from(viewport_x.height);
-    let center_y = viewport_y0 + height * 0.5;
-    let half_height = height * 0.46;
+    let geometry = WaveformGeometry::new(viewport_y0, height);
     let mut bars = Vec::with_capacity(end - start);
     for (peak_index, peak) in peaks[start..end].iter().enumerate() {
         let peak_index = start + peak_index;
@@ -442,30 +486,7 @@ pub fn encode_peak_bars_with_style(
         }
         let x0 = viewport_x0 + width * (bar_start - viewport_start_us) as f64 / span_us as f64;
         let x1 = viewport_x0 + width * (bar_end - viewport_start_us) as f64 / span_us as f64;
-        let min_height = 1.0_f64.min(height);
-        let (mut y_top, mut y_bottom) = match style {
-            WaveformStyle::Bipolar => (
-                center_y - f64::from(peak.max.clamp(-1.0, 1.0)) * half_height,
-                center_y - f64::from(peak.min.clamp(-1.0, 1.0)) * half_height,
-            ),
-            WaveformStyle::Rectified => {
-                let amplitude = f64::from(
-                    peak.max
-                        .clamp(-1.0, 1.0)
-                        .abs()
-                        .max(peak.min.clamp(-1.0, 1.0).abs()),
-                );
-                let bottom = viewport_y0 + height;
-                (bottom - amplitude * height, bottom)
-            }
-        };
-        if y_bottom - y_top < min_height {
-            let middle = (y_top + y_bottom) * 0.5;
-            y_top = middle - min_height * 0.5;
-            y_bottom = middle + min_height * 0.5;
-        }
-        y_top = y_top.clamp(viewport_y0, viewport_y0 + height);
-        y_bottom = y_bottom.clamp(viewport_y0, viewport_y0 + height);
+        let (y_top, y_bottom) = geometry.y_range(style, f64::from(peak.min), f64::from(peak.max));
         let (clip_x0, clip_x1) = (
             ((x0 - viewport_x0) / width * 2.0 - 1.0) as f32,
             ((x1 - viewport_x0) / width * 2.0 - 1.0) as f32,
@@ -595,9 +616,7 @@ pub fn encode_peak_bars_i16_with_style(
     let x_origin = f64::from(content_rect.x);
     let y_origin = f64::from(content_rect.y);
     let height = f64::from(content_rect.height);
-    let center_y = y_origin + height * 0.5;
-    let half_height = height * 0.46;
-    let min_height = 1.0_f64.min(height);
+    let geometry = WaveformGeometry::new(y_origin, height);
     let canvas_w = f64::from(canvas_width);
     let canvas_h = f64::from(canvas_height);
     let mut bars = Vec::with_capacity(end - start);
@@ -620,31 +639,9 @@ pub fn encode_peak_bars_i16_with_style(
         }
         let x0 = x_origin + width * (bar_start - visible_start) as f64 / clip_visible_span;
         let x1 = x_origin + width * (bar_end - visible_start) as f64 / clip_visible_span;
-        let min_value = f32::from(block.min) / 32767.0;
-        let max_value = f32::from(block.max) / 32767.0;
-        let (mut y_top, mut y_bottom) = match style {
-            WaveformStyle::Bipolar => (
-                center_y - f64::from(max_value.clamp(-1.0, 1.0)) * half_height,
-                center_y - f64::from(min_value.clamp(-1.0, 1.0)) * half_height,
-            ),
-            WaveformStyle::Rectified => {
-                let amplitude = f64::from(
-                    max_value
-                        .clamp(-1.0, 1.0)
-                        .abs()
-                        .max(min_value.clamp(-1.0, 1.0).abs()),
-                );
-                let bottom = y_origin + height;
-                (bottom - amplitude * height, bottom)
-            }
-        };
-        if y_bottom - y_top < min_height {
-            let middle = (y_top + y_bottom) * 0.5;
-            y_top = middle - min_height * 0.5;
-            y_bottom = middle + min_height * 0.5;
-        }
-        y_top = y_top.clamp(y_origin, y_origin + height);
-        y_bottom = y_bottom.clamp(y_origin, y_origin + height);
+        let min_value = f64::from(block.min) / 32767.0;
+        let max_value = f64::from(block.max) / 32767.0;
+        let (y_top, y_bottom) = geometry.y_range(style, min_value, max_value);
         let clip_x0 = (x0 / canvas_w * 2.0 - 1.0) as f32;
         let clip_x1 = (x1 / canvas_w * 2.0 - 1.0) as f32;
         let clip_y_top = (1.0 - y_top / canvas_h * 2.0) as f32;
@@ -950,121 +947,10 @@ impl<const ATLAS: u8> std::fmt::Debug for FilmstripPipeline<ATLAS> {
 
 impl<const ATLAS: u8> Pipeline for FilmstripPipeline<ATLAS> {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("kerframe-filmstrip-shader"),
-            source: wgpu::ShaderSource::Wgsl(FILMSTRIP_WGSL.into()),
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kerframe-filmstrip-layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("kerframe-filmstrip-pipeline-layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kerframe-filmstrip-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: size_of::<FilmstripInstance>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 16,
-                            shader_location: 1,
-                        },
-                    ],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(if format.is_srgb() {
-                    "fs_main"
-                } else {
-                    "fs_main_encode"
-                }),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("kerframe-filmstrip-atlas"),
-            size: wgpu::Extent3d {
-                width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("kerframe-filmstrip-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..wgpu::SamplerDescriptor::default()
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kerframe-filmstrip-bind-group"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        let shader = filmstrip_shader(device);
+        let layout = filmstrip_layout(device);
+        let pipeline = filmstrip_render_pipeline(device, format, &shader, &layout);
+        let (atlas_texture, bind_group) = filmstrip_atlas_resources(device, &layout);
         Self {
             pipeline,
             slots: SlotBuffers::new(),
@@ -1077,6 +963,142 @@ impl<const ATLAS: u8> Pipeline for FilmstripPipeline<ATLAS> {
     fn trim(&mut self) {
         self.slots.trim();
     }
+}
+
+fn filmstrip_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("kerframe-filmstrip-shader"),
+        source: wgpu::ShaderSource::Wgsl(FILMSTRIP_WGSL.into()),
+    })
+}
+
+fn filmstrip_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("kerframe-filmstrip-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+fn filmstrip_render_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("kerframe-filmstrip-pipeline-layout"),
+        bind_group_layouts: &[layout],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("kerframe-filmstrip-pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: size_of::<FilmstripInstance>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 16,
+                        shader_location: 1,
+                    },
+                ],
+            }],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(if format.is_srgb() {
+                "fs_main"
+            } else {
+                "fs_main_encode"
+            }),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..wgpu::PrimitiveState::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn filmstrip_atlas_resources(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("kerframe-filmstrip-atlas"),
+        size: wgpu::Extent3d {
+            width: ATLAS_SIZE,
+            height: ATLAS_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("kerframe-filmstrip-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..wgpu::SamplerDescriptor::default()
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("kerframe-filmstrip-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    });
+    (atlas_texture, bind_group)
 }
 
 /// Instanced filmstrip primitive sampling tiles from the UI-device `ThumbnailAtlas`.

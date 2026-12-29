@@ -209,12 +209,82 @@ fn rgba_channel_orders_and_straight_alpha_match() {
     }
 }
 
-#[test]
-fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
-    let (gpu, compositor) = setup();
-    let canvas_size = 160_u32;
+struct FrameRenderer<'a> {
+    gpu: &'a RenderDevice,
+    compositor: &'a Compositor,
+    width: u32,
+    height: u32,
+}
 
-    // --- Part A: rounded corners + border over an opaque background ---
+impl<'a> FrameRenderer<'a> {
+    fn new(gpu: &'a RenderDevice, compositor: &'a Compositor, width: u32, height: u32) -> Self {
+        Self {
+            gpu,
+            compositor,
+            width,
+            height,
+        }
+    }
+
+    fn rgba(
+        &self,
+        project: &Project,
+        time_us: i64,
+        provider: &mut MockProvider,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.compositor.render_rgba8(
+            &self.gpu.device,
+            &self.gpu.queue,
+            project,
+            time_us,
+            provider,
+            self.width,
+            self.height,
+        )
+    }
+
+    fn rgba_frame(
+        &self,
+        project: &Project,
+        time_us: i64,
+        provider: &mut MockProvider,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.compositor
+            .render_rgba8_frame(
+                &self.gpu.device,
+                &self.gpu.queue,
+                project,
+                time_us,
+                provider,
+                self.width,
+                self.height,
+            )
+            .map(|frame| frame.data)
+    }
+
+    fn rgba_frame_with_override(
+        &self,
+        project: &Project,
+        time_us: i64,
+        provider: &mut MockProvider,
+        preview: &PreviewOverride,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.compositor
+            .render_rgba8_frame_with_override(
+                &self.gpu.device,
+                &self.gpu.queue,
+                project,
+                time_us,
+                provider,
+                self.width,
+                self.height,
+                Some(preview),
+            )
+            .map(|frame| frame.data)
+    }
+}
+
+fn two_layer_size_project(canvas_size: u32) -> Project {
     let mut project = project_with_tracks(
         canvas_size,
         canvas_size,
@@ -239,6 +309,23 @@ fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
         AssetId::from("fg"),
         media_asset("fg", AssetKind::Image, canvas_size, canvas_size, 0),
     );
+
+    project
+}
+
+fn two_layer_size_provider(canvas_size: u32, bg: [u8; 4], fg: [u8; 4]) -> MockProvider {
+    MockProvider::new()
+        .with("bg", solid_rgba(canvas_size, canvas_size, bg))
+        .with("fg", solid_rgba(canvas_size, canvas_size, fg))
+}
+
+#[test]
+fn rounded_corners_and_border_match_analytic_layer_params() {
+    let (gpu, compositor) = setup();
+    let canvas_size = 160_u32;
+    let renderer = FrameRenderer::new(&gpu, &compositor, canvas_size, canvas_size);
+
+    let mut project = two_layer_size_project(canvas_size);
     let border_srgb = [230_u8, 30, 40];
     clip_mut(&mut project, 1, 0).layer_params = LayerParams {
         corner_radius: Animated::Static(0.25),
@@ -250,27 +337,12 @@ fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
             1.0,
         ),
     };
-    let mut provider = MockProvider::new()
-        .with(
-            "bg",
-            solid_rgba(canvas_size, canvas_size, [64, 128, 192, 255]),
-        )
-        .with(
-            "fg",
-            solid_rgba(canvas_size, canvas_size, [255, 255, 255, 255]),
-        );
-    let rendered = match compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &project,
-        0,
-        &mut provider,
-        canvas_size,
-        canvas_size,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => panic!("render failed: {error}"),
-    };
+    let mut provider =
+        two_layer_size_provider(canvas_size, [64, 128, 192, 255], [255, 255, 255, 255]);
+    let rendered = renderer
+        .rgba(&project, 0, &mut provider)
+        .expect("render border params");
+
     assert_pixel_close(
         &rendered,
         canvas_size,
@@ -325,8 +397,13 @@ fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
         2,
         "rounded corner BR",
     );
+}
 
-    // --- Part B: blend modes with opaque background and opaque foreground ---
+#[test]
+fn blend_modes_match_analytic_formulas() {
+    let (gpu, compositor) = setup();
+    let canvas_size = 160_u32;
+    let renderer = FrameRenderer::new(&gpu, &compositor, canvas_size, canvas_size);
     let bg_srgb = [64_u8, 128, 192];
     let fg_srgb = [200_u8, 100, 50];
     let bg_lin = [
@@ -355,58 +432,20 @@ fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
         out[3] = 255;
         out
     };
+
     for blend in [
         BlendMode::Normal,
         BlendMode::Add,
         BlendMode::Screen,
         BlendMode::Multiply,
     ] {
-        let mut project = project_with_tracks(
-            canvas_size,
-            canvas_size,
-            vec![
-                track(
-                    "bg",
-                    TrackKind::Video,
-                    vec![media_clip("bg-clip", "bg", 0, 1_000_000)],
-                ),
-                track(
-                    "fg",
-                    TrackKind::Video,
-                    vec![media_clip("fg-clip", "fg", 0, 1_000_000)],
-                ),
-            ],
-        );
-        project.assets.insert(
-            AssetId::from("bg"),
-            media_asset("bg", AssetKind::Image, canvas_size, canvas_size, 0),
-        );
-        project.assets.insert(
-            AssetId::from("fg"),
-            media_asset("fg", AssetKind::Image, canvas_size, canvas_size, 0),
-        );
+        let mut project = two_layer_size_project(canvas_size);
         clip_mut(&mut project, 1, 0).transform.blend_mode = blend;
-        let mut provider = MockProvider::new()
-            .with(
-                "bg",
-                solid_rgba(canvas_size, canvas_size, [64, 128, 192, 255]),
-            )
-            .with(
-                "fg",
-                solid_rgba(canvas_size, canvas_size, [200, 100, 50, 255]),
-            );
-        let frame = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            0,
-            &mut provider,
-            canvas_size,
-            canvas_size,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("render failed for {blend:?}: {error}"),
-        };
+        let mut provider =
+            two_layer_size_provider(canvas_size, [64, 128, 192, 255], [200, 100, 50, 255]);
+        let frame = renderer
+            .rgba(&project, 0, &mut provider)
+            .expect("render blend mode");
         assert_pixel_close(
             &frame,
             canvas_size,
@@ -417,52 +456,27 @@ fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
             &format!("blend {blend:?}"),
         );
     }
+}
 
-    // --- Part C: straight alpha + layer opacity composite in linear light ---
-    let mut project = project_with_tracks(
-        canvas_size,
-        canvas_size,
-        vec![
-            track(
-                "bg",
-                TrackKind::Video,
-                vec![media_clip("bg-clip", "bg", 0, 1_000_000)],
-            ),
-            track(
-                "fg",
-                TrackKind::Video,
-                vec![media_clip("fg-clip", "fg", 0, 1_000_000)],
-            ),
-        ],
-    );
-    project.assets.insert(
-        AssetId::from("bg"),
-        media_asset("bg", AssetKind::Image, canvas_size, canvas_size, 0),
-    );
-    project.assets.insert(
-        AssetId::from("fg"),
-        media_asset("fg", AssetKind::Image, canvas_size, canvas_size, 0),
-    );
+#[test]
+fn straight_alpha_and_layer_opacity_composite_in_linear_light() {
+    let (gpu, compositor) = setup();
+    let canvas_size = 160_u32;
+    let renderer = FrameRenderer::new(&gpu, &compositor, canvas_size, canvas_size);
+    let bg_srgb = [64_u8, 128, 192];
+    let bg_lin = [
+        srgb8_to_linear(bg_srgb[0]),
+        srgb8_to_linear(bg_srgb[1]),
+        srgb8_to_linear(bg_srgb[2]),
+    ];
+
+    let mut project = two_layer_size_project(canvas_size);
     clip_mut(&mut project, 1, 0).transform.opacity = Animated::Static(0.5);
     let fg_half = [200_u8, 100, 50, 128];
-    let mut provider = MockProvider::new()
-        .with(
-            "bg",
-            solid_rgba(canvas_size, canvas_size, [64, 128, 192, 255]),
-        )
-        .with("fg", solid_rgba(canvas_size, canvas_size, fg_half));
-    let frame = match compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &project,
-        0,
-        &mut provider,
-        canvas_size,
-        canvas_size,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => panic!("render failed: {error}"),
-    };
+    let mut provider = two_layer_size_provider(canvas_size, [64, 128, 192, 255], fg_half);
+    let frame = renderer
+        .rgba(&project, 0, &mut provider)
+        .expect("render opacity blend");
     let fg_premul = linear_premul(fg_half);
     let alpha_eff = fg_premul[3] * 0.5;
     let mut expected_alpha = [0_u8; 4];
@@ -471,6 +485,7 @@ fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
         expected_alpha[channel] = linear_to_srgb8(linear);
     }
     expected_alpha[3] = 255;
+
     assert_pixel_close(
         &frame,
         canvas_size,
@@ -482,19 +497,18 @@ fn layer_params_sdf_border_and_blend_modes_match_analytic_formulas() {
     );
 }
 
-#[test]
-fn missing_media_placeholder_is_deterministic_and_shared_by_all_fallbacks() {
-    let (gpu, compositor) = setup();
-    let width = 160_u32;
-    let height = 90_u32;
+const PLACEHOLDER_WIDTH: u32 = 160;
+const PLACEHOLDER_HEIGHT: u32 = 90;
+
+fn missing_media_project() -> Project {
     let missing_asset = Asset::new(
         AssetId::from("src"),
         AssetKind::Image,
         "missing.png",
         "",
         AssetMetadata {
-            width,
-            height,
+            width: PLACEHOLDER_WIDTH,
+            height: PLACEHOLDER_HEIGHT,
             ..AssetMetadata::default()
         },
     );
@@ -502,49 +516,89 @@ fn missing_media_placeholder_is_deterministic_and_shared_by_all_fallbacks() {
         missing_asset.status,
         kerframe_core::AssetStatus::MissingMedia
     );
-    let mut missing_project = project_with_tracks(
-        width,
-        height,
+    let mut project = project_with_tracks(
+        PLACEHOLDER_WIDTH,
+        PLACEHOLDER_HEIGHT,
         vec![track(
             "v",
             TrackKind::Video,
             vec![media_clip("c", "src", 0, 1_000_000)],
         )],
     );
-    missing_project
+    project
         .assets
         .insert(AssetId::from("src"), Arc::new(missing_asset));
 
-    let mut failing = MockProvider::failing();
-    let first = match compositor.render_rgba8(
+    project
+}
+
+fn online_source_project() -> Project {
+    let mut project = project_with_tracks(
+        PLACEHOLDER_WIDTH,
+        PLACEHOLDER_HEIGHT,
+        vec![track(
+            "v",
+            TrackKind::Video,
+            vec![media_clip("c", "src", 0, 1_000_000)],
+        )],
+    );
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset(
+            "src",
+            AssetKind::Image,
+            PLACEHOLDER_WIDTH,
+            PLACEHOLDER_HEIGHT,
+            0,
+        ),
+    );
+
+    project
+}
+
+fn render_placeholder_with(
+    gpu: &RenderDevice,
+    compositor: &Compositor,
+    project: &Project,
+    provider: &mut MockProvider,
+) -> Result<Vec<u8>, RenderError> {
+    compositor.render_rgba8(
         &gpu.device,
         &gpu.queue,
-        &missing_project,
+        project,
         0,
-        &mut failing,
-        width,
-        height,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => panic!("render failed: {error}"),
-    };
+        provider,
+        PLACEHOLDER_WIDTH,
+        PLACEHOLDER_HEIGHT,
+    )
+}
+
+fn missing_media_placeholder(
+    gpu: &RenderDevice,
+    compositor: &Compositor,
+) -> Result<Vec<u8>, RenderError> {
+    let project = missing_media_project();
+    let mut failing = MockProvider::failing();
+
+    render_placeholder_with(gpu, compositor, &project, &mut failing)
+}
+
+#[test]
+fn missing_media_placeholder_is_deterministic_and_opaque_stripes() {
+    let (gpu, compositor) = setup();
+    let missing_project = missing_media_project();
+    let mut failing = MockProvider::failing();
+    let first = render_placeholder_with(&gpu, &compositor, &missing_project, &mut failing)
+        .expect("render placeholder");
     assert!(
         failing.calls.is_empty(),
         "offline assets must not call the provider"
     );
-    let second = match compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &missing_project,
-        0,
-        &mut failing,
-        width,
-        height,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => panic!("render failed: {error}"),
-    };
+
+    let second = render_placeholder_with(&gpu, &compositor, &missing_project, &mut failing)
+        .expect("render placeholder repeat");
     assert_eq!(first, second, "placeholder must be deterministic");
+
     // Opaque diagonal stripes: all pixels opaque, at least two distinct gray levels.
     let (pixels, _remainder) = first.as_chunks::<4>();
     assert!(
@@ -556,42 +610,29 @@ fn missing_media_placeholder_is_deterministic_and_shared_by_all_fallbacks() {
         unique.len() >= 2,
         "placeholder must contain deterministic stripes"
     );
+}
 
-    // Online asset whose provider fails with a decode error draws the same placeholder.
-    let online_project = project_with_tracks(
-        width,
-        height,
-        vec![track(
-            "v",
-            TrackKind::Video,
-            vec![media_clip("c", "src", 0, 1_000_000)],
-        )],
-    );
-    let mut online_project = online_project;
-    online_project.assets.insert(
-        AssetId::from("src"),
-        media_asset("src", AssetKind::Image, width, height, 0),
-    );
+#[test]
+fn provider_decode_error_matches_missing_media_placeholder() {
+    let (gpu, compositor) = setup();
+    let first = missing_media_placeholder(&gpu, &compositor).expect("render placeholder");
+    let online_project = online_source_project();
     let mut provider_fail = MockProvider::failing();
-    let from_error = match compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &online_project,
-        0,
-        &mut provider_fail,
-        width,
-        height,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => panic!("render failed: {error}"),
-    };
+    let from_error =
+        render_placeholder_with(&gpu, &compositor, &online_project, &mut provider_fail)
+            .expect("render decode error placeholder");
     assert_eq!(
         from_error, first,
         "decode error placeholder must match offline placeholder"
     );
     assert_eq!(provider_fail.calls.len(), 1);
+}
 
-    // Unsupported pixel format from the provider also degrades to the same placeholder.
+#[test]
+fn unsupported_pixel_format_matches_missing_media_placeholder() {
+    let (gpu, compositor) = setup();
+    let first = missing_media_placeholder(&gpu, &compositor).expect("render placeholder");
+    let online_project = online_source_project();
     let invalid = VideoFrame::new(
         2,
         2,
@@ -601,24 +642,20 @@ fn missing_media_placeholder_is_deterministic_and_shared_by_all_fallbacks() {
         0,
     );
     let mut provider_invalid = MockProvider::new().with("src", invalid);
-    let from_invalid = match compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &online_project,
-        0,
-        &mut provider_invalid,
-        width,
-        height,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => panic!("render failed: {error}"),
-    };
+    let from_invalid =
+        render_placeholder_with(&gpu, &compositor, &online_project, &mut provider_invalid)
+            .expect("render invalid frame placeholder");
     assert_eq!(from_invalid, first, "invalid frame placeholder must match");
+}
 
+#[test]
+fn text_clip_matches_missing_media_placeholder() {
+    let (gpu, compositor) = setup();
+    let first = missing_media_placeholder(&gpu, &compositor).expect("render placeholder");
     // Text clips render the same deterministic placeholder in Phase 1.
     let mut text_project = project_with_tracks(
-        width,
-        height,
+        PLACEHOLDER_WIDTH,
+        PLACEHOLDER_HEIGHT,
         vec![track(
             "text",
             TrackKind::OverlayText,
@@ -632,32 +669,21 @@ fn missing_media_placeholder_is_deterministic_and_shared_by_all_fallbacks() {
     );
     text_project.assets.clear();
     let mut provider_empty = MockProvider::new();
-    let from_text = match compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &text_project,
-        0,
-        &mut provider_empty,
-        width,
-        height,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => panic!("render failed: {error}"),
-    };
+    let from_text = render_placeholder_with(&gpu, &compositor, &text_project, &mut provider_empty)
+        .expect("render text placeholder");
     assert_eq!(
         from_text, first,
         "text placeholder must match missing-media placeholder"
     );
 }
 
-#[test]
-fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
-    let (gpu, compositor) = setup();
-    let width = 80_u32;
-    let height = 45_u32;
+const TIMELINE_WIDTH: u32 = 80;
+const TIMELINE_HEIGHT: u32 = 45;
+
+fn timeline_layering_project() -> (Project, MockProvider) {
     let mut project = project_with_tracks(
-        width,
-        height,
+        TIMELINE_WIDTH,
+        TIMELINE_HEIGHT,
         vec![
             track(
                 "bottom",
@@ -673,11 +699,11 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
     );
     project.assets.insert(
         AssetId::from("red"),
-        media_asset("red", AssetKind::Image, width, height, 0),
+        media_asset("red", AssetKind::Image, TIMELINE_WIDTH, TIMELINE_HEIGHT, 0),
     );
     project.assets.insert(
         AssetId::from("blue"),
-        media_asset("blue", AssetKind::Image, width, height, 0),
+        media_asset("blue", AssetKind::Image, TIMELINE_WIDTH, TIMELINE_HEIGHT, 0),
     );
     // Top track clip covers the left half only via crop right = 0.5, so the right half at
     // t < 500ms shows the bottom track; at t >= 500ms the bottom clip is inactive.
@@ -695,25 +721,31 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
         };
         top.source_in = 100_000;
     }
-    let mut provider = MockProvider::new()
-        .with("red", solid_rgba(width, height, [255, 0, 0, 255]))
-        .with("blue", solid_rgba(width, height, [0, 0, 255, 255]));
+    let provider = MockProvider::new()
+        .with(
+            "red",
+            solid_rgba(TIMELINE_WIDTH, TIMELINE_HEIGHT, [255, 0, 0, 255]),
+        )
+        .with(
+            "blue",
+            solid_rgba(TIMELINE_WIDTH, TIMELINE_HEIGHT, [0, 0, 255, 255]),
+        );
 
-    let at_zero = match compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &project,
-        0,
-        &mut provider,
-        width,
-        height,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => panic!("render failed: {error}"),
-    };
+    (project, provider)
+}
+
+#[test]
+fn timeline_order_and_half_open_intervals_select_visible_layers() {
+    let (gpu, compositor) = setup();
+    let renderer = FrameRenderer::new(&gpu, &compositor, TIMELINE_WIDTH, TIMELINE_HEIGHT);
+    let (project, mut provider) = timeline_layering_project();
+
+    let at_zero = renderer
+        .rgba(&project, 0, &mut provider)
+        .expect("render timeline start");
     assert_pixel_close(
         &at_zero,
-        width,
+        TIMELINE_WIDTH,
         10,
         20,
         [0, 0, 255, 255],
@@ -722,7 +754,7 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
     );
     assert_pixel_close(
         &at_zero,
-        width,
+        TIMELINE_WIDTH,
         70,
         20,
         [255, 0, 0, 255],
@@ -738,52 +770,43 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
     // Half-open interval: at t = 500_000 the bottom clip is no longer active; the top clip
     // remains and its requested static image time stays 0.
     provider.calls.clear();
-    let at_half = match compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &project,
-        500_000,
-        &mut provider,
-        width,
-        height,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => panic!("render failed: {error}"),
-    };
+    let at_half = renderer
+        .rgba(&project, 500_000, &mut provider)
+        .expect("render timeline half");
     assert_pixel_close(
         &at_half,
-        width,
+        TIMELINE_WIDTH,
         10,
         20,
         [0, 0, 255, 255],
         2,
         "top still visible",
     );
-    assert_pixel_close(&at_half, width, 70, 20, [0, 0, 0, 0], 0, "bottom inactive");
+    assert_pixel_close(
+        &at_half,
+        TIMELINE_WIDTH,
+        70,
+        20,
+        [0, 0, 0, 0],
+        0,
+        "bottom inactive",
+    );
     assert_eq!(provider.calls, vec![("blue".to_owned(), 0)]);
 
     // At t = 1_000_000 no clip is active -> fully transparent output.
-    let at_end = match compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &project,
-        1_000_000,
-        &mut provider,
-        width,
-        height,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => panic!("render failed: {error}"),
-    };
+    let at_end = renderer
+        .rgba(&project, 1_000_000, &mut provider)
+        .expect("render timeline end");
     assert!(
         at_end.iter().all(|&byte| byte == 0),
         "no active clips -> transparent frame"
     );
+}
 
-    // Video clip source time = source_in + round(local_time * speed).
+fn video_speed_project_and_provider() -> (Project, MockProvider) {
     let mut video_project = project_with_tracks(
-        width,
-        height,
+        TIMELINE_WIDTH,
+        TIMELINE_HEIGHT,
         vec![track(
             "v",
             TrackKind::Video,
@@ -792,7 +815,13 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
     );
     video_project.assets.insert(
         AssetId::from("vid"),
-        media_asset("vid", AssetKind::Video, width, height, 10_000_000),
+        media_asset(
+            "vid",
+            AssetKind::Video,
+            TIMELINE_WIDTH,
+            TIMELINE_HEIGHT,
+            10_000_000,
+        ),
     );
     {
         let clip = clip_mut(&mut video_project, 0, 0);
@@ -802,34 +831,38 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
             reverse: false,
         };
     }
-    let mut video_provider =
-        MockProvider::new().with("vid", solid_rgba(width, height, [9, 9, 9, 255]));
-    let _ = compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &video_project,
-        1_250_000,
-        &mut video_provider,
-        width,
-        height,
+    let video_provider = MockProvider::new().with(
+        "vid",
+        solid_rgba(TIMELINE_WIDTH, TIMELINE_HEIGHT, [9, 9, 9, 255]),
     );
+
+    (video_project, video_provider)
+}
+
+#[test]
+fn video_source_time_follows_speed_and_disabled_clips_are_skipped() {
+    let (gpu, compositor) = setup();
+    let renderer = FrameRenderer::new(&gpu, &compositor, TIMELINE_WIDTH, TIMELINE_HEIGHT);
+    let (mut video_project, mut video_provider) = video_speed_project_and_provider();
+
+    // Video clip source time = source_in + round(local_time * speed).
+    let _ = renderer
+        .rgba(&video_project, 1_250_000, &mut video_provider)
+        .expect("render speed frame");
     assert_eq!(video_provider.calls, vec![("vid".to_owned(), 600_000)]);
 
     // Disabled clips are skipped.
     clip_mut(&mut video_project, 0, 0).enabled = false;
     video_provider.calls.clear();
-    let _ = compositor.render_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &video_project,
-        1_250_000,
-        &mut video_provider,
-        width,
-        height,
-    );
+    let _ = renderer
+        .rgba(&video_project, 1_250_000, &mut video_provider)
+        .expect("render speed frame");
     assert!(video_provider.calls.is_empty());
+}
 
-    // render_frame_rgba8 honours max_width while preserving aspect and never upscaling.
+#[test]
+fn render_frame_rgba8_honours_max_width_without_upscaling() {
+    let (gpu, compositor) = setup();
     let mut placeholder_project = project_with_tracks(
         320,
         180,
@@ -844,6 +877,7 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
         media_asset("src", AssetKind::Image, 320, 180, 0),
     );
     let mut empty = MockProvider::failing();
+
     let half =
         match compositor.render_frame_rgba8(&gpu, &placeholder_project, 0, &mut empty, Some(160)) {
             Ok(frame) => frame,
@@ -851,12 +885,14 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
         };
     assert_eq!((half.width, half.height), (160, 90));
     assert_eq!(half.data.len(), 160 * 90 * 4);
+
     let full = match compositor.render_frame_rgba8(&gpu, &placeholder_project, 0, &mut empty, None)
     {
         Ok(frame) => frame,
         Err(error) => panic!("render_frame_rgba8 failed: {error}"),
     };
     assert_eq!((full.width, full.height), (320, 180));
+
     let not_upscaled = match compositor.render_frame_rgba8(
         &gpu,
         &placeholder_project,
@@ -870,19 +906,18 @@ fn timeline_order_time_interval_speed_and_render_frame_scaling_work() {
     assert_eq!((not_upscaled.width, not_upscaled.height), (320, 180));
 }
 
-#[test]
-fn preview_video_fade_override_matches_committed_fade_and_does_not_mutate_project() {
-    let (gpu, compositor) = setup();
-    const W: u32 = 64;
-    const H: u32 = 36;
-    let mut project = Project::new(canvas(W, H));
+const PREVIEW_WIDTH: u32 = 64;
+const PREVIEW_HEIGHT: u32 = 36;
+
+fn preview_fade_project_and_provider() -> (Project, MockProvider) {
+    let mut project = Project::new(canvas(PREVIEW_WIDTH, PREVIEW_HEIGHT));
     project.assets.insert(
         AssetId::from("bg"),
-        media_asset("bg", AssetKind::Image, W, H, 0),
+        media_asset("bg", AssetKind::Image, PREVIEW_WIDTH, PREVIEW_HEIGHT, 0),
     );
     project.assets.insert(
         AssetId::from("fg"),
-        media_asset("fg", AssetKind::Image, W, H, 0),
+        media_asset("fg", AssetKind::Image, PREVIEW_WIDTH, PREVIEW_HEIGHT, 0),
     );
     let fg = Clip {
         transform: Transform {
@@ -899,23 +934,22 @@ fn preview_video_fade_override_matches_committed_fade_and_does_not_mutate_projec
         ),
         track("v2", TrackKind::Video, vec![fg]),
     ];
-    project.validate().expect("valid fade project");
-    let before = project.clone();
-    let mut provider = MockProvider::new()
-        .with("bg", solid_rgba(W, H, [20, 40, 220, 255]))
-        .with("fg", solid_rgba(W, H, [230, 50, 30, 255]));
-    let base = compositor
-        .render_rgba8_frame(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            500_000,
-            &mut provider,
-            W,
-            H,
+    assert!(project.validate().is_ok(), "fade project must validate");
+    let provider = MockProvider::new()
+        .with(
+            "bg",
+            solid_rgba(PREVIEW_WIDTH, PREVIEW_HEIGHT, [20, 40, 220, 255]),
         )
-        .expect("base render");
-    let override_preview = PreviewOverride {
+        .with(
+            "fg",
+            solid_rgba(PREVIEW_WIDTH, PREVIEW_HEIGHT, [230, 50, 30, 255]),
+        );
+
+    (project, provider)
+}
+
+fn fade_preview_override() -> PreviewOverride {
+    PreviewOverride {
         trim: None,
         clip_id: ClipId::from("fg-clip"),
         source_start: 0,
@@ -928,18 +962,21 @@ fn preview_video_fade_override_matches_committed_fade_and_does_not_mutate_projec
         rotation: None,
         crop: None,
         fit: None,
-    };
-    let transient = compositor
-        .render_rgba8_frame_with_override(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            500_000,
-            &mut provider,
-            W,
-            H,
-            Some(&override_preview),
-        )
+    }
+}
+
+#[test]
+fn preview_video_fade_override_matches_committed_fade_and_does_not_mutate_project() {
+    let (gpu, compositor) = setup();
+    let renderer = FrameRenderer::new(&gpu, &compositor, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+    let (project, mut provider) = preview_fade_project_and_provider();
+    let before = project.clone();
+
+    let base = renderer
+        .rgba_frame(&project, 500_000, &mut provider)
+        .expect("base render");
+    let transient = renderer
+        .rgba_frame_with_override(&project, 500_000, &mut provider, &fade_preview_override())
         .expect("transient fade render");
     let mut engine = ProjectEngine::new(project.clone()).expect("engine");
     let outcome = engine
@@ -955,28 +992,21 @@ fn preview_video_fade_override_matches_committed_fade_and_does_not_mutate_projec
             }],
         ))
         .expect("fade transaction");
-    let committed = compositor
-        .render_rgba8_frame(
-            &gpu.device,
-            &gpu.queue,
-            outcome.snapshot.project(),
-            500_000,
-            &mut provider,
-            W,
-            H,
-        )
+    let committed = renderer
+        .rgba_frame(outcome.snapshot.project(), 500_000, &mut provider)
         .expect("committed fade render");
+
     assert!(
-        max_channel_diff(&transient.data, &base.data) >= 20,
+        max_channel_diff(&transient, &base) >= 20,
         "midpoint fade override must visibly differ from the unfaded base frame"
     );
     assert!(
-        max_channel_diff(&committed.data, &base.data) >= 20,
+        max_channel_diff(&committed, &base) >= 20,
         "committed midpoint fade must visibly differ from the unfaded base frame"
     );
     assert_frame_close(
-        &transient.data,
-        &committed.data,
+        &transient,
+        &committed,
         2,
         45.0,
         "transient video fade override vs committed ProjectEngine frame",
@@ -988,19 +1018,15 @@ fn preview_video_fade_override_matches_committed_fade_and_does_not_mutate_projec
     assert!(project.validate().is_ok());
 }
 
-#[test]
-fn preview_group_move_matches_committed_group_move_with_second_participant_visible() {
-    let (gpu, compositor) = setup();
-    const W: u32 = 64;
-    const H: u32 = 36;
-    let mut project = Project::new(canvas(W, H));
+fn preview_group_project_and_provider() -> (Project, MockProvider) {
+    let mut project = Project::new(canvas(PREVIEW_WIDTH, PREVIEW_HEIGHT));
     project.assets.insert(
         AssetId::from("blue"),
-        media_asset("blue", AssetKind::Image, W, H, 0),
+        media_asset("blue", AssetKind::Image, PREVIEW_WIDTH, PREVIEW_HEIGHT, 0),
     );
     project.assets.insert(
         AssetId::from("red"),
-        media_asset("red", AssetKind::Image, W, H, 0),
+        media_asset("red", AssetKind::Image, PREVIEW_WIDTH, PREVIEW_HEIGHT, 0),
     );
     let top = Clip {
         transform: Transform {
@@ -1017,23 +1043,25 @@ fn preview_group_move_matches_committed_group_move_with_second_participant_visib
         ),
         track("t2", TrackKind::Video, vec![top]),
     ];
-    project.validate().expect("valid group move project");
-    let before = project.clone();
-    let mut provider = MockProvider::new()
-        .with("blue", solid_rgba(W, H, [10, 30, 220, 255]))
-        .with("red", solid_rgba(W, H, [230, 40, 30, 255]));
-    let base_late = compositor
-        .render_rgba8_frame(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            2_500_000,
-            &mut provider,
-            W,
-            H,
+    assert!(
+        project.validate().is_ok(),
+        "group move project must validate"
+    );
+    let provider = MockProvider::new()
+        .with(
+            "blue",
+            solid_rgba(PREVIEW_WIDTH, PREVIEW_HEIGHT, [10, 30, 220, 255]),
         )
-        .expect("base late render");
-    let primary = PreviewOverride {
+        .with(
+            "red",
+            solid_rgba(PREVIEW_WIDTH, PREVIEW_HEIGHT, [230, 40, 30, 255]),
+        );
+
+    (project, provider)
+}
+
+fn group_move_preview_override() -> PreviewOverride {
+    PreviewOverride {
         trim: None,
         clip_id: ClipId::from("first"),
         source_start: 0,
@@ -1059,30 +1087,25 @@ fn preview_group_move_matches_committed_group_move_with_second_participant_visib
         rotation: None,
         crop: None,
         fit: None,
-    };
-    let transient_late = compositor
-        .render_rgba8_frame_with_override(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            2_500_000,
-            &mut provider,
-            W,
-            H,
-            Some(&primary),
-        )
+    }
+}
+
+#[test]
+fn preview_group_move_matches_committed_group_move_with_second_participant_visible() {
+    let (gpu, compositor) = setup();
+    let renderer = FrameRenderer::new(&gpu, &compositor, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+    let (project, mut provider) = preview_group_project_and_provider();
+    let before = project.clone();
+
+    let base_late = renderer
+        .rgba_frame(&project, 2_500_000, &mut provider)
+        .expect("base late render");
+    let primary = group_move_preview_override();
+    let transient_late = renderer
+        .rgba_frame_with_override(&project, 2_500_000, &mut provider, &primary)
         .expect("transient group move render");
-    let transient_old = compositor
-        .render_rgba8_frame_with_override(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            500_000,
-            &mut provider,
-            W,
-            H,
-            Some(&primary),
-        )
+    let transient_old = renderer
+        .rgba_frame_with_override(&project, 500_000, &mut provider, &primary)
         .expect("transient old position render");
     let mut engine = ProjectEngine::new(project.clone()).expect("engine");
     let outcome = engine
@@ -1103,50 +1126,50 @@ fn preview_group_move_matches_committed_group_move_with_second_participant_visib
             ],
         ))
         .expect("group move transaction");
-    let committed_late = compositor
-        .render_rgba8_frame(
-            &gpu.device,
-            &gpu.queue,
-            outcome.snapshot.project(),
-            2_500_000,
-            &mut provider,
-            W,
-            H,
-        )
+    let committed_late = renderer
+        .rgba_frame(outcome.snapshot.project(), 2_500_000, &mut provider)
         .expect("committed group move render");
-    let committed_old = compositor
-        .render_rgba8_frame(
-            &gpu.device,
-            &gpu.queue,
-            outcome.snapshot.project(),
-            500_000,
-            &mut provider,
-            W,
-            H,
-        )
+    let committed_old = renderer
+        .rgba_frame(outcome.snapshot.project(), 500_000, &mut provider)
         .expect("committed old position render");
-    let mixed = pixel_rgba(&transient_late.data, W, W / 2, H / 2);
+
+    let mixed = pixel_rgba(
+        &transient_late,
+        PREVIEW_WIDTH,
+        PREVIEW_WIDTH / 2,
+        PREVIEW_HEIGHT / 2,
+    );
     assert!(
         mixed[0] >= 80 && mixed[2] >= 80,
         "both moved group participants must contribute to the frame: {mixed:?}"
     );
     assert_eq!(
-        pixel_rgba(&transient_old.data, W, W / 2, H / 2),
+        pixel_rgba(
+            &transient_old,
+            PREVIEW_WIDTH,
+            PREVIEW_WIDTH / 2,
+            PREVIEW_HEIGHT / 2
+        ),
         [0, 0, 0, 0],
         "old position must be empty during transient group move"
     );
     assert_eq!(
-        pixel_rgba(&committed_old.data, W, W / 2, H / 2),
+        pixel_rgba(
+            &committed_old,
+            PREVIEW_WIDTH,
+            PREVIEW_WIDTH / 2,
+            PREVIEW_HEIGHT / 2
+        ),
         [0, 0, 0, 0],
         "old position must be empty after committed group move"
     );
     assert!(
-        max_channel_diff(&transient_late.data, &base_late.data) >= 80,
+        max_channel_diff(&transient_late, &base_late) >= 80,
         "group move preview must differ from the empty late base frame"
     );
     assert_frame_close(
-        &transient_late.data,
-        &committed_late.data,
+        &transient_late,
+        &committed_late,
         2,
         45.0,
         "transient group move override vs committed ProjectEngine group move frame",

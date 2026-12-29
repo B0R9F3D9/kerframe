@@ -1,17 +1,24 @@
+use super::super::widgets::loading;
 use super::{
-    F, Fill, M, Page, action, choices, container, input, pick, reset, row, segments, style, text,
-    toggle, unit,
+    F, Fill, M, Page, View, action, choices, container, divider, fonts, input, pick, reset, row,
+    segments, style, text, toggle, unit,
 };
+use iced::Length::FillPortion;
 use kerframe_core::{
-    EncoderKind, GpuAdapterPolicy as Adapter, HwDecodeBackend as Backend, HwDecodePolicy as Policy,
-    PreviewScale as Scale, ZeroCopyPolicy as Zero,
+    EncoderInfo, EncoderKind, GpuAdapterPolicy as Adapter, HwDecodeBackend as Backend,
+    HwDecodePolicy as Policy, PreviewScale as Scale, ZeroCopyPolicy as Zero,
 };
 
 pub(super) fn gpu(p: &mut Page<'_>) {
+    let adapters = gpu_adapters(p);
+    gpu_device_policy(p, adapters);
+    gpu_preview_policy(p);
+    gpu_maintenance(p);
+}
+
+fn gpu_adapters(p: &mut Page<'_>) -> Vec<String> {
     let (a, t) = (p.a, p.t);
     let s = t.ui_scale;
-    let h = &a.draft.hardware;
-    let d = p.defaults.hardware.clone();
     p.group("Active GPU");
     let mut adapters = vec![
         "Auto (High Performance)".to_owned(),
@@ -66,6 +73,13 @@ pub(super) fn gpu(p: &mut Page<'_>) {
             );
         }
     }
+    adapters
+}
+
+fn gpu_device_policy(p: &mut Page<'_>, mut adapters: Vec<String>) {
+    let (a, t) = (p.a, p.t);
+    let h = &a.draft.hardware;
+    let d = p.defaults.hardware.clone();
     p.group("Device Policy");
     let selected = match &h.gpu_adapter {
         Adapter::AutoHighPerformance => adapters[0].clone(),
@@ -121,6 +135,13 @@ pub(super) fn gpu(p: &mut Page<'_>) {
             M::SetZeroCopyPolicy,
         ),
     );
+}
+
+fn gpu_preview_policy(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
+    let s = t.ui_scale;
+    let h = &a.draft.hardware;
+    let d = p.defaults.hardware.clone();
     p.group("Preview & Scrubbing");
     let on = h.scrub_downscale_enabled;
     p.row(
@@ -168,6 +189,10 @@ pub(super) fn gpu(p: &mut Page<'_>) {
             disabled()
         },
     );
+}
+
+fn gpu_maintenance(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
     p.group("Maintenance");
     p.row(
         "Shader & pipeline cache",
@@ -276,9 +301,6 @@ fn codec_label(codec: &str) -> &str {
     }
 }
 fn encoders(p: &mut Page<'_>) {
-    use super::super::widgets::loading;
-    use super::{View, divider, fonts};
-    use iced::Length::FillPortion;
     let (a, t) = (p.a, p.t);
     let s = t.ui_scale;
     p.group("Detected Encoders");
@@ -334,63 +356,75 @@ fn encoders(p: &mut Page<'_>) {
             );
             p.push(divider(t, false));
         }
-        let (status, color) = if a.probes_running {
-            (format!("{}  Loading…", loading(a)), t.ui.text_secondary)
-        } else if e.available {
-            (
-                e.measured_ms.map_or_else(
-                    || "●  Available".into(),
-                    |ms| format!("●  Available · {ms:.1} ms"),
-                ),
-                t.ui.success,
-            )
-        } else {
-            ("●  Unavailable".into(), t.ui.danger)
-        };
-        let status = text(status)
-            .size(12. * s)
-            .shaping(text::Shaping::Advanced)
-            .color(color.to_iced());
-        let badge: View<'_> = if !a.probes_running
-            && !e.available
-            && let Some(reason) = &e.reason
-        {
-            iced::widget::tooltip(
-                status,
-                text(reason).width(340. * s).size(11.5 * s),
-                iced::widget::tooltip::Position::Top,
-            )
-            .style(move |_| style::tooltip_box(t))
-            .into()
-        } else {
-            status.into()
-        };
-        let line = row![
-            text(&e.id)
-                .font(fonts::GEIST_MONO)
-                .size(12. * s)
-                .width(FillPortion(3)),
-            text(codec).size(12. * s).width(FillPortion(2)),
-            text(kind).size(12. * s).width(FillPortion(2)),
-            container(badge).align_right(FillPortion(3))
-        ]
-        .width(Fill)
-        .align_y(iced::Alignment::Center)
-        .padding([8. * s, 6. * s]);
-        let hovered = a.hovered_encoder.as_ref() == Some(&e.id);
-        let line = container(line).style(move |_| container::Style {
-            background: hovered.then(|| t.ui.bg_hover.to_iced().into()),
-            ..Default::default()
-        });
-        p.push(
-            iced::widget::mouse_area(line)
-                .on_enter(M::HoverEncoder(Some(e.id.clone())))
-                .on_exit(M::HoverEncoder(None))
-                .into(),
-        );
-        p.push(divider(t, false));
+        encoder_row(p, e, s);
     }
     if a.probes_running && a.codec_probes.is_empty() && p.query.is_empty() {
         p.note(&format!("{}  Loading…", loading(a)));
     }
+}
+
+fn encoder_row(p: &mut Page<'_>, e: &EncoderInfo, s: f32) {
+    let e = e.clone();
+    let (a, t) = (p.a, p.t);
+    let codec = codec_label(&e.codec).to_owned();
+    let kind = if e.kind == EncoderKind::Hardware {
+        "Hardware"
+    } else {
+        "Software"
+    };
+    let (status, color) = if a.probes_running {
+        (format!("{}  Loading…", loading(a)), t.ui.text_secondary)
+    } else if e.available {
+        (
+            e.measured_ms.map_or_else(
+                || "●  Available".into(),
+                |ms| format!("●  Available · {ms:.1} ms"),
+            ),
+            t.ui.success,
+        )
+    } else {
+        ("●  Unavailable".into(), t.ui.danger)
+    };
+    let status = text(status)
+        .size(12. * s)
+        .shaping(text::Shaping::Advanced)
+        .color(color.to_iced());
+    let badge: View<'_> = if !a.probes_running
+        && !e.available
+        && let Some(reason) = &e.reason
+    {
+        iced::widget::tooltip(
+            status,
+            text(reason.clone()).width(340. * s).size(11.5 * s),
+            iced::widget::tooltip::Position::Top,
+        )
+        .style(move |_| style::tooltip_box(t))
+        .into()
+    } else {
+        status.into()
+    };
+    let line = row![
+        text(e.id.clone())
+            .font(fonts::GEIST_MONO)
+            .size(12. * s)
+            .width(FillPortion(3)),
+        text(codec).size(12. * s).width(FillPortion(2)),
+        text(kind).size(12. * s).width(FillPortion(2)),
+        container(badge).align_right(FillPortion(3))
+    ]
+    .width(Fill)
+    .align_y(iced::Alignment::Center)
+    .padding([8. * s, 6. * s]);
+    let hovered = a.hovered_encoder.as_ref() == Some(&e.id);
+    let line = container(line).style(move |_| container::Style {
+        background: hovered.then(|| t.ui.bg_hover.to_iced().into()),
+        ..Default::default()
+    });
+    p.push(
+        iced::widget::mouse_area(line)
+            .on_enter(M::HoverEncoder(Some(e.id)))
+            .on_exit(M::HoverEncoder(None))
+            .into(),
+    );
+    p.push(divider(t, false));
 }

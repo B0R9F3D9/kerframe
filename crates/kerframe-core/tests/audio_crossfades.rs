@@ -319,7 +319,7 @@ fn audio_properties_validate_ranges_and_are_undoable() -> TestResult {
 }
 
 #[test]
-fn crossfade_validation_rejects_bad_topology_and_handles() -> TestResult {
+fn crossfade_validation_rejects_bad_topology() -> TestResult {
     let asset = |id: &str| audio_asset(id, 100_000);
     let two = |right_start: TimeUs| {
         project_with(
@@ -389,7 +389,11 @@ fn crossfade_validation_rejects_bad_topology_and_handles() -> TestResult {
         crossfade("b", 10_000, CrossfadeCurve::Linear),
     );
     assert!(video.validate().is_err());
+    Ok(())
+}
 
+#[test]
+fn crossfade_validation_checks_overlaps_and_handles() -> TestResult {
     // Odd durations: before = ceil(D/2) = 3, after = floor(D/2) = 2.
     assert_eq!(crossfade("b", 5, CrossfadeCurve::Linear).lengths(), (3, 2));
     let overlap_project = |middle_duration: TimeUs| {
@@ -436,7 +440,11 @@ fn crossfade_validation_rejects_bad_topology_and_handles() -> TestResult {
     assert!(handles(30_000, 10_000, 5_000, 10_000).validate().is_ok());
     assert!(handles(30_000, 5_000, 1_000, 10_000).validate().is_err());
     assert!(handles(30_000, 5_000, 2_000, 10_000).validate().is_ok());
+    Ok(())
+}
 
+#[test]
+fn crossfade_validation_checks_speed_remapped_handles() -> TestResult {
     let mut slow_tail = clip("a", "a", 0, 5_000, 8_000);
     slow_tail.time_remap = TimeRemap::Constant {
         speed: 2.0,

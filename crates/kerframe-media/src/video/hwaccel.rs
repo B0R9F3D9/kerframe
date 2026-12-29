@@ -242,10 +242,11 @@ fn codec_supports_candidate(
 
 #[cfg(target_os = "linux")]
 fn candidate_runtime_available(name: &str) -> bool {
+    static VAAPI_RUNTIME_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
     if name != "vaapi" {
         return true;
     }
-    static VAAPI_RUNTIME_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VAAPI_RUNTIME_OK.get_or_init(|| {
         // BtbN FFmpeg builds call abort() via implib-gen if libva-drm.so.2 is missing when
         // creating a VAAPI device; probe DRM render nodes and dlopen cleanly first.
@@ -370,6 +371,182 @@ fn record_fallback(slot: &mut Option<&'static str>, reason: &'static str) {
 /// Candidates whose name appears in `excluded` are skipped (used after a runtime hardware
 /// failure to try the next hardware candidate before CPU fallback). Returns
 /// [`MediaError::Decode`] only when even the CPU decoder cannot be opened.
+struct HardwareProbe<'a> {
+    codec: &'a AVCodec,
+    codecpar: &'a AVCodecParameters,
+    time_base: AVRational,
+    backend_filter: Option<HwDecodeBackend>,
+    devices: &'a mut HwDeviceCache,
+    excluded: &'a [&'a str],
+    fallback_reason: Option<&'static str>,
+}
+
+impl HardwareProbe<'_> {
+    fn open(&mut self) -> Result<Option<OpenedDecoder>, MediaError> {
+        let codec_name = self.codec.name().to_string_lossy().into_owned();
+        let mut matched_backend_candidate = self.backend_filter.is_none();
+        for candidate in HW_CANDIDATES {
+            if let Some(backend) = self.backend_filter
+                && !backend_matches(backend, candidate.name)
+            {
+                continue;
+            }
+            if self.backend_filter.is_some() {
+                matched_backend_candidate = true;
+            }
+            if let Some(opened) = self.try_candidate(&codec_name, candidate)? {
+                return Ok(Some(opened));
+            }
+        }
+        if !matched_backend_candidate && let Some(backend) = self.backend_filter {
+            record_fallback(
+                &mut self.fallback_reason,
+                "hardware decoder backend unavailable",
+            );
+            tracing::warn!(
+                codec = %codec_name,
+                ?backend,
+                "requested hardware decode backend is unavailable on this platform; falling back to CPU"
+            );
+        }
+        Ok(None)
+    }
+
+    fn reject_unavailable_candidate(
+        &mut self,
+        codec_name: &str,
+        candidate: &HwCandidate,
+        fallback_reason: &'static str,
+        warning: &'static str,
+    ) {
+        if let Some(backend) = self.backend_filter
+            && backend_matches(backend, candidate.name)
+        {
+            tracing::warn!(
+                codec = %codec_name,
+                ?backend,
+                candidate = candidate.name,
+                "{warning}"
+            );
+        }
+        record_fallback(&mut self.fallback_reason, fallback_reason);
+    }
+
+    fn candidate_is_available(&mut self, codec_name: &str, candidate: &HwCandidate) -> bool {
+        if self.excluded.contains(&candidate.name) {
+            self.reject_unavailable_candidate(
+                codec_name,
+                candidate,
+                "hardware decoder previously failed",
+                "requested hardware decode backend previously failed; falling back to CPU",
+            );
+            return false;
+        }
+        if decoder_was_rejected(candidate.name) {
+            self.reject_unavailable_candidate(
+                codec_name,
+                candidate,
+                "hardware decoder rejected by probe",
+                "requested hardware decode backend was rejected by probe; falling back to CPU",
+            );
+            return false;
+        }
+        if !candidate_runtime_available(candidate.name) {
+            self.reject_unavailable_candidate(
+                codec_name,
+                candidate,
+                "hardware decoder runtime unavailable",
+                "requested hardware decode backend runtime is unavailable; falling back to CPU",
+            );
+            return false;
+        }
+        true
+    }
+
+    fn resolve_candidate(
+        &mut self,
+        codec_name: &str,
+        candidate: &HwCandidate,
+    ) -> Option<ffi::AVHWDeviceType> {
+        if !self.candidate_is_available(codec_name, candidate) {
+            return None;
+        }
+        // SAFETY: `device_name` is a valid static NUL-terminated C string.
+        let device_type =
+            unsafe { ffi::av_hwdevice_find_type_by_name(candidate.device_name.as_ptr()) };
+        if device_type == ffi::AV_HWDEVICE_TYPE_NONE {
+            tracing::warn!(
+                candidate = candidate.name,
+                "hardware device type is unavailable in this FFmpeg build; trying next candidate"
+            );
+            record_fallback(
+                &mut self.fallback_reason,
+                "hardware device type unavailable",
+            );
+            return None;
+        }
+        if !codec_supports_candidate(self.codec, candidate, device_type) {
+            tracing::debug!(
+                candidate = candidate.name,
+                codec = %self.codec.name().to_string_lossy(),
+                "codec has no matching hardware configuration; skipping candidate"
+            );
+            record_fallback(
+                &mut self.fallback_reason,
+                "codec has no matching hardware configuration",
+            );
+            return None;
+        }
+        Some(device_type)
+    }
+
+    fn try_candidate(
+        &mut self,
+        codec_name: &str,
+        candidate: &HwCandidate,
+    ) -> Result<Option<OpenedDecoder>, MediaError> {
+        let Some(device_type) = self.resolve_candidate(codec_name, candidate) else {
+            return Ok(None);
+        };
+        let device = match self.devices.device_for(device_type) {
+            Ok(device) => device,
+            Err(err) => {
+                tracing::warn!(
+                    candidate = candidate.name,
+                    error = %err,
+                    "hardware device creation failed; falling back to next candidate / CPU"
+                );
+                record_fallback(&mut self.fallback_reason, "hardware device creation failed");
+                return Ok(None);
+            }
+        };
+        let mut context = base_context(self.codec, self.codecpar, self.time_base, 1)?;
+        context.set_hw_device_ctx(device);
+        context.set_get_format(Some(candidate.select));
+        match context.open(None) {
+            Ok(_) => Ok(Some(OpenedDecoder {
+                context,
+                hw_name: Some(candidate.name),
+                fallback_reason: None,
+            })),
+            Err(err) => {
+                tracing::warn!(
+                    candidate = candidate.name,
+                    error = %err,
+                    "hardware decoder open failed; falling back to next candidate / CPU"
+                );
+                record_fallback(&mut self.fallback_reason, "hardware decoder open failed");
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Opens a video decoder, trying platform hardware acceleration first when `allow_hw` is set.
+///
+/// Candidates whose name appears in `excluded` are skipped (used after a runtime hardware
+/// failure to try the next hardware candidate before CPU fallback). Returns
+/// [`MediaError::Decode`] only when even the CPU decoder cannot be opened.
 pub(crate) fn open_video_decoder(
     codec: &AVCodec,
     codecpar: &AVCodecParameters,
@@ -380,129 +557,21 @@ pub(crate) fn open_video_decoder(
     devices: &mut HwDeviceCache,
     excluded: &[&str],
 ) -> Result<OpenedDecoder, MediaError> {
-    let mut fallback_reason = if allow_hw {
-        None
-    } else {
-        Some("hardware decode disabled")
+    let mut probe = HardwareProbe {
+        codec,
+        codecpar,
+        time_base,
+        backend_filter,
+        devices,
+        excluded,
+        fallback_reason: if allow_hw {
+            None
+        } else {
+            Some("hardware decode disabled")
+        },
     };
-    if allow_hw {
-        let codec_name = codec.name().to_string_lossy().into_owned();
-        let mut matched_backend_candidate = backend_filter.is_none();
-        for candidate in HW_CANDIDATES {
-            if let Some(backend) = backend_filter
-                && !backend_matches(backend, candidate.name)
-            {
-                continue;
-            }
-            if backend_filter.is_some() {
-                matched_backend_candidate = true;
-            }
-            if excluded.contains(&candidate.name) {
-                if let Some(backend) = backend_filter
-                    && backend_matches(backend, candidate.name)
-                {
-                    tracing::warn!(
-                        codec = %codec_name,
-                        ?backend,
-                        candidate = candidate.name,
-                        "requested hardware decode backend previously failed; falling back to CPU"
-                    );
-                }
-                record_fallback(&mut fallback_reason, "hardware decoder previously failed");
-                continue;
-            }
-            if decoder_was_rejected(candidate.name) {
-                if let Some(backend) = backend_filter
-                    && backend_matches(backend, candidate.name)
-                {
-                    tracing::warn!(
-                        codec = %codec_name,
-                        ?backend,
-                        candidate = candidate.name,
-                        "requested hardware decode backend was rejected by probe; falling back to CPU"
-                    );
-                }
-                record_fallback(&mut fallback_reason, "hardware decoder rejected by probe");
-                continue;
-            }
-            if !candidate_runtime_available(candidate.name) {
-                if let Some(backend) = backend_filter
-                    && backend_matches(backend, candidate.name)
-                {
-                    tracing::warn!(
-                        codec = %codec_name,
-                        ?backend,
-                        candidate = candidate.name,
-                        "requested hardware decode backend runtime is unavailable; falling back to CPU"
-                    );
-                }
-                record_fallback(&mut fallback_reason, "hardware decoder runtime unavailable");
-                continue;
-            }
-            // SAFETY: `device_name` is a valid static NUL-terminated C string.
-            let device_type =
-                unsafe { ffi::av_hwdevice_find_type_by_name(candidate.device_name.as_ptr()) };
-            if device_type == ffi::AV_HWDEVICE_TYPE_NONE {
-                tracing::warn!(
-                    candidate = candidate.name,
-                    "hardware device type is unavailable in this FFmpeg build; trying next candidate"
-                );
-                record_fallback(&mut fallback_reason, "hardware device type unavailable");
-                continue;
-            }
-            if !codec_supports_candidate(codec, candidate, device_type) {
-                tracing::debug!(
-                    candidate = candidate.name,
-                    codec = %codec.name().to_string_lossy(),
-                    "codec has no matching hardware configuration; skipping candidate"
-                );
-                record_fallback(
-                    &mut fallback_reason,
-                    "codec has no matching hardware configuration",
-                );
-                continue;
-            }
-            let device = match devices.device_for(device_type) {
-                Ok(device) => device,
-                Err(err) => {
-                    tracing::warn!(
-                        candidate = candidate.name,
-                        error = %err,
-                        "hardware device creation failed; falling back to next candidate / CPU"
-                    );
-                    record_fallback(&mut fallback_reason, "hardware device creation failed");
-                    continue;
-                }
-            };
-            let mut context = base_context(codec, codecpar, time_base, 1)?;
-            context.set_hw_device_ctx(device);
-            context.set_get_format(Some(candidate.select));
-            match context.open(None) {
-                Ok(_) => {
-                    return Ok(OpenedDecoder {
-                        context,
-                        hw_name: Some(candidate.name),
-                        fallback_reason: None,
-                    });
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        candidate = candidate.name,
-                        error = %err,
-                        "hardware decoder open failed; falling back to next candidate / CPU"
-                    );
-                    record_fallback(&mut fallback_reason, "hardware decoder open failed");
-                }
-            }
-        }
-        if !matched_backend_candidate && let Some(backend) = backend_filter {
-            record_fallback(&mut fallback_reason, "hardware decoder backend unavailable");
-            tracing::warn!(
-                codec = %codec_name,
-                ?backend,
-                "requested hardware decode backend is unavailable on this platform; falling back to CPU"
-            );
-        }
+    if allow_hw && let Some(opened) = probe.open()? {
+        return Ok(opened);
     }
     let mut context = base_context(codec, codecpar, time_base, cpu_threads)?;
     context
@@ -511,7 +580,9 @@ pub(crate) fn open_video_decoder(
     Ok(OpenedDecoder {
         context,
         hw_name: None,
-        fallback_reason: fallback_reason.or(Some("no hardware decoder candidate available")),
+        fallback_reason: probe
+            .fallback_reason
+            .or(Some("no hardware decoder candidate available")),
     })
 }
 

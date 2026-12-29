@@ -1,12 +1,16 @@
 //! Tests for the parent module.
 
 use super::{
-    ATLAS_TILE_BYTES, ATLAS_TILE_HEIGHT, ATLAS_TILE_WIDTH, AtlasTile, FilmstripAtlas,
+    ATLAS_SIZE, ATLAS_TILE_BYTES, ATLAS_TILE_HEIGHT, ATLAS_TILE_WIDTH, AtlasTile, FilmstripAtlas,
     FilmstripPrimitive, FilmstripTileUpdate, PeaksPrimitive, ThumbnailAtlas, TileKey,
     encode_filmstrip_slots, encode_filmstrip_tiles, encode_peak_bars, encode_peak_bars_i16,
 };
+use super::{BrowserFilmstripPrimitive, FilmstripInstance, FilmstripPipeline};
+use super::{PeakInstance, PeaksPipeline};
 use iced::Color;
 use iced::Rectangle;
+use iced::Size;
+use iced::widget::shader::{Pipeline, Primitive, Viewport};
 use kerframe_core::{AssetId, AudioPeak, Clip, ClipId, TimeRemap};
 use kerframe_media::PeakBlock;
 
@@ -200,7 +204,7 @@ fn peak_bars_compress_source_timeline_for_sped_up_clips() {
 #[test]
 fn thumbnail_atlas_evicts_lru_and_keeps_generation_on_hit() {
     let mut atlas = ThumbnailAtlas::new();
-    assert_eq!(super::ATLAS_SIZE, 2048);
+    assert_eq!(ATLAS_SIZE, 2048);
     assert_eq!(
         ThumbnailAtlas::texture_descriptor(),
         (2048, 2048, 16_777_216)
@@ -481,7 +485,7 @@ fn filmstrip_slots_clip_uv_and_map_content_rect_with_ui_scale() {
     let y_top = 1.0 - 30.0 / 400.0 * 2.0;
     let y_bottom = 1.0 - 120.0 / 400.0 * 2.0;
     assert!(instances[0].uv[0] > 0.0, "clipped first tile crops U");
-    assert!(instances[1].uv[2] <= (ATLAS_TILE_WIDTH * 2) as f32 / super::ATLAS_SIZE as f32);
+    assert!(instances[1].uv[2] <= (ATLAS_TILE_WIDTH * 2) as f32 / ATLAS_SIZE as f32);
     assert!(instances.iter().all(|tile| tile.rect[0] >= x_min
         && tile.rect[2] <= x_max
         && (tile.rect[1] - y_top).abs() < 1e-4
@@ -583,28 +587,17 @@ fn browser_slot_rewrites_instances_and_clears_count() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-#[test]
-fn peaks_and_filmstrip_primitives_prepare_draw_and_cache_uploads_on_headless_device() {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
-    let Ok(gpu) = kerframe_render::GpuContext::new() else {
-        return;
-    };
-    use super::{FilmstripInstance, FilmstripPipeline, PeakInstance, PeaksPipeline};
-    use iced::Size;
-    use iced::widget::shader::{Pipeline, Primitive, Viewport};
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let bounds = Rectangle {
-        x: 40.0,
-        y: 20.0,
-        width: 160.0,
-        height: 90.0,
-    };
-    let viewport = Viewport::with_physical_size(Size::new(160, 90), 1.0);
-    let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
+fn texture_target(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("kerframe-test-target"),
         size: wgpu::Extent3d {
-            width: 160,
-            height: 90,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -614,7 +607,25 @@ fn peaks_and_filmstrip_primitives_prepare_draw_and_cache_uploads_on_headless_dev
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+#[test]
+fn peaks_primitive_prepares_draws_and_reuses_buffer_on_headless_device() {
+    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let Ok(gpu) = kerframe_render::GpuContext::new() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let bounds = Rectangle {
+        x: 40.0,
+        y: 20.0,
+        width: 160.0,
+        height: 90.0,
+    };
+    let viewport = Viewport::with_physical_size(Size::new(160, 90), 1.0);
+    let (_target, view) = texture_target(gpu.device(), format, 160, 90);
     let mut peaks_pipeline = PeaksPipeline::new(gpu.device(), gpu.queue(), format);
     let peaks = PeaksPrimitive::new(vec![PeakInstance::new(-0.5, 0.5, 0.5, -0.5, Color::WHITE)]);
     peaks.prepare(
@@ -637,6 +648,51 @@ fn peaks_and_filmstrip_primitives_prepare_draw_and_cache_uploads_on_headless_dev
         1,
         "duplicate prepare before trim must reuse the existing buffer"
     );
+    let mut encoder = gpu
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kerframe-test-encoder"),
+        });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("kerframe-test-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        assert!(peaks.draw(&peaks_pipeline, &mut pass));
+    }
+    let _ = gpu.queue().submit(Some(encoder.finish()));
+    let _ = gpu.device().poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+}
+
+#[test]
+fn filmstrip_primitive_prepares_draws_and_uploads_atlas_on_headless_device() {
+    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let Ok(gpu) = kerframe_render::GpuContext::new() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let bounds = Rectangle {
+        x: 40.0,
+        y: 20.0,
+        width: 160.0,
+        height: 90.0,
+    };
+    let viewport = Viewport::with_physical_size(Size::new(160, 90), 1.0);
+    let (_target, view) = texture_target(gpu.device(), format, 160, 90);
     let tile_update = FilmstripTileUpdate::new(
         0,
         0,
@@ -697,7 +753,6 @@ fn peaks_and_filmstrip_primitives_prepare_draw_and_cache_uploads_on_headless_dev
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        assert!(peaks.draw(&peaks_pipeline, &mut pass));
         assert!(filmstrip.draw(&filmstrip_pipeline, &mut pass));
     }
     let _ = gpu.queue().submit(Some(encoder.finish()));
@@ -706,14 +761,12 @@ fn peaks_and_filmstrip_primitives_prepare_draw_and_cache_uploads_on_headless_dev
         timeout: None,
     });
 }
+
 fn render_filmstrip_pixel(
     gpu: &kerframe_render::GpuContext,
     tile_pixel: [u8; 4],
     target_format: wgpu::TextureFormat,
 ) -> Result<[u8; 4], Box<dyn std::error::Error>> {
-    use super::{ATLAS_SIZE, FilmstripInstance, FilmstripPipeline};
-    use iced::Size;
-    use iced::widget::shader::{Pipeline, Primitive, Viewport};
     let device = gpu.device();
     let queue = gpu.queue();
     let tile = std::sync::Arc::from(
@@ -750,21 +803,7 @@ fn render_filmstrip_pixel(
     };
     let viewport = Viewport::with_physical_size(Size::new(1, 1), 1.0);
     primitive.prepare(&mut pipeline, device, queue, &bounds, &viewport);
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("kerframe-filmstrip-encode-target"),
-        size: wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: target_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let (target, view) = texture_target(device, target_format, 1, 1);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("kerframe-filmstrip-encode-encoder"),
     });
@@ -1029,12 +1068,6 @@ fn timeline_and_browser_filmstrip_atlases_are_independent() {
     let Ok(gpu) = kerframe_render::GpuContext::new() else {
         return;
     };
-    use super::{
-        BrowserFilmstripPrimitive, FilmstripInstance, FilmstripPipeline, FilmstripPrimitive,
-        FilmstripTileUpdate,
-    };
-    use iced::Size;
-    use iced::widget::shader::{Pipeline, Primitive, Viewport};
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let bounds = Rectangle {
         x: 0.0,

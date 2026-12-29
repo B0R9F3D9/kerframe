@@ -3,34 +3,46 @@
 
 use super::support::*;
 
-#[test]
-fn composite_transaction_dependencies_events_and_agent_undo_redo() {
+fn composite_setup_transaction() -> Transaction {
+    Transaction::new(
+        "composite setup",
+        EditSource::Agent,
+        vec![
+            EditCommand::AddAsset {
+                asset: video_asset("v2", 10_000_000),
+            },
+            EditCommand::AddTrack {
+                track: track("t1", TrackKind::Video),
+            },
+            add_clip("t1", media_clip("c2", "v2", 0, 0, 4_000_000)),
+            EditCommand::AddEffect {
+                clip_id: ClipId::from("c2"),
+                effect: blur_effect("fx2"),
+                index: None,
+            },
+            EditCommand::SplitClip {
+                clip_id: ClipId::from("c2"),
+                at_us: 1_000_000,
+            },
+        ],
+    )
+}
+
+fn applied_composite_engine() -> (ProjectEngine, Project, Project) {
     let mut engine = engine_with(vec![]);
     let before = engine.project().clone();
-    let outcome = engine
-        .apply(Transaction::new(
-            "composite setup",
-            EditSource::Agent,
-            vec![
-                EditCommand::AddAsset {
-                    asset: video_asset("v2", 10_000_000),
-                },
-                EditCommand::AddTrack {
-                    track: track("t1", TrackKind::Video),
-                },
-                add_clip("t1", media_clip("c2", "v2", 0, 0, 4_000_000)),
-                EditCommand::AddEffect {
-                    clip_id: ClipId::from("c2"),
-                    effect: blur_effect("fx2"),
-                    index: None,
-                },
-                EditCommand::SplitClip {
-                    clip_id: ClipId::from("c2"),
-                    at_us: 1_000_000,
-                },
-            ],
-        ))
-        .unwrap();
+    assert!(engine.apply(composite_setup_transaction()).is_ok());
+    let after = engine.project().clone();
+
+    (engine, before, after)
+}
+
+#[test]
+fn composite_transaction_reports_changed_entities_and_applies_effects() {
+    let mut engine = engine_with(vec![]);
+    let before = engine.project().clone();
+    let outcome = engine.apply(composite_setup_transaction()).unwrap();
+
     assert_eq!(outcome.revision, 1);
     assert_eq!(outcome.snapshot.revision(), 1);
     match &outcome.event {
@@ -63,7 +75,12 @@ fn composite_transaction_dependencies_events_and_agent_undo_redo() {
     let right = clip_ref(&engine, "c2_split_1000000").clone();
     assert_eq!(right.effects.len(), 1);
     assert_eq!(right.effects[0].id, EffectId::from("fx2__c2_split_1000000"));
-    let after = engine.project().clone();
+    assert_ne!(engine.project(), &before);
+}
+
+#[test]
+fn composite_transaction_agent_undo_redo_events_and_state() {
+    let (mut engine, before, after) = applied_composite_engine();
 
     let undone = engine.undo().unwrap();
     assert_eq!(undone.revision, 2);
@@ -113,9 +130,8 @@ fn composite_transaction_dependencies_events_and_agent_undo_redo() {
     assert_eq!(engine.project(), &after);
 }
 
-#[test]
-fn changed_entities_for_split_trim_remove_track_import_subtitles_and_canvas() {
-    let mut engine = engine_with(vec![
+fn changed_entities_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -126,9 +142,13 @@ fn changed_entities_for_split_trim_remove_track_import_subtitles_and_canvas() {
             track: track("tsub", TrackKind::OverlayText),
         },
         add_clip("t1", media_clip("c1", "v1", 0, 0, 4_000_000)),
-    ]);
+    ])
+}
 
-    // SplitClip: both halves and the parent track are reported on apply and undo.
+#[test]
+fn changed_entities_for_split_and_trim() {
+    let mut engine = changed_entities_engine();
+
     let outcome = apply(
         &mut engine,
         "split",
@@ -149,7 +169,6 @@ fn changed_entities_for_split_trim_remove_track_import_subtitles_and_canvas() {
     assert!(changed.clips.contains(&ClipId::from("c1_split_1000000")));
     assert_eq!(changed.tracks, vec![TrackId::from("t1")]);
 
-    // TrimClip changes the clip in place; the track's identity/order is unchanged.
     let outcome = apply(
         &mut engine,
         "trim",
@@ -165,11 +184,15 @@ fn changed_entities_for_split_trim_remove_track_import_subtitles_and_canvas() {
     assert_eq!(changed_of(&redone).clips, vec![ClipId::from("c1")]);
     assert!(changed_of(&redone).tracks.is_empty());
     engine.undo().unwrap();
+}
 
-    // SetCanvasSettings affects no entity IDs.
+#[test]
+fn changed_entities_for_canvas_settings() {
+    let mut engine = changed_entities_engine();
     let mut canvas_1280 = canvas();
     canvas_1280.width = 1280;
     canvas_1280.height = 720;
+
     let outcome = apply(
         &mut engine,
         "canvas",
@@ -187,8 +210,12 @@ fn changed_entities_for_split_trim_remove_track_import_subtitles_and_canvas() {
     let changed = changed_of(&undone);
     assert!(changed.assets.is_empty() && changed.tracks.is_empty() && changed.clips.is_empty());
     assert_eq!(engine.project().canvas, canvas());
+}
 
-    // ImportSubtitles: subtitle clip + overlay track on apply, undo and redo.
+#[test]
+fn changed_entities_for_subtitles_and_remove_track() {
+    let mut engine = changed_entities_engine();
+
     let outcome = apply(
         &mut engine,
         "import subtitles",
@@ -208,7 +235,6 @@ fn changed_entities_for_split_trim_remove_track_import_subtitles_and_canvas() {
     let redone = engine.redo().unwrap();
     assert_eq!(changed_of(&redone).clips, vec![ClipId::from("s1")]);
 
-    // RemoveTrack with a nested clip reports both track and clip IDs on apply, undo and redo.
     let outcome = apply(
         &mut engine,
         "remove track with clips",

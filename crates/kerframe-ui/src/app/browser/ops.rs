@@ -167,103 +167,18 @@ impl App {
                 self.schedule_layout_save();
                 return Task::none();
             }
-            Jump(i) => {
-                self.reset_scrub();
-                match self.engine.jump_to_history(i) {
-                    Ok(_) => {
-                        self.action_error = None;
-                        let snapshot = self.engine.snapshot();
-                        self.sync_after_engine_change(&snapshot);
-                        self.record_autosave_op(
-                            kerframe_core::JournalOp::JumpToHistory { index: i },
-                            &snapshot,
-                        );
-                    }
-                    Err(err) => self.record_action_error(err.to_string()),
-                }
-            }
-            Open(path) => {
-                let n = self.browser.begin_import_open(path.clone());
-                let dir = self.project_dir.clone();
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            importing::prepare_import(&path, dir.as_deref())
-                        })
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|v| v)
-                    },
-                    move |r| Message::Browser(Prepared(n, Box::new(r))),
-                );
-            }
-            Prepared(n, result) if self.browser.accepts_import_open(n) => match *result {
-                Ok(p) => {
-                    if let Some(mut asset) = prepared_asset(p, self.engine.fresh_asset_id("source"))
-                    {
-                        if let Some(existing) = self
-                            .snapshot
-                            .project()
-                            .assets
-                            .values()
-                            .find(|a| a.fallback_absolute_path == asset.fallback_absolute_path)
-                        {
-                            asset = existing.as_ref().clone();
-                        }
-                        self.open_source(asset);
-                    } else {
-                        self.record_action_error("Select a media file".into());
-                    }
-                }
-                Err(err) => self.record_action_error(err),
-            },
-            Program(on) => match self
-                .browser
-                .program_transition(on, self.transport.playhead_us())
-            {
-                ProgramTransition::Enter => {
-                    if self.active_interactive_edit().is_some_and(|edit| {
-                        edit.kind == crate::preview_control::InteractiveEditKind::Gizmo
-                    }) {
-                        self.preview_controller.cancel_interactions(true);
-                    }
-                    self.enter_source_monitor()
-                }
-                ProgramTransition::Leave => self.restore_program_monitor(),
-                ProgramTransition::None => {}
-            },
-            Seek(t) => {
-                if let Some(pos) = self.browser.seek_source(t, self.transport.is_playing()) {
-                    if self.transport.is_playing() {
-                        self.transport.pause();
-                    }
-                    self.preview_controller.programmatic_seek(pos);
-                }
-            }
-            SeekRelease => {
-                if let Some(resume) = self.browser.release_source_scrub() {
-                    self.preview_controller.finish_scrub_exact();
-                    if resume {
-                        self.reset_scrub();
-                        self.preview_controller.toggle_playback();
-                        self.browser.wake_cards_workers();
-                    }
-                }
-            }
+            Jump(i) => self.browser_jump_history(i),
+            Open(path) => return self.browser_open_path(path),
+            Prepared(n, result) => self.browser_prepared_import(n, result),
+            Program(on) => self.browser_program_transition(on),
+            Seek(t) => self.browser_seek(t),
+            SeekRelease => self.browser_seek_release(),
             CancelScrub => {
                 if self.browser.cancel_source_scrub() {
                     self.preview_controller.finish_scrub_exact();
                 }
             }
-            StepSource(delta) => {
-                if let Some(pos) = self
-                    .browser
-                    .step_source(delta, self.transport.playhead_us())
-                {
-                    self.transport.pause();
-                    self.preview_controller.seek_exact(pos);
-                }
-            }
+            StepSource(delta) => self.browser_step_source(delta),
             Scope => self.browser.cycle_source_scope(),
             Place(insert) => self.place_source(insert),
             Drop(payload, destination) => match payload {
@@ -276,6 +191,115 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    fn browser_jump_history(&mut self, index: usize) {
+        self.reset_scrub();
+        match self.engine.jump_to_history(index) {
+            Ok(_) => {
+                self.action_error = None;
+                let snapshot = self.engine.snapshot();
+                self.sync_after_engine_change(&snapshot);
+                self.record_autosave_op(
+                    kerframe_core::JournalOp::JumpToHistory { index },
+                    &snapshot,
+                );
+            }
+            Err(err) => self.record_action_error(err.to_string()),
+        }
+    }
+
+    fn browser_open_path(&mut self, path: PathBuf) -> Task<Message> {
+        let n = self.browser.begin_import_open(path.clone());
+        let dir = self.project_dir.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    importing::prepare_import(&path, dir.as_deref())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|v| v)
+            },
+            move |r| Message::Browser(Event::Prepared(n, Box::new(r))),
+        )
+    }
+
+    fn browser_prepared_import(
+        &mut self,
+        n: u64,
+        result: Box<Result<import_contract::PreparedImport, String>>,
+    ) {
+        if !self.browser.accepts_import_open(n) {
+            return;
+        }
+        match *result {
+            Ok(p) => {
+                if let Some(mut asset) = prepared_asset(p, self.engine.fresh_asset_id("source")) {
+                    if let Some(existing) = self
+                        .snapshot
+                        .project()
+                        .assets
+                        .values()
+                        .find(|a| a.fallback_absolute_path == asset.fallback_absolute_path)
+                    {
+                        asset = existing.as_ref().clone();
+                    }
+                    self.open_source(asset);
+                } else {
+                    self.record_action_error("Select a media file".into());
+                }
+            }
+            Err(err) => self.record_action_error(err),
+        }
+    }
+
+    fn browser_program_transition(&mut self, on: bool) {
+        match self
+            .browser
+            .program_transition(on, self.transport.playhead_us())
+        {
+            ProgramTransition::Enter => {
+                if self.active_interactive_edit().is_some_and(|edit| {
+                    edit.kind == crate::preview_control::InteractiveEditKind::Gizmo
+                }) {
+                    self.preview_controller.cancel_interactions(true);
+                }
+                self.enter_source_monitor()
+            }
+            ProgramTransition::Leave => self.restore_program_monitor(),
+            ProgramTransition::None => {}
+        }
+    }
+
+    fn browser_seek(&mut self, t: TimeUs) {
+        if let Some(pos) = self.browser.seek_source(t, self.transport.is_playing()) {
+            if self.transport.is_playing() {
+                self.transport.pause();
+            }
+            self.preview_controller.programmatic_seek(pos);
+        }
+    }
+
+    fn browser_seek_release(&mut self) {
+        if let Some(resume) = self.browser.release_source_scrub() {
+            self.preview_controller.finish_scrub_exact();
+            if resume {
+                self.reset_scrub();
+                self.preview_controller.toggle_playback();
+                self.browser.wake_cards_workers();
+            }
+        }
+    }
+
+    fn browser_step_source(&mut self, delta: i64) {
+        if let Some(pos) = self
+            .browser
+            .step_source(delta, self.transport.playhead_us())
+        {
+            self.transport.pause();
+            self.preview_controller.seek_exact(pos);
+        }
     }
 
     pub(crate) fn open_source(&mut self, asset: Asset) {
@@ -321,49 +345,31 @@ impl App {
     }
 
     fn place_source(&mut self, insert: bool) {
+        let Some(mut plan) = self.prepare_source_placement(insert) else {
+            return;
+        };
+        let snapshot = Arc::clone(&self.snapshot);
+        if plan.asset.kind.is_visual() {
+            self.append_source_video(&mut plan, snapshot.project());
+        }
+        let streams = plan.audio_streams.clone();
+        for stream_index in streams {
+            self.append_source_audio(&mut plan, snapshot.project(), stream_index);
+        }
+        self.finish_source_placement(plan);
+    }
+
+    fn prepare_source_placement(&mut self, insert: bool) -> Option<SourcePlacementPlan> {
         let placement = match self.browser.placement(self.transport.playhead_us()) {
             Ok(Some(placement)) => placement,
-            Ok(None) => return,
+            Ok(None) => return None,
             Err(message) => {
                 self.record_action_error(message.into());
-                return;
+                return None;
             }
         };
         let mut commands = Vec::new();
-        let project = self.snapshot.project();
-        let mut asset = placement.asset.clone();
-        if let Some(existing) = project.assets.values().find(|a| {
-            a.kind == asset.kind
-                && ((!asset.fallback_absolute_path.is_empty()
-                    && a.fallback_absolute_path == asset.fallback_absolute_path)
-                    || (a.id == asset.id && a.relative_path == asset.relative_path))
-        }) {
-            let (relative_path, fallback_absolute_path) =
-                import_contract::merge_existing_asset_paths(
-                    &existing.relative_path,
-                    &existing.fallback_absolute_path,
-                    &asset.relative_path,
-                    &asset.fallback_absolute_path,
-                );
-            if existing.metadata != asset.metadata
-                || existing.relative_path != relative_path
-                || existing.fallback_absolute_path != fallback_absolute_path
-                || existing.status != AssetStatus::Online
-            {
-                commands.push(EditCommand::RelinkAsset {
-                    asset_id: existing.id.clone(),
-                    relative_path,
-                    fallback_absolute_path,
-                    metadata: asset.metadata.clone(),
-                });
-            }
-            asset.id = existing.id.clone();
-        } else {
-            asset.id = self.engine.fresh_asset_id("source");
-            commands.push(EditCommand::AddAsset {
-                asset: asset.clone(),
-            });
-        }
+        let asset = self.resolve_placed_asset(placement.asset, &mut commands);
         let start = placement.timeline_start;
         let duration = (placement.end - placement.start).max(1);
         let source_in = if asset.kind.is_static() {
@@ -371,168 +377,132 @@ impl App {
         } else {
             placement.start
         };
-        let has_visual = asset.kind.is_visual();
-        let audio_streams: Vec<u32> = if matches!(asset.kind, AssetKind::Video | AssetKind::Audio) {
-            if asset.metadata.audio_streams.is_empty() {
-                if asset.kind == AssetKind::Audio {
-                    vec![0]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                asset
-                    .metadata
-                    .audio_streams
-                    .iter()
-                    .map(|stream| stream.stream_index)
-                    .collect()
-            }
-        } else {
-            Vec::new()
-        };
-        let first_audio_stream = audio_streams.first().copied();
-        let clip_count = usize::from(has_visual) + audio_streams.len();
+        let audio_streams = placement_audio_streams(&asset);
+        let clip_count = usize::from(asset.kind.is_visual()) + audio_streams.len();
         let link_group: Option<LinkGroupId> =
             (clip_count > 1).then(|| self.engine.fresh_link_group_id("source"));
-        let mut used_track_ids: Vec<TrackId> = Vec::new();
-        let mut first_insert = true;
-        let mut ripple_affected: Option<BTreeSet<TrackId>> = None;
-        if has_visual {
-            let track_id = project
-                .timeline
-                .tracks
-                .iter()
-                .find(|t| t.kind == TrackKind::Video && !t.locked)
-                .map(|t| t.id.clone())
-                .unwrap_or_else(|| {
-                    let id = self.engine.fresh_track_id("source_video");
-                    commands.push(EditCommand::AddTrack {
-                        track: Track::new(id.clone(), TrackKind::Video, "Source"),
-                    });
-                    id
-                });
-            used_track_ids.push(track_id.clone());
-            let mut clip = Clip::new_media(
-                self.engine.fresh_clip_id("source"),
-                asset.id.clone(),
-                start,
-                source_in,
-                duration,
-            );
-            if let Some(stream_index) = first_audio_stream {
-                clip.audio.stream_index = stream_index;
-            }
-            clip.link_group = link_group.clone();
-            commands.push(if insert {
-                if first_insert {
-                    first_insert = false;
-                    ripple_affected = Some(ripple_affected_tracks(
-                        project,
-                        &track_id,
-                        start,
-                        placement.scope,
-                    ));
-                    EditCommand::InsertClip {
-                        track_id,
-                        clip: Box::new(clip),
-                        ripple_scope: placement.scope,
-                    }
-                } else {
-                    let already_rippled = ripple_affected
-                        .as_ref()
-                        .is_some_and(|set| set.contains(&track_id));
-                    if placement.scope == RippleScope::AllUnlockedTracks
-                        || (placement.scope == RippleScope::LinkedTracks && already_rippled)
-                    {
-                        EditCommand::OverwriteClip {
-                            track_id,
-                            clip: Box::new(clip),
-                        }
-                    } else {
-                        EditCommand::InsertClip {
-                            track_id,
-                            clip: Box::new(clip),
-                            ripple_scope: RippleScope::TrackOnly,
-                        }
-                    }
-                }
-            } else {
-                EditCommand::OverwriteClip {
-                    track_id,
-                    clip: Box::new(clip),
-                }
+        Some(SourcePlacementPlan {
+            asset,
+            start,
+            duration,
+            source_in,
+            scope: placement.scope,
+            insert,
+            commands,
+            audio_streams,
+            link_group,
+            first_insert: true,
+            ripple_affected: None,
+            used_track_ids: Vec::new(),
+        })
+    }
+
+    fn resolve_placed_asset(&mut self, mut asset: Asset, commands: &mut Vec<EditCommand>) -> Asset {
+        let project = self.snapshot.project();
+        let Some(existing) = project.assets.values().find(|a| {
+            a.kind == asset.kind
+                && ((!asset.fallback_absolute_path.is_empty()
+                    && a.fallback_absolute_path == asset.fallback_absolute_path)
+                    || (a.id == asset.id && a.relative_path == asset.relative_path))
+        }) else {
+            asset.id = self.engine.fresh_asset_id("source");
+            commands.push(EditCommand::AddAsset {
+                asset: asset.clone(),
+            });
+            return asset;
+        };
+        let (relative_path, fallback_absolute_path) = import_contract::merge_existing_asset_paths(
+            &existing.relative_path,
+            &existing.fallback_absolute_path,
+            &asset.relative_path,
+            &asset.fallback_absolute_path,
+        );
+        if existing.metadata != asset.metadata
+            || existing.relative_path != relative_path
+            || existing.fallback_absolute_path != fallback_absolute_path
+            || existing.status != AssetStatus::Online
+        {
+            commands.push(EditCommand::RelinkAsset {
+                asset_id: existing.id.clone(),
+                relative_path,
+                fallback_absolute_path,
+                metadata: asset.metadata.clone(),
             });
         }
-        for stream_index in audio_streams {
-            let track_id = project
-                .timeline
-                .tracks
-                .iter()
-                .find(|t| {
-                    t.kind == TrackKind::Audio && !t.locked && !used_track_ids.contains(&t.id)
-                })
-                .map(|t| t.id.clone())
-                .unwrap_or_else(|| {
-                    let id = self
-                        .engine
-                        .fresh_track_id(&format!("source_audio_{stream_index}"));
-                    commands.push(EditCommand::AddTrack {
-                        track: Track::new(id.clone(), TrackKind::Audio, "Source Audio"),
-                    });
-                    id
+        asset.id = existing.id.clone();
+        asset
+    }
+
+    fn append_source_video(&mut self, plan: &mut SourcePlacementPlan, project: &Project) {
+        let track_id = project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Video && !t.locked)
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| {
+                let id = self.engine.fresh_track_id("source_video");
+                plan.commands.push(EditCommand::AddTrack {
+                    track: Track::new(id.clone(), TrackKind::Video, "Source"),
                 });
-            used_track_ids.push(track_id.clone());
-            let mut clip = Clip::new_media(
-                self.engine
-                    .fresh_clip_id(&format!("source_audio_{stream_index}")),
-                asset.id.clone(),
-                start,
-                source_in,
-                duration,
-            );
+                id
+            });
+        plan.used_track_ids.push(track_id.clone());
+        let mut clip = Clip::new_media(
+            self.engine.fresh_clip_id("source"),
+            plan.asset.id.clone(),
+            plan.start,
+            plan.source_in,
+            plan.duration,
+        );
+        if let Some(stream_index) = plan.audio_streams.first().copied() {
             clip.audio.stream_index = stream_index;
-            clip.link_group = link_group.clone();
-            commands.push(if insert {
-                if first_insert {
-                    first_insert = false;
-                    ripple_affected = Some(ripple_affected_tracks(
-                        project,
-                        &track_id,
-                        start,
-                        placement.scope,
-                    ));
-                    EditCommand::InsertClip {
-                        track_id,
-                        clip: Box::new(clip),
-                        ripple_scope: placement.scope,
-                    }
-                } else {
-                    let already_rippled = ripple_affected
-                        .as_ref()
-                        .is_some_and(|set| set.contains(&track_id));
-                    if placement.scope == RippleScope::AllUnlockedTracks
-                        || (placement.scope == RippleScope::LinkedTracks && already_rippled)
-                    {
-                        EditCommand::OverwriteClip {
-                            track_id,
-                            clip: Box::new(clip),
-                        }
-                    } else {
-                        EditCommand::InsertClip {
-                            track_id,
-                            clip: Box::new(clip),
-                            ripple_scope: RippleScope::TrackOnly,
-                        }
-                    }
-                }
-            } else {
-                EditCommand::OverwriteClip {
-                    track_id,
-                    clip: Box::new(clip),
-                }
-            });
         }
-        if commands.iter().all(|command| {
+        clip.link_group = plan.link_group.clone();
+        let command = plan.clip_command(project, track_id, clip);
+        plan.commands.push(command);
+    }
+
+    fn append_source_audio(
+        &mut self,
+        plan: &mut SourcePlacementPlan,
+        project: &Project,
+        stream_index: u32,
+    ) {
+        let track_id = project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| {
+                t.kind == TrackKind::Audio && !t.locked && !plan.used_track_ids.contains(&t.id)
+            })
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| {
+                let id = self
+                    .engine
+                    .fresh_track_id(&format!("source_audio_{stream_index}"));
+                plan.commands.push(EditCommand::AddTrack {
+                    track: Track::new(id.clone(), TrackKind::Audio, "Source Audio"),
+                });
+                id
+            });
+        plan.used_track_ids.push(track_id.clone());
+        let mut clip = Clip::new_media(
+            self.engine
+                .fresh_clip_id(&format!("source_audio_{stream_index}")),
+            plan.asset.id.clone(),
+            plan.start,
+            plan.source_in,
+            plan.duration,
+        );
+        clip.audio.stream_index = stream_index;
+        clip.link_group = plan.link_group.clone();
+        let command = plan.clip_command(project, track_id, clip);
+        plan.commands.push(command);
+    }
+
+    fn finish_source_placement(&mut self, plan: SourcePlacementPlan) {
+        if plan.commands.iter().all(|command| {
             !matches!(
                 command,
                 EditCommand::InsertClip { .. } | EditCommand::OverwriteClip { .. }
@@ -543,9 +513,9 @@ impl App {
         }
         if self
             .apply_transaction(Transaction::new(
-                if insert { "Insert" } else { "Overwrite" },
+                if plan.insert { "Insert" } else { "Overwrite" },
                 EditSource::Human,
-                commands,
+                plan.commands,
             ))
             .is_ok()
         {
@@ -553,4 +523,78 @@ impl App {
             self.restore_program_monitor();
         }
     }
+}
+
+struct SourcePlacementPlan {
+    asset: Asset,
+    start: TimeUs,
+    duration: TimeUs,
+    source_in: TimeUs,
+    scope: RippleScope,
+    insert: bool,
+    commands: Vec<EditCommand>,
+    audio_streams: Vec<u32>,
+    link_group: Option<LinkGroupId>,
+    first_insert: bool,
+    ripple_affected: Option<BTreeSet<TrackId>>,
+    used_track_ids: Vec<TrackId>,
+}
+
+impl SourcePlacementPlan {
+    fn clip_command(&mut self, project: &Project, track_id: TrackId, clip: Clip) -> EditCommand {
+        if !self.insert {
+            return EditCommand::OverwriteClip {
+                track_id,
+                clip: Box::new(clip),
+            };
+        }
+        if self.first_insert {
+            self.first_insert = false;
+            self.ripple_affected = Some(ripple_affected_tracks(
+                project, &track_id, self.start, self.scope,
+            ));
+            return EditCommand::InsertClip {
+                track_id,
+                clip: Box::new(clip),
+                ripple_scope: self.scope,
+            };
+        }
+        let already_rippled = self
+            .ripple_affected
+            .as_ref()
+            .is_some_and(|set| set.contains(&track_id));
+        if self.scope == RippleScope::AllUnlockedTracks
+            || (self.scope == RippleScope::LinkedTracks && already_rippled)
+        {
+            EditCommand::OverwriteClip {
+                track_id,
+                clip: Box::new(clip),
+            }
+        } else {
+            EditCommand::InsertClip {
+                track_id,
+                clip: Box::new(clip),
+                ripple_scope: RippleScope::TrackOnly,
+            }
+        }
+    }
+}
+
+fn placement_audio_streams(asset: &Asset) -> Vec<u32> {
+    if !matches!(asset.kind, AssetKind::Video | AssetKind::Audio) {
+        return Vec::new();
+    }
+    if asset.metadata.audio_streams.is_empty() {
+        return if asset.kind == AssetKind::Audio {
+            vec![0]
+        } else {
+            Vec::new()
+        };
+    }
+    asset
+        .metadata
+        .audio_streams
+        .iter()
+        .map(|stream| stream.stream_index)
+        .collect()
 }

@@ -638,22 +638,29 @@ mod tests {
         );
     }
 
+    fn tooltip_text(text: &'static str, delay: Option<Duration>) -> TestElement<'static> {
+        let style = container::Style::default();
+        let mut config = TooltipConfig::new(
+            crate::fonts::GEIST_MONO,
+            11.0,
+            Color::BLACK,
+            style,
+            4.0,
+            4.0,
+        );
+        if let Some(delay) = delay {
+            config = config.with_delay(delay);
+        }
+        ElidedText::new(text, 11.0, crate::fonts::GEIST_MONO, Color::BLACK)
+            .with_tooltip(config)
+            .into()
+    }
+
     #[test]
-    fn truncation_requires_delay_and_untruncated_text_has_no_overlay() {
+    fn untruncated_text_has_no_overlay() {
         fonts();
         let renderer = renderer();
-        let style = container::Style::default();
-        let mut untruncated: TestElement<'_> =
-            ElidedText::new("Audio: ready", 11.0, crate::fonts::GEIST_MONO, Color::BLACK)
-                .with_tooltip(TooltipConfig::new(
-                    crate::fonts::GEIST_MONO,
-                    11.0,
-                    Color::BLACK,
-                    style,
-                    4.0,
-                    4.0,
-                ))
-                .into();
+        let mut untruncated = tooltip_text("Audio: ready", None);
         let mut tree = Tree::new(untruncated.as_widget());
         let node = layout_element(&mut untruncated, &mut tree, &renderer, 400.0);
         let viewport = Rectangle::with_size(Size::new(400.0, 40.0));
@@ -686,29 +693,24 @@ mod tests {
             tree.state.downcast_ref::<ElidedState>().hover,
             HoverState::Idle
         ));
+    }
 
-        let mut truncated: TestElement<'_> = ElidedText::new(
+    #[test]
+    fn truncation_requires_delay_and_shows_overlay() {
+        fonts();
+        let renderer = renderer();
+        let mut truncated = tooltip_text(
             "Audio unavailable: very long async device failure message",
-            11.0,
-            crate::fonts::GEIST_MONO,
-            Color::BLACK,
-        )
-        .with_tooltip(
-            TooltipConfig::new(
-                crate::fonts::GEIST_MONO,
-                11.0,
-                Color::BLACK,
-                style,
-                4.0,
-                4.0,
-            )
-            .with_delay(Duration::from_millis(20)),
-        )
-        .into();
+            Some(Duration::from_millis(20)),
+        );
         let mut tree = Tree::new(truncated.as_widget());
         let node = layout_element(&mut truncated, &mut tree, &renderer, 80.0);
+        let viewport = Rectangle::with_size(Size::new(400.0, 40.0));
         assert!(tree.state.downcast_ref::<ElidedState>().truncated);
         let cursor = mouse::Cursor::Available(Point::new(5.0, node.size().height / 2.0));
+        let hover = iced::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(5.0, 10.0),
+        });
         let _ = update_element(
             &mut truncated,
             &mut tree,

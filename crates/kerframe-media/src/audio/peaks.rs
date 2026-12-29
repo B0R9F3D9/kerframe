@@ -844,6 +844,74 @@ pub fn load_or_compute_peaks_in_cache_dir(
     )
 }
 
+struct CachedPeaksRead<'a> {
+    cache_path: &'a Path,
+    asset_id: &'a AssetId,
+    path_hash: [u8; 8],
+    fingerprint: Option<&'a SourceFingerprint>,
+    step_ms: u32,
+}
+
+fn open_peaks_cache_for_step(
+    cache_path: &Path,
+    step_ms: u32,
+) -> Option<(std::fs::File, PeaksHeader)> {
+    if !cache_path.is_file() {
+        return None;
+    }
+    let (file, header) = match open_validated_peaks_file(cache_path) {
+        Ok(opened) => opened,
+        Err(err) => {
+            tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks cache; recomputing");
+            return None;
+        }
+    };
+    if header.step_ms != step_ms {
+        tracing::warn!(
+            path = %cache_path.display(),
+            "peaks cache step_ms mismatch; recomputing"
+        );
+        return None;
+    }
+    Some((file, header))
+}
+
+fn cached_peaks_fingerprint_matches(query: &CachedPeaksRead<'_>, header: &PeaksHeader) -> bool {
+    if query
+        .fingerprint
+        .is_some_and(|fp| header.matches_source(query.path_hash, fp))
+    {
+        return true;
+    }
+    tracing::warn!(
+        path = %query.cache_path.display(),
+        "peaks cache source fingerprint mismatch; recomputing"
+    );
+    false
+}
+
+fn read_cached_peaks(query: &CachedPeaksRead<'_>) -> Option<AudioPeaks> {
+    let cache_path = query.cache_path;
+    let (mut file, header) = open_peaks_cache_for_step(cache_path, query.step_ms)?;
+    if !cached_peaks_fingerprint_matches(query, &header) {
+        return None;
+    }
+    let peaks = match read_peaks_level_from_file(&mut file, &header, cache_path, 0) {
+        Ok(peaks) => peaks,
+        Err(err) => {
+            tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks payload; recomputing");
+            return None;
+        }
+    };
+    let duration_us = duration_from_samples(header.total_samples, header.sample_rate);
+    Some(AudioPeaks::new(
+        query.asset_id.clone(),
+        header.step_ms,
+        duration_us,
+        peaks,
+    ))
+}
+
 fn load_or_compute_peaks_with_cache_dir(
     asset: &Asset,
     source_path: &Path,
@@ -856,47 +924,16 @@ fn load_or_compute_peaks_with_cache_dir(
     let cache_path =
         cache_dir.map(|dir| peaks_cache_path_in_cache_dir(dir, source_path, stream_index));
 
-    if let Some(cache_path) = cache_path.as_ref()
-        && cache_path.is_file()
-    {
-        match open_validated_peaks_file(cache_path) {
-            Ok((mut file, header))
-                if header.step_ms == step_ms
-                    && fingerprint
-                        .as_ref()
-                        .is_some_and(|fp| header.matches_source(path_hash, fp)) =>
-            {
-                match read_peaks_level_from_file(&mut file, &header, cache_path, 0) {
-                    Ok(peaks) => {
-                        let duration_us =
-                            duration_from_samples(header.total_samples, header.sample_rate);
-                        return Ok(AudioPeaks::new(
-                            asset.id.clone(),
-                            header.step_ms,
-                            duration_us,
-                            peaks,
-                        ));
-                    }
-                    Err(err) => {
-                        tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks payload; recomputing");
-                    }
-                }
-            }
-            Ok((_, header)) if header.step_ms != step_ms => {
-                tracing::warn!(
-                    path = %cache_path.display(),
-                    "peaks cache step_ms mismatch; recomputing"
-                );
-            }
-            Ok(_) => {
-                tracing::warn!(
-                    path = %cache_path.display(),
-                    "peaks cache source fingerprint mismatch; recomputing"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks cache; recomputing");
-            }
+    if let Some(cache_path) = cache_path.as_ref() {
+        let query = CachedPeaksRead {
+            cache_path,
+            asset_id: &asset.id,
+            path_hash,
+            fingerprint: fingerprint.as_ref(),
+            step_ms,
+        };
+        if let Some(peaks) = read_cached_peaks(&query) {
+            return Ok(peaks);
         }
     }
 
@@ -979,6 +1016,59 @@ pub fn load_or_compute_peaks_level_in_cache_dir(
     )
 }
 
+struct PeaksCacheLookup<'a> {
+    cache_path: &'a Path,
+    step_ms: u32,
+    path_hash: [u8; 8],
+    fingerprint: &'a SourceFingerprint,
+    desired_level: u16,
+}
+
+fn cached_level_metadata_matches(header: &PeaksHeader, lookup: &PeaksCacheLookup<'_>) -> bool {
+    if header.step_ms == lookup.step_ms
+        && header.matches_source(lookup.path_hash, lookup.fingerprint)
+    {
+        return true;
+    }
+    tracing::warn!(
+        path = %lookup.cache_path.display(),
+        "peaks cache metadata mismatch; recomputing"
+    );
+    false
+}
+
+fn cached_level_index(header: &PeaksHeader, desired_level: u16) -> u16 {
+    if header.count == 0 {
+        0
+    } else {
+        desired_level.min(header.level_count.saturating_sub(1))
+    }
+}
+
+fn read_cached_peaks_level(
+    lookup: &PeaksCacheLookup<'_>,
+    asset_fingerprint: AssetFingerprint,
+) -> Option<PeaksLevel> {
+    let cache_path = lookup.cache_path;
+    let (mut file, header) = open_peaks_cache_for_step(cache_path, lookup.step_ms)?;
+    if !cached_level_metadata_matches(&header, lookup) {
+        return None;
+    }
+    let level = cached_level_index(&header, lookup.desired_level);
+    match read_peaks_level_blocks_from_file(&mut file, &header, cache_path, level) {
+        Ok(blocks) => Some(PeaksLevel {
+            asset_fingerprint,
+            header,
+            level,
+            blocks,
+        }),
+        Err(err) => {
+            tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks level; recomputing");
+            None
+        }
+    }
+}
+
 fn load_or_compute_peaks_level_with_cache_dir(
     asset: &Asset,
     project_dir: Option<&Path>,
@@ -999,42 +1089,19 @@ fn load_or_compute_peaks_level_with_cache_dir(
     let cache_path =
         cache_dir.map(|dir| peaks_cache_path_in_cache_dir(dir, &source_path, stream_index));
 
-    if let Some(cache_path) = cache_path.as_ref()
-        && cache_path.is_file()
+    if let Some(cache_path) = cache_path.as_deref()
+        && let Some(level) = read_cached_peaks_level(
+            &PeaksCacheLookup {
+                cache_path,
+                step_ms,
+                path_hash,
+                fingerprint: &fingerprint,
+                desired_level,
+            },
+            fingerprint_id,
+        )
     {
-        match open_validated_peaks_file(cache_path) {
-            Ok((mut file, header))
-                if header.step_ms == step_ms && header.matches_source(path_hash, &fingerprint) =>
-            {
-                let level = if header.count == 0 {
-                    0
-                } else {
-                    desired_level.min(header.level_count.saturating_sub(1))
-                };
-                match read_peaks_level_blocks_from_file(&mut file, &header, cache_path, level) {
-                    Ok(blocks) => {
-                        return Ok(PeaksLevel {
-                            asset_fingerprint: fingerprint_id,
-                            header,
-                            level,
-                            blocks,
-                        });
-                    }
-                    Err(err) => {
-                        tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks level; recomputing");
-                    }
-                }
-            }
-            Ok(_) => {
-                tracing::warn!(
-                    path = %cache_path.display(),
-                    "peaks cache metadata mismatch; recomputing"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks cache; recomputing");
-            }
-        }
+        return Ok(level);
     }
 
     let computed =
@@ -1338,7 +1405,7 @@ mod tests {
     };
     use crate::contract::MediaError;
     use kerframe_core::{AssetId, AudioPeak, AudioPeaks};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1370,7 +1437,7 @@ mod tests {
         Ok(())
     }
 
-    fn temp_dir(name: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    fn temp_dir(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -1391,20 +1458,8 @@ mod tests {
         assert_eq!(duration_from_samples(1, 0), 0);
     }
 
-    #[test]
-    fn quantizes_and_builds_mipmap_pyramid_in_binary_v1() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let dir = temp_dir("mipmap")?;
-        let source_a = dir.join("clip.wav");
-        let source_b = dir.join("clip.s2");
-        let cache_a = peaks_cache_path_in_cache_dir(&dir, &source_a, 0);
-        let cache_b = peaks_cache_path_in_cache_dir(&dir, &source_b, 0);
-        let cache_s2 = peaks_cache_path_in_cache_dir(&dir, &source_a, 2);
-        assert_ne!(cache_a, cache_b);
-        assert_ne!(cache_a, cache_s2);
-        assert!(cache_s2.to_string_lossy().ends_with("-s2.peaks"));
-
-        let samples: Vec<AudioPeak> = vec![
+    fn sample_peaks() -> Vec<AudioPeak> {
+        vec![
             AudioPeak {
                 min: -0.2,
                 max: 0.3,
@@ -1422,7 +1477,14 @@ mod tests {
                 max: 0.2,
             },
             AudioPeak { min: 0.0, max: 0.1 },
-        ];
+        ]
+    }
+
+    fn write_sample_binary_peaks(
+        dir: &Path,
+    ) -> Result<(PathBuf, Vec<AudioPeak>), Box<dyn std::error::Error>> {
+        let source_a = dir.join("clip.wav");
+        let samples = sample_peaks();
         let peaks = AudioPeaks::new(AssetId::from("a"), 10, 50_000, samples.clone());
         let file_path = dir.join("test.peaks");
         write_binary_peaks_file(
@@ -1434,7 +1496,38 @@ mod tests {
             48_000,
             2400,
         )?;
+        Ok((file_path, samples))
+    }
 
+    fn assert_corrupted_header_rejected(
+        file_path: &Path,
+        raw: &[u8],
+        patch: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut bytes = raw.to_vec();
+        patch(&mut bytes);
+        std::fs::write(file_path, &bytes)?;
+        assert!(matches!(
+            load_peaks_header(file_path),
+            Err(MediaError::InvalidData(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn quantized_binary_v1_header_and_luma_level_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("mipmap")?;
+        let source_a = dir.join("clip.wav");
+        let source_b = dir.join("clip.s2");
+        let cache_a = peaks_cache_path_in_cache_dir(&dir, &source_a, 0);
+        let cache_b = peaks_cache_path_in_cache_dir(&dir, &source_b, 0);
+        let cache_s2 = peaks_cache_path_in_cache_dir(&dir, &source_a, 2);
+        assert_ne!(cache_a, cache_b);
+        assert_ne!(cache_a, cache_s2);
+        assert!(cache_s2.to_string_lossy().ends_with("-s2.peaks"));
+
+        let (file_path, samples) = write_sample_binary_peaks(&dir)?;
         let header = load_peaks_header(&file_path)?;
         assert_eq!(header.version, PEAKS_VERSION);
         assert_eq!(header.header_size, PEAKS_HEADER_SIZE);
@@ -1467,6 +1560,14 @@ mod tests {
             quantize_peak_sample(lvl_root[0].max),
             quantize_peak_sample(0.9)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn mipmap_levels_preserve_min_max_across_odd_tails() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("mipmap-levels")?;
+        let (file_path, _) = write_sample_binary_peaks(&dir)?;
 
         assert_eq!(select_peaks_level_for_viewport(5, 10), (0, 5));
         assert_eq!(select_peaks_level_for_viewport(5, 3), (1, 3));
@@ -1505,6 +1606,16 @@ mod tests {
             load_peaks_level(&file_path, 4),
             Err(MediaError::InvalidData(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn peaks_cache_roundtrips_step_aligned_and_unaligned_durations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("cache-roundtrip")?;
+        let (file_path, samples) = write_sample_binary_peaks(&dir)?;
+        let (_, lvl0) = load_peaks_level(&file_path, 0)?;
 
         let loaded = load_peaks_cache(&file_path)?;
         assert_eq!(loaded.step_ms, 10);
@@ -1517,57 +1628,37 @@ mod tests {
         save_peaks_cache(&unaligned_path, &unaligned)?;
         let loaded_unaligned = load_peaks_cache(&unaligned_path)?;
         assert_eq!(loaded_unaligned.duration_us, 43_210);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
-        // Reject corrupt version, header_size, step_ms=0, level_count mismatch and trailing EOF bytes.
-        let mut bad_version = raw.clone();
-        bad_version[4..6].copy_from_slice(&2u16.to_le_bytes());
-        std::fs::write(&file_path, &bad_version)?;
-        assert!(matches!(
-            load_peaks_header(&file_path),
-            Err(MediaError::InvalidData(_))
-        ));
+    #[test]
+    fn rejects_corrupt_binary_peaks_headers_and_truncation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("corrupt")?;
+        let (file_path, _) = write_sample_binary_peaks(&dir)?;
+        let raw = std::fs::read(&file_path)?;
 
-        let mut bad_header_size = raw.clone();
-        bad_header_size[6..8].copy_from_slice(&64u16.to_le_bytes());
-        std::fs::write(&file_path, &bad_header_size)?;
-        assert!(matches!(
-            load_peaks_header(&file_path),
-            Err(MediaError::InvalidData(_))
-        ));
-
-        let mut bad_step = raw.clone();
-        bad_step[8..12].copy_from_slice(&0u32.to_le_bytes());
-        std::fs::write(&file_path, &bad_step)?;
-        assert!(matches!(
-            load_peaks_header(&file_path),
-            Err(MediaError::InvalidData(_))
-        ));
-
-        let mut bad_levels = raw.clone();
-        bad_levels[16..18].copy_from_slice(&99u16.to_le_bytes());
-        std::fs::write(&file_path, &bad_levels)?;
-        assert!(matches!(
-            load_peaks_header(&file_path),
-            Err(MediaError::InvalidData(_))
-        ));
-
-        let mut trailing_garbage = raw.clone();
-        trailing_garbage.extend_from_slice(b"junk");
-        std::fs::write(&file_path, &trailing_garbage)?;
-        assert!(matches!(
-            load_peaks_header(&file_path),
-            Err(MediaError::InvalidData(_))
-        ));
+        assert_corrupted_header_rejected(&file_path, &raw, |bytes| {
+            bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
+        })?;
+        assert_corrupted_header_rejected(&file_path, &raw, |bytes| {
+            bytes[6..8].copy_from_slice(&64u16.to_le_bytes());
+        })?;
+        assert_corrupted_header_rejected(&file_path, &raw, |bytes| {
+            bytes[8..12].copy_from_slice(&0u32.to_le_bytes());
+        })?;
+        assert_corrupted_header_rejected(&file_path, &raw, |bytes| {
+            bytes[16..18].copy_from_slice(&99u16.to_le_bytes());
+        })?;
+        assert_corrupted_header_rejected(&file_path, &raw, |bytes| {
+            bytes.extend_from_slice(b"junk");
+        })?;
+        assert_corrupted_header_rejected(&file_path, &raw, |bytes| {
+            bytes[0] = b'X';
+        })?;
 
         // Corrupt bytes / bad magic / truncated file are rejected without panic.
-        let mut bad_magic = raw.clone();
-        bad_magic[0] = b'X';
-        std::fs::write(&file_path, &bad_magic)?;
-        assert!(matches!(
-            load_peaks_header(&file_path),
-            Err(MediaError::InvalidData(_))
-        ));
-
         std::fs::write(&file_path, &raw[..raw.len() - 4])?;
         assert!(matches!(
             load_peaks_level(&file_path, 0),

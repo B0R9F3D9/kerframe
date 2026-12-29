@@ -12,8 +12,33 @@ fn marker(id: &str, time_us: i64, name: &str) -> Marker {
     Marker::new(MarkerId::from(id), time_us, name)
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn markers_engine() -> ProjectEngine {
+    let mut engine = ProjectEngine::new(Project::new(CanvasSettings::default())).unwrap();
+    engine
+        .apply(tx(
+            "add markers",
+            vec![
+                EditCommand::AddMarker {
+                    marker: marker("late", 5_000_000, "Late"),
+                },
+                EditCommand::AddMarker {
+                    marker: Marker {
+                        color: Some(MarkerColor::Teal),
+                        ..marker("early", 1_000_000, "Early")
+                    },
+                },
+            ],
+        ))
+        .unwrap();
+    engine
+}
+
 #[test]
-fn marker_commands_sort_validate_undo_redo_and_retire_ids() {
+fn marker_add_sorts_and_rejects_invalid_atomically() {
     let mut engine = ProjectEngine::new(Project::new(CanvasSettings::default())).unwrap();
     let outcome = engine
         .apply(tx(
@@ -93,6 +118,11 @@ fn marker_commands_sort_validate_undo_redo_and_retire_ids() {
             .is_err()
     );
     assert_eq!(engine.revision(), 1);
+}
+
+#[test]
+fn marker_edit_move_remove_retire_and_undo_redo() {
+    let mut engine = markers_engine();
 
     // Label, color and move keep markers sorted by time.
     engine

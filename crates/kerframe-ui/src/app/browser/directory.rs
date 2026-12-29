@@ -42,10 +42,6 @@ impl EntryKind {
     }
 
     pub(super) fn from_name(name: &[u8]) -> Self {
-        let Some(dot) = name.iter().rposition(|byte| *byte == b'.') else {
-            return Self::Other;
-        };
-        let ext = &name[dot + 1..];
         const KINDS: [(EntryKind, &[&[u8]]); 5] = [
             (
                 EntryKind::Video,
@@ -64,6 +60,11 @@ impl EntryKind {
             (EntryKind::Luts, &[b"cube"]),
             (EntryKind::Subtitles, &[b"srt", b"ass", b"ssa"]),
         ];
+
+        let Some(dot) = name.iter().rposition(|byte| *byte == b'.') else {
+            return Self::Other;
+        };
+        let ext = &name[dot + 1..];
         for (kind, extensions) in KINDS {
             if extensions
                 .iter()
@@ -217,7 +218,6 @@ impl DirSnapshot {
 }
 
 pub(super) fn category(path: &Path) -> &'static str {
-    let ext = path.extension().unwrap_or_default().as_encoded_bytes();
     const KINDS: [(EntryKind, &[&[u8]]); 5] = [
         (
             EntryKind::Video,
@@ -236,6 +236,8 @@ pub(super) fn category(path: &Path) -> &'static str {
         (EntryKind::Luts, &[b"cube"]),
         (EntryKind::Subtitles, &[b"srt", b"ass", b"ssa"]),
     ];
+
+    let ext = path.extension().unwrap_or_default().as_encoded_bytes();
     for (kind, extensions) in KINDS {
         if extensions
             .iter()
@@ -641,6 +643,45 @@ fn list_with_scratch(
     scratch.order.clear();
     let mut names = String::with_capacity(4096);
     let mut hot = Vec::with_capacity(256);
+    scan_directory_entries(dir, generation, n, scratch, &mut names, &mut hot)?;
+    if cancelled(generation, n) {
+        return Err("Cancelled".into());
+    }
+    sort_scanned_entries(&mut scratch.order, &hot, &names);
+    if cancelled(generation, n) {
+        return Err("Cancelled".into());
+    }
+    let mut sorted_hot: Vec<FileHot> = scratch
+        .order
+        .iter()
+        .filter_map(|&index| hot.get(index as usize).copied())
+        .collect();
+    let mut groups = collect_sequence_groups(scratch);
+    groups.sort_unstable_by(|left, right| {
+        cmp_seq_key(&left.0, &right.0, &names)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    mark_sequence_groups(&mut sorted_hot, &groups, &names);
+    if cancelled(generation, n) {
+        return Err("Cancelled".into());
+    }
+    Ok(Arc::new(DirSnapshot {
+        dir: dir.to_path_buf(),
+        root_view: false,
+        names,
+        hot: sorted_hot,
+    }))
+}
+
+fn scan_directory_entries(
+    dir: &Path,
+    generation: &AtomicU64,
+    n: u64,
+    scratch: &mut ScanScratch,
+    names: &mut String,
+    hot: &mut Vec<FileHot>,
+) -> Result<(), String> {
     for (index, entry) in std::fs::read_dir(dir)
         .map_err(|error| error.to_string())?
         .enumerate()
@@ -663,7 +704,7 @@ fn list_with_scratch(
         };
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
-        let Some((name_off, name_len)) = push_name(&mut names, &name) else {
+        let Some((name_off, name_len)) = push_name(names, &name) else {
             continue;
         };
         let kind = if is_dir {
@@ -687,18 +728,18 @@ fn list_with_scratch(
             flags: 0,
         });
     }
-    if cancelled(generation, n) {
-        return Err("Cancelled".into());
-    }
-    let name_of = |item: &FileHot| -> &[u8] {
-        let start = item.name_off as usize;
-        let end = start.saturating_add(item.name_len as usize);
-        names.get(start..end).unwrap_or("").as_bytes()
-    };
-    scratch
-        .order
-        .extend(0..u32::try_from(hot.len()).unwrap_or(0));
-    scratch.order.sort_unstable_by(|&a, &b| {
+    Ok(())
+}
+
+fn entry_name<'a>(item: &FileHot, names: &'a str) -> &'a [u8] {
+    let start = item.name_off as usize;
+    let end = start.saturating_add(item.name_len as usize);
+    names.get(start..end).unwrap_or("").as_bytes()
+}
+
+fn sort_scanned_entries(order: &mut Vec<u32>, hot: &[FileHot], names: &str) {
+    order.extend(0..u32::try_from(hot.len()).unwrap_or(0));
+    order.sort_unstable_by(|&a, &b| {
         let Some(left) = hot.get(a as usize).copied() else {
             return Ordering::Equal;
         };
@@ -709,32 +750,26 @@ fn list_with_scratch(
         let right_folder = right.kind == EntryKind::Folder;
         right_folder
             .cmp(&left_folder)
-            .then_with(|| natural_cmp(name_of(&left), name_of(&right)))
-            .then_with(|| name_of(&left).cmp(name_of(&right)))
+            .then_with(|| natural_cmp(entry_name(&left, names), entry_name(&right, names)))
+            .then_with(|| entry_name(&left, names).cmp(entry_name(&right, names)))
     });
-    if cancelled(generation, n) {
-        return Err("Cancelled".into());
-    }
-    let mut sorted_hot: Vec<FileHot> = scratch
-        .order
-        .iter()
-        .filter_map(|&index| hot.get(index as usize).copied())
-        .collect();
+}
+
+fn collect_sequence_groups(scratch: &ScanScratch) -> Vec<(SeqKey, u64, usize)> {
     let mut groups: Vec<(SeqKey, u64, usize)> = Vec::new();
     for (position, &order_index) in scratch.order.iter().enumerate() {
         if let Some(Some((key, number))) = scratch.seq.get(order_index as usize) {
             groups.push((*key, *number, position));
         }
     }
-    groups.sort_unstable_by(|left, right| {
-        cmp_seq_key(&left.0, &right.0, &names)
-            .then_with(|| left.1.cmp(&right.1))
-            .then_with(|| left.2.cmp(&right.2))
-    });
+    groups
+}
+
+fn mark_sequence_groups(sorted_hot: &mut [FileHot], groups: &[(SeqKey, u64, usize)], names: &str) {
     let mut index = 0usize;
     while index < groups.len() {
         let mut end = index + 1;
-        while end < groups.len() && cmp_seq_key(&groups[index].0, &groups[end].0, &names).is_eq() {
+        while end < groups.len() && cmp_seq_key(&groups[index].0, &groups[end].0, names).is_eq() {
             end += 1;
         }
         if end - index >= 2 {
@@ -765,15 +800,6 @@ fn list_with_scratch(
         }
         index = end;
     }
-    if cancelled(generation, n) {
-        return Err("Cancelled".into());
-    }
-    Ok(Arc::new(DirSnapshot {
-        dir: dir.to_path_buf(),
-        root_view: false,
-        names,
-        hot: sorted_hot,
-    }))
 }
 
 pub(super) fn watch(path: &Path) -> impl iced::futures::Stream<Item = Message> + use<> {

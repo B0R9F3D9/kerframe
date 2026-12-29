@@ -1310,106 +1310,137 @@ impl Transport {
                 name,
                 sample_rate,
                 channels,
-            } => {
-                if event.command_id != expected {
-                    if control.recovery != Some((event.command_id, expected))
-                        || !self.is_playing()
-                        || !self.silent_running()
-                    {
-                        return false;
-                    }
-                    control.recovery = None;
-                    if let Some(sync) = self.sync.load_full()
-                        && !self.send_command_locked(
-                            &sync,
-                            PlaybackCommand::Locate {
-                                timeline_us: self.current_position(),
-                                rate: self.stored_rate(),
-                            },
-                            expected,
-                        )
-                    {
-                        return false;
-                    }
-                }
-                self.device_unavailable.store(false, Ordering::Release);
-                let _ = channels;
-                let status = format!(
-                    "Audio: {name} {}",
-                    crate::format::sample_rate_khz(sample_rate)
-                );
-                self.set_status(status.clone());
-                *self
-                    .last_device_status
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(status);
-                self.notify.notify_one();
-                false
-            }
+            } => self.apply_device_event(
+                &mut control,
+                event.command_id,
+                expected,
+                &name,
+                sample_rate,
+                channels,
+            ),
             PlaybackEvent::WaitingForDevice => {
-                if event.command_id != expected {
-                    return false;
-                }
-                self.device_unavailable.store(true, Ordering::Release);
-                *self
-                    .last_device_status
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                if self.is_playing() && self.preroll_token.load(Ordering::Acquire) == 0 {
-                    let reserved = self.reserve_recovery_token_locked();
-                    control.recovery = Some((event.command_id, reserved));
-                }
-                self.set_status("Audio: waiting for output device");
-                self.notify.notify_one();
-                false
+                self.apply_waiting_for_device(&mut control, event.command_id, expected)
             }
-            PlaybackEvent::EndOfInput => {
-                if event.command_id != expected {
-                    return false;
-                }
-                let position = self.last_valid_position_locked();
-                self.anchor_us.store(position, Ordering::Release);
-                if self.is_playing()
-                    && let Some((a, b)) = self.loop_range()
-                {
-                    let rate = self.stored_rate();
-                    let target = if rate.numerator() < 0 { b } else { a };
-                    self.restart_locked_with_rate(target, rate);
-                    return true;
-                }
-                let was_playing = self.playing.load(Ordering::Acquire);
-                self.silent.store(None);
-                self.silent_end_pending.store(false, Ordering::Release);
-                if was_playing {
-                    self.set_stored_rate(ShuttleRate::PAUSED);
-                    self.playing.store(false, Ordering::Release);
-                }
-                self.set_status("End of input");
-                self.notify.notify_one();
-                true
-            }
+            PlaybackEvent::EndOfInput => self.apply_end_of_input(event.command_id, expected),
             PlaybackEvent::Fault(message) => {
-                // Source construction can fail before the worker receives its first command.
-                if event.command_id != 0 && event.command_id != expected {
-                    return false;
-                }
-                let position = self.last_valid_position_locked();
-                self.anchor_us.store(position, Ordering::Release);
-                self.silent.store(None);
-                self.silent_end_pending.store(false, Ordering::Release);
-                self.playing.store(false, Ordering::Release);
-                self.worker_fault_reported.store(true, Ordering::Release);
-                self.set_stored_rate(ShuttleRate::PAUSED);
-                *self
-                    .last_device_status
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                tracing::warn!(%message, "audio transport fault; paused");
-                self.set_status(format!("Audio fault: {message}"));
-                self.notify.notify_one();
-                true
+                self.apply_fault_event(event.command_id, expected, &message)
             }
         }
+    }
+
+    fn apply_device_event(
+        &self,
+        control: &mut Control,
+        command_id: u64,
+        expected: u64,
+        name: &str,
+        sample_rate: u32,
+        channels: u16,
+    ) -> bool {
+        if command_id != expected {
+            if control.recovery != Some((command_id, expected))
+                || !self.is_playing()
+                || !self.silent_running()
+            {
+                return false;
+            }
+            control.recovery = None;
+            if let Some(sync) = self.sync.load_full()
+                && !self.send_command_locked(
+                    &sync,
+                    PlaybackCommand::Locate {
+                        timeline_us: self.current_position(),
+                        rate: self.stored_rate(),
+                    },
+                    expected,
+                )
+            {
+                return false;
+            }
+        }
+        self.device_unavailable.store(false, Ordering::Release);
+        let _ = channels;
+        let status = format!(
+            "Audio: {name} {}",
+            crate::format::sample_rate_khz(sample_rate)
+        );
+        self.set_status(status.clone());
+        *self
+            .last_device_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(status);
+        self.notify.notify_one();
+        false
+    }
+
+    fn apply_waiting_for_device(
+        &self,
+        control: &mut Control,
+        command_id: u64,
+        expected: u64,
+    ) -> bool {
+        if command_id != expected {
+            return false;
+        }
+        self.device_unavailable.store(true, Ordering::Release);
+        *self
+            .last_device_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        if self.is_playing() && self.preroll_token.load(Ordering::Acquire) == 0 {
+            let reserved = self.reserve_recovery_token_locked();
+            control.recovery = Some((command_id, reserved));
+        }
+        self.set_status("Audio: waiting for output device");
+        self.notify.notify_one();
+        false
+    }
+
+    fn apply_end_of_input(&self, command_id: u64, expected: u64) -> bool {
+        if command_id != expected {
+            return false;
+        }
+        let position = self.last_valid_position_locked();
+        self.anchor_us.store(position, Ordering::Release);
+        if self.is_playing()
+            && let Some((a, b)) = self.loop_range()
+        {
+            let rate = self.stored_rate();
+            let target = if rate.numerator() < 0 { b } else { a };
+            self.restart_locked_with_rate(target, rate);
+            return true;
+        }
+        let was_playing = self.playing.load(Ordering::Acquire);
+        self.silent.store(None);
+        self.silent_end_pending.store(false, Ordering::Release);
+        if was_playing {
+            self.set_stored_rate(ShuttleRate::PAUSED);
+            self.playing.store(false, Ordering::Release);
+        }
+        self.set_status("End of input");
+        self.notify.notify_one();
+        true
+    }
+
+    fn apply_fault_event(&self, command_id: u64, expected: u64, message: &str) -> bool {
+        if command_id != 0 && command_id != expected {
+            return false;
+        }
+        let position = self.last_valid_position_locked();
+        self.anchor_us.store(position, Ordering::Release);
+        self.silent.store(None);
+        self.silent_end_pending.store(false, Ordering::Release);
+        self.playing.store(false, Ordering::Release);
+        self.worker_fault_reported.store(true, Ordering::Release);
+        self.set_stored_rate(ShuttleRate::PAUSED);
+        *self
+            .last_device_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        tracing::warn!(%message, "audio transport fault; paused");
+        self.set_status(format!("Audio fault: {message}"));
+        self.notify.notify_one();
+        true
     }
 }
 

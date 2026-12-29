@@ -37,8 +37,31 @@ fn engine() -> ProjectEngine {
     ProjectEngine::new(project_with_assets()).unwrap()
 }
 
+fn hierarchy_engine() -> ProjectEngine {
+    let mut engine = engine();
+    engine
+        .apply(Transaction::new(
+            "create bins",
+            EditSource::Human,
+            vec![
+                EditCommand::CreateBin {
+                    bin_id: MediaBinId::from("root"),
+                    name: "  Shots  ".to_owned(),
+                    parent_id: None,
+                },
+                EditCommand::CreateBin {
+                    bin_id: MediaBinId::from("child"),
+                    name: "Child".to_owned(),
+                    parent_id: Some(MediaBinId::from("root")),
+                },
+            ],
+        ))
+        .unwrap();
+    engine
+}
+
 #[test]
-fn bins_commands_validate_move_remove_and_undo_redo() {
+fn create_bins_trims_names_and_reports_changed_entities() {
     let mut engine = engine();
     let root = EditCommand::CreateBin {
         bin_id: MediaBinId::from("root"),
@@ -68,7 +91,11 @@ fn bins_commands_validate_move_remove_and_undo_redo() {
     };
     assert!(changed.bins.contains(&MediaBinId::from("root")));
     assert!(changed.bins.contains(&MediaBinId::from("child")));
+}
 
+#[test]
+fn move_rename_and_remove_bin_reparent_assets() {
+    let mut engine = hierarchy_engine();
     engine
         .apply(Transaction::new(
             "move asset",
@@ -138,6 +165,44 @@ fn bins_commands_validate_move_remove_and_undo_redo() {
             .all(|bin| !bin.asset_ids.contains(&AssetId::from("a")))
     );
     assert_eq!(engine.project().bins[1].asset_ids, vec![AssetId::from("b")]);
+}
+
+#[test]
+fn removed_bin_undo_redo_restores_and_retires_id() {
+    let mut engine = hierarchy_engine();
+    for (label, command) in [
+        (
+            "move asset",
+            EditCommand::MoveAssetToBin {
+                asset_id: AssetId::from("b"),
+                bin_id: Some(MediaBinId::from("child")),
+            },
+        ),
+        (
+            "move existing",
+            EditCommand::MoveAssetToBin {
+                asset_id: AssetId::from("a"),
+                bin_id: Some(MediaBinId::from("root")),
+            },
+        ),
+        (
+            "rename bin",
+            EditCommand::RenameBin {
+                bin_id: MediaBinId::from("root"),
+                name: "Renamed".to_owned(),
+            },
+        ),
+        (
+            "remove bin",
+            EditCommand::RemoveBin {
+                bin_id: MediaBinId::from("root"),
+            },
+        ),
+    ] {
+        engine
+            .apply(Transaction::new(label, EditSource::Human, vec![command]))
+            .unwrap();
+    }
 
     // Undo restores the removed bin and membership.
     engine.undo().unwrap();

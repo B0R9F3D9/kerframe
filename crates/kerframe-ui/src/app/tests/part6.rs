@@ -1,7 +1,78 @@
 //! Test group.
 
 use super::*;
+use iced::advanced::layout;
+use iced::advanced::widget::Tree;
+use std::any::Any;
+use std::marker::PhantomData;
 
+fn top_menu_app() -> Result<App, Box<dyn std::error::Error>> {
+    ensure_test_fonts();
+    let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+    app.settings.recent_projects = vec![
+        kerframe_core::RecentProject {
+            path: PathBuf::from("/tmp/one.kerframe.json"),
+            opened_at_unix_s: 1,
+        },
+        kerframe_core::RecentProject {
+            path: PathBuf::from("/tmp/two.kerframe.json"),
+            opened_at_unix_s: 2,
+        },
+    ];
+    let _ = app.update(Message::WindowResized(iced::Size::new(1280.0, 800.0)));
+    Ok(app)
+}
+
+fn playback_scrub_app() -> Result<(App, canvas::Cache), Box<dyn std::error::Error>> {
+    let mut project = Project::new(CanvasSettings {
+        width: 64,
+        height: 36,
+        fps: Rational::new(30, 1),
+        sample_rate: 48_000,
+        color_space: kerframe_core::ColorSpace::Bt709,
+    });
+    push_text_track(&mut project, "t1", &[("title", 0, 8_000_000)]);
+    let mut app = test_app_with_project(project)?;
+    let _ = app.update(Message::TogglePlayback);
+    assert!(app.transport().is_playing());
+    let _ = app.transport().take_test_command_log();
+    Ok((app, canvas::Cache::new()))
+}
+
+#[derive(Default)]
+struct BoundsProbe {
+    player: Option<Rectangle>,
+    controls: Option<Rectangle>,
+    scrubber: Option<Rectangle>,
+    timecode: Option<Rectangle>,
+    buttons: Option<Rectangle>,
+    timeline: Option<Rectangle>,
+}
+
+impl iced::advanced::widget::Operation for BoundsProbe {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        operate(self);
+    }
+    fn custom(&mut self, _: Option<&iced::widget::Id>, bounds: Rectangle, state: &mut dyn Any) {
+        if state.is::<PhantomData<browser::PlayerTag>>() {
+            self.player = Some(bounds);
+        } else if state.is::<PhantomData<browser::SourceControlsTag>>() {
+            self.controls = Some(bounds);
+        } else if state.is::<PhantomData<browser::SourceScrubberTag>>() {
+            self.scrubber = Some(bounds);
+        } else if state.is::<PhantomData<browser::SourceTimecodeTag>>() {
+            self.timecode = Some(bounds);
+        } else if state.is::<PhantomData<browser::SourceButtonsTag>>() {
+            self.buttons = Some(bounds);
+        } else if state.is::<PhantomData<browser::TimelineAreaTag>>() {
+            self.timeline = Some(bounds);
+        }
+    }
+}
+
+fn rects_overlap(a: Rectangle, b: Rectangle) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
 #[test]
 fn audio_fade_handle_uses_audio_envelope_and_fallback_values()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -389,29 +460,14 @@ fn menus_measure_compact_width_and_use_del_hint() -> Result<(), Box<dyn std::err
     Ok(())
 }
 #[test]
-fn top_menu_hover_safe_triangle_and_grace_timer_state_machine()
--> Result<(), Box<dyn std::error::Error>> {
-    ensure_test_fonts();
-    let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
-    app.settings.recent_projects = vec![
-        kerframe_core::RecentProject {
-            path: PathBuf::from("/tmp/one.kerframe.json"),
-            opened_at_unix_s: 1,
-        },
-        kerframe_core::RecentProject {
-            path: PathBuf::from("/tmp/two.kerframe.json"),
-            opened_at_unix_s: 2,
-        },
-    ];
-    let _ = app.update(Message::WindowResized(iced::Size::new(1280.0, 800.0)));
-
-    // Closed menu: hover never opens anything and emits no cursor state changes.
+fn top_menu_hover_safe_triangle_keeps_submenu_open() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = top_menu_app()?;
     let closed_gen = app.submenu_timer_gen;
     let _ = app.update(Message::TopMenuHover(TopMenu::Edit));
-    assert_eq!(app.active_menu, None);
-    assert_eq!(app.submenu_open, None);
-    assert_eq!(app.submenu_timer_gen, closed_gen);
-
+    assert_eq!(
+        (app.active_menu, app.submenu_open, app.submenu_timer_gen),
+        (None, None, closed_gen)
+    );
     let _ = app.update(Message::TopMenu(TopMenu::File));
     assert_eq!(app.active_menu, Some(TopMenu::File));
     assert_eq!(app.submenu_open, None);
@@ -421,7 +477,6 @@ fn top_menu_hover_safe_triangle_and_grace_timer_state_machine()
         "repeat click on the open item closes it"
     );
     let _ = app.update(Message::TopMenu(TopMenu::File));
-
     let layout = app.top_menu_layout();
     let row_point = Point::new(
         layout.open_recent_row.x + 10.0,
@@ -433,8 +488,6 @@ fn top_menu_hover_safe_triangle_and_grace_timer_state_machine()
     assert!(!app.submenu_timer_pending);
     let triangle = app.safe_triangle.ok_or("row hover builds safe triangle")?;
     assert!((triangle.anchor.x - row_point.x).abs() < 0.001);
-
-    // Moving through the safe triangle keeps the submenu even over a File item.
     let save = layout
         .item_rect(MenuItemId::Save)
         .ok_or("save item geometry")?;
@@ -450,7 +503,6 @@ fn top_menu_hover_safe_triangle_and_grace_timer_state_machine()
     assert_eq!(app.pending_parent_hover, None);
     assert!(!app.submenu_timer_pending);
     assert_eq!(app.safe_triangle.map(|tri| tri.anchor), Some(save_point));
-
     let inside_triangle = Point::new(
         layout.submenu.x - 2.0,
         layout.open_recent_row.y + layout.open_recent_row.height + 12.0,
@@ -465,8 +517,21 @@ fn top_menu_hover_safe_triangle_and_grace_timer_state_machine()
         app.safe_triangle.map(|tri| tri.anchor),
         Some(inside_triangle)
     );
+    Ok(())
+}
 
-    // Leaving row/submenu/triangle starts one grace timer with the current generation.
+#[test]
+fn top_menu_grace_timer_switches_items_and_escape_closes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut app = top_menu_app()?;
+    let _ = app.update(Message::TopMenu(TopMenu::File));
+    let layout = app.top_menu_layout();
+    let row_point = Point::new(
+        layout.open_recent_row.x + 10.0,
+        layout.open_recent_row.y + layout.open_recent_row.height * 0.5,
+    );
+    let _ = app.update(Message::TopMenuCursor(row_point));
+    assert_eq!(app.submenu_open, Some(SubmenuId::OpenRecent));
     let export = layout
         .item_rect(MenuItemId::ExportStill)
         .ok_or("export item geometry")?;
@@ -481,13 +546,16 @@ fn top_menu_hover_safe_triangle_and_grace_timer_state_machine()
     )));
     assert!(app.submenu_timer_pending);
     assert_eq!(app.submenu_timer_gen, grace_gen, "one timer per exit");
-
-    // Returning into the submenu cancels that timer and invalidates its generation.
     let submenu_point = layout.submenu.center();
     let _ = app.update(Message::TopMenuCursor(submenu_point));
-    assert_eq!(app.submenu_open, Some(SubmenuId::OpenRecent));
-    assert_eq!(app.pending_parent_hover, None);
-    assert!(!app.submenu_timer_pending);
+    assert_eq!(
+        (
+            app.submenu_open,
+            app.pending_parent_hover,
+            app.submenu_timer_pending
+        ),
+        (Some(SubmenuId::OpenRecent), None, false)
+    );
     assert_ne!(app.submenu_timer_gen, grace_gen);
     let _ = app.update(Message::SubmenuGraceElapsed {
         generation: grace_gen,
@@ -497,8 +565,6 @@ fn top_menu_hover_safe_triangle_and_grace_timer_state_machine()
         Some(SubmenuId::OpenRecent),
         "stale grace generation must be ignored"
     );
-
-    // Exit again; only the new generation closes the submenu.
     let _ = app.update(Message::TopMenuCursor(outside_point));
     assert!(app.submenu_timer_pending);
     let second_gen = app.submenu_timer_gen;
@@ -510,68 +576,46 @@ fn top_menu_hover_safe_triangle_and_grace_timer_state_machine()
     let _ = app.update(Message::SubmenuGraceElapsed {
         generation: second_gen,
     });
-    assert_eq!(app.submenu_open, None);
-    assert_eq!(app.safe_triangle, None);
-    assert_eq!(app.active_menu, Some(TopMenu::File));
-
-    // Hovering another top-bar item switches immediately and cancels the submenu.
+    assert_eq!(
+        (app.submenu_open, app.safe_triangle, app.active_menu),
+        (None, None, Some(TopMenu::File))
+    );
     let _ = app.update(Message::TopMenuCursor(row_point));
     assert_eq!(app.submenu_open, Some(SubmenuId::OpenRecent));
     let _ = app.update(Message::TopMenuCursor(Point::new(60.0, 10.0)));
-    assert_eq!(app.active_menu, Some(TopMenu::Edit));
-    assert_eq!(app.submenu_open, None);
-    assert_eq!(app.safe_triangle, None);
+    assert_eq!(
+        (app.active_menu, app.submenu_open, app.safe_triangle),
+        (Some(TopMenu::Edit), None, None)
+    );
     let _ = app.update(Message::TopMenuHover(TopMenu::View));
     assert_eq!(app.active_menu, Some(TopMenu::View));
     let _ = app.update(Message::TopMenu(TopMenu::View));
     assert_eq!(app.active_menu, None);
-
-    // Escape closes the submenu first, then the main menu.
     let _ = app.update(Message::TopMenu(TopMenu::File));
     let _ = app.update(Message::TopMenuCursor(row_point));
     assert_eq!(app.submenu_open, Some(SubmenuId::OpenRecent));
     let _ = app.update(Message::Action(Action::Close));
-    assert_eq!(app.submenu_open, None);
-    assert_eq!(app.active_menu, Some(TopMenu::File));
+    assert_eq!(
+        (app.submenu_open, app.active_menu),
+        (None, Some(TopMenu::File))
+    );
     let _ = app.update(Message::Action(Action::Close));
     assert_eq!(app.active_menu, None);
     Ok(())
 }
 
 #[test]
-fn widget_ruler_scrub_during_playback_pauses_and_rearms_once_without_locate_spam()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut project = Project::new(CanvasSettings {
-        width: 64,
-        height: 36,
-        fps: Rational::new(30, 1),
-        sample_rate: 48_000,
-        color_space: kerframe_core::ColorSpace::Bt709,
-    });
-    push_text_track(&mut project, "t1", &[("title", 0, 8_000_000)]);
-    let mut app = test_app_with_project(project)?;
-    let _ = app.update(Message::TogglePlayback);
-    assert!(app.transport().is_playing());
-    let _ = app.transport().take_test_command_log();
-
-    let cache = canvas::Cache::new();
+fn widget_ruler_drag_during_playback_pauses_and_arms_once() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (mut app, cache) = playback_scrub_app()?;
     let widget = TimelineWidget::new(timeline_program(&app, &cache));
-    let mut state = TimelineState::default();
-    let bounds = widget_bounds();
-    let mut messages = Vec::new();
-    seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let bounds = harness.bounds;
     let viewport = app.timeline_view().viewport(bounds.width);
     let ruler_y = bounds.y + 10.0;
     let press_time = 500_000;
     let press_point = Point::new(bounds.x + viewport.time_to_x(press_time), ruler_y);
-    let press = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
-    );
+    let press = harness.press(press_point);
     assert!(press.captured);
     assert!(!app.transport().is_playing(), "ruler press pauses audio");
     assert_eq!(app.transport().playhead_us(), press_time);
@@ -583,47 +627,25 @@ fn widget_ruler_scrub_during_playback_pauses_and_rearms_once_without_locate_spam
         ),
         "only Pause on press: {commands:?}"
     );
-
     for pointer_time in [1_000_000, 2_000_000] {
         let point = Point::new(bounds.x + viewport.time_to_x(pointer_time), ruler_y);
-        let moved = widget_event(
-            &widget,
-            &mut state,
-            &mouse_event(mouse::Event::CursorMoved { position: point }),
-            bounds,
-            mouse::Cursor::Available(point),
-            &mut messages,
-        );
+        let moved = harness.move_to(point);
         assert!(moved.captured);
-        let redraw = widget_event(
-            &widget,
-            &mut state,
-            &redraw_event(),
-            bounds,
-            mouse::Cursor::Available(point),
-            &mut messages,
-        );
+        let redraw = harness.redraw_at(point);
         assert!(!redraw.captured);
         assert_eq!(app.transport().playhead_us(), pointer_time);
         assert!(
             app.transport().take_test_command_log().is_empty(),
             "drag moves must not emit Locate or Pause commands"
         );
-        assert!(messages.is_empty());
+        assert!(harness.messages.is_empty());
     }
     let release_time = 2_500_000;
     let release_point = Point::new(bounds.x + viewport.time_to_x(release_time), ruler_y);
-    let release = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(release_point),
-        &mut messages,
-    );
+    let release = harness.release(release_point);
     assert!(release.captured);
-    assert!(messages.is_empty());
-    assert!(!state.is_scrubbing());
+    assert!(harness.messages.is_empty());
+    assert!(!harness.state.is_scrubbing());
     assert!(app.transport().is_playing());
     assert_eq!(app.transport().anchor_us(), release_time);
     assert!(app.transport().playhead_us() >= release_time);
@@ -646,18 +668,20 @@ fn widget_ruler_scrub_during_playback_pauses_and_rearms_once_without_locate_spam
         commands[1],
         kerframe_audio::PlaybackCommand::StartArmed { token }
     );
+    Ok(())
+}
 
-    // A quick ruler click during playback equally pauses on press and arms once on release.
+#[test]
+fn widget_ruler_click_during_playback_arms_once() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, cache) = playback_scrub_app()?;
+    let widget = TimelineWidget::new(timeline_program(&app, &cache));
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let bounds = harness.bounds;
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let ruler_y = bounds.y + 10.0;
     let click_time = 3_000_000;
     let click_point = Point::new(bounds.x + viewport.time_to_x(click_time), ruler_y);
-    let press = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(click_point),
-        &mut messages,
-    );
+    let press = harness.press(click_point);
     assert!(press.captured);
     assert!(!app.transport().is_playing());
     let commands = app.transport().take_test_command_log();
@@ -665,27 +689,11 @@ fn widget_ruler_scrub_during_playback_pauses_and_rearms_once_without_locate_spam
         commands.as_slice(),
         [kerframe_audio::PlaybackCommand::Pause]
     ));
-    let release = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::CursorMoved {
-            position: click_point,
-        }),
-        bounds,
-        mouse::Cursor::Available(click_point),
-        &mut messages,
-    );
+    let release = harness.move_to(click_point);
     assert!(release.captured);
-    let release = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(click_point),
-        &mut messages,
-    );
+    let release = harness.release(click_point);
     assert!(release.captured);
-    assert!(messages.is_empty());
+    assert!(harness.messages.is_empty());
     assert!(app.transport().is_playing());
     assert_eq!(app.transport().anchor_us(), click_time);
     assert!(app.transport().playhead_us() >= click_time);
@@ -710,6 +718,7 @@ fn widget_ruler_scrub_during_playback_pauses_and_rearms_once_without_locate_spam
     );
     Ok(())
 }
+
 #[test]
 fn runtime_event_message_ignores_captured_text_input_shortcuts() {
     use iced::keyboard::key::{Code, Physical};
@@ -737,47 +746,6 @@ fn runtime_event_message_ignores_captured_text_input_shortcuts() {
 #[test]
 fn source_controls_do_not_overlap_player_or_timeline_for_video_and_still()
 -> Result<(), Box<dyn std::error::Error>> {
-    use iced::advanced::layout;
-    use iced::advanced::widget::Tree;
-    use std::any::Any;
-    use std::marker::PhantomData;
-
-    #[derive(Default)]
-    struct BoundsProbe {
-        player: Option<Rectangle>,
-        controls: Option<Rectangle>,
-        scrubber: Option<Rectangle>,
-        timecode: Option<Rectangle>,
-        buttons: Option<Rectangle>,
-        timeline: Option<Rectangle>,
-    }
-    impl iced::advanced::widget::Operation for BoundsProbe {
-        fn traverse(
-            &mut self,
-            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
-        ) {
-            operate(self);
-        }
-        fn custom(&mut self, _: Option<&iced::widget::Id>, bounds: Rectangle, state: &mut dyn Any) {
-            if state.is::<PhantomData<browser::PlayerTag>>() {
-                self.player = Some(bounds);
-            } else if state.is::<PhantomData<browser::SourceControlsTag>>() {
-                self.controls = Some(bounds);
-            } else if state.is::<PhantomData<browser::SourceScrubberTag>>() {
-                self.scrubber = Some(bounds);
-            } else if state.is::<PhantomData<browser::SourceTimecodeTag>>() {
-                self.timecode = Some(bounds);
-            } else if state.is::<PhantomData<browser::SourceButtonsTag>>() {
-                self.buttons = Some(bounds);
-            } else if state.is::<PhantomData<browser::TimelineAreaTag>>() {
-                self.timeline = Some(bounds);
-            }
-        }
-    }
-    fn overlaps(a: Rectangle, b: Rectangle) -> bool {
-        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
-    }
-
     ensure_test_fonts();
     let mut renderer = test_renderer()?;
     let size = iced::Size::new(1200.0, 800.0);
@@ -838,9 +806,9 @@ fn source_controls_do_not_overlap_player_or_timeline_for_video_and_still()
                 (scrubber.height - 18.0 * app.tokens.ui_scale).abs() < 0.01,
                 "scrubber is a pure 18px bar: {scrubber:?}"
             );
-            assert!(!overlaps(scrubber, timecode));
-            assert!(!overlaps(scrubber, buttons));
-            assert!(!overlaps(timecode, buttons));
+            assert!(!rects_overlap(scrubber, timecode));
+            assert!(!rects_overlap(scrubber, buttons));
+            assert!(!rects_overlap(timecode, buttons));
             assert!(scrubber.y + scrubber.height <= timecode.y + 0.01);
             assert!(timecode.y + timecode.height <= buttons.y + 0.01);
             for inner in [scrubber, timecode, buttons] {

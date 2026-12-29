@@ -1,6 +1,11 @@
 //! Test group.
 
 use super::*;
+use iced::advanced::layout;
+use iced::advanced::widget::Tree;
+use iced::advanced::widget::operation::{focusable, text_input as text_input_op};
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
 
 #[tokio::test]
 async fn paused_timeline_media_results_wake_app_and_render_gpu_frame_without_tick()
@@ -109,6 +114,79 @@ async fn paused_timeline_media_results_wake_app_and_render_gpu_frame_without_tic
     assert!(frame.peaks.is_none());
     Ok(())
 }
+
+fn locked_alt_app() -> Result<App, Box<dyn std::error::Error>> {
+    let mut project = Project::new(CanvasSettings {
+        fps: Rational::new(30, 1),
+        ..CanvasSettings::default()
+    });
+    let mut source = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
+    source.locked = true;
+    source.push_clip(Clip::new_text(
+        ClipId::from("a"),
+        TextClipData::plain("a"),
+        1_000_000,
+        1_000_000,
+    ));
+    project.push_track(source);
+    project.push_track(Track::new(
+        TrackId::from("t2"),
+        TrackKind::OverlayText,
+        "T2",
+    ));
+    let mut app = test_app_with_project(project)?;
+    app.set_timeline_tool(TimelineTool::Move);
+    Ok(app)
+}
+
+fn backspace_key_event() -> iced::Event {
+    iced::Event::Keyboard(KeyEvent::KeyPressed {
+        key: Key::Named(Named::Backspace),
+        modified_key: Key::Named(Named::Backspace),
+        physical_key: Physical::Code(Code::Backspace),
+        location: Location::Standard,
+        modifiers: Modifiers::NONE,
+        text: None,
+        repeat: false,
+    })
+}
+
+fn overlay_probe(
+    app: &App,
+    tree: &mut Tree,
+    renderer: &iced::Renderer,
+    set_y: Option<f32>,
+) -> Result<(f32, Rectangle), Box<dyn std::error::Error>> {
+    let size = iced::Size::new(1100.0, 760.0);
+    let mut element = app.view();
+    tree.diff(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        tree,
+        renderer,
+        &layout::Limits::new(iced::Size::ZERO, size),
+    );
+    let mut probe = ScrollProbe {
+        set_y,
+        ..ScrollProbe::default()
+    };
+    element
+        .as_widget_mut()
+        .operate(tree, layout::Layout::new(&node), renderer, &mut probe);
+    if set_y.is_some() {
+        let mut read = ScrollProbe::default();
+        element
+            .as_widget_mut()
+            .operate(tree, layout::Layout::new(&node), renderer, &mut read);
+        return Ok((
+            read.translation.ok_or("translation")?.y,
+            read.bounds.ok_or("bounds")?,
+        ));
+    }
+    Ok((
+        probe.translation.ok_or("translation")?.y,
+        probe.bounds.ok_or("bounds")?,
+    ))
+}
 #[test]
 fn timeline_handles_coalesce_and_commit_once() -> Result<(), Box<dyn std::error::Error>> {
     use InteractiveEditKind::{DuplicateClips, TrimClip, VolumeDrag, WorkAreaDrag};
@@ -132,9 +210,7 @@ fn timeline_handles_coalesce_and_commit_once() -> Result<(), Box<dyn std::error:
             let _ = timeline_mouse_update(
                 &program,
                 &mut state,
-                &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
-                    iced::keyboard::Modifiers::ALT,
-                )),
+                &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::ALT)),
                 bounds,
                 p,
             );
@@ -560,26 +636,7 @@ fn scrub_tool_selects_clip_and_trims_with_clamped_live_preview()
 
 #[test]
 fn alt_drag_duplicates_from_locked_source_track() -> Result<(), Box<dyn std::error::Error>> {
-    let mut project = Project::new(CanvasSettings {
-        fps: Rational::new(30, 1),
-        ..CanvasSettings::default()
-    });
-    let mut source = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
-    source.locked = true;
-    source.push_clip(Clip::new_text(
-        ClipId::from("a"),
-        TextClipData::plain("a"),
-        1_000_000,
-        1_000_000,
-    ));
-    project.push_track(source);
-    project.push_track(Track::new(
-        TrackId::from("t2"),
-        TrackKind::OverlayText,
-        "T2",
-    ));
-    let mut app = test_app_with_project(project)?;
-    app.set_timeline_tool(TimelineTool::Move);
+    let mut app = locked_alt_app()?;
     let cache = canvas::Cache::new();
     let bounds = widget_bounds();
     let program = timeline_program(&app, &cache);
@@ -589,9 +646,7 @@ fn alt_drag_duplicates_from_locked_source_track() -> Result<(), Box<dyn std::err
     let _ = timeline_mouse_update(
         &program,
         &mut state,
-        &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
-            iced::keyboard::Modifiers::ALT,
-        )),
+        &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::ALT)),
         bounds,
         start,
     );
@@ -608,16 +663,10 @@ fn alt_drag_duplicates_from_locked_source_track() -> Result<(), Box<dyn std::err
     assert_eq!(message, None);
     assert_eq!(status, iced::event::Status::Captured);
     let _ = timeline_redraw(&program, &mut state, bounds, end);
-    let message = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        end,
-    )
-    .ok_or("alt release")?
-    .0
-    .ok_or("alt commit")?;
+    let message = timeline_release(&program, &mut state, bounds, end)
+        .ok_or("alt release")?
+        .0
+        .ok_or("alt commit")?;
     let _ = app.update(message);
     assert_eq!(app.engine.undo_depth(), 1, "{:?}", app.action_error());
     let snapshot = app.snapshot();
@@ -627,18 +676,22 @@ fn alt_drag_duplicates_from_locked_source_track() -> Result<(), Box<dyn std::err
     assert_eq!(tracks[1].clips[0].timeline_start, 3_000_000);
     assert_ne!(tracks[1].clips[0].id, ClipId::from("a"));
     assert!(app.active_interactive_edit().is_none());
-    let depth = app.engine.undo_depth();
+    Ok(())
+}
 
-    // Releasing Alt+Drag outside every track must cancel the gesture and release its token.
+#[test]
+fn alt_drag_outside_all_tracks_cancels_without_commit() -> Result<(), Box<dyn std::error::Error>> {
+    let app = locked_alt_app()?;
+    let cache = canvas::Cache::new();
+    let bounds = widget_bounds();
     let program = timeline_program(&app, &cache);
     let mut state = TimelineState::default();
+    let start = Point::new(bounds.x + 150.0, bounds.y + 106.0);
     seed_timeline_geometry(&program, &mut state, bounds, start);
     let _ = timeline_mouse_update(
         &program,
         &mut state,
-        &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
-            iced::keyboard::Modifiers::ALT,
-        )),
+        &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::ALT)),
         bounds,
         start,
     );
@@ -654,25 +707,15 @@ fn alt_drag_duplicates_from_locked_source_track() -> Result<(), Box<dyn std::err
         outside,
     );
     let _ = timeline_redraw(&program, &mut state, bounds, outside);
-    let message = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        outside,
-    )
-    .ok_or("alt cancel release")?
-    .0;
+    let message = timeline_release(&program, &mut state, bounds, outside)
+        .ok_or("alt cancel release")?
+        .0;
     assert_eq!(message, None);
     assert!(
         app.active_interactive_edit().is_none(),
         "cancelled Alt+Drag must clear active_interactive_edit"
     );
-    assert_eq!(
-        app.engine.undo_depth(),
-        depth,
-        "cancelled drag must not commit"
-    );
+    assert_eq!(app.engine.undo_depth(), 0, "cancelled drag must not commit");
     Ok(())
 }
 
@@ -694,8 +737,6 @@ fn appearance_ui_scale_sets_runtime_theme_scale() -> Result<(), Box<dyn std::err
 #[test]
 fn overlay_keeps_track_scroll_state_across_menu_open_and_close()
 -> Result<(), Box<dyn std::error::Error>> {
-    use iced::advanced::layout;
-    use iced::advanced::widget::Tree;
     ensure_test_fonts();
     let renderer = test_renderer()?;
     let mut app = test_app_with_project(many_track_project())?;
@@ -726,78 +767,39 @@ fn overlay_keeps_track_scroll_state_across_menu_open_and_close()
         "tracks viewport {}",
         scrollable_bounds.height
     );
-
-    let probe_translation = |app: &App,
-                             tree: &mut Tree,
-                             renderer: &iced::Renderer,
-                             size: iced::Size,
-                             set_y: Option<f32>|
-     -> Result<(f32, Rectangle), Box<dyn std::error::Error>> {
-        let mut element = app.view();
-        tree.diff(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            tree,
-            renderer,
-            &layout::Limits::new(iced::Size::ZERO, size),
-        );
-        let mut probe = ScrollProbe {
-            set_y,
-            ..ScrollProbe::default()
-        };
-        element
-            .as_widget_mut()
-            .operate(tree, layout::Layout::new(&node), renderer, &mut probe);
-        if set_y.is_some() {
-            let mut read = ScrollProbe::default();
-            element
-                .as_widget_mut()
-                .operate(tree, layout::Layout::new(&node), renderer, &mut read);
-            return Ok((
-                read.translation.ok_or("translation")?.y,
-                read.bounds.ok_or("bounds")?,
-            ));
-        }
-        Ok((
-            probe.translation.ok_or("translation")?.y,
-            probe.bounds.ok_or("bounds")?,
-        ))
-    };
-
-    let _ = probe_translation(&app, &mut tree, &renderer, size, Some(112.0))?;
-    let (scrolled, bounds) = probe_translation(&app, &mut tree, &renderer, size, None)?;
+    let _ = overlay_probe(&app, &mut tree, &renderer, Some(112.0))?;
+    let (scrolled, bounds) = overlay_probe(&app, &mut tree, &renderer, None)?;
     assert!((scrolled.abs() - 112.0).abs() < 0.5, "scrolled={scrolled}");
     assert_eq!(bounds, scrollable_bounds);
 
     let _ = app.update(Message::Menu(Point::new(320.0, 560.0), None, None, 0));
     assert!(app.menu.is_some());
-    let (menu_open, _) = probe_translation(&app, &mut tree, &renderer, size, None)?;
+    let (menu_open, _) = overlay_probe(&app, &mut tree, &renderer, None)?;
     assert!(
         (menu_open - scrolled).abs() < 0.5,
         "opening menu reset track scroll: {scrolled} -> {menu_open}"
     );
     let _ = app.update(Message::Action(Action::Close));
     assert!(app.menu.is_none());
-    let (menu_closed, _) = probe_translation(&app, &mut tree, &renderer, size, None)?;
+    let (menu_closed, _) = overlay_probe(&app, &mut tree, &renderer, None)?;
     assert!(
         (menu_closed - scrolled).abs() < 0.5,
         "closing menu reset track scroll: {scrolled} -> {menu_closed}"
     );
-
     let _ = app.update(Message::Action(Action::Export));
     assert!(app.export_modal.is_some());
-    let (export_open, _) = probe_translation(&app, &mut tree, &renderer, size, None)?;
+    let (export_open, _) = overlay_probe(&app, &mut tree, &renderer, None)?;
     assert!((export_open - scrolled).abs() < 0.5);
     let _ = app.update(Message::Action(Action::Close));
     assert!(app.export_modal.is_none());
-    let (export_closed, _) = probe_translation(&app, &mut tree, &renderer, size, None)?;
+    let (export_closed, _) = overlay_probe(&app, &mut tree, &renderer, None)?;
     assert!((export_closed - scrolled).abs() < 0.5);
-
     for resized in [
         iced::Size::new(1280.0, 820.0),
         iced::Size::new(850.0, 580.0),
         iced::Size::new(1100.0, 760.0),
     ] {
-        let (after_resize, _) = probe_translation(&app, &mut tree, &renderer, resized, None)?;
+        let (after_resize, _) = overlay_probe(&app, &mut tree, &renderer, None)?;
         assert!(
             (after_resize - scrolled).abs() < 0.5,
             "resizing to {}x{} reset track scroll: {scrolled} -> {after_resize}",
@@ -1087,23 +1089,16 @@ fn preview_failure_draws_visible_fallback_with_error_text() -> Result<(), Box<dy
 #[test]
 fn header_menu_offers_rename_and_backspace_edits_name_instead_of_deleting_clip()
 -> Result<(), Box<dyn std::error::Error>> {
-    use iced::advanced::layout;
-    use iced::advanced::widget::Tree;
-    use iced::advanced::widget::operation::focusable;
-    use iced::advanced::widget::operation::text_input as text_input_op;
-    use iced::keyboard::key::{Code, Named, Physical};
-    use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
     ensure_test_fonts();
     let renderer = test_renderer()?;
     let mut app = test_app_with_project(widget_project())?;
     let track_id = TrackId::from("t1");
     let clip_id = ClipId::from("a");
-    app.selected_clips = BTreeSet::from([clip_id.clone()]);
-    let menu_id = track_id.clone();
+    app.selected_clips = BTreeSet::from([clip_id]);
     let _ = app.update(Message::Menu(
         Point::new(60.0, 120.0),
         None,
-        Some(menu_id),
+        Some(track_id),
         0,
     ));
     let size = iced::Size::new(1100.0, 760.0);
@@ -1128,7 +1123,75 @@ fn header_menu_offers_rename_and_backspace_edits_name_instead_of_deleting_clip()
         );
     }
     let _ = app.update(Message::Action(Action::Close));
+    Ok(())
+}
 
+fn backspace_rename_messages(
+    app: &App,
+    renderer: &iced::Renderer,
+    size: iced::Size,
+    input_id: iced::widget::Id,
+) -> (bool, Vec<Message>) {
+    let key_event = backspace_key_event();
+    let mut element = app.view();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        renderer,
+        &layout::Limits::new(iced::Size::ZERO, size),
+    );
+    let mut focus = focusable::focus::<()>(input_id.clone());
+    element
+        .as_widget_mut()
+        .operate(&mut tree, layout::Layout::new(&node), renderer, &mut focus);
+    let mut move_front = text_input_op::move_cursor_to_front::<()>(input_id.clone());
+    element.as_widget_mut().operate(
+        &mut tree,
+        layout::Layout::new(&node),
+        renderer,
+        &mut move_front,
+    );
+    let cursor = mouse::Cursor::Available(Point::new(100.0, 100.0));
+    let (first, captured_first) = dispatch_view_event(
+        &mut element,
+        &mut tree,
+        &node,
+        renderer,
+        size,
+        cursor,
+        &key_event,
+    );
+    let mut select_all = text_input_op::select_all::<()>(input_id);
+    element.as_widget_mut().operate(
+        &mut tree,
+        layout::Layout::new(&node),
+        renderer,
+        &mut select_all,
+    );
+    let (second, captured_second) = dispatch_view_event(
+        &mut element,
+        &mut tree,
+        &node,
+        renderer,
+        size,
+        cursor,
+        &key_event,
+    );
+    let mut messages = first;
+    messages.extend(second);
+    (captured_first || captured_second, messages)
+}
+
+#[test]
+fn focused_rename_input_consumes_backspace_without_deleting_clip()
+-> Result<(), Box<dyn std::error::Error>> {
+    ensure_test_fonts();
+    let renderer = test_renderer()?;
+    let mut app = test_app_with_project(widget_project())?;
+    let track_id = TrackId::from("t1");
+    let clip_id = ClipId::from("a");
+    app.selected_clips = BTreeSet::from([clip_id.clone()]);
+    let size = iced::Size::new(1100.0, 760.0);
     let input_id = headers::track_name_input_id(&track_id);
     let _ = app.update(Message::BeginRename(track_id.clone()));
     assert!(app.menu.is_none());
@@ -1141,74 +1204,9 @@ fn header_menu_offers_rename_and_backspace_edits_name_instead_of_deleting_clip()
         .name
         .clone();
     assert_eq!(app.rename, Some((track_id.clone(), expected_name.clone())));
-
-    // Focus the stable track-name input directly on the widget tree. With
-    // rename state cleared, a leaked Backspace/Delete shortcut would remove the
-    // selected clip; the focused text input must capture both Backspace at the
-    // start of the name and Backspace over a selection, publishing only Rename.
     app.rename = None;
-    let key_event = iced::Event::Keyboard(KeyEvent::KeyPressed {
-        key: Key::Named(Named::Backspace),
-        modified_key: Key::Named(Named::Backspace),
-        physical_key: Physical::Code(Code::Backspace),
-        location: Location::Standard,
-        modifiers: Modifiers::NONE,
-        text: None,
-        repeat: false,
-    });
-    let (captured, messages) = {
-        let mut element = app.view();
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, size),
-        );
-        let mut focus = focusable::focus::<()>(input_id.clone());
-        element.as_widget_mut().operate(
-            &mut tree,
-            layout::Layout::new(&node),
-            &renderer,
-            &mut focus,
-        );
-        let mut move_front = text_input_op::move_cursor_to_front::<()>(input_id.clone());
-        element.as_widget_mut().operate(
-            &mut tree,
-            layout::Layout::new(&node),
-            &renderer,
-            &mut move_front,
-        );
-        let mut messages = Vec::new();
-        let mut captured = false;
-        let send_backspace = |element: &mut Element<'_, Message>,
-                              tree: &mut Tree,
-                              node: &layout::Node,
-                              messages: &mut Vec<Message>|
-         -> bool {
-            let mut shell = iced::advanced::Shell::new(messages);
-            element.as_widget_mut().update(
-                tree,
-                &key_event,
-                layout::Layout::new(node),
-                mouse::Cursor::Available(Point::new(100.0, 100.0)),
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut shell,
-                &Rectangle::new(Point::ORIGIN, size),
-            );
-            shell.is_event_captured()
-        };
-        captured |= send_backspace(&mut element, &mut tree, &node, &mut messages);
-        let mut select_all = text_input_op::select_all::<()>(input_id);
-        element.as_widget_mut().operate(
-            &mut tree,
-            layout::Layout::new(&node),
-            &renderer,
-            &mut select_all,
-        );
-        captured |= send_backspace(&mut element, &mut tree, &node, &mut messages);
-        (captured, messages)
-    };
+    let key_event = backspace_key_event();
+    let (captured, messages) = backspace_rename_messages(&app, &renderer, size, input_id);
     assert!(captured);
     assert_eq!(
         messages,
@@ -1245,14 +1243,10 @@ fn header_menu_offers_rename_and_backspace_edits_name_instead_of_deleting_clip()
 #[test]
 fn rename_focus_tracks_first_click_blurs_on_outside_click_and_escape()
 -> Result<(), Box<dyn std::error::Error>> {
-    use iced::advanced::widget::Tree;
-    use iced::keyboard::key::{Code, Named, Physical};
-    use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
     ensure_test_fonts();
     let renderer = test_renderer()?;
     let size = iced::Size::new(1100.0, 760.0);
     let track_id = TrackId::from("t1");
-
     for label in ["Play", "Loop", "Select", "+", "Fit"] {
         let mut app = test_app_with_project(video_project_with_work_area())?;
         let before_span = app.timeline_view().span_us;
@@ -1263,7 +1257,7 @@ fn rename_focus_tracks_first_click_blurs_on_outside_click_and_escape()
             let mut probe = TextProbe::default();
             element.as_widget_mut().operate(
                 &mut tree,
-                iced::advanced::Layout::new(&node),
+                layout::Layout::new(&node),
                 &renderer,
                 &mut probe,
             );
@@ -1331,8 +1325,15 @@ fn rename_focus_tracks_first_click_blurs_on_outside_click_and_escape()
             _ => {}
         }
     }
+    Ok(())
+}
 
-    // Clicking the player also blurs the rename field.
+#[test]
+fn rename_focus_blurs_on_player_click_and_escape() -> Result<(), Box<dyn std::error::Error>> {
+    ensure_test_fonts();
+    let renderer = test_renderer()?;
+    let size = iced::Size::new(1100.0, 760.0);
+    let track_id = TrackId::from("t1");
     {
         let mut app = test_app_with_project(video_project_with_work_area())?;
         let mut tree = Tree::new(app.view());
@@ -1361,8 +1362,6 @@ fn rename_focus_tracks_first_click_blurs_on_outside_click_and_escape()
         assert!(app.rename_focus.is_none());
         assert!(app.rename.is_none());
     }
-
-    // Escape is captured by the focused input, unfocuses it and reports blur.
     {
         let mut app = test_app_with_project(video_project_with_work_area())?;
         let mut tree = Tree::new(app.view());

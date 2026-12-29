@@ -5,7 +5,11 @@ mod unix;
 mod windows;
 
 use crate::{McpCommandLogEntry, McpHost, server::Server};
+use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, WouldBlock};
 use kerframe_core::{McpSettings, McpTransport};
+use rmcp::ServiceExt;
+#[cfg(unix)]
+use rustix::io::Errno;
 use std::{io, sync::Arc};
 use tokio::{
     sync::{Semaphore, mpsc},
@@ -38,6 +42,7 @@ pub async fn start_server(
     log: mpsc::Sender<McpCommandLogEntry>,
 ) -> io::Result<(McpServerHandle, McpServerStatus)> {
     let server = Server { host, log };
+
     match settings.transport {
         McpTransport::LoopbackTcp => http::bind(settings.loopback_port, server).await,
         #[cfg(unix)]
@@ -81,6 +86,7 @@ where
     let task = tokio::spawn(async move {
         let mut clients = JoinSet::new();
         let slots = Arc::new(Semaphore::new(64));
+
         let result = stop
             .run_until_cancelled(async {
                 loop {
@@ -89,6 +95,7 @@ where
                         .await
                         .map_err(io::Error::other)?;
                     while clients.try_join_next().is_some() {}
+
                     match accept().await {
                         Ok(stream) => {
                             let connection = handle(stream, stop.child_token());
@@ -97,46 +104,49 @@ where
                                 connection.await;
                             });
                         }
+
                         Err(error) if transient(&error) => {
                             tracing::warn!(%error, "Retrying MCP accept");
+
                             if !matches!(
                                 error.kind(),
-                                io::ErrorKind::Interrupted
-                                    | io::ErrorKind::ConnectionAborted
-                                    | io::ErrorKind::ConnectionReset
+                                Interrupted | ConnectionAborted | ConnectionReset
                             ) {
                                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                             }
                         }
+
                         Err(error) => return Err(error),
                     }
                 }
             })
             .await
             .unwrap_or(Ok(()));
+
         stop.cancel();
         clients.shutdown().await;
         result
     });
+
     (McpServerHandle { cancel, task }, status)
 }
 
 fn transient(error: &io::Error) -> bool {
-    use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, WouldBlock};
     if matches!(
         error.kind(),
         ConnectionAborted | ConnectionReset | Interrupted | WouldBlock
     ) {
         return true;
     }
+
     #[cfg(unix)]
     {
-        use rustix::io::Errno;
         matches!(
             Errno::from_io_error(error),
             Some(Errno::MFILE | Errno::NFILE)
         )
     }
+
     #[cfg(windows)]
     {
         // ERROR_TOO_MANY_OPEN_FILES, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, WSAEMFILE
@@ -149,7 +159,6 @@ async fn ipc(
     server: Server,
     cancel: CancellationToken,
 ) {
-    use rmcp::ServiceExt;
     if let Ok(service) = server.serve_with_ct(stream, cancel).await {
         let _ = service.waiting().await;
     }

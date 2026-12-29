@@ -12,68 +12,7 @@ use kerframe_core::{
     to_json_string,
 };
 
-#[test]
-fn rich_project_json_roundtrip_preserves_all_features() {
-    let mut project = Project::new(canvas());
-    project.metadata = ProjectMetadata {
-        name: "Rich project".to_owned(),
-        author: Some("Test Author".to_owned()),
-        description: Some("All serializable features".to_owned()),
-    };
-    for asset in [
-        multi_stream_video_asset("v1", 10_000_000, &[1, 2]),
-        audio_asset("a1", 10_000_000, 1),
-        image_asset("img"),
-        image_sequence_asset("seq", 5_000_000),
-        lut_asset("film_lut"),
-    ] {
-        project.insert_asset(asset);
-    }
-
-    // Rich video clip on a Video track with all transform/crop/layer/effect features.
-    let mut c1 = media_clip("c1", "v1", 0, 1_000_000, 4_000_000);
-    c1.time_remap = TimeRemap::Constant {
-        speed: 1.5,
-        reverse: false,
-    };
-    c1.enabled = false;
-    c1.transform.position = Animated::Keyframed(vec![
-        Keyframe::new(
-            0,
-            Vec2::new(-1.5, 2.0),
-            Interpolation::CubicBezier {
-                x1: 0.1,
-                y1: 1.5,
-                x2: 0.2,
-                y2: -0.3,
-            },
-        ),
-        Keyframe::new(4_000_000, Vec2::new(0.5, 0.5), Interpolation::EaseInOut),
-    ]);
-    c1.transform.scale = Animated::Static(1.25);
-    c1.transform.rotation = Animated::Keyframed(vec![
-        Keyframe::new(0, 0.0, Interpolation::EaseIn),
-        Keyframe::new(4_000_000, 90.0, Interpolation::Linear),
-    ]);
-    c1.transform.anchor = Vec2::new(0.25, 0.75);
-    c1.transform.opacity = Animated::Keyframed(vec![
-        Keyframe::new(0, 0.2, Interpolation::EaseOut),
-        Keyframe::new(4_000_000, 1.0, Interpolation::Linear),
-    ]);
-    c1.transform.blend_mode = BlendMode::Multiply;
-    c1.crop = Crop {
-        left: 0.1,
-        right: 0.2,
-        top: 0.05,
-        bottom: 0.15,
-    };
-    c1.layer_params.corner_radius = Animated::Keyframed(vec![
-        Keyframe::new(0, 0.1, Interpolation::EaseInOut),
-        Keyframe::new(4_000_000, 0.25, Interpolation::Linear),
-    ]);
-    c1.layer_params.border_width = Animated::Static(0.05);
-    c1.layer_params.border_color = Rgba::new(1.0, 0.5, 0.0, 0.8);
-
+fn rich_effects() -> Vec<Effect> {
     let mut blur = blur_effect("fx_blur");
     if let EffectKind::DualKawaseBlur { radius } = &mut blur.kind {
         *radius = Animated::Keyframed(vec![
@@ -139,7 +78,54 @@ fn rich_project_json_roundtrip_preserves_all_features() {
         ]);
         *spill = Animated::Static(0.4);
     }
-    c1.effects = vec![blur, shadow, grade, key];
+
+    vec![blur, shadow, grade, key]
+}
+
+fn rich_video_clip() -> Clip {
+    let mut c1 = media_clip("c1", "v1", 0, 1_000_000, 4_000_000);
+    c1.time_remap = TimeRemap::Constant {
+        speed: 1.5,
+        reverse: false,
+    };
+    c1.enabled = false;
+    c1.transform.position = Animated::Keyframed(vec![
+        Keyframe::new(
+            0,
+            Vec2::new(-1.5, 2.0),
+            Interpolation::CubicBezier {
+                x1: 0.1,
+                y1: 1.5,
+                x2: 0.2,
+                y2: -0.3,
+            },
+        ),
+        Keyframe::new(4_000_000, Vec2::new(0.5, 0.5), Interpolation::EaseInOut),
+    ]);
+    c1.transform.scale = Animated::Static(1.25);
+    c1.transform.rotation = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.0, Interpolation::EaseIn),
+        Keyframe::new(4_000_000, 90.0, Interpolation::Linear),
+    ]);
+    c1.transform.anchor = Vec2::new(0.25, 0.75);
+    c1.transform.opacity = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.2, Interpolation::EaseOut),
+        Keyframe::new(4_000_000, 1.0, Interpolation::Linear),
+    ]);
+    c1.transform.blend_mode = BlendMode::Multiply;
+    c1.crop = Crop {
+        left: 0.1,
+        right: 0.2,
+        top: 0.05,
+        bottom: 0.15,
+    };
+    c1.layer_params.corner_radius = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.1, Interpolation::EaseInOut),
+        Keyframe::new(4_000_000, 0.25, Interpolation::Linear),
+    ]);
+    c1.layer_params.border_width = Animated::Static(0.05);
+    c1.layer_params.border_color = Rgba::new(1.0, 0.5, 0.0, 0.8);
+    c1.effects = rich_effects();
     c1.audio.volume = Animated::Keyframed(vec![
         Keyframe::new(0, 0.5, Interpolation::EaseIn),
         Keyframe::new(4_000_000, 1.0, Interpolation::Linear),
@@ -147,11 +133,10 @@ fn rich_project_json_roundtrip_preserves_all_features() {
     c1.audio.pan = -0.25;
     c1.audio.stream_index = 1;
 
-    let mut cseq = media_clip("cseq", "seq", 4_000_000, 1_000_000, 1_000_000);
-    cseq.transform.position = Animated::Static(Vec2::new(0.0, 0.0));
+    c1
+}
 
-    let cimg = media_clip("cimg", "img", 0, 0, 1_000_000);
-
+fn rich_audio_clip() -> Clip {
     let mut ca = media_clip("ca", "a1", 0, 500_000, 2_000_000);
     ca.audio.stream_index = 1;
     ca.audio.volume = Animated::Keyframed(vec![
@@ -162,6 +147,10 @@ fn rich_project_json_roundtrip_preserves_all_features() {
     ca.audio.fade_in_us = 100_000;
     ca.audio.fade_out_us = 200_000;
 
+    ca
+}
+
+fn rich_text_clip() -> Clip {
     let text_data = TextClipData {
         text: "hello brave world".to_owned(),
         style: TextStyle {
@@ -200,16 +189,40 @@ fn rich_project_json_roundtrip_preserves_all_features() {
         bottom: 0.1,
     };
 
+    ct
+}
+
+fn rich_project() -> Project {
+    let mut project = Project::new(canvas());
+    project.metadata = ProjectMetadata {
+        name: "Rich project".to_owned(),
+        author: Some("Test Author".to_owned()),
+        description: Some("All serializable features".to_owned()),
+    };
+    for asset in [
+        multi_stream_video_asset("v1", 10_000_000, &[1, 2]),
+        audio_asset("a1", 10_000_000, 1),
+        image_asset("img"),
+        image_sequence_asset("seq", 5_000_000),
+        lut_asset("film_lut"),
+    ] {
+        project.insert_asset(asset);
+    }
+
+    let mut cseq = media_clip("cseq", "seq", 4_000_000, 1_000_000, 1_000_000);
+    cseq.transform.position = Animated::Static(Vec2::new(0.0, 0.0));
+    let cimg = media_clip("cimg", "img", 0, 0, 1_000_000);
+
     let mut video_track = track("t1", TrackKind::Video);
-    video_track.clips = vec![Arc::new(c1), Arc::new(cseq)];
+    video_track.clips = vec![Arc::new(rich_video_clip()), Arc::new(cseq)];
     let mut image_track = track("t2", TrackKind::Video);
     image_track.clips = vec![Arc::new(cimg)];
     image_track.mute = true;
     let mut audio_track = track("ta", TrackKind::Audio);
-    audio_track.clips = vec![Arc::new(ca)];
+    audio_track.clips = vec![Arc::new(rich_audio_clip())];
     audio_track.solo = true;
     let mut text_track = track("tt", TrackKind::OverlayText);
-    text_track.clips = vec![Arc::new(ct)];
+    text_track.clips = vec![Arc::new(rich_text_clip())];
     project.timeline.tracks = vec![
         Arc::new(video_track),
         Arc::new(image_track),
@@ -217,6 +230,12 @@ fn rich_project_json_roundtrip_preserves_all_features() {
         Arc::new(text_track),
     ];
 
+    project
+}
+
+#[test]
+fn rich_project_json_roundtrip_preserves_all_features() {
+    let project = rich_project();
     assert!(project.validate().is_ok());
 
     let dir = TempDir::new("rich-persistence");
@@ -429,11 +448,9 @@ fn relative_parent_unicode_paths_and_atomic_save_errors() {
 }
 
 #[test]
-fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
+fn json_roundtrip_effect_params_and_trim_commands() {
     let clip_id = ClipId::from("c1");
     let effect_id = EffectId::from("fx");
-
-    // Every EffectParam variant round-trips inside AnimatedProperty and PropertyChange.
     let params = [
         EffectParam::Radius,
         EffectParam::OffsetX,
@@ -448,6 +465,7 @@ fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
         EffectParam::Smoothness,
         EffectParam::Spill,
     ];
+
     for param in params {
         let animated_prop = AnimatedProperty::EffectParam {
             effect_id: effect_id.clone(),
@@ -471,7 +489,6 @@ fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
         );
     }
 
-    // TrimEdge::End, AddEffect with index: None, and a full Transaction round-trip.
     let json = serde_json::to_string(&TrimEdge::End).unwrap();
     assert_eq!(
         serde_json::from_str::<TrimEdge>(&json).unwrap(),
@@ -508,8 +525,10 @@ fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
         serde_json::from_str::<Transaction>(&json).unwrap(),
         transaction
     );
+}
 
-    // Shared export DTOs: all rate-control modes plus command/status/encoder round-trips.
+#[test]
+fn json_roundtrip_export_config_and_commands() {
     for rate_control in [
         RateControl::Cqp { qp: 24 },
         RateControl::Vbr {
@@ -547,7 +566,10 @@ fn json_roundtrip_effect_params_trim_edges_commands_and_shared_dtos() {
             );
         }
     }
+}
 
+#[test]
+fn json_roundtrip_export_status_encoder_and_audio_peaks() {
     let status = ExportStatus {
         job_id: "job-42".to_owned(),
         stage: ExportStage::Rendering,

@@ -2,9 +2,7 @@
 
 use super::*;
 
-#[test]
-fn fade_handles_follow_envelope_ends_across_zoom_scroll_coincident_and_audio()
--> Result<(), Box<dyn std::error::Error>> {
+fn fade_project(in_us: TimeUs, out_us: TimeUs) -> Project {
     let mut project = Project::new(CanvasSettings {
         fps: Rational::new(30, 1),
         ..CanvasSettings::default()
@@ -12,20 +10,31 @@ fn fade_handles_follow_envelope_ends_across_zoom_scroll_coincident_and_audio()
     let mut track = text_track("t1", &[("clip", 1_000_000, 2_000_000)]);
     {
         let clip = Arc::make_mut(&mut track.clips[0]);
-        clip.video_fade_in_us = 500_000;
-        clip.video_fade_out_us = 400_000;
+        clip.video_fade_in_us = in_us;
+        clip.video_fade_out_us = out_us;
     }
     project.push_track(track);
-    let tokens = tokens_for_timeline()?;
-    let viewport = TimelineViewport::new(0, 10_000_000, 1_000.0)?;
-    let bounds = Rectangle {
+    project
+}
+
+fn fade_bounds() -> Rectangle {
+    Rectangle {
         x: 40.0,
         y: 30.0,
         width: 1_000.0,
         height: 300.0,
-    };
+    }
+}
+
+#[test]
+fn fade_handles_follow_envelope_ends_across_zoom_and_scroll()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = fade_project(500_000, 400_000);
+    let tokens = tokens_for_timeline()?;
+    let viewport = TimelineViewport::new(0, 10_000_000, 1_000.0)?;
+    let bounds = fade_bounds();
     let cache = canvas::Cache::new();
-    let snapshot = Arc::new(ProjectSnapshot::new(1, project.clone()));
+    let snapshot = Arc::new(ProjectSnapshot::new(1, project));
     let program = TimelineProgram::new(
         Arc::clone(&snapshot),
         tokens.clone(),
@@ -76,7 +85,7 @@ fn fade_handles_follow_envelope_ends_across_zoom_scroll_coincident_and_audio()
     let scrolled = TimelineViewport::new(1_600_000, 2_600_000, 1_000.0)?;
     let scrolled_program = TimelineProgram::new(
         Arc::clone(&snapshot),
-        tokens.clone(),
+        tokens,
         &scrolled,
         Arc::new(|| 0),
         Arc::new(|| false),
@@ -87,23 +96,19 @@ fn fade_handles_follow_envelope_ends_across_zoom_scroll_coincident_and_audio()
             .handle_at(bounds, Point::new(0.0, 28.0))
             .is_none()
     );
+    Ok(())
+}
 
-    // Coincident fade handles tie-break by pointer side around the shared envelope point.
-    let mut coincident = Project::new(CanvasSettings {
-        fps: Rational::new(30, 1),
-        ..CanvasSettings::default()
-    });
-    let mut coincident_track = text_track("t1", &[("clip", 1_000_000, 2_000_000)]);
-    {
-        let clip = Arc::make_mut(&mut coincident_track.clips[0]);
-        clip.video_fade_in_us = 1_000_000;
-        clip.video_fade_out_us = 1_000_000;
-    }
-    coincident.push_track(coincident_track);
-    let coincident_snapshot = Arc::new(ProjectSnapshot::new(2, coincident));
+#[test]
+fn coincident_fade_handles_tie_break_by_pointer_side() -> Result<(), Box<dyn std::error::Error>> {
+    let tokens = tokens_for_timeline()?;
+    let viewport = TimelineViewport::new(0, 10_000_000, 1_000.0)?;
+    let bounds = fade_bounds();
+    let cache = canvas::Cache::new();
+    let coincident_snapshot = Arc::new(ProjectSnapshot::new(2, fade_project(1_000_000, 1_000_000)));
     let coincident_program = TimelineProgram::new(
         coincident_snapshot,
-        tokens.clone(),
+        tokens,
         &viewport,
         Arc::new(|| 0),
         Arc::new(|| false),
@@ -118,8 +123,12 @@ fn fade_handles_follow_envelope_ends_across_zoom_scroll_coincident_and_audio()
         coincident_program.handle_at(bounds, Point::new(middle + 1.0, 28.0)),
         Some(handles::Handle::Fade(_, handles::FadeKind::VideoOut))
     ));
+    Ok(())
+}
 
-    // Audio tracks place handles from AudioParams fades, not the video fade fields.
+#[test]
+fn audio_fade_handles_use_audio_params_not_video_fields() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut audio_project = Project::new(CanvasSettings {
         fps: Rational::new(30, 1),
         ..CanvasSettings::default()
@@ -137,6 +146,10 @@ fn fade_handles_follow_envelope_ends_across_zoom_scroll_coincident_and_audio()
     audio_clip.audio.fade_out_us = 250_000;
     audio_track.push_clip(audio_clip);
     audio_project.push_track(audio_track);
+    let tokens = tokens_for_timeline()?;
+    let viewport = TimelineViewport::new(0, 10_000_000, 1_000.0)?;
+    let bounds = fade_bounds();
+    let cache = canvas::Cache::new();
     let audio_snapshot = Arc::new(ProjectSnapshot::new(3, audio_project));
     let audio_program = TimelineProgram::new(
         audio_snapshot,

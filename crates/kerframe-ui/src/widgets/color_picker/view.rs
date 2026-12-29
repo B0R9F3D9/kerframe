@@ -204,16 +204,6 @@ pub(crate) fn color_picker_card<'a, M: 'a + Clone>(
     let s = tokens.ui_scale;
     let show_alpha = picker.target.show_alpha();
     let hsva = picker.hsva;
-    let current = if show_alpha {
-        hsva.to_rgba()
-    } else {
-        hsva.with_alpha(1.0).to_rgba()
-    };
-    let original = if show_alpha {
-        picker.initial_hsva.to_rgba()
-    } else {
-        picker.initial_hsva.with_alpha(1.0).to_rgba()
-    };
     let theme = PickerTheme::from_tokens(tokens);
 
     let sv = shader(area_program(DragArea::Sv, hsva, theme, &on_event))
@@ -229,6 +219,66 @@ pub(crate) fn color_picker_card<'a, M: 'a + Clone>(
             .height(Length::Fixed(STRIP_HEIGHT * s))
     });
 
+    let compare_row = picker_compare_row(tokens, picker, &on_event);
+    let channels_row = picker_channel_row(tokens, picker, &on_event);
+    let presets_row = picker_presets_row(tokens, picker, &on_event);
+    let mut content = column![sv, hue].spacing(CARD_SPACING * s).width(Fill);
+    if let Some(alpha) = alpha {
+        content = content.push(alpha);
+    }
+    content = content
+        .push(compare_row)
+        .push(channels_row)
+        .push(presets_row);
+
+    let scroll_tokens = tokens.clone();
+    let scroller = scrollable(content)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(4. * s)
+                .scroller_width(4. * s)
+                .margin(1. * s),
+        ))
+        .height(Fill)
+        .width(Fill)
+        .style(move |theme, status| {
+            let mut bar = style::thin_scrollbar(&scroll_tokens, theme, status);
+            bar.vertical_rail.scroller.background = scroll_tokens
+                .ui
+                .text_secondary
+                .to_iced()
+                .scale_alpha(0.45)
+                .into();
+            bar
+        });
+    let card_tokens = tokens.clone();
+    container(scroller)
+        .padding(CARD_PADDING * s)
+        .width(Length::Fixed(card_size.width))
+        .height(Length::Fixed(card_size.height))
+        .clip(true)
+        .style(move |_| style::modal_card(&card_tokens))
+        .into()
+}
+fn picker_compare_row<'a, M: 'a + Clone>(
+    tokens: &ThemeTokens,
+    picker: &OpenPicker,
+    on_event: &Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+) -> Element<'a, M> {
+    let on_event = Arc::clone(on_event);
+    let s = tokens.ui_scale;
+    let show_alpha = picker.target.show_alpha();
+    let current = if show_alpha {
+        picker.hsva.to_rgba()
+    } else {
+        picker.hsva.with_alpha(1.0).to_rgba()
+    };
+    let original = if show_alpha {
+        picker.initial_hsva.to_rgba()
+    } else {
+        picker.initial_hsva.with_alpha(1.0).to_rgba()
+    };
+    let theme = PickerTheme::from_tokens(tokens);
     let split = shader(SwatchProgram::split(
         original,
         current,
@@ -280,11 +330,22 @@ pub(crate) fn color_picker_card<'a, M: 'a + Clone>(
     .padding([0., 6. * s])
     .on_press((mode_events)(ColorPickerEvent::ToggleChannelMode))
     .style(move |_, status| style::button_secondary(&mode_tokens, status));
-    let compare_row = row![split, container(hex_input).width(Fill), mode_button]
+    row![split, container(hex_input).width(Fill), mode_button]
         .spacing(6. * s)
         .align_y(Alignment::Center)
-        .height(Length::Fixed(COMPARE_ROW_HEIGHT * s));
+        .height(Length::Fixed(COMPARE_ROW_HEIGHT * s))
+        .into()
+}
 
+fn picker_channel_row<'a, M: 'a + Clone>(
+    tokens: &ThemeTokens,
+    picker: &OpenPicker,
+    on_event: &Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+) -> Element<'a, M> {
+    let on_event = Arc::clone(on_event);
+    let s = tokens.ui_scale;
+    let show_alpha = picker.target.show_alpha();
+    let hsva = picker.hsva;
     let mut channel_items: Vec<Element<'a, M>> = Vec::new();
     for channel in ChannelId::channels(picker.channel_mode, show_alpha) {
         let editing = picker.editing_channel == Some(channel);
@@ -338,6 +399,23 @@ pub(crate) fn color_picker_card<'a, M: 'a + Clone>(
         channels_row = channels_row.push(item);
     }
 
+    channels_row.into()
+}
+
+fn picker_presets_row<'a, M: 'a + Clone>(
+    tokens: &ThemeTokens,
+    picker: &OpenPicker,
+    on_event: &Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+) -> Element<'a, M> {
+    let on_event = Arc::clone(on_event);
+    let s = tokens.ui_scale;
+    let show_alpha = picker.target.show_alpha();
+    let current = if show_alpha {
+        picker.hsva.to_rgba()
+    } else {
+        picker.hsva.with_alpha(1.0).to_rgba()
+    };
+    let theme = PickerTheme::from_tokens(tokens);
     let mut presets_row = row![].spacing(5. * s).align_y(Alignment::Center);
     for preset in preset_colors(show_alpha) {
         let active = !rgba_differs(current, preset);
@@ -352,41 +430,5 @@ pub(crate) fn color_picker_card<'a, M: 'a + Clone>(
         presets_row = presets_row.push(swatch);
     }
 
-    let mut content = column![sv, hue].spacing(CARD_SPACING * s).width(Fill);
-    if let Some(alpha) = alpha {
-        content = content.push(alpha);
-    }
-    content = content
-        .push(compare_row)
-        .push(channels_row)
-        .push(presets_row);
-
-    let scroll_tokens = tokens.clone();
-    let scroller = scrollable(content)
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new()
-                .width(4. * s)
-                .scroller_width(4. * s)
-                .margin(1. * s),
-        ))
-        .height(Fill)
-        .width(Fill)
-        .style(move |theme, status| {
-            let mut bar = style::thin_scrollbar(&scroll_tokens, theme, status);
-            bar.vertical_rail.scroller.background = scroll_tokens
-                .ui
-                .text_secondary
-                .to_iced()
-                .scale_alpha(0.45)
-                .into();
-            bar
-        });
-    let card_tokens = tokens.clone();
-    container(scroller)
-        .padding(CARD_PADDING * s)
-        .width(Length::Fixed(card_size.width))
-        .height(Length::Fixed(card_size.height))
-        .clip(true)
-        .style(move |_| style::modal_card(&card_tokens))
-        .into()
+    presets_row.into()
 }

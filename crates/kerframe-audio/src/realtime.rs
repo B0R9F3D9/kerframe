@@ -280,6 +280,21 @@ impl AudioDeviceWriter {
     }
 }
 
+fn write_output<T: Copy>(
+    samples: &mut [T],
+    channels: usize,
+    left: f32,
+    right: f32,
+    convert: &impl Fn(f32) -> T,
+) {
+    if channels == 1 {
+        samples[0] = convert(0.5 * left + 0.5 * right);
+    } else {
+        samples[0] = convert(left);
+        samples[1] = convert(right);
+    }
+}
+
 /// Timing associated with the start of one device callback.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeviceTiming {
@@ -309,61 +324,8 @@ impl AudioDeviceReader {
         clock: &ClockSeqlock,
         convert: impl Fn(f32) -> T,
     ) {
-        let mut previous_was_active = !self.armed
-            && self.anchor.speed != ShuttleRate::PAUSED
-            && (self.played_samples > self.anchor_samples || self.has_valid_clock);
-        for _ in 0..CONTROL_SLOTS {
-            let Ok(control) = self.controls.pop() else {
-                break;
-            };
-            match control {
-                Control::Anchor(anchor) => {
-                    self.end_of_stream = false;
-                    let new_is_gated = anchor.armed || anchor.speed == ShuttleRate::PAUSED;
-                    if previous_was_active && new_is_gated {
-                        let frames = fade_frames(timing.device_rate);
-                        self.fade_out_total = frames;
-                        self.fade_out_remaining = frames;
-                        self.fade_out_start = self.last_output;
-                    } else {
-                        self.fade_out_total = 0;
-                        self.fade_out_remaining = 0;
-                    }
-                    self.fade_in_total = 0;
-                    self.fade_in_remaining = 0;
-                    self.anchor = anchor;
-                    self.armed = anchor.armed;
-                    self.anchor_samples = self.played_samples;
-                    self.heard_floor = 0;
-                    self.last_valid_end_ns = 0;
-                    self.has_valid_clock = false;
-                    self.last_published = None;
-                    previous_was_active = false;
-                }
-                Control::EndOfStream => self.end_of_stream = true,
-                Control::TestTone(enabled) => self.test_tone = enabled,
-                Control::StartArmed { generation, token } => {
-                    if self.armed
-                        && self.anchor.generation == generation
-                        && self.anchor.token == token
-                    {
-                        self.armed = false;
-                        self.anchor_samples = self.played_samples;
-                        self.heard_floor = 0;
-                        self.last_valid_end_ns = 0;
-                        self.has_valid_clock = false;
-                        self.last_published = None;
-                        self.fade_out_total = 0;
-                        self.fade_out_remaining = 0;
-                        let frames = fade_frames(timing.device_rate);
-                        self.fade_in_total = frames;
-                        self.fade_in_remaining = frames;
-                    }
-                }
-            }
-        }
-        let silence = convert(0.0);
-        output.fill(silence);
+        self.apply_controls(timing.device_rate);
+        output.fill(convert(0.0));
         let first = self.played_samples;
         let previous_heard = self.last_published.map_or(0, |state| {
             u64::try_from(
@@ -374,102 +336,194 @@ impl AudioDeviceReader {
             .unwrap_or(u64::MAX)
         });
         if channels > 0 {
-            let mut drop_budget = MAX_EXTRA_DROPS_PER_CALLBACK;
-            if self.test_tone {
-                for samples in output.chunks_exact_mut(channels) {
-                    let Some(frame) = self.next_frame() else {
-                        break;
-                    };
-                    if frame.generation < self.anchor.generation {
-                        continue;
-                    }
-                    let [left, right] = frame.channels;
-                    self.last_output = [left, right];
-                    if channels == 1 {
-                        samples[0] = convert(0.5 * left + 0.5 * right);
-                    } else {
-                        samples[0] = convert(left);
-                        samples[1] = convert(right);
-                    }
+            self.fill_blocks(output, channels, &convert);
+        }
+        self.publish_clock(timing, clock, first, previous_heard);
+    }
+
+    fn apply_controls(&mut self, device_rate: u32) {
+        let mut previous_was_active = !self.armed
+            && self.anchor.speed != ShuttleRate::PAUSED
+            && (self.played_samples > self.anchor_samples || self.has_valid_clock);
+        for _ in 0..CONTROL_SLOTS {
+            let Ok(control) = self.controls.pop() else {
+                break;
+            };
+            match control {
+                Control::Anchor(anchor) => {
+                    self.install_anchor(anchor, device_rate, previous_was_active);
+                    previous_was_active = false;
                 }
-            } else if self.fade_out_remaining > 0 {
-                self.drop_stale(&mut drop_budget);
-                let mut emitted = 0usize;
-                for samples in output.chunks_exact_mut(channels) {
-                    if self.fade_out_remaining == 0 {
-                        break;
-                    }
-                    let factor = self.fade_out_remaining as f32 / self.fade_out_total.max(1) as f32;
-                    self.fade_out_remaining -= 1;
-                    let left = self.fade_out_start[0] * factor;
-                    let right = self.fade_out_start[1] * factor;
-                    if channels == 1 {
-                        samples[0] = convert(0.5 * left + 0.5 * right);
-                    } else {
-                        samples[0] = convert(left);
-                        samples[1] = convert(right);
-                    }
-                    self.last_output = [left, right];
-                    emitted += 1;
+                Control::EndOfStream => self.end_of_stream = true,
+                Control::TestTone(enabled) => self.test_tone = enabled,
+                Control::StartArmed { generation, token } => {
+                    self.open_armed(device_rate, generation, token);
                 }
-                if (emitted == 0 || self.fade_out_remaining == 0)
-                    && emitted < output.len() / channels
-                {
-                    self.last_output = [0.0, 0.0];
-                }
-            } else if self.armed {
-                self.drop_stale(&mut drop_budget);
-                self.last_output = [0.0, 0.0];
-            } else if self.anchor.speed != ShuttleRate::PAUSED {
-                self.drop_stale(&mut drop_budget);
-                let mut completed = true;
-                for samples in output.chunks_exact_mut(channels) {
-                    let Some(frame) = self.next_frame() else {
-                        if !self.end_of_stream {
-                            self.underruns.fetch_add(1, Ordering::Relaxed);
-                            if let Some(t) = &self.telemetry {
-                                t.underrun()
-                            }
-                        }
-                        completed = false;
-                        break;
-                    };
-                    if frame.generation > self.anchor.generation {
-                        self.pending = Some(frame);
-                        completed = false;
-                        break;
-                    }
-                    if frame.generation < self.anchor.generation {
-                        completed = false;
-                        break;
-                    }
-                    let mut left = frame.channels[0];
-                    let mut right = frame.channels[1];
-                    if self.fade_in_remaining > 0 {
-                        let total = self.fade_in_total.max(1);
-                        let elapsed = total.saturating_sub(self.fade_in_remaining);
-                        let factor = elapsed as f32 / total as f32;
-                        self.fade_in_remaining -= 1;
-                        left *= factor;
-                        right *= factor;
-                    }
-                    self.last_output = [left, right];
-                    if channels == 1 {
-                        samples[0] = convert(0.5 * left + 0.5 * right);
-                    } else {
-                        samples[0] = convert(left);
-                        samples[1] = convert(right);
-                    }
-                    self.played_samples = self.played_samples.saturating_add(1);
-                }
-                if !completed {
-                    self.last_output = [0.0, 0.0];
-                }
-            } else {
-                self.drop_stale(&mut drop_budget);
-                self.last_output = [0.0, 0.0];
             }
         }
+    }
+
+    fn install_anchor(&mut self, anchor: Anchor, device_rate: u32, previous_was_active: bool) {
+        self.end_of_stream = false;
+        let new_is_gated = anchor.armed || anchor.speed == ShuttleRate::PAUSED;
+        if previous_was_active && new_is_gated {
+            let frames = fade_frames(device_rate);
+            self.fade_out_total = frames;
+            self.fade_out_remaining = frames;
+            self.fade_out_start = self.last_output;
+        } else {
+            self.fade_out_total = 0;
+            self.fade_out_remaining = 0;
+        }
+        self.fade_in_total = 0;
+        self.fade_in_remaining = 0;
+        self.anchor = anchor;
+        self.armed = anchor.armed;
+        self.anchor_samples = self.played_samples;
+        self.heard_floor = 0;
+        self.last_valid_end_ns = 0;
+        self.has_valid_clock = false;
+        self.last_published = None;
+    }
+
+    fn open_armed(&mut self, device_rate: u32, generation: u64, token: u64) {
+        if self.armed && self.anchor.generation == generation && self.anchor.token == token {
+            self.armed = false;
+            self.anchor_samples = self.played_samples;
+            self.heard_floor = 0;
+            self.last_valid_end_ns = 0;
+            self.has_valid_clock = false;
+            self.last_published = None;
+            self.fade_out_total = 0;
+            self.fade_out_remaining = 0;
+            let frames = fade_frames(device_rate);
+            self.fade_in_total = frames;
+            self.fade_in_remaining = frames;
+        }
+    }
+
+    fn fill_blocks<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        convert: &impl Fn(f32) -> T,
+    ) {
+        let mut drop_budget = MAX_EXTRA_DROPS_PER_CALLBACK;
+        if self.test_tone {
+            self.fill_test_tone(output, channels, convert);
+        } else if self.fade_out_remaining > 0 {
+            self.fill_fade_out(output, channels, convert);
+        } else if self.armed {
+            self.drop_stale(&mut drop_budget);
+            self.last_output = [0.0, 0.0];
+        } else if self.anchor.speed != ShuttleRate::PAUSED {
+            self.fill_playing(output, channels, convert);
+        } else {
+            self.drop_stale(&mut drop_budget);
+            self.last_output = [0.0, 0.0];
+        }
+    }
+
+    fn fill_test_tone<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        convert: &impl Fn(f32) -> T,
+    ) {
+        for samples in output.chunks_exact_mut(channels) {
+            let Some(frame) = self.next_frame() else {
+                break;
+            };
+            if frame.generation < self.anchor.generation {
+                continue;
+            }
+            let [left, right] = frame.channels;
+            self.last_output = [left, right];
+            write_output(samples, channels, left, right, convert);
+        }
+    }
+
+    fn fill_fade_out<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        convert: &impl Fn(f32) -> T,
+    ) {
+        let mut drop_budget = MAX_EXTRA_DROPS_PER_CALLBACK;
+        self.drop_stale(&mut drop_budget);
+        let mut emitted = 0usize;
+        for samples in output.chunks_exact_mut(channels) {
+            if self.fade_out_remaining == 0 {
+                break;
+            }
+            let factor = self.fade_out_remaining as f32 / self.fade_out_total.max(1) as f32;
+            self.fade_out_remaining -= 1;
+            let left = self.fade_out_start[0] * factor;
+            let right = self.fade_out_start[1] * factor;
+            write_output(samples, channels, left, right, convert);
+            self.last_output = [left, right];
+            emitted += 1;
+        }
+        if (emitted == 0 || self.fade_out_remaining == 0) && emitted < output.len() / channels {
+            self.last_output = [0.0, 0.0];
+        }
+    }
+
+    fn fill_playing<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        convert: &impl Fn(f32) -> T,
+    ) {
+        let mut drop_budget = MAX_EXTRA_DROPS_PER_CALLBACK;
+        self.drop_stale(&mut drop_budget);
+        let mut completed = true;
+        for samples in output.chunks_exact_mut(channels) {
+            let Some(frame) = self.next_frame() else {
+                if !self.end_of_stream {
+                    self.underruns.fetch_add(1, Ordering::Relaxed);
+                    if let Some(t) = &self.telemetry {
+                        t.underrun()
+                    }
+                }
+                completed = false;
+                break;
+            };
+            if frame.generation > self.anchor.generation {
+                self.pending = Some(frame);
+                completed = false;
+                break;
+            }
+            if frame.generation < self.anchor.generation {
+                completed = false;
+                break;
+            }
+            let mut left = frame.channels[0];
+            let mut right = frame.channels[1];
+            if self.fade_in_remaining > 0 {
+                let total = self.fade_in_total.max(1);
+                let elapsed = total.saturating_sub(self.fade_in_remaining);
+                let factor = elapsed as f32 / total as f32;
+                self.fade_in_remaining -= 1;
+                left *= factor;
+                right *= factor;
+            }
+            self.last_output = [left, right];
+            write_output(samples, channels, left, right, convert);
+            self.played_samples = self.played_samples.saturating_add(1);
+        }
+        if !completed {
+            self.last_output = [0.0, 0.0];
+        }
+    }
+
+    fn publish_clock(
+        &mut self,
+        timing: DeviceTiming,
+        clock: &ClockSeqlock,
+        first: u64,
+        previous_heard: u64,
+    ) {
         let available = first.saturating_sub(self.anchor_samples);
         self.heard_floor = self.heard_floor.max(previous_heard).min(available);
         let valid = self.played_samples.saturating_sub(first);
@@ -849,45 +903,87 @@ mod tests {
         Ok(())
     }
 
+    struct StereoRig {
+        writer: super::AudioDeviceWriter,
+        reader: super::AudioDeviceReader,
+        clock: ClockSeqlock,
+        timing: DeviceTiming,
+    }
+
+    fn stereo_rig(capacity: usize) -> Result<StereoRig, Box<dyn std::error::Error>> {
+        let (writer, reader) = device_audio_ring(capacity)?;
+        Ok(StereoRig {
+            writer,
+            reader,
+            clock: ClockSeqlock::new(ClockState::STOPPED),
+            timing: DeviceTiming {
+                device_rate: 1000,
+                callback_monotonic_ns: 1_000_000_000,
+                output_latency_samples: 0,
+            },
+        })
+    }
+
+    fn prime_armed_preroll(rig: &mut StereoRig) -> Result<(), Box<dyn std::error::Error>> {
+        assert!(
+            rig.writer
+                .try_set_anchor_tagged(1_000_000, ShuttleRate::NORMAL, 7, 3)
+        );
+        assert_eq!(rig.writer.push_planar(&[0.8; 4], &[0.4; 4]), 4);
+        let mut old = [9.0_f32; 8];
+        rig.reader
+            .render(&mut old, 2, rig.timing, &rig.clock, |x| x);
+        assert_eq!(rig.writer.push_planar(&[0.6; 8], &[0.3; 8]), 8);
+        assert!(
+            rig.writer
+                .try_arm_tagged(5_000_000, ShuttleRate::NORMAL, 7, 4, 11)
+        );
+        assert_eq!(rig.writer.push_planar(&[0.5; 8], &[0.25; 8]), 8);
+        assert!(
+            !rig.writer.try_start_armed(10),
+            "stale token must not open gate"
+        );
+        Ok(())
+    }
+
     #[test]
     fn armed_preroll_discards_stale_audio_holds_clock_and_ramps_open()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (mut writer, mut reader) = device_audio_ring(64)?;
-        let clock = ClockSeqlock::new(ClockState::STOPPED);
-        let timing = DeviceTiming {
-            device_rate: 1000,
-            callback_monotonic_ns: 1_000_000_000,
-            output_latency_samples: 0,
-        };
-        assert!(writer.try_set_anchor_tagged(1_000_000, ShuttleRate::NORMAL, 7, 3));
-        assert_eq!(writer.push_planar(&[0.8; 4], &[0.4; 4]), 4);
+        let mut rig = stereo_rig(64)?;
+        assert!(
+            rig.writer
+                .try_set_anchor_tagged(1_000_000, ShuttleRate::NORMAL, 7, 3)
+        );
+        assert_eq!(rig.writer.push_planar(&[0.8; 4], &[0.4; 4]), 4);
         let mut old = [9.0_f32; 8];
-        reader.render(&mut old, 2, timing, &clock, |x| x);
+        rig.reader
+            .render(&mut old, 2, rig.timing, &rig.clock, |x| x);
         assert!((old[0] - 0.8).abs() < 1e-6);
         assert!((old[1] - 0.4).abs() < 1e-6);
-        let playing = clock.try_snapshot_full().ok_or("old snapshot")?;
+        let playing = rig.clock.try_snapshot_full().ok_or("old snapshot")?;
         assert_eq!(playing.state.speed, ShuttleRate::NORMAL);
         assert_eq!(playing.command_id, 3);
 
-        // Old-generation samples still queued when Arm arrives must be discarded, while the
-        // new-generation preroll samples stay queued for audible playback.
-        assert_eq!(writer.push_planar(&[0.6; 8], &[0.3; 8]), 8);
-        assert!(writer.try_arm_tagged(5_000_000, ShuttleRate::NORMAL, 7, 4, 11));
-        assert_eq!(writer.push_planar(&[0.5; 8], &[0.25; 8]), 8);
+        assert_eq!(rig.writer.push_planar(&[0.6; 8], &[0.3; 8]), 8);
         assert!(
-            !writer.try_start_armed(10),
+            rig.writer
+                .try_arm_tagged(5_000_000, ShuttleRate::NORMAL, 7, 4, 11)
+        );
+        assert_eq!(rig.writer.push_planar(&[0.5; 8], &[0.25; 8]), 8);
+        assert!(
+            !rig.writer.try_start_armed(10),
             "stale token must not open gate"
         );
 
         let mut armed_out = [9.0_f32; 24];
-        reader.render(
+        rig.reader.render(
             &mut armed_out,
             2,
             DeviceTiming {
                 callback_monotonic_ns: 2_000_000_000,
-                ..timing
+                ..rig.timing
             },
-            &clock,
+            &rig.clock,
             |x| x,
         );
         assert!((armed_out[0] - 0.8).abs() < 1e-6);
@@ -896,7 +992,7 @@ mod tests {
             assert_eq!(armed_out[frame * 2], 0.0, "armed gate holds silence");
             assert_eq!(armed_out[frame * 2 + 1], 0.0);
         }
-        let armed = clock.try_snapshot_full().ok_or("armed snapshot")?;
+        let armed = rig.clock.try_snapshot_full().ok_or("armed snapshot")?;
         assert_eq!(armed.command_id, 4);
         assert_eq!(armed.anchor_generation, 2);
         assert_eq!(armed.state.speed, ShuttleRate::PAUSED);
@@ -905,28 +1001,47 @@ mod tests {
         assert_eq!(armed.state.played_samples, 4);
 
         let mut idle = [9.0_f32; 8];
-        reader.render(
+        rig.reader.render(
             &mut idle,
             2,
             DeviceTiming {
                 callback_monotonic_ns: 2_010_000_000,
-                ..timing
+                ..rig.timing
             },
-            &clock,
+            &rig.clock,
             |x| x,
         );
         assert_eq!(idle, [0.0; 8]);
+        Ok(())
+    }
 
-        assert!(writer.try_start_armed(11));
+    #[test]
+    fn start_armed_opens_gate_with_fade_in_and_resumes_clock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut rig = stereo_rig(64)?;
+        prime_armed_preroll(&mut rig)?;
+        let mut armed_out = [9.0_f32; 24];
+        rig.reader.render(
+            &mut armed_out,
+            2,
+            DeviceTiming {
+                callback_monotonic_ns: 2_000_000_000,
+                ..rig.timing
+            },
+            &rig.clock,
+            |x| x,
+        );
+
+        assert!(rig.writer.try_start_armed(11));
         let mut open = [9.0_f32; 16];
-        reader.render(
+        rig.reader.render(
             &mut open,
             2,
             DeviceTiming {
                 callback_monotonic_ns: 3_000_000_000,
-                ..timing
+                ..rig.timing
             },
-            &clock,
+            &rig.clock,
             |x| x,
         );
         assert_eq!(open[0], 0.0);
@@ -939,15 +1054,20 @@ mod tests {
             assert!((open[frame * 2] - 0.5).abs() < 1e-6);
             assert!((open[frame * 2 + 1] - 0.25).abs() < 1e-6);
         }
-        let resumed = clock.try_snapshot_full().ok_or("resumed snapshot")?;
+        let resumed = rig.clock.try_snapshot_full().ok_or("resumed snapshot")?;
         assert_eq!(resumed.command_id, 4);
         assert_eq!(resumed.state.speed, ShuttleRate::NORMAL);
         assert_eq!(resumed.state.anchor_timeline_us, 5_000_000);
         assert_eq!(resumed.state.playhead_us(3_008_000_000), 5_008_000);
         assert_eq!(resumed.state.played_samples, 4);
         assert_eq!(resumed.state.callback_period_ns, 8_000_000);
+        Ok(())
+    }
 
-        // A newer Arm invalidates the old token's StartArmed.
+    #[test]
+    fn newer_arm_invalidates_previous_start_token() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut writer, _reader) = device_audio_ring(64)?;
+        assert!(writer.try_arm_tagged(5_000_000, ShuttleRate::NORMAL, 7, 4, 11));
         assert!(writer.try_arm_tagged(9_000_000, ShuttleRate::NORMAL, 7, 5, 12));
         assert!(!writer.try_start_armed(11));
         assert!(writer.try_start_armed(12));

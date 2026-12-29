@@ -331,20 +331,20 @@ impl RawTheme {
             border_width: self.metrics.border_width.unwrap_or(1.0),
             panel_gap: self.metrics.panel_gap.unwrap_or(1.0),
         };
-        let clip_video_bg = self
-            .nle
-            .clip_video_bg
-            .unwrap_or_else(|| mix(ui.bg_surface, ui.accent, 0.16));
-        let clip_audio_bg = self
-            .nle
-            .clip_audio_bg
-            .unwrap_or_else(|| mix(ui.bg_surface, ui.success, 0.18));
-        let clip_text_bg = self
-            .nle
-            .clip_text_bg
-            .unwrap_or_else(|| mix(ui.bg_surface, ui.warning, 0.16));
-        let meter_red = self.nle.meter_red.unwrap_or(ui.danger);
-        let selection_ring = self.nle.selection_ring.unwrap_or(ui.text_primary);
+        let nle = self.resolve_nle(&ui);
+        ThemeTokens {
+            schema_version: self.schema_version,
+            id: self.id,
+            name: self.name,
+            appearance: self.appearance,
+            ui,
+            metrics,
+            nle,
+            ui_scale: 1.0,
+        }
+    }
+
+    fn resolve_track_colors(&self) -> [HexColor; 8] {
         let track_color_blue = self
             .nle
             .track_color_blue
@@ -377,7 +377,44 @@ impl RawTheme {
             .nle
             .track_color_gray
             .unwrap_or(HexColor::new(161, 161, 170));
-        let nle = NleTokens {
+        [
+            track_color_blue,
+            track_color_teal,
+            track_color_green,
+            track_color_yellow,
+            track_color_orange,
+            track_color_red,
+            track_color_purple,
+            track_color_gray,
+        ]
+    }
+
+    fn resolve_nle(&self, ui: &UiTokens) -> NleTokens {
+        let clip_video_bg = self
+            .nle
+            .clip_video_bg
+            .unwrap_or_else(|| mix(ui.bg_surface, ui.accent, 0.16));
+        let clip_audio_bg = self
+            .nle
+            .clip_audio_bg
+            .unwrap_or_else(|| mix(ui.bg_surface, ui.success, 0.18));
+        let clip_text_bg = self
+            .nle
+            .clip_text_bg
+            .unwrap_or_else(|| mix(ui.bg_surface, ui.warning, 0.16));
+        let meter_red = self.nle.meter_red.unwrap_or(ui.danger);
+        let selection_ring = self.nle.selection_ring.unwrap_or(ui.text_primary);
+        let [
+            track_color_blue,
+            track_color_teal,
+            track_color_green,
+            track_color_yellow,
+            track_color_orange,
+            track_color_red,
+            track_color_purple,
+            track_color_gray,
+        ] = self.resolve_track_colors();
+        NleTokens {
             viewport_bg: self.nle.viewport_bg.unwrap_or(ui.bg_base),
             playhead: self.nle.playhead.unwrap_or(ui.danger),
             selection_ring,
@@ -436,20 +473,9 @@ impl RawTheme {
             marker_color_gray: self.nle.marker_color_gray.unwrap_or(track_color_gray),
             meter_clip: self.nle.meter_clip.unwrap_or(meter_red),
             agent_highlight: self.nle.agent_highlight.unwrap_or(ui.accent),
-        };
-        ThemeTokens {
-            schema_version: self.schema_version,
-            id: self.id,
-            name: self.name,
-            appearance: self.appearance,
-            ui,
-            metrics,
-            nle,
-            ui_scale: 1.0,
         }
     }
 }
-
 #[derive(Debug, Error)]
 pub enum ThemeError {
     #[error("invalid hex color: {0}")]
@@ -738,9 +764,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn minimal_theme_derives_optional_tokens_and_alpha() {
-        let minimal = r##"{
+    fn minimal_theme_json() -> &'static str {
+        r##"{
             "schema_version": 1,
             "id": "minimal",
             "name": "Minimal",
@@ -752,7 +777,12 @@ mod tests {
                 "accent": "#fafafa", "accent_foreground": "#09090b", "danger": "#ef4444",
                 "warning": "#eab308", "success": "#22c55e"
             }
-        }"##;
+        }"##
+    }
+
+    #[test]
+    fn minimal_theme_derives_optional_tokens_and_alpha() {
+        let minimal = minimal_theme_json();
         let mut doc: serde_json::Value = serde_json::from_str(minimal).unwrap();
         doc["nle"] = serde_json::json!({"clip_video_bg":"#123","clip_audio_bg":"#345","clip_text_bg":"#678","meter_red":"#abc","future_token":true});
         let t: ThemeTokens = serde_json::from_value(doc.clone()).unwrap();
@@ -777,29 +807,39 @@ mod tests {
         }
         doc["id"] = serde_json::json!("bad.id");
         assert!(serde_json::from_value::<ThemeTokens>(doc).is_err());
+    }
+
+    #[test]
+    fn minimal_theme_parses_defaults_and_marker_palette() {
+        let minimal = minimal_theme_json();
         let tokens = ThemeTokens::from_json(minimal).unwrap();
         assert_eq!(tokens.appearance, Appearance::Dark);
         assert_eq!(tokens.ui.context_menu_bg, tokens.ui.bg_surface);
         assert_eq!(tokens.nle.playhead, tokens.ui.danger);
         assert_eq!(tokens.nle.meter_green, tokens.ui.success);
         assert_eq!(tokens.nle.meter_clip, tokens.ui.danger);
-        assert_eq!(tokens.nle.marker_color_blue, tokens.nle.track_color_blue);
-        assert_eq!(tokens.nle.marker_color_teal, tokens.nle.track_color_teal);
-        assert_eq!(tokens.nle.marker_color_green, tokens.nle.track_color_green);
-        assert_eq!(
-            tokens.nle.marker_color_yellow,
-            tokens.nle.track_color_yellow
-        );
-        assert_eq!(
-            tokens.nle.marker_color_orange,
-            tokens.nle.track_color_orange
-        );
-        assert_eq!(tokens.nle.marker_color_red, tokens.nle.track_color_red);
-        assert_eq!(
-            tokens.nle.marker_color_purple,
-            tokens.nle.track_color_purple
-        );
-        assert_eq!(tokens.nle.marker_color_gray, tokens.nle.track_color_gray);
+        let marker_pairs = [
+            (tokens.nle.marker_color_blue, tokens.nle.track_color_blue),
+            (tokens.nle.marker_color_teal, tokens.nle.track_color_teal),
+            (tokens.nle.marker_color_green, tokens.nle.track_color_green),
+            (
+                tokens.nle.marker_color_yellow,
+                tokens.nle.track_color_yellow,
+            ),
+            (
+                tokens.nle.marker_color_orange,
+                tokens.nle.track_color_orange,
+            ),
+            (tokens.nle.marker_color_red, tokens.nle.track_color_red),
+            (
+                tokens.nle.marker_color_purple,
+                tokens.nle.track_color_purple,
+            ),
+            (tokens.nle.marker_color_gray, tokens.nle.track_color_gray),
+        ];
+        for (marker, track) in marker_pairs {
+            assert_eq!(marker, track);
+        }
         let mut custom: serde_json::Value = serde_json::from_str(minimal).unwrap();
         custom["nle"] = serde_json::json!({"track_color_blue": "#123456"});
         let custom: ThemeTokens = serde_json::from_value(custom).unwrap();

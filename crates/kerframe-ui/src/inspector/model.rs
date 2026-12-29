@@ -391,6 +391,45 @@ impl InspectorField {
     #[must_use]
     pub(super) fn read(&self, project: &Project) -> Option<f32> {
         match self {
+            Self::PositionX(_)
+            | Self::PositionY(_)
+            | Self::Scale(_)
+            | Self::Rotation(_)
+            | Self::AnchorX(_)
+            | Self::AnchorY(_)
+            | Self::Opacity(_)
+            | Self::CropLeft(_)
+            | Self::CropRight(_)
+            | Self::CropTop(_)
+            | Self::CropBottom(_)
+            | Self::CornerRadius(_)
+            | Self::BorderWidth(_)
+            | Self::VideoFadeIn(_)
+            | Self::VideoFadeOut(_)
+            | Self::TimeRemapSpeed(_)
+            | Self::TextFontSize(_)
+            | Self::TextOutlineWidth(_) => self.read_visual(project),
+            Self::EffectParam { .. } | Self::EffectColor { .. } | Self::EffectKeyColor { .. } => {
+                self.read_effect(project)
+            }
+            Self::AudioVolume(_)
+            | Self::AudioPan(_)
+            | Self::AudioFadeIn(_)
+            | Self::AudioFadeOut(_)
+            | Self::AudioMicroFade(_)
+            | Self::TrackGain(_)
+            | Self::AudioMasterGain
+            | Self::AudioMasterTruePeak
+            | Self::DuckingThreshold(_)
+            | Self::DuckingRatio(_)
+            | Self::DuckingAttack(_)
+            | Self::DuckingRelease(_)
+            | Self::AudioEffectParam { .. } => self.read_audio(project),
+        }
+    }
+
+    fn read_visual(&self, project: &Project) -> Option<f32> {
+        match self {
             Self::PositionX(id) | Self::PositionY(id) => {
                 let clip = project.find_clip(id)?.2;
                 let position = clip.transform.position.sample(0);
@@ -438,6 +477,12 @@ impl InspectorField {
                 let clip = project.find_clip(id)?.2;
                 clip.text().map(|text| text.style.outline_width)
             }
+            _ => None,
+        }
+    }
+
+    fn read_effect(&self, project: &Project) -> Option<f32> {
+        match self {
             Self::EffectParam {
                 clip_id,
                 effect_id,
@@ -475,6 +520,12 @@ impl InspectorField {
                     .get(*channel)
                     .copied()
             }
+            _ => None,
+        }
+    }
+
+    fn read_audio(&self, project: &Project) -> Option<f32> {
+        match self {
             Self::AudioVolume(id) => {
                 let volume = project.find_clip(id)?.2.audio.volume.sample(0);
                 Some(linear_to_db(volume))
@@ -505,6 +556,7 @@ impl InspectorField {
                 index,
                 param,
             } => audio_effect_spec_at(project, target, *index, *param).map(|spec| spec.value),
+            _ => None,
         }
     }
 
@@ -513,6 +565,46 @@ impl InspectorField {
     pub(super) fn command(&self, project: &Project, value: f32) -> Option<EditCommand> {
         let value = self.clamp_in(project, value);
         let change = match self {
+            Self::PositionX(_)
+            | Self::PositionY(_)
+            | Self::Scale(_)
+            | Self::Rotation(_)
+            | Self::AnchorX(_)
+            | Self::AnchorY(_)
+            | Self::Opacity(_)
+            | Self::CropLeft(_)
+            | Self::CropRight(_)
+            | Self::CropTop(_)
+            | Self::CropBottom(_)
+            | Self::CornerRadius(_)
+            | Self::BorderWidth(_)
+            | Self::VideoFadeIn(_)
+            | Self::VideoFadeOut(_)
+            | Self::TimeRemapSpeed(_)
+            | Self::TextFontSize(_)
+            | Self::TextOutlineWidth(_) => self.visual_change(project, value)?,
+            Self::EffectParam { .. } | Self::EffectColor { .. } | Self::EffectKeyColor { .. } => {
+                self.effect_change(project, value)?
+            }
+            Self::AudioVolume(_)
+            | Self::AudioPan(_)
+            | Self::AudioFadeIn(_)
+            | Self::AudioFadeOut(_)
+            | Self::AudioMicroFade(_)
+            | Self::TrackGain(_)
+            | Self::AudioMasterGain
+            | Self::AudioMasterTruePeak
+            | Self::DuckingThreshold(_)
+            | Self::DuckingRatio(_)
+            | Self::DuckingAttack(_)
+            | Self::DuckingRelease(_) => self.audio_change(project, value)?,
+            Self::AudioEffectParam { .. } => self.audio_effect_change(project, value)?,
+        };
+        Some(EditCommand::SetProperty { change })
+    }
+
+    fn visual_change(&self, project: &Project, value: f32) -> Option<PropertyChange> {
+        match self {
             Self::PositionX(id) | Self::PositionY(id) => {
                 let clip = project.find_clip(id)?.2;
                 let current = clip.transform.position.sample(0);
@@ -521,19 +613,19 @@ impl InspectorField {
                 } else {
                     Vec2::new(current.x, value)
                 };
-                PropertyChange::TransformPosition {
+                Some(PropertyChange::TransformPosition {
                     clip_id: id.clone(),
                     value: next,
-                }
+                })
             }
-            Self::Scale(id) => PropertyChange::TransformScale {
+            Self::Scale(id) => Some(PropertyChange::TransformScale {
                 clip_id: id.clone(),
                 value: value / 100.0,
-            },
-            Self::Rotation(id) => PropertyChange::TransformRotation {
+            }),
+            Self::Rotation(id) => Some(PropertyChange::TransformRotation {
                 clip_id: id.clone(),
                 value,
-            },
+            }),
             Self::AnchorX(id) | Self::AnchorY(id) => {
                 let clip = project.find_clip(id)?.2;
                 let current = clip.transform.anchor;
@@ -542,55 +634,55 @@ impl InspectorField {
                 } else {
                     Vec2::new(current.x, value)
                 };
-                PropertyChange::TransformAnchor {
+                Some(PropertyChange::TransformAnchor {
                     clip_id: id.clone(),
                     value: next,
-                }
+                })
             }
-            Self::Opacity(id) => PropertyChange::Opacity {
+            Self::Opacity(id) => Some(PropertyChange::Opacity {
                 clip_id: id.clone(),
                 value: value / 100.0,
-            },
+            }),
             Self::CropLeft(id) | Self::CropRight(id) | Self::CropTop(id) | Self::CropBottom(id) => {
                 let clip = project.find_clip(id)?.2;
                 let crop = crop_with_side(clip.crop, self, value);
-                PropertyChange::Crop {
+                Some(PropertyChange::Crop {
                     clip_id: id.clone(),
                     value: crop,
-                }
+                })
             }
-            Self::CornerRadius(id) => PropertyChange::LayerParam {
+            Self::CornerRadius(id) => Some(PropertyChange::LayerParam {
                 clip_id: id.clone(),
                 param: LayerParam::CornerRadius,
                 value,
-            },
-            Self::BorderWidth(id) => PropertyChange::LayerParam {
+            }),
+            Self::BorderWidth(id) => Some(PropertyChange::LayerParam {
                 clip_id: id.clone(),
                 param: LayerParam::BorderWidth,
                 value,
-            },
-            Self::VideoFadeIn(id) => PropertyChange::VideoFade {
+            }),
+            Self::VideoFadeIn(id) => Some(PropertyChange::VideoFade {
                 clip_id: id.clone(),
                 edge: TrimEdge::Start,
                 duration_us: (value * 1000.0).round() as i64,
-            },
-            Self::VideoFadeOut(id) => PropertyChange::VideoFade {
+            }),
+            Self::VideoFadeOut(id) => Some(PropertyChange::VideoFade {
                 clip_id: id.clone(),
                 edge: TrimEdge::End,
                 duration_us: (value * 1000.0).round() as i64,
-            },
+            }),
             Self::TimeRemapSpeed(id) => {
                 let clip = project.find_clip(id)?.2;
                 let TimeRemap::Constant { reverse, .. } = clip.time_remap else {
                     return None;
                 };
-                PropertyChange::TimeRemap {
+                Some(PropertyChange::TimeRemap {
                     clip_id: id.clone(),
                     value: TimeRemap::Constant {
                         speed: f64::from(value),
                         reverse,
                     },
-                }
+                })
             }
             Self::TextFontSize(id) | Self::TextOutlineWidth(id) => {
                 let clip = project.find_clip(id)?.2;
@@ -600,21 +692,27 @@ impl InspectorField {
                 } else {
                     data.style.outline_width = value;
                 }
-                PropertyChange::TextClip {
+                Some(PropertyChange::TextClip {
                     clip_id: id.clone(),
                     value: data,
-                }
+                })
             }
+            _ => None,
+        }
+    }
+
+    fn effect_change(&self, project: &Project, value: f32) -> Option<PropertyChange> {
+        match self {
             Self::EffectParam {
                 clip_id,
                 effect_id,
                 param,
-            } => PropertyChange::EffectParam {
+            } => Some(PropertyChange::EffectParam {
                 clip_id: clip_id.clone(),
                 effect_id: effect_id.clone(),
                 param: *param,
                 value,
-            },
+            }),
             Self::EffectColor {
                 clip_id,
                 effect_id,
@@ -625,12 +723,12 @@ impl InspectorField {
                 let effect = clip.effects.iter().find(|effect| &effect.id == effect_id)?;
                 let mut color = effect.kind.color_param(*param).ok()?.sample(0);
                 *color.get_mut(*channel)? = value;
-                PropertyChange::EffectColorParam {
+                Some(PropertyChange::EffectColorParam {
                     clip_id: clip_id.clone(),
                     effect_id: effect_id.clone(),
                     param: *param,
                     value: color,
-                }
+                })
             }
             Self::EffectKeyColor {
                 clip_id,
@@ -644,20 +742,26 @@ impl InspectorField {
                 };
                 let mut color = *key_color;
                 *rgba_channel_mut(&mut color, *channel)? = value;
-                PropertyChange::EffectKeyColor {
+                Some(PropertyChange::EffectKeyColor {
                     clip_id: clip_id.clone(),
                     effect_id: effect_id.clone(),
                     value: color,
-                }
+                })
             }
-            Self::AudioVolume(id) => PropertyChange::AudioVolume {
+            _ => None,
+        }
+    }
+
+    fn audio_change(&self, project: &Project, value: f32) -> Option<PropertyChange> {
+        match self {
+            Self::AudioVolume(id) => Some(PropertyChange::AudioVolume {
                 clip_id: id.clone(),
                 value: db_to_linear(value),
-            },
-            Self::AudioPan(id) => PropertyChange::AudioPan {
+            }),
+            Self::AudioPan(id) => Some(PropertyChange::AudioPan {
                 clip_id: id.clone(),
                 value,
-            },
+            }),
             Self::AudioFadeIn(id) | Self::AudioFadeOut(id) => {
                 let clip = project.find_clip(id)?.2;
                 let (fade_in_us, fade_out_us) = if matches!(self, Self::AudioFadeIn(_)) {
@@ -665,32 +769,32 @@ impl InspectorField {
                 } else {
                     (clip.audio.fade_in_us, (value * 1000.0).round() as i64)
                 };
-                PropertyChange::AudioFade {
+                Some(PropertyChange::AudioFade {
                     clip_id: id.clone(),
                     fade_in_us,
                     fade_out_us,
-                }
+                })
             }
-            Self::AudioMicroFade(id) => PropertyChange::AudioMicroFade {
+            Self::AudioMicroFade(id) => Some(PropertyChange::AudioMicroFade {
                 clip_id: id.clone(),
                 duration_us: micro_fade_us(value),
-            },
-            Self::TrackGain(id) => PropertyChange::TrackGain {
+            }),
+            Self::TrackGain(id) => Some(PropertyChange::TrackGain {
                 track_id: id.clone(),
                 gain_db: value,
-            },
-            Self::AudioMasterGain => PropertyChange::AudioMaster {
+            }),
+            Self::AudioMasterGain => Some(PropertyChange::AudioMaster {
                 value: AudioMaster {
                     gain_db: value,
                     true_peak_dbtp: project.audio_master.true_peak_dbtp,
                 },
-            },
-            Self::AudioMasterTruePeak => PropertyChange::AudioMaster {
+            }),
+            Self::AudioMasterTruePeak => Some(PropertyChange::AudioMaster {
                 value: AudioMaster {
                     gain_db: project.audio_master.gain_db,
                     true_peak_dbtp: Some(value),
                 },
-            },
+            }),
             Self::DuckingThreshold(id)
             | Self::DuckingRatio(id)
             | Self::DuckingAttack(id)
@@ -704,11 +808,17 @@ impl InspectorField {
                     Self::DuckingRelease(_) => ducking.release_ms = value,
                     _ => return None,
                 }
-                PropertyChange::TrackDucking {
+                Some(PropertyChange::TrackDucking {
                     track_id: id.clone(),
                     value: Some(ducking),
-                }
+                })
             }
+            _ => None,
+        }
+    }
+
+    fn audio_effect_change(&self, project: &Project, value: f32) -> Option<PropertyChange> {
+        match self {
             Self::AudioEffectParam {
                 target,
                 index,
@@ -720,10 +830,10 @@ impl InspectorField {
                     let effect = effects.get_mut(*index)?;
                     let spec = audio_effect_params(effect).get(*param).copied()?;
                     set_audio_effect_param(effect, *param, value.clamp(spec.min, spec.max))?;
-                    PropertyChange::ClipAudioEffects {
+                    Some(PropertyChange::ClipAudioEffects {
                         clip_id: clip_id.clone(),
                         value: effects,
-                    }
+                    })
                 }
                 AudioEffectTarget::Track(track_id) => {
                     let track = project.find_track(track_id)?.1;
@@ -731,19 +841,58 @@ impl InspectorField {
                     let effect = effects.get_mut(*index)?;
                     let spec = audio_effect_params(effect).get(*param).copied()?;
                     set_audio_effect_param(effect, *param, value.clamp(spec.min, spec.max))?;
-                    PropertyChange::TrackAudioEffects {
+                    Some(PropertyChange::TrackAudioEffects {
                         track_id: track_id.clone(),
                         value: effects,
-                    }
+                    })
                 }
             },
-        };
-        Some(EditCommand::SetProperty { change })
+            _ => None,
+        }
     }
 
     /// Applies the transient value directly to a cloned project for live preview.
     pub(super) fn apply_preview(&self, project: &mut Project, value: f32) -> bool {
         let value = self.clamp_in(project, value);
+        match self {
+            Self::PositionX(_)
+            | Self::PositionY(_)
+            | Self::Scale(_)
+            | Self::Rotation(_)
+            | Self::AnchorX(_)
+            | Self::AnchorY(_)
+            | Self::Opacity(_)
+            | Self::CropLeft(_)
+            | Self::CropRight(_)
+            | Self::CropTop(_)
+            | Self::CropBottom(_)
+            | Self::CornerRadius(_)
+            | Self::BorderWidth(_)
+            | Self::VideoFadeIn(_)
+            | Self::VideoFadeOut(_)
+            | Self::TimeRemapSpeed(_)
+            | Self::TextFontSize(_)
+            | Self::TextOutlineWidth(_) => self.preview_visual(project, value),
+            Self::EffectParam { .. } | Self::EffectColor { .. } | Self::EffectKeyColor { .. } => {
+                self.preview_effect(project, value)
+            }
+            Self::AudioVolume(_)
+            | Self::AudioPan(_)
+            | Self::AudioFadeIn(_)
+            | Self::AudioFadeOut(_)
+            | Self::AudioMicroFade(_)
+            | Self::TrackGain(_)
+            | Self::AudioMasterGain
+            | Self::AudioMasterTruePeak
+            | Self::DuckingThreshold(_)
+            | Self::DuckingRatio(_)
+            | Self::DuckingAttack(_)
+            | Self::DuckingRelease(_) => self.preview_audio(project, value),
+            Self::AudioEffectParam { .. } => self.preview_audio_effect(project, value),
+        }
+    }
+
+    fn preview_visual(&self, project: &mut Project, value: f32) -> bool {
         match self {
             Self::PositionX(id) | Self::PositionY(id) => update_clip(project, id, |clip| {
                 let mut current = clip.transform.position.sample(0);
@@ -805,6 +954,12 @@ impl InspectorField {
                     }
                 })
             }
+            _ => false,
+        }
+    }
+
+    fn preview_effect(&self, project: &mut Project, value: f32) -> bool {
+        match self {
             Self::EffectParam {
                 clip_id,
                 effect_id,
@@ -853,6 +1008,12 @@ impl InspectorField {
                     *slot = value;
                 }
             }),
+            _ => false,
+        }
+    }
+
+    fn preview_audio(&self, project: &mut Project, value: f32) -> bool {
+        match self {
             Self::AudioVolume(id) => update_clip(project, id, |clip| {
                 clip.audio.volume = Animated::Static(db_to_linear(value));
             }),
@@ -897,6 +1058,12 @@ impl InspectorField {
                     }
                 })
             }
+            _ => false,
+        }
+    }
+
+    fn preview_audio_effect(&self, project: &mut Project, value: f32) -> bool {
+        match self {
             Self::AudioEffectParam {
                 target,
                 index,
@@ -919,6 +1086,7 @@ impl InspectorField {
                     }
                 }),
             },
+            _ => false,
         }
     }
 
