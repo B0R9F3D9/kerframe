@@ -100,7 +100,7 @@ impl App {
         }
 
         #[cfg(target_os = "macos")]
-        macos::set_dirty(self.is_project_dirty());
+        platform::set_dirty(self.is_project_dirty());
 
         task
     }

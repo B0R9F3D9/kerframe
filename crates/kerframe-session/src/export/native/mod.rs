@@ -425,7 +425,7 @@ pub fn export_video_prefetched_device<P: FrameProvider + 'static>(
     )
 }
 
-fn attach_smart_cut(status: &mut ExportStatus, enabled: bool, total_frames: u64) {
+pub(super) fn attach_smart_cut(status: &mut ExportStatus, enabled: bool, total_frames: u64) {
     status.smart_cut = enabled.then(|| SmartCutStats {
         copied_gops: 0,
         reencoded_gops: 0,
@@ -449,6 +449,7 @@ fn export_with_source(
     options: &ExportOptions,
     on_status: &mut dyn FnMut(ExportStatus),
 ) -> Result<ExportReport, RenderError> {
+    let smart_cut = config.include_video && config.smart_cut;
     let mut last_status = ExportStatus {
         job_id: options.job_id.clone(),
         ..ExportStatus::default()
@@ -458,7 +459,7 @@ fn export_with_source(
         let mut tracked = |mut status: ExportStatus| {
             status.job_id = options.job_id.clone();
             let total_frames = status.total_frames;
-            attach_smart_cut(&mut status, config.smart_cut, total_frames);
+            attach_smart_cut(&mut status, smart_cut, total_frames);
             if last_status.stage != status.stage {
                 tracing::info!(
                     stage = ?status.stage,
@@ -511,7 +512,7 @@ fn export_with_source(
             status.bottleneck = Some(report.timings.bottleneck());
             status.error = None;
             status.output_path = Some(report.output_path.clone());
-            attach_smart_cut(&mut status, config.smart_cut, report.total_frames);
+            attach_smart_cut(&mut status, smart_cut, report.total_frames);
             on_status(status);
             Ok(report)
         }
@@ -534,7 +535,7 @@ fn export_with_source(
                 status.output_path = Some(config.output_path.clone());
             }
             let total_frames = status.total_frames;
-            attach_smart_cut(&mut status, config.smart_cut, total_frames);
+            attach_smart_cut(&mut status, smart_cut, total_frames);
             on_status(status);
             Err(error)
         }

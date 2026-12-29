@@ -7,7 +7,9 @@ use crate::ids::TrackId;
 
 pub const MAX_AUDIO_EFFECTS: usize = 16;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioTimeStretch {
     #[default]
@@ -15,7 +17,7 @@ pub enum AudioTimeStretch {
     PitchPreserved,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AudioEffect {
     Eq3Band {
@@ -96,7 +98,7 @@ impl AudioEffect {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Ducking {
     pub source_track_id: TrackId,
     pub threshold_db: f32,
@@ -105,7 +107,7 @@ pub struct Ducking {
     pub release_ms: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AudioMaster {
     #[serde(default)]
     pub gain_db: f32,

@@ -31,7 +31,7 @@ use crate::error::CoreError;
 use crate::time::TimeUs;
 
 /// Easing applied between a keyframe and the next one.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Interpolation {
     #[default]
@@ -155,7 +155,7 @@ impl Animatable for [f32; 3] {
 }
 
 /// A single keyframe bound to clip-local time (`0 <= time_us <= clip.duration`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Keyframe<T> {
     pub time_us: TimeUs,
     pub value: T,
@@ -190,7 +190,7 @@ impl<T: Animatable> Keyframe<T> {
 }
 
 /// Either a constant value or a sorted list of keyframes.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "mode", content = "value", rename_all = "snake_case")]
 pub enum Animated<T> {
     Static(T),

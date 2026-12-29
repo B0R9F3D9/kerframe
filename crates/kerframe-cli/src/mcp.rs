@@ -1,10 +1,18 @@
+use kerframe_core::export::{EncoderInfo, ExportConfig, ExportStatus};
+use kerframe_core::frames::AudioPeaks;
 use kerframe_core::settings::McpSettings;
-use kerframe_core::{ApplyOutcome, CoreError, Transaction};
+use kerframe_core::{ApplyOutcome, AssetId, CoreError, TimeUs, TrackId, Transaction};
 use kerframe_mcp::{HostProjectSnapshot, McpCommandLogEntry, McpError, McpHost, McpServerHandle};
+use kerframe_mcp::{PeaksRequest, SilenceRequest};
+use kerframe_media::{AudioConformCache, resolve_cache_root};
+use kerframe_session::control::audio::{AnalysisError, AudioAnalysis};
 use kerframe_session::control::{
     Bridge, BridgeConfig, McpBridgeStatus as Status, UiControlError, UiEvent,
     UiMcpRequest as Request,
 };
+use kerframe_session::export::{ExportBridge, ExportRequestError};
+use kerframe_session::importing::{ImportError, ImportType, prepare_file};
+use std::path::PathBuf;
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncWriteExt, copy};
 use tokio::{
@@ -13,7 +21,20 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-struct GuiMcpHost(mpsc::Sender<Request>);
+struct GuiMcpHost {
+    control: mpsc::Sender<Request>,
+    exports: ExportBridge,
+}
+
+fn export_error(error: ExportRequestError) -> McpError {
+    match error {
+        ExportRequestError::UnknownJob(_) | ExportRequestError::NoJob => {
+            McpError::NotFound(error.to_string())
+        }
+        ExportRequestError::Rejected(message) => McpError::Export(message),
+        ExportRequestError::Unavailable => McpError::Internal(error.to_string()),
+    }
+}
 
 fn control_error(error: UiControlError) -> McpError {
     match error {
@@ -44,8 +65,75 @@ impl GuiMcpHost {
     ) -> Result<T, McpError> {
         let closed = || McpError::Internal("editor closing".into());
         let (tx, rx) = oneshot::channel();
-        self.0.send(make(tx)).await.map_err(|_| closed())?;
+        self.control.send(make(tx)).await.map_err(|_| closed())?;
         rx.await.map_err(|_| closed())
+    }
+
+    async fn import(
+        &self,
+        path: PathBuf,
+        kind: ImportType,
+        track_id: Option<TrackId>,
+    ) -> Result<ApplyOutcome, McpError> {
+        let (base, dir) = self
+            .request(|reply| Request::BeginImport { reply })
+            .await?
+            .map_err(control_error)?;
+        let prepared =
+            tokio::task::spawn_blocking(move || prepare_file(&path, dir.as_deref(), Some(kind)))
+                .await
+                .map_err(|error| McpError::Internal(error.to_string()))?
+                .map_err(|error| match error {
+                    ImportError::Validation(message) => McpError::Validation(message),
+                    ImportError::Media(_) | ImportError::Io(_) => {
+                        McpError::Media(error.to_string())
+                    }
+                })?;
+
+        self.request(|reply| Request::Import {
+            base,
+            prepared: Box::new(prepared),
+            track_id,
+            reply,
+        })
+        .await?
+        .map_err(control_error)
+    }
+
+    async fn analyze<T: Send + 'static>(
+        &self,
+        id: AssetId,
+        analyze: impl FnOnce(AudioAnalysis<'_>) -> Result<T, AnalysisError> + Send + 'static,
+    ) -> Result<T, McpError> {
+        let project = self.project_snapshot().await?;
+        let asset = project
+            .snapshot
+            .assets
+            .get(&id)
+            .map(Arc::clone)
+            .ok_or_else(|| McpError::NotFound(format!("Unknown asset {id}")))?;
+
+        let cache_dir = self
+            .exports
+            .current_snapshot()
+            .map_err(export_error)?
+            .hardware
+            .l3_cache_dir
+            .clone();
+        tokio::task::spawn_blocking(move || {
+            let cache = AudioConformCache::new(resolve_cache_root(cache_dir.as_deref()));
+            analyze(AudioAnalysis {
+                asset: &asset,
+                project_dir: project.project_dir.as_deref(),
+                cache,
+            })
+            .map_err(|error| match error {
+                AnalysisError::Invalid(message) => McpError::Validation(message.into()),
+                AnalysisError::Media(error) => McpError::Media(error.to_string()),
+            })
+        })
+        .await
+        .map_err(|error| McpError::Internal(error.to_string()))?
     }
 }
 
@@ -78,6 +166,72 @@ impl McpHost for GuiMcpHost {
             .await?
             .map_err(control_error)
     }
+
+    async fn import_asset(&self, path: PathBuf) -> Result<ApplyOutcome, McpError> {
+        self.import(path, ImportType::Asset, None).await
+    }
+
+    async fn import_subtitles(
+        &self,
+        path: PathBuf,
+        track_id: Option<TrackId>,
+    ) -> Result<ApplyOutcome, McpError> {
+        self.import(path, ImportType::Subtitles, track_id).await
+    }
+
+    async fn audio_peaks(&self, request: PeaksRequest) -> Result<AudioPeaks, McpError> {
+        self.analyze(request.asset_id, move |audio| {
+            audio.peaks(
+                request.start_us,
+                request.end_us,
+                request.step_ms,
+                request.max_points,
+            )
+        })
+        .await
+    }
+
+    async fn detect_silences(
+        &self,
+        request: SilenceRequest,
+    ) -> Result<Vec<(TimeUs, TimeUs)>, McpError> {
+        self.analyze(request.asset_id, move |audio| {
+            audio.detect_silences(
+                request.stream_index,
+                request.threshold_db,
+                request.min_duration_ms,
+                request.padding_ms,
+            )
+        })
+        .await
+    }
+
+    async fn encoders(&self) -> Result<Vec<EncoderInfo>, McpError> {
+        let encoders = tokio::time::timeout(Duration::from_secs(30), self.exports.encoders())
+            .await
+            .map_err(|_| McpError::Media("Editor codec probes are still pending".into()))?
+            .map_err(export_error)?;
+
+        Ok(encoders.to_vec())
+    }
+
+    async fn start_export(&self, config: ExportConfig) -> Result<String, McpError> {
+        self.exports
+            .start_export(config)
+            .await
+            .map_err(export_error)
+    }
+
+    async fn export_status(&self, job_id: Option<String>) -> Result<ExportStatus, McpError> {
+        self.exports.status(job_id).await.map_err(export_error)
+    }
+
+    async fn cancel_export(&self, job_id: Option<String>) -> Result<ExportStatus, McpError> {
+        self.exports
+            .cancel_export(job_id)
+            .await
+            .map_err(export_error)
+    }
 }
 
 pub(super) struct Supervisor {
@@ -100,7 +254,7 @@ impl Supervisor {
     }
 }
 
-pub(super) fn spawn_mcp_supervisor() -> (Option<Supervisor>, Bridge) {
+pub(super) fn spawn_mcp_supervisor(exports: ExportBridge) -> (Option<Supervisor>, Bridge) {
     let (settings, rx) = watch::channel(None);
     let (events, receiver) = mpsc::channel(64);
     let (control, requests) = mpsc::channel(32);
@@ -123,7 +277,12 @@ pub(super) fn spawn_mcp_supervisor() -> (Option<Supervisor>, Bridge) {
     };
 
     let stop = CancellationToken::new();
-    let task = runtime.spawn(supervise(rx, control, events, stop.clone()));
+    let task = runtime.spawn(supervise(
+        rx,
+        GuiMcpHost { control, exports },
+        events,
+        stop.clone(),
+    ));
     (
         Some(Supervisor {
             runtime,
@@ -176,11 +335,11 @@ async fn reconfigure(
 
 async fn supervise(
     mut settings: watch::Receiver<Option<BridgeConfig>>,
-    control: mpsc::Sender<Request>,
+    host: GuiMcpHost,
     events: mpsc::Sender<UiEvent>,
     stop: CancellationToken,
 ) {
-    let host: Arc<dyn McpHost> = Arc::new(GuiMcpHost(control));
+    let host: Arc<dyn McpHost> = Arc::new(host);
     let (log, mut logs) = mpsc::channel(50);
     let mut active: Option<McpServerHandle> = None;
     let mut generation = 0;
@@ -316,7 +475,48 @@ pub(super) fn connect(endpoint: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kerframe_core::export::EncoderKind;
     use kerframe_core::settings::McpTransport;
+    use kerframe_core::{Project, ProjectEngine};
+    use kerframe_session::ExportProjectSnapshot;
+
+    #[tokio::test]
+    async fn encoder_requests_wait_for_the_editor_probe_snapshot() -> anyhow::Result<()> {
+        let service = kerframe_session::ExportService::new();
+        let (control, _rx) = mpsc::channel(1);
+        let host = GuiMcpHost {
+            control,
+            exports: service.bridge(),
+        };
+        let mut snapshot = ExportProjectSnapshot {
+            project: ProjectEngine::new(Project::new(Default::default()))?.snapshot(),
+            project_dir: None,
+            hardware: Default::default(),
+            encoders: Arc::from([]),
+        };
+        host.exports.publish(snapshot.clone());
+        let mut pending = std::pin::pin!(host.encoders());
+
+        tokio::select! {
+            biased;
+            result = &mut pending => anyhow::bail!("premature probe result {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        snapshot.encoders = Arc::from([EncoderInfo {
+            id: "editor".into(),
+            codec: "test".into(),
+            kind: EncoderKind::Software,
+            available: true,
+            reason: None,
+            measured_ms: None,
+            capabilities: Default::default(),
+        }]);
+        host.exports.publish(snapshot.clone());
+
+        assert_eq!(pending.await?, &*snapshot.encoders);
+        assert_eq!(host.encoders().await?, &*snapshot.encoders);
+        Ok(())
+    }
 
     async fn configure(
         settings: &watch::Sender<Option<BridgeConfig>>,
@@ -347,7 +547,12 @@ mod tests {
         let (events, mut ui) = mpsc::channel(10);
         let (control, _rx) = mpsc::channel(1);
         let stop = CancellationToken::new();
-        let task = tokio::spawn(supervise(rx, control, events, stop.clone()));
+        let service = kerframe_session::ExportService::new();
+        let host = GuiMcpHost {
+            control,
+            exports: service.bridge(),
+        };
+        let task = tokio::spawn(supervise(rx, host, events, stop.clone()));
 
         let tcp = McpSettings {
             enabled: true,
@@ -398,9 +603,59 @@ mod tests {
         drop(rx);
 
         assert!(matches!(
-            GuiMcpHost(events).undo().await,
+            GuiMcpHost {
+                control: events,
+                exports: kerframe_session::ExportService::new().bridge()
+            }
+            .undo()
+            .await,
             Err(McpError::Internal(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn busy_import_precedes_file_access_and_unknown_exports_are_not_found()
+    -> anyhow::Result<()> {
+        let (control, mut requests) = mpsc::channel(2);
+        let service = kerframe_session::ExportService::new();
+        let host = GuiMcpHost {
+            control,
+            exports: service.bridge(),
+        };
+        let editor = async {
+            for _ in 0..2 {
+                let Some(Request::BeginImport { reply }) = requests.recv().await else {
+                    anyhow::bail!("missing import preflight");
+                };
+                let _ = reply.send(Err(UiControlError::BusyInteractiveEdit { revision: 12 }));
+            }
+
+            Ok::<_, anyhow::Error>(())
+        };
+
+        let (served, media, subtitles) = tokio::join!(
+            editor,
+            host.import_asset("missing.mp4".into()),
+            host.import_subtitles("missing.srt".into(), None)
+        );
+        served?;
+
+        for result in [media, subtitles] {
+            assert!(matches!(
+                result,
+                Err(McpError::BusyInteractiveEdit { revision: 12 })
+            ));
+        }
+
+        assert!(matches!(
+            host.cancel_export(Some("unknown".into())).await,
+            Err(McpError::NotFound(_))
+        ));
+        assert!(matches!(
+            host.export_status(Some("unknown".into())).await,
+            Err(McpError::NotFound(_))
+        ));
+        Ok(())
     }
 
     #[test]

@@ -65,8 +65,7 @@ impl App {
             ExportModalAction::StartExport(config) => {
                 if let Some(bridge) = &self.export_bridge {
                     if bridge
-                        .command_tx
-                        .try_send(ExportCommand::StartExport(config))
+                        .try_submit(ExportCommand::StartExport(config))
                         .is_err()
                     {
                         if let Some(state) = self.export_modal.as_mut() {
@@ -87,7 +86,7 @@ impl App {
             }
             ExportModalAction::CancelExport => {
                 if let Some(bridge) = &self.export_bridge {
-                    let _ = bridge.command_tx.try_send(ExportCommand::CancelExport);
+                    let _ = bridge.try_submit(ExportCommand::CancelExport);
                 }
                 Task::none()
             }

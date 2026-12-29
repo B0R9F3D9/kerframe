@@ -1727,7 +1727,7 @@ fn audio_only_entry_does_not_require_gpu() {
         &config,
         Some(Box::new(SilentSource)),
         &ExportOptions::default(),
-        &mut |_| {},
+        &mut |status| assert!(status.smart_cut.is_none()),
     )
     .expect("audio-only export without GPU");
     assert_eq!((report.width, report.height), (0, 0));

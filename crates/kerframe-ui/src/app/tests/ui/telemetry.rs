@@ -129,7 +129,9 @@ fn export_status_syncs_job_cancel_uses_bridge_and_action_opens_modal()
     assert_eq!(rows[0].progress, Some(0.5));
     assert!(rows[0].cancellable);
     app.hud.jobs.cancel(rows[0].id);
-    assert!(matches!(cmd_rx.try_recv(), Ok(ExportCommand::CancelExport)));
+    assert!(
+        matches!(cmd_rx.try_recv(), Ok(kerframe_session::export::ExportRequest::Command { command, .. }) if matches!(*command, ExportCommand::CancelExport))
+    );
     let _ = app.update(Message::Action(crate::commands::Action::Export));
     assert!(app.export_modal.is_some());
     Ok(())

@@ -462,42 +462,16 @@ pub fn run_editor_with_init(
     run_editor_with_init_and_handler(options, playback_factory, recovery_snapshot, None)
 }
 
-#[derive(Clone)]
-struct ExportStatusSubscriptionKey(Arc<tokio::sync::Mutex<Option<StatusReceiver>>>);
+fn status_stream(bridge: &ExportBridge) -> impl Stream<Item = ExportStatus> + Send + use<> {
+    iced::futures::stream::unfold(bridge.clone(), |bridge| async move {
+        let status = bridge.next_status().await?;
 
-impl std::hash::Hash for ExportStatusSubscriptionKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.0).hash(state);
-    }
-}
-
-type StatusReceiver = tokio::sync::mpsc::UnboundedReceiver<ExportStatus>;
-
-type StatusStream = std::pin::Pin<Box<dyn Stream<Item = ExportStatus> + Send + 'static>>;
-
-fn status_stream(key: &ExportStatusSubscriptionKey) -> StatusStream {
-    let slot = Arc::clone(&key.0);
-    Box::pin(iced::futures::stream::unfold(slot, |slot| async move {
-        let mut guard = slot.lock().await;
-        let receiver = guard.as_mut()?;
-        let outcome = receiver.recv().await;
-        drop(guard);
-        match outcome {
-            Some(status) => Some((status, slot)),
-            None => {
-                slot.lock().await.take();
-                None
-            }
-        }
-    }))
+        Some((status, bridge))
+    })
 }
 
 pub(crate) fn export_status_subscription(bridge: &ExportBridge) -> Subscription<Message> {
-    Subscription::run_with(
-        ExportStatusSubscriptionKey(Arc::clone(&bridge.status_rx)),
-        status_stream,
-    )
-    .map(Message::ExportStatus)
+    Subscription::run_with(bridge.clone(), status_stream).map(Message::ExportStatus)
 }
 
 #[cfg(test)]

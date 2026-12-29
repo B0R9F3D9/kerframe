@@ -3,6 +3,7 @@ use crate::app::App;
 pub(crate) mod subscription;
 use kerframe_core::EditSource;
 use kerframe_session::control::{Bridge, Delivery, UiControlError, UiEvent, UiMcpRequest};
+use kerframe_session::importing::agent_import_transaction;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -59,9 +60,53 @@ impl App {
         let revision = self.engine.revision();
         let busy = self.recovery_prompt.is_some() || self.active_interactive_edit().is_some();
 
+        let ready = || {
+            if busy {
+                Err(UiControlError::BusyInteractiveEdit { revision })
+            } else {
+                Ok(())
+            }
+        };
+
         match request {
             UiMcpRequest::GetSnapshot { reply } => {
                 let _ = reply.send((Arc::clone(&self.snapshot), self.project_dir.clone()));
+            }
+
+            UiMcpRequest::BeginImport { reply } => {
+                let _ = reply
+                    .send(ready().map(|()| (Arc::clone(&self.snapshot), self.project_dir.clone())));
+            }
+
+            UiMcpRequest::Import {
+                base,
+                prepared,
+                track_id,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return;
+                }
+
+                let result = ready().and_then(|()| {
+                    if base.revision() != revision {
+                        return Err(UiControlError::RevisionMismatch {
+                            expected: base.revision(),
+                            actual: revision,
+                        });
+                    }
+                    if base.identity() != self.snapshot.identity() {
+                        return Err(kerframe_core::CoreError::validation(
+                            "project changed during import",
+                        )
+                        .into());
+                    }
+
+                    let tx = agent_import_transaction(&self.engine, *prepared, track_id)?;
+                    self.apply_gesture_transaction(tx).map_err(Into::into)
+                });
+
+                let _ = reply.send(result);
             }
 
             UiMcpRequest::ApplyTransaction {
@@ -73,19 +118,19 @@ impl App {
                     return;
                 }
 
-                let result = if busy {
-                    Err(UiControlError::BusyInteractiveEdit { revision })
-                } else if let Some(expected) = expected_revision
-                    && expected != revision
-                {
-                    Err(UiControlError::RevisionMismatch {
-                        expected,
-                        actual: revision,
-                    })
-                } else {
+                let result = ready().and_then(|()| {
+                    if let Some(expected) = expected_revision
+                        && expected != revision
+                    {
+                        return Err(UiControlError::RevisionMismatch {
+                            expected,
+                            actual: revision,
+                        });
+                    }
+
                     tx.source = EditSource::Agent;
                     self.apply_gesture_transaction(tx).map_err(Into::into)
-                };
+                });
 
                 let _ = reply.send(result);
             }
@@ -95,11 +140,7 @@ impl App {
                     return;
                 }
 
-                let result = if busy {
-                    Err(UiControlError::BusyInteractiveEdit { revision })
-                } else {
-                    self.undo().map_err(Into::into)
-                };
+                let result = ready().and_then(|()| self.undo().map_err(Into::into));
 
                 let _ = reply.send(result);
             }

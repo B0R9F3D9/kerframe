@@ -6,7 +6,7 @@ use crate::error::CoreError;
 use crate::ids::{ClipId, TransitionId};
 use crate::time::TimeUs;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionKind {
     CrossDissolve,
@@ -15,7 +15,9 @@ pub enum TransitionKind {
     Wipe,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionAlignment {
     #[default]
@@ -24,7 +26,9 @@ pub enum TransitionAlignment {
     EndAtCut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SlideDirection {
     #[default]
@@ -34,7 +38,7 @@ pub enum SlideDirection {
     Down,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TransitionParams {
     #[default]
@@ -55,7 +59,7 @@ pub enum TransitionParams {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Transition {
     pub id: TransitionId,
     pub left_clip_id: ClipId,

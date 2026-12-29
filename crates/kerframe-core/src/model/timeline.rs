@@ -13,7 +13,9 @@ use super::clip::Clip;
 use super::transition::Transition;
 
 /// Output/working color space of the canvas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorSpace {
     #[default]
@@ -21,7 +23,7 @@ pub enum ColorSpace {
 }
 
 /// Logical canvas and audio parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CanvasSettings {
     pub width: u32,
     pub height: u32,
@@ -73,7 +75,9 @@ impl CanvasSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackKind {
     #[default]
@@ -82,7 +86,9 @@ pub enum TrackKind {
     OverlayText,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RippleScope {
     TrackOnly,
@@ -91,7 +97,7 @@ pub enum RippleScope {
     LinkedTracks,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackColor {
     Blue,
@@ -108,7 +114,7 @@ pub enum TrackColor {
 pub type MarkerColor = TrackColor;
 
 /// Timeline marker bound to an absolute timeline time. Markers never affect rendering.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Marker {
     pub id: MarkerId,
     pub time_us: TimeUs,
@@ -130,7 +136,7 @@ impl Marker {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Track {
     #[serde(default)]
     pub gain_db: f32,

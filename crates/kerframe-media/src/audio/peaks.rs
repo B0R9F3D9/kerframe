@@ -25,6 +25,7 @@
 //! # Ok::<(), kerframe_media::MediaError>(())
 //! ```
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -550,6 +551,7 @@ fn read_peaks_level_blocks_from_file(
     header: &PeaksHeader,
     path: &Path,
     level: u16,
+    range: Range<u32>,
 ) -> Result<Vec<PeakBlock>, MediaError> {
     if header.count == 0 {
         if level == 0 {
@@ -574,7 +576,9 @@ fn read_peaks_level_blocks_from_file(
             .checked_add(u64::from(prev_blocks) * 4)
             .ok_or_else(|| MediaError::InvalidData("peaks seek offset overflow".to_owned()))?;
     }
-    file.seek(SeekFrom::Start(byte_offset))?;
+    let first = range.start.min(blocks);
+    let blocks = range.end.min(blocks).saturating_sub(first);
+    file.seek(SeekFrom::Start(byte_offset + u64::from(first) * 4))?;
     let byte_len = usize::try_from(blocks)
         .ok()
         .and_then(|b| b.checked_mul(4))
@@ -601,9 +605,10 @@ fn read_peaks_level_from_file(
     header: &PeaksHeader,
     path: &Path,
     level: u16,
+    range: Range<u32>,
 ) -> Result<Vec<AudioPeak>, MediaError> {
     Ok(
-        read_peaks_level_blocks_from_file(file, header, path, level)?
+        read_peaks_level_blocks_from_file(file, header, path, level, range)?
             .into_iter()
             .map(|block| AudioPeak {
                 min: dequantize_peak_sample(block.min),
@@ -611,6 +616,43 @@ fn read_peaks_level_from_file(
             })
             .collect(),
     )
+}
+
+pub(super) fn cached_waveform(
+    path: &Path,
+    source: &Path,
+    asset_id: &AssetId,
+    step_ms: u32,
+    select: impl FnOnce(TimeUs) -> (u16, Range<TimeUs>),
+) -> Option<AudioPeaks> {
+    let (mut file, header) = open_validated_peaks_file(path).ok()?;
+    if header.step_ms != step_ms
+        || !header.matches_source(peaks_path_hash(source), &fingerprint_file(source)?)
+    {
+        return None;
+    }
+
+    let duration = duration_from_samples(header.total_samples, header.sample_rate);
+    let (requested, range) = select(duration);
+    let level = cached_level_index(&header, requested);
+    let step_ms = step_ms.checked_mul(1_u32.checked_shl(u32::from(level))?)?;
+    let block_us = i64::from(step_ms) * 1000;
+    let start = range.start.clamp(0, duration);
+    let end = range.end.clamp(start, duration);
+    let first = u32::try_from(start / block_us).ok()?;
+    let last = if start == end {
+        first
+    } else {
+        u32::try_from((end - 1) / block_us + 1).ok()?
+    };
+    let peaks = read_peaks_level_from_file(&mut file, &header, path, level, first..last).ok()?;
+
+    Some(AudioPeaks {
+        asset_id: asset_id.clone(),
+        step_ms,
+        duration_us: end - start,
+        peaks,
+    })
 }
 
 /// Reads ONLY the 72-byte `.peaks` v1 header in O(1) without reading peak payload bytes.
@@ -625,7 +667,7 @@ pub fn load_peaks_level(
     level: u16,
 ) -> Result<(PeaksHeader, Vec<AudioPeak>), MediaError> {
     let (mut file, header) = open_validated_peaks_file(path)?;
-    let out = read_peaks_level_from_file(&mut file, &header, path, level)?;
+    let out = read_peaks_level_from_file(&mut file, &header, path, level, 0..u32::MAX)?;
     Ok((header, out))
 }
 
@@ -635,7 +677,7 @@ pub fn load_peaks_level_i16(
     level: u16,
 ) -> Result<(PeaksHeader, Vec<PeakBlock>), MediaError> {
     let (mut file, header) = open_validated_peaks_file(path)?;
-    let out = read_peaks_level_blocks_from_file(&mut file, &header, path, level)?;
+    let out = read_peaks_level_blocks_from_file(&mut file, &header, path, level, 0..u32::MAX)?;
     Ok((header, out))
 }
 
@@ -900,7 +942,7 @@ fn read_cached_peaks(query: &CachedPeaksRead<'_>) -> Option<AudioPeaks> {
     if !cached_peaks_fingerprint_matches(query, &header) {
         return None;
     }
-    let peaks = match read_peaks_level_from_file(&mut file, &header, cache_path, 0) {
+    let peaks = match read_peaks_level_from_file(&mut file, &header, cache_path, 0, 0..u32::MAX) {
         Ok(peaks) => peaks,
         Err(err) => {
             tracing::warn!(path = %cache_path.display(), error = %err, "corrupt peaks payload; recomputing");
@@ -1059,7 +1101,7 @@ fn read_cached_peaks_level(
         return None;
     }
     let level = cached_level_index(&header, lookup.desired_level);
-    match read_peaks_level_blocks_from_file(&mut file, &header, cache_path, level) {
+    match read_peaks_level_blocks_from_file(&mut file, &header, cache_path, level, 0..u32::MAX) {
         Ok(blocks) => Some(PeaksLevel {
             asset_fingerprint,
             header,

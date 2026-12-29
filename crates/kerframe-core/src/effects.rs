@@ -12,7 +12,7 @@ use crate::ids::{AssetId, EffectId};
 use crate::time::TimeUs;
 
 /// Parameters that can be changed on an existing effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectParam {
     Radius,
@@ -34,7 +34,7 @@ pub enum EffectParam {
 }
 
 /// Typed post-processing effect attached to a clip.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EffectKind {
     DualKawaseBlur {
@@ -524,7 +524,7 @@ impl EffectKind {
 }
 
 /// An effect instance on a clip. The list order determines render pass order.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Effect {
     pub id: EffectId,
     pub kind: EffectKind,

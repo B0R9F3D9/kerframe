@@ -33,7 +33,7 @@ pub enum Destination {
     Pool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct SubtitleCue {
     pub start_us: TimeUs,
     pub end_us: TimeUs,

@@ -2,7 +2,7 @@
 
 > Профильный документ к [`AGENTS.md`](../AGENTS.md). Живой чеклист: задача отмечается `[x]` только после фактической проверки и прохождения DoD; фаза закрывается, когда отмечены все её задачи и DoD. Профильные контракты — в [`ARCHITECTURE.md`](ARCHITECTURE.md), [`CORE_SCHEMA.md`](CORE_SCHEMA.md), [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md), [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md), [`MCP_SPEC.md`](MCP_SPEC.md); в задачах ниже — только объём работ и ссылки.
 
-**Текущий статус:** Фазы 1 и 2, мини-шаг 1.5 и задачи `3.1`–`3.12`, `5.1` завершены. Следующая задача — `5.2A`.
+**Текущий статус:** Фазы 1 и 2, мини-шаг 1.5 и задачи `3.1`–`3.12`, `5.1`, `5.2A` завершены. Следующая задача — `5.2B`.
 
 ## Правила и гейты
 
@@ -128,7 +128,7 @@
 
 **5.2. Базовые инструменты Live MCP.** Два последовательных PR по [MCP_SPEC.md](MCP_SPEC.md) §2–3. Схемы, маршрутизация JSON-RPC и трейт `McpHost` принадлежат `kerframe-mcp`. Реализация `GuiMcpHost` в `kerframe-cli` подключает сервисы `kerframe-session` и управляющий контур редактора. `list_effects`, `export_still_frame`, `set_work_area`, `get_telemetry` и команды Фазы 4 входят в `5.4`.
 
-- [ ] **5.2A. Состояние, правки, импорт, аудио и экспорт (12 инструментов).**
+- [x] **5.2A. Состояние, правки, импорт, аудио и экспорт (12 инструментов).**
   - `get_project_state` и `get_timeline_slice` читают актуальный снимок проекта через `kerframe_session::control`. Обработчики запросов редактора находятся в `crates/kerframe-ui/src/app/mcp_control/`.
   - `apply_edits`, `undo`, `import_asset` и `import_subtitles` проходят через управляющий контур. Правки и импорт применяются атомарно через `ProjectEngine::apply` с `EditSource::Agent`. Для `apply_edits` проверять `expected_revision: Option<u64>` до применения, при несовпадении возвращать `RevisionMismatch { expected, actual }`. Отмена через `ProjectEngine::undo` откатывает верхнюю запись истории.
   - `get_audio_peaks` и `detect_silences` используют `.peaks`/`.conform`. В `kerframe-session` выбирать mipmap-уровень для диапазона `start_us`/`end_us` и `max_points` (по умолчанию 1000, максимум 10 000), вычислять интервалы тишины без ML. При холодном кэше запускать или дожидаться фоновой подготовки в `kerframe-media` вне UI-потока.

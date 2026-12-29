@@ -1,7 +1,8 @@
 //! Event-driven control channel shared with the GUI composition root.
 
+use crate::importing::PreparedImport;
 use kerframe_core::settings::McpSettings;
-use kerframe_core::{ApplyOutcome, CoreError, ProjectSnapshot, Transaction};
+use kerframe_core::{ApplyOutcome, CoreError, ProjectSnapshot, TrackId, Transaction};
 use serde_json::json;
 use std::{collections::VecDeque, hash::Hash, path::PathBuf, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -22,6 +23,15 @@ type MutationReply = oneshot::Sender<Result<ApplyOutcome, UiControlError>>;
 pub enum UiMcpRequest {
     GetSnapshot {
         reply: oneshot::Sender<(Arc<ProjectSnapshot>, Option<PathBuf>)>,
+    },
+    BeginImport {
+        reply: oneshot::Sender<Result<(Arc<ProjectSnapshot>, Option<PathBuf>), UiControlError>>,
+    },
+    Import {
+        base: Arc<ProjectSnapshot>,
+        prepared: Box<PreparedImport>,
+        track_id: Option<TrackId>,
+        reply: MutationReply,
     },
     ApplyTransaction {
         tx: Transaction,

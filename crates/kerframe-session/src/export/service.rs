@@ -1,5 +1,6 @@
 //! Background export orchestration: command channel, isolated GPU context and throttled status.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,10 +12,10 @@ use kerframe_core::settings::HardwareSettings;
 use kerframe_core::{ArcSwapOption, ProjectSnapshot};
 use kerframe_media::MediaEngine;
 use kerframe_render::GpuContext;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::audio::start_export_audio;
-use super::bridge::{ExportBridge, ExportProjectSnapshot};
+use super::bridge::{ExportBridge, ExportProjectSnapshot, ExportRequest, ExportRequestError};
 use super::native::{
     ExportOptions, export_audio_only, export_video_prefetched_device, resolve_export_config,
 };
@@ -24,7 +25,7 @@ const STATUS_THROTTLE: Duration = Duration::from_millis(250);
 /// Owns the export command worker and hands the UI a channel-only bridge.
 pub struct ExportService {
     bridge: ExportBridge,
-    wake_tx: mpsc::Sender<ExportCommand>,
+    wake_tx: mpsc::Sender<ExportRequest>,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -34,14 +35,13 @@ impl ExportService {
         let (command_tx, command_rx) = mpsc::channel(16);
         let (status_tx, status_rx) = mpsc::unbounded_channel();
         let snapshot = Arc::new(ArcSwapOption::<ExportProjectSnapshot>::empty());
-        let bridge = ExportBridge::new(command_tx.clone(), status_rx, snapshot);
+        let bridge = ExportBridge::new(command_tx.clone(), status_rx, Arc::clone(&snapshot));
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
-        let worker_snapshot = Arc::clone(&bridge.snapshot);
         let worker = std::thread::Builder::new()
             .name("kerframe-export-service".to_owned())
             .spawn(move || {
-                service_loop(command_rx, status_tx, worker_snapshot, worker_shutdown);
+                service_loop(command_rx, status_tx, snapshot, worker_shutdown);
             })
             .ok();
         Self {
@@ -67,7 +67,7 @@ impl Default for ExportService {
 impl Drop for ExportService {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        let _ = self.wake_tx.try_send(ExportCommand::CancelExport);
+        let _ = self.wake_tx.try_send(ExportCommand::CancelExport.into());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -94,113 +94,189 @@ fn failed_status(
     }
 }
 
+struct JobUpdates {
+    ui: mpsc::UnboundedSender<ExportStatus>,
+    latest: watch::Sender<ExportStatus>,
+    smart_cut: bool,
+}
+
+impl JobUpdates {
+    fn publish(&self, mut status: ExportStatus) {
+        if self.smart_cut && status.smart_cut.is_none() {
+            super::native::attach_smart_cut(&mut status, true, 0);
+        }
+
+        self.latest.send_replace(status.clone());
+        let _ = self.ui.send(status);
+    }
+}
+
+#[derive(Default)]
+struct Jobs {
+    active: Option<ActiveJob>,
+    last: Option<String>,
+    statuses: BTreeMap<String, watch::Receiver<ExportStatus>>,
+    sequence: u64,
+}
+
+impl Jobs {
+    fn status(&self, id: Option<&str>) -> Result<ExportStatus, ExportRequestError> {
+        let id = id
+            .or(self.last.as_deref())
+            .ok_or(ExportRequestError::NoJob)?;
+        let rx = self
+            .statuses
+            .get(id)
+            .ok_or_else(|| ExportRequestError::UnknownJob(id.into()))?;
+
+        Ok(rx.borrow().clone())
+    }
+
+    fn cancel(&mut self, id: Option<&str>) -> Result<ExportStatus, ExportRequestError> {
+        let status = self.status(id)?;
+        if Some(&status.job_id) != self.last.as_ref() {
+            return Ok(status);
+        }
+
+        if let Some(job) = self.active.take() {
+            job.cancel.store(true, Ordering::Release);
+            let _ = job.handle.join();
+        }
+
+        self.status(id)
+    }
+
+    fn start(
+        &mut self,
+        config: &ExportConfig,
+        snapshot: Option<&ExportProjectSnapshot>,
+        ui: &mpsc::UnboundedSender<ExportStatus>,
+    ) -> Result<ExportStatus, String> {
+        if let Some(job) = &self.active
+            && !job.handle.is_finished()
+            && !self.status(None).is_ok_and(|s| {
+                matches!(
+                    s.stage,
+                    ExportStage::Completed | ExportStage::Failed | ExportStage::Cancelled
+                )
+            })
+        {
+            return Err("An export job is already running".into());
+        }
+        if let Some(job) = self.active.take() {
+            let _ = job.handle.join();
+        }
+
+        let snapshot = snapshot.ok_or("No project snapshot available for export")?;
+        let resolved =
+            resolve_export_config(snapshot.project.project(), config, &snapshot.encoders)
+                .map_err(|error| error.to_string())?;
+        let job_id = format!("export-{}", self.sequence);
+        let smart_cut = resolved.include_video && resolved.smart_cut;
+        let mut initial = ExportStatus {
+            job_id: job_id.clone(),
+            stage: ExportStage::Preparing,
+            output_path: Some(resolved.output_path.clone()),
+            ..Default::default()
+        };
+        super::native::attach_smart_cut(&mut initial, smart_cut, 0);
+        let (latest, rx) = watch::channel(initial.clone());
+        let updates = JobUpdates {
+            ui: ui.clone(),
+            latest,
+            smart_cut,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
+        let thread_job_id = job_id.clone();
+        let project = Arc::clone(&snapshot.project);
+        let project_dir = snapshot.project_dir.clone();
+        let hardware = snapshot.hardware.clone();
+
+        let handle = std::thread::Builder::new()
+            .name("kerframe-export".to_owned())
+            .spawn(move || {
+                run_export_job(
+                    &thread_job_id,
+                    project,
+                    project_dir,
+                    hardware,
+                    resolved,
+                    thread_cancel,
+                    updates,
+                );
+            })
+            .map_err(|error| format!("failed to spawn export worker: {error}"))?;
+
+        self.active = Some(ActiveJob { cancel, handle });
+        self.statuses.insert(job_id.clone(), rx);
+        self.last = Some(job_id);
+        Ok(initial)
+    }
+}
+
 #[expect(
     clippy::needless_pass_by_value,
     reason = "service thread owns its receiver, status sender and snapshot handle"
 )]
 fn service_loop(
-    mut commands: mpsc::Receiver<ExportCommand>,
+    mut commands: mpsc::Receiver<ExportRequest>,
     status_tx: mpsc::UnboundedSender<ExportStatus>,
     snapshot: Arc<ArcSwapOption<ExportProjectSnapshot>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let mut active: Option<ActiveJob> = None;
-    let mut next_job_id = 0_u64;
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        let Some(command) = commands.blocking_recv() else {
+    let mut jobs = Jobs::default();
+    while !shutdown.load(Ordering::Acquire) {
+        let Some(request) = commands.blocking_recv() else {
             break;
         };
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        match command {
-            ExportCommand::CancelExport => {
-                if let Some(job) = active.take() {
-                    job.cancel.store(true, Ordering::Release);
-                    let _ = job.handle.join();
-                }
+
+        let (command, job_id, reply) = match request {
+            ExportRequest::Status { job_id, reply } => {
+                let _ = reply.send(jobs.status(job_id.as_deref()));
+                continue;
             }
+            ExportRequest::Command {
+                command,
+                job_id,
+                reply,
+            } => (command, job_id, reply),
+        };
+        if reply
+            .as_ref()
+            .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+        {
+            continue;
+        }
+
+        let result = match *command {
+            ExportCommand::CancelExport => jobs.cancel(job_id.as_deref()),
             ExportCommand::StartExport(config) => {
-                if let Some(job) = active.take() {
-                    if job.handle.is_finished() {
-                        let _ = job.handle.join();
-                    } else {
-                        active = Some(job);
-                    }
-                }
-                next_job_id = next_job_id.wrapping_add(1).max(1);
-                let job_id = format!("export-{next_job_id}");
-                if active.is_some() {
-                    let _ = status_tx.send(failed_status(
-                        job_id,
-                        Some(&config.output_path),
-                        "An export job is already running",
-                    ));
-                    continue;
-                }
-                let Some(snapshot_value) = snapshot.load_full() else {
-                    let _ = status_tx.send(failed_status(
-                        job_id,
-                        Some(&config.output_path),
-                        "No project snapshot available for export",
-                    ));
-                    continue;
-                };
-                let resolved = match resolve_export_config(
-                    snapshot_value.project.project(),
-                    &config,
-                    &snapshot_value.encoders,
-                ) {
-                    Ok(resolved) => resolved,
-                    Err(error) => {
-                        let _ = status_tx.send(failed_status(
-                            job_id,
-                            Some(&config.output_path),
-                            error.to_string(),
-                        ));
-                        continue;
-                    }
-                };
-                let cancel = Arc::new(AtomicBool::new(false));
-                let thread_cancel = Arc::clone(&cancel);
-                let thread_status_tx = status_tx.clone();
-                let thread_job_id = job_id.clone();
-                let project = Arc::clone(&snapshot_value.project);
-                let project_dir = snapshot_value.project_dir.clone();
-                let hardware = snapshot_value.hardware.clone();
-                let handle = std::thread::Builder::new()
-                    .name("kerframe-export".to_owned())
-                    .spawn(move || {
-                        run_export_job(
-                            &thread_job_id,
-                            project,
-                            project_dir,
-                            hardware,
-                            resolved,
-                            thread_cancel,
-                            thread_status_tx,
-                        );
-                    });
-                match handle {
-                    Ok(handle) => active = Some(ActiveJob { cancel, handle }),
-                    Err(error) => {
-                        let _ = status_tx.send(failed_status(
-                            job_id,
-                            Some(&config.output_path),
-                            format!("failed to spawn export worker: {error}"),
-                        ));
-                    }
-                }
+                jobs.sequence = jobs.sequence.wrapping_add(1).max(1);
+                jobs.start(&config, snapshot.load_full().as_deref(), &status_tx)
+                    .map_err(|message| {
+                        if reply.is_none() {
+                            let _ = status_tx.send(failed_status(
+                                format!("export-{}", jobs.sequence),
+                                Some(&config.output_path),
+                                &message,
+                            ));
+                        }
+
+                        ExportRequestError::Rejected(message)
+                    })
             }
+        };
+
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
         }
     }
-    if let Some(job) = active.take() {
-        job.cancel.store(true, Ordering::Release);
-        let _ = job.handle.join();
-    }
+
+    let _ = jobs.cancel(None);
 }
 
 #[expect(
@@ -214,12 +290,12 @@ fn run_export_job(
     hardware: HardwareSettings,
     config: ExportConfig,
     cancel: Arc<AtomicBool>,
-    status_tx: mpsc::UnboundedSender<ExportStatus>,
+    status_tx: JobUpdates,
 ) {
     let output_path = PathBuf::from(&config.output_path);
     let existed_before = output_path.exists();
     let send_failed = |error: String| {
-        let _ = status_tx.send(failed_status(job_id, Some(&config.output_path), error));
+        status_tx.publish(failed_status(job_id, Some(&config.output_path), error));
     };
     let audio = match start_export_audio(
         project.project(),
@@ -290,7 +366,7 @@ fn run_export_job(
 
 fn throttled_emitter<'a>(
     job_id: &'a str,
-    status_tx: &'a mpsc::UnboundedSender<ExportStatus>,
+    status_tx: &'a JobUpdates,
 ) -> impl FnMut(ExportStatus) + 'a {
     let mut last_emit = Instant::now()
         .checked_sub(STATUS_THROTTLE)
@@ -306,7 +382,7 @@ fn throttled_emitter<'a>(
         if terminal || stage_changed || last_emit.elapsed() >= STATUS_THROTTLE {
             last_stage = Some(status.stage);
             last_emit = Instant::now();
-            let _ = status_tx.send(status);
+            status_tx.publish(status);
         }
     }
 }
@@ -322,7 +398,7 @@ mod tests {
     use kerframe_core::{CanvasSettings, Project, ProjectSnapshot, Rational};
     use kerframe_media::detect_software_encoders;
 
-    use super::{ExportBridge, ExportProjectSnapshot, ExportService};
+    use super::{ExportBridge, ExportProjectSnapshot, ExportRequestError, ExportService};
 
     fn available_h264_encoder() -> Option<EncoderInfo> {
         detect_software_encoders()
@@ -435,7 +511,7 @@ mod tests {
         };
         bridge
             .command_tx
-            .send(ExportCommand::StartExport(config))
+            .send(ExportCommand::StartExport(config).into())
             .await?;
 
         let status = wait_terminal(&mut rx).await;
@@ -482,11 +558,11 @@ mod tests {
         let config = sample_config(&output);
         bridge
             .command_tx
-            .send(ExportCommand::StartExport(config.clone()))
+            .send(ExportCommand::StartExport(config.clone()).into())
             .await?;
         bridge
             .command_tx
-            .send(ExportCommand::StartExport(config))
+            .send(ExportCommand::StartExport(config).into())
             .await?;
         let mut saw_busy = false;
         let mut completed = None;
@@ -526,12 +602,18 @@ mod tests {
             .await
             .take()
             .ok_or("status receiver already taken")?;
-        bridge
-            .command_tx
-            .send(ExportCommand::StartExport(sample_config(&output)))
-            .await?;
-        bridge.command_tx.send(ExportCommand::CancelExport).await?;
+        let id = bridge.start_export(sample_config(&output)).await?;
+        assert_eq!(bridge.status(None).await?.job_id, id);
+        let cancelled = bridge.cancel_export(Some(id.clone())).await?;
         let status = wait_terminal(&mut rx).await;
+
+        assert_eq!(status, cancelled);
+        assert!(
+            status
+                .smart_cut
+                .as_ref()
+                .is_some_and(|stats| stats.fallback_reason.is_some())
+        );
         assert!(matches!(
             status.stage,
             ExportStage::Cancelled | ExportStage::Completed
@@ -540,13 +622,39 @@ mod tests {
             assert!(!std::path::Path::new(&output).exists());
         }
         let second = dir.path().join("second.mp4").to_string_lossy().into_owned();
-        bridge
-            .command_tx
-            .send(ExportCommand::StartExport(sample_config(&second)))
-            .await?;
+        let mut config = sample_config(&second);
+        config.smart_cut = false;
+        let next = bridge.start_export(config).await?;
+        assert_eq!(bridge.cancel_export(Some(id)).await?, cancelled);
         let status = wait_terminal(&mut rx).await;
+
+        assert_eq!(next, status.job_id);
+        assert_eq!(bridge.status(None).await?, status);
+        assert!(status.smart_cut.is_none());
         assert_eq!(status.stage, ExportStage::Completed);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn unknown_export_and_invalid_start_return_errors_without_a_job() {
+        let service = ExportService::new();
+        let bridge = service.bridge();
+
+        for result in [
+            bridge.status(Some("unknown".into())).await,
+            bridge.cancel_export(Some("unknown".into())).await,
+        ] {
+            assert!(matches!(result, Err(ExportRequestError::UnknownJob(id)) if id == "unknown"));
+        }
+
+        assert!(matches!(
+            bridge.start_export(ExportConfig::default()).await,
+            Err(ExportRequestError::Rejected(_))
+        ));
+        assert!(matches!(
+            bridge.status(None).await,
+            Err(ExportRequestError::NoJob)
+        ));
     }
 
     fn sample_config(output: &str) -> ExportConfig {
