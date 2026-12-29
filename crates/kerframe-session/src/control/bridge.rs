@@ -1,9 +1,5 @@
 //! Event-driven control channel shared with the GUI composition root.
 
-use iced::{
-    Subscription,
-    futures::{StreamExt, stream},
-};
 use kerframe_core::{ApplyOutcome, CoreError, McpSettings, ProjectSnapshot, Transaction};
 use serde_json::json;
 use std::{collections::VecDeque, hash::Hash, path::PathBuf, sync::Arc};
@@ -56,7 +52,7 @@ impl std::fmt::Debug for McpBridgeStatus {
 }
 
 impl McpBridgeStatus {
-    pub(crate) fn description(&self) -> String {
+    pub fn description(&self) -> String {
         match self {
             Self::Disabled => "Disabled".into(),
             Self::Starting => "Starting…".into(),
@@ -66,14 +62,14 @@ impl McpBridgeStatus {
         }
     }
 
-    pub(crate) fn token(&self) -> Option<&str> {
+    pub fn token(&self) -> Option<&str> {
         match self {
             Self::Loopback { token, .. } => Some(token),
             _ => None,
         }
     }
 
-    pub(crate) fn snippet(&self) -> Option<String> {
+    pub fn snippet(&self) -> Option<String> {
         let config = match self {
             Self::Socket(path) => {
                 let command = std::env::current_exe()
@@ -112,7 +108,7 @@ pub enum UiEvent {
 
 #[derive(Clone, Debug, Default)]
 pub struct McpView {
-    pub(crate) generation: u64,
+    pub generation: u64,
     pub status: McpBridgeStatus,
     pub recent: VecDeque<String>,
 }
@@ -149,7 +145,7 @@ impl Bridge {
         }
     }
 
-    pub(crate) fn configure(&self, generation: u64, config: &McpSettings) -> McpBridgeStatus {
+    pub fn configure(&self, generation: u64, config: &McpSettings) -> McpBridgeStatus {
         if self.settings.is_closed() {
             return McpBridgeStatus::Error("MCP supervisor unavailable".into());
         }
@@ -166,28 +162,32 @@ impl Bridge {
         }
     }
 
-    pub(crate) fn subscription(&self) -> Subscription<Delivery> {
-        Subscription::run_with(self.clone(), |bridge| {
-            let requests = receive(Arc::clone(&bridge.requests)).map(UiEvent::Request);
-            let status = receive(Arc::clone(&bridge.events));
-            stream::select(requests, status)
-                .map(|event| Delivery(Arc::new(std::sync::Mutex::new(Some(event)))))
-        })
+    #[must_use]
+    pub fn request_receiver(&self) -> Arc<Mutex<mpsc::Receiver<UiMcpRequest>>> {
+        Arc::clone(&self.requests)
     }
-}
 
-fn receive<T: Send + 'static>(
-    rx: Arc<Mutex<mpsc::Receiver<T>>>,
-) -> impl iced::futures::Stream<Item = T> + Send + 'static {
-    stream::unfold(rx, |rx| async move {
-        let item = rx.lock().await.recv().await?;
-        Some((item, rx))
-    })
+    #[must_use]
+    pub fn event_receiver(&self) -> Arc<Mutex<mpsc::Receiver<UiEvent>>> {
+        Arc::clone(&self.events)
+    }
 }
 
 // Iced messages are cloneable, but a reply channel has exactly one consumer.
 #[derive(Clone, Debug)]
 pub struct Delivery(Arc<std::sync::Mutex<Option<UiEvent>>>);
+
+impl Delivery {
+    #[must_use]
+    pub fn new(event: UiEvent) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(event))))
+    }
+
+    #[must_use]
+    pub fn take(&self) -> Option<UiEvent> {
+        self.0.try_lock().ok()?.take()
+    }
+}
 
 impl PartialEq for Delivery {
     fn eq(&self, other: &Self) -> bool {
@@ -198,11 +198,5 @@ impl PartialEq for Delivery {
 impl std::fmt::Debug for UiEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MCP event")
-    }
-}
-
-impl Delivery {
-    pub(crate) fn take(&self) -> Option<UiEvent> {
-        self.0.try_lock().ok()?.take()
     }
 }

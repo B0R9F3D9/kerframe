@@ -2,10 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod autosave;
+pub mod control;
 pub mod diagnostics;
 pub mod error;
 pub mod export;
+pub mod importing;
+pub mod persist;
 pub mod playback;
+pub mod project_io;
+pub mod settings_io;
 
 pub use error::{SessionError, SessionResult, SessionResultExt};
 pub use export::{ExportBridge, ExportProjectSnapshot, ExportService, start_export_audio};

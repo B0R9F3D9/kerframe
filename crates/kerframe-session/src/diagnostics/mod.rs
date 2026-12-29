@@ -47,8 +47,8 @@ impl DiagnosticPaths {
     /// falling back to `temp_dir`.
     pub fn system() -> Self {
         Self {
-            settings: config_dir().map(|dir| dir.join("settings.json")),
-            layout: config_dir().map(|dir| dir.join("ui_layout.json")),
+            settings: crate::settings_io::config_dir().map(|dir| dir.join("settings.json")),
+            layout: crate::settings_io::config_dir().map(|dir| dir.join("ui_layout.json")),
             codec_cache: Some(codec_cache_path()),
             ..Self::system_directories()
         }
@@ -75,17 +75,6 @@ impl DiagnosticPaths {
             logs_dir: base_dir.join("logs"),
             crash_dir: base_dir.join("crash"),
         }
-    }
-}
-
-fn config_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("kerframe"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .map(|base| base.join("kerframe"))
     }
 }
 

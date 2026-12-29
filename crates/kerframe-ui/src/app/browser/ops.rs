@@ -6,14 +6,13 @@ use crate::app::Message;
 use crate::app::browser::DragPayload;
 use crate::app::browser::Event;
 use crate::app::browser::ProgramTransition;
-use crate::app::import_contract;
-use crate::app::importing;
 use crate::app::transport_end_us;
 use iced::Task;
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetStatus, Clip, EditCommand, EditSource, LinkGroupId, Project,
     RippleScope, TimeUs, Track, TrackId, TrackKind, Transaction,
 };
+use kerframe_session::importing as import_contract;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -215,7 +214,7 @@ impl App {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    importing::prepare_import(&path, dir.as_deref())
+                    kerframe_session::importing::prepare_import(&path, dir.as_deref())
                 })
                 .await
                 .map_err(|e| e.to_string())

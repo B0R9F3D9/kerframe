@@ -4,51 +4,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::persist::LatestFileWriter;
 use crate::ui_layout::UiLayout;
 use iced::Task;
 use kerframe_core::{
     CanvasSettings, EditCommand, EditSource, Project, Rational, RecoveredProject,
-    RecoveryCandidate, Transaction, discard_session, load_project_file, load_recovered_project,
-    save_project_atomic, scan_recovery_candidates,
+    RecoveryCandidate, Transaction, load_recovered_project,
+};
+use kerframe_session::persist::LatestFileWriter;
+use kerframe_session::project_io::{
+    ProjectOpenOutcome, default_project_file_name, discard_recovery_candidates,
+    ensure_project_extension, load_project_for_open, save_project_snapshot, unix_now,
 };
 
 use super::{
     App, AspectPreset, DestructiveIntent, Message, ProjectSettingsDraft, ProjectSettingsField,
     RecoveryPromptState, SplitterKind, UnsavedDecision,
 };
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
-}
-
-fn default_project_file_name(project: &Project) -> String {
-    let raw = project.metadata.name.trim();
-    let stem = if raw.is_empty() { "Untitled" } else { raw };
-    let sanitized: String = stem
-        .chars()
-        .map(|ch| {
-            if matches!(ch, '/' | '\\' | ':' | '\0') {
-                '_'
-            } else {
-                ch
-            }
-        })
-        .collect();
-    format!("{sanitized}.kerframe.json")
-}
-
-fn ensure_project_extension(mut path: PathBuf) -> PathBuf {
-    let has_extension = path.extension().is_some();
-    if !has_extension && let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-        path.set_file_name(format!("{name}.kerframe.json"));
-    }
-    path
-}
 
 fn load_task(
     token: u64,
@@ -61,24 +33,19 @@ fn load_task(
             let started = std::time::Instant::now();
             let load_path = path.clone();
             let result = match tokio::task::spawn_blocking(move || {
-                if let Some(root) = recovery_root {
-                    let candidates = scan_recovery_candidates(&root, Some(&load_path));
-                    if !candidates.is_empty() {
-                        return Err(candidates);
-                    }
-                }
-                Ok(load_project_file(&load_path))
+                load_project_for_open(&load_path, recovery_root.as_deref())
             })
             .await
             {
-                Ok(Err(candidates)) => {
+                Ok(Ok(ProjectOpenOutcome::RecoveryRequired(candidates))) => {
                     return Message::RecoveryFound {
                         token,
                         path,
                         candidates,
                     };
                 }
-                Ok(Ok(result)) => result.map(Box::new).map_err(|error| error.to_string()),
+                Ok(Ok(ProjectOpenOutcome::Loaded(project))) => Ok(project),
+                Ok(Err(error)) => Err(error.to_string()),
                 Err(error) => Err(format!("open task failed: {error}")),
             };
             if let Ok(project) = &result {
@@ -127,7 +94,7 @@ impl App {
     /// Production boot helper wiring the platform config directory paths.
     pub fn enable_default_persistence(&mut self) {
         self.enable_persistence_paths(
-            crate::settings::settings_path(),
+            kerframe_session::settings_io::settings_path(),
             crate::ui_layout::ui_layout_path(),
         );
         tracing::info!(since_start_ms=crate::gpu_runtime::since_start_ms(),theme=%self.settings.theme,"config_loaded");
@@ -141,7 +108,7 @@ impl App {
 
     pub(super) fn flush_writers(
         layout: Option<&LatestFileWriter<UiLayout>>,
-        settings: Option<&LatestFileWriter<crate::settings::Settings>>,
+        settings: Option<&LatestFileWriter<kerframe_core::AppSettings>>,
     ) {
         if let Some(writer) = layout
             && let Err(error) = writer.flush_blocking()
@@ -357,16 +324,7 @@ impl App {
                 let write_path = path.clone();
                 let write_snapshot = Arc::clone(&snapshot);
                 let result = tokio::task::spawn_blocking(move || {
-                    let started = std::time::Instant::now();
-                    save_project_atomic(write_snapshot.project(), &write_path)
-                        .inspect(|()| {
-                            tracing::info!(
-                                assets = write_snapshot.project().assets.len(),
-                                tracks = write_snapshot.project().timeline.tracks.len(),
-                                elapsed_ms = started.elapsed().as_millis(),
-                                "project_save"
-                            )
-                        })
+                    save_project_snapshot(&write_snapshot, &write_path)
                         .map_err(|error| error.to_string())
                 })
                 .await
@@ -890,24 +848,20 @@ impl App {
             Some(_) => return Task::none(),
             None => std::mem::take(&mut prompt.candidates),
         };
+        let all_candidates_discarded = prompt.candidates.is_empty();
         self.open_generation = self.open_generation.wrapping_add(1);
         let token = self.open_generation;
-        let finished = prompt.candidates.is_empty();
         let requested = prompt.requested_path.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    for candidate in discarded {
-                        discard_session(&candidate.session_dir)
-                            .map_err(|error| error.to_string())?;
-                    }
-                    if finished && let Some(path) = requested {
-                        let project = load_project_file(&path).map_err(|error| {
-                            format!("Original project could not be opened: {error}")
-                        })?;
-                        return Ok(Some((path, Box::new(project))));
-                    }
-                    Ok(None)
+                    discard_recovery_candidates(
+                        discarded,
+                        all_candidates_discarded,
+                        requested.as_deref(),
+                    )
+                    .map(|outcome| outcome.map(|(path, project)| (path, Box::new(project))))
+                    .map_err(|error| error.to_string())
                 })
                 .await
                 .map_err(|error| error.to_string())

@@ -4,10 +4,10 @@ use std::path::PathBuf;
 
 use kerframe_core::{AssetKind, AssetMetadata, TimeUs, TrackId};
 
-pub(crate) const STILL_IMPORT_DURATION_US: TimeUs = 5_000_000;
+pub const STILL_IMPORT_DURATION_US: TimeUs = 5_000_000;
 
 /// Merges incoming import paths into an existing asset without clearing known non-empty paths.
-pub(crate) fn merge_existing_asset_paths(
+pub fn merge_existing_asset_paths(
     existing_relative: &str,
     existing_fallback: &str,
     incoming_relative: &str,

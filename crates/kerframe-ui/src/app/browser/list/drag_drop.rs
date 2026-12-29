@@ -9,11 +9,11 @@ use kerframe_core::{Project, TimeUs};
 use super::{DragPayload, DragSlot};
 use crate::app::Message;
 use crate::app::browser::Event;
-use crate::app::import_contract::Destination;
 use crate::fonts;
 use crate::style;
 use crate::theme::ThemeTokens;
 use crate::timeline_geometry::{TimelineView, TimelineViewport};
+use kerframe_session::importing::Destination;
 
 pub(super) fn snap_drop_time(
     project: &Project,

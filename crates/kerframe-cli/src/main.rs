@@ -273,7 +273,7 @@ fn main() -> Result<()> {
     };
     tracing::info!(target:"kerframe::boot",mode,has_project,"starting");
     let recovery_snapshot = Arc::new(ArcSwapOption::<ProjectSnapshot>::empty());
-    let recovery_target = kerframe_ui::autosave::active_recovery_target_slot();
+    let recovery_target = kerframe_session::autosave::active_recovery_target_slot();
     diagnostics::install_panic_hook(
         diag_paths.clone(),
         Arc::clone(&recovery_snapshot),

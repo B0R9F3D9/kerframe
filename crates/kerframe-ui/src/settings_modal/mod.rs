@@ -4,7 +4,7 @@
 //! into `AppSettings` and persisted to `settings.json`. The per-session MCP token is generated
 //! in memory and is intentionally absent from every serializable type in this module.
 
-use crate::mcp_bridge::McpView;
+use kerframe_session::control::McpView;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 

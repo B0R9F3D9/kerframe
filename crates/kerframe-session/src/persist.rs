@@ -44,6 +44,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     result
 }
 
+/// Submits a cloned value to an optional latest-wins writer.
+pub fn schedule_latest<T: Clone + Send + 'static>(writer: Option<&LatestFileWriter<T>>, value: &T) {
+    if let Some(writer) = writer {
+        writer.submit(value.clone());
+    }
+}
+
 type SaveFn<T> = Arc<dyn Fn(&T, &Path) -> Result<(), String> + Send + Sync>;
 
 struct WriterState<T> {
@@ -283,8 +290,14 @@ fn writer_loop<T: Clone + Send + 'static>(inner: &Arc<WriterInner<T>>) {
 #[cfg(test)]
 mod tests {
     use super::LatestFileWriter;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::time::Duration;
+
+    fn pause(duration: Duration) {
+        let pair = (Mutex::new(()), Condvar::new());
+        let guard = pair.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = pair.1.wait_timeout(guard, duration);
+    }
 
     #[test]
     fn rapid_submissions_write_latest_first_and_never_reorder() {
@@ -293,7 +306,7 @@ mod tests {
         let writes = Arc::new(Mutex::new(Vec::<u32>::new()));
         let writes_clone = Arc::clone(&writes);
         let writer = LatestFileWriter::new(path.clone(), move |value: &u32, path| {
-            crate::test_support::pause(Duration::from_millis(5));
+            pause(Duration::from_millis(5));
             writes_clone.lock().unwrap().push(*value);
             std::fs::write(path, value.to_string()).map_err(|e| e.to_string())
         });
@@ -326,11 +339,11 @@ mod tests {
             if *value == 1 {
                 let _ = started_tx
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unwrap_or_else(PoisonError::into_inner)
                     .send(());
                 let _ = release_rx
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unwrap_or_else(PoisonError::into_inner)
                     .recv_timeout(Duration::from_secs(2));
             }
             std::fs::write(path, value.to_string()).map_err(|e| e.to_string())

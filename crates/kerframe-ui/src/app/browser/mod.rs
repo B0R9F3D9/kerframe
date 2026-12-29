@@ -11,7 +11,6 @@ mod view;
 use super::media_model;
 use crate::app::Action;
 use crate::app::Message;
-use crate::app::import_contract;
 use cards::BrowserCardsService as CardsService;
 pub(super) use cards::{BrowserCardsService, CardRef};
 use directory::{DirSnapshot, EntryKind};
@@ -23,6 +22,7 @@ use kerframe_core::{
 use kerframe_core::{
     Asset, AssetKind, Clip, EditCommand, RippleScope, Track, TrackKind, Transaction,
 };
+use kerframe_session::importing as import_contract;
 use list::{CardListWidget, DragSlot, ExplorerListModel};
 pub(super) use list::{DragPayload, DropTarget, TimelineDropTarget};
 #[cfg(test)]
@@ -40,7 +40,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::app::import_contract::Destination;
+use kerframe_session::importing::Destination;
 
 pub(super) use super::view_mode::ViewMode;
 

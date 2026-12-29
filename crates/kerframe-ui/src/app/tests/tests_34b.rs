@@ -11,15 +11,16 @@ use kerframe_core::{
     TrackId, TrackKind, Transaction,
 };
 
-use crate::app::importing::{PreparedImport, canvas_summary, parse_ass, parse_srt, prepare_import};
+use crate::app::importing::canvas_summary;
 use crate::app::media_panel::plan_relink;
 use crate::app::{
     App, AspectPreset, DestructiveIntent, EditorOptions, Message, PanelKind, ProjectSettingsField,
     SplitterKind, UnsavedDecision,
 };
-use crate::settings::Settings;
 use crate::theme::ThemeRegistry;
 use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
+use kerframe_core::AppSettings as Settings;
+use kerframe_session::importing::{PreparedImport, parse_ass, parse_srt, prepare_import};
 
 const PNG_2X2: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -286,7 +287,7 @@ fn open_cancel_error_recent_and_success_preserve_or_replace_project()
     let settings_path = dir.path().join("settings.json");
     let mut app = dirty_app();
     app.enable_persistence_paths(Some(settings_path.clone()), None);
-    app.settings_writer = Some(crate::persist::LatestFileWriter::new(
+    app.settings_writer = Some(kerframe_session::persist::LatestFileWriter::new(
         settings_path.clone(),
         |settings: &Settings, path| settings.save_to(path).map_err(|e| e.to_string()),
     ));

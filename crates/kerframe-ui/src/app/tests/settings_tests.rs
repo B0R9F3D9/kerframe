@@ -1,7 +1,7 @@
 //! Task 3.10a end-to-end Settings coverage.
 
-use crate::mcp_bridge::{McpBridgeStatus, UiEvent};
 use SettingsMessage as M;
+use kerframe_session::control::{McpBridgeStatus, UiEvent};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
     jobs::{BackgroundJobsState, JobKind},
-    settings::Settings,
     theme::ThemeRegistry,
 };
 use iced::widget::shader::Program;
+use kerframe_core::AppSettings as Settings;
 
 #[test]
 fn validates_sparkline() -> Result<(), Box<dyn std::error::Error>> {
