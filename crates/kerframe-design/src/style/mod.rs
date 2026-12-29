@@ -13,11 +13,15 @@ pub const FONT_HUD: f32 = 11.0;
 pub const FONT_CONTROL: f32 = 12.0;
 pub const FONT_PRIMARY: f32 = 13.0;
 
+fn radius(tokens: &ThemeTokens, value: f32) -> f32 {
+    value * tokens.ui_scale
+}
+
 fn border(tokens: &ThemeTokens, color: iced::Color) -> Border {
     Border {
         color,
         width: tokens.metrics.border_width,
-        radius: tokens.metrics.radius_sm.into(),
+        radius: radius(tokens, tokens.metrics.radius_sm).into(),
     }
 }
 
@@ -83,7 +87,7 @@ pub fn button_segment(tokens: &ThemeTokens, active: bool, status: button::Status
     let border = Border {
         color: iced::Color::TRANSPARENT,
         width: tokens.metrics.border_width,
-        radius: tokens.metrics.radius_sm.into(),
+        radius: radius(tokens, tokens.metrics.radius_sm).into(),
     };
     if active {
         let text = match status {
@@ -136,7 +140,7 @@ pub fn button_toggle(tokens: &ThemeTokens, active: bool, status: button::Status)
     let border = Border {
         color: iced::Color::TRANSPARENT,
         width: tokens.metrics.border_width,
-        radius: tokens.metrics.radius_sm.into(),
+        radius: radius(tokens, tokens.metrics.radius_sm).into(),
     };
     button::Style {
         background: Some(Background::Color(background)),
@@ -167,7 +171,7 @@ pub fn button_warning_toggle(
     let border = Border {
         color: ui.warning.to_iced(),
         width: tokens.metrics.border_width,
-        radius: tokens.metrics.radius_sm.into(),
+        radius: radius(tokens, tokens.metrics.radius_sm).into(),
     };
     button::Style {
         background: Some(Background::Color(background)),
@@ -197,7 +201,7 @@ pub fn button_ghost(tokens: &ThemeTokens, status: button::Status) -> button::Sty
     let border = Border {
         color: iced::Color::TRANSPARENT,
         width: tokens.metrics.border_width,
-        radius: tokens.metrics.radius_sm.into(),
+        radius: radius(tokens, tokens.metrics.radius_sm).into(),
     };
     match status {
         button::Status::Active | button::Status::Pressed => button::Style {
@@ -241,7 +245,7 @@ fn container_style(
     tokens: &ThemeTokens,
     background: iced::Color,
     border_color: iced::Color,
-    radius: f32,
+    corner_radius: f32,
     text: iced::Color,
 ) -> container::Style {
     container::Style {
@@ -250,7 +254,7 @@ fn container_style(
         border: Border {
             color: border_color,
             width: tokens.metrics.border_width,
-            radius: radius.into(),
+            radius: radius(tokens, corner_radius).into(),
         },
         shadow: Shadow::default(),
         snap: true,
@@ -373,24 +377,28 @@ pub fn slider_style(
     status: slider::Status,
 ) -> slider::Style {
     let ui = &tokens.ui;
-    let active = match status {
-        slider::Status::Active => ui.accent.to_iced(),
-        slider::Status::Hovered => ui.accent.to_iced(),
-        slider::Status::Dragged => ui.accent.to_iced(),
+    let (filled, handle) = match status {
+        slider::Status::Active => (ui.accent.to_iced(), ui.accent.to_iced()),
+        slider::Status::Hovered => (ui.accent.to_iced().scale_alpha(0.85), ui.accent.to_iced()),
+        slider::Status::Dragged => (ui.text_primary.to_iced(), ui.text_primary.to_iced()),
     };
     slider::Style {
         rail: slider::Rail {
-            backgrounds: (active.into(), ui.bg_hover.to_iced().into()),
+            backgrounds: (filled.into(), ui.bg_hover.to_iced().into()),
             width: tokens.metrics.border_width.max(2.0),
             border: border(tokens, ui.border_subtle.to_iced()),
         },
         handle: slider::Handle {
             shape: slider::HandleShape::Circle {
-                radius: tokens.metrics.radius_sm.max(4.0),
+                radius: radius(tokens, tokens.metrics.radius_sm.max(4.0)),
             },
-            background: active.into(),
+            background: handle.into(),
             border_width: tokens.metrics.border_width,
-            border_color: ui.accent_foreground.to_iced(),
+            border_color: if matches!(status, slider::Status::Dragged) {
+                ui.accent.to_iced()
+            } else {
+                ui.accent_foreground.to_iced()
+            },
         },
     }
 }
@@ -410,7 +418,7 @@ pub fn pick_list_style(tokens: &ThemeTokens, highlighted: bool) -> pick_list::St
                 ui.border_subtle.to_iced()
             },
             width: tokens.metrics.border_width,
-            radius: tokens.metrics.radius_sm.into(),
+            radius: radius(tokens, tokens.metrics.radius_sm).into(),
         },
     }
 }
@@ -422,16 +430,18 @@ pub fn thin_scrollbar(
 ) -> iced::widget::scrollable::Style {
     use iced::widget::scrollable::{self, Status};
     let mut style = scrollable::default(theme, status);
-    let rail = &mut style.vertical_rail;
-    rail.background = None;
-    rail.border = Default::default();
-    rail.scroller.background = match status {
+    let background = match status {
         Status::Dragged { .. } => t.ui.text_muted.to_iced(),
         Status::Hovered { .. } => t.ui.border_strong.to_iced().scale_alpha(0.75),
         _ => t.ui.border_strong.to_iced().scale_alpha(0.45),
+    };
+    let scroller_border = Border::default().rounded(radius(t, t.metrics.radius_sm));
+    for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
+        rail.background = None;
+        rail.border = Default::default();
+        rail.scroller.background = background.into();
+        rail.scroller.border = scroller_border;
     }
-    .into();
-    rail.scroller.border = Border::default().rounded(t.metrics.radius_sm);
     style
 }
 
@@ -460,27 +470,23 @@ pub fn segments<'a, M: Clone + 'a, T: PartialEq + Copy>(
     let mut items = Row::new().spacing(2. * s);
     for (label, v, reason) in options {
         let active = v == selected;
+        let enabled = reason.is_none();
         let item = button(button_label(
             label,
-            12. * s,
+            FONT_CONTROL * s,
             Some(crate::fonts::GEIST),
             false,
         ))
-        .height(24. * s)
-        .padding([0., 10. * s])
-        .on_press_maybe(reason.is_none().then(|| select(v)))
+        .height(COMPACT_HEIGHT * s)
+        .padding([0., 6. * s])
+        .on_press_maybe(enabled.then(|| select(v)))
         .style(move |_, status| {
-            let mut b = button_ghost(t, status);
-            if matches!(status, button::Status::Disabled) {
-                b.text_color = t.ui.text_muted.to_iced();
-                b.background = None;
-            } else if active {
-                b.background = Some(t.ui.bg_hover.to_iced().into());
-                b.text_color = t.ui.text_primary.to_iced();
+            let status = if enabled {
+                status
             } else {
-                b.text_color = t.ui.text_secondary.to_iced();
-            }
-            b
+                button::Status::Disabled
+            };
+            button_segment(t, active, status)
         });
         items = items.push(hint(t, item.into(), reason));
     }
@@ -496,8 +502,17 @@ pub fn segments<'a, M: Clone + 'a, T: PartialEq + Copy>(
 pub fn toggle<'a, M: 'a>(
     t: &'a ThemeTokens,
     value: bool,
-    select: Option<fn(bool) -> M>,
+    select: impl Fn(bool) -> M + 'a,
 ) -> Element<'a, M> {
+    toggle_maybe(t, value, Some(select))
+}
+
+pub fn toggle_maybe<'a, M: 'a, F: Fn(bool) -> M + 'a>(
+    t: &'a ThemeTokens,
+    value: bool,
+    select: Option<F>,
+) -> Element<'a, M> {
+    let enabled = select.is_some();
     toggler(value)
         .size(18. * t.ui_scale)
         .on_toggle_maybe(select)
@@ -505,7 +520,7 @@ pub fn toggle<'a, M: 'a>(
             let ui = &t.ui;
             let hover = matches!(status, toggler::Status::Hovered { .. });
             toggler::Style {
-                background: if select.is_none() {
+                background: if !enabled {
                     ui.bg_base
                 } else if value {
                     ui.accent
@@ -516,18 +531,18 @@ pub fn toggle<'a, M: 'a>(
                 }
                 .to_iced()
                 .into(),
-                background_border_width: if value && select.is_some() {
+                background_border_width: if value && enabled {
                     0.
                 } else {
                     t.metrics.border_width
                 },
-                background_border_color: if select.is_none() {
+                background_border_color: if !enabled {
                     ui.border_subtle
                 } else {
                     ui.border_strong
                 }
                 .to_iced(),
-                foreground: if select.is_none() {
+                foreground: if !enabled {
                     ui.text_muted
                 } else if value {
                     ui.accent_foreground

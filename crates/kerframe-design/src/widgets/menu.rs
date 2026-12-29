@@ -9,21 +9,18 @@ use iced::{Element, Length, Point, Rectangle, Size, Theme, Vector, mouse};
 /// Wraps a widget and emits a context-menu message with the pointer position on right click,
 /// while delegating every other interaction (including cursor shape) to the wrapped content.
 struct RightClickArea<'a, Message> {
-    track_top: f32,
     content: Element<'a, Message>,
-    on_right_press: Option<Box<dyn Fn(Point) -> Message + 'a>>,
+    on_right_press: Box<dyn Fn(Point) -> Message + 'a>,
 }
 
 impl<'a, Message> RightClickArea<'a, Message> {
     fn new(
-        track_top: f32,
         content: impl Into<Element<'a, Message>>,
         on_right_press: impl Fn(Point) -> Message + 'a,
     ) -> Self {
         Self {
-            track_top,
             content: content.into(),
-            on_right_press: Some(Box::new(on_right_press)),
+            on_right_press: Box::new(on_right_press),
         }
     }
 }
@@ -31,7 +28,7 @@ impl<'a, Message> RightClickArea<'a, Message> {
 #[derive(Default)]
 struct RightClickState;
 
-impl<'a, Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a, Message> {
+impl<Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<RightClickState>()
     }
@@ -105,15 +102,10 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a, 
         ) && cursor.is_over(layout.bounds())
             && let Some(position) = cursor.position()
         {
-            if !viewport.contains(position) {
+            if !viewport.contains(position) || !position.x.is_finite() || !position.y.is_finite() {
                 return;
             }
-            let origin = layout.bounds().y - self.track_top;
-            let scroll_y = (viewport.y - origin).max(0.);
-            let Some(handler) = &self.on_right_press else {
-                return;
-            };
-            shell.publish(handler(position - Vector::new(0., scroll_y)));
+            shell.publish((self.on_right_press)(position));
             shell.capture_event();
         }
     }
@@ -126,18 +118,13 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a, 
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        let interaction = self.content.as_widget().mouse_interaction(
+        self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout,
             cursor,
             viewport,
             renderer,
-        );
-        if interaction == mouse::Interaction::Pointer {
-            mouse::Interaction::None
-        } else {
-            interaction
-        }
+        )
     }
 
     fn draw(
@@ -180,18 +167,146 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a, 
 }
 
 pub fn right_click_area<'a, Message: 'a>(
-    track_top: f32,
     content: impl Into<Element<'a, Message>>,
     on_right_press: impl Fn(Point) -> Message + 'a,
 ) -> Element<'a, Message> {
-    Element::new(RightClickArea::new(track_top, content, on_right_press))
+    Element::new(RightClickArea::new(content, on_right_press))
 }
 
-pub fn arrows<'a, Message: 'a>(content: Element<'a, Message>) -> Element<'a, Message> {
-    Element::new(RightClickArea {
-        track_top: 0.,
-        content,
-        on_right_press: None,
+struct PointerArea<'a, Message> {
+    content: Element<'a, Message>,
+}
+
+impl<Message> Widget<Message, Theme, iced::Renderer> for PointerArea<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<RightClickState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(RightClickState)
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if cursor.is_over(layout.bounds()) && cursor.is_over(*viewport) {
+            mouse::Interaction::Pointer
+        } else {
+            self.content.as_widget().mouse_interaction(
+                &tree.children[0],
+                layout,
+                cursor,
+                viewport,
+                renderer,
+            )
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+pub fn arrows<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    Element::new(PointerArea {
+        content: content.into(),
     })
 }
 

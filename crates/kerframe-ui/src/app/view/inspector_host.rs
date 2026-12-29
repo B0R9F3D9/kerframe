@@ -163,11 +163,12 @@ impl InspectorHost for App {
     fn insp_control_button<'a>(
         &'a self,
         label: &'a str,
-        active: bool,
+        variant: kerframe_design::widgets::controls::ButtonVariant,
+        size: kerframe_design::widgets::controls::ButtonSize,
         enabled: bool,
         msg: Message,
     ) -> Element<'a, Message> {
-        App::control_button(self, label, active, enabled, msg)
+        App::control_button(self, label, variant, size, enabled, msg)
     }
 
     fn insp_segment_button<'a>(

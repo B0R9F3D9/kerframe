@@ -42,12 +42,11 @@ pub fn compact_button<'a, M: Clone + 'a>(
 
 #[must_use]
 pub fn icon_tooltip<'a, M: Clone + 'a>(
-    tokens: &ThemeTokens,
+    tokens: &'a ThemeTokens,
     content: impl Into<Element<'a, M>>,
     label: impl Into<String>,
 ) -> Element<'a, M> {
     let scale = tokens.ui_scale;
-    let tokens = tokens.clone();
     let label = label.into();
     let tip = container(
         text(label)
@@ -56,7 +55,7 @@ pub fn icon_tooltip<'a, M: Clone + 'a>(
             .color(tokens.ui.text_primary.to_iced()),
     )
     .padding([3.0 * scale, 6.0 * scale])
-    .style(move |_| style::tooltip_box(&tokens));
+    .style(move |_| style::tooltip_box(tokens));
     iced::widget::tooltip(content, tip, iced::widget::tooltip::Position::Bottom)
         .delay(Duration::from_millis(400))
         .gap(4.0 * scale)
@@ -86,7 +85,7 @@ pub fn segment_button_enabled<'a, M: Clone + 'a>(
     let control = button(style::button_label(
         label,
         style::FONT_CONTROL * s,
-        None,
+        Some(fonts::GEIST),
         false,
     ))
     .height(Length::Fixed(style::COMPACT_HEIGHT * s))
@@ -108,87 +107,54 @@ pub fn segment_button_enabled<'a, M: Clone + 'a>(
     }
 }
 
-#[must_use]
-pub fn bypass_fx_button<'a, M: Clone + 'a>(
-    tokens: &'a ThemeTokens,
-    active: bool,
-    enabled: bool,
-    toggle_msg: M,
-) -> Element<'a, M> {
-    let s = tokens.ui_scale;
-    let label = if active { "Bypass FX" } else { "FX" };
-    let control = button(style::button_label(
-        label,
-        style::FONT_CONTROL * s,
-        None,
-        false,
-    ))
-    .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-    .padding([0., 7. * s])
-    .on_press_maybe(enabled.then_some(toggle_msg))
-    .style(move |_, status| {
-        let status = if enabled {
-            status
-        } else {
-            button::Status::Disabled
-        };
-        style::button_warning_toggle(tokens, active, status)
-    });
-    icon_tooltip(
-        tokens,
-        control,
-        if active {
-            "Bypass All FX: on (preview only)"
-        } else {
-            "Bypass All FX: off (preview only)"
-        },
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonSize {
+    Control,
+    Modal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonVariant {
+    Ghost,
+    Secondary,
+    Primary,
+    Segment,
 }
 
 #[must_use]
 pub fn control_button<'a, M: Clone + 'a>(
     tokens: &'a ThemeTokens,
     label: &'a str,
-    active: bool,
+    variant: ButtonVariant,
+    size: ButtonSize,
     enabled: bool,
     msg: M,
 ) -> Element<'a, M> {
     let s = tokens.ui_scale;
-    let modal = matches!(
-        label,
-        "Cancel"
-            | "Apply"
-            | "Open…"
-            | "New Project"
-            | "Save"
-            | "Don't Save"
-            | "Whole Timeline"
-            | "Close"
-    );
+    let height = match size {
+        ButtonSize::Control => style::CONTROL_HEIGHT,
+        ButtonSize::Modal => style::MODAL_HEIGHT,
+    };
     button(style::button_label(
         label,
         style::FONT_CONTROL * s,
-        None,
+        Some(fonts::GEIST),
         false,
     ))
-    .height(Length::Fixed(
-        if modal {
-            style::MODAL_HEIGHT
-        } else {
-            style::CONTROL_HEIGHT
-        } * s,
-    ))
+    .height(Length::Fixed(height * s))
     .padding([0., 10. * s])
     .on_press_maybe(enabled.then_some(msg))
     .style(move |_, status| {
-        if active && matches!(label, "New Project" | "Save" | "Apply" | "Export") {
-            button_primary(tokens, status)
-        } else if modal {
-            style::button_secondary(tokens, status)
-        } else if active {
-            style::button_segment(tokens, true, status)
+        let status = if enabled {
+            status
         } else {
-            button_ghost(tokens, status)
+            button::Status::Disabled
+        };
+        match variant {
+            ButtonVariant::Ghost => button_ghost(tokens, status),
+            ButtonVariant::Secondary => style::button_secondary(tokens, status),
+            ButtonVariant::Primary => button_primary(tokens, status),
+            ButtonVariant::Segment => style::button_segment(tokens, true, status),
         }
     })
     .into()

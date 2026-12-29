@@ -3,7 +3,10 @@ use iced::{
     Color, Rectangle, mouse,
     widget::shader::{self, Action, Pipeline, Primitive, Viewport},
 };
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+use crate::widgets::gpu_instances::GpuInstances;
 
 pub(super) const RING_FRAME_STEP: Duration = Duration::from_millis(33);
 pub(crate) const TOAST_RING_WGSL: &str = include_str!("../../../shaders/toast_ring.wgsl");
@@ -24,6 +27,7 @@ pub(super) struct Ring<M> {
 
 #[derive(Debug)]
 pub(super) struct ArcPrimitive {
+    id: u64,
     progress: f32,
     color: Color,
     track: Color,
@@ -68,6 +72,7 @@ impl<M: Clone> shader::Program<M> for Ring<M> {
 
     fn draw(&self, state: &Self::State, _: mouse::Cursor, _: Rectangle) -> ArcPrimitive {
         ArcPrimitive {
+            id: self.id,
             progress: self
                 .lifetime
                 .progress(state.last_now.unwrap_or_else(Instant::now))
@@ -80,9 +85,10 @@ impl<M: Clone> shader::Program<M> for Ring<M> {
 
 pub(super) struct RingPipeline {
     pipeline: wgpu::RenderPipeline,
-    data: wgpu::Buffer,
     srgb: bool,
-    last_values: Option<[f32; 9]>,
+    instances: GpuInstances<[f32; 9]>,
+    slots: BTreeMap<u64, usize>,
+    next_slot: usize,
 }
 
 impl Pipeline for RingPipeline {
@@ -120,18 +126,19 @@ impl Pipeline for RingPipeline {
             multiview: None,
             cache: None,
         });
-        let data = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("toast parameters"),
-            size: 36,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         Self {
             pipeline,
-            data,
             srgb: format.is_srgb(),
-            last_values: None,
+            instances: GpuInstances::new("toast-ring-instances"),
+            slots: BTreeMap::new(),
+            next_slot: 0,
         }
+    }
+
+    fn trim(&mut self) {
+        self.slots.clear();
+        self.next_slot = 0;
+        self.instances.trim();
     }
 }
 
@@ -141,7 +148,7 @@ impl Primitive for ArcPrimitive {
     fn prepare(
         &self,
         p: &mut RingPipeline,
-        _: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         _: &Rectangle,
         _: &Viewport,
@@ -157,17 +164,24 @@ impl Primitive for ArcPrimitive {
         values[..4].copy_from_slice(&rgba(self.color));
         values[4..8].copy_from_slice(&rgba(self.track));
         values[8] = self.progress;
-        // The editor mounts one toast, so its vertex slot survives unrelated playback frames.
-        if p.last_values != Some(values) {
-            queue.write_buffer(&p.data, 0, bytemuck::cast_slice(&values));
-            p.last_values = Some(values);
-        }
+        let slot = if let Some(slot) = p.slots.get(&self.id).copied() {
+            slot
+        } else {
+            let slot = p.next_slot;
+            p.next_slot += 1;
+            p.slots.insert(self.id, slot);
+            slot
+        };
+        p.instances
+            .write_range(device, queue, slot, std::slice::from_ref(&values));
     }
 
     fn draw(&self, p: &RingPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        pass.set_pipeline(&p.pipeline);
-        pass.set_vertex_buffer(0, p.data.slice(..));
-        pass.draw(0..3, 0..1);
+        let Some(slot) = p.slots.get(&self.id).copied() else {
+            return true;
+        };
+        let slot = slot as u32;
+        p.instances.draw(pass, &p.pipeline, 0..3, slot..slot + 1);
         true
     }
 }

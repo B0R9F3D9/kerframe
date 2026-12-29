@@ -1,11 +1,20 @@
 //! GPU frame-time sparkline for telemetry drawers.
 
+use std::collections::BTreeMap;
+use std::mem::size_of;
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use bytemuck::{Pod, Zeroable};
 use iced::{
     Color, Rectangle, mouse,
     widget::shader::{self, Pipeline, Primitive, Viewport},
 };
+
+use crate::widgets::gpu_instances::GpuInstances;
+
+static NEXT_CHART_ID: AtomicU64 = AtomicU64::new(1);
 
 const SPARKLINE_WGSL: &str = include_str!("../../shaders/telemetry_sparkline.wgsl");
 
@@ -69,10 +78,10 @@ pub struct Chart {
 
 #[derive(Debug)]
 pub struct Bars {
+    id: u64,
     ring: SparklineRing,
     colors: [Color; 8],
     budget: f32,
-    generation: u64,
 }
 
 impl<Message> shader::Program<Message> for Chart {
@@ -81,7 +90,7 @@ impl<Message> shader::Program<Message> for Chart {
 
     fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> Bars {
         Bars {
-            generation: self.source.generation(),
+            id: NEXT_CHART_ID.fetch_add(1, Ordering::Relaxed),
             ring: self.source.frame_ring(),
             colors: self.colors,
             budget: self.budget,
@@ -91,27 +100,51 @@ impl<Message> shader::Program<Message> for Chart {
 
 #[must_use]
 pub fn stats(r: &SparklineRing, budget: f32) -> (f32, f32, f32) {
+    let safe_budget = if budget.is_finite() && budget > 0.0 {
+        budget
+    } else {
+        1.0
+    };
     let mut times = [0.; 120];
-    let len = usize::from(r.len);
+    let len = usize::from(r.len).min(120);
+    let head = usize::from(r.head) % 120;
 
     for (i, v) in times[..len].iter_mut().enumerate() {
-        *v = r.samples[(usize::from(r.head) + 119 - i) % 120].total()
+        let total = r.samples[(head + 119 - i) % 120].total();
+        *v = if total.is_finite() {
+            total.max(0.0)
+        } else {
+            0.0
+        };
     }
-    times[..len].sort_by(f32::total_cmp);
-    let p95 = times[(len * 95).div_ceil(100).saturating_sub(1)];
-    (
-        p95,
-        times[len.saturating_sub(1)],
-        (p95 * 1.35).clamp(budget * 2.2, budget * 6.),
-    )
+    if len > 0 {
+        times[..len].sort_by(f32::total_cmp);
+    }
+    let p95 = if len == 0 {
+        0.0
+    } else {
+        times[(len * 95).div_ceil(100).saturating_sub(1).min(len - 1)]
+    };
+    let peak = times[len.saturating_sub(1)];
+    let low = safe_budget * 2.2;
+    let high = safe_budget * 6.0;
+    (p95, peak, (p95 * 1.35).clamp(low, high))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+struct SparklineInstance {
+    color: [f32; 4],
+    bar: [f32; 4],
+    rect: [f32; 4],
 }
 
 pub struct ChartPipeline {
     pipeline: wgpu::RenderPipeline,
-    data: wgpu::Buffer,
     srgb: bool,
-    values: Box<[[f32; 8]]>,
-    last_values: Option<(u64, [Color; 8], f32)>,
+    instances: GpuInstances<SparklineInstance>,
+    ranges: BTreeMap<u64, Range<usize>>,
+    next_instance: usize,
 }
 
 impl Pipeline for ChartPipeline {
@@ -129,9 +162,13 @@ impl Pipeline for ChartPipeline {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 32,
+                    array_stride: size_of::<SparklineInstance>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x4,
+                        1 => Float32x4,
+                        2 => Float32x4
+                    ],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -144,27 +181,29 @@ impl Pipeline for ChartPipeline {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            primitive: Default::default(),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
             depth_stencil: None,
             multisample: Default::default(),
             multiview: None,
             cache: None,
         });
 
-        let data = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("timing bars"),
-            size: 723 * 32,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         Self {
             pipeline,
-            data,
             srgb: format.is_srgb(),
-            values: vec![[0.; 8]; 723].into_boxed_slice(),
-            last_values: None,
+            instances: GpuInstances::new("telemetry-sparkline-instances"),
+            ranges: BTreeMap::new(),
+            next_instance: 0,
         }
+    }
+
+    fn trim(&mut self) {
+        self.ranges.clear();
+        self.next_instance = 0;
+        self.instances.trim();
     }
 }
 
@@ -174,10 +213,10 @@ impl Primitive for Bars {
     fn prepare(
         &self,
         p: &mut ChartPipeline,
-        _: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _: &Rectangle,
-        _: &Viewport,
+        bounds: &Rectangle,
+        viewport: &Viewport,
     ) {
         let rgba = |c: Color| {
             if p.srgb {
@@ -186,55 +225,97 @@ impl Primitive for Bars {
                 [c.r, c.g, c.b, c.a]
             }
         };
-
-        let key = (self.generation, self.colors, self.budget);
-
-        if p.last_values == Some(key) {
-            return;
-        }
-
         let (_, _, max) = stats(&self.ring, self.budget);
+        let max = if max.is_finite() && max > 0.0 {
+            max
+        } else {
+            1.0
+        };
+        let height = bounds.height.max(1.0);
+        let scale = viewport.scale_factor().max(0.1);
+        let pixel = (1.0 / (height * scale)).clamp(1e-5, 0.25);
+        let margin = 1.5 * pixel;
+        let mut instances = Vec::with_capacity(256);
 
-        let values = &mut p.values;
-        values.fill([0.; 8]);
-        let len = self.ring.len as usize;
+        let mut push = |color: Color, bar: [f32; 4], y0: f32, y1: f32| {
+            instances.push(SparklineInstance {
+                color: rgba(color),
+                bar,
+                rect: [bar[0], bar[1], y0.clamp(0.0, 1.0), y1.clamp(0.0, 1.0)],
+            });
+        };
 
+        for y in [0.5_f32, 1.0] {
+            push(self.colors[7], [0.0, 1.0, y, y], y - margin, y + margin);
+        }
+
+        let len = usize::from(self.ring.len).min(120);
+        let head = usize::from(self.ring.head) % 120;
         for i in 0..len {
-            let index = (self.ring.head as usize + 120 - len + i) % 120;
+            let index = (head + 120 - len + i) % 120;
+            let sample = self.ring.samples[index];
             let x = (120 - len + i) as f32;
+            let x0 = x / 120.0;
+            let x1 = (x + 0.88) / 120.0;
+            let mut y = 0.0_f32;
+            let mut total = 0.0_f32;
+            let mut total_finite = true;
 
-            let mut y = 0.;
-
-            for (stage, v) in self.ring.samples[index].stages().into_iter().enumerate() {
-                let dst = &mut values[2 + 5 * i + stage];
-                dst[..4].copy_from_slice(&rgba(self.colors[stage]));
-                dst[4..].copy_from_slice(&[x / 120., (x + 0.88) / 120., y, (y + v / max).min(1.)]);
-                y = (y + v / max).min(1.);
+            for (stage, v) in sample.stages().into_iter().enumerate() {
+                if !v.is_finite() {
+                    total_finite = false;
+                }
+                let v = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+                total += v;
+                let ratio = v / max;
+                let next_y = (y + ratio).min(1.0);
+                if next_y > y + f32::EPSILON {
+                    push(
+                        self.colors[stage],
+                        [x0, x1, y, next_y],
+                        y - margin,
+                        next_y + margin,
+                    );
+                }
+                y = next_y;
             }
 
-            if self.ring.samples[index].total() > max {
-                let cap = &mut values[602 + i];
-                cap[..4].copy_from_slice(&rgba(self.colors[6]));
-                cap[4..].copy_from_slice(&[x / 120., (x + 0.88) / 120., 1., -1.]);
+            if total_finite && total > max {
+                push(self.colors[6], [x0, x1, 1.0, -1.0], 1.0 - 2.5 * pixel, 1.0);
             }
         }
 
-        for (dst, y) in values[..2].iter_mut().zip([0.5, 1.]) {
-            dst[..4].copy_from_slice(&rgba(self.colors[7]));
-            dst[4..].copy_from_slice(&[0., 1., y, y]);
-        }
+        let budget_y = if self.budget.is_finite() && self.budget > 0.0 {
+            (self.budget / max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        push(
+            self.colors[5],
+            [0.0, 1.0, budget_y, budget_y],
+            budget_y - margin,
+            budget_y + margin,
+        );
 
-        values[722][..4].copy_from_slice(&rgba(self.colors[5]));
-        values[722][4..].copy_from_slice(&[0., 1., self.budget / max, self.budget / max]);
-
-        queue.write_buffer(&p.data, 0, bytemuck::cast_slice(values));
-        p.last_values = Some(key);
+        let base = p.next_instance;
+        p.instances.write_range(device, queue, base, &instances);
+        p.next_instance += instances.len();
+        p.ranges.insert(self.id, base..base + instances.len());
     }
 
     fn draw(&self, p: &ChartPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        pass.set_pipeline(&p.pipeline);
-        pass.set_vertex_buffer(0, p.data.slice(..));
-        pass.draw(0..3, 0..723);
+        let Some(range) = p.ranges.get(&self.id) else {
+            return true;
+        };
+        if range.is_empty() {
+            return true;
+        }
+        p.instances.draw(
+            pass,
+            &p.pipeline,
+            0..4,
+            range.start as u32..range.end as u32,
+        );
         true
     }
 }

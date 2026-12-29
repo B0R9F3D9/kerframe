@@ -48,6 +48,7 @@ use kerframe_design::style;
 use kerframe_design::style::button_ghost;
 use kerframe_design::style::panel_container;
 use kerframe_design::theme::iced_theme;
+use kerframe_design::widgets::controls::{ButtonSize, ButtonVariant};
 use kerframe_design::widgets::elided;
 use kerframe_design::widgets::elided::ElidedText;
 use kerframe_design::widgets::menu;
@@ -279,8 +280,7 @@ impl App {
     }
 
     fn preview_error_overlay(&self, error: String, scale: f32) -> Element<'_, Message> {
-        let tokens = self.tokens.clone();
-        let card_tokens = self.tokens.clone();
+        let tokens = &self.tokens;
         let error_width = (280.0 * scale).max(80.0);
         let card = container(
             column![
@@ -305,11 +305,11 @@ impl App {
         )
         .padding([10.0 * scale, 14.0 * scale])
         .style(move |_| container::Style {
-            background: Some(card_tokens.ui.bg_surface.to_iced().scale_alpha(0.92).into()),
+            background: Some(tokens.ui.bg_surface.to_iced().scale_alpha(0.92).into()),
             border: iced::Border {
-                color: card_tokens.ui.danger.to_iced(),
-                width: card_tokens.metrics.border_width,
-                radius: card_tokens.metrics.radius_md.into(),
+                color: tokens.ui.danger.to_iced(),
+                width: tokens.metrics.border_width,
+                radius: tokens.metrics.radius_md.into(),
             },
             ..Default::default()
         });
@@ -466,7 +466,8 @@ impl App {
                 self.divider(),
                 self.control_button(
                     "Split",
-                    false,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Control,
                     self.primary_selected_clip().is_some(),
                     Message::SplitSelected
                 ),
@@ -488,10 +489,10 @@ impl App {
         .center_y(28. * scale)
         .clip(true)
         .style({
-            let tokens = self.tokens.clone();
-            move |_theme| panel_container(&tokens)
+            let tokens = &self.tokens;
+            move |_theme| panel_container(tokens)
         });
-        menu::right_click_area(0.0, inner, |point| {
+        menu::right_click_area(inner, |point| {
             Message::PanelMenu(point, PanelKind::Timeline)
         })
     }
@@ -594,7 +595,7 @@ impl App {
             .width(Fill)
             .padding([4.0 * scale, 6.0 * scale])
             .style({
-                let tokens = self.tokens.clone();
+                let tokens = &self.tokens;
                 move |_| container::Style {
                     background: Some(tokens.ui.bg_surface.to_iced().into()),
                     border: iced::Border {
@@ -816,8 +817,8 @@ impl App {
                 .width(Fill)
                 .height(Fill)
                 .style({
-                    let tokens = self.tokens.clone();
-                    move |_| panel_container(&tokens)
+                    let tokens = &self.tokens;
+                    move |_| panel_container(tokens)
                 }),
         );
         if !layout.inspector_collapsed {
@@ -912,7 +913,7 @@ impl App {
 
     pub(crate) fn top_menu_button(&self, menu: TopMenu) -> Element<'_, Message> {
         let s = self.tokens.ui_scale;
-        let tokens = self.tokens.clone();
+        let tokens = &self.tokens;
         let active = self.active_menu == Some(menu);
         let button = button(style::button_label(
             menu.label(),
@@ -925,9 +926,9 @@ impl App {
         .on_press(Message::TopMenu(menu))
         .style(move |_, status| {
             if active {
-                button_ghost(&tokens, button::Status::Hovered)
+                button_ghost(tokens, button::Status::Hovered)
             } else {
-                button_ghost(&tokens, status)
+                button_ghost(tokens, status)
             }
         });
         if self.active_menu.is_some() {
@@ -960,7 +961,7 @@ impl App {
     }
 
     fn toolbar_title(&self, size: iced::Size, scale: f32) -> Element<'_, Message> {
-        let tokens = self.tokens.clone();
+        let tokens = &self.tokens;
         let full_title = self.snapshot.project().metadata.name.clone();
         let (status_label, status_color) = match self.save_state() {
             SaveState::Saved => ("Saved", tokens.ui.text_muted.to_iced()),
@@ -986,7 +987,7 @@ impl App {
                             fonts::GEIST,
                             style::FONT_PRIMARY * scale,
                             tokens.ui.text_primary.to_iced(),
-                            style::tooltip_box(&tokens),
+                            style::tooltip_box(tokens),
                             4.0 * scale,
                             4.0 * scale,
                         )),
@@ -1033,7 +1034,7 @@ impl App {
     }
 
     fn toolbar_right(&self, scale: f32, narrow: bool) -> Element<'_, Message> {
-        let tokens = self.tokens.clone();
+        let tokens = &self.tokens;
         let mut right = row![].align_y(Alignment::Center).spacing(5. * scale);
         if !narrow {
             let mut scales = row![].spacing(scale);
@@ -1091,7 +1092,8 @@ impl App {
                 iced::widget::tooltip(
                     self.control_button(
                         ">_",
-                        false,
+                        ButtonVariant::Ghost,
+                        ButtonSize::Control,
                         true,
                         Message::Palette(crate::modals::command_palette::Event::Toggle),
                     ),
@@ -1100,10 +1102,17 @@ impl App {
                 )
                 .style(|_| style::tooltip_box(&self.tokens)),
             )
-            .push(self.control_button("Export", true, true, Message::Action(Action::Export)))
+            .push(self.control_button(
+                "Export",
+                ButtonVariant::Primary,
+                ButtonSize::Control,
+                true,
+                Message::Action(Action::Export),
+            ))
             .push(self.control_button(
                 "Settings",
-                false,
+                ButtonVariant::Ghost,
+                ButtonSize::Control,
                 true,
                 Message::Settings(SettingsMessage::Open),
             ));
@@ -1144,7 +1153,15 @@ impl App {
     }
 
     pub(crate) fn theme(&self) -> Theme {
-        iced_theme(&self.tokens)
+        let generation = self.theme_generation;
+        if let Some((cached_generation, theme)) = self.cached_theme.borrow().as_ref()
+            && *cached_generation == generation
+        {
+            return theme.clone();
+        }
+        let theme = iced_theme(&self.tokens);
+        *self.cached_theme.borrow_mut() = Some((generation, theme.clone()));
+        theme
     }
 }
 

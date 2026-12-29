@@ -2,9 +2,9 @@
 
 use super::{
     ActiveInteractiveEdit, Alignment, App, Arc, C, Element, Fill, HexColor, InteractiveEditKind, K,
-    Length, Message, P, Point, PreviewController, Rectangle, Size, Theme, ThemeTokens, TrackId,
-    TrackKind, button, button_ghost, canvas, container, fonts, menu, mouse, panel_container, row,
-    space, style, text, text_input,
+    Length, Message, P, PaletteColor, Point, PreviewController, Rectangle, Size, Theme,
+    ThemeTokens, TrackId, TrackKind, button, button_ghost, canvas, container, fonts, mouse,
+    panel_container, row, space, style, text, text_input,
 };
 use iced::widget::column;
 
@@ -612,14 +612,14 @@ impl App {
         let s = layout.scale;
         let mut rows = column![];
         let palette = [
-            (C::Blue, self.tokens.nle.track_color_blue),
-            (C::Teal, self.tokens.nle.track_color_teal),
-            (C::Green, self.tokens.nle.track_color_green),
-            (C::Yellow, self.tokens.nle.track_color_yellow),
-            (C::Orange, self.tokens.nle.track_color_orange),
-            (C::Purple, self.tokens.nle.track_color_purple),
-            (C::Red, self.tokens.nle.track_color_red),
-            (C::Gray, self.tokens.nle.track_color_gray),
+            (C::Blue, self.tokens.nle.track_color(PaletteColor::Blue)),
+            (C::Teal, self.tokens.nle.track_color(PaletteColor::Teal)),
+            (C::Green, self.tokens.nle.track_color(PaletteColor::Green)),
+            (C::Yellow, self.tokens.nle.track_color(PaletteColor::Yellow)),
+            (C::Orange, self.tokens.nle.track_color(PaletteColor::Orange)),
+            (C::Purple, self.tokens.nle.track_color(PaletteColor::Purple)),
+            (C::Red, self.tokens.nle.track_color(PaletteColor::Red)),
+            (C::Gray, self.tokens.nle.track_color(PaletteColor::Gray)),
         ];
         let project = self.snapshot.project();
         for track_index in crate::panes::timeline::display_order(project) {
@@ -728,9 +728,11 @@ impl App {
         .width(Fill)
         .height(Length::Fixed(row_height));
         let menu_id = t.id.clone();
-        menu::right_click_area(layout.track_top(track_index), row_content, move |point| {
-            Message::Menu(point, None, Some(menu_id.clone()), 0)
-        })
+        crate::app::controls::scrolled_right_click_area(
+            layout.track_top(track_index),
+            row_content,
+            move |point| Message::Menu(point, None, Some(menu_id.clone()), 0),
+        )
     }
 
     fn track_height_handle<'a>(

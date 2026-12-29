@@ -1,4 +1,4 @@
-//! Embedded Geist / Geist Mono fonts with Inter / JetBrains Mono fallbacks.
+//! Embedded Geist / Geist Mono fonts.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -10,22 +10,12 @@ use iced::Font;
 
 pub const GEIST_BYTES: &[u8] = include_bytes!("../../../assets/fonts/Geist-Regular.ttf");
 pub const GEIST_MONO_BYTES: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Regular.ttf");
-pub const INTER_BYTES: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
-pub const JETBRAINS_MONO_BYTES: &[u8] =
-    include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
 
 pub const GEIST: Font = Font::with_name("Geist");
 pub const GEIST_MONO: Font = Font::with_name("Geist Mono");
-pub const FALLBACK_SANS: Font = Font::with_name("Inter");
-pub const FALLBACK_MONO: Font = Font::with_name("JetBrains Mono");
 
 /// Font bytes loaded by `iced::application(...).font(...)` at startup.
-pub const EMBEDDED_FONTS: [&[u8]; 4] = [
-    GEIST_BYTES,
-    GEIST_MONO_BYTES,
-    INTER_BYTES,
-    JETBRAINS_MONO_BYTES,
-];
+pub const EMBEDDED_FONTS: [&[u8]; 2] = [GEIST_BYTES, GEIST_MONO_BYTES];
 
 /// Loads all embedded fonts through the Iced runtime.
 pub fn load_tasks() -> Vec<iced::Task<Result<(), iced::font::Error>>> {
@@ -69,6 +59,14 @@ impl FontNotify {
             waker.wake();
         }
     }
+
+    fn take_done(&self) -> bool {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::replace(&mut state.done, false)
+    }
 }
 
 pub struct FontNotified<'a> {
@@ -96,7 +94,6 @@ impl Future for FontNotified<'_> {
 /// process-wide `cosmic_text::FontSystem` has published the system font database.
 pub struct SystemFontLoader {
     started: AtomicBool,
-    done: AtomicBool,
     notify: Arc<FontNotify>,
     scan: SystemFontScan,
     loaded: SystemFontsLoaded,
@@ -122,7 +119,6 @@ impl SystemFontLoader {
     ) -> Self {
         Self {
             started: AtomicBool::new(false),
-            done: AtomicBool::new(false),
             notify: Arc::new(FontNotify::default()),
             scan: Arc::new(scan),
             loaded: Arc::new(loaded),
@@ -152,13 +148,12 @@ impl SystemFontLoader {
     }
 
     fn complete(&self) {
-        self.done.store(true, Ordering::Release);
         self.notify.complete();
     }
 
     /// Consumes the completion flag once so the subscription emits a single wake.
     pub fn take_done(&self) -> bool {
-        self.done.swap(false, Ordering::AcqRel)
+        self.notify.take_done()
     }
 
     pub fn subscribe_notify(&self) -> Arc<FontNotify> {
@@ -172,17 +167,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use super::{
-        EMBEDDED_FONTS, FALLBACK_MONO, FALLBACK_SANS, GEIST, GEIST_MONO, SystemFontLoader,
-    };
+    use super::{EMBEDDED_FONTS, GEIST, GEIST_MONO, SystemFontLoader};
 
     #[test]
     fn embedded_fonts_are_present_and_named() {
+        assert_eq!(EMBEDDED_FONTS.len(), 2);
         for bytes in EMBEDDED_FONTS {
             assert!(bytes.len() > 1_000);
         }
         assert_ne!(GEIST, GEIST_MONO);
-        assert_ne!(FALLBACK_SANS, FALLBACK_MONO);
     }
 
     #[test]
@@ -196,7 +189,6 @@ mod tests {
         }
         db.set_sans_serif_family("Geist");
         db.set_monospace_family("Geist Mono");
-        db.set_serif_family("Inter");
 
         let query = |family| {
             db.query(&Query {
@@ -210,7 +202,6 @@ mod tests {
         let sans = query(Family::SansSerif).expect("sans-serif maps to Geist");
         let mono = query(Family::Name("Geist Mono")).expect("Geist Mono face");
         let monospace = query(Family::Monospace).expect("monospace maps to Geist Mono");
-        let serif = query(Family::Serif).expect("serif maps to Inter");
         assert_eq!(geist, sans, "Family::SansSerif must map to Geist");
         assert_eq!(mono, monospace, "Family::Monospace must map to Geist Mono");
         assert_eq!(
@@ -228,13 +219,6 @@ mod tests {
                 .families
                 .iter()
                 .any(|(name, _)| name == "Geist Mono")
-        );
-        assert!(
-            db.face(serif)
-                .expect("Inter face exists")
-                .families
-                .iter()
-                .any(|(name, _)| name == "Inter")
         );
 
         let mut font_system =

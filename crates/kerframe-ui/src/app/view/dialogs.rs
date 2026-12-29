@@ -15,6 +15,7 @@ use iced::{Alignment, Element, Fill, Length};
 use iced::{Background, Border};
 use kerframe_design::style;
 use kerframe_design::style::button_ghost;
+use kerframe_design::widgets::controls::{ButtonSize, ButtonVariant};
 use kerframe_design::widgets::elided::ElidedText;
 use kerframe_design::{fonts, widgets::menu::MenuWidth};
 
@@ -81,8 +82,20 @@ impl App {
             );
         }
         let footer = row![
-            self.control_button("Open…", false, true, Message::OpenProject),
-            self.control_button("New Project", true, true, Message::NewProject)
+            self.control_button(
+                "Open…",
+                ButtonVariant::Secondary,
+                ButtonSize::Modal,
+                true,
+                Message::OpenProject
+            ),
+            self.control_button(
+                "New Project",
+                ButtonVariant::Primary,
+                ButtonSize::Modal,
+                true,
+                Message::NewProject
+            )
         ]
         .spacing(8. * s);
         stacked(
@@ -259,7 +272,7 @@ impl App {
         index: usize,
         s: f32,
     ) -> (Element<'a, Message>, Element<'a, Message>) {
-        let tokens = self.tokens.clone();
+        let tokens = &self.tokens;
         let recover: Element<'a, Message> = button(style::button_label(
             "Recover",
             style::FONT_CONTROL * s,
@@ -269,7 +282,7 @@ impl App {
         .height(Length::Fixed(style::MODAL_HEIGHT * s))
         .padding([0., 12. * s])
         .on_press(Message::RecoveryRecover(index))
-        .style(move |_, status| style::button_primary(&tokens, status))
+        .style(move |_, status| style::button_primary(tokens, status))
         .into();
         let discard: Element<'a, Message> = button(style::button_label(
             "Discard",
@@ -306,19 +319,22 @@ impl App {
         let footer = row![
             self.control_button(
                 "Save",
-                true,
+                ButtonVariant::Primary,
+                ButtonSize::Modal,
                 true,
                 Message::UnsavedDecision(UnsavedDecision::Save)
             ),
             self.control_button(
                 "Don't Save",
-                false,
+                ButtonVariant::Secondary,
+                ButtonSize::Modal,
                 true,
                 Message::UnsavedDecision(UnsavedDecision::DontSave)
             ),
             self.control_button(
                 "Cancel",
-                false,
+                ButtonVariant::Secondary,
+                ButtonSize::Modal,
                 true,
                 Message::UnsavedDecision(UnsavedDecision::Cancel)
             ),
@@ -364,8 +380,20 @@ impl App {
         .spacing(4.0 * s)
         .width(Fill);
         let footer = row![
-            self.control_button("Cancel", false, true, Message::CancelMarkerRename),
-            self.control_button("Save", true, true, Message::CommitMarkerRename)
+            self.control_button(
+                "Cancel",
+                ButtonVariant::Secondary,
+                ButtonSize::Modal,
+                true,
+                Message::CancelMarkerRename
+            ),
+            self.control_button(
+                "Save",
+                ButtonVariant::Primary,
+                ButtonSize::Modal,
+                true,
+                Message::CommitMarkerRename
+            )
         ]
         .spacing(8. * s);
         stacked(
@@ -388,8 +416,20 @@ impl App {
         };
         let body = self.project_settings_body(draft, s);
         let footer = row![
-            self.control_button("Cancel", false, true, Message::CancelProjectSettings),
-            self.control_button("Apply", true, true, Message::ApplyProjectSettings)
+            self.control_button(
+                "Cancel",
+                ButtonVariant::Secondary,
+                ButtonSize::Modal,
+                true,
+                Message::CancelProjectSettings
+            ),
+            self.control_button(
+                "Apply",
+                ButtonVariant::Primary,
+                ButtonSize::Modal,
+                true,
+                Message::ApplyProjectSettings
+            )
         ]
         .spacing(8. * s);
         stacked(

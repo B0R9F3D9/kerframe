@@ -40,14 +40,23 @@ pub struct ThemeRegistry {
 }
 
 impl ThemeRegistry {
-    /// Loads the embedded themes. Invalid built-ins are programming errors and are omitted
-    /// instead of panicking.
+    /// Loads the embedded themes. Invalid built-ins are skipped in release builds and caught by
+    /// debug assertions in tests.
     #[must_use]
     pub fn builtin() -> Self {
         let mut themes = BTreeMap::new();
         for &(id, source) in BUILTIN_THEMES {
-            if let Ok(tokens) = ThemeTokens::from_json(source) {
-                themes.insert(id.to_owned(), tokens);
+            match ThemeTokens::from_json(source) {
+                Ok(tokens) => {
+                    debug_assert_eq!(
+                        tokens.id, id,
+                        "built-in theme {id} resolved with mismatched id"
+                    );
+                    themes.insert(id.to_owned(), tokens);
+                }
+                Err(error) => {
+                    debug_assert!(false, "built-in theme {id} is invalid: {error}");
+                }
             }
         }
         Self { themes }

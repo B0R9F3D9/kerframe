@@ -102,8 +102,8 @@ pub(crate) fn segments<'a, T: PartialEq + Copy>(
     )
 }
 
-pub(crate) fn toggle(t: &Theme, value: bool, select: fn(bool) -> M) -> View<'_> {
-    style::toggle(t, value, Some(select))
+pub(crate) fn toggle<'a>(t: &'a Theme, value: bool, select: impl Fn(bool) -> M + 'a) -> View<'a> {
+    style::toggle(t, value, select)
 }
 
 pub(crate) fn input<'a>(a: &'a State, t: &'a Theme, f: F, hint: &str, width: f32) -> View<'a> {

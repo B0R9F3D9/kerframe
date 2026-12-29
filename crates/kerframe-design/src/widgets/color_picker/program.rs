@@ -112,8 +112,13 @@ impl<M, Target> AreaProgram<M, Target> {
         }
     }
 
-    fn emit(&self, event: ColorPickerEvent<Target>) -> Action<M> {
-        Action::publish((self.on_event)(event)).and_capture()
+    fn emit(&self, event: ColorPickerEvent<Target>, capture: bool) -> Action<M> {
+        let action = Action::publish((self.on_event)(event));
+        if capture {
+            action.and_capture()
+        } else {
+            action
+        }
     }
 }
 
@@ -160,13 +165,18 @@ impl<M, Target> shader::Program<M> for AreaProgram<M, Target> {
                 }
             }
             iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-            | iced::Event::Window(window::Event::Unfocused)
                 if state.drag.is_some() =>
             {
                 state.apply_pending(self, bounds);
                 let drag = state.drag.take()?;
                 state.pending_cursor = None;
-                Some(self.emit(ColorPickerEvent::AreaCommit { hsva: drag.current }))
+                Some(self.emit(ColorPickerEvent::AreaCommit { hsva: drag.current }, true))
+            }
+            iced::Event::Window(window::Event::Unfocused) if state.drag.is_some() => {
+                state.apply_pending(self, bounds);
+                let drag = state.drag.take()?;
+                state.pending_cursor = None;
+                Some(self.emit(ColorPickerEvent::AreaCommit { hsva: drag.current }, false))
             }
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -174,17 +184,20 @@ impl<M, Target> shader::Program<M> for AreaProgram<M, Target> {
             }) if state.drag.is_some() => {
                 state.drag = None;
                 state.pending_cursor = None;
-                Some(self.emit(ColorPickerEvent::AreaCancel))
+                Some(self.emit(ColorPickerEvent::AreaCancel, true))
             }
             iced::Event::Mouse(mouse::Event::WheelScrolled { delta })
                 if inside && state.drag.is_none() =>
             {
                 if let Some(forward) = state.wheel.direction(*delta) {
-                    Some(self.emit(ColorPickerEvent::AreaWheel {
-                        area: self.area,
-                        forward,
-                        shift: state.shift,
-                    }))
+                    Some(self.emit(
+                        ColorPickerEvent::AreaWheel {
+                            area: self.area,
+                            forward,
+                            shift: state.shift,
+                        },
+                        true,
+                    ))
                 } else {
                     Some(Action::capture())
                 }

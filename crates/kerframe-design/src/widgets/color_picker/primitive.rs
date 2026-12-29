@@ -1,6 +1,6 @@
 //! One shared GPU pipeline for SV squares, hue/alpha capsules and color swatches.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,6 +10,7 @@ use iced::Rectangle;
 use iced::widget::shader::{Pipeline, Primitive, Viewport};
 
 use crate::theme::ThemeTokens;
+use crate::widgets::gpu_instances::GpuInstances;
 
 pub(crate) const COLOR_PICKER_WGSL: &str = include_str!("../../../shaders/color_picker.wgsl");
 
@@ -147,65 +148,48 @@ impl PickerData {
     }
 }
 
-#[derive(Default)]
 struct PickerSlots {
-    buffers: Vec<wgpu::Buffer>,
-    written: Vec<Option<PickerData>>,
+    instances: GpuInstances<PickerData>,
     current: BTreeMap<u64, usize>,
-    previous: BTreeMap<u64, usize>,
-    used: BTreeSet<usize>,
+    next_slot: usize,
+}
+
+impl Default for PickerSlots {
+    fn default() -> Self {
+        Self {
+            instances: GpuInstances::new("kerframe-color-picker-instances"),
+            current: BTreeMap::new(),
+            next_slot: 0,
+        }
+    }
 }
 
 impl PickerSlots {
-    fn create_buffer(device: &wgpu::Device) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kerframe-color-picker-instance"),
-            size: size_of::<PickerData>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
     fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u64, data: &PickerData) {
         let slot = if let Some(slot) = self.current.get(&id).copied() {
             slot
-        } else if let Some(slot) = self
-            .previous
-            .get(&id)
-            .copied()
-            .filter(|slot| !self.used.contains(slot))
-        {
-            slot
-        } else if let Some(slot) = (0..self.buffers.len()).find(|slot| !self.used.contains(slot)) {
-            slot
         } else {
-            let slot = self.buffers.len();
-            self.buffers.push(Self::create_buffer(device));
-            self.written.push(None);
+            let slot = self.next_slot;
+            self.next_slot += 1;
+            self.current.insert(id, slot);
             slot
         };
-        self.used.insert(slot);
-        if self.written.get(slot).copied().flatten().as_ref() != Some(data) {
-            queue.write_buffer(&self.buffers[slot], 0, bytemuck::bytes_of(data));
-            if let Some(written) = self.written.get_mut(slot) {
-                *written = Some(*data);
-            }
-        }
-        self.current.insert(id, slot);
+        self.instances
+            .write_range(device, queue, slot, std::slice::from_ref(data));
     }
 
-    fn buffer(&self, id: u64) -> Option<&wgpu::Buffer> {
-        let slot = *self.current.get(&id)?;
-        self.buffers.get(slot)
+    fn slot(&self, id: u64) -> Option<usize> {
+        self.current.get(&id).copied()
     }
 
     fn trim(&mut self) {
-        self.previous = std::mem::take(&mut self.current);
-        self.used.clear();
+        self.current.clear();
+        self.next_slot = 0;
+        self.instances.trim();
     }
 
     fn buffer_count(&self) -> usize {
-        self.buffers.len()
+        usize::from(self.instances.is_allocated())
     }
 }
 
@@ -313,12 +297,14 @@ impl Primitive for PickerPrimitive {
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        let Some(buffer) = pipeline.slots.buffer(self.id) else {
+        let Some(slot) = pipeline.slots.slot(self.id) else {
             return true;
         };
-        pass.set_pipeline(&pipeline.pipeline);
-        pass.set_vertex_buffer(0, buffer.slice(..));
-        pass.draw(0..3, 0..1);
+        let slot = slot as u32;
+        pipeline
+            .slots
+            .instances
+            .draw(pass, &pipeline.pipeline, 0..3, slot..slot + 1);
         true
     }
 }

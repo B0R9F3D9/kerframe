@@ -203,7 +203,7 @@ impl App {
             palette: Default::default(), inspector: Default::default(),
             color_picker: Default::default(), settings_modal: None,
             mcp: Default::default(), mcp_bridge: None,
-            theme_registry, theme_generation: 0,
+            theme_registry, theme_generation: 0, cached_theme: RefCell::new(None),
             timeline_cache: canvas::Cache::new(),
             timeline_label_cache: canvas::Cache::new(),
             ruler_cache: canvas::Cache::new(),

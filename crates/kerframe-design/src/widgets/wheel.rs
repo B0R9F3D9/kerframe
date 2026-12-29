@@ -19,6 +19,10 @@ impl Wheel {
                 y
             }
             mouse::ScrollDelta::Pixels { y, .. } => {
+                if !y.is_finite() {
+                    self.pixels = 0.;
+                    return None;
+                }
                 if y * self.pixels < 0. {
                     self.pixels = 0.;
                 }
@@ -30,7 +34,7 @@ impl Wheel {
                 y
             }
         };
-        (y != 0.).then_some(y < 0.)
+        (y.is_finite() && y != 0.).then_some(y < 0.)
     }
 }
 impl<Message> Widget<Message, Theme, iced::Renderer> for WheelPickList<'_, Message> {
@@ -106,13 +110,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for WheelPickList<'_, Messa
                     Vector::ZERO,
                 )
                 .is_none()
+            && let Some(next) = tree.state.downcast_mut::<Wheel>().direction(*delta)
+            && let Some(message) = (self.step)(next)
         {
             shell.capture_event();
-            if let Some(next) = tree.state.downcast_mut::<Wheel>().direction(*delta)
-                && let Some(message) = (self.step)(next)
-            {
-                shell.publish(message);
-            }
+            shell.publish(message);
             return;
         }
         self.content.as_widget_mut().update(

@@ -99,7 +99,8 @@ pub(crate) trait InspectorHost {
     fn insp_control_button<'a>(
         &'a self,
         label: &'a str,
-        active: bool,
+        variant: kerframe_design::widgets::controls::ButtonVariant,
+        size: kerframe_design::widgets::controls::ButtonSize,
         enabled: bool,
         msg: Message,
     ) -> Element<'a, Message>;
