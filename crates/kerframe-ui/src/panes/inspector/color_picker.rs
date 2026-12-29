@@ -4,30 +4,19 @@ use std::sync::Arc;
 
 use iced::{Element, Fill, Task};
 use kerframe_core::{
-    ClipContent, ClipId, EditCommand, EditSource, EffectId, EffectKind, Project, PropertyChange,
-    Rgba, Transaction,
+    ClipContent, EditCommand, EditSource, EffectKind, Project, PropertyChange, Rgba, Transaction,
 };
 
 use super::{InspectorHost, handle_inspector_hex_submit, hex_color_for, update_clip};
-use crate::app::{Action, Message, PanelKind};
-use crate::modals::settings::SettingsMessage;
+use crate::commands::Action;
+pub(crate) use crate::protocol::inspector::{ColorPickerEvent, ColorPickerTarget};
+use crate::protocol::{Message, PanelKind, SettingsMessage};
 use kerframe_design::widgets::color_picker::{
-    ChannelId, ColorPickerEvent as DesignColorPickerEvent,
-    ColorPickerState as DesignColorPickerState, DragArea, Hsva, PickerTarget, Rgba as DesignRgba,
-    channel_input_id, color_picker_card, format_hex, parse_hex_rgba, popover_geometry,
+    ChannelId, ColorPickerState as DesignColorPickerState, DragArea, Hsva, PickerTarget,
+    Rgba as DesignRgba, channel_input_id, color_picker_card, format_hex, parse_hex_rgba,
+    popover_geometry,
 };
 use kerframe_session::playback::preview_control::{ActiveInteractiveEdit, InteractiveEditKind};
-
-/// Inspector color field that can own the open color picker.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ColorPickerTarget {
-    Border(ClipId),
-    Text(ClipId),
-    EffectKey {
-        clip_id: ClipId,
-        effect_id: EffectId,
-    },
-}
 
 impl ColorPickerTarget {
     #[must_use]
@@ -78,7 +67,6 @@ impl PickerTarget for ColorPickerTarget {
     }
 }
 
-pub(crate) type ColorPickerEvent = DesignColorPickerEvent<ColorPickerTarget>;
 pub(crate) type ColorPickerState = DesignColorPickerState<ColorPickerTarget, ActiveInteractiveEdit>;
 
 pub(crate) fn to_design_rgba(color: Rgba) -> DesignRgba {
@@ -707,7 +695,7 @@ pub(crate) fn color_picker_overlay<'a>(
         } else {
             size.width - layout.inspector_width_px * tokens.ui_scale
         };
-        let top_inset = (crate::app::top_bar::TOP_MENU_BAR_HEIGHT + 6.0) * tokens.ui_scale;
+        let top_inset = (crate::ui_layout::TOP_MENU_BAR_HEIGHT + 6.0) * tokens.ui_scale;
         let bottom_inset = (22.0 + 6.0) * tokens.ui_scale;
         let (origin, card_size) = popover_geometry(
             size,

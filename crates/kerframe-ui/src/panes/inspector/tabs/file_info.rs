@@ -13,7 +13,7 @@ use super::super::model::HexColorTarget;
 use super::super::{
     clip_type_label, color_matrix, color_primaries, color_range, transfer_function,
 };
-use crate::app::Message;
+use crate::protocol::Message;
 use kerframe_design::widgets::elided::{ElidedText, TooltipConfig};
 use kerframe_design::{fonts, style};
 

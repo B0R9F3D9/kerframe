@@ -2,9 +2,6 @@
 
 use std::sync::Arc;
 
-#[path = "../project_io.rs"]
-pub mod project_io;
-
 use iced::{
     Subscription,
     futures::{StreamExt, stream},

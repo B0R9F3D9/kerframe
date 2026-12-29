@@ -12,12 +12,12 @@ use kerframe_core::{
 };
 
 use crate::app::importing::canvas_summary;
-use crate::app::layout::ui_layout::{InspectorTab, LeftTab, UiLayout};
 use crate::app::{
     App, AspectPreset, DestructiveIntent, EditorOptions, Message, PanelKind, ProjectSettingsField,
     SplitterKind, UnsavedDecision,
 };
 use crate::panes::browser::media_panel::plan_relink;
+use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
 use kerframe_core::AppSettings as Settings;
 use kerframe_design::theme::ThemeRegistry;
 use kerframe_session::importing::{PreparedImport, parse_ass, parse_srt, prepare_import};

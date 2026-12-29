@@ -1,12 +1,10 @@
-#[path = "../export/mod.rs"]
-pub mod export;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell};
 use iced::time::Instant;
 use iced::{Element, Length, Rectangle, Size, Theme, mouse};
 
-use super::M as Message;
+use crate::protocol::Message;
 pub(crate) struct QueryInput<'a> {
     pub content: Element<'a, Message>,
 }

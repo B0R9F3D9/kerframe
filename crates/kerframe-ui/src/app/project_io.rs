@@ -1,14 +1,13 @@
 //! Project file lifecycle: Welcome, New/Open/Recent/Save/Save As, Unsaved guard, background
 //! atomic I/O, recent-project history, settings persistence and Project Settings.
+use crate::boot::gpu_runtime;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use crate::app::layout::ui_layout::UiLayout;
+use crate::ui_layout::UiLayout;
 use iced::Task;
-#[path = "../boot/mod.rs"]
-pub mod boot;
 
 use kerframe_core::{
     CanvasSettings, EditCommand, EditSource, Project, Rational, RecoveredProject,
@@ -56,7 +55,7 @@ fn load_task(
                     assets = project.assets.len(),
                     tracks = project.timeline.tracks.len(),
                     elapsed_ms = started.elapsed().as_millis(),
-                    since_start_ms = startup.then(boot::gpu_runtime::since_start_ms),
+                    since_start_ms = startup.then(gpu_runtime::since_start_ms),
                     "project_loaded"
                 );
             }
@@ -98,9 +97,9 @@ impl App {
     pub fn enable_default_persistence(&mut self) {
         self.enable_persistence_paths(
             kerframe_session::settings_io::settings_path(),
-            crate::app::layout::ui_layout::ui_layout_path(),
+            crate::ui_layout::ui_layout_path(),
         );
-        tracing::info!(since_start_ms=boot::gpu_runtime::since_start_ms(),theme=%self.settings.theme,"config_loaded");
+        tracing::info!(since_start_ms=gpu_runtime::since_start_ms(),theme=%self.settings.theme,"config_loaded");
         self.schedule_settings_save();
     }
 
@@ -655,7 +654,7 @@ impl App {
             async move {
                 if reveal {
                     return tokio::task::spawn_blocking(move || {
-                        crate::app::layout::reveal(&service.current_log)
+                        crate::boot::platform::reveal(&service.current_log)
                     })
                     .await
                     .map_err(|e| e.to_string())?

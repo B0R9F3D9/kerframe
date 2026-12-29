@@ -4,12 +4,11 @@
 //! keeps per-card keyframe/tile caches outside widget state, and owns a separate GPU atlas so
 //! Explorer scrolling never evicts the timeline filmstrip atlas.
 
-use crate::panes::browser::directory;
+use crate::browser_directory as directory;
 use kerframe_core::{AssetKind, ProjectSnapshot};
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
-#[path = "cards_preview.rs"]
 mod preview;
 use crate::gpu_primitives::{
     ATLAS_SIZE, ATLAS_TILE_HEIGHT, ATLAS_TILE_WIDTH, BrowserFilmstripPrimitive, FilmstripAtlas,

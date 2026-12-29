@@ -3,7 +3,6 @@
 use crate::app::App;
 use crate::app::DestructiveIntent;
 use crate::app::Message;
-use crate::app::layout;
 use iced::Task;
 
 impl App {
@@ -50,8 +49,9 @@ impl App {
             Message::Fps(label) => {
                 if let Some(draft) = self.project_settings.as_mut() {
                     draft.custom = label == "Custom";
-                    if let Some((_, numerator, denominator)) =
-                        layout::FPS.iter().find(|value| value.0 == label)
+                    if let Some((_, numerator, denominator)) = super::layout_support::FPS
+                        .iter()
+                        .find(|value| value.0 == label)
                     {
                         draft.fps_num = numerator.to_string();
                         draft.fps_den = denominator.to_string();

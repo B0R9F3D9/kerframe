@@ -118,7 +118,7 @@ impl App {
             .then(|| {
                 iced::Point::new(
                     scene.layout.left_width_px * scene.scale,
-                    (crate::app::top_bar::TOP_MENU_BAR_HEIGHT + layout::PANEL_HEADER_HEIGHT)
+                    (crate::ui_layout::TOP_MENU_BAR_HEIGHT + crate::ui_layout::PANEL_HEADER_HEIGHT)
                         * scene.scale
                         + self.tokens.metrics.border_width,
                 )
@@ -1115,7 +1115,7 @@ impl App {
             ]
             .align_y(Alignment::Center),
         )
-        .center_y(crate::app::top_bar::TOP_MENU_BAR_HEIGHT * scale)
+        .center_y(crate::ui_layout::TOP_MENU_BAR_HEIGHT * scale)
         .padding([0., 6. * scale])
         .width(Fill)
         .clip(true)

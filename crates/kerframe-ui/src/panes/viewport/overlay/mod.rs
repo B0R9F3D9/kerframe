@@ -5,6 +5,7 @@ pub mod program;
 pub mod shader;
 pub mod zones;
 
+pub use crate::protocol::types::{SafeZoneMode, ViewportDisplayOptions};
 use kerframe_core::Vec2;
 
 pub use gizmos::{
@@ -22,15 +23,6 @@ pub use zones::safe_zone_instances;
 
 #[cfg(test)]
 mod tests;
-
-/// Safe-zone guide mode stored in session UI state (never mutates the project).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SafeZoneMode {
-    #[default]
-    Off,
-    Broadcast16x9,
-    VerticalShorts9x16,
-}
 
 impl SafeZoneMode {
     #[must_use]
@@ -59,14 +51,6 @@ impl SafeZoneMode {
             Self::VerticalShorts9x16 => Self::Off,
         }
     }
-}
-
-/// Session-only viewport display flags. These never enter `Project`, `Undo/Redo`,
-/// `PreviewOverride` or export/render_frame pipelines and never create `BusyInteractiveEdit`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ViewportDisplayOptions {
-    pub bypass_all_fx: bool,
-    pub safe_zones: SafeZoneMode,
 }
 
 /// Maps logical canvas pixels to logical widget-local coordinates for the player viewport.

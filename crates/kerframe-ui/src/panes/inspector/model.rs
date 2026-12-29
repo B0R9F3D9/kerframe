@@ -1,8 +1,8 @@
 //! Typed inspector fields: transient preview application and single-command commit mapping.
 
 use kerframe_core::{
-    Animated, AudioEffect, AudioMaster, ClipId, EditCommand, EffectId, EffectKind, EffectParam,
-    LayerParam, Project, PropertyChange, TimeRemap, TrackId, TrimEdge, Vec2,
+    Animated, AudioEffect, AudioMaster, ClipId, EditCommand, EffectKind, EffectParam, LayerParam,
+    Project, PropertyChange, TimeRemap, TrackId, TrimEdge, Vec2,
 };
 
 use super::{
@@ -10,30 +10,9 @@ use super::{
     set_audio_effect_param, update_clip, update_track,
 };
 
-/// Clip/track target for audio effect scalar edits.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AudioEffectTarget {
-    Clip(ClipId),
-    Track(TrackId),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InspectorEffectKind {
-    ColorGrade,
-    ChromaKey,
-    DualKawaseBlur,
-    DropShadow,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AudioEffectKind {
-    Eq3Band,
-    Compressor,
-    NoiseGate,
-    PeakLimiter,
-}
-
-pub use super::color_picker::ColorPickerTarget as HexColorTarget;
+pub use crate::protocol::inspector::{
+    AudioEffectKind, AudioEffectTarget, HexColorTarget, InspectorEffectKind, InspectorField,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AudioEffectParamSpec {
@@ -42,62 +21,6 @@ pub(crate) struct AudioEffectParamSpec {
     pub(crate) min: f32,
     pub(crate) max: f32,
     pub(crate) default: f32,
-}
-
-/// Numeric/scrubbable inspector target bound to the selected clip, track or master bus.
-#[derive(Clone, Debug, PartialEq)]
-pub enum InspectorField {
-    PositionX(ClipId),
-    PositionY(ClipId),
-    Scale(ClipId),
-    Rotation(ClipId),
-    AnchorX(ClipId),
-    AnchorY(ClipId),
-    Opacity(ClipId),
-    CropLeft(ClipId),
-    CropRight(ClipId),
-    CropTop(ClipId),
-    CropBottom(ClipId),
-    CornerRadius(ClipId),
-    BorderWidth(ClipId),
-    VideoFadeIn(ClipId),
-    VideoFadeOut(ClipId),
-    TimeRemapSpeed(ClipId),
-    TextFontSize(ClipId),
-    TextOutlineWidth(ClipId),
-    EffectParam {
-        clip_id: ClipId,
-        effect_id: EffectId,
-        param: EffectParam,
-    },
-    EffectColor {
-        clip_id: ClipId,
-        effect_id: EffectId,
-        param: EffectParam,
-        channel: usize,
-    },
-    EffectKeyColor {
-        clip_id: ClipId,
-        effect_id: EffectId,
-        channel: usize,
-    },
-    AudioVolume(ClipId),
-    AudioPan(ClipId),
-    AudioFadeIn(ClipId),
-    AudioFadeOut(ClipId),
-    AudioMicroFade(ClipId),
-    TrackGain(TrackId),
-    AudioMasterGain,
-    AudioMasterTruePeak,
-    DuckingThreshold(TrackId),
-    DuckingRatio(TrackId),
-    DuckingAttack(TrackId),
-    DuckingRelease(TrackId),
-    AudioEffectParam {
-        target: AudioEffectTarget,
-        index: usize,
-        param: usize,
-    },
 }
 
 impl InspectorField {
@@ -645,7 +568,7 @@ impl InspectorField {
             }),
             Self::CropLeft(id) | Self::CropRight(id) | Self::CropTop(id) | Self::CropBottom(id) => {
                 let clip = project.find_clip(id)?.2;
-                let crop = crop_with_side(clip.crop, self, value);
+                let crop = self.crop_with_side(clip.crop, value);
                 Some(PropertyChange::Crop {
                     clip_id: id.clone(),
                     value: crop,
@@ -923,7 +846,7 @@ impl InspectorField {
             }),
             Self::CropLeft(id) | Self::CropRight(id) | Self::CropTop(id) | Self::CropBottom(id) => {
                 update_clip(project, id, |clip| {
-                    clip.crop = crop_with_side(clip.crop, self, value);
+                    clip.crop = self.crop_with_side(clip.crop, value);
                 })
             }
             Self::CornerRadius(id) => update_clip(project, id, |clip| {
@@ -1091,105 +1014,100 @@ impl InspectorField {
     }
 
     pub(crate) fn reset_value_in(&self, project: &Project) -> f32 {
-        reset_value_in(self, project)
+        self.compute_reset_value(project)
     }
 
     #[must_use]
     pub(crate) fn modified_in(&self, project: &Project, value: f32) -> bool {
         let tolerance = 0.5 * 10_f32.powi(-(self.decimals() as i32));
-        (value - reset_value_in(self, project)).abs() > tolerance.max(1e-5)
+        (value - self.reset_value_in(project)).abs() > tolerance.max(1e-5)
     }
 }
 
-fn crop_with_side(
-    mut crop: kerframe_core::Crop,
-    field: &InspectorField,
-    value: f32,
-) -> kerframe_core::Crop {
-    let max_side = 99.9_f32;
-    match field {
-        InspectorField::CropLeft(_) => {
-            let limit = (100.0 - crop.right * 100.0 - 0.1).clamp(0.0, max_side);
-            crop.left = value.clamp(0.0, limit) / 100.0;
+impl InspectorField {
+    fn crop_with_side(&self, mut crop: kerframe_core::Crop, value: f32) -> kerframe_core::Crop {
+        let max_side = 99.9_f32;
+        match self {
+            Self::CropLeft(_) => {
+                let limit = (100.0 - crop.right * 100.0 - 0.1).clamp(0.0, max_side);
+                crop.left = value.clamp(0.0, limit) / 100.0;
+            }
+            Self::CropRight(_) => {
+                let limit = (100.0 - crop.left * 100.0 - 0.1).clamp(0.0, max_side);
+                crop.right = value.clamp(0.0, limit) / 100.0;
+            }
+            Self::CropTop(_) => {
+                let limit = (100.0 - crop.bottom * 100.0 - 0.1).clamp(0.0, max_side);
+                crop.top = value.clamp(0.0, limit) / 100.0;
+            }
+            Self::CropBottom(_) => {
+                let limit = (100.0 - crop.top * 100.0 - 0.1).clamp(0.0, max_side);
+                crop.bottom = value.clamp(0.0, limit) / 100.0;
+            }
+            _ => {}
         }
-        InspectorField::CropRight(_) => {
-            let limit = (100.0 - crop.left * 100.0 - 0.1).clamp(0.0, max_side);
-            crop.right = value.clamp(0.0, limit) / 100.0;
-        }
-        InspectorField::CropTop(_) => {
-            let limit = (100.0 - crop.bottom * 100.0 - 0.1).clamp(0.0, max_side);
-            crop.top = value.clamp(0.0, limit) / 100.0;
-        }
-        InspectorField::CropBottom(_) => {
-            let limit = (100.0 - crop.top * 100.0 - 0.1).clamp(0.0, max_side);
-            crop.bottom = value.clamp(0.0, limit) / 100.0;
-        }
-        _ => {}
+        crop
     }
-    crop
-}
 
-#[must_use]
-fn reset_value_for_field(field: &InspectorField) -> f32 {
-    match field {
-        InspectorField::Scale(_) | InspectorField::Opacity(_) => 100.0,
-        InspectorField::AnchorX(_) | InspectorField::AnchorY(_) => 0.5,
-        InspectorField::AudioVolume(_)
-        | InspectorField::AudioPan(_)
-        | InspectorField::TrackGain(_)
-        | InspectorField::AudioMasterGain => 0.0,
-        InspectorField::AudioMicroFade(_) => 5.0,
-        InspectorField::TimeRemapSpeed(_) => 1.0,
-        InspectorField::TextFontSize(_) => 0.06,
-        InspectorField::AudioMasterTruePeak => -1.0,
-        InspectorField::DuckingThreshold(_) => -20.0,
-        InspectorField::DuckingRatio(_) => 4.0,
-        InspectorField::DuckingAttack(_) => 10.0,
-        InspectorField::DuckingRelease(_) => 200.0,
-        InspectorField::EffectColor {
-            param: EffectParam::Gamma | EffectParam::Gain,
-            ..
-        } => 1.0,
-        InspectorField::EffectKeyColor { channel, .. } => {
-            if matches!(*channel, 1 | 3) {
-                1.0
-            } else {
+    fn reset_value_for_field(&self) -> f32 {
+        match self {
+            Self::Scale(_) | Self::Opacity(_) => 100.0,
+            Self::AnchorX(_) | Self::AnchorY(_) => 0.5,
+            Self::AudioVolume(_)
+            | Self::AudioPan(_)
+            | Self::TrackGain(_)
+            | Self::AudioMasterGain => 0.0,
+            Self::AudioMicroFade(_) => 5.0,
+            Self::TimeRemapSpeed(_) => 1.0,
+            Self::TextFontSize(_) => 0.06,
+            Self::AudioMasterTruePeak => -1.0,
+            Self::DuckingThreshold(_) => -20.0,
+            Self::DuckingRatio(_) => 4.0,
+            Self::DuckingAttack(_) => 10.0,
+            Self::DuckingRelease(_) => 200.0,
+            Self::EffectColor {
+                param: EffectParam::Gamma | EffectParam::Gain,
+                ..
+            } => 1.0,
+            Self::EffectKeyColor { channel, .. } => {
+                if matches!(*channel, 1 | 3) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Self::EffectParam { param, .. } => match param {
+                EffectParam::Radius => 3.0,
+                EffectParam::OffsetX | EffectParam::OffsetY => 4.0,
+                EffectParam::Blur => 8.0,
+                EffectParam::Opacity => 0.5,
+                EffectParam::Contrast | EffectParam::Saturation => 1.0,
+                EffectParam::Similarity | EffectParam::Smoothness => 0.1,
+                EffectParam::Spill => 0.5,
+                _ => 0.0,
+            },
+            Self::AudioEffectParam { param, .. } => {
+                // Parameter defaults depend on the bound effect; the view passes a
+                // project-aware override through `reset_value_in`.
+                let _ = param;
                 0.0
             }
-        }
-        InspectorField::EffectParam { param, .. } => match param {
-            EffectParam::Radius => 3.0,
-            EffectParam::OffsetX | EffectParam::OffsetY => 4.0,
-            EffectParam::Blur => 8.0,
-            EffectParam::Opacity => 0.5,
-            EffectParam::Contrast | EffectParam::Saturation => 1.0,
-            EffectParam::Similarity | EffectParam::Smoothness => 0.1,
-            EffectParam::Spill => 0.5,
             _ => 0.0,
-        },
-        InspectorField::AudioEffectParam { param, .. } => {
-            // Parameter defaults depend on the bound effect; the view passes a
-            // project-aware override through `reset_value_in`.
-            let _ = param;
-            0.0
         }
-        _ => 0.0,
     }
-}
 
-/// Project-aware reset value (needed for audio effect parameter defaults).
-#[must_use]
-fn reset_value_in(field: &InspectorField, project: &Project) -> f32 {
-    if let InspectorField::AudioEffectParam {
-        target,
-        index,
-        param,
-    } = field
-    {
-        return audio_effect_spec_at(project, target, *index, *param)
-            .map_or(0.0, |spec| spec.default);
+    fn compute_reset_value(&self, project: &Project) -> f32 {
+        if let InspectorField::AudioEffectParam {
+            target,
+            index,
+            param,
+        } = self
+        {
+            return audio_effect_spec_at(project, target, *index, *param)
+                .map_or(0.0, |spec| spec.default);
+        }
+        self.reset_value_for_field()
     }
-    reset_value_for_field(field)
 }
 
 fn audio_effect_spec_at(

@@ -1,9 +1,6 @@
 //! UI adapter for OS drag-and-drop import: probes in the background, applies the session plan
 //! as one atomic transaction and updates modal/banner state.
 
-#[path = "../layout/mod.rs"]
-pub mod layout;
-
 #[cfg(test)]
 mod tests;
 

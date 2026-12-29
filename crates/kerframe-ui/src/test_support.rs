@@ -1,5 +1,6 @@
 //! Deterministic pause and wait helpers shared by UI tests.
 
+use kerframe_design::fonts;
 use std::cell::Cell;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -63,4 +64,26 @@ impl Deadline {
 
 pub(crate) fn deadline(timeout: Duration) -> Deadline {
     Deadline::new(timeout)
+}
+
+pub(crate) fn ensure_test_fonts() {
+    use std::sync::OnceLock;
+    static FONTS: OnceLock<()> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        if let Ok(mut font_system) = iced::advanced::graphics::text::font_system().write() {
+            for font in fonts::EMBEDDED_FONTS {
+                font_system.load_font(std::borrow::Cow::Borrowed(font));
+            }
+        }
+    });
+}
+
+pub(crate) fn test_renderer() -> Result<iced::Renderer, Box<dyn std::error::Error>> {
+    use iced::advanced::renderer::Headless;
+    pollster::block_on(iced::Renderer::new(
+        fonts::GEIST,
+        iced::Pixels(16.),
+        Some("tiny-skia"),
+    ))
+    .ok_or_else(|| "missing renderer".into())
 }

@@ -1,33 +1,33 @@
 //! Native `iced` application shell wiring themes, fonts, timeline, player and meters.
 
+mod boot;
 mod controls;
 pub mod importing;
-pub(crate) mod model;
+pub(crate) mod layout;
+pub(crate) mod mcp_control;
+pub(crate) mod project_io;
 pub(crate) mod subscriptions;
+pub(crate) mod toast_queue;
+pub(crate) mod top_bar;
 pub(crate) mod update;
+pub(crate) mod update_support;
 pub(crate) mod view;
-
-pub(crate) use crate::panes::inspector::top_bar;
-pub(crate) use importing::layout;
-pub(crate) use importing::layout::toast_queue;
-pub(crate) use importing::layout::toast_queue::runtime::mcp_control;
-pub use importing::layout::toast_queue::runtime::mcp_control::subscription::project_io::boot;
 
 use crate::panes::{browser, inspector, telemetry};
 use kerframe_session::autosave::{AutosaveConfig, AutosaveEvent, AutosaveService};
-use kerframe_session::control::{Bridge, Delivery, McpView};
+use kerframe_session::control::{Bridge, McpView};
 
+pub use crate::browser_types::ViewMode;
 pub use crate::commands::Action;
-pub use crate::panes::inspector::{
+pub(crate) use crate::panes::inspector::ColorPickerState;
+pub use crate::protocol::inspector::{
     AudioEffectKind, AudioEffectTarget, HexColorTarget, InspectorEffectKind, InspectorField,
 };
-pub(crate) use crate::panes::inspector::{ColorPickerEvent, ColorPickerState};
-pub use model::view_mode::ViewMode;
+pub use crate::protocol::{Message, TopMenu};
 pub use subscriptions::{
     run, run_editor, run_editor_with_diagnostics, run_editor_with_diagnostics_and_export,
     run_editor_with_init, run_editor_with_init_and_handler,
 };
-pub use top_bar::TopMenu;
 
 #[cfg(feature = "bench")]
 #[doc(hidden)]
@@ -41,9 +41,13 @@ pub struct EditorDiagnostics {
 pub(crate) type DiagnosticExporter =
     dyn Fn(&std::path::Path, &Project, Option<&GpuContext>) -> Result<(), String> + Send + Sync;
 
-use crate::app::top_bar::{MenuItemId, SafeTriangle, SubmenuId};
 use crate::commands::ClipAttributes;
 use crate::modals::command_palette;
+use crate::protocol::{
+    AspectPreset, DestructiveIntent, MediaMenuTarget, MenuItemId, PanelKind, ProjectSettingsDraft,
+    ProjectSettingsField, RecoveryPromptState, SafeTriangle, SafeZoneMode, SaveState, SplitterKind,
+    SubmenuId, UnsavedDecision, ViewportDisplayOptions,
+};
 pub(crate) type MenuTarget = (iced::Point, Option<ClipId>, Option<TrackId>, TimeUs);
 use kerframe_core::{PropertyChange, TrackKind};
 use std::cell::RefCell;
@@ -53,43 +57,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use crate::modals::export::{
-    ExportBridge, ExportModalMessage, ExportModalState, ExportProjectSnapshot,
-};
+use crate::modals::export::{ExportBridge, ExportModalState, ExportProjectSnapshot};
 use iced::Theme;
 use iced::widget::canvas;
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
     ActiveRecoveryTarget, ApplyOutcome, ArcSwapOption, AssetId, CanvasSettings, ClipId, CoreError,
-    EditCommand, EditSource, EffectId, EncoderInfo, ExportStatus, FitMode, JournalOp, MarkerColor,
-    MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, RecoveryCandidate, TimeUs,
-    TrackId, Transaction,
+    EditCommand, EditSource, EncoderInfo, ExportStatus, FitMode, JournalOp, MarkerId, MediaBinId,
+    Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId, Transaction,
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
     PreviewRenderer, PreviewRendererConfig, PreviewScale,
 };
 
-use crate::app::layout::ui_layout::{InspectorTab, LeftTab, UiLayout};
-use crate::boot::gpu_runtime::{
-    DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot,
-};
-use crate::modals::settings::{SettingsMessage, SettingsModalState};
+use crate::boot::gpu_runtime::{DeviceLostHandler, DeviceLostMonitor, GpuContextSlot};
+use crate::modals::settings::SettingsModalState;
 use crate::panes::timeline::media::TimelineMediaService;
 use crate::panes::timeline::{
-    TimelineMessage, TimelineTool, TimelineView, TimelineViewport, timeline_bound_us,
-    timeline_end_us,
+    TimelineTool, TimelineView, TimelineViewport, timeline_bound_us, timeline_end_us,
 };
-use crate::panes::viewport::overlay::{
-    GizmoEdit, SafeZoneMode, ViewportDisplayOptions, fit_control_target,
-};
+use crate::panes::viewport::overlay::fit_control_target;
+use crate::ui_layout::{LeftTab, UiLayout};
 use kerframe_core::AppSettings as Settings;
 use kerframe_design::fonts;
 use kerframe_design::style;
 use kerframe_design::theme::{DEFAULT_THEME_ID, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc};
 use kerframe_session::persist::LatestFileWriter;
 use kerframe_session::playback::preview_control::{ActiveInteractiveEdit, PreviewController};
-use kerframe_session::playback::transport::{Transport, TransportPlaybackEvent};
+use kerframe_session::playback::transport::Transport;
 
 #[derive(Default, Clone)]
 pub(crate) struct TimelineClipboard {
@@ -139,493 +135,6 @@ impl canvas::Program<Message> for PreviewErrorIcon<'_> {
                 .with_color(color),
         );
         vec![frame.into_geometry()]
-    }
-}
-
-/// Destructive project action gated by the Unsaved changes dialog.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DestructiveIntent {
-    NewProject,
-    Open,
-    OpenRecent(PathBuf),
-    CloseWindow,
-}
-
-/// User choice in the `Save / Don't Save / Cancel` modal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnsavedDecision {
-    Save,
-    DontSave,
-    Cancel,
-}
-
-/// Top-toolbar save indicator, including crash-recovered projects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SaveState {
-    Saved,
-    Unsaved,
-    Recovered,
-}
-
-/// Pending `Recover / Discard` modal state populated before loading a project.
-#[derive(Clone, Debug)]
-pub(crate) struct RecoveryPromptState {
-    pub candidates: Vec<RecoveryCandidate>,
-    pub requested_path: Option<PathBuf>,
-}
-
-/// Collapsible shell panels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanelKind {
-    Left,
-    Inspector,
-    Timeline,
-}
-
-/// Panel splitters that commit a new logical size on `MouseUp`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SplitterKind {
-    LeftWidth,
-    InspectorWidth,
-    TimelineHeight,
-}
-
-/// Editable canvas fields in the Project Settings dialog.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProjectSettingsField {
-    Width,
-    Height,
-    FpsNum,
-    FpsDen,
-    SampleRate,
-}
-
-/// Aspect-ratio presets in Project Settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AspectPreset {
-    Widescreen16x9,
-    Vertical9x16,
-    Square1x1,
-}
-
-/// Panels/targets of the Media Pool panel context menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MediaMenuTarget {
-    Bin(MediaBinId),
-    Asset(AssetId),
-    Empty,
-}
-
-/// Verified relocation plan entry produced on a background thread.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RelinkTarget {
-    pub asset_id: AssetId,
-    pub relative_path: String,
-    pub fallback_absolute_path: String,
-    pub metadata: kerframe_core::AssetMetadata,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProjectSettingsDraft {
-    pub width: String,
-    pub height: String,
-    pub custom: bool,
-    pub fps_num: String,
-    pub fps_den: String,
-    pub sample_rate: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Message {
-    Mcp(Delivery),
-    OpenMcp,
-    ToggleTelemetry,
-    ToggleJobs,
-    CloseHud,
-    TelemetryTick,
-    PurgeMemory,
-    MemoryPurged(u64),
-    CancelJob(u64),
-    ClearFinished,
-    Palette(command_palette::Event),
-    ExportModal(ExportModalMessage),
-    ExportStatus(ExportStatus),
-    Browser(browser::Event),
-    OpenAssetSource(AssetId),
-    Action(Action),
-    Menu(iced::Point, Option<ClipId>, Option<TrackId>, TimeUs),
-    Edit(u64, u64, Box<EditCommand>),
-    MoveClips(u64, u64, Vec<EditCommand>),
-    MoveClipToNewTrack {
-        snapshot_id: u64,
-        revision: u64,
-        clip_id: ClipId,
-        kind: TrackKind,
-        timeline_start: TimeUs,
-    },
-    Select(Option<ClipId>),
-    SelectToggle(ClipId),
-    SelectRange(ClipId),
-    SelectMany(Vec<ClipId>, bool),
-    GapMenu(iced::Point, Option<TrackId>, TimeUs),
-    SetTrackHeight {
-        track_id: TrackId,
-        height: f32,
-    },
-    Property(Box<PropertyChange>),
-    Rename(TrackId, String),
-    BeginRename(TrackId),
-    RenameFocus {
-        track_id: TrackId,
-        focused: bool,
-    },
-    CommitTrackGain {
-        track_id: TrackId,
-        gain_db: f32,
-    },
-    AddTrack(TrackKind),
-    ToggleLoop,
-    AddMarkerAt(TimeUs),
-    MarkerMenu(iced::Point, MarkerId),
-    BeginRenameMarker(MarkerId),
-    MarkerRenameInput(String),
-    CommitMarkerRename,
-    CancelMarkerRename,
-    SetMarkerColor(MarkerId, Option<MarkerColor>),
-    ShuttleForward,
-    ShuttleReverse,
-    ShuttleStop,
-    WindowOpened(iced::window::Id),
-    DeviceLost(DeviceLostInfo),
-    Frame,
-    ColorSpaceChecked {
-        window: iced::window::Id,
-        applied: bool,
-    },
-    TogglePlayback,
-    Seek(TimeUs),
-    StepFrame(i64),
-    SetPreviewScale(PreviewScale),
-    TransportEvent(TransportPlaybackEvent),
-    TransportStatus,
-    PreviewInitialized,
-    PlaybackInitialized,
-    Undo,
-    Redo,
-    SetTimelineTool(TimelineTool),
-    DismissToast(u64),
-    ToastHover(u64, bool),
-    ToastAction(u64),
-    SummaryCopied,
-    Revealed(Result<(), String>),
-    DismissActionError,
-    TimelineZoomIn,
-    TimelineZoomOut,
-    TimelineFit,
-    TimelineWheel {
-        delta: iced::mouse::ScrollDelta,
-        x: f32,
-        width: f32,
-    },
-    SplitClip {
-        clip_id: ClipId,
-        at_us: TimeUs,
-    },
-    SplitClipSingle {
-        clip_id: ClipId,
-        at_us: TimeUs,
-    },
-    MoveClip {
-        snapshot_id: u64,
-        clip_id: ClipId,
-        target_track_id: TrackId,
-        timeline_start: TimeUs,
-    },
-    TimelineBounds {
-        width: f32,
-        height: f32,
-    },
-    TimelineMediaReady,
-    SetTheme(String),
-    Settings(SettingsMessage),
-    SystemFontsScan,
-    SystemFontsLoaded,
-    NewProject,
-    OpenProject,
-    OpenRecent(PathBuf),
-    RequestSave,
-    RequestSaveAs,
-    OpenLogs,
-    ExportDiagnostics,
-    DiagnosticsFinished(Result<Option<PathBuf>, String>),
-    OpenProjectSettings,
-    ProjectSettingsInput(ProjectSettingsField, String),
-    Fps(&'static str),
-    DismissWelcome,
-    ProjectSettingsAspect(AspectPreset),
-    ApplyProjectSettings,
-    CancelProjectSettings,
-    UnsavedDecision(UnsavedDecision),
-    RecoveryFound {
-        token: u64,
-        path: PathBuf,
-        candidates: Vec<RecoveryCandidate>,
-    },
-    RecoveryLoaded {
-        token: u64,
-        index: usize,
-        result: Result<Box<kerframe_core::RecoveredProject>, String>,
-    },
-    RecoveryDiscarded {
-        token: u64,
-        result: Result<Option<(PathBuf, Box<Project>)>, String>,
-    },
-    RecoveryRecover(usize),
-    RecoveryDiscard(usize),
-    RecoveryDiscardAll,
-    AutosaveEvent(AutosaveEvent),
-    SavePickFinished {
-        token: u64,
-        path: Option<PathBuf>,
-    },
-    OpenPickFinished {
-        token: u64,
-        path: Option<PathBuf>,
-    },
-    SaveFinished {
-        token: u64,
-        path: PathBuf,
-        revision: u64,
-        project: Box<Project>,
-        result: Result<(), String>,
-    },
-    OpenFinished {
-        token: u64,
-        path: PathBuf,
-        result: Result<Box<Project>, String>,
-    },
-    CloseRequested,
-    WindowResized(iced::Size),
-    TogglePanel(PanelKind),
-    SplitterCommitted(SplitterKind, f32),
-    SetLeftTab(LeftTab),
-    SetInspectorTab(InspectorTab),
-    PanelMenu(iced::Point, PanelKind),
-    TopMenu(TopMenu),
-    TopMenuHover(TopMenu),
-    TopMenuCursor(iced::Point),
-    SubmenuGraceElapsed {
-        generation: u64,
-    },
-    CloseTopMenu,
-    ToggleSnap,
-    ToggleLink,
-    ToggleSafe,
-    ToggleZoom,
-    SplitSelected,
-    OpenRecentMenu,
-    ResetLayout,
-    FileDropped(PathBuf),
-    ImportCompleted {
-        generation: u64,
-        path: PathBuf,
-        destination: kerframe_session::importing::Destination,
-        result: Box<Result<kerframe_session::importing::PreparedImport, String>>,
-    },
-    #[cfg(test)]
-    ImportFinished {
-        generation: u64,
-        path: PathBuf,
-        result: Result<kerframe_session::importing::PreparedImport, String>,
-    },
-    MatchFirstClip,
-    DismissMatchBanner,
-    SetMatchFirstClipPolicy(kerframe_core::MatchFirstClipPolicy),
-    CreateBin,
-    CreateChildBin(MediaBinId),
-    BeginRenameBin(MediaBinId),
-    BinRenameInput(String),
-    CommitBinRename,
-    CancelBinRename,
-    RemoveBin(MediaBinId),
-    MoveAssetToBin(AssetId, Option<MediaBinId>),
-    SelectAsset(AssetId),
-    SelectBin(MediaBinId),
-    MediaMenu(iced::Point, MediaMenuTarget),
-    RelinkMissingMedia,
-    RelinkPickFinished {
-        generation: u64,
-        path: Option<PathBuf>,
-    },
-    RelinkPicked(PathBuf),
-    RelinkFinished {
-        generation: u64,
-        result: Result<Vec<RelinkTarget>, String>,
-    },
-    StillPickFinished {
-        token: u64,
-        path: Option<PathBuf>,
-    },
-    StillExportFinished {
-        path: PathBuf,
-        result: Result<kerframe_render::StillFrameResult, String>,
-    },
-    SetSafeZoneMode(SafeZoneMode),
-    ToggleBypassAllFx,
-    SetClipFit(FitMode),
-    CommitGizmoEdit(Box<GizmoEdit>),
-    WindowScaleFactor(f32),
-    InspectorCommit {
-        field: InspectorField,
-        value: f32,
-        gesture: bool,
-    },
-    InspectorBeginText(InspectorField),
-    InspectorText {
-        field: InspectorField,
-        text: String,
-    },
-    InspectorSubmitText(InspectorField),
-    InspectorCancelText(InspectorField),
-    InspectorCommand {
-        label: &'static str,
-        command: Box<EditCommand>,
-    },
-    InspectorAddColorGrade(ClipId),
-    InspectorColorReset {
-        clip_id: ClipId,
-        effect_id: EffectId,
-    },
-    InspectorAddEffect {
-        clip_id: ClipId,
-        kind: InspectorEffectKind,
-    },
-    InspectorReorderEffect {
-        clip_id: ClipId,
-        effect_id: EffectId,
-        direction: i32,
-    },
-    InspectorResetEffect {
-        clip_id: ClipId,
-        effect_id: EffectId,
-    },
-    InspectorRemoveEffect {
-        clip_id: ClipId,
-        effect_id: EffectId,
-    },
-    InspectorAddAudioEffect {
-        target: AudioEffectTarget,
-        kind: AudioEffectKind,
-    },
-    InspectorRemoveAudioEffect {
-        target: AudioEffectTarget,
-        index: usize,
-    },
-    InspectorDucking {
-        track_id: TrackId,
-        source_track_id: Option<TrackId>,
-    },
-    InspectorTruePeakEnabled(bool),
-    InspectorFreezeFrame(ClipId),
-    InspectorTimeRemapReverse(ClipId),
-    InspectorToggleSection(String),
-    InspectorHexInput {
-        target: HexColorTarget,
-        text: String,
-    },
-    InspectorHexSubmit(HexColorTarget),
-    InspectorTextContentInput {
-        clip_id: ClipId,
-        text: String,
-    },
-    InspectorTextContentSubmit(ClipId),
-    InspectorReveal(PathBuf),
-    ColorPicker(ColorPickerEvent),
-}
-
-impl TimelineMessage for Message {
-    fn menu(p: iced::Point, c: Option<ClipId>, time: TimeUs) -> Option<Self> {
-        Some(Self::Menu(p, c, None, time))
-    }
-    fn edit(i: u64, r: u64, c: EditCommand) -> Option<Self> {
-        Some(Self::Edit(i, r, Box::new(c)))
-    }
-    fn select(id: Option<ClipId>) -> Option<Self> {
-        Some(Self::Select(id))
-    }
-
-    fn select_toggle(clip: ClipId) -> Option<Self> {
-        Some(Self::SelectToggle(clip))
-    }
-
-    fn select_range(clip: ClipId) -> Option<Self> {
-        Some(Self::SelectRange(clip))
-    }
-
-    fn box_select(clips: Vec<ClipId>, additive: bool) -> Option<Self> {
-        Some(Self::SelectMany(clips, additive))
-    }
-
-    fn empty_menu(p: iced::Point, track: Option<TrackId>, time: TimeUs) -> Option<Self> {
-        Some(Self::GapMenu(p, track, time))
-    }
-
-    fn move_clips(snapshot_id: u64, revision: u64, commands: Vec<EditCommand>) -> Option<Self> {
-        Some(Self::MoveClips(snapshot_id, revision, commands))
-    }
-
-    fn move_clip_to_new_track(
-        snapshot_id: u64,
-        revision: u64,
-        clip_id: ClipId,
-        kind: TrackKind,
-        timeline_start: TimeUs,
-    ) -> Option<Self> {
-        Some(Self::MoveClipToNewTrack {
-            snapshot_id,
-            revision,
-            clip_id,
-            kind,
-            timeline_start,
-        })
-    }
-
-    fn timeline_wheel(delta: iced::mouse::ScrollDelta, x: f32, width: f32) -> Option<Self> {
-        Some(Self::TimelineWheel { delta, x, width })
-    }
-
-    fn split_clip(clip_id: ClipId, at_us: TimeUs) -> Option<Self> {
-        Some(Self::SplitClip { clip_id, at_us })
-    }
-
-    fn split_clip_independent(clip_id: ClipId, at_us: TimeUs) -> Option<Self> {
-        Some(Self::SplitClipSingle { clip_id, at_us })
-    }
-
-    fn move_clip(
-        snapshot_id: u64,
-        clip_id: ClipId,
-        target_track_id: TrackId,
-        timeline_start: TimeUs,
-    ) -> Option<Self> {
-        Some(Self::MoveClip {
-            snapshot_id,
-            clip_id,
-            target_track_id,
-            timeline_start,
-        })
-    }
-
-    fn timeline_bounds_changed(width: f32, height: f32) -> Option<Self> {
-        Some(Self::TimelineBounds { width, height })
-    }
-
-    fn seek(time_us: TimeUs) -> Option<Self> {
-        Some(Self::Seek(time_us))
-    }
-
-    fn marker_menu(p: iced::Point, marker_id: MarkerId) -> Option<Self> {
-        Some(Self::MarkerMenu(p, marker_id))
     }
 }
 
@@ -941,7 +450,7 @@ pub(crate) fn build_preview_renderer(
     tracing::info!(
         reason,
         elapsed_us = started.elapsed().as_micros(),
-        since_start_ms = (reason == "boot").then(boot::gpu_runtime::since_start_ms),
+        since_start_ms = (reason == "boot").then(crate::boot::gpu_runtime::since_start_ms),
         "preview_ready"
     );
     Ok(Arc::new(renderer))

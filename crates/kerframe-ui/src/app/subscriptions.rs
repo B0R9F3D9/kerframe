@@ -788,7 +788,7 @@ impl App {
             });
         let export_status = self.export_bridge.as_ref().map_or_else(
             Subscription::none,
-            crate::modals::export::runtime::export_status_subscription,
+            update::export::export_status_subscription,
         );
         let top_menu_cursor = if self.active_menu.is_some() {
             iced::event::listen_with(|event, _, _| {

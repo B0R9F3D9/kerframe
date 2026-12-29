@@ -1,7 +1,6 @@
 //! Preview player shader widget and lock-free VU/LUFS meter widget.
 
 pub mod overlay;
-mod still_frame;
 
 pub use overlay::{
     CanvasMapping, GizmoEdit, GizmoEditValue, GizmoHandle, OverlayInstance, OverlayState,

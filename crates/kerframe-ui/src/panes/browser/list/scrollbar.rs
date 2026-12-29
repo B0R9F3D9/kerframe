@@ -9,9 +9,9 @@ pub(crate) const GUTTER_WIDTH: f32 = 12.0;
 
 pub(crate) struct ListLayout {
     pub content: Rectangle,
-    gutter: Rectangle,
+    pub(crate) gutter: Rectangle,
     pub max_scroll: f32,
-    thumb_height: f32,
+    pub(crate) thumb_height: f32,
 }
 
 impl ListLayout {

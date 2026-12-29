@@ -1,6 +1,3 @@
-#[path = "../../../panes/mod.rs"]
-pub mod panes;
-
 use super::{
     Alignment, AppSettings, F, Fill, M, Page, action, container, divider, fonts, input, reset, row,
     segments, style, text,

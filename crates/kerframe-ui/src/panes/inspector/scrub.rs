@@ -17,7 +17,7 @@ use iced::{
 use kerframe_core::ProjectSnapshot;
 
 use super::model::InspectorField;
-use crate::app::Message;
+use crate::protocol::Message;
 use kerframe_design::fonts;
 use kerframe_design::style;
 use kerframe_design::theme::ThemeTokens;

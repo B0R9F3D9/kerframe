@@ -17,9 +17,9 @@ use super::{
     PressState, TOOLTIP_HIGH_RES_DEBOUNCE, Tooltip, VisualKey, WHEEL_LINE_PX, hover_at,
     local_point, ndc_rect, visible_range,
 };
-use crate::app::Message;
 use crate::gpu_primitives::BrowserFilmstripPrimitive;
 use crate::panes::browser::EntryKind;
+use crate::protocol::Message;
 
 impl<M: CardListModel> CardListWidget<'_, M> {
     pub(crate) fn visual_hover(

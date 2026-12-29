@@ -1,5 +1,6 @@
 //! Edit action planning and gizmo commits.
 
+use crate::app::update_support::{ActionPlan, gizmo_edit_commands};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -7,31 +8,13 @@ use crate::app::Action;
 use crate::app::App;
 use crate::app::TimelineClipboard;
 use crate::panes::timeline::timeline_end_us;
-use crate::panes::viewport::overlay::{GizmoEdit, GizmoEditValue};
+use crate::panes::viewport::overlay::GizmoEdit;
 use kerframe_core::{
-    Animated, AnimatedProperty, AnimatedValue, Clip, ClipId, EditCommand, EditSource, Marker,
-    Project, PropertyChange, RippleScope, TimeUs, TrackKind, Transaction,
+    Clip, ClipId, EditCommand, EditSource, Marker, Project, PropertyChange, RippleScope, TrackKind,
+    Transaction,
 };
 
-use super::helpers::{keyframe_commands, next_marker_name};
-
-struct ActionPlan {
-    label: &'static str,
-    commands: Vec<EditCommand>,
-    replacement: Option<TimelineClipboard>,
-    next_selection: Option<BTreeSet<ClipId>>,
-}
-
-impl ActionPlan {
-    fn commands(label: &'static str, commands: Vec<EditCommand>) -> Self {
-        Self {
-            label,
-            commands,
-            replacement: None,
-            next_selection: None,
-        }
-    }
-}
+use crate::app::update_support::next_marker_name;
 
 impl App {
     pub(crate) fn action(&mut self, action: Action) {
@@ -540,108 +523,4 @@ impl App {
         self.apply_gesture_transaction(Transaction::new(label, EditSource::Human, commands))
             .is_ok()
     }
-}
-
-fn gizmo_edit_commands(
-    clip: &Clip,
-    clip_id: &ClipId,
-    local_time: TimeUs,
-    value: &GizmoEditValue,
-) -> Option<(Vec<EditCommand>, &'static str)> {
-    let commands = match value {
-        GizmoEditValue::Crop(value) => (
-            vec![EditCommand::SetProperty {
-                change: PropertyChange::Crop {
-                    clip_id: clip_id.clone(),
-                    value: *value,
-                },
-            }],
-            "Crop clip",
-        ),
-        GizmoEditValue::Position(value) => {
-            let animation = &clip.transform.position;
-            if animation.sample(local_time) == *value && !animation.is_keyframed() {
-                return None;
-            }
-            let commands = match animation {
-                Animated::Static(_) => vec![EditCommand::SetProperty {
-                    change: PropertyChange::TransformPosition {
-                        clip_id: clip_id.clone(),
-                        value: *value,
-                    },
-                }],
-                Animated::Keyframed(keyframes) => {
-                    let existing = keyframes
-                        .iter()
-                        .find(|key| key.time_us == local_time)
-                        .map(|key| key.interpolation);
-                    keyframe_commands(
-                        clip_id,
-                        AnimatedProperty::TransformPosition,
-                        existing,
-                        local_time,
-                        AnimatedValue::Vec2(*value),
-                    )
-                }
-            };
-            (commands, "Move clip")
-        }
-        GizmoEditValue::Scale(value) => {
-            let animation = &clip.transform.scale;
-            if !animation.is_keyframed() && animation.sample(local_time) == *value {
-                return None;
-            }
-            let commands = match animation {
-                Animated::Static(_) => vec![EditCommand::SetProperty {
-                    change: PropertyChange::TransformScale {
-                        clip_id: clip_id.clone(),
-                        value: *value,
-                    },
-                }],
-                Animated::Keyframed(keyframes) => {
-                    let existing = keyframes
-                        .iter()
-                        .find(|key| key.time_us == local_time)
-                        .map(|key| key.interpolation);
-                    keyframe_commands(
-                        clip_id,
-                        AnimatedProperty::TransformScale,
-                        existing,
-                        local_time,
-                        AnimatedValue::Float(*value),
-                    )
-                }
-            };
-            (commands, "Scale clip")
-        }
-        GizmoEditValue::Rotation(value) => {
-            let animation = &clip.transform.rotation;
-            if !animation.is_keyframed() && animation.sample(local_time) == *value {
-                return None;
-            }
-            let commands = match animation {
-                Animated::Static(_) => vec![EditCommand::SetProperty {
-                    change: PropertyChange::TransformRotation {
-                        clip_id: clip_id.clone(),
-                        value: *value,
-                    },
-                }],
-                Animated::Keyframed(keyframes) => {
-                    let existing = keyframes
-                        .iter()
-                        .find(|key| key.time_us == local_time)
-                        .map(|key| key.interpolation);
-                    keyframe_commands(
-                        clip_id,
-                        AnimatedProperty::TransformRotation,
-                        existing,
-                        local_time,
-                        AnimatedValue::Float(*value),
-                    )
-                }
-            };
-            (commands, "Rotate clip")
-        }
-    };
-    Some(commands)
 }

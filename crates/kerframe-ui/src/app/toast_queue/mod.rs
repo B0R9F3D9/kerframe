@@ -1,5 +1,5 @@
 mod path;
-pub mod runtime;
+pub(crate) mod runtime;
 use crate::app::App;
 use std::{
     path::{Path, PathBuf},

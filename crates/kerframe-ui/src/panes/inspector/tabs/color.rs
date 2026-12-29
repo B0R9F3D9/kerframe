@@ -6,7 +6,7 @@ use iced::{Alignment, Element, Fill};
 use kerframe_core::{AssetId, ClipId, EffectId, EffectKind, EffectParam, Project, PropertyChange};
 
 use super::super::model::InspectorField;
-use crate::app::Message;
+use crate::protocol::Message;
 use kerframe_design::{fonts, style};
 
 use super::{

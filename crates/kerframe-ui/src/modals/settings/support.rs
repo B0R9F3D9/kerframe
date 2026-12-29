@@ -8,8 +8,8 @@ use kerframe_core::{
 };
 use kerframe_media::CacheUsageSnapshot;
 
-use crate::app::Message;
 use crate::modals::settings::{ExportTemplateInfo, SettingsField, SettingsMessage};
+use crate::protocol::Message;
 
 pub(crate) fn apply_text_field(
     candidate: &mut AppSettings,
@@ -403,7 +403,7 @@ pub(crate) fn refresh_export_templates_task() -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(|| {
-                crate::modals::export::presets::load_export_templates()
+                crate::export_presets::load_export_templates()
                     .into_iter()
                     .map(|template| ExportTemplateInfo {
                         name: template.name,
@@ -423,7 +423,7 @@ pub(crate) fn delete_export_template_task(path: PathBuf) -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                crate::modals::export::presets::delete_export_template(&path)
+                crate::export_presets::delete_export_template(&path)
             })
             .await
             .map_err(|error| error.to_string())?

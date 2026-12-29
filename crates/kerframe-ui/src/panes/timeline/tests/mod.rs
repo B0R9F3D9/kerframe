@@ -1,6 +1,7 @@
 //! Tests for the parent module.
 
 pub(crate) use super::*;
+use iced::mouse::ScrollDelta;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

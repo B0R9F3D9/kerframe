@@ -1,10 +1,10 @@
 use super::item_draw;
-use crate::app::Message;
 use crate::panes::browser::BrowserCardsService as CardsService;
 use crate::panes::browser::Event;
 use crate::panes::browser::Source;
 use crate::panes::browser::cards;
 use crate::panes::timeline::media::TimelineMediaService;
+use crate::protocol::Message;
 #[cfg(test)]
 use iced::Element;
 use iced::advanced::graphics::geometry::Renderer as GeometryRenderer;
@@ -919,7 +919,7 @@ impl Overlay<Message, Theme, iced::Renderer> for ScrubPreview<'_> {
 }
 
 #[cfg(test)]
-mod layout_probe {
+pub(crate) mod layout_probe {
     use super::*;
     #[derive(Default)]
     pub(crate) struct PlayerTag;
@@ -1075,9 +1075,6 @@ mod layout_probe {
         }
     }
 }
-
-#[cfg(test)]
-pub(crate) use layout_probe::*;
 
 #[cfg(test)]
 mod tests;
