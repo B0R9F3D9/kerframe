@@ -336,6 +336,8 @@ pub(crate) fn run_application(
     diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
     adapter_policy: &GpuAdapterPolicy,
     device_lost_handler: Option<&DeviceLostHandler>,
+    restart_session: Option<std::path::PathBuf>,
+    startup_candidates: Vec<kerframe_core::RecoveryCandidate>,
 ) -> iced::Result {
     let gpu_slot = Arc::new(GpuContextSlot::new());
     let device_lost_monitor = Arc::new(DeviceLostMonitor::new());
@@ -344,14 +346,17 @@ pub(crate) fn run_application(
     let handler_for_boot = device_lost_handler.cloned();
     let boot_gpu_slot = Arc::clone(&gpu_slot);
     let boot_monitor = Arc::clone(&device_lost_monitor);
+    let worker = Arc::new(Mutex::new(None));
+    let boot_worker = Arc::clone(&worker);
     let mut application = iced::application(
         move || {
-            let app = boot(
+            let mut app = boot(
                 Arc::clone(&boot_gpu_slot),
                 Arc::clone(&boot_monitor),
                 handler_for_boot.clone(),
             );
-            let session = app.start_session(diagnostics.clone());
+            *boot_worker.lock().unwrap_or_else(PoisonError::into_inner) = app.start_default_autosave();
+            let session = app.start_session(diagnostics.clone(), restart_session.clone(), startup_candidates.clone());
             #[cfg(target_os = "macos")]
             {
                 let app = &session.0;
@@ -384,6 +389,10 @@ pub(crate) fn run_application(
         application = application.font(bytes);
     }
     let result = application.run();
+    // The restarted process scans immediately and skips any session still locked by its parent.
+    if let Some(service) = worker.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        service.shutdown_thread();
+    }
     #[cfg(target_os = "macos")]
     crate::macos::clear_shutdown();
     finish_application_run(&gpu_slot, &device_lost_monitor, device_lost_handler);
@@ -422,6 +431,8 @@ pub fn run() -> iced::Result {
         None,
         &policy,
         None,
+        None,
+        kerframe_core::scan_recovery_candidates(&kerframe_core::default_recovery_root(), None),
     )
 }
 
@@ -543,6 +554,7 @@ pub fn run_editor_with_diagnostics(
         device_lost_handler,
         diagnostics,
         None,
+        None,
     )
 }
 
@@ -553,9 +565,18 @@ pub fn run_editor_with_diagnostics_and_export(
     device_lost_handler: Option<&DeviceLostHandler>,
     diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
     export_bridge: Option<crate::export_modal::ExportBridge>,
+    restart_session: Option<std::path::PathBuf>,
 ) -> iced::Result {
     let (settings, registry) = load_boot_assets();
     let policy = settings.hardware.gpu_adapter.clone();
+    let startup_candidates = if restart_session.is_none() {
+        kerframe_core::scan_recovery_candidates(
+            &kerframe_core::default_recovery_root(),
+            options.project_path.as_deref(),
+        )
+    } else {
+        Vec::new()
+    };
     let slot = Arc::new(Mutex::new(Some((
         options,
         playback_factory,
@@ -599,6 +620,8 @@ pub fn run_editor_with_diagnostics_and_export(
         diagnostics,
         &policy,
         device_lost_handler,
+        restart_session,
+        startup_candidates,
     )
 }
 

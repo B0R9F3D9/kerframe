@@ -16,7 +16,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use super::{from_json_str, refresh_asset_statuses, to_json_string, write_atomic};
-use crate::command::Transaction;
+use crate::command::{EditCommand, Transaction};
 use crate::engine::{ProjectEngine, ProjectSnapshot};
 use crate::error::CoreError;
 use crate::model::Project;
@@ -185,6 +185,25 @@ pub enum JournalOp {
     Undo,
     Redo,
     JumpToHistory { index: usize },
+}
+
+impl JournalOp {
+    /// History stacks and retired clip/effect IDs are private to the live engine.
+    #[must_use]
+    pub fn requires_checkpoint(&self) -> bool {
+        let Self::Apply { transaction } = self else {
+            return true;
+        };
+        transaction.commands.iter().any(|command| {
+            matches!(
+                command,
+                EditCommand::SplitClip { .. }
+                    | EditCommand::DuplicateClips { .. }
+                    | EditCommand::InsertClip { .. }
+                    | EditCommand::OverwriteClip { .. }
+            )
+        })
+    }
 }
 
 /// One line of `journal.ndjson`.
@@ -372,9 +391,23 @@ pub fn write_active_emergency_dump(
     state: SessionState,
     now_unix_s: u64,
 ) -> Result<PathBuf, CoreError> {
-    let path = write_emergency_dump(&target.session_dir, snapshot.project())?;
+    #[derive(Serialize)]
+    struct Emergency<'a> {
+        emergency_revision: u64,
+        #[serde(flatten)]
+        project: &'a Project,
+    }
+    let path = emergency_path(&target.session_dir);
+    snapshot.project().validate()?;
+    let bytes = serde_json::to_vec_pretty(&Emergency {
+        emergency_revision: snapshot.revision(),
+        project: snapshot.project(),
+    })?;
+    write_atomic(&path, &bytes)?;
     let mut meta = target.meta_template.clone();
     meta.schema_version = RECOVERY_SCHEMA_VERSION;
+    meta.project_name
+        .clone_from(&snapshot.project().metadata.name);
     meta.latest_revision = meta.latest_revision.max(snapshot.revision());
     meta.has_unsaved_changes = true;
     meta.updated_at_unix_s = now_unix_s.max(meta.updated_at_unix_s);
@@ -587,62 +620,6 @@ fn original_modified_externally(meta: &RecoveryMeta) -> bool {
     file_fingerprint(path) != Some(base)
 }
 
-fn journal_prefix_info(path: &Path) -> (usize, bool, u64, bool) {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (0, false, 0, false);
-        }
-        Err(_) => return (0, false, 0, true),
-    };
-    let had_bytes = !bytes.is_empty();
-    let mut valid_frames = 0_usize;
-    let mut truncated = false;
-    let mut last_revision = 0_u64;
-    for raw_line in bytes.split(|byte| *byte == b'\n') {
-        if raw_line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let Ok(line) = std::str::from_utf8(raw_line) else {
-            truncated = true;
-            break;
-        };
-        let Ok(frame) = serde_json::from_str::<JournalFrame>(line) else {
-            truncated = true;
-            break;
-        };
-        match verify_journal_frame(&frame) {
-            Ok(true) => {
-                valid_frames += 1;
-                last_revision = last_revision.max(frame.revision);
-            }
-            _ => {
-                truncated = true;
-                break;
-            }
-        }
-    }
-    (valid_frames, truncated, last_revision, had_bytes)
-}
-
-fn checkpoint_is_valid(path: &Path) -> bool {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| from_json_str(&text).ok())
-        .is_some()
-}
-
-fn emergency_is_valid(path: &Path) -> bool {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| from_json_str(&text).ok())
-        .is_some()
-}
-
-fn modified_time(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).ok()?.modified().ok()
-}
-
 /// Scans orphaned recovery sessions.
 ///
 /// Live sessions holding `session.lock` are skipped without reading. With `target_project_path`,
@@ -700,66 +677,34 @@ pub fn scan_recovery_candidates(
             }
         }
 
-        let checkpoint = checkpoint_path(&session_dir);
         let journal = journal_path(&session_dir);
-        let emergency = emergency_path(&session_dir);
-        let checkpoint_valid = checkpoint.is_file() && checkpoint_is_valid(&checkpoint);
-        let emergency_valid = emergency.is_file() && emergency_is_valid(&emergency);
-        let (valid_frames, truncated, last_journal_rev, had_journal) =
-            journal_prefix_info(&journal);
         let dirty = meta.has_unsaved_changes
             || matches!(meta.state, SessionState::Panic | SessionState::DeviceLost)
-            || had_journal
-            || emergency_valid;
+            || fs::metadata(&journal).is_ok_and(|stat| stat.len() > 0)
+            || emergency_path(&session_dir).is_file();
         if !dirty {
             continue;
         }
-        let autosaves_root = autosaves_root_for_recovery(recovery_root);
-        let rolling = if checkpoint_valid || emergency_valid {
-            None
-        } else {
-            latest_valid_rolling_autosave(
-                &autosaves_root,
-                &meta.project_key,
-                meta.base_file_fingerprint,
-            )
-        };
-
-        let (source, effective_revision) = if checkpoint_valid {
-            if had_journal {
-                (
-                    RecoverySource::CheckpointWithJournal {
-                        replayed_ops: valid_frames,
-                        truncated_tail: truncated,
-                    },
-                    meta.latest_revision
-                        .max(meta.checkpoint_revision)
-                        .max(last_journal_rev),
-                )
-            } else {
-                (
-                    RecoverySource::CheckpointOnly,
-                    meta.latest_revision.max(meta.checkpoint_revision),
-                )
-            }
-        } else if emergency_valid {
-            (RecoverySource::EmergencyDump, meta.latest_revision)
-        } else if let Some((_, _, revision)) = &rolling {
-            (
-                RecoverySource::RollingAutosave,
-                meta.latest_revision.max(*revision),
-            )
-        } else {
+        let Some(resolved) = resolve_recovery(&session_dir, &meta) else {
             tracing::warn!(dir = %session_dir.display(), "ignoring recovery session without valid files");
             continue;
         };
+        let source = resolved.source;
+        let effective_revision = resolved.revision;
+        let updated_at_unix_s = fs::metadata(&journal)
+            .and_then(|stat| stat.modified())
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(meta.updated_at_unix_s, |elapsed| {
+                elapsed.as_secs().max(meta.updated_at_unix_s)
+            });
         candidates.push(RecoveryCandidate {
             session_dir,
             original_modified_externally: original_modified_externally(&meta),
-            meta: meta.clone(),
+            meta,
             source,
             effective_revision,
-            updated_at_unix_s: meta.updated_at_unix_s,
+            updated_at_unix_s,
         });
     }
     candidates.sort_by(|left, right| {
@@ -788,11 +733,15 @@ fn refresh_recovered_assets(project: &mut Project, meta: &RecoveryMeta) {
     refresh_asset_statuses(project, project_dir);
 }
 
-fn load_checkpoint_with_journal(
-    candidate: &RecoveryCandidate,
-    warnings: &mut Vec<String>,
-) -> Option<(Project, RecoverySource)> {
-    let dir = &candidate.session_dir;
+struct ResolvedRecovery {
+    project: Project,
+    source: RecoverySource,
+    revision: u64,
+    warnings: Vec<String>,
+}
+
+fn load_checkpoint_with_journal(dir: &Path, meta: &RecoveryMeta) -> Option<ResolvedRecovery> {
+    let mut warnings = Vec::new();
     let checkpoint = checkpoint_path(dir);
     if !checkpoint.is_file() {
         return None;
@@ -818,7 +767,8 @@ fn load_checkpoint_with_journal(
     let boundary = serde_json::from_str::<Boundary>(&checkpoint_text)
         .ok()?
         .checkpoint_revision
-        .unwrap_or(candidate.meta.checkpoint_revision);
+        .unwrap_or(meta.checkpoint_revision);
+    let mut revision = boundary;
     let mut engine = match ProjectEngine::new(project) {
         Ok(engine) => engine,
         Err(error) => {
@@ -874,7 +824,10 @@ fn load_checkpoint_with_journal(
                 JournalOp::JumpToHistory { index } => engine.jump_to_history(index).map(|_| ()),
             };
             match result {
-                Ok(()) => replayed_ops += 1,
+                Ok(()) => {
+                    replayed_ops += 1;
+                    revision = frame.revision;
+                }
                 Err(error) => {
                     tracing::warn!(%error, seq = frame.seq, "stopping recovery journal replay at last valid state");
                     truncated_tail = true;
@@ -886,8 +839,7 @@ fn load_checkpoint_with_journal(
     if truncated_tail {
         warnings.push("Corrupted journal tail was truncated".to_owned());
     }
-    let mut recovered = engine.project().clone();
-    refresh_recovered_assets(&mut recovered, &candidate.meta);
+
     let source = if journal_exists && journal_len > 0 {
         RecoverySource::CheckpointWithJournal {
             replayed_ops,
@@ -896,94 +848,90 @@ fn load_checkpoint_with_journal(
     } else {
         RecoverySource::CheckpointOnly
     };
-    Some((recovered, source))
+    Some(ResolvedRecovery {
+        project: engine.project().clone(),
+        source,
+        revision,
+        warnings,
+    })
 }
 
-fn load_emergency_candidate(
-    candidate: &RecoveryCandidate,
-    warnings: &mut Vec<String>,
-) -> Option<(Project, RecoverySource)> {
-    let path = emergency_path(&candidate.session_dir);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "failed to read emergency dump");
-            return None;
-        }
-    };
-    let mut project = match from_json_str(&text) {
-        Ok(project) => project,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "invalid emergency recovery dump");
-            return None;
-        }
-    };
-    refresh_recovered_assets(&mut project, &candidate.meta);
-    warnings.push("Recovered from emergency dump".to_owned());
-    Some((project, RecoverySource::EmergencyDump))
+fn load_emergency(dir: &Path, meta: &RecoveryMeta) -> Option<ResolvedRecovery> {
+    #[derive(Deserialize)]
+    struct Emergency {
+        emergency_revision: Option<u64>,
+    }
+    let path = emergency_path(dir);
+    if !path.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&path)
+        .inspect_err(|error| {
+            tracing::warn!(path = %path.display(), %error, "unreadable emergency dump");
+        })
+        .ok()?;
+    let project = from_json_str(&text)
+        .inspect_err(|error| {
+            tracing::warn!(path = %path.display(), %error, "invalid emergency dump");
+        })
+        .ok()?;
+    let revision = serde_json::from_str::<Emergency>(&text)
+        .ok()?
+        .emergency_revision
+        .unwrap_or(meta.latest_revision);
+    Some(ResolvedRecovery {
+        project,
+        revision,
+        source: RecoverySource::EmergencyDump,
+        warnings: vec!["Recovered from emergency dump".to_owned()],
+    })
 }
 
-/// Restores a discovered candidate using checkpoint+journal, emergency dump and rolling autosave
-/// fallbacks in that order. Corrupt files are logged and never panic.
+fn resolve_recovery(dir: &Path, meta: &RecoveryMeta) -> Option<ResolvedRecovery> {
+    let checkpoint = load_checkpoint_with_journal(dir, meta);
+    let emergency = load_emergency(dir, meta);
+    match (checkpoint, emergency) {
+        (Some(base), Some(dump)) => {
+            let prefer_dump = dump.revision > base.revision
+                || (dump.revision == base.revision
+                    && matches!(meta.state, SessionState::Panic | SessionState::DeviceLost));
+            Some(if prefer_dump { dump } else { base })
+        }
+        (Some(valid), None) | (None, Some(valid)) => Some(valid),
+        (None, None) => {
+            let (_, project, revision) = latest_valid_rolling_autosave(
+                &recovered_autosaves_root(dir),
+                &meta.project_key,
+                meta.base_file_fingerprint,
+            )?;
+            Some(ResolvedRecovery {
+                project,
+                revision,
+                source: RecoverySource::RollingAutosave,
+                warnings: vec!["Recovered from rolling autosave".to_owned()],
+            })
+        }
+    }
+}
+
+/// Restores the freshest valid session state, falling back to rolling backups.
 pub fn load_recovered_project(
     candidate: &RecoveryCandidate,
 ) -> Result<RecoveredProject, CoreError> {
-    let mut warnings = Vec::new();
-    let checkpoint_mtime = modified_time(&checkpoint_path(&candidate.session_dir));
-    let journal_mtime = modified_time(&journal_path(&candidate.session_dir));
-    let emergency_mtime = modified_time(&emergency_path(&candidate.session_dir));
-
-    let checkpoint_result = load_checkpoint_with_journal(candidate, &mut warnings);
-    let emergency_newer = match (checkpoint_mtime, emergency_mtime) {
-        (Some(_), Some(emergency)) => {
-            let journal_newer = journal_mtime.is_some_and(|journal| emergency < journal);
-            !journal_newer
-                && matches!(
-                    candidate.meta.state,
-                    SessionState::Panic | SessionState::DeviceLost
-                )
-        }
-        _ => false,
-    };
-    let use_emergency = checkpoint_result.is_none() || emergency_newer;
-    if use_emergency
-        && let Some((project, source)) = load_emergency_candidate(candidate, &mut warnings)
-    {
-        return Ok(RecoveredProject {
-            project,
-            original_project_path: candidate.meta.original_project_path.clone(),
-            source,
-            warnings,
-        });
-    }
-    if let Some((project, source)) = checkpoint_result {
-        return Ok(RecoveredProject {
-            project,
-            original_project_path: candidate.meta.original_project_path.clone(),
-            source,
-            warnings,
-        });
-    }
-    let autosaves_root = recovered_autosaves_root(&candidate.session_dir);
-    if let Some((_path, mut project, _revision)) = latest_valid_rolling_autosave(
-        &autosaves_root,
-        &candidate.meta.project_key,
-        candidate.meta.base_file_fingerprint,
-    ) {
-        refresh_recovered_assets(&mut project, &candidate.meta);
-        warnings.push("Recovered from rolling autosave".to_owned());
-        return Ok(RecoveredProject {
-            project,
-            original_project_path: candidate.meta.original_project_path.clone(),
-            source: RecoverySource::RollingAutosave,
-            warnings,
-        });
-    }
-    Err(CoreError::Recovery(format!(
-        "no valid recovery source in {}",
-        candidate.session_dir.display()
-    )))
+    let mut resolved =
+        resolve_recovery(&candidate.session_dir, &candidate.meta).ok_or_else(|| {
+            CoreError::Recovery(format!(
+                "no valid recovery source in {}",
+                candidate.session_dir.display()
+            ))
+        })?;
+    refresh_recovered_assets(&mut resolved.project, &candidate.meta);
+    Ok(RecoveredProject {
+        project: resolved.project,
+        original_project_path: candidate.meta.original_project_path.clone(),
+        source: resolved.source,
+        warnings: resolved.warnings,
+    })
 }
 
 /// Removes a discarded recovery session directory. Busy/permission errors are logged as WARN.

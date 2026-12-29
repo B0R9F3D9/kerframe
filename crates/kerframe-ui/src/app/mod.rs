@@ -366,6 +366,20 @@ pub enum Message {
     ApplyProjectSettings,
     CancelProjectSettings,
     UnsavedDecision(UnsavedDecision),
+    RecoveryFound {
+        token: u64,
+        path: PathBuf,
+        candidates: Vec<RecoveryCandidate>,
+    },
+    RecoveryLoaded {
+        token: u64,
+        index: usize,
+        result: Result<Box<kerframe_core::RecoveredProject>, String>,
+    },
+    RecoveryDiscarded {
+        token: u64,
+        result: Result<Option<(PathBuf, Box<Project>)>, String>,
+    },
     RecoveryRecover(usize),
     RecoveryDiscard(usize),
     RecoveryDiscardAll,

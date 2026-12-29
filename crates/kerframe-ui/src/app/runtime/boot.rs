@@ -528,14 +528,25 @@ impl App {
     pub(crate) fn start_session(
         mut self,
         diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
+        restart_session: Option<std::path::PathBuf>,
+        startup_candidates: Vec<kerframe_core::RecoveryCandidate>,
     ) -> (Self, Task<Message>) {
         self.diagnostics = diagnostics;
         self.enable_default_persistence();
-        self.start_default_autosave();
-        let recovery_task = self.initialize_recovery_state();
+        if let Some(session) = restart_session {
+            self.startup_project_path = None;
+            self.recovered = true;
+            self.show_welcome = false;
+            self.attach_autosave_current(self.project_path.clone(), true, Some(session));
+            self.record_action_warning(
+                "GPU device was reset. Project recovered. Save with Ctrl+S".to_owned(),
+            );
+        } else {
+            self.initialize_recovery_state(startup_candidates);
+        }
         #[cfg(target_os = "macos")]
         crate::macos::set_dirty(self.is_project_dirty());
-        let task = Task::batch([self.background_init_task(), recovery_task]);
+        let task = self.background_init_task();
         (self, task)
     }
 

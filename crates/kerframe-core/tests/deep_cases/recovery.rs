@@ -3,20 +3,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kerframe_core::persistence::recovery::{
-    ActiveRecoveryTarget, FileFingerprint, JournalOp, RecoveryCandidate, RecoveryMeta,
-    RecoverySource, SessionLock, SessionState, append_journal_entry, checkpoint_path,
-    discard_session, emergency_path, file_fingerprint, journal_path, make_journal_frame,
-    new_session_id, normalize_project_path, project_key_for_path, prune_rolling_autosaves,
-    scan_recovery_candidates, write_checkpoint, write_emergency_dump, write_rolling_autosave,
-    write_session_meta,
+    ActiveRecoveryTarget, FileFingerprint, JournalFrame, JournalOp, RECOVERY_SCHEMA_VERSION,
+    RecoveryCandidate, RecoveryMeta, RecoverySource, SessionLock, SessionState,
+    append_journal_entry, checkpoint_path, discard_session, emergency_path, file_fingerprint,
+    journal_path, make_journal_frame, new_session_id, normalize_project_path, project_key_for_path,
+    prune_rolling_autosaves, scan_recovery_candidates, unix_now_s, write_checkpoint,
+    write_emergency_dump, write_rolling_autosave, write_session_meta,
 };
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, CanvasSettings, Clip, ClipId,
-    CompoundId, CoreError, EditCommand, EditSource, Effect, EffectId, EffectKind, JournalFrame,
-    Marker, MarkerId, MediaBin, MediaBinId, Project, ProjectEngine, RECOVERY_SCHEMA_VERSION,
-    Timeline, Track, TrackId, TrackKind, Transaction, Transition, TransitionAlignment,
-    TransitionId, TransitionKind, TransitionParams, load_recovered_project, refresh_asset_statuses,
-    resolve_asset_path, save_project_atomic, unix_now_s, write_active_emergency_dump,
+    CompoundId, CoreError, EditCommand, EditSource, Effect, EffectId, EffectKind, Marker, MarkerId,
+    MediaBin, MediaBinId, Project, ProjectEngine, Timeline, Track, TrackId, TrackKind, Transaction,
+    Transition, TransitionAlignment, TransitionId, TransitionKind, TransitionParams,
+    load_recovered_project, refresh_asset_statuses, resolve_asset_path, save_project_atomic,
+    write_active_emergency_dump,
 };
 
 fn text_clip(id: &str, start: i64, duration: i64, text: &str) -> Clip {
@@ -535,5 +535,49 @@ fn active_emergency_dump_writes_session_artifact_with_state()
     assert!(meta.has_unsaved_changes);
     assert!(checkpoint_path(&session_dir).is_file());
     drop(lock);
+    Ok(())
+}
+
+#[test]
+fn scan_and_restore_choose_the_freshest_revision_and_its_warnings()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kerframe_core::ProjectSnapshot;
+    use kerframe_core::persistence::recovery::write_snapshot_checkpoint;
+    let dir = tempfile::tempdir()?;
+    let project = Project::new(CanvasSettings::default());
+    let (session, lock, meta) = create_session(dir.path(), None, &project)?;
+    let target = ActiveRecoveryTarget {
+        session_dir: session.clone(),
+        meta_template: meta,
+    };
+    let mut emergency = project.clone();
+    emergency.metadata.name = "Emergency".into();
+    write_active_emergency_dump(
+        &target,
+        &ProjectSnapshot::new(4, emergency),
+        SessionState::DeviceLost,
+        10,
+    )?;
+    fs::write(journal_path(&session), "{corrupt")?;
+    drop(lock);
+    let resolve = || -> Result<_, Box<dyn std::error::Error>> {
+        let candidate = scan_recovery_candidates(dir.path(), None)
+            .pop()
+            .ok_or("candidate")?;
+        let restored = load_recovered_project(&candidate)?;
+        assert_eq!(restored.source, candidate.source);
+        Ok((candidate.effective_revision, restored))
+    };
+    let (revision, recovered) = resolve()?;
+    assert_eq!(revision, 4);
+    assert_eq!(recovered.source, RecoverySource::EmergencyDump);
+    assert_eq!(recovered.warnings, ["Recovered from emergency dump"]);
+    write_snapshot_checkpoint(&session, &ProjectSnapshot::new(6, project.clone()))?;
+    fs::write(journal_path(&session), "")?;
+    let (revision, recovered) = resolve()?;
+    assert_eq!(revision, 6);
+    assert_eq!(recovered.source, RecoverySource::CheckpointOnly);
+    assert_eq!(recovered.project, project);
+    assert!(recovered.warnings.is_empty());
     Ok(())
 }

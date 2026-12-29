@@ -171,6 +171,9 @@ jobs:
       - name: Check platform UI bindings
         run: cargo clippy -p kerframe-ui --all-targets -- -D warnings
 
+      - name: Verify native autosave journal truncation and recovery
+        run: cargo test -p kerframe-ui --lib autosave::tests
+
       - name: Validate kerframe-render (Tier 1, Tier 3 & atomic fallback)
         env:
           WGPU_BACKEND: ${{ matrix.backend }}

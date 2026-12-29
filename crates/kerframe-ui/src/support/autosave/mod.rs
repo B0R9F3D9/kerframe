@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::thread::JoinHandle;
@@ -53,13 +53,13 @@ impl AutosaveConfig {
         Self {
             recovery_root,
             autosaves_root,
-            interval_s: interval_s.clamp(1, 3600),
+            interval_s: interval_s.clamp(5, 3600),
             depth: depth.clamp(1, 100),
         }
     }
 
     fn interval(&self) -> Duration {
-        Duration::from_secs(u64::from(self.interval_s.max(1)))
+        Duration::from_secs(u64::from(self.interval_s.clamp(5, 3600)))
     }
 }
 
@@ -90,7 +90,9 @@ pub enum AutosaveCommand {
     },
     /// Live update from `Settings -> General`.
     UpdateConfig { interval_s: u32, depth: u32 },
-    /// Clean window/project close; removes the active session directory after acking.
+    /// Release the session lock while preserving the recovery files.
+    Stop,
+    /// Clean window/project close; acknowledges removal of the active session directory.
     MarkCleanAndClose { ack: Option<std_mpsc::Sender<()>> },
 }
 
@@ -283,15 +285,13 @@ impl AutosaveService {
         self.handle.clone()
     }
 
-    /// Joins the worker thread after dropping its handle; intended for deterministic tests.
+    /// Drain pending writes and release the lock before a replacement process starts.
     pub fn shutdown_thread(mut self) {
-        self.handle
-            .send(AutosaveCommand::MarkCleanAndClose { ack: None });
-        // Drop our own sender clones so a worker waiting on `recv` can observe disconnect.
-        let join = self.join.take();
-        drop(self.handle);
-        if let Some(join) = join {
-            let _ = join.join();
+        self.handle.send(AutosaveCommand::Stop);
+        if let Some(join) = self.join.take()
+            && join.join().is_err()
+        {
+            tracing::error!("autosave worker panicked during shutdown");
         }
     }
 }
@@ -312,6 +312,7 @@ impl SessionRuntime {
     fn checkpoint(&mut self) -> Result<(), kerframe_core::CoreError> {
         write_snapshot_checkpoint(&self.dir, &self.latest_snapshot)?;
         self.journal.set_len(0)?;
+        self.journal.rewind()?;
         self.journal.flush()?;
         self.journal.sync_data()?;
         self.seq = 0;
@@ -320,9 +321,10 @@ impl SessionRuntime {
     }
 
     fn open_journal(dir: &Path) -> Result<File, kerframe_core::CoreError> {
+        // The worker is the sole writer. Windows requires write access to truncate.
         Ok(OpenOptions::new()
-            .create(true)
-            .append(true)
+            .create_new(true)
+            .write(true)
             .open(journal_path(dir))?)
     }
 }
@@ -427,7 +429,7 @@ impl AutosaveCore {
         &mut self,
         snapshot: Arc<ProjectSnapshot>,
         revision: u64,
-        op: JournalOp,
+        op: Option<JournalOp>,
         now: Duration,
     ) -> Result<(), kerframe_core::CoreError> {
         let Some(session) = self.session.as_mut() else {
@@ -436,15 +438,16 @@ impl AutosaveCore {
         if revision <= session.latest_revision {
             return Ok(());
         }
+        let renamed = session.meta.project_name != snapshot.project().metadata.name;
+        let checkpoint = op.as_ref().is_none_or(JournalOp::requires_checkpoint);
+        let publish = checkpoint || renamed || !session.meta.has_unsaved_changes;
         session.latest_snapshot = snapshot;
         session.latest_revision = revision;
         session.meta.latest_revision = revision;
         session.meta.has_unsaved_changes = true;
         session.meta.updated_at_unix_s = unix_now_s();
         session.rolling_pending = true;
-        // A checkpoint omits the undo stack and gesture boundaries. History navigation
-        // therefore needs the resulting state, even when it follows an explicit save.
-        if matches!(op, JournalOp::Apply { .. }) {
+        if let Some(op) = op.filter(|_| !checkpoint) {
             let seq = session.seq.saturating_add(1);
             let frame = make_journal_frame(seq, revision, session.meta.updated_at_unix_s, op)?;
             append_journal_entry(&mut session.journal, &frame)?;
@@ -452,7 +455,15 @@ impl AutosaveCore {
         } else {
             session.checkpoint()?;
         }
-        write_session_meta(&session.dir, &session.meta)?;
+        if publish {
+            session
+                .meta
+                .project_name
+                .clone_from(&session.latest_snapshot.project().metadata.name);
+            write_session_meta(&session.dir, &session.meta)?;
+            let meta = session.meta.clone();
+            self.publish_target(&meta);
+        }
         self.tick(now)
     }
 
@@ -516,7 +527,7 @@ impl AutosaveCore {
         session.meta.original_project_path = Some(normalized_path);
         session.meta.project_key = project_key;
         session.meta.base_file_fingerprint = fingerprint;
-        session.meta.project_name = snapshot.project().metadata.name.clone();
+        session.meta.project_name = session.latest_snapshot.project().metadata.name.clone();
         session.meta.updated_at_unix_s = now_s;
         write_session_meta(&session.dir, &session.meta)?;
         let meta = session.meta.clone();
@@ -530,7 +541,7 @@ impl AutosaveCore {
         depth: u32,
         now: Duration,
     ) -> Result<(), kerframe_core::CoreError> {
-        self.config.interval_s = interval_s.clamp(1, 3600);
+        self.config.interval_s = interval_s.clamp(5, 3600);
         self.config.depth = depth.clamp(1, 100);
         if let Some(session) = &self.session {
             prune_rolling_autosaves(
@@ -540,22 +551,6 @@ impl AutosaveCore {
             )?;
         }
         self.tick(now)
-    }
-
-    fn overflow_checkpoint(
-        &mut self,
-        snapshot: Arc<ProjectSnapshot>,
-        now: Duration,
-    ) -> Result<(), kerframe_core::CoreError> {
-        let Some(session) = self.session.as_mut() else {
-            return Ok(());
-        };
-        session.latest_revision = snapshot.revision();
-        session.meta.latest_revision = snapshot.revision();
-        session.latest_snapshot = snapshot;
-        session.meta.has_unsaved_changes = true;
-        session.rolling_pending = true;
-        self.compact_session(now)
     }
 
     fn close_clean_session(&mut self) -> Result<(), kerframe_core::CoreError> {
@@ -650,12 +645,14 @@ fn run_worker(
                 revision,
                 op,
             } => {
-                if let Err(error) = core.record_change(snapshot, revision, op, now) {
+                if let Err(error) = core.record_change(snapshot, revision, Some(op), now) {
                     publish_error(error);
                 }
             }
             AutosaveCommand::Checkpoint { snapshot } => {
-                if let Err(error) = core.overflow_checkpoint(snapshot, now) {
+                if let Err(error) =
+                    core.record_change(Arc::clone(&snapshot), snapshot.revision(), None, now)
+                {
                     publish_error(error);
                 }
             }
@@ -673,6 +670,7 @@ fn run_worker(
                     publish_error(error);
                 }
             }
+            AutosaveCommand::Stop => break,
             AutosaveCommand::MarkCleanAndClose { ack } => {
                 if let Err(error) = core.close_clean_session() {
                     publish_error(error);
@@ -714,255 +712,4 @@ pub fn session_has_checkpoint(session_dir: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-    use kerframe_core::{CanvasSettings, Project, scan_recovery_candidates};
-
-    fn edit() -> JournalOp {
-        JournalOp::Apply {
-            transaction: kerframe_core::Transaction::new(
-                "Add track",
-                kerframe_core::EditSource::Human,
-                vec![kerframe_core::EditCommand::AddTrack {
-                    track: kerframe_core::Track::new(
-                        kerframe_core::TrackId::from("v1"),
-                        kerframe_core::TrackKind::Video,
-                        "V1",
-                    ),
-                }],
-            ),
-        }
-    }
-
-    fn rolling_count(root: &Path) -> usize {
-        let autosaves = root.join("autosaves");
-        fn walk(dir: &Path) -> usize {
-            let Ok(entries) = fs::read_dir(dir) else {
-                return 0;
-            };
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| {
-                    let path = entry.path();
-                    if path.is_dir() { walk(&path) } else { 1 }
-                })
-                .sum()
-        }
-        walk(&autosaves)
-    }
-
-    fn snapshot(revision: u64, name: &str) -> Arc<ProjectSnapshot> {
-        let mut project = Project::new(CanvasSettings::default());
-        project.metadata.name = name.to_owned();
-        Arc::new(ProjectSnapshot::new(revision, project))
-    }
-
-    #[test]
-    fn history_after_save_survives_crash_and_stale_journal()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path().join("recovery");
-        let mut core = AutosaveCore::new(
-            AutosaveConfig::new(root.clone(), dir.path().join("autosaves"), 5, 5),
-            Arc::new(ArcSwapOption::empty()),
-        );
-        let now = Duration::ZERO;
-        let mut engine =
-            kerframe_core::ProjectEngine::new(Project::new(CanvasSettings::default()))?;
-        core.attach_project(engine.snapshot(), None, 0, false, None, now)?;
-        let op = edit();
-        let JournalOp::Apply { transaction } = op.clone() else {
-            return Err("expected transaction".into());
-        };
-        let saved = engine.apply(transaction)?.snapshot;
-        core.record_change(Arc::clone(&saved), 1, op, now)?;
-        let path = journal_path(&core.session.as_ref().ok_or("missing session")?.dir);
-        let old_journal = fs::read(&path)?;
-        core.notify_saved(&saved, &dir.path().join("project.kerframe.json"), 1, now)?;
-        let undone = engine.undo()?.snapshot;
-        core.record_change(Arc::clone(&undone), 2, JournalOp::Undo, now)?;
-        assert_eq!(core.dirty_timeout(now), Some(Duration::from_secs(5)));
-        drop(core);
-        let recover = || -> Result<Project, Box<dyn std::error::Error>> {
-            let candidates = scan_recovery_candidates(&root, None);
-            let candidate = candidates.first().ok_or("missing candidate")?;
-            Ok(kerframe_core::load_recovered_project(candidate)?.project)
-        };
-        assert_eq!(&recover()?, undone.project());
-        // Simulate process death between checkpoint rename and journal truncation.
-        fs::write(path, old_journal)?;
-        assert_eq!(&recover()?, undone.project());
-        Ok(())
-    }
-
-    #[test]
-    fn full_queue_keeps_save_and_project_switch_in_order() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path().join("recovery");
-        let (tx, rx) = bounded(1);
-        let events = Arc::new(EventSignal::new());
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let handle = AutosaveHandle {
-            tx,
-            events: Arc::clone(&events),
-            queue: Arc::clone(&queue),
-        };
-        for _ in 0..COMMAND_CAPACITY {
-            handle.update_config(60, 5);
-        }
-        assert!(handle.attach_project(snapshot(0, "first"), None, 0, false, None));
-        handle.record_change(snapshot(1, "old edit"), 1, edit());
-        assert!(handle.attach_project(snapshot(2, "second"), None, 2, false, None));
-        let path = dir.path().join("second.kerframe.json");
-        handle.notify_saved(snapshot(2, "second"), path.clone(), 2);
-        for revision in 3..=500 {
-            handle.record_change(
-                snapshot(revision, &format!("edit {revision}")),
-                revision,
-                edit(),
-            );
-        }
-        assert_eq!(
-            queue.lock().map_err(|_| "poisoned queue")?.len(),
-            COMMAND_CAPACITY + 5
-        );
-        drop(handle);
-        run_worker(
-            &rx,
-            &events,
-            &queue,
-            AutosaveConfig::new(root.clone(), dir.path().join("autosaves"), 5, 5),
-            Arc::new(ArcSwapOption::empty()),
-        );
-        assert!(events.pop().is_none());
-        let candidates = scan_recovery_candidates(&root, None);
-        assert_eq!(candidates.len(), 1);
-        let recovered = kerframe_core::load_recovered_project(&candidates[0])?;
-        assert_eq!(
-            recovered.original_project_path,
-            Some(normalize_project_path(&path))
-        );
-        assert_eq!(recovered.project.metadata.name, "edit 500");
-        Ok(())
-    }
-
-    #[test]
-    fn threshold_dirty_gate_and_update_config_apply_without_sleeping()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path().join("root");
-        let recovery_root = root.join("recovery");
-        let autosaves_root = root.join("autosaves");
-        let target = Arc::new(ArcSwapOption::empty());
-        let config = AutosaveConfig::new(recovery_root, autosaves_root, 5, 5);
-        let mut core = AutosaveCore::new(config, Arc::clone(&target));
-        let base = Duration::ZERO;
-        core.attach_project(snapshot(0, "initial"), None, 0, false, None, base)?;
-
-        // Clean project: deadline ticks produce zero files.
-        core.tick(base + Duration::from_secs(30))?;
-        assert_eq!(rolling_count(&root), 0);
-        assert!(
-            core.session
-                .as_ref()
-                .is_some_and(|session| session.seq == 0),
-            "clean ticks must not touch the journal"
-        );
-
-        // One committed change writes the journal immediately but waits for the threshold.
-        core.record_change(
-            snapshot(1, "edited"),
-            1,
-            edit(),
-            base + Duration::from_secs(1),
-        )?;
-        let session_dir = core
-            .session
-            .as_ref()
-            .map(|session| session.dir.clone())
-            .ok_or("active session")?;
-        assert!(fs::metadata(journal_path(&session_dir))?.len() > 0);
-        core.tick(base + Duration::from_secs(4))?;
-        assert_eq!(rolling_count(&root), 0);
-        core.tick(base + Duration::from_secs(5))?;
-        assert_eq!(rolling_count(&root), 1);
-        assert_eq!(fs::metadata(journal_path(&session_dir))?.len(), 0);
-        // Subsequent idle deadline ticks do nothing.
-        core.tick(base + Duration::from_secs(60))?;
-        assert_eq!(rolling_count(&root), 1);
-        core.close_clean_session()?;
-
-        // UpdateConfig with a lower interval compacts immediately for already-dirty edits.
-        let root_b = dir.path().join("root-b");
-        let target_b = Arc::new(ArcSwapOption::empty());
-        let mut core_b = AutosaveCore::new(
-            AutosaveConfig::new(root_b.join("recovery"), root_b.join("autosaves"), 60, 5),
-            target_b,
-        );
-        core_b.attach_project(snapshot(0, "initial"), None, 0, false, None, base)?;
-        core_b.record_change(snapshot(1, "edited"), 1, edit(), base)?;
-        core_b.tick(base + Duration::from_secs(30))?;
-        assert_eq!(rolling_count(&root_b), 0);
-        core_b.update_config(5, 5, base + Duration::from_secs(31))?;
-        assert_eq!(rolling_count(&root_b), 1);
-        core_b.close_clean_session()?;
-        Ok(())
-    }
-
-    #[test]
-    fn clean_exit_removes_session_but_keeps_rolling_autosaves()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path().join("root");
-        let recovery_root = root.join("recovery");
-        let autosaves_root = root.join("autosaves");
-        let target = Arc::new(ArcSwapOption::empty());
-        let mut core = AutosaveCore::new(
-            AutosaveConfig::new(recovery_root.clone(), autosaves_root, 5, 5),
-            Arc::clone(&target),
-        );
-        let base = Duration::ZERO;
-        core.attach_project(snapshot(0, "initial"), None, 0, true, None, base)?;
-        let session_dir = core
-            .session
-            .as_ref()
-            .map(|session| session.dir.clone())
-            .ok_or("active session")?;
-        core.record_change(snapshot(1, "edited"), 1, edit(), base)?;
-        core.tick(base + Duration::from_secs(6))?;
-        assert_eq!(rolling_count(&root), 1);
-        core.close_clean_session()?;
-        assert!(!session_dir.exists());
-        assert_eq!(
-            rolling_count(&root),
-            1,
-            "rolling backups survive clean exit"
-        );
-        assert!(target.load_full().is_none());
-        assert!(scan_recovery_candidates(&recovery_root, None).is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn service_thread_acknowledges_clean_close() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let recovery_root = dir.path().join("recovery");
-        let autosaves_root = dir.path().join("autosaves");
-        let target = Arc::new(ArcSwapOption::empty());
-        let service = AutosaveService::start(
-            AutosaveConfig::new(recovery_root.clone(), autosaves_root, 5, 5),
-            Arc::clone(&target),
-        )?;
-        let handle = service.handle();
-        assert!(handle.attach_project(snapshot(0, "threaded"), None, 0, true, None));
-        assert!(handle.mark_clean_and_close(Duration::from_secs(2)));
-        assert!(scan_recovery_candidates(&recovery_root, None).is_empty());
-        assert!(target.load_full().is_none());
-        drop(handle);
-        service.shutdown_thread();
-        Ok(())
-    }
-}
+mod tests;

@@ -14,12 +14,12 @@ use super::super::App;
 
 impl App {
     /// Starts the background autosave worker for explicit recovery/autosave directories.
-    /// Returns false when the worker thread could not be started.
+    /// The window runner owns the service until the event loop returns.
     pub fn enable_autosave_paths(
         &mut self,
         recovery_root: PathBuf,
         autosaves_root: PathBuf,
-    ) -> bool {
+    ) -> Option<AutosaveService> {
         let config = AutosaveConfig::new(
             recovery_root.clone(),
             autosaves_root,
@@ -31,17 +31,17 @@ impl App {
                 self.autosave = Some(service.handle());
                 self.recovery_root = Some(recovery_root);
                 tracing::info!("autosave_service_started");
-                true
+                Some(service)
             }
             Err(error) => {
                 tracing::error!(%error, "failed to start autosave service");
-                false
+                None
             }
         }
     }
 
-    pub(crate) fn start_default_autosave(&mut self) {
-        let _ = self.enable_autosave_paths(default_recovery_root(), default_autosaves_root());
+    pub(crate) fn start_default_autosave(&mut self) -> Option<AutosaveService> {
+        self.enable_autosave_paths(default_recovery_root(), default_autosaves_root())
     }
 
     pub(in crate::app) fn attach_autosave_current(
@@ -103,13 +103,6 @@ impl App {
         if !handle.mark_clean_and_close(Duration::from_secs(2)) {
             tracing::warn!("autosave worker did not acknowledge clean close");
         }
-    }
-
-    pub(in crate::app) fn detach_autosave_clean(&mut self) {
-        let Some(handle) = self.autosave.clone() else {
-            return;
-        };
-        let _ = handle.mark_clean_and_close(Duration::from_secs(2));
     }
 
     pub(crate) fn handle_autosave_event(&mut self, event: AutosaveEvent) {

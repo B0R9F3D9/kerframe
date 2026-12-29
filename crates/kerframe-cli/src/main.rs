@@ -340,6 +340,19 @@ fn run_internal_worker(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn load_restart_session(
+    root: &Path,
+    session_id: &std::ffi::OsStr,
+) -> Result<(kerframe_core::RecoveredProject, PathBuf)> {
+    let candidate = kerframe_core::scan_recovery_candidates(root, None)
+        .into_iter()
+        .find(|item| std::ffi::OsStr::new(&item.meta.session_id) == session_id)
+        .context("GPU restart has no valid recovery session")?;
+    let recovered = kerframe_core::load_recovered_project(&candidate)
+        .context("failed to restore project after GPU reset")?;
+    Ok((recovered, candidate.session_dir))
+}
+
 fn run_editor(
     args: &EditorArgs,
     recovery_snapshot: &Arc<ArcSwapOption<ProjectSnapshot>>,
@@ -348,56 +361,52 @@ fn run_editor(
     current_log: &Path,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let recovery_restart =
-        std::env::var_os("KERFRAME_RECOVERY_SESSION").is_some_and(|value| !value.is_empty());
-    let requested_project = args.project.clone();
-    let (mut project, mut project_dir) = match &args.project {
-        Some(path) => {
-            let loaded = match kerframe_core::load_project_file(path) {
-                Ok(project) => project,
-                Err(error) => {
-                    let recovery_root = kerframe_core::default_recovery_root();
-                    let candidates =
-                        kerframe_core::scan_recovery_candidates(&recovery_root, Some(path));
-                    if candidates.is_empty() {
-                        return Err(error)
-                            .with_context(|| format!("failed to load project {}", path.display()));
-                    }
-                    tracing::warn!(
-                        %error,
-                        recovery_candidates = candidates.len(),
-                        "project could not be loaded; showing recovery choices"
-                    );
-                    kerframe_core::Project::new(kerframe_core::CanvasSettings::default())
-                }
-            };
-            (
-                loaded,
-                Some(
-                    args.recovery_project_dir
-                        .clone()
-                        .unwrap_or_else(|| project_dir_for(path)),
-                ),
-            )
-        }
-        None => (
-            kerframe_core::Project::new(kerframe_core::CanvasSettings::default()),
-            None,
-        ),
-    };
-    if recovery_restart {
-        // The restarted editor loads the real recovered project in `App::start_session` from
-        // `KERFRAME_RECOVERY_SESSION`; keeping the emergency dump out of `project_path` prevents
-        // it from leaking into Recent Projects.
-        project = kerframe_core::Project::new(kerframe_core::CanvasSettings::default());
-        project_dir = None;
-    }
-    let option_project_path = if recovery_restart {
-        None
+    let restart = std::env::var_os("KERFRAME_RECOVERY_SESSION").filter(|value| !value.is_empty());
+    let (project, project_dir, option_project_path, restart_session) = if let Some(id) = restart {
+        let (recovered, session) =
+            load_restart_session(&kerframe_core::default_recovery_root(), &id)?;
+        let original = recovered.original_project_path;
+        let dir = original.as_deref().map(project_dir_for);
+        (recovered.project, dir, original, Some(session))
     } else {
-        requested_project.clone()
+        let (project, dir) = match &args.project {
+            Some(path) => {
+                let loaded = match kerframe_core::load_project_file(path) {
+                    Ok(project) => project,
+                    Err(error) => {
+                        let recovery_root = kerframe_core::default_recovery_root();
+                        let candidates =
+                            kerframe_core::scan_recovery_candidates(&recovery_root, Some(path));
+                        if candidates.is_empty() {
+                            return Err(error).with_context(|| {
+                                format!("failed to load project {}", path.display())
+                            });
+                        }
+                        tracing::warn!(
+                            %error,
+                            recovery_candidates = candidates.len(),
+                            "project could not be loaded; showing recovery choices"
+                        );
+                        kerframe_core::Project::new(kerframe_core::CanvasSettings::default())
+                    }
+                };
+                (
+                    loaded,
+                    Some(
+                        args.recovery_project_dir
+                            .clone()
+                            .unwrap_or_else(|| project_dir_for(path)),
+                    ),
+                )
+            }
+            None => (
+                kerframe_core::Project::new(kerframe_core::CanvasSettings::default()),
+                None,
+            ),
+        };
+        (project, dir, args.project.clone(), None)
     };
-    if requested_project.is_some() && !recovery_restart {
+    if option_project_path.is_some() {
         tracing::info!(
             background = false,
             since_start_ms = kerframe_ui::gpu_runtime::since_start_ms(),
@@ -501,6 +510,7 @@ fn run_editor(
         Some(&device_lost_handler),
         Some(Arc::new(service)),
         Some(export_bridge),
+        restart_session,
     );
     drop(export_service);
     let outcome = device_lost_outcome
@@ -1235,11 +1245,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let paths = diagnostics::DiagnosticPaths::from_base_dir(dir.path());
         let session_dir = dir.path().join("recovery").join("session-1");
-        let _lock = kerframe_core::SessionLock::try_acquire(&session_dir)?.ok_or("session lock")?;
+        let lock = kerframe_core::persistence::recovery::SessionLock::try_acquire(&session_dir)?
+            .ok_or("session lock")?;
         let project = kerframe_core::Project::new(kerframe_core::CanvasSettings::default());
-        kerframe_core::write_checkpoint(&session_dir, &project)?;
-        let meta = kerframe_core::RecoveryMeta {
-            schema_version: kerframe_core::RECOVERY_SCHEMA_VERSION,
+        kerframe_core::persistence::recovery::write_checkpoint(&session_dir, &project)?;
+        let meta = kerframe_core::persistence::recovery::RecoveryMeta {
+            schema_version: kerframe_core::persistence::recovery::RECOVERY_SCHEMA_VERSION,
             session_id: "session-1".to_owned(),
             project_key: "untitled".to_owned(),
             original_project_path: None,
@@ -1252,7 +1263,7 @@ mod tests {
             updated_at_unix_s: 1,
             state: kerframe_core::SessionState::Active,
         };
-        kerframe_core::write_session_meta(&session_dir, &meta)?;
+        kerframe_core::persistence::recovery::write_session_meta(&session_dir, &meta)?;
         let snapshot = ArcSwapOption::<ProjectSnapshot>::empty();
         snapshot.store(Some(Arc::new(ProjectSnapshot::new(4, project))));
         let target = ArcSwapOption::<ActiveRecoveryTarget>::empty();
@@ -1273,7 +1284,7 @@ mod tests {
         );
         assert!(recorded.project_path.is_file());
         assert!(
-            kerframe_core::checkpoint_path(&session_dir).is_file(),
+            kerframe_core::persistence::recovery::checkpoint_path(&session_dir).is_file(),
             "DeviceLost keeps the checkpoint intact"
         );
         let lost_meta = kerframe_core::persistence::recovery::read_session_meta(&session_dir)?;
@@ -1291,6 +1302,20 @@ mod tests {
         assert_eq!(recovery, Some(recorded.project_path));
         let panic_meta = kerframe_core::persistence::recovery::read_session_meta(&session_dir)?;
         assert_eq!(panic_meta.state, kerframe_core::SessionState::Panic);
+        drop(lock);
+        let root = dir.path().join("recovery");
+        std::fs::write(
+            kerframe_core::persistence::recovery::emergency_path(&session_dir),
+            "{broken",
+        )?;
+        let (fallback, restored_dir) =
+            load_restart_session(&root, std::ffi::OsStr::new("session-1"))?;
+        assert_eq!(restored_dir, session_dir);
+        assert_eq!(
+            fallback.source,
+            kerframe_core::RecoverySource::CheckpointOnly
+        );
+        assert!(load_restart_session(&root, std::ffi::OsStr::new("missing")).is_err());
         let crash_files: Vec<_> = std::fs::read_dir(&paths.crash_dir)?
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())

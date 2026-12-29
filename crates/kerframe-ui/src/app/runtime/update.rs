@@ -612,7 +612,9 @@ impl App {
         if self.recovery_prompt.is_some()
             && !matches!(
                 message,
-                Message::RecoveryRecover(_)
+                Message::RecoveryLoaded { .. }
+                    | Message::RecoveryDiscarded { .. }
+                    | Message::RecoveryRecover(_)
                     | Message::RecoveryDiscard(_)
                     | Message::RecoveryDiscardAll
                     | Message::AutosaveEvent(_)
@@ -1641,9 +1643,23 @@ impl App {
                 Task::none()
             }
             Message::UnsavedDecision(decision) => self.apply_unsaved_decision(decision),
+            Message::RecoveryFound {
+                token,
+                path,
+                candidates,
+            } => {
+                self.recovery_found(token, path, candidates);
+                Task::none()
+            }
+            Message::RecoveryLoaded {
+                token,
+                index,
+                result,
+            } => self.recovery_loaded(token, index, result),
+            Message::RecoveryDiscarded { token, result } => self.recovery_discarded(token, result),
             Message::RecoveryRecover(index) => self.recovery_recover(index),
-            Message::RecoveryDiscard(index) => self.recovery_discard(index),
-            Message::RecoveryDiscardAll => self.recovery_discard_all(),
+            Message::RecoveryDiscard(index) => self.recovery_discard(Some(index)),
+            Message::RecoveryDiscardAll => self.recovery_discard(None),
             Message::AutosaveEvent(event) => {
                 self.handle_autosave_event(event);
                 Task::none()
@@ -1662,7 +1678,12 @@ impl App {
                 path,
                 result,
             } => self.handle_open_finished(token, path, result),
-            Message::CloseRequested => self.request_destructive(DestructiveIntent::CloseWindow),
+            Message::CloseRequested => {
+                if self.recovery_prompt.take().is_some() {
+                    self.open_generation = self.open_generation.wrapping_add(1);
+                }
+                self.request_destructive(DestructiveIntent::CloseWindow)
+            }
             Message::WindowResized(size) => {
                 self.viewport_size = size;
                 if let Some(state) = self.settings_modal.as_mut() {

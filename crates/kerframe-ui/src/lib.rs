@@ -2,7 +2,7 @@
 //! inspector, export monitor, command palette and HUD (Phase 3).
 
 pub mod app;
-#[path = "support/autosave.rs"]
+#[path = "support/autosave/mod.rs"]
 pub mod autosave;
 pub use app::export_modal;
 #[path = "support/fonts.rs"]

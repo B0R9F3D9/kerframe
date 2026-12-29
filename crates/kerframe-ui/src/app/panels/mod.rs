@@ -1198,42 +1198,36 @@ impl App {
         ]
         .spacing(10. * s)
         .width(Fill);
-        let mut footer = row![].spacing(8. * s).align_y(Alignment::Center);
+        let mut contents = column![
+            container(body)
+                .padding(16. * s)
+                .width(Fill)
+                .max_height((self.viewport_size.height - 160. * s).max(160. * s))
+        ]
+        .width(Fill);
         if prompt.candidates.len() > 1 {
-            footer = footer.push(
-                button(style::button_label(
-                    "Discard All",
-                    style::FONT_CONTROL * s,
-                    None,
-                    false,
-                ))
-                .height(Length::Fixed(style::MODAL_HEIGHT * s))
-                .padding([0., 12. * s])
-                .on_press(Message::RecoveryDiscardAll)
-                .style(|_, status| style::button_secondary(&self.tokens, status)),
-            );
+            let footer = button(style::button_label(
+                "Discard All",
+                style::FONT_CONTROL * s,
+                None,
+                false,
+            ))
+            .height(Length::Fixed(style::MODAL_HEIGHT * s))
+            .padding([0., 12. * s])
+            .on_press(Message::RecoveryDiscardAll)
+            .style(|_, status| style::button_secondary(&self.tokens, status));
+            let separator = container(space().width(Fill).height(self.tokens.metrics.border_width))
+                .style(|_| container::Style {
+                    background: Some(Background::Color(self.tokens.ui.border_subtle.to_iced())),
+                    ..Default::default()
+                });
+            contents = contents
+                .push(separator)
+                .push(container(footer).padding([10. * s, 16. * s]).width(Fill));
         }
-        let card = container(
-            column![
-                container(body)
-                    .padding(16. * s)
-                    .width(Fill)
-                    .max_height((self.viewport_size.height - 160. * s).max(160. * s)),
-                container(container(footer).padding([10. * s, 16. * s]).width(Fill))
-                    .width(Fill)
-                    .style(|_| container::Style {
-                        border: Border {
-                            color: self.tokens.ui.border_subtle.to_iced(),
-                            width: self.tokens.metrics.border_width,
-                            radius: 0.0.into(),
-                        },
-                        ..Default::default()
-                    }),
-            ]
-            .width(Fill),
-        )
-        .width(Length::Fixed(520. * s))
-        .style(|_| style::modal_card(&self.tokens));
+        let card = container(contents)
+            .width(Length::Fixed(520. * s))
+            .style(|_| style::modal_card(&self.tokens));
         let backdrop = opaque(mouse_area(space().width(Fill).height(Fill)));
         let layer = container(opaque(card))
             .width(Fill)

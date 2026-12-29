@@ -11,10 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use directories::{BaseDirs, ProjectDirs};
+use kerframe_core::persistence::recovery::unix_now_s;
 use kerframe_core::{
     APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, ActiveRecoveryTarget, ArcSwapOption,
     ExportConfig, Project, ProjectSnapshot, SessionState, save_project_atomic, to_json_string,
-    unix_now_s, write_active_emergency_dump,
+    write_active_emergency_dump,
 };
 use kerframe_media::{FfmpegRuntimeInfo, detect_encoders, ffmpeg_runtime_info};
 use kerframe_render::{RenderDevice, device::GpuDiagnosticDetails};

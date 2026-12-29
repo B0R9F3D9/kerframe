@@ -50,16 +50,37 @@ fn ensure_project_extension(mut path: PathBuf) -> PathBuf {
     path
 }
 
-fn load_task(token: u64, path: PathBuf, startup: bool) -> Task<Message> {
+fn load_task(
+    token: u64,
+    path: PathBuf,
+    startup: bool,
+    recovery_root: Option<PathBuf>,
+) -> Task<Message> {
     Task::perform(
         async move {
             let started = std::time::Instant::now();
             let load_path = path.clone();
-            let result = tokio::task::spawn_blocking(move || load_project_file(&load_path))
-                .await
-                .map_err(|error| format!("open task failed: {error}"))
-                .and_then(|result| result.map_err(|error| error.to_string()))
-                .map(Box::new);
+            let result = match tokio::task::spawn_blocking(move || {
+                if let Some(root) = recovery_root {
+                    let candidates = scan_recovery_candidates(&root, Some(&load_path));
+                    if !candidates.is_empty() {
+                        return Err(candidates);
+                    }
+                }
+                Ok(load_project_file(&load_path))
+            })
+            .await
+            {
+                Ok(Err(candidates)) => {
+                    return Message::RecoveryFound {
+                        token,
+                        path,
+                        candidates,
+                    };
+                }
+                Ok(Ok(result)) => result.map(Box::new).map_err(|error| error.to_string()),
+                Err(error) => Err(format!("open task failed: {error}")),
+            };
             if let Ok(project) = &result {
                 tracing::info!(
                     assets = project.assets.len(),
@@ -211,7 +232,7 @@ impl App {
         match intent {
             DestructiveIntent::NewProject => self.new_project_now(),
             DestructiveIntent::Open => self.begin_open_dialog(),
-            DestructiveIntent::OpenRecent(path) => self.begin_open_with_recovery(&path),
+            DestructiveIntent::OpenRecent(path) => self.begin_open_path(&path, false),
             DestructiveIntent::CloseWindow => self.close_window_now(),
         }
     }
@@ -268,7 +289,12 @@ impl App {
     pub(super) fn begin_open_path(&mut self, path: &Path, startup: bool) -> Task<Message> {
         self.open_generation = self.open_generation.wrapping_add(1);
         let token = self.open_generation;
-        load_task(token, path.to_path_buf(), startup)
+        load_task(
+            token,
+            path.to_path_buf(),
+            startup,
+            self.recovery_root.clone(),
+        )
     }
 
     pub(super) fn begin_save_as_dialog(
@@ -449,7 +475,7 @@ impl App {
             return Task::none();
         }
         match path {
-            Some(path) => self.begin_open_with_recovery(&path),
+            Some(path) => self.begin_open_path(&path, false),
             None => {
                 // Cancelling the Open dialog never discards the current project.
                 self.pending_destructive = None;
@@ -743,65 +769,29 @@ impl Drop for App {
 }
 
 impl App {
-    pub(crate) fn initialize_recovery_state(&mut self) -> Task<Message> {
-        let Some(root) = self.recovery_root.clone() else {
-            return Task::none();
-        };
-        if let Some(session_id) =
-            std::env::var_os("KERFRAME_RECOVERY_SESSION").filter(|value| !value.is_empty())
-        {
-            let session_id = session_id.to_string_lossy();
-            let candidates = scan_recovery_candidates(&root, None);
-            if let Some(candidate) = candidates
-                .into_iter()
-                .find(|candidate| candidate.meta.session_id == session_id)
-            {
-                return self.restore_recovered_candidate(candidate, true);
-            }
-            tracing::warn!(
-                session = %session_id,
-                "KERFRAME_RECOVERY_SESSION did not match a valid recovery candidate"
-            );
-            self.record_action_warning(
-                "GPU device reset, but the recovery session could not be restored".to_owned(),
-            );
-            return Task::none();
+    pub(crate) fn initialize_recovery_state(&mut self, candidates: Vec<RecoveryCandidate>) {
+        if candidates.is_empty() {
+            self.attach_autosave_current(self.project_path.clone(), false, None);
+        } else {
+            self.recovery_prompt = Some(RecoveryPromptState {
+                candidates,
+                requested_path: self.project_path.clone(),
+            });
         }
-        if let Some(path) = self.project_path.clone() {
-            let candidates = scan_recovery_candidates(&root, Some(&path));
-            if candidates.is_empty() {
-                self.attach_autosave_current(Some(path), false, None);
-                return Task::none();
-            }
+    }
+
+    pub(super) fn recovery_found(
+        &mut self,
+        token: u64,
+        path: PathBuf,
+        candidates: Vec<RecoveryCandidate>,
+    ) {
+        if token == self.open_generation {
             self.recovery_prompt = Some(RecoveryPromptState {
                 candidates,
                 requested_path: Some(path),
             });
-            return Task::none();
         }
-        let candidates = scan_recovery_candidates(&root, None);
-        if !candidates.is_empty() {
-            self.recovery_prompt = Some(RecoveryPromptState {
-                candidates,
-                requested_path: None,
-            });
-        }
-        Task::none()
-    }
-
-    pub(super) fn begin_open_with_recovery(&mut self, path: &Path) -> Task<Message> {
-        if let Some(root) = self.recovery_root.clone() {
-            let candidates = scan_recovery_candidates(&root, Some(path));
-            if !candidates.is_empty() {
-                self.open_generation = self.open_generation.wrapping_add(1);
-                self.recovery_prompt = Some(RecoveryPromptState {
-                    candidates,
-                    requested_path: Some(path.to_path_buf()),
-                });
-                return Task::none();
-            }
-        }
-        self.begin_open_path(path, false)
     }
 
     pub(super) fn recovery_recover(&mut self, index: usize) -> Task<Message> {
@@ -812,31 +802,46 @@ impl App {
         else {
             return Task::none();
         };
-        self.restore_recovered_candidate(candidate, false)
+        self.open_generation = self.open_generation.wrapping_add(1);
+        let token = self.open_generation;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || load_recovered_project(&candidate))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|value| value.map(Box::new).map_err(|error| error.to_string()))
+            },
+            move |result| Message::RecoveryLoaded {
+                token,
+                index,
+                result,
+            },
+        )
     }
 
-    fn restore_recovered_candidate(
+    pub(super) fn recovery_loaded(
         &mut self,
-        candidate: RecoveryCandidate,
-        after_device_lost: bool,
+        token: u64,
+        index: usize,
+        result: Result<Box<RecoveredProject>, String>,
     ) -> Task<Message> {
-        let recovered = match load_recovered_project(&candidate) {
-            Ok(recovered) => recovered,
+        if token != self.open_generation {
+            return Task::none();
+        }
+        let Some(candidate) = self
+            .recovery_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.candidates.get(index).cloned())
+        else {
+            return Task::none();
+        };
+        let recovered = match result {
+            Ok(project) => *project,
             Err(error) => {
-                tracing::warn!(%error, session = %candidate.session_dir.display(), "recovery failed");
                 self.record_action_warning(format!("Recovery failed: {error}"));
                 return Task::none();
             }
         };
-        self.install_recovered_project(candidate, recovered, after_device_lost)
-    }
-
-    fn install_recovered_project(
-        &mut self,
-        candidate: RecoveryCandidate,
-        recovered: RecoveredProject,
-        after_device_lost: bool,
-    ) -> Task<Message> {
         let original_path = recovered
             .original_project_path
             .clone()
@@ -865,31 +870,10 @@ impl App {
         if let Some(path) = original_path.clone() {
             self.record_recent(path);
         }
-        let Some(handle) = self.autosave.clone() else {
-            return self.finish_recovery_ui(&warnings, after_device_lost);
-        };
-        handle.attach_project(
-            Arc::clone(&self.snapshot),
-            original_path,
-            self.snapshot.revision(),
-            true,
-            Some(candidate.session_dir),
-        );
-        self.finish_recovery_ui(&warnings, after_device_lost)
-    }
-
-    fn finish_recovery_ui(
-        &mut self,
-        warnings: &[String],
-        after_device_lost: bool,
-    ) -> Task<Message> {
+        self.attach_autosave_current(original_path, true, Some(candidate.session_dir));
         self.publish_export_snapshot();
         self.sync_timeline_media();
-        if after_device_lost {
-            self.record_action_warning(
-                "GPU device was reset; project recovered, save with Ctrl+S".to_owned(),
-            );
-        } else if !warnings.is_empty() {
+        if !warnings.is_empty() {
             self.record_action_warning(format!("Project recovered: {}", warnings.join("; ")));
         } else {
             self.notify("Project recovered".to_owned(), None);
@@ -897,83 +881,70 @@ impl App {
         self.restart_preview_for_project("project_recovered")
     }
 
-    pub(super) fn recovery_discard(&mut self, index: usize) -> Task<Message> {
+    pub(super) fn recovery_discard(&mut self, index: Option<usize>) -> Task<Message> {
         let Some(prompt) = self.recovery_prompt.as_mut() else {
             return Task::none();
         };
-        if index >= prompt.candidates.len() {
-            return Task::none();
-        }
-        let candidate = prompt.candidates.remove(index);
-        if let Err(error) = discard_session(&candidate.session_dir) {
-            tracing::warn!(session = %candidate.session_dir.display(), %error, "failed to discard recovery session");
-        }
-        if !prompt.candidates.is_empty() {
-            return Task::none();
-        }
-        let requested = prompt.requested_path.clone();
-        self.recovery_prompt = None;
-        let original = requested.or(candidate.meta.original_project_path);
-        self.open_original_after_discard(original)
-    }
-
-    pub(super) fn recovery_discard_all(&mut self) -> Task<Message> {
-        let Some(prompt) = self.recovery_prompt.take() else {
-            return Task::none();
+        let discarded = match index {
+            Some(index) if index < prompt.candidates.len() => vec![prompt.candidates.remove(index)],
+            Some(_) => return Task::none(),
+            None => std::mem::take(&mut prompt.candidates),
         };
-        let fallback_original = prompt
-            .candidates
-            .iter()
-            .find_map(|candidate| candidate.meta.original_project_path.clone());
-        for candidate in &prompt.candidates {
-            if let Err(error) = discard_session(&candidate.session_dir) {
-                tracing::warn!(session = %candidate.session_dir.display(), %error, "failed to discard recovery session");
-            }
-        }
-        let original = prompt.requested_path.or(fallback_original);
-        self.open_original_after_discard(original)
+        self.open_generation = self.open_generation.wrapping_add(1);
+        let token = self.open_generation;
+        let finished = prompt.candidates.is_empty();
+        let requested = prompt.requested_path.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    for candidate in discarded {
+                        discard_session(&candidate.session_dir)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if finished && let Some(path) = requested {
+                        let project = load_project_file(&path).map_err(|error| {
+                            format!("Original project could not be opened: {error}")
+                        })?;
+                        return Ok(Some((path, Box::new(project))));
+                    }
+                    Ok(None)
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+            },
+            move |result| Message::RecoveryDiscarded { token, result },
+        )
     }
 
-    fn open_original_after_discard(&mut self, original: Option<PathBuf>) -> Task<Message> {
-        let mut open_warning = None;
-        if let Some(path) = original {
-            match load_project_file(&path) {
-                Ok(project) => {
-                    let saved = project.clone();
-                    if let Ok(_snapshot) = self.load_project(project) {
-                        self.project_path = Some(path.clone());
-                        self.project_dir = path
-                            .parent()
-                            .filter(|parent| !parent.as_os_str().is_empty())
-                            .map(Path::to_path_buf);
-                        self.saved_project = Some(saved);
-                        self.recovered = false;
-                        self.show_welcome = false;
-                        self.action_error = None;
-                        self.unsaved_prompt = None;
-                        self.pending_destructive = None;
-                        self.project_settings = None;
-                        self.invalidate_in_flight_saves();
-                        self.record_recent(path.clone());
-                        self.attach_autosave_current(Some(path), false, None);
-                        self.publish_export_snapshot();
-                        self.notify_missing_media(None);
-                        self.notify("Project opened".into(), None);
-                        self.sync_timeline_media();
-                        return self.restart_preview_for_project("project_discarded");
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "original project failed to load after discard");
-                    open_warning = Some(format!("Original project could not be opened: {error}"));
-                }
+    pub(super) fn recovery_discarded(
+        &mut self,
+        token: u64,
+        result: Result<Option<(PathBuf, Box<Project>)>, String>,
+    ) -> Task<Message> {
+        if token != self.open_generation {
+            return Task::none();
+        }
+        if self
+            .recovery_prompt
+            .as_ref()
+            .is_some_and(|prompt| !prompt.candidates.is_empty())
+        {
+            if let Err(error) = result {
+                self.record_action_warning(error);
+            }
+            return Task::none();
+        }
+        self.recovery_prompt = None;
+        match result {
+            Ok(Some((path, project))) => self.handle_open_finished(token, path, Ok(project)),
+            Ok(None) => self.show_blank_welcome(),
+            Err(error) => {
+                let task = self.show_blank_welcome();
+                self.record_action_warning(error);
+                task
             }
         }
-        let task = self.show_blank_welcome();
-        if let Some(warning) = open_warning {
-            self.record_action_warning(warning);
-        }
-        task
     }
 
     fn show_blank_welcome(&mut self) -> Task<Message> {
@@ -991,7 +962,7 @@ impl App {
         self.unsaved_prompt = None;
         self.pending_destructive = None;
         self.project_settings = None;
-        self.detach_autosave_clean();
+        self.attach_autosave_current(None, false, None);
         self.publish_export_snapshot();
         self.restart_preview_for_project("project_discarded")
     }

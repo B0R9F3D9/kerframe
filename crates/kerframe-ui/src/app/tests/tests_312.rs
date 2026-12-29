@@ -1,12 +1,16 @@
-//! Task 3.12 coverage: crash recovery modal state machine and Settings autosave wiring.
+//! Crash recovery modal state and autosave settings.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use iced::futures::StreamExt;
+use kerframe_core::persistence::recovery::{
+    RECOVERY_SCHEMA_VERSION, RecoveryMeta, SessionLock, file_fingerprint, normalize_project_path,
+    project_key_for_path, unix_now_s, write_checkpoint, write_session_meta,
+};
 use kerframe_core::{
-    ArcSwapOption, CanvasSettings, Project, RecoveryMeta, SessionLock, SessionState,
-    file_fingerprint, load_project_file, normalize_project_path, project_key_for_path,
-    save_project_atomic, unix_now_s, write_checkpoint, write_session_meta,
+    ArcSwapOption, CanvasSettings, Project, SessionState, load_project_file, save_project_atomic,
+    scan_recovery_candidates,
 };
 
 use super::super::{
@@ -15,6 +19,21 @@ use super::super::{
 use crate::settings::Settings;
 use crate::settings_modal::{SettingsField, SettingsMessage};
 use crate::theme::ThemeRegistry;
+
+fn finish_io(app: &mut App, message: Message) -> Result<(), Box<dyn std::error::Error>> {
+    let task = app.update(message);
+    let mut stream = iced_runtime::task::into_stream(task).ok_or("missing I/O task")?;
+    tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(async {
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(message) = action {
+                    let _ = app.update(message);
+                }
+            }
+        });
+    Ok(())
+}
 
 fn app_with_original(project: &Project, path: &Path) -> Result<App, Box<dyn std::error::Error>> {
     let app = App::try_from_editor_options(
@@ -40,7 +59,7 @@ fn write_crash_session(
     let dir = recovery_root.join(session_id.replace(' ', "-"));
     let lock = SessionLock::try_acquire(&dir)?.ok_or("crash session lock busy")?;
     let meta = RecoveryMeta {
-        schema_version: kerframe_core::RECOVERY_SCHEMA_VERSION,
+        schema_version: RECOVERY_SCHEMA_VERSION,
         session_id,
         project_key: project_key_for_path(Some(original_path)),
         original_project_path: Some(normalize_project_path(original_path)),
@@ -74,13 +93,18 @@ fn recover_transitions_to_recovered_guards_unsaved_and_saves_explicitly()
 
     let mut app = app_with_original(&original, &original_path)?;
     app.autosave_target = Arc::new(ArcSwapOption::empty());
-    assert!(app.enable_autosave_paths(recovery_root, dir.path().join("autosaves")));
-    let _ = app.initialize_recovery_state();
+    let _service = app
+        .enable_autosave_paths(recovery_root, dir.path().join("autosaves"))
+        .ok_or("autosave service")?;
+    app.initialize_recovery_state(scan_recovery_candidates(
+        app.recovery_root.as_deref().ok_or("recovery root")?,
+        app.project_path(),
+    ));
     assert!(app.recovery_prompt.is_some(), "crash candidate must prompt");
     assert_eq!(app.save_state(), SaveState::Saved);
 
     app.startup_project_path = Some(dir.path().join("previous.kerframe.json"));
-    let _ = app.update(Message::RecoveryRecover(0));
+    finish_io(&mut app, Message::RecoveryRecover(0))?;
     assert!(app.startup_project_path.is_none());
     assert!(app.recovery_prompt.is_none());
     assert_eq!(app.save_state(), SaveState::Recovered);
@@ -140,10 +164,15 @@ fn discard_removes_session_and_loads_original_saved() -> Result<(), Box<dyn std:
 
     let mut app = app_with_original(&crashed, &original_path)?;
     app.autosave_target = Arc::new(ArcSwapOption::empty());
-    assert!(app.enable_autosave_paths(recovery_root, dir.path().join("autosaves")));
-    let _ = app.initialize_recovery_state();
+    let _service = app
+        .enable_autosave_paths(recovery_root, dir.path().join("autosaves"))
+        .ok_or("autosave service")?;
+    app.initialize_recovery_state(scan_recovery_candidates(
+        app.recovery_root.as_deref().ok_or("recovery root")?,
+        app.project_path(),
+    ));
     assert!(app.recovery_prompt.is_some());
-    let _ = app.update(Message::RecoveryDiscard(0));
+    finish_io(&mut app, Message::RecoveryDiscard(0))?;
     assert!(app.recovery_prompt.is_none());
     assert!(!crash_dir.exists());
     assert_eq!(app.snapshot().project().metadata.name, "Original");
@@ -167,8 +196,13 @@ fn escape_does_not_discard_recovery_session() -> Result<(), Box<dyn std::error::
 
     let mut app = app_with_original(&original, &original_path)?;
     app.autosave_target = Arc::new(ArcSwapOption::empty());
-    assert!(app.enable_autosave_paths(recovery_root, dir.path().join("autosaves")));
-    let _ = app.initialize_recovery_state();
+    let _service = app
+        .enable_autosave_paths(recovery_root, dir.path().join("autosaves"))
+        .ok_or("autosave service")?;
+    app.initialize_recovery_state(scan_recovery_candidates(
+        app.recovery_root.as_deref().ok_or("recovery root")?,
+        app.project_path(),
+    ));
     assert!(app.recovery_prompt.is_some());
     let _ = app.update(Message::Action(Action::Close));
     assert!(
@@ -199,7 +233,9 @@ fn settings_general_validates_and_persists_autosave_controls_immediately()
     )?;
     app.autosave_target = Arc::new(ArcSwapOption::empty());
     app.enable_persistence_paths(Some(settings_path.clone()), None);
-    assert!(app.enable_autosave_paths(dir.path().join("recovery"), dir.path().join("autosaves")));
+    let _service = app
+        .enable_autosave_paths(dir.path().join("recovery"), dir.path().join("autosaves"))
+        .ok_or("autosave service")?;
     let _ = app.update(Message::Settings(SettingsMessage::Open));
 
     let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
@@ -243,5 +279,77 @@ fn settings_general_validates_and_persists_autosave_controls_immediately()
     assert_eq!(persisted.general.autosave_interval_s, 15);
     assert_eq!(persisted.general.autosave_depth, 3);
     app.flush_autosave_and_close();
+    Ok(())
+}
+
+#[test]
+fn untitled_edits_are_recoverable_after_startup_and_welcome_discard()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kerframe_core::{EditCommand, EditSource, Track, TrackId, TrackKind, Transaction};
+    for decision in [
+        None,
+        Some(Message::RecoveryDiscard(0)),
+        Some(Message::RecoveryDiscardAll),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("recovery");
+        let project = Project::new(CanvasSettings::default());
+        let original = dir.path().join("other.kerframe.json");
+        if decision.is_some() {
+            save_project_atomic(&project, &original)?;
+            write_crash_session(&root, &original, &project)?;
+        }
+        let mut app = App::from_settings(Settings::default(), ThemeRegistry::builtin());
+        app.autosave_target = Arc::new(ArcSwapOption::empty());
+        let service = app
+            .enable_autosave_paths(root.clone(), dir.path().join("autosaves"))
+            .ok_or("service")?;
+        app.initialize_recovery_state(scan_recovery_candidates(&root, None));
+        if let Some(message) = decision {
+            finish_io(&mut app, message)?;
+            assert!(app.show_welcome());
+        }
+        assert!(app.project_path().is_none());
+        let _ = app.update(Message::DismissWelcome);
+        app.apply_transaction(Transaction::new(
+            "Track",
+            EditSource::Human,
+            vec![EditCommand::AddTrack {
+                track: Track::new(TrackId::from("new"), TrackKind::Video, "New"),
+            }],
+        ))?;
+        service.shutdown_thread();
+        let candidates = scan_recovery_candidates(&root, None);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].meta.original_project_path, None);
+        let recovered = kerframe_core::load_recovered_project(&candidates[0])?;
+        assert_eq!(&recovered.project, app.snapshot().project());
+    }
+    Ok(())
+}
+
+#[test]
+fn close_during_open_recovery_allows_unsaved_cancel() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("recovery");
+    let project = Project::new(CanvasSettings::default());
+    let other = dir.path().join("other.kerframe.json");
+    let session = write_crash_session(&root, &other, &project)?;
+    let mut app = app_with_original(&project, &dir.path().join("current.kerframe.json"))?;
+    app.recovery_root = Some(root);
+    app.recovered = true;
+    let _ = app.update(Message::OpenRecent(other));
+    finish_io(
+        &mut app,
+        Message::UnsavedDecision(UnsavedDecision::DontSave),
+    )?;
+    assert!(app.recovery_prompt.is_some());
+    let _ = app.update(Message::CloseRequested);
+    assert_eq!(app.unsaved_prompt(), Some(&DestructiveIntent::CloseWindow));
+    let _ = app.update(Message::UnsavedDecision(UnsavedDecision::Cancel));
+    assert!(app.unsaved_prompt().is_none());
+    assert!(app.recovery_prompt.is_none());
+    assert!(app.is_project_dirty());
+    assert!(session.exists());
     Ok(())
 }
