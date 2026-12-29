@@ -188,10 +188,26 @@ impl App {
                 .push(divider())
         }
 
-        if w > 920. {
-            bar = bar.push(self.label("MCP: off")).push(divider())
-        }
-
+        use crate::mcp_bridge::McpBridgeStatus as Mcp;
+        let (label, color) = match &self.mcp.status {
+            Mcp::Disabled => ("MCP off".to_owned(), ui.text_muted),
+            Mcp::Starting => ("MCP …".to_owned(), ui.text_muted),
+            Mcp::Error(_) => ("MCP err".to_owned(), ui.danger),
+            Mcp::Socket(_) => ("MCP ipc ●".to_owned(), ui.success),
+            Mcp::Loopback { endpoint, .. } => (
+                format!("MCP :{} ●", endpoint.rsplit(':').next().unwrap_or_default()),
+                ui.success,
+            ),
+        };
+        let mcp = tooltip(
+            button(self.label(label).color(color.to_iced()))
+                .padding([0., 8. * s])
+                .style(|_, st| style::button_ghost(&self.tokens, st))
+                .on_press(Message::OpenMcp),
+            self.label(self.mcp.status.description()),
+            tooltip::Position::Top,
+        )
+        .style(|_| style::tooltip_box(&self.tokens));
         let hint = self.telemetry_hint(x);
 
         let info = tooltip(
@@ -215,7 +231,7 @@ impl App {
         .style(|_, st| style::button_ghost(&self.tokens, st))
         .on_press(Message::ToggleJobs);
 
-        container(row![info, jobs].align_y(iced::Center))
+        container(row![info, mcp, jobs].align_y(iced::Center))
             .width(Fill)
             .center_y(22. * s)
             .clip(true)

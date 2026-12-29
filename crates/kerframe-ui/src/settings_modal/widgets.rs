@@ -117,6 +117,11 @@ pub(super) fn input<'a>(a: &'a State, t: &'a Theme, f: F, hint: &str, width: f32
         .style(move |_, status| {
             style::input_numeric(t, matches!(status, text_input::Status::Focused { .. }))
         });
+    let field = if f == F::McpLoopbackPort {
+        field.on_submit(M::CommitMcpPort(a.text(f).to_owned()))
+    } else {
+        field
+    };
     let mut c = Column::new().push(field).spacing(3. * s);
     if let Some(error) = a.error(f) {
         c = c.push(

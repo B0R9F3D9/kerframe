@@ -423,20 +423,29 @@ fn mcp_session_token_is_memory_only_and_never_serialized() -> Result<(), Box<dyn
     let path = dir.path().join("settings.json");
     let mut app = settings_app(Settings::default())?;
     app.enable_persistence_paths(Some(path.clone()), None);
-    let token = app.mcp_session_token().to_owned();
-    assert!(token.starts_with("kf_"));
-    assert!(token.len() >= 16);
-    let _ = app.update(Message::Settings(SettingsMessage::Open));
+    use crate::mcp_bridge::{McpBridgeStatus, UiEvent};
+    let token = "ab".repeat(32);
+    let _ = app.update(Message::OpenMcp);
     let state = app.settings_modal_state().ok_or("modal state")?;
-    assert_eq!(state.mcp_token, token);
-    assert!(state.mcp_snippet().contains(&token));
-
+    assert_eq!(state.tab, SettingsTab::Mcp);
+    assert!(state.mcp.status.snippet().is_none());
+    app.mcp_event(UiEvent::Status {
+        generation: 0,
+        status: McpBridgeStatus::Loopback {
+            endpoint: "127.0.0.1:49123".into(),
+            token: Arc::new(zeroize::Zeroizing::new(token.clone())),
+        },
+    });
+    assert!(!format!("{:?}", app.mcp).contains(&token));
     let _ = app.update(Message::Settings(SettingsMessage::SetMcpTransport(
         McpTransport::LoopbackTcp,
     )));
     let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
         SettingsField::McpLoopbackPort,
         "9433".to_owned(),
+    )));
+    let _ = app.update(Message::Settings(SettingsMessage::CommitMcpPort(
+        "9433".into(),
     )));
     let writer = app.settings_writer.clone().ok_or("persistence writer")?;
     assert!(writer.wait_idle(Duration::from_secs(2)));
@@ -451,14 +460,19 @@ fn mcp_session_token_is_memory_only_and_never_serialized() -> Result<(), Box<dyn
     assert_eq!(saved.mcp.transport, McpTransport::LoopbackTcp);
     assert_eq!(saved.mcp.loopback_port, 9433);
     let state = app.settings_modal_state().ok_or("modal state")?;
-    assert!(state.mcp_snippet().contains("9433"));
-    assert!(state.mcp_snippet().contains(&token));
+    let config: serde_json::Value =
+        serde_json::from_str(&state.mcp.status.snippet().ok_or("snippet")?)?;
+    assert_eq!(
+        config["mcpServers"]["kerframe"]["url"],
+        "http://127.0.0.1:49123/mcp"
+    );
+    assert!(config.to_string().contains(&token));
 
     let _ = app.update(Message::Settings(SettingsMessage::Close));
     let _ = app.update(Message::Settings(SettingsMessage::Open));
     assert_eq!(
         app.settings_modal_state()
-            .map(|state| state.mcp_token.as_str()),
+            .and_then(|state| state.mcp.status.token()),
         Some(token.as_str()),
         "per-session token stays stable across modal reopen"
     );

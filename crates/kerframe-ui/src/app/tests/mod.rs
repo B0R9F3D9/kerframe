@@ -209,7 +209,7 @@ fn timeline_wheel(
     )
 }
 
-fn move_test_project() -> Project {
+pub(super) fn move_test_project() -> Project {
     let mut project = Project::new(CanvasSettings {
         fps: Rational::new(30, 1),
         ..CanvasSettings::default()

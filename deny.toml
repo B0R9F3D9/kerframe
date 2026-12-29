@@ -11,6 +11,11 @@ targets = [
 ignore = []
 
 [licenses]
+# Windows named pipe support in interprocess.
+exceptions = [
+    { name = "doctest-file", allow = ["0BSD"] },
+    { name = "recvmsg", allow = ["0BSD"] },
+]
 # Only MIT-compatible licenses for Rust crates.
 allow = [
     "MIT",

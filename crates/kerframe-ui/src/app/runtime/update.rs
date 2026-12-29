@@ -612,7 +612,8 @@ impl App {
         if self.recovery_prompt.is_some()
             && !matches!(
                 message,
-                Message::RecoveryLoaded { .. }
+                Message::Mcp(_)
+                    | Message::RecoveryLoaded { .. }
                     | Message::RecoveryDiscarded { .. }
                     | Message::RecoveryRecover(_)
                     | Message::RecoveryDiscard(_)
@@ -684,6 +685,10 @@ impl App {
     }
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
+        if let Message::Mcp(delivery) = &message {
+            self.mcp_delivery(delivery);
+            return Task::none();
+        }
         if matches!(message, Message::TelemetryTick | Message::MemoryPurged(_)) {
             return self.hud_event(&message);
         }
@@ -880,6 +885,14 @@ impl App {
             | Message::ClearFinished
             | Message::CancelJob(_) => self.hud_event(&message),
             Message::ExportModal(message) => self.export_modal_message(message),
+            Message::Mcp(_) => Task::none(),
+            Message::OpenMcp => {
+                let task = self.open_settings_modal(false);
+                if let Some(modal) = &mut self.settings_modal {
+                    modal.tab = crate::settings_modal::SettingsTab::Mcp;
+                }
+                task
+            }
             Message::ExportStatus(status) => self.export_status_event(status),
             Message::Palette(event) => self.palette_event(event, Self::handle_message),
             Message::Settings(settings_message) => self.handle_settings_message(settings_message),

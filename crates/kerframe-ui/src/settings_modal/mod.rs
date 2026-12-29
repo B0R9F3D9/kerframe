@@ -4,10 +4,9 @@
 //! into `AppSettings` and persisted to `settings.json`. The per-session MCP token is generated
 //! in memory and is intentionally absent from every serializable type in this module.
 
+use crate::mcp_bridge::McpView;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use kerframe_audio::{AudioHostInfo, AudioOutputConfig};
 use kerframe_core::{
@@ -295,6 +294,7 @@ pub enum SettingsMessage {
     SelectTab(SettingsTab),
     ResetTab,
     TextChanged(SettingsField, String),
+    CommitMcpPort(String),
     SetMatchFirstClip(MatchFirstClipPolicy),
     SetStartup(StartupBehavior),
     SetColorSpace(ColorSpace),
@@ -404,7 +404,7 @@ pub struct SettingsModalState {
     fitted_tokens: Option<crate::theme::ThemeTokens>,
     pub loading_frame: usize,
     pub keymap_editing: Option<String>,
-    pub mcp_token: String,
+    pub mcp: McpView,
     pub test_tone_active: bool,
     pub status: Option<String>,
     pub copied_at: Option<std::time::Instant>,
@@ -417,7 +417,7 @@ impl SettingsModalState {
     pub fn new(
         settings: &AppSettings,
         theme_ids: Vec<String>,
-        mcp_token: String,
+        mcp: McpView,
         gpu_diagnostics: Option<GpuDiagnosticDetails>,
     ) -> Self {
         let mut state = Self {
@@ -450,7 +450,7 @@ impl SettingsModalState {
             fitted_tokens: None,
             loading_frame: 0,
             keymap_editing: None,
-            mcp_token,
+            mcp,
             test_tone_active: false,
             status: None,
             copied_at: None,
@@ -540,25 +540,6 @@ impl SettingsModalState {
     #[must_use]
     pub fn audio_config(&self) -> AudioOutputConfig {
         AudioOutputConfig::from_hardware(&self.draft.hardware)
-    }
-
-    /// Read-only MCP client snippet containing the in-memory session token.
-    #[must_use]
-    pub fn mcp_snippet(&self) -> String {
-        let (transport, port_args) = match self.draft.mcp.transport {
-            McpTransport::Socket => ("socket", String::new()),
-            McpTransport::LoopbackTcp => (
-                "tcp",
-                format!(
-                    ",\n        \"--port\", \"{}\"",
-                    self.draft.mcp.loopback_port
-                ),
-            ),
-        };
-        format!(
-            "{{\n  \"mcpServers\": {{\n    \"kerframe\": {{\n      \"command\": \"kerframe\",\n      \"args\": [\"mcp\", \"--transport\", \"{transport}\"{port_args}],\n      \"env\": {{\n        \"KERFRAME_MCP_TOKEN\": \"{}\"\n      }}\n    }}\n  }}\n}}",
-            self.mcp_token
-        )
     }
 }
 
@@ -674,28 +655,6 @@ fn format_field(settings: &AppSettings, field: SettingsField) -> Option<String> 
         | SettingsField::KeymapChord => return None,
     };
     Some(value)
-}
-
-static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Generates a per-session bearer token held exclusively in memory.
-#[must_use]
-pub fn fresh_mcp_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos() as u64);
-    let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut a = nanos ^ (u64::from(std::process::id()) << 32) ^ counter.rotate_left(17);
-    let mut b = a.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let splitmix = |mut value: u64| {
-        value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    };
-    a = splitmix(a);
-    b = splitmix(b ^ a);
-    format!("kf_{a:016x}{b:016x}")
 }
 
 /// Maps core scrub preview scale into the renderer's preview scale enum.

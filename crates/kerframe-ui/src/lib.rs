@@ -16,6 +16,8 @@ pub mod gpu_runtime;
 pub mod jobs;
 #[path = "support/macos.rs"]
 pub mod macos;
+#[path = "support/mcp_bridge.rs"]
+pub mod mcp_bridge;
 #[path = "support/persist.rs"]
 pub mod persist;
 pub mod player;

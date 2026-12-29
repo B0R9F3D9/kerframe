@@ -8,6 +8,7 @@ pub use runtime::inspector::{
 };
 mod headers;
 mod importing;
+use crate::mcp_bridge;
 mod media_panel;
 mod model;
 mod panels;
@@ -239,6 +240,8 @@ pub(super) struct ProjectSettingsDraft {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
+    Mcp(mcp_bridge::Delivery),
+    OpenMcp,
     ToggleTelemetry,
     ToggleJobs,
     CloseHud,
@@ -671,7 +674,8 @@ pub struct App {
     settings: Settings,
     boot_hardware: kerframe_core::HardwareSettings,
     settings_modal: Option<SettingsModalState>,
-    mcp_session_token: String,
+    mcp: mcp_bridge::McpView,
+    mcp_bridge: Option<mcp_bridge::Bridge>,
     theme_registry: ThemeRegistry,
     theme_generation: u64,
     timeline_cache: canvas::Cache,
@@ -1073,7 +1077,7 @@ impl App {
         )
     }
 
-    /// Active pointer edit for a future MCP `BusyInteractiveEdit` guard.
+    /// Active pointer edit for the MCP `BusyInteractiveEdit` guard.
     #[must_use]
     pub fn active_interactive_edit(&self) -> Option<ActiveInteractiveEdit> {
         self.preview_controller.active_edit()
