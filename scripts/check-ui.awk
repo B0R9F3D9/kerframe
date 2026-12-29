@@ -25,8 +25,9 @@ FNR == 1 {
     if (update && code ~ /(^|[^[:alnum:]_])Element[[:space:]]*</)
         violation("Element belongs in app/view/")
 
-    sub(/^.*[;{}]/, "", code)
-    prefix = substr(code, length(code) > 160 ? length(code) - 159 : 1)
+    # Apple awk can split a UTF-8 character when substr truncates by byte.
+    prefix = length(code) > 160 ? $0 : code
+    sub(/^.*[;{}]/, "", prefix)
 }
 
 END { exit failed }
