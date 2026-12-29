@@ -3,12 +3,12 @@ use std::sync::atomic::Ordering;
 use kerframe_core::{AssetId, TimeUs};
 use kerframe_media::{AssetFingerprint, MediaError, PeaksLevel};
 
-use super::visibility::resolve_keyframe_pts;
 use super::{
     ATLAS_TILE_BYTES, AssetKeyframes, AssetMediaState, AssetSourceIdentity, FilmstripAtlas,
     FilmstripTileUpdate, MAX_PEAKS_CACHE_BYTES, MAX_RESOLVED_TARGETS_PER_ASSET, PendingThumbnail,
     ThumbResolution, TileKey, TimelineMediaState,
 };
+use kerframe_session::timeline_media::resolve_keyframe_pts;
 use std::sync::Arc;
 
 impl TimelineMediaState {

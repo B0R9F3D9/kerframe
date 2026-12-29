@@ -9,7 +9,6 @@ use crate::fonts;
 use crate::style;
 use crate::theme::ThemeTokens;
 use crate::timeline_media::TimelineMediaService;
-use crate::transport::Transport;
 #[cfg(test)]
 use iced::Element;
 use iced::advanced::graphics::geometry::Renderer as GeometryRenderer;
@@ -20,6 +19,7 @@ use iced::advanced::{
 use iced::{Fill, Length, Theme};
 use iced::{Point, Rectangle, Size, mouse, widget::canvas};
 use kerframe_core::{AssetKind, TimeUs};
+use kerframe_session::playback::transport::Transport;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;

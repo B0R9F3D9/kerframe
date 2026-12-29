@@ -260,7 +260,7 @@ impl App {
         {
             ProgramTransition::Enter => {
                 if self.active_interactive_edit().is_some_and(|edit| {
-                    edit.kind == crate::preview_control::InteractiveEditKind::Gizmo
+                    edit.kind == kerframe_session::playback::preview_control::InteractiveEditKind::Gizmo
                 }) {
                     self.preview_controller.cancel_interactions(true);
                 }

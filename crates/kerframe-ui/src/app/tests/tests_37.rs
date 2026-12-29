@@ -6,12 +6,12 @@ use super::*;
 use crate::player::overlay::{
     GizmoEdit, GizmoEditValue, OverlayState, PlayerOverlayProgram, SafeZoneMode, fit_control_target,
 };
-use crate::preview_control::InteractiveEditKind;
 use iced::widget::shader;
 use kerframe_core::{
     Animated, Clip, ClipId, FitMode, Interpolation, Keyframe, Rational, TextClipData, TrackId,
     TrackKind, Vec2,
 };
+use kerframe_session::playback::preview_control::InteractiveEditKind;
 use std::sync::Arc;
 
 fn gizmo_project() -> Project {

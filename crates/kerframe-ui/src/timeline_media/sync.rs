@@ -7,15 +7,14 @@ use kerframe_media::{
     select_peaks_level_for_span,
 };
 
-use super::visibility::{
-    VisibleClip, clip_source_range, filmstrip_slot_plans, resolve_keyframe_pts,
-};
+use super::visibility::{VisibleClip, filmstrip_slot_plans};
 use super::{
     AssetMediaState, AssetSourceIdentity, MAX_FILMSTRIP_SLOTS_TOTAL, MAX_PENDING_PEAKS,
     MAX_PENDING_THUMBNAILS, MAX_THUMBNAIL_TARGETS_PER_BATCH, MediaEvent, PeakJobStart,
     PeaksLevelKey, PendingPeak, PendingThumbnail, SyncPlan, TIMELINE_PEAK_STEP_MS, ThumbJobStart,
     ThumbResolution, TileKey, TimelineMediaState, TimelineViewport, VisibleAsset,
 };
+use kerframe_session::timeline_media::{clip_source_range, resolve_keyframe_pts};
 
 impl TimelineMediaState {
     pub(super) fn sync_visible(

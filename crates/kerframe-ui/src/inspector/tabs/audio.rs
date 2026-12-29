@@ -22,7 +22,7 @@ use crate::app::Message;
 use crate::fonts;
 use crate::style;
 use crate::theme::ThemeTokens;
-use crate::transport::Transport;
+use kerframe_session::playback::transport::Transport;
 
 struct LufsMeter {
     tokens: ThemeTokens,

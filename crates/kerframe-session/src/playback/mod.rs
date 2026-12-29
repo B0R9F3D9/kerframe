@@ -1,8 +1,10 @@
 //! Playback adapters connecting session/audio streams with media decoding.
 
 mod audio_source;
+pub mod preview_control;
 #[cfg(feature = "playback")]
 mod stream_source;
+pub mod transport;
 
 pub use audio_source::MediaAudioSource;
 

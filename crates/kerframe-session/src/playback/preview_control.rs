@@ -16,9 +16,9 @@ use kerframe_audio::ShuttleRate;
 use kerframe_core::{ClipId, Project, ProjectSnapshot, TimeUs, TrackId};
 use kerframe_render::{PreviewBackend, PreviewOverride, PreviewRequest, PreviewScale};
 
-use crate::transport::Transport;
+use super::transport::Transport;
 
-pub(crate) const SCRUB_DEBOUNCE: Duration = Duration::from_millis(60);
+pub const SCRUB_DEBOUNCE: Duration = Duration::from_millis(60);
 const PREROLL_TIMEOUT: Duration = Duration::from_millis(45);
 const PREROLL_POLL: Duration = Duration::from_millis(2);
 
@@ -277,7 +277,7 @@ pub struct PreviewController {
     timer: Mutex<Option<JoinHandle<()>>>,
 }
 
-pub(crate) fn fit_viewport((w, h): (u32, u32), (cw, ch): (u32, u32)) -> (u32, u32) {
+pub fn fit_viewport((w, h): (u32, u32), (cw, ch): (u32, u32)) -> (u32, u32) {
     if w == 0 || h == 0 {
         return (cw, ch);
     }
@@ -342,7 +342,7 @@ impl PreviewController {
         controller
     }
 
-    pub(crate) fn set_preview_scale(&self, scale: PreviewScale) {
+    pub fn set_preview_scale(&self, scale: PreviewScale) {
         self.inner.lock_state().preview_scale = scale;
     }
 
@@ -361,7 +361,7 @@ impl PreviewController {
         self.inner.lock_state().bypass_all_fx
     }
 
-    pub(crate) fn set_viewport_size(&self, width: u32, height: u32) {
+    pub fn set_viewport_size(&self, width: u32, height: u32) {
         let mut state = self.inner.lock_state();
         state.viewport_width = width.max(1);
         state.viewport_height = height.max(1);
@@ -405,7 +405,7 @@ impl PreviewController {
     }
 
     /// Finishes a rapid programmatic seek series at the exact final frame.
-    pub(crate) fn finish_scrub_exact(&self) {
+    pub fn finish_scrub_exact(&self) {
         let mut state = self.inner.lock_state();
         state.preroll = None;
         state.clear_scrub_timer();
@@ -414,7 +414,7 @@ impl PreviewController {
     }
 
     /// Seeks the shared transport immediately and submits the exact frame (frame stepping).
-    pub(crate) fn seek_exact(&self, time_us: TimeUs) {
+    pub fn seek_exact(&self, time_us: TimeUs) {
         let mut state = self.inner.lock_state();
         state.preroll = None;
         self.inner.transport.seek(time_us);
@@ -477,12 +477,12 @@ impl PreviewController {
     }
 
     /// Updates the cached snapshot without submitting a preview request or clearing video caches.
-    pub(crate) fn on_project_changed_audio_only(&self, snapshot: Arc<ProjectSnapshot>) {
+    pub fn on_project_changed_audio_only(&self, snapshot: Arc<ProjectSnapshot>) {
         let mut state = self.inner.lock_state();
         state.snapshot = snapshot;
     }
 
-    pub(crate) fn set_backend(&self, backend: Option<Arc<dyn PreviewBackend>>) {
+    pub fn set_backend(&self, backend: Option<Arc<dyn PreviewBackend>>) {
         self.inner.lock_state().backend = backend;
     }
 
@@ -507,13 +507,11 @@ impl PreviewController {
         Some(deadline.saturating_duration_since(Instant::now()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn scrub_generation(&self) -> u64 {
+    pub fn scrub_generation(&self) -> u64 {
         self.inner.lock_state().scrub_generation
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_pending_scrub_debounce(&self) -> bool {
+    pub fn has_pending_scrub_debounce(&self) -> bool {
         self.inner.lock_state().deadline.is_some()
     }
 
@@ -537,20 +535,20 @@ impl PreviewController {
         self.inner.current_override(&state)
     }
 
-    pub(crate) fn current_request(&self) -> PreviewRequest {
+    pub fn current_request(&self) -> PreviewRequest {
         let state = self.inner.lock_state();
         self.inner.build_request(&state)
     }
 
     /// Submits the exact current preview request (programmatic transitions, commits, undo/redo).
-    pub(crate) fn submit_current(&self) {
+    pub fn submit_current(&self) {
         let mut state = self.inner.lock_state();
         self.inner.submit_locked(&mut state);
     }
 
     /// Updates the immutable snapshot after an engine change and discards every transient
     /// interaction from the previous snapshot. Does not submit a preview request.
-    pub(crate) fn on_project_changed(&self, snapshot: Arc<ProjectSnapshot>) {
+    pub fn on_project_changed(&self, snapshot: Arc<ProjectSnapshot>) {
         let mut state = self.inner.lock_state();
         state.snapshot = snapshot;
         state.active_edit = None;
@@ -562,7 +560,7 @@ impl PreviewController {
 
     /// Cancels any active gesture and/or scrub debounce. When `submit` is set, requests the exact
     /// base preview immediately so a released/rejected override never stays on screen.
-    pub(crate) fn cancel_interactions(&self, submit: bool) {
+    pub fn cancel_interactions(&self, submit: bool) {
         let mut state = self.inner.lock_state();
         state.active_edit = None;
         state.preview_project = None;
@@ -575,7 +573,7 @@ impl PreviewController {
     }
 
     /// Cancels an interactive scrub series and its timer without discarding an active move drag.
-    pub(crate) fn reset_scrub(&self) {
+    pub fn reset_scrub(&self) {
         let mut state = self.inner.lock_state();
         if state
             .active_edit

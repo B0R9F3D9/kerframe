@@ -326,9 +326,9 @@ impl App {
 
     fn handle_message_overlay_guards(&mut self, message: &Message) -> Option<Task<Message>> {
         if matches!(message, Message::Action(Action::Close))
-            && self
-                .active_interactive_edit()
-                .is_some_and(|edit| edit.kind == crate::preview_control::InteractiveEditKind::Gizmo)
+            && self.active_interactive_edit().is_some_and(|edit| {
+                edit.kind == kerframe_session::playback::preview_control::InteractiveEditKind::Gizmo
+            })
         {
             self.preview_controller.cancel_interactions(true);
             return Some(Task::none());

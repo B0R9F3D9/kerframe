@@ -137,7 +137,6 @@ pub struct Transport {
     next_command_id: AtomicU64,
     preroll_token: AtomicU64,
     preroll_anchor_us: AtomicI64,
-    #[cfg(test)]
     command_log: Mutex<Vec<PlaybackCommand>>,
     silent: ArcSwapOption<SilentClock>,
     device_unavailable: AtomicBool,
@@ -185,7 +184,6 @@ impl Transport {
             next_command_id: AtomicU64::new(1),
             preroll_token: AtomicU64::new(0),
             preroll_anchor_us: AtomicI64::new(0),
-            #[cfg(test)]
             command_log: Mutex::new(Vec::new()),
             silent: ArcSwapOption::empty(),
             device_unavailable: AtomicBool::new(false),
@@ -274,7 +272,7 @@ impl Transport {
     }
 
     #[must_use]
-    pub(crate) fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
+    pub fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.notify)
     }
 
@@ -394,7 +392,6 @@ impl Transport {
     }
 
     fn record_command(&self, command: &PlaybackCommand) {
-        #[cfg(test)]
         self.command_log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -403,8 +400,7 @@ impl Transport {
         let _ = (self, command);
     }
 
-    #[cfg(test)]
-    pub(crate) fn take_test_command_log(&self) -> Vec<PlaybackCommand> {
+    pub fn take_test_command_log(&self) -> Vec<PlaybackCommand> {
         std::mem::take(
             &mut *self
                 .command_log
@@ -1360,10 +1356,7 @@ impl Transport {
         }
         self.device_unavailable.store(false, Ordering::Release);
         let _ = channels;
-        let status = format!(
-            "Audio: {name} {}",
-            crate::format::sample_rate_khz(sample_rate)
-        );
+        let status = format!("Audio: {name} {}", sample_rate_khz(sample_rate));
         self.set_status(status.clone());
         *self
             .last_device_status
@@ -1453,6 +1446,17 @@ impl Drop for Transport {
 impl MasterClock for Transport {
     fn snapshot(&self) -> Option<ClockSample> {
         Some(self.clock_sample())
+    }
+}
+
+fn sample_rate_khz(sample_rate: u32) -> String {
+    if sample_rate.is_multiple_of(1000) {
+        format!("{} kHz", sample_rate / 1000)
+    } else {
+        let value = f64::from(sample_rate) / 1000.0;
+        let formatted = format!("{value:.3}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed} kHz")
     }
 }
 

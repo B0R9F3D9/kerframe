@@ -29,9 +29,9 @@ use kerframe_core::{
 use crate::InspectorTab;
 use crate::UiLayout;
 use crate::app::{App, Message};
-use crate::preview_control::PreviewController;
 use crate::widgets::color_picker::{ColorPickerState, parse_hex_rgba};
 use crate::{app::PanelKind, fonts, style};
+use kerframe_session::playback::preview_control::PreviewController;
 const MAX_UI_AUDIO_EFFECTS: usize = 16;
 
 /// App capabilities used by inspector views and handlers. Keeping the trait free
@@ -59,7 +59,7 @@ pub(crate) trait InspectorHost {
         &self,
         asset_id: &AssetId,
     ) -> crate::timeline_media::AssetCacheStatus;
-    fn insp_transport(&self) -> &Arc<crate::transport::Transport>;
+    fn insp_transport(&self) -> &Arc<kerframe_session::playback::transport::Transport>;
     fn insp_selected_clip_count(&self) -> usize;
     fn insp_primary_selected_clip(&self) -> Option<ClipId>;
     fn insp_apply_transaction(&mut self, tx: Transaction) -> Result<ApplyOutcome, CoreError>;
@@ -199,7 +199,7 @@ impl InspectorHost for App {
         self.timeline_media.asset_cache_status(asset_id)
     }
 
-    fn insp_transport(&self) -> &Arc<crate::transport::Transport> {
+    fn insp_transport(&self) -> &Arc<kerframe_session::playback::transport::Transport> {
         &self.transport
     }
 

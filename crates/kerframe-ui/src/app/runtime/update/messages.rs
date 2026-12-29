@@ -262,7 +262,7 @@ impl App {
             }
             Message::TogglePlayback => {
                 if self.active_interactive_edit().is_some_and(|edit| {
-                    edit.kind == crate::preview_control::InteractiveEditKind::Gizmo
+                    edit.kind == kerframe_session::playback::preview_control::InteractiveEditKind::Gizmo
                 }) && !self.transport.is_playing()
                 {
                     self.preview_controller.cancel_interactions(true);

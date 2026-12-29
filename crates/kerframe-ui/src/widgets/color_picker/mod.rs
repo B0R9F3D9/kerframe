@@ -250,7 +250,7 @@ pub(crate) struct OpenPicker {
     pub hsva: Hsva,
     pub initial_hsva: Hsva,
     pub drag_start_hsva: Option<Hsva>,
-    pub preview_token: Option<crate::preview_control::ActiveInteractiveEdit>,
+    pub preview_token: Option<kerframe_session::playback::preview_control::ActiveInteractiveEdit>,
     pub channel_mode: ChannelMode,
     pub hex_draft: Option<String>,
     pub editing_channel: Option<ChannelId>,

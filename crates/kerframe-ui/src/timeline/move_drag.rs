@@ -9,10 +9,10 @@ use kerframe_core::{
 };
 use kerframe_render::PreviewOverride;
 
-use crate::preview_control::ActiveInteractiveEdit;
 use crate::theme::ThemeTokens;
 use crate::timeline::{TimelineGeometry, TimelineViewport};
 use kerframe_core::Marker;
+use kerframe_session::playback::preview_control::ActiveInteractiveEdit;
 
 pub(super) const MOVE_DRAG_THRESHOLD_PX: f32 = 4.0;
 pub(super) const SNAP_RADIUS_PX: f32 = 8.0;
@@ -92,7 +92,7 @@ impl ClipDrag {
     pub(super) fn is_duplicate(&self) -> bool {
         self.duplicate
             || self.edit.is_some_and(|e| {
-                e.kind == crate::preview_control::InteractiveEditKind::DuplicateClips
+                e.kind == kerframe_session::playback::preview_control::InteractiveEditKind::DuplicateClips
             })
     }
     pub(super) fn is_stale(&self, revision: u64, identity: u64) -> bool {

@@ -10,15 +10,13 @@ use crate::gpu_primitives::{
 use crate::theme::ThemeTokens;
 use crate::timeline_geometry::TimelineGeometry;
 
-use super::visibility::{
-    VisibleClip, clip_source_range, filmstrip_slot_plans, resolve_keyframe_pts,
-    visible_timeline_clips,
-};
+use super::visibility::{VisibleClip, filmstrip_slot_plans, visible_timeline_clips};
 use super::{
     AssetMediaState, GpuFrameKey, MAX_FILMSTRIP_SLOTS_TOTAL, MAX_TOTAL_PEAK_BARS, PeaksLevelKey,
     TIMELINE_PEAK_STEP_MS, ThumbResolution, TileKey, TimelineGpuFrame, TimelineMediaState,
     TimelineViewport,
 };
+use kerframe_session::timeline_media::{clip_source_range, resolve_keyframe_pts};
 
 fn select_cached_peak_level(
     asset_state: &AssetMediaState,

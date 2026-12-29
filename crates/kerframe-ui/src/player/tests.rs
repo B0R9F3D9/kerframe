@@ -49,7 +49,7 @@ fn detached_frame(
 
 #[test]
 fn square_source_in_widescreen_viewport() {
-    let (w, h) = crate::preview_control::fit_viewport((1280, 720), (540, 540));
+    let (w, h) = kerframe_session::playback::preview_control::fit_viewport((1280, 720), (540, 540));
     assert_eq!((w, h), (720, 720));
     let bounds = iced::Rectangle::with_size(iced::Size::new(1280., 720.));
     let v = fit_vertices(w, h, &bounds, Color::BLACK.into_linear());
