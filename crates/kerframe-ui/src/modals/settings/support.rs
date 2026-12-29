@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use iced::Task;
-use kerframe_core::{
-    AppSettings, CacheScope, L3Category, MemoryLimit, Rational, SessionLimit, ThreadLimit,
-};
-use kerframe_media::CacheUsageSnapshot;
+use kerframe_core::Rational;
+use kerframe_core::frames::{CacheScope, L3Category};
+use kerframe_core::settings::{AppSettings, MemoryLimit, SessionLimit, ThreadLimit};
+use kerframe_session::media::CacheUsageSnapshot;
 
 use crate::modals::settings::{ExportTemplateInfo, SettingsField, SettingsMessage};
 use crate::protocol::Message;
@@ -249,9 +249,9 @@ fn apply_output_text_field(
     Ok(())
 }
 
-pub(crate) fn settings_error_text(error: &kerframe_core::SettingsError) -> String {
+pub(crate) fn settings_error_text(error: &kerframe_core::settings::SettingsError) -> String {
     match error {
-        kerframe_core::SettingsError::Invalid(message) => message.clone(),
+        kerframe_core::settings::SettingsError::Invalid(message) => message.clone(),
         other => other.to_string(),
     }
 }
@@ -333,8 +333,8 @@ pub(crate) fn refresh_cache_usage_task(
     Task::perform(
         async move {
             let scan = tokio::task::spawn_blocking(move || {
-                let root = kerframe_media::resolve_cache_root(cache_dir.as_deref());
-                kerframe_media::cache_usage_snapshot(&root, proxy_dir.as_deref())
+                let root = kerframe_session::media::resolve_cache_root(cache_dir.as_deref());
+                kerframe_session::media::cache_usage_snapshot(&root, proxy_dir.as_deref())
             })
             .await;
             jobs.finish(id, scan.as_ref().err().map(ToString::to_string));
@@ -348,7 +348,7 @@ pub(crate) fn refresh_cache_usage_task(
 pub(crate) fn refresh_audio_outputs_task() -> Task<Message> {
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(kerframe_audio::enumerate_audio_outputs)
+            tokio::task::spawn_blocking(kerframe_session::audio::enumerate_audio_outputs)
                 .await
                 .unwrap_or_default()
         },
@@ -359,7 +359,7 @@ pub(crate) fn refresh_audio_outputs_task() -> Task<Message> {
 pub(crate) fn codec_probes_task(
     jobs: crate::protocol::jobs::BackgroundJobsState,
     reset_cache: bool,
-    identity: Option<kerframe_media::CodecProbeIdentity>,
+    identity: Option<kerframe_session::media::CodecProbeIdentity>,
 ) -> Task<Message> {
     let id = jobs.start(
         crate::protocol::jobs::JobKind::CodecProbes,
@@ -367,12 +367,12 @@ pub(crate) fn codec_probes_task(
         None,
     );
     let executable = std::env::current_exe().ok();
-    let cache_path = kerframe_media::codec_probe_cache_path();
+    let cache_path = kerframe_session::media::codec_probe_cache_path();
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
                 if reset_cache {
-                    let _ = kerframe_media::reset_codec_probe_cache();
+                    let _ = kerframe_session::media::reset_codec_probe_cache();
                 }
                 let is_kerframe_cli = executable.as_ref().is_some_and(|path| {
                     path.file_stem()
@@ -381,7 +381,7 @@ pub(crate) fn codec_probes_task(
                 });
                 if is_kerframe_cli
                     && let (Some(executable), Some(identity)) = (executable, identity)
-                    && let Ok(task) = kerframe_media::spawn_codec_probe_with_refresh(
+                    && let Ok(task) = kerframe_session::media::spawn_codec_probe_with_refresh(
                         executable,
                         identity,
                         cache_path,
@@ -391,7 +391,7 @@ pub(crate) fn codec_probes_task(
                 {
                     return Ok(report.encoders);
                 }
-                Ok(kerframe_media::detect_encoders())
+                Ok(kerframe_session::media::detect_encoders())
             })
             .await
             .map_err(|error| error.to_string())?
@@ -485,7 +485,8 @@ pub(crate) fn open_settings_file(settings: AppSettings) -> Task<Message> {
                 let path = kerframe_session::settings_io::settings_path()
                     .ok_or("Settings folder unavailable")?;
                 if !path.try_exists().map_err(|e| e.to_string())? {
-                    settings.save_to(&path).map_err(|e| e.to_string())?;
+                    kerframe_session::settings_io::save_to(&settings, &path)
+                        .map_err(|e| e.to_string())?;
                 }
                 #[cfg(target_os = "windows")]
                 let mut cmd = std::process::Command::new("notepad.exe");

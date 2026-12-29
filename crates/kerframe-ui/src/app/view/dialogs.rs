@@ -179,7 +179,7 @@ impl App {
     pub(crate) fn recovery_candidate_card<'a>(
         &'a self,
         index: usize,
-        candidate: &'a kerframe_core::RecoveryCandidate,
+        candidate: &'a kerframe_session::RecoveryCandidate,
         s: f32,
     ) -> Element<'a, Message> {
         let meta = &candidate.meta;
@@ -189,22 +189,22 @@ impl App {
             meta.project_name.clone()
         };
         let reason = match meta.state {
-            kerframe_core::SessionState::Panic => "Unexpected termination",
-            kerframe_core::SessionState::DeviceLost => "GPU device was lost",
-            kerframe_core::SessionState::Active => "Editor session ended unexpectedly",
-            kerframe_core::SessionState::CleanExit => "Clean exit",
+            kerframe_session::SessionState::Panic => "Unexpected termination",
+            kerframe_session::SessionState::DeviceLost => "GPU device was lost",
+            kerframe_session::SessionState::Active => "Editor session ended unexpectedly",
+            kerframe_session::SessionState::CleanExit => "Clean exit",
         };
         let path_label = meta.original_project_path.as_ref().map_or_else(
             || "Unsaved project".to_owned(),
             |path| path.display().to_string(),
         );
         let replay = match candidate.source {
-            kerframe_core::RecoverySource::CheckpointWithJournal { replayed_ops, .. } => {
+            kerframe_session::RecoverySource::CheckpointWithJournal { replayed_ops, .. } => {
                 format!(" · {replayed_ops} journal ops")
             }
-            kerframe_core::RecoverySource::CheckpointOnly => " · checkpoint".to_owned(),
-            kerframe_core::RecoverySource::EmergencyDump => " · emergency dump".to_owned(),
-            kerframe_core::RecoverySource::RollingAutosave => " · rolling autosave".to_owned(),
+            kerframe_session::RecoverySource::CheckpointOnly => " · checkpoint".to_owned(),
+            kerframe_session::RecoverySource::EmergencyDump => " · emergency dump".to_owned(),
+            kerframe_session::RecoverySource::RollingAutosave => " · rolling autosave".to_owned(),
         };
         let mut info = column![
             row![
@@ -558,7 +558,7 @@ impl App {
     }
 
     pub(crate) fn project_settings_match_first_row(&self, s: f32) -> Element<'_, Message> {
-        let policy = |value: kerframe_core::MatchFirstClipPolicy, label: &'static str| {
+        let policy = |value: kerframe_core::settings::MatchFirstClipPolicy, label: &'static str| {
             self.segment_button(
                 label,
                 self.settings.general.match_first_clip == value,
@@ -571,9 +571,15 @@ impl App {
                 .color(self.tokens.ui.text_secondary.to_iced()),
             self.segment(
                 row![
-                    policy(kerframe_core::MatchFirstClipPolicy::Ask, "Ask"),
-                    policy(kerframe_core::MatchFirstClipPolicy::Always, "Always"),
-                    policy(kerframe_core::MatchFirstClipPolicy::Never, "Never"),
+                    policy(kerframe_core::settings::MatchFirstClipPolicy::Ask, "Ask"),
+                    policy(
+                        kerframe_core::settings::MatchFirstClipPolicy::Always,
+                        "Always"
+                    ),
+                    policy(
+                        kerframe_core::settings::MatchFirstClipPolicy::Never,
+                        "Never"
+                    ),
                 ]
                 .spacing(s)
                 .into()

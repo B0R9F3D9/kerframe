@@ -587,7 +587,7 @@ fn gpu_preview_stores_premultiplied_srgb_and_matches_reference_golden()
         3,
         1,
         None,
-        crate::SceneRenderOptions::default(),
+        kerframe_render::SceneRenderOptions::default(),
         &view,
     )?;
     gpu.device().poll(wgpu::PollType::Wait {
@@ -709,7 +709,8 @@ fn real_gpu_preview_renders_all_scales_and_scrub_sizes_including_odd_rgba()
 fn update_hardware_rebinds_telemetry_and_purge_to_current_scheduler()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::super::PreviewBackend;
-    use kerframe_core::{HardwareSettings, MemoryLimit, TelemetryStore};
+    use kerframe_core::settings::{HardwareSettings, MemoryLimit};
+    use kerframe_core::telemetry::TelemetryStore;
 
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());

@@ -13,7 +13,8 @@ use kerframe_core::{
     Interpolation, Keyframe, Marker, MarkerId, Project, Rational, TextClipData, TimeUs, Track,
     TrackId, TrackKind, Vec2,
 };
-use kerframe_render::{PreviewOverride, PreviewScale};
+use kerframe_render::PreviewOverride;
+use kerframe_session::PreviewScale;
 
 use kerframe_session::playback::preview_control::PreviewController;
 use kerframe_session::playback::transport::Transport;

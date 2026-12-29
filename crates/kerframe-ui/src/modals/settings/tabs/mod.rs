@@ -14,7 +14,7 @@ use iced::{
     Alignment, Fill, Font,
     widget::{Column, column, container, row, text, tooltip},
 };
-use kerframe_core::AppSettings;
+use kerframe_core::settings::AppSettings;
 use kerframe_design::{fonts, style, theme::ThemeTokens as Theme};
 
 pub(crate) struct Page<'a> {

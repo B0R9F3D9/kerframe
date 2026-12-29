@@ -9,15 +9,13 @@ use std::sync::{Arc, PoisonError};
 use crate::protocol::ui_layout::UiLayout;
 use iced::Task;
 
-use kerframe_core::{
-    CanvasSettings, EditCommand, EditSource, Project, Rational, RecoveredProject,
-    RecoveryCandidate, Transaction, load_recovered_project,
-};
+use kerframe_core::{CanvasSettings, EditCommand, EditSource, Project, Rational, Transaction};
 use kerframe_session::persist::LatestFileWriter;
 use kerframe_session::project_io::{
     ProjectOpenOutcome, default_project_file_name, discard_recovery_candidates,
     ensure_project_extension, load_project_for_open, save_project_snapshot, unix_now,
 };
+use kerframe_session::{RecoveredProject, RecoveryCandidate, load_recovered_project};
 
 use crate::app::{
     App, AspectPreset, DestructiveIntent, Message, ProjectSettingsDraft, ProjectSettingsField,
@@ -87,7 +85,8 @@ impl App {
             self.settings_writer = Some(LatestFileWriter::new(
                 path,
                 |settings: &crate::app::Settings, path| {
-                    settings.save_to(path).map_err(|error| error.to_string())
+                    kerframe_session::settings_io::save_to(settings, path)
+                        .map_err(|error| error.to_string())
                 },
             ));
         }
@@ -110,7 +109,7 @@ impl App {
 
     pub(crate) fn flush_writers(
         layout: Option<&LatestFileWriter<UiLayout>>,
-        settings: Option<&LatestFileWriter<kerframe_core::AppSettings>>,
+        settings: Option<&LatestFileWriter<kerframe_core::settings::AppSettings>>,
     ) {
         if let Some(writer) = layout
             && let Err(error) = writer.flush_blocking()

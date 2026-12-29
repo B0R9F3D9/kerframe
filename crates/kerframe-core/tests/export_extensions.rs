@@ -1,10 +1,11 @@
 //! Regression coverage for the extended export DTOs (`CORE_SCHEMA.md` 3.7.1), presets,
 //! encoder capabilities and the shared `settings.json.hardware` types.
 
-use kerframe_core::{
+use kerframe_core::Rational;
+use kerframe_core::export::{
     AudioCodec, EncoderCapabilities, EncoderInfo, EncoderKind, EncoderSelection, EncoderSpeed,
     ExportConfig, ExportContainer, ExportPixelFormat, ExportPreset, KeyframeInterval, RateControl,
-    RateControlKind, Rational, ResampleQuality,
+    RateControlKind, ResampleQuality,
 };
 
 fn valid_config() -> ExportConfig {
@@ -180,7 +181,7 @@ fn youtube_and_discord_presets_use_8bit_sdr() {
     assert_eq!(yt1080.output_width, Some(1920));
     assert_eq!(yt1080.output_height, Some(1080));
     assert_eq!(yt1080.output_fps, Some(Rational::new(60, 1)));
-    assert!(yt1080.pixel_format.is_8bit());
+    assert!(!yt1080.pixel_format.is_10bit());
     assert!(matches!(yt1080.rate_control, RateControl::Vbr { .. }));
     assert!(yt1080.validate().is_ok());
 
@@ -190,13 +191,13 @@ fn youtube_and_discord_presets_use_8bit_sdr() {
     assert_eq!(yt4k.output_width, Some(3840));
     assert_eq!(yt4k.output_height, Some(2160));
     assert_eq!(yt4k.output_fps, Some(Rational::new(60, 1)));
-    assert!(yt4k.pixel_format.is_8bit());
+    assert!(!yt4k.pixel_format.is_10bit());
     assert!(yt4k.validate().is_ok());
 
     let discord = ExportPreset::Discord10Mb
         .build_config("discord.mp4", 60_000_000, true)
         .unwrap();
-    assert!(discord.pixel_format.is_8bit());
+    assert!(!discord.pixel_format.is_10bit());
     assert!(matches!(discord.rate_control, RateControl::Vbr { .. }));
     assert_eq!(discord.audio_bitrate_kbps, Some(96));
     assert!(discord.validate().is_ok());
@@ -756,8 +757,7 @@ fn encoder_limits_apply_to_output_in_both_scaling_directions() {
     assert!(cfg.validate_against_encoder(&enc, 1920, 1080).is_err());
     enc.capabilities.max_width = 4096;
     assert!(
-        enc.capabilities
-            .validate_config(&enc.id, &cfg, 1920, 1080)
+        cfg.validate_capabilities(&enc.id, &enc.capabilities, 1920, 1080)
             .is_err()
     );
     cfg.output_width = Some(1920);
@@ -841,7 +841,7 @@ fn rejects_partial_geometry_and_blank_preset() {
 
 #[test]
 fn hardware_json_is_portable_and_reads_alternate_spellings() {
-    use kerframe_core::HardwareSettings;
+    use kerframe_core::settings::HardwareSettings;
     let mut settings: HardwareSettings = serde_json::from_value(serde_json::json!({
         "l1_vram_limit": {"mi_b": 512}, "hw_decode": {"backend": "video_toolbox"}
     }))

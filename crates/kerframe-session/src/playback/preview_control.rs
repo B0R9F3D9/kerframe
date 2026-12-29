@@ -11,10 +11,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::{PreviewBackend, PreviewRequest, PreviewScale};
 use arc_swap::ArcSwapOption;
 use kerframe_audio::ShuttleRate;
 use kerframe_core::{ClipId, Project, ProjectSnapshot, TimeUs, TrackId};
-use kerframe_render::{PreviewBackend, PreviewOverride, PreviewRequest, PreviewScale};
+use kerframe_render::PreviewOverride;
 
 use super::transport::Transport;
 
@@ -961,8 +962,9 @@ fn scrub_timer_loop(weak: &Weak<ControllerInner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{PreviewFrame, PreviewRenderer};
     use kerframe_core::{CanvasSettings, Clip, ClipId, TextClipData, Track, TrackId, TrackKind};
-    use kerframe_render::{PreviewFrame, PreviewRenderer, RgbaFrame};
+    use kerframe_render::RgbaFrame;
 
     struct TestBackend {
         renderer: Arc<PreviewRenderer<RgbaFrame>>,
@@ -980,7 +982,7 @@ mod tests {
         fn frame_for_current(
             &self,
             _playhead_us: TimeUs,
-        ) -> Option<Arc<PreviewFrame<kerframe_render::GpuPreviewImage>>> {
+        ) -> Option<Arc<PreviewFrame<crate::GpuPreviewImage>>> {
             None
         }
 
@@ -1321,7 +1323,7 @@ mod tests {
             fn frame_for_current(
                 &self,
                 _playhead_us: TimeUs,
-            ) -> Option<Arc<PreviewFrame<kerframe_render::GpuPreviewImage>>> {
+            ) -> Option<Arc<PreviewFrame<crate::GpuPreviewImage>>> {
                 None
             }
             fn current_view_key(&self) -> Option<[u8; 32]> {
@@ -1458,7 +1460,7 @@ mod tests {
             fn frame_for_current(
                 &self,
                 _playhead_us: TimeUs,
-            ) -> Option<Arc<PreviewFrame<kerframe_render::GpuPreviewImage>>> {
+            ) -> Option<Arc<PreviewFrame<crate::GpuPreviewImage>>> {
                 None
             }
             fn current_view_key(&self) -> Option<[u8; 32]> {

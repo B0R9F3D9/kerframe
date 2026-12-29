@@ -18,9 +18,11 @@ use std::time::Duration;
 
 use common::{TestDir, first_rgba, path_str, run_ffmpeg, strs};
 use common_extra::{encode_one_frame, recv_peaks};
+use kerframe_core::export::EncoderKind;
+use kerframe_core::frames::AudioPeaks;
 use kerframe_core::{
-    Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioPeaks, ColorMatrix, ColorRange,
-    EncoderKind, PixelFormat, Rational,
+    Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, ColorMatrix, ColorRange, PixelFormat,
+    Rational,
 };
 use kerframe_media::{
     CpuPlanes, DecodeStats, FrameCacheConfig, FrameOffsets, FrameProvider, FrameRequest,
@@ -894,7 +896,7 @@ fn peaks_cache_recovers_from_corruption_and_runs_in_background() -> TestResult {
     Ok(())
 }
 
-fn assert_valid_encoder_reason(info: &kerframe_core::EncoderInfo) -> TestResult {
+fn assert_valid_encoder_reason(info: &kerframe_core::export::EncoderInfo) -> TestResult {
     if info.available {
         assert!(
             info.reason.is_none(),
@@ -1543,7 +1545,7 @@ fn native_video_decode_uses_zero_copy_owned_av_frame_and_multi_offset_request() 
     lut_asset.kind = AssetKind::Lut;
     assert!(matches!(
         FrameProvider::frames(&mut unordered_engine, &FrameRequest::new(&lut_asset, 0)),
-        Err(MediaError::Unsupported(_))
+        Err(kerframe_core::frames::FrameError::Unsupported(_))
     ));
     Ok(())
 }

@@ -11,14 +11,14 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use kerframe_core::persistence::recovery::{
+use crate::persistence::recovery::{
     ActiveRecoveryTarget, JournalFrame, JournalOp, RECOVERY_SCHEMA_VERSION, RecoveryMeta,
     SessionLock, SessionState, append_journal_entry, checkpoint_path, discard_session,
     file_fingerprint, journal_path, make_journal_frame, new_session_id, normalize_project_path,
     project_key_for_path, prune_rolling_autosaves, sync_journal, unix_now_s,
     write_rolling_autosave, write_session_meta, write_snapshot_checkpoint,
 };
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use kerframe_core::{ArcSwapOption, ProjectSnapshot};
 use tokio::sync::Notify;
 

@@ -32,7 +32,7 @@ impl crate::video::MediaEngine {
     }
 
     /// Convenience wrapper around [`detect_encoders`].
-    pub fn detect_encoders(&self) -> Vec<kerframe_core::EncoderInfo> {
+    pub fn detect_encoders(&self) -> Vec<kerframe_core::export::EncoderInfo> {
         detect_encoders()
     }
 }

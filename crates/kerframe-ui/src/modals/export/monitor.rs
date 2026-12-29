@@ -2,7 +2,7 @@
 
 use iced::widget::{column, container, progress_bar, row, space, text};
 use iced::{Element, Fill};
-use kerframe_core::{EncoderInfo, ExportBottleneck, ExportStage};
+use kerframe_core::export::{EncoderInfo, ExportBottleneck, ExportStage};
 
 use super::state::{ExportModalMessage, ExportModalState};
 use kerframe_design::fonts::GEIST_MONO;
@@ -123,8 +123,8 @@ pub(crate) fn section<'a>(
         }
         if c.include_audio {
             let codec = match c.resolved_audio_codec() {
-                kerframe_core::AudioCodec::Aac => "AAC",
-                kerframe_core::AudioCodec::Opus => "Opus",
+                kerframe_core::export::AudioCodec::Aac => "AAC",
+                kerframe_core::export::AudioCodec::Opus => "Opus",
             };
             chain = chain
                 .push(metric(if c.include_video { "+" } else { "›" }.into()))

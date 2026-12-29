@@ -2,10 +2,13 @@ use super::*;
 use crate::protocol::export_presets as presets;
 use std::sync::Arc;
 
+use kerframe_core::export::{
+    EncoderCapabilities, EncoderInfo, EncoderKind, ExportConfig, ExportPixelFormat, ExportPreset,
+    RateControl, RateControlKind,
+};
+use kerframe_core::settings::ExportDefaults;
 use kerframe_core::{
-    CanvasSettings, Clip, ClipId, EncoderCapabilities, EncoderInfo, EncoderKind, ExportConfig,
-    ExportDefaults, ExportPixelFormat, ExportPreset, Project, RateControl, RateControlKind,
-    Rational, TextClipData, Track, TrackKind,
+    CanvasSettings, Clip, ClipId, Project, Rational, TextClipData, Track, TrackKind,
 };
 
 fn openh264() -> EncoderInfo {
@@ -163,7 +166,7 @@ fn capability_gating_disables_unsupported_fields_with_reasons() {
     let mut state = open(&project, None, &ExportDefaults::default(), &encoders);
     let _ = update(
         &mut state,
-        ExportModalMessage::EncoderChanged(kerframe_core::EncoderSelection::Specific(
+        ExportModalMessage::EncoderChanged(kerframe_core::export::EncoderSelection::Specific(
             "libopenh264".to_owned(),
         )),
         &project,
@@ -240,7 +243,7 @@ fn custom_templates_round_trip_and_skip_corrupt_json() -> Result<(), Box<dyn std
     let dir = tempfile::tempdir()?;
     let config = ExportConfig {
         output_path: "out.mkv".to_owned(),
-        container: kerframe_core::ExportContainer::Mkv,
+        container: kerframe_core::export::ExportContainer::Mkv,
         codec: "h264".to_owned(),
         pixel_format: ExportPixelFormat::Yuv420p10le,
         ..ExportConfig::default()
@@ -301,31 +304,34 @@ fn container_change_updates_extension_and_default_audio_codec() {
     assert!(state.config.output_path.ends_with(".mp4"));
     let _ = update(
         &mut state,
-        ExportModalMessage::ContainerChanged(kerframe_core::ExportContainer::Mkv),
+        ExportModalMessage::ContainerChanged(kerframe_core::export::ExportContainer::Mkv),
         &project,
         &encoders,
     );
     assert!(state.config.output_path.ends_with(".mkv"));
-    assert_eq!(state.config.container, kerframe_core::ExportContainer::Mkv);
+    assert_eq!(
+        state.config.container,
+        kerframe_core::export::ExportContainer::Mkv
+    );
     assert_eq!(
         state.config.resolved_audio_codec(),
-        kerframe_core::AudioCodec::Opus
+        kerframe_core::export::AudioCodec::Opus
     );
     let _ = update(
         &mut state,
-        ExportModalMessage::ContainerChanged(kerframe_core::ExportContainer::Mov),
+        ExportModalMessage::ContainerChanged(kerframe_core::export::ExportContainer::Mov),
         &project,
         &encoders,
     );
     assert!(state.config.output_path.ends_with(".mov"));
     assert_eq!(
         state.config.resolved_audio_codec(),
-        kerframe_core::AudioCodec::Aac
+        kerframe_core::export::AudioCodec::Aac
     );
     state.config.output_path = "custom.foreign".to_owned();
     let _ = update(
         &mut state,
-        ExportModalMessage::ContainerChanged(kerframe_core::ExportContainer::Mp4),
+        ExportModalMessage::ContainerChanged(kerframe_core::export::ExportContainer::Mp4),
         &project,
         &encoders,
     );
@@ -334,7 +340,7 @@ fn container_change_updates_extension_and_default_audio_codec() {
 
 #[test]
 fn encoder_switch_clears_unsupported_fields_and_validates_output_size() {
-    use kerframe_core::EncoderSelection;
+    use kerframe_core::export::EncoderSelection;
 
     let project = work_project(None);
     let mut hardware = hevc_hw();
@@ -372,13 +378,14 @@ fn encoder_switch_clears_unsupported_fields_and_validates_output_size() {
     );
     assert!(state.validation_error.is_some());
     assert!(
-        kerframe_render::export::resolve_export_config(&project, &state.config, &encoders).is_err()
+        kerframe_session::export::resolve_export_config(&project, &state.config, &encoders)
+            .is_err()
     );
 }
 
 #[test]
 fn webm_switch_preserves_audio_range_and_selects_compatible_video() {
-    use kerframe_core::{EncoderSelection, ExportContainer};
+    use kerframe_core::export::{EncoderSelection, ExportContainer};
 
     let project = work_project(Some((0, 2_000_000)));
     let mut vp9 = openh264();
@@ -484,14 +491,14 @@ fn advanced_form_scrolls_with_fixed_pipeline_and_footer() -> Result<(), Box<dyn 
     state.config.target_lufs = Some(-14.0);
 
     let size = Size::new(1920., 1080.);
-    state.active_status = Some(kerframe_core::ExportStatus {
-        stage: kerframe_core::ExportStage::Rendering,
+    state.active_status = Some(kerframe_core::export::ExportStatus {
+        stage: kerframe_core::export::ExportStage::Rendering,
         progress: 0.76,
         audio_pass: Some(2),
         current_fps: 395.7,
         speed: 13.2,
         eta_us: Some(200_000),
-        bottleneck: Some(kerframe_core::ExportBottleneck::Encode),
+        bottleneck: Some(kerframe_core::export::ExportBottleneck::Encode),
         ..Default::default()
     });
     let mut positions = Vec::new();
@@ -640,12 +647,12 @@ fn auto_label_tracks_available_encoders_and_svt_ignores_hidden_max() {
     let mut list = [software, hardware];
     let mut state = open(&project, None, &ExportDefaults::default(), &list);
     state.config.codec = "av1".into();
-    state.config.encoder_id = kerframe_core::EncoderSelection::Specific("libsvtav1".into());
+    state.config.encoder_id = kerframe_core::export::EncoderSelection::Specific("libsvtav1".into());
     assert_eq!(fields::auto_label(&state, &list), "Auto (Hardware)");
 
     list[1].available = false;
     assert_eq!(fields::auto_label(&state, &list), "Auto (Software)");
-    state.config.encoder_id = kerframe_core::EncoderSelection::AutoHw;
+    state.config.encoder_id = kerframe_core::export::EncoderSelection::AutoHw;
     state.config.rate_control = RateControl::Vbr {
         target_kbps: 2000,
         max_kbps: Some(4000),
@@ -685,7 +692,7 @@ fn profile_and_level_lists_follow_capabilities_bit_depth_and_auto() {
     );
     update(
         &mut state,
-        ExportModalMessage::EncoderChanged(kerframe_core::EncoderSelection::Specific(
+        ExportModalMessage::EncoderChanged(kerframe_core::export::EncoderSelection::Specific(
             "hevc_nvenc".into(),
         )),
         &project,
@@ -781,7 +788,7 @@ fn profile_and_level_reset_when_switching_encoder_or_alpha_changes() {
     let mut state = open(&project, None, &ExportDefaults::default(), &list);
     update(
         &mut state,
-        ExportModalMessage::EncoderChanged(kerframe_core::EncoderSelection::Specific(
+        ExportModalMessage::EncoderChanged(kerframe_core::export::EncoderSelection::Specific(
             "h264_nvenc".into(),
         )),
         &project,
@@ -801,7 +808,7 @@ fn profile_and_level_reset_when_switching_encoder_or_alpha_changes() {
     );
     update(
         &mut state,
-        ExportModalMessage::EncoderChanged(kerframe_core::EncoderSelection::Specific(
+        ExportModalMessage::EncoderChanged(kerframe_core::export::EncoderSelection::Specific(
             "libopenh264".into(),
         )),
         &project,
@@ -828,7 +835,7 @@ fn profile_and_level_reset_when_switching_encoder_or_alpha_changes() {
     prores.capabilities.supported_levels.clear();
     let prores_list = [prores];
     state.config.codec = "prores".into();
-    state.config.encoder_id = kerframe_core::EncoderSelection::Specific("prores_ks".into());
+    state.config.encoder_id = kerframe_core::export::EncoderSelection::Specific("prores_ks".into());
     state.config.export_alpha = true;
     assert_eq!(state.profile_options(&prores_list), ["4444"]);
     state.config.export_alpha = false;
@@ -848,7 +855,8 @@ fn profile_lists_filter_vp9_and_hevc_still_picture_and_canonicalize_case() {
     let vp9_list = [vp9];
     let mut state = open(&project, None, &ExportDefaults::default(), &vp9_list);
     state.config.codec = "vp9".into();
-    state.config.encoder_id = kerframe_core::EncoderSelection::Specific("libvpx-vp9".into());
+    state.config.encoder_id =
+        kerframe_core::export::EncoderSelection::Specific("libvpx-vp9".into());
     state.config.pixel_format = ExportPixelFormat::Yuv420p;
     assert_eq!(state.profile_options(&vp9_list), ["0"]);
     state.config.pixel_format = ExportPixelFormat::Yuv420p10le;
@@ -859,7 +867,8 @@ fn profile_lists_filter_vp9_and_hevc_still_picture_and_canonicalize_case() {
         vec!["main".into(), "main10".into(), "mainstillpicture".into()];
     let hevc_list = [hevc];
     state.config.codec = "hevc".into();
-    state.config.encoder_id = kerframe_core::EncoderSelection::Specific("hevc_nvenc".into());
+    state.config.encoder_id =
+        kerframe_core::export::EncoderSelection::Specific("hevc_nvenc".into());
     state.config.pixel_format = ExportPixelFormat::Yuv420p;
     assert_eq!(
         state.profile_options(&hevc_list),
@@ -873,7 +882,7 @@ fn profile_lists_filter_vp9_and_hevc_still_picture_and_canonicalize_case() {
     state.config.level = Some("4.1".into());
     update(
         &mut state,
-        ExportModalMessage::EncoderChanged(kerframe_core::EncoderSelection::Specific(
+        ExportModalMessage::EncoderChanged(kerframe_core::export::EncoderSelection::Specific(
             "hevc_nvenc".into(),
         )),
         &project,

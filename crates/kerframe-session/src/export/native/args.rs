@@ -28,8 +28,9 @@
 //! combinations return [`RenderError::ExportConfig`] instead of leaking rejected FFmpeg options.
 //!
 //! ```
-//! use kerframe_core::{CanvasSettings, ColorSpace, EncoderSelection, ExportConfig, Project, Rational};
-//! use kerframe_render::export::plan_export;
+//! use kerframe_core::{CanvasSettings, ColorSpace, Project, Rational};
+//! use kerframe_core::export::{EncoderSelection, ExportConfig};
+//! use kerframe_session::export::plan_export;
 //!
 //! let project = Project::new(CanvasSettings {
 //!     width: 320,
@@ -49,13 +50,14 @@
 //! assert!(plan.ffmpeg_args.contains(&"libx264".to_owned()));
 //! ```
 
-use kerframe_core::{
-    EncoderInfo, EncoderKind, EncoderSpeed, ExportConfig, ExportContainer, ExportPixelFormat,
-    KeyframeInterval, Project, RateControl, Rational, TimeUs,
+use kerframe_core::export::{
+    EncoderInfo, EncoderKind, EncoderSelection, EncoderSpeed, ExportConfig, ExportContainer,
+    ExportPixelFormat, KeyframeInterval, RateControl,
 };
+use kerframe_core::{Project, Rational, TimeUs};
 use kerframe_media::{detect_encoders, encoder_capabilities};
 
-use crate::error::RenderError;
+use kerframe_render::RenderError;
 
 /// FFmpeg executable used for encoder discovery and export.
 pub const FFMPEG_PROGRAM: &str = "ffmpeg";
@@ -120,7 +122,7 @@ impl ExportPlan {
     ///
     /// ```
     /// # let args = vec!["-y".to_owned(), "out file.mp4".to_owned()];
-    /// let command = kerframe_render::export::format_command("ffmpeg", &args);
+    /// let command = kerframe_session::export::format_command("ffmpeg", &args);
     /// assert_eq!(command, "ffmpeg -y 'out file.mp4'");
     /// ```
     pub fn command_line(&self) -> String {
@@ -169,7 +171,7 @@ pub enum CodecFamily {
 }
 
 impl CodecFamily {
-    /// Canonical lowercase codec name used by [`kerframe_core::EncoderInfo::codec`].
+    /// Canonical lowercase codec name used by [`kerframe_core::export::EncoderInfo::codec`].
     pub fn as_str(self) -> &'static str {
         match self {
             Self::H264 => "h264",
@@ -277,7 +279,7 @@ pub fn encoder_family(encoder: &str, codec: CodecFamily) -> EncoderFamily {
 ///
 /// ```
 /// let listing = "Encoders:\n V..... libx264   libx264 H.264\n V....D h264_videotoolbox  VideoToolbox\n";
-/// let encoders = kerframe_render::export::parse_encoder_list(listing);
+/// let encoders = kerframe_session::export::parse_encoder_list(listing);
 /// assert_eq!(encoders, vec!["libx264".to_owned(), "h264_videotoolbox".to_owned()]);
 /// ```
 pub fn parse_encoder_list(output: &str) -> Vec<String> {
@@ -378,8 +380,8 @@ fn validate_encoder_capabilities(
     height: u32,
 ) -> Result<(), RenderError> {
     if let Some(capabilities) = encoder_capabilities(encoder) {
-        capabilities
-            .validate_config(encoder, config, width, height)
+        config
+            .validate_capabilities(encoder, &capabilities, width, height)
             .map_err(|error| RenderError::ExportConfig(error.to_string()))?;
     }
     Ok(())
@@ -396,7 +398,7 @@ fn choose_encoder_from_infos(
     width: u32,
     height: u32,
 ) -> Result<String, RenderError> {
-    if let Some(explicit) = config.encoder_id.specific_id() {
+    if let EncoderSelection::Specific(explicit) = &config.encoder_id {
         let trimmed = explicit.trim();
         if trimmed.is_empty() {
             return Err(RenderError::ExportConfig(
@@ -461,7 +463,7 @@ pub fn resolve_export_config(
     let codec = CodecFamily::parse(&config.codec)?;
     let canvas = &project.canvas;
     let chosen = choose_encoder_from_infos(config, codec, infos, canvas.width, canvas.height)?;
-    resolved.encoder_id = kerframe_core::EncoderSelection::Specific(chosen);
+    resolved.encoder_id = EncoderSelection::Specific(chosen);
     Ok(resolved)
 }
 
@@ -557,7 +559,7 @@ fn select_encoder_from_available(
     codec: CodecFamily,
     available: &[String],
 ) -> Result<String, RenderError> {
-    if let Some(explicit) = config.encoder_id.specific_id()
+    if let EncoderSelection::Specific(explicit) = &config.encoder_id
         && !explicit.trim().is_empty()
     {
         return validate_explicit_encoder(explicit, codec);
@@ -598,9 +600,8 @@ fn select_encoder_from_detected_for(
             info.available
                 && info.codec.eq_ignore_ascii_case(codec.as_str())
                 && !info.id.ends_with("_vaapi")
-                && info
-                    .capabilities
-                    .validate_config(&info.id, config, width, height)
+                && config
+                    .validate_capabilities(&info.id, &info.capabilities, width, height)
                     .is_ok()
         })
         .map(|info| info.id.clone())
@@ -613,7 +614,7 @@ fn select_encoder(
     config: &ExportConfig,
     codec: CodecFamily,
 ) -> Result<String, RenderError> {
-    if let Some(explicit) = config.encoder_id.specific_id()
+    if let EncoderSelection::Specific(explicit) = &config.encoder_id
         && !explicit.trim().is_empty()
     {
         return validate_explicit_encoder(explicit, codec);
@@ -809,7 +810,7 @@ impl FfmpegArgsContext<'_> {
             args.push("-level:v".to_owned());
             args.push(level.to_owned());
         }
-        if let Some(frames) = self.config.keyframe_interval.frames() {
+        if let KeyframeInterval::Frames(frames) = self.config.keyframe_interval {
             args.push("-g".to_owned());
             args.push(frames.to_string());
         }
@@ -895,8 +896,8 @@ impl FfmpegArgsContext<'_> {
 
 fn audio_only_args(config: &ExportConfig) -> (String, Vec<String>) {
     let encoder = match config.resolved_audio_codec() {
-        kerframe_core::AudioCodec::Aac => "aac",
-        kerframe_core::AudioCodec::Opus => "libopus",
+        kerframe_core::export::AudioCodec::Aac => "aac",
+        kerframe_core::export::AudioCodec::Opus => "libopus",
     };
     let mut args = Vec::new();
     push_args(

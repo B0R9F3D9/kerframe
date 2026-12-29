@@ -1,7 +1,8 @@
 //! Shared UI message payloads and lightweight editor DTOs.
 
 use iced::Point;
-use kerframe_core::{AssetId, ClipId, Crop, MediaBinId, RecoveryCandidate, TimeUs, Vec2};
+use kerframe_core::{AssetId, ClipId, Crop, MediaBinId, TimeUs, Vec2};
+use kerframe_session::RecoveryCandidate;
 use std::path::PathBuf;
 
 /// Destructive project action gated by the Unsaved changes dialog.

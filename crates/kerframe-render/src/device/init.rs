@@ -90,16 +90,16 @@ impl RenderDevice {
     }
     /// Creates an isolated headless device honoring the configured adapter policy.
     pub fn new_headless_for_policy(
-        policy: &kerframe_core::GpuAdapterPolicy,
+        policy: &kerframe_core::settings::GpuAdapterPolicy,
     ) -> Result<Self, RenderError> {
         match policy {
-            kerframe_core::GpuAdapterPolicy::SoftwareFallback => {
+            kerframe_core::settings::GpuAdapterPolicy::SoftwareFallback => {
                 Self::headless_with(false, Some(true))
             }
-            kerframe_core::GpuAdapterPolicy::AutoHighPerformance => {
+            kerframe_core::settings::GpuAdapterPolicy::AutoHighPerformance => {
                 Self::headless_with(false, None)
             }
-            kerframe_core::GpuAdapterPolicy::AdapterId {
+            kerframe_core::settings::GpuAdapterPolicy::AdapterId {
                 vendor_id,
                 device_id,
                 name,

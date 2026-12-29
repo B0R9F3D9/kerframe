@@ -16,10 +16,10 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use super::{from_json_str, refresh_asset_statuses, to_json_string, write_atomic};
-use crate::command::{EditCommand, Transaction};
-use crate::engine::{ApplyOutcome, ProjectEngine, ProjectSnapshot};
-use crate::error::CoreError;
-use crate::model::Project;
+use kerframe_core::{
+    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, ApplyOutcome, CoreError, EditCommand,
+    Project, ProjectEngine, ProjectSnapshot, Transaction,
+};
 
 /// Schema version of recovery metadata and journal frames.
 pub const RECOVERY_SCHEMA_VERSION: u32 = 1;
@@ -44,13 +44,9 @@ pub fn recovery_data_root() -> PathBuf {
     {
         return PathBuf::from(custom);
     }
-    ProjectDirs::from(
-        crate::APP_QUALIFIER,
-        crate::APP_ORGANIZATION,
-        crate::APP_APPLICATION,
-    )
-    .map(|dirs| dirs.data_local_dir().to_path_buf())
-    .unwrap_or_else(|| std::env::temp_dir().join("kerframe"))
+    ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_APPLICATION)
+        .map(|dirs| dirs.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("kerframe"))
 }
 
 /// Default recovery-session root (`<data_dir>/recovery`).

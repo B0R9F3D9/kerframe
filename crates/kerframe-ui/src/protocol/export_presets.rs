@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use kerframe_core::ExportConfig;
+use kerframe_core::export::ExportConfig;
 
 /// Parsed user export template.
 #[derive(Clone, Debug, PartialEq)]

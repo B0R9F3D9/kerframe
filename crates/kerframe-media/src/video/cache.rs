@@ -88,7 +88,7 @@ struct FileMeta {
 /// Deterministic LRU frame cache.
 #[derive(Debug)]
 pub struct FrameCache {
-    telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
+    telemetry: Option<Arc<kerframe_core::telemetry::TelemetryStore>>,
     config: FrameCacheConfig,
     files: rustc_hash::FxHashMap<AssetId, FileMeta>,
     slots: Vec<Option<Slot>>,
@@ -103,14 +103,14 @@ pub struct FrameCache {
 }
 
 impl FrameCache {
-    pub fn attach_telemetry(&mut self, t: Arc<kerframe_core::TelemetryStore>) {
+    pub fn attach_telemetry(&mut self, t: Arc<kerframe_core::telemetry::TelemetryStore>) {
         self.telemetry = Some(t);
         self.publish()
     }
 
     fn publish(&self) {
         if let Some(t) = &self.telemetry {
-            t.publish_l2(kerframe_core::CacheUsage {
+            t.publish_l2(kerframe_core::telemetry::CacheUsage {
                 used_bytes: self.bytes as u64,
                 limit_bytes: self.config.max_bytes as u64,
                 hits: self.hits,
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn telemetry_tracks_eviction_and_purge() {
-        let t = std::sync::Arc::new(kerframe_core::TelemetryStore::default());
+        let t = std::sync::Arc::new(kerframe_core::telemetry::TelemetryStore::default());
         let mut cache = FrameCache::new(FrameCacheConfig::new(1, 4));
         cache.attach_telemetry(std::sync::Arc::clone(&t));
         cache.insert(key("a", 0), frame(1));

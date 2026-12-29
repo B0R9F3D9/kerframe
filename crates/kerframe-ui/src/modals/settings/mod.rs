@@ -12,13 +12,13 @@ use kerframe_session::control::McpView;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use kerframe_audio::{AudioHostInfo, AudioOutputConfig};
-use kerframe_core::{
-    AppSettings, EncoderInfo, HardwareSettings, MemoryLimit, PreviewScale, SessionLimit,
-    ThreadLimit,
+use kerframe_core::export::EncoderInfo;
+use kerframe_core::settings::{
+    AppSettings, HardwareSettings, MemoryLimit, PreviewScale, SessionLimit, ThreadLimit,
 };
-use kerframe_media::CacheUsageSnapshot;
 use kerframe_render::device::GpuDiagnosticDetails;
+use kerframe_session::audio::{AudioHostInfo, AudioOutputConfig};
+use kerframe_session::media::CacheUsageSnapshot;
 
 pub mod layout;
 pub(crate) mod support;
@@ -411,7 +411,10 @@ fn format_f32(value: f32) -> String {
 }
 
 fn format_limit(limit: MemoryLimit) -> String {
-    limit.mib().map_or_else(String::new, |mib| mib.to_string())
+    match limit {
+        MemoryLimit::Auto => String::new(),
+        MemoryLimit::MiB(mib) => mib.to_string(),
+    }
 }
 
 fn format_optional_f32(value: Option<f32>) -> String {
@@ -485,12 +488,12 @@ fn format_field(settings: &AppSettings, field: SettingsField) -> Option<String> 
 
 /// Maps core scrub preview scale into the renderer's preview scale enum.
 #[must_use]
-pub fn render_scrub_scale(scale: PreviewScale) -> kerframe_render::PreviewScale {
+pub fn render_scrub_scale(scale: PreviewScale) -> kerframe_session::PreviewScale {
     match scale {
-        PreviewScale::Full => kerframe_render::PreviewScale::Full,
-        PreviewScale::Half => kerframe_render::PreviewScale::Half,
-        PreviewScale::Quarter => kerframe_render::PreviewScale::Quarter,
-        PreviewScale::Eighth => kerframe_render::PreviewScale::Eighth,
+        PreviewScale::Full => kerframe_session::PreviewScale::Full,
+        PreviewScale::Half => kerframe_session::PreviewScale::Half,
+        PreviewScale::Quarter => kerframe_session::PreviewScale::Quarter,
+        PreviewScale::Eighth => kerframe_session::PreviewScale::Eighth,
     }
 }
 

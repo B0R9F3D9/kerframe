@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use super::{Transport, TransportPlaybackEvent};
+use crate::MasterClock;
 use kerframe_audio::{AudioError, DevicePlayback, PlaybackEvent, PlaybackSource, ShuttleRate};
-use kerframe_render::MasterClock;
 
 static PLAYBACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

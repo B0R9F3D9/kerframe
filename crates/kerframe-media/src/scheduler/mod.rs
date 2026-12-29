@@ -13,11 +13,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded as channel_bounded};
-use kerframe_core::{
-    Asset, AssetId, AssetKind, AssetStatus, HardwareSettings, Project, TimeUs, TrackKind,
-};
+use kerframe_core::settings::HardwareSettings;
+use kerframe_core::{Asset, AssetId, AssetKind, AssetStatus, Project, TimeUs, TrackKind};
 
-use crate::contract::{DecodeStats, FrameProvider, FrameRequest, FrameSet, MediaError};
+use crate::contract::{DecodeStats, FrameError, FrameProvider, FrameRequest, FrameSet, MediaError};
 use crate::packet_ring::SharedPacketRingCache;
 use crate::video::cache::SharedFrameCache;
 use crate::video::parallelism::CpuDecodeLimiter;
@@ -255,7 +254,7 @@ impl Default for MediaScheduler {
 }
 
 impl MediaScheduler {
-    pub fn attach_telemetry(&self, t: Arc<kerframe_core::TelemetryStore>) {
+    pub fn attach_telemetry(&self, t: Arc<kerframe_core::telemetry::TelemetryStore>) {
         self.inner
             .cache
             .lock()
@@ -1006,16 +1005,19 @@ impl MediaScheduler {
 }
 
 impl FrameProvider for MediaScheduler {
-    fn frames_batch(&mut self, requests: &[FrameRequest<'_>]) -> Vec<Result<FrameSet, MediaError>> {
+    fn frames_batch(&mut self, requests: &[FrameRequest<'_>]) -> Vec<Result<FrameSet, FrameError>> {
         self.decode_batch(
             requests,
             MediaPriority::PlaybackCurrent,
             MediaDecodeMode::Exact,
         )
+        .into_iter()
+        .map(|result| result.map_err(FrameError::from))
+        .collect()
     }
 
-    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
-        self.decode_now(request)
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
+        self.decode_now(request).map_err(FrameError::from)
     }
 }
 

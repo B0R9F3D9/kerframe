@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use iced::Task;
 use kerframe_core::TimeUs;
-use kerframe_media::MediaEngine;
 use kerframe_render::StillFrameResult;
 
 use crate::app::{App, Message};
@@ -83,19 +82,15 @@ impl App {
                 let result = async {
                     let gpu = gpu_slot.wait().await?;
                     let worker_path = path.clone();
+                    let worker_snapshot = Arc::clone(&snapshot);
                     tokio::task::spawn_blocking(move || {
-                        let mut engine = MediaEngine::new();
-                        if let Some(directory) = project_dir {
-                            engine = engine.with_project_dir(directory);
-                        }
-                        gpu.export_still_frame(
-                            snapshot.project(),
+                        kerframe_session::still_frame::export_still_frame(
+                            &gpu,
+                            worker_snapshot.project(),
+                            project_dir,
                             time_us,
-                            &mut engine,
                             &worker_path,
-                            None,
                         )
-                        .map_err(|error| error.to_string())
                     })
                     .await
                     .map_err(|error| format!("still frame task failed: {error}"))?

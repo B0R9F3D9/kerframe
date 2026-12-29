@@ -13,10 +13,10 @@ use crate::panes::timeline::TimelineTool;
 use crate::panes::timeline::ZOOM_BUTTON_FACTOR;
 use crate::panes::timeline::timeline_bound_us;
 use iced::Task;
-use kerframe_audio::ShuttleRate;
 use kerframe_core::{
     EditCommand, EditSource, Marker, PropertyChange, Track, TrackKind, Transaction,
 };
+use kerframe_session::audio::ShuttleRate;
 
 impl App {
     fn edit_command_label(command: &EditCommand) -> &'static str {
@@ -341,7 +341,10 @@ impl App {
                 Task::none()
             }
             Message::TransportEvent(event) => {
-                let ended = matches!(event.event, kerframe_audio::PlaybackEvent::EndOfInput);
+                let ended = matches!(
+                    event.event,
+                    kerframe_session::audio::PlaybackEvent::EndOfInput
+                );
                 let refresh = self.transport.apply_transport_event(event);
                 if refresh
                     && ended

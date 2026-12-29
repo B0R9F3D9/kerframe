@@ -118,6 +118,15 @@ check-dag: ## Enforce workspace dependencies and UI module boundaries
 			fail=1; \
 		fi; \
 	}; \
+	check_direct_forbidden() { \
+		direct="$$($(CARGO) tree -p "$$1" --all-features --edges normal --depth 1 --prefix none -f '{p}' | awk 'NF {print $$1}' | sort -u)"; \
+		bad="$$(printf '%s\n' "$$direct" | grep -E "$$2" | grep -Ev "^$$1$$" || true)"; \
+		if [ -n "$$bad" ]; then \
+			echo "DAG violation: $$1 has disallowed direct dependencies:"; \
+			echo "$$bad"; \
+			fail=1; \
+		fi; \
+	}; \
 	check_internal kerframe-core '^kerframe-core$$'; \
 	check_forbidden kerframe-core '^(wgpu|wgpu-.*|rsmpeg|rusty_ffmpeg|ffmpeg-.*|iced.*|cpal|tokio|rmcp)$$' ""; \
 	check_internal kerframe-mcp '^kerframe-(core|mcp)$$'; \
@@ -130,11 +139,11 @@ check-dag: ## Enforce workspace dependencies and UI module boundaries
 	check_forbidden kerframe-media '^(wgpu|wgpu-.*|iced.*|cpal|rmcp)$$' ""; \
 	check_internal kerframe-audio '^kerframe-(core|audio)$$'; \
 	check_forbidden kerframe-audio '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|wgpu|wgpu-.*|iced.*|kerframe-render|kerframe-media|kerframe-ui|kerframe-mcp)$$' ""; \
-	check_internal kerframe-render '^kerframe-(core|media|render)$$'; \
-	check_forbidden kerframe-render '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|cpal|iced.*|kerframe-audio|kerframe-ui|kerframe-mcp)$$' 1; \
-	check_forbidden kerframe-render '^(cpal|iced.*|kerframe-audio|kerframe-ui|kerframe-mcp)$$' ""; \
+	check_internal kerframe-render '^kerframe-(core|render)$$'; \
+	check_forbidden kerframe-render '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|cpal|iced.*|kerframe-media|kerframe-audio|kerframe-ui|kerframe-mcp)$$' ""; \
 	check_internal kerframe-ui '^kerframe-(core|media|audio|render|session|design|ui)$$'; \
 	check_forbidden kerframe-ui '^(kerframe-cli|kerframe-mcp|rmcp)$$' ""; \
+	check_direct_forbidden kerframe-ui '^kerframe-(media|audio)$$'; \
 	check_internal kerframe-cli '^kerframe-(core|media|audio|render|session|design|ui|mcp|cli)$$'; \
 	check_forbidden kerframe-cli '^kerframe-design$$' 1; \
 	workspace="$$($(CARGO) tree --workspace --edges normal --depth 0 --prefix none -f '{p}')"; \

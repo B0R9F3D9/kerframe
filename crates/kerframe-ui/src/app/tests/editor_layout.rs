@@ -133,8 +133,8 @@ fn app_loads_theme_from_settings_file_in_tempdir() -> Result<(), Box<dyn std::er
         lock_viewport_neutral: false,
         ..Settings::default()
     };
-    settings.save_to(&path)?;
-    let loaded = Settings::load_from(&path)?;
+    kerframe_session::settings_io::save_to(&settings, &path)?;
+    let loaded = kerframe_session::settings_io::load_from(&path)?;
     let app = App::from_settings(loaded, ThemeRegistry::builtin());
     assert_eq!(app.tokens().id, "catppuccin-latte");
     assert!(!app.settings().lock_viewport_neutral);
@@ -186,7 +186,7 @@ fn app_resolves_settings_overrides_and_falls_back_on_broken_override()
 
     let broken = Settings {
         theme: "catppuccin-latte".to_owned(),
-        theme_overrides: kerframe_core::ThemeOverrides {
+        theme_overrides: kerframe_core::settings::ThemeOverrides {
             values: [("nle.unknown".to_owned(), "#ff0000".to_owned())].into(),
         },
         ..Settings::default()

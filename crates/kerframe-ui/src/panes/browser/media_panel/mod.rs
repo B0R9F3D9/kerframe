@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use iced::{Point, Rectangle};
 use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata, MediaBinId, Project};
-use kerframe_media::probe_file;
+use kerframe_session::media::probe_file;
 
 use super::list::{CardListModel, DragPayload};
 use super::{CardRef, ViewMode};

@@ -1,12 +1,15 @@
 //! Settings modal message contract and shared field identifiers.
 
-use kerframe_audio::AudioHostInfo;
-use kerframe_core::{
-    AutoProxyPolicy, CachePurgeReport, CacheScope, ColorSpace, EncoderInfo, EncoderSpeed,
-    ExportPreset, HwDecodePolicy, KeymapLayout, MatchFirstClipPolicy, McpTransport, PreviewScale,
-    ProxyCodec, ProxyScale, SessionLimit, StartupBehavior, ThreadLimit, WaveformStyle,
+use kerframe_core::ColorSpace;
+use kerframe_core::export::{EncoderInfo, EncoderSpeed, ExportPreset};
+use kerframe_core::frames::{CachePurgeReport, CacheScope};
+use kerframe_core::settings::{
+    AutoProxyPolicy, HwDecodePolicy, KeymapLayout, MatchFirstClipPolicy, McpTransport,
+    PreviewScale, ProxyCodec, ProxyScale, SessionLimit, StartupBehavior, ThreadLimit,
+    WaveformStyle,
 };
-use kerframe_media::CacheUsageSnapshot;
+use kerframe_session::audio::AudioHostInfo;
+use kerframe_session::media::CacheUsageSnapshot;
 use std::path::PathBuf;
 
 /// The eleven Settings tabs in sidebar order.
@@ -120,7 +123,7 @@ pub enum SettingsMessage {
     SetLockViewportNeutral(bool),
     SetShowTimelineThumbnails(bool),
     SetShowClipBadges(bool),
-    SetToastPosition(kerframe_core::ToastPosition),
+    SetToastPosition(kerframe_core::settings::ToastPosition),
     SetWaveformStyle(WaveformStyle),
     AddEffectFavorite,
     RemoveEffectFavorite(String),
@@ -129,8 +132,8 @@ pub enum SettingsMessage {
     SaveKeymapOverride,
     RemoveKeymapOverride(String),
     CancelKeymapEdit,
-    SetGpuAdapter(kerframe_core::GpuAdapterPolicy),
-    SetZeroCopyPolicy(kerframe_core::ZeroCopyPolicy),
+    SetGpuAdapter(kerframe_core::settings::GpuAdapterPolicy),
+    SetZeroCopyPolicy(kerframe_core::settings::ZeroCopyPolicy),
     SetScrubDownscale(bool),
     SetScrubMinScale(PreviewScale),
     ResetPipelineCache,

@@ -3,16 +3,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use kerframe_core::export::{EncoderSpeed, ExportConfig};
 use kerframe_core::{
-    AssetId, AssetKind, CanvasSettings, Clip, ClipId, ColorSpace, EncoderSpeed, ExportConfig,
-    Project, Rational, Track, TrackId, TrackKind,
+    AssetId, AssetKind, CanvasSettings, Clip, ClipId, ColorSpace, Project, Rational, Track,
+    TrackId, TrackKind,
 };
 use kerframe_media::{MediaEngine, asset_from_probe, probe_file_isolated};
-use kerframe_render::export::{
+use kerframe_render::{BenchOutputFormat, Compositor, RenderDevice};
+use kerframe_session::export::{
     ExportFrameSample, ExportOptions, ExportReport, ExportTimings, export_video_prefetched,
     native_video_spec, plan_export,
 };
-use kerframe_render::{BenchOutputFormat, Compositor, RenderDevice};
 
 use super::encoder::{
     BenchOutputGuard, bench_config, bench_output_path, detect_encoder_candidates,
@@ -258,7 +259,7 @@ fn prepare_project_bench_source(
     project_path: &Path,
     requested_range: Option<(i64, i64)>,
 ) -> Result<RealBenchSetup> {
-    let project = kerframe_core::load_project_file(project_path)
+    let project = kerframe_session::load_project_file(project_path)
         .with_context(|| format!("failed to load project {}", project_path.display()))?;
     let project_dir = project_parent_dir(project_path);
     let width = project.canvas.width;

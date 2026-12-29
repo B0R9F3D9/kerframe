@@ -143,7 +143,7 @@ pub(crate) enum ProgramTransition {
 }
 
 pub(crate) struct Source {
-    peaks: Arc<ArcSwapOption<kerframe_media::PeaksLevel>>,
+    peaks: Arc<ArcSwapOption<kerframe_session::media::PeaksLevel>>,
     pub(crate) asset: Asset,
     pub snapshot: Arc<ProjectSnapshot>,
     pub pos: i64,
@@ -486,7 +486,7 @@ impl Browser {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    kerframe_media::probe_summary_by_path(&file)
+                    kerframe_session::media::probe_summary_by_path(&file)
                         .ok()
                         .map(|p| p.metadata)
                 })
@@ -667,7 +667,7 @@ impl Browser {
         if src.asset.kind == AssetKind::Audio {
             let peaks = Arc::clone(&src.peaks);
             let cards = Arc::clone(&self.cards);
-            let request = kerframe_media::PeaksLevelRequest {
+            let request = kerframe_session::media::PeaksLevelRequest {
                 asset: src.asset.clone(),
                 project_dir: project_dir.map(Path::to_path_buf),
                 cache_dir: None,
@@ -678,9 +678,9 @@ impl Browser {
                     .first()
                     .map_or(0, |v| v.stream_index),
                 step_ms: 10,
-                level: kerframe_media::select_peaks_level_for_span(10, 0, src.len, 280),
+                level: kerframe_session::media::select_peaks_level_for_span(10, 0, src.len, 280),
             };
-            let _ = kerframe_media::spawn_peaks_level_generation(request, move |result| {
+            let _ = kerframe_session::media::spawn_peaks_level_generation(request, move |result| {
                 if let Ok(level) = result {
                     peaks.store(Some(Arc::new(level)));
                     cards.wake_view();

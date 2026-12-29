@@ -2,15 +2,19 @@
 //! on decoded JSON, relative/parent/Unicode paths and atomic-save I/O errors, plus JSON
 //! round-trips for every `EffectParam`, edit command edge cases and shared DTOs.
 
-use super::support::*;
-use std::fs;
+#[path = "../../kerframe-core/tests/deep_cases/support.rs"]
+mod support;
 
-use kerframe_core::{
-    AudioPeak, AudioPeaks, EncoderInfo, EncoderKind, EncoderSelection, ExportBottleneck,
-    ExportCommand, ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, RateControl,
-    TextAlign, from_json_str, load_project_file, resolve_asset_path, save_project_atomic,
-    to_json_string,
+use std::fs;
+use support::*;
+
+use kerframe_core::export::{
+    EncoderInfo, EncoderKind, EncoderSelection, ExportBottleneck, ExportCommand, ExportConfig,
+    ExportPixelFormat, ExportStage, ExportStatus, RateControl,
 };
+use kerframe_core::frames::{AudioPeak, AudioPeaks};
+use kerframe_core::{TextAlign, from_json_str, to_json_string};
+use kerframe_session::{load_project_file, resolve_asset_path, save_project_atomic};
 
 fn rich_effects() -> Vec<Effect> {
     let mut blur = blur_effect("fx_blur");
@@ -609,18 +613,18 @@ fn json_roundtrip_export_status_encoder_and_audio_peaks() {
         unavailable
     );
 
-    let peaks = AudioPeaks::new(
-        AssetId::from("a1"),
-        50,
-        1_000_000,
-        vec![
+    let peaks = AudioPeaks {
+        asset_id: AssetId::from("a1"),
+        step_ms: 50,
+        duration_us: 1_000_000,
+        peaks: vec![
             AudioPeak {
                 min: -0.5,
                 max: 0.25,
             },
             AudioPeak { min: 0.0, max: 0.0 },
         ],
-    );
+    };
     let json = serde_json::to_string(&peaks).unwrap();
     assert_eq!(serde_json::from_str::<AudioPeaks>(&json).unwrap(), peaks);
 }

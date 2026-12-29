@@ -1,6 +1,7 @@
 //! Export duration, size estimate and byte formatting.
 
-use kerframe_core::{Project, RateControl, TimeUs};
+use kerframe_core::export::RateControl;
+use kerframe_core::{Project, TimeUs};
 
 use super::parse::timeline_duration_us;
 use super::state::ExportModalState;

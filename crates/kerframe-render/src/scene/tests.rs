@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use kerframe_core::frames::{FrameError, FrameProvider, FrameRequest, FrameSet};
 use kerframe_core::{
     AssetId, AssetKind, BlendMode, Clip, ClipId, Crop, FitMode, Project, Rational,
     SampledTransform, TimeUs, Track, TrackId, TrackKind, Vec2,
 };
-use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError};
 
 use super::geometry::{displayed_dimensions, rotation_quarters};
 use super::preview::{video_fade_factor, video_fade_factor_with_override};
@@ -28,8 +28,8 @@ fn identity_transform() -> SampledTransform {
 struct FailingProvider;
 
 impl FrameProvider for FailingProvider {
-    fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
-        Err(MediaError::Decode("boom".to_owned()))
+    fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
+        Err(FrameError::Decode("boom".to_owned()))
     }
 }
 
@@ -192,9 +192,9 @@ struct SlowProvider {
 }
 
 impl FrameProvider for SlowProvider {
-    fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+    fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
         crate::test_support::pause(self.delay);
-        Err(MediaError::Decode("slow failure".to_owned()))
+        Err(FrameError::Decode("slow failure".to_owned()))
     }
 }
 

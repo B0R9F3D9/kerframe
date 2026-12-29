@@ -1,4 +1,5 @@
-use kerframe_core::{ApplyOutcome, CoreError, McpSettings, Transaction};
+use kerframe_core::settings::McpSettings;
+use kerframe_core::{ApplyOutcome, CoreError, Transaction};
 use kerframe_mcp::{HostProjectSnapshot, McpCommandLogEntry, McpError, McpHost, McpServerHandle};
 use kerframe_session::control::{
     Bridge, BridgeConfig, McpBridgeStatus as Status, UiControlError, UiEvent,
@@ -315,7 +316,7 @@ pub(super) fn connect(endpoint: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kerframe_core::McpTransport;
+    use kerframe_core::settings::McpTransport;
 
     async fn configure(
         settings: &watch::Sender<Option<BridgeConfig>>,

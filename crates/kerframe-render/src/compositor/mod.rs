@@ -70,12 +70,12 @@
 //!         color_space: kerframe_core::ColorSpace::Bt709,
 //!     });
 //!     struct Empty;
-//!     impl kerframe_media::FrameProvider for Empty {
+//!     impl kerframe_core::frames::FrameProvider for Empty {
 //!         fn frames(
 //!             &mut self,
-//!             _request: &kerframe_media::FrameRequest<'_>,
-//!         ) -> Result<kerframe_media::FrameSet, kerframe_media::MediaError> {
-//!             Err(kerframe_media::MediaError::Other("no frames".to_owned()))
+//!             _request: &kerframe_core::frames::FrameRequest<'_>,
+//!         ) -> Result<kerframe_core::frames::FrameSet, kerframe_core::frames::FrameError> {
+//!             Err(kerframe_core::frames::FrameError::Decode("no frames".to_owned()))
 //!         }
 //!     }
 //!     let mut provider = Empty;
@@ -95,8 +95,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
+use kerframe_core::frames::FrameProvider;
 use kerframe_core::{BlendMode, Project, TimeUs};
-use kerframe_media::FrameProvider;
 
 use crate::error::RenderError;
 use crate::frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
@@ -239,7 +239,8 @@ pub(crate) enum FinishedOutput {
 ///
 /// Holding pending frames allows export to keep 2-3 GPU submissions in flight while the CPU
 /// drains completed readbacks and writes them to `ffmpeg` (async N+2 pipelining).
-pub(crate) struct PendingFrame {
+/// An in-flight GPU frame whose readback has not been completed yet.
+pub struct PendingFrame {
     pending: PendingReadback,
     width: u32,
     height: u32,
@@ -592,7 +593,7 @@ impl Compositor {
         )
     }
 
-    pub(crate) fn submit_output_timed_export(
+    pub fn submit_output_timed_export(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -660,7 +661,7 @@ impl Compositor {
         )
     }
 
-    pub(crate) fn submit_prepared_timed_export(
+    pub fn submit_prepared_timed_export(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1572,8 +1573,8 @@ mod tests {
     impl FrameProvider for PanicProvider {
         fn frames(
             &mut self,
-            _request: &kerframe_media::FrameRequest<'_>,
-        ) -> Result<kerframe_media::FrameSet, kerframe_media::MediaError> {
+            _request: &kerframe_core::frames::FrameRequest<'_>,
+        ) -> Result<kerframe_core::frames::FrameSet, kerframe_core::frames::FrameError> {
             panic!("foreign device must be rejected before provider decoding");
         }
     }

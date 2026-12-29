@@ -10,7 +10,7 @@ use crate::panes::browser::list::ExplorerListModel;
 use crate::panes::browser::*;
 use crate::protocol::Message;
 use crate::protocol::{MediaMenuTarget, TopMenu};
-use kerframe_core::AppSettings as Settings;
+use kerframe_core::settings::AppSettings as Settings;
 use kerframe_core::{Asset, AssetKind, CanvasSettings, Clip, EditCommand, Project};
 use kerframe_core::{
     AssetId, AssetMetadata, ClipId, EditSource, LinkGroupId, Track, TrackId, TrackKind,

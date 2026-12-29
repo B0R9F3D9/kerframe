@@ -10,14 +10,15 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kerframe_core::{HardwareSettings, ProjectSnapshot, TimeUs};
+use kerframe_core::frames::{FrameError, FrameProvider, FrameRequest, FrameSet};
+use kerframe_core::settings::HardwareSettings;
+use kerframe_core::{ProjectSnapshot, TimeUs};
 use kerframe_media::{
-    FrameProvider, FrameRequest, FrameSet, MediaDecodeMode, MediaError, MediaPriority,
-    MediaScheduler, MediaSchedulerConfig, SharedPacketRingCache,
+    MediaDecodeMode, MediaPriority, MediaScheduler, MediaSchedulerConfig, SharedPacketRingCache,
 };
 
-use crate::device::present::{PreviewSlotLease, SlotShared};
-use crate::{GpuContext, PreviewOverride, RenderError, RgbaFrame};
+use kerframe_render::device::present::{PreviewSlotLease, SlotShared};
+use kerframe_render::{GpuContext, PreviewOverride, RenderError, RgbaFrame};
 
 /// Preview payload rendered by a preview worker.
 pub trait PreviewImage: Send + Sync + 'static {
@@ -406,7 +407,7 @@ struct QueuedFrame<I: PreviewImage> {
 }
 
 struct SharedState<I: PreviewImage> {
-    telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
+    telemetry: Option<Arc<kerframe_core::telemetry::TelemetryStore>>,
     playing_at: Option<TimeUs>,
     latest_request: Option<PreviewRequest>,
     has_new_request: bool,
@@ -547,7 +548,7 @@ impl<I: PreviewImage> SharedState<I> {
 /// UI-facing preview source abstraction implemented by the GPU preview renderer and by the
 /// headless/raster test scheduler.
 pub trait PreviewBackend: Send + Sync {
-    fn attach_telemetry(&self, _store: Arc<kerframe_core::TelemetryStore>) {}
+    fn attach_telemetry(&self, _store: Arc<kerframe_core::telemetry::TelemetryStore>) {}
     fn purge_l2(&self) -> u64 {
         0
     }
@@ -563,7 +564,7 @@ pub trait PreviewBackend: Send + Sync {
 }
 
 impl PreviewBackend for PreviewRenderer<GpuPreviewImage> {
-    fn attach_telemetry(&self, store: Arc<kerframe_core::TelemetryStore>) {
+    fn attach_telemetry(&self, store: Arc<kerframe_core::telemetry::TelemetryStore>) {
         self.shared
             .0
             .lock()
@@ -1090,14 +1091,20 @@ impl PreviewFrameProvider<'_> {
 }
 
 impl FrameProvider for PreviewFrameProvider<'_> {
-    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
         let (priority, mode) = self.policy();
-        self.scheduler.decode_frame(request, priority, mode)
+        self.scheduler
+            .decode_frame(request, priority, mode)
+            .map_err(FrameError::from)
     }
 
-    fn frames_batch(&mut self, requests: &[FrameRequest<'_>]) -> Vec<Result<FrameSet, MediaError>> {
+    fn frames_batch(&mut self, requests: &[FrameRequest<'_>]) -> Vec<Result<FrameSet, FrameError>> {
         let (priority, mode) = self.policy();
-        self.scheduler.decode_batch(requests, priority, mode)
+        self.scheduler
+            .decode_batch(requests, priority, mode)
+            .into_iter()
+            .map(|result| result.map_err(FrameError::from))
+            .collect()
     }
 }
 
@@ -1110,7 +1117,7 @@ fn prefetch_forward(interactive_scrub: bool, clock: Option<&dyn MasterClock>) ->
 
 #[derive(Default)]
 struct PreviewMetrics {
-    store: std::sync::OnceLock<Arc<kerframe_core::TelemetryStore>>,
+    store: std::sync::OnceLock<Arc<kerframe_core::telemetry::TelemetryStore>>,
     scheduler: Mutex<Option<MediaScheduler>>,
 }
 
@@ -1288,7 +1295,7 @@ impl GpuPreviewWorker {
             width,
             height,
             request.preview_override.as_ref(),
-            crate::SceneRenderOptions {
+            kerframe_render::SceneRenderOptions {
                 bypass_all_fx: request.bypass_all_fx,
                 interactive_scrub: request.interactive_scrub,
             },
@@ -1298,7 +1305,7 @@ impl GpuPreviewWorker {
 
         if let Some(t) = self.metrics.store.get() {
             let us = |d: Duration| d.as_secs_f32() * 1e6;
-            t.record_preview(kerframe_core::FrameTimingSample {
+            t.record_preview(kerframe_core::telemetry::FrameTimingSample {
                 decode_us: us(timings.decode),
                 upload_us: us(timings.preview_upload),
                 composite_us: us(timings

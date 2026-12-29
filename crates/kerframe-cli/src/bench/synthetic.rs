@@ -3,17 +3,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use kerframe_core::export::{EncoderInfo, EncoderSpeed};
 use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, BlendMode, CanvasSettings, Clip, ClipId,
-    ColorMetadata, ColorSpace, EncoderInfo, EncoderSpeed, PixelFormat, Project, Rational, Track,
-    TrackId, TrackKind, Transform, Vec2, online_asset,
+    ColorMetadata, ColorSpace, PixelFormat, Project, Rational, Track, TrackId, TrackKind,
+    Transform, Vec2, online_asset,
 };
 use kerframe_media::{
-    EncodeInputFrame, FrameProvider, FrameRequest, FrameSet, MediaEncoder, MediaError,
+    EncodeInputFrame, FrameError, FrameProvider, FrameRequest, FrameSet, MediaEncoder,
     MoovPlacement, Plane, VideoEncodeSpec, VideoFrame,
 };
-use kerframe_render::export::{native_video_spec, plan_export};
 use kerframe_render::{BenchFrameTimings, BenchOutputFormat, Compositor, RenderDevice};
+use kerframe_session::export::{native_video_spec, plan_export};
 
 use super::encoder::{
     BenchOutputGuard, bench_config, bench_format, detect_encoder_candidates, select_bench_encoder,
@@ -598,7 +599,7 @@ pub(super) struct SyntheticBenchProvider {
 }
 
 impl FrameProvider for SyntheticBenchProvider {
-    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
         let base = match request.asset.id.as_str() {
             "bg" => {
                 let index =
@@ -607,7 +608,7 @@ impl FrameProvider for SyntheticBenchProvider {
                     [motion_phase(index.abs_diff(self.phase_origin), self.bg_template.len())]
             }
             id if id.starts_with("fg") => &self.fg_template,
-            _ => return Err(MediaError::AssetOffline(request.asset.id.clone())),
+            _ => return Err(FrameError::Offline(request.asset.id.clone())),
         };
         // Update PTS per requested timestamp so the VRAM cache exercises realistic per-frame churn.
         let mut frame = base.clone();

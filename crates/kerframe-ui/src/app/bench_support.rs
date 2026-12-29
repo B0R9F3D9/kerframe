@@ -11,7 +11,7 @@ use iced::advanced::widget::Tree;
 use kerframe_core::{CanvasSettings, Project};
 
 use super::{App, EditorOptions};
-use kerframe_core::AppSettings as Settings;
+use kerframe_core::settings::AppSettings as Settings;
 use kerframe_design::fonts;
 use kerframe_design::theme::ThemeRegistry;
 

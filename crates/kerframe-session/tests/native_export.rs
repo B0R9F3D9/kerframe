@@ -9,6 +9,7 @@
     reason = "integration test helpers report setup failures directly"
 )]
 
+#[path = "../../kerframe-render/tests/common/mod.rs"]
 mod common;
 #[path = "../../../tests/support/mp4.rs"]
 mod mp4;
@@ -24,14 +25,16 @@ use common::{
     media_clip, nv12_to_yuv420p, probe_video, psnr, quadrant_rgba, require_ffmpeg, require_ffprobe,
     solid_rgba, track,
 };
-use kerframe_core::{
-    AssetId, AssetKind, BlendMode, Crop, ExportConfig, ExportPixelFormat, ExportStage,
-    ExportStatus, Project, RateControl, Rational, TrackKind, Transform, Vec2,
+use kerframe_core::export::{
+    ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, RateControl,
 };
-use kerframe_render::export::{ExportOptions, available_encoders, plan_export};
-use kerframe_render::{
-    AudioSampleSource, Compositor, ExportPlan, ExportReport, RawVideoFormat, RenderDevice,
-    RenderError, export_video, export_video_with_options,
+use kerframe_core::{
+    AssetId, AssetKind, BlendMode, Crop, Project, Rational, TrackKind, Transform, Vec2,
+};
+use kerframe_render::{Compositor, RenderDevice, RenderError};
+use kerframe_session::export::{
+    AudioSampleSource, ExportOptions, ExportPlan, ExportReport, RawVideoFormat, available_encoders,
+    export_video, export_video_with_options, plan_export,
 };
 
 fn setup() -> (RenderDevice, Compositor) {
@@ -62,7 +65,7 @@ fn pick_h264_encoder() -> (String, RateControl) {
         let rc = if detected
             .capabilities
             .supported_rate_controls
-            .contains(&kerframe_core::RateControlKind::Crf)
+            .contains(&kerframe_core::export::RateControlKind::Crf)
         {
             RateControl::Crf { crf: 16.0 }
         } else {
@@ -108,7 +111,7 @@ fn pick_10bit_encoder() -> (&'static str, String, RateControl) {
         let rc = if detected
             .capabilities
             .supported_rate_controls
-            .contains(&kerframe_core::RateControlKind::Crf)
+            .contains(&kerframe_core::export::RateControlKind::Crf)
         {
             RateControl::Crf { crf: 18.0 }
         } else {
@@ -293,7 +296,7 @@ impl H264Run {
         let config = ExportConfig {
             output_path: output_path.clone(),
             codec: "h264".to_owned(),
-            encoder_id: kerframe_core::EncoderSelection::Specific(encoder.clone()),
+            encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder.clone()),
             rate_control: RateControl::Vbr {
                 target_kbps: 5_000,
                 max_kbps: None,
@@ -537,7 +540,7 @@ fn export_solid_h264_target(
     let config = ExportConfig {
         output_path,
         codec: "h264".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(h264_encoder),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(h264_encoder),
         rate_control: match h264_rc {
             RateControl::Crf { .. } => RateControl::Crf { crf: 8.0 },
             other => other,
@@ -618,7 +621,7 @@ fn export_solid_10bit_target(
     let config = ExportConfig {
         output_path,
         codec: tenbit_codec.to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(tenbit_encoder),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(tenbit_encoder),
         rate_control: tenbit_rc,
         preset: Some("ultrafast".to_owned()),
         pixel_format: ExportPixelFormat::Yuv420p10le,
@@ -743,7 +746,7 @@ fn export_rejects_mismatched_audio_configuration() {
         let config = ExportConfig {
             output_path: path.to_string_lossy().into_owned(),
             codec: "h264".to_owned(),
-            encoder_id: kerframe_core::EncoderSelection::Specific("libx264".to_owned()),
+            encoder_id: kerframe_core::export::EncoderSelection::Specific("libx264".to_owned()),
             include_audio: true,
             ..ExportConfig::default()
         };
@@ -779,7 +782,7 @@ fn export_rejects_mismatched_audio_configuration() {
         let config = ExportConfig {
             output_path: path.to_string_lossy().into_owned(),
             codec: "h264".to_owned(),
-            encoder_id: kerframe_core::EncoderSelection::Specific("libx264".to_owned()),
+            encoder_id: kerframe_core::export::EncoderSelection::Specific("libx264".to_owned()),
             include_audio: false,
             ..ExportConfig::default()
         };
@@ -819,7 +822,7 @@ fn export_pre_cancelled_does_not_truncate_or_create_output() {
     let config = ExportConfig {
         output_path: path.to_string_lossy().into_owned(),
         codec: "h264".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(encoder),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder),
         rate_control,
         ..ExportConfig::default()
     };
@@ -888,7 +891,7 @@ fn export_invalid_codec_options_fail_without_output() {
     let config = ExportConfig {
         output_path: path.to_string_lossy().into_owned(),
         codec: "h264".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(encoder),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder),
         rate_control,
         encoder_options: BTreeMap::from([("flags".to_owned(), "+global_header".to_owned())]),
         ..ExportConfig::default()
@@ -945,7 +948,7 @@ fn export_range_and_encoder_options_work_end_to_end() {
     let config = ExportConfig {
         output_path: path.to_string_lossy().into_owned(),
         codec: "h264".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(encoder),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder),
         rate_control,
         preset: Some("ultrafast".to_owned()),
         range: Some((100_000, 300_000)),
@@ -991,7 +994,7 @@ fn export_raw_nv12_and_p010_pipelines_are_byte_exact() {
     let nv12_config = ExportConfig {
         output_path: nv12_path.to_string_lossy().into_owned(),
         codec: "h264".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific("rawvideo".to_owned()),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific("rawvideo".to_owned()),
         rate_control: RateControl::Vbr {
             target_kbps: 4000,
             max_kbps: None,
@@ -1024,7 +1027,7 @@ fn export_raw_nv12_and_p010_pipelines_are_byte_exact() {
     let p010_config = ExportConfig {
         output_path: p010_path.to_string_lossy().into_owned(),
         codec: "hevc".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific("rawvideo".to_owned()),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific("rawvideo".to_owned()),
         rate_control: RateControl::Vbr {
             target_kbps: 8000,
             max_kbps: None,
@@ -1080,7 +1083,7 @@ fn export_hardware_nv12_mp4_matches_render_nv12() {
     let config = ExportConfig {
         output_path: path.to_string_lossy().into_owned(),
         codec: "h264".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(hw.id.clone()),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(hw.id.clone()),
         rate_control: RateControl::Vbr {
             target_kbps: 4000,
             max_kbps: None,
@@ -1140,7 +1143,7 @@ fn export_hardware_p010_mp4_matches_render_yuv420p10() {
     let config = ExportConfig {
         output_path: path.to_string_lossy().into_owned(),
         codec: hw_p010.codec.clone(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(hw_p010.id.clone()),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(hw_p010.id.clone()),
         rate_control: RateControl::Vbr {
             target_kbps: 8000,
             max_kbps: None,
@@ -1184,7 +1187,7 @@ fn cancel_during_prefetched_export_keeps_existing_destination_intact() {
     let (encoder, rate_control) = pick_h264_encoder();
     let config = ExportConfig {
         output_path: path.to_string_lossy().into_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(encoder),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder),
         rate_control,
         ..ExportConfig::default()
     };
@@ -1197,7 +1200,7 @@ fn cancel_during_prefetched_export_keeps_existing_destination_intact() {
     let owner = Arc::clone(&called);
     let main_thread = std::thread::current().id();
     let mut last = ExportStage::Idle;
-    let result = kerframe_render::export_video_prefetched(
+    let result = kerframe_session::export::export_video_prefetched(
         &gpu,
         &compositor,
         &project,
@@ -1266,7 +1269,7 @@ fn short_audio_with_normalization_and_cancel_handle_completes() {
     let path = dir.join("normalized.mp4");
     let config = ExportConfig {
         output_path: path.to_string_lossy().into_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(encoder),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder),
         rate_control,
         include_video: true,
         include_audio: true,
@@ -1402,7 +1405,7 @@ fn slow_audio_pass_spools_video_reports_audio_mix_and_muxes_audio() {
         let config = ExportConfig {
             output_path: path.to_string_lossy().into_owned(),
             codec: "h264".to_owned(),
-            encoder_id: kerframe_core::EncoderSelection::Specific(encoder.clone()),
+            encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder.clone()),
             rate_control: rate_control.clone(),
             preset: Some("ultrafast".to_owned()),
             include_audio: true,
@@ -1428,9 +1431,8 @@ fn slow_audio_pass_spools_video_reports_audio_mix_and_muxes_audio() {
         .unwrap_or_else(|error| panic!("slow audio export {normalized} failed: {error}"));
         assert_eq!(report.frames_rendered, report.total_frames);
         assert!(
-            statuses
-                .iter()
-                .any(|status| status.bottleneck == Some(kerframe_core::ExportBottleneck::AudioMix)),
+            statuses.iter().any(|status| status.bottleneck
+                == Some(kerframe_core::export::ExportBottleneck::AudioMix)),
             "AudioMix bottleneck was never reported: {statuses:?}"
         );
         if normalized {
@@ -1458,7 +1460,7 @@ fn audio_source_errors_and_cancel_clean_temp_files() {
         ExportConfig {
             output_path: path.to_string_lossy().into_owned(),
             codec: "h264".to_owned(),
-            encoder_id: kerframe_core::EncoderSelection::Specific(encoder.clone()),
+            encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder.clone()),
             rate_control: rate_control.clone(),
             preset: Some("ultrafast".to_owned()),
             include_audio: true,
@@ -1550,10 +1552,10 @@ fn audio_only_skips_video_probe_decode_and_mux() {
         output_path: path.to_string_lossy().into_owned(),
         include_video: false,
         include_audio: true,
-        encoder_id: kerframe_core::EncoderSelection::Specific("unavailable".into()),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific("unavailable".into()),
         ..ExportConfig::default()
     };
-    let report = kerframe_render::export_video_prefetched(
+    let report = kerframe_session::export::export_video_prefetched(
         &gpu,
         &compositor,
         &project,
@@ -1579,7 +1581,7 @@ fn export_applies_output_geometry_fps_and_nonprogressive_m4v() {
     let (encoder, _) = pick_h264_encoder();
     let config = ExportConfig {
         output_path: path.to_string_lossy().into_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(encoder),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder),
         rate_control: RateControl::Cbr { bitrate_kbps: 1000 },
         output_width: Some(320),
         output_height: Some(180),
@@ -1587,7 +1589,7 @@ fn export_applies_output_geometry_fps_and_nonprogressive_m4v() {
         progressive_download: false,
         ..ExportConfig::default()
     };
-    let report = kerframe_render::export_video_prefetched(
+    let report = kerframe_session::export::export_video_prefetched(
         &gpu,
         &compositor,
         &project,
@@ -1630,14 +1632,14 @@ fn smart_cut_stats_follow_config_and_invalid_configs_never_create_output() {
         let config = ExportConfig {
             output_path: path.to_string_lossy().into_owned(),
             codec: "h264".to_owned(),
-            encoder_id: kerframe_core::EncoderSelection::Specific(encoder.clone()),
+            encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder.clone()),
             rate_control: rate_control.clone(),
             preset: Some("ultrafast".to_owned()),
             smart_cut: enabled,
             ..ExportConfig::default()
         };
         let mut statuses = Vec::new();
-        let report = kerframe_render::export_video_prefetched(
+        let report = kerframe_session::export::export_video_prefetched(
             &gpu,
             &compositor,
             &project,
@@ -1671,7 +1673,9 @@ fn smart_cut_stats_follow_config_and_invalid_configs_never_create_output() {
             ExportConfig {
                 output_path: invalid_path.to_string_lossy().into_owned(),
                 codec: "h264".to_owned(),
-                encoder_id: kerframe_core::EncoderSelection::Specific("libopenh264".to_owned()),
+                encoder_id: kerframe_core::export::EncoderSelection::Specific(
+                    "libopenh264".to_owned(),
+                ),
                 rate_control: RateControl::Crf { crf: 18.0 },
                 ..ExportConfig::default()
             },
@@ -1681,7 +1685,9 @@ fn smart_cut_stats_follow_config_and_invalid_configs_never_create_output() {
             ExportConfig {
                 output_path: invalid_path.to_string_lossy().into_owned(),
                 codec: "h264".to_owned(),
-                encoder_id: kerframe_core::EncoderSelection::Specific("libopenh264".to_owned()),
+                encoder_id: kerframe_core::export::EncoderSelection::Specific(
+                    "libopenh264".to_owned(),
+                ),
                 pixel_format: ExportPixelFormat::Yuv420p10le,
                 rate_control: RateControl::Cbr { bitrate_kbps: 2000 },
                 ..ExportConfig::default()
@@ -1691,7 +1697,7 @@ fn smart_cut_stats_follow_config_and_invalid_configs_never_create_output() {
             "alpha without support",
             ExportConfig {
                 output_path: invalid_path.to_string_lossy().into_owned(),
-                container: kerframe_core::ExportContainer::Mov,
+                container: kerframe_core::export::ExportContainer::Mov,
                 codec: "h264".to_owned(),
                 export_alpha: true,
                 ..ExportConfig::default()
@@ -1727,7 +1733,7 @@ fn audio_only_entry_does_not_require_gpu() {
         target_lufs: None,
         ..ExportConfig::default()
     };
-    let report = kerframe_render::export_audio_only(
+    let report = kerframe_session::export::export_audio_only(
         &project,
         &config,
         Some(Box::new(SilentSource)),
@@ -1744,8 +1750,8 @@ fn audio_only_entry_does_not_require_gpu() {
 
 #[test]
 fn export_prores_dnxhr_and_vp9_with_native_formats() -> Result<(), Box<dyn std::error::Error>> {
-    use kerframe_core::ExportContainer;
-    use kerframe_render::export::resolve_export_config;
+    use kerframe_core::export::ExportContainer;
+    use kerframe_session::export::resolve_export_config;
 
     let (gpu, compositor) = setup();
     let dir = TempDir::new("native_formats");
@@ -1805,7 +1811,7 @@ fn svt_av1_vertical_export_rate_controls() -> Result<(), Box<dyn std::error::Err
     let project = export_project(576, 1024, 100_000);
     let work = TempDir::new("svt_vertical");
     let run = |config: &ExportConfig| {
-        kerframe_render::export_video_prefetched(
+        kerframe_session::export::export_video_prefetched(
             &gpu,
             &compositor,
             &project,
@@ -1818,7 +1824,7 @@ fn svt_av1_vertical_export_rate_controls() -> Result<(), Box<dyn std::error::Err
     };
     let mut config = ExportConfig {
         codec: "av1".into(),
-        encoder_id: kerframe_core::EncoderSelection::Specific("libsvtav1".into()),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific("libsvtav1".into()),
         include_audio: false,
         preset: Some("fast".into()),
         ..ExportConfig::default()

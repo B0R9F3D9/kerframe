@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use kerframe_core::settings::{HardwareSettings, HwDecodePolicy};
 use kerframe_core::{
-    AssetId, AssetMetadata, ColorMetadata, FRAME_PTS_TOLERANCE_US, HardwareSettings,
-    HwDecodePolicy, Rational, TimeUs, frame_pts_le_target, frame_target_ceiling,
+    AssetId, AssetMetadata, ColorMetadata, FRAME_PTS_TOLERANCE_US, Rational, TimeUs,
+    frame_pts_le_target, frame_target_ceiling,
 };
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters, AVPacket};
 use rsmpeg::avformat::AVFormatContextInput;
@@ -257,8 +258,8 @@ impl VideoSession {
             }
         }
         let cpu_threads = cpu_decoder_threads(match hardware.cpu_decode_threads {
-            kerframe_core::ThreadLimit::Manual(threads) => Some(threads),
-            kerframe_core::ThreadLimit::Auto => None,
+            kerframe_core::settings::ThreadLimit::Manual(threads) => Some(threads),
+            kerframe_core::settings::ThreadLimit::Auto => None,
         });
         let opened = open_video_decoder(
             &codec,

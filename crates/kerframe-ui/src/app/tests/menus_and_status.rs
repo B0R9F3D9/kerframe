@@ -244,11 +244,11 @@ fn top_menu_app() -> Result<App, Box<dyn std::error::Error>> {
     ensure_test_fonts();
     let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
     app.settings.recent_projects = vec![
-        kerframe_core::RecentProject {
+        kerframe_core::settings::RecentProject {
             path: PathBuf::from("/tmp/one.kerframe.json"),
             opened_at_unix_s: 1,
         },
-        kerframe_core::RecentProject {
+        kerframe_core::settings::RecentProject {
             path: PathBuf::from("/tmp/two.kerframe.json"),
             opened_at_unix_s: 2,
         },

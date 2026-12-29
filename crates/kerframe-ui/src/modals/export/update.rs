@@ -3,9 +3,10 @@
 use super::parse::{
     codec_canonical, format_fps, parse_f32, parse_optional_u32, parse_positive_u32,
 };
-use kerframe_core::{
+use kerframe_core::Project;
+use kerframe_core::export::{
     EncoderInfo, EncoderSelection, ExportContainer, ExportPixelFormat, ExportPreset,
-    KeyframeInterval, Project, RateControl, RateControlKind,
+    KeyframeInterval, RateControl, RateControlKind,
 };
 use std::path::PathBuf;
 
@@ -589,7 +590,7 @@ impl ExportModalState {
                 self.config.target_lufs = if enabled {
                     Some(
                         parse_f32(&self.lufs_text, "Target LUFS")
-                            .unwrap_or(kerframe_core::DEFAULT_TARGET_LUFS),
+                            .unwrap_or(kerframe_core::export::DEFAULT_TARGET_LUFS),
                     )
                 } else {
                     None

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::TrySendError;
 use std::time::Instant;
 
+use crate::{ClockSample, MasterClock};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use kerframe_audio::{
     AudioOutputConfig, DevicePlayback, LiveAudioOverride, PlaybackCommand, PlaybackEvent,
@@ -16,7 +17,6 @@ use kerframe_audio::{
 use kerframe_core::{
     ClipId, ProjectAudioUpdateKind, ProjectSnapshot, TimeUs, TrackId, classify_project_audio_update,
 };
-use kerframe_render::{ClockSample, MasterClock};
 
 /// UI-facing playback event with result/session metadata and silent-clock origin.
 #[derive(Clone, Debug, PartialEq, Eq)]

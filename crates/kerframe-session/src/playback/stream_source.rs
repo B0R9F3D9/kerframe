@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kerframe_audio::{AudioError, AudioSourceProvider};
-use kerframe_core::{Asset, AssetId, AssetStatus, AudioChunk, TimeUs, TrackId};
+use kerframe_core::frames::AudioChunk;
+use kerframe_core::{Asset, AssetId, AssetStatus, TimeUs, TrackId};
 use kerframe_media::{
     AudioConformCache, AudioStreamHub, AudioStreamSession, MediaError, PreparedAudioWindow,
 };
@@ -353,9 +354,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use kerframe_audio::{AudioError, AudioSourceProvider};
+    use kerframe_core::frames::AudioChunk;
     use kerframe_core::{
-        Asset, AssetId, AssetKind, AssetMetadata, AudioChunk, AudioStreamInfo, TrackId,
-        online_asset,
+        Asset, AssetId, AssetKind, AssetMetadata, AudioStreamInfo, TrackId, online_asset,
     };
     use kerframe_media::{
         AudioConformCache, PreparedAudioWindow, decode_audio_chunk_in, prepare_audio,

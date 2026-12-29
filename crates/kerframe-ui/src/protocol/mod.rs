@@ -31,11 +31,13 @@ pub use types::{
 use crate::boot::gpu_runtime::DeviceLostInfo;
 use crate::commands::Action;
 use crate::protocol::ui_layout::{InspectorTab, LeftTab};
+use kerframe_core::export::ExportStatus;
 use kerframe_core::{
-    AssetId, ClipId, EditCommand, EffectId, ExportStatus, FitMode, MarkerColor, MarkerId,
-    MediaBinId, Project, PropertyChange, RecoveryCandidate, TimeUs, TrackId, TrackKind,
+    AssetId, ClipId, EditCommand, EffectId, FitMode, MarkerColor, MarkerId, MediaBinId, Project,
+    PropertyChange, TimeUs, TrackId, TrackKind,
 };
-use kerframe_render::PreviewScale;
+use kerframe_session::PreviewScale;
+use kerframe_session::RecoveryCandidate;
 use kerframe_session::autosave::AutosaveEvent;
 use kerframe_session::control::Delivery;
 use kerframe_session::playback::transport::TransportPlaybackEvent;
@@ -180,7 +182,7 @@ pub enum Message {
     RecoveryLoaded {
         token: u64,
         index: usize,
-        result: Result<Box<kerframe_core::RecoveredProject>, String>,
+        result: Result<Box<kerframe_session::RecoveredProject>, String>,
     },
     RecoveryDiscarded {
         token: u64,
@@ -246,7 +248,7 @@ pub enum Message {
     },
     MatchFirstClip,
     DismissMatchBanner,
-    SetMatchFirstClipPolicy(kerframe_core::MatchFirstClipPolicy),
+    SetMatchFirstClipPolicy(kerframe_core::settings::MatchFirstClipPolicy),
     CreateBin,
     CreateChildBin(MediaBinId),
     BeginRenameBin(MediaBinId),

@@ -5,7 +5,8 @@ use iced::{
         text, text_input,
     },
 };
-use kerframe_core::{EncoderInfo, Project};
+use kerframe_core::Project;
+use kerframe_core::export::EncoderInfo;
 
 use super::{BUILTIN_PRESETS, ExportModalMessage as M, ExportModalState as State, fields, monitor};
 use kerframe_design::{
@@ -308,8 +309,8 @@ pub(crate) fn summary(state: &State, project: &Project) -> Vec<String> {
     }
     if c.include_audio {
         let codec = match c.resolved_audio_codec() {
-            kerframe_core::AudioCodec::Aac => "AAC",
-            kerframe_core::AudioCodec::Opus => "Opus",
+            kerframe_core::export::AudioCodec::Aac => "AAC",
+            kerframe_core::export::AudioCodec::Opus => "Opus",
         };
         parts.push(format!("{codec} {}k", c.resolved_audio_bitrate_kbps()));
     }

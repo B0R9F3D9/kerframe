@@ -31,9 +31,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
-use kerframe_core::{
-    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, AssetId, AudioPeak, AudioPeaks, TimeUs,
-};
+use kerframe_core::frames::{AudioPeak, AudioPeaks};
+use kerframe_core::{APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, AssetId, TimeUs};
 
 use crate::audio::decode_audio_frames;
 use crate::contract::MediaError;
@@ -429,7 +428,12 @@ pub(crate) fn compute_peaks_from_file_observed(
         channels = params.channels;
     }
     let duration_us = duration_from_samples(total_frames, sample_rate);
-    let peaks = AudioPeaks::new(asset.id.clone(), step_ms, duration_us, peaks);
+    let peaks = AudioPeaks {
+        asset_id: asset.id.clone(),
+        step_ms,
+        duration_us,
+        peaks,
+    };
     Ok(ComputedPeaksData {
         peaks,
         channels: u16::try_from(channels).unwrap_or(u16::MAX),
@@ -646,12 +650,12 @@ pub fn load_peaks_cache(path: &Path) -> Result<AudioPeaks, MediaError> {
             .saturating_mul(i64::from(header.step_ms))
             .saturating_mul(1_000)
     };
-    Ok(AudioPeaks::new(
-        AssetId::new(""),
-        header.step_ms,
+    Ok(AudioPeaks {
+        asset_id: AssetId::new(""),
+        step_ms: header.step_ms,
         duration_us,
         peaks,
-    ))
+    })
 }
 
 /// Atomically writes a binary `.peaks` v1 file with mipmap pyramid levels.
@@ -904,12 +908,12 @@ fn read_cached_peaks(query: &CachedPeaksRead<'_>) -> Option<AudioPeaks> {
         }
     };
     let duration_us = duration_from_samples(header.total_samples, header.sample_rate);
-    Some(AudioPeaks::new(
-        query.asset_id.clone(),
-        header.step_ms,
+    Some(AudioPeaks {
+        asset_id: query.asset_id.clone(),
+        step_ms: header.step_ms,
         duration_us,
         peaks,
-    ))
+    })
 }
 
 fn load_or_compute_peaks_with_cache_dir(
@@ -1404,7 +1408,8 @@ mod tests {
         select_peaks_level_for_viewport, write_binary_peaks_file,
     };
     use crate::contract::MediaError;
-    use kerframe_core::{AssetId, AudioPeak, AudioPeaks};
+    use kerframe_core::AssetId;
+    use kerframe_core::frames::{AudioPeak, AudioPeaks};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1485,7 +1490,12 @@ mod tests {
     ) -> Result<(PathBuf, Vec<AudioPeak>), Box<dyn std::error::Error>> {
         let source_a = dir.join("clip.wav");
         let samples = sample_peaks();
-        let peaks = AudioPeaks::new(AssetId::from("a"), 10, 50_000, samples.clone());
+        let peaks = AudioPeaks {
+            asset_id: AssetId::from("a"),
+            step_ms: 10,
+            duration_us: 50_000,
+            peaks: samples.clone(),
+        };
         let file_path = dir.join("test.peaks");
         write_binary_peaks_file(
             &file_path,
@@ -1624,7 +1634,12 @@ mod tests {
 
         // Non-step-aligned duration roundtrips cleanly via save_peaks_cache -> load_peaks_cache.
         let unaligned_path = dir.join("unaligned.peaks");
-        let unaligned = AudioPeaks::new(AssetId::from("u"), 10, 43_210, samples);
+        let unaligned = AudioPeaks {
+            asset_id: AssetId::from("u"),
+            step_ms: 10,
+            duration_us: 43_210,
+            peaks: samples,
+        };
         save_peaks_cache(&unaligned_path, &unaligned)?;
         let loaded_unaligned = load_peaks_cache(&unaligned_path)?;
         assert_eq!(loaded_unaligned.duration_us, 43_210);
@@ -1707,7 +1722,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_dir("empty")?;
         let file = dir.join("empty.peaks");
-        let empty = AudioPeaks::new(AssetId::from("e"), 20, 0, Vec::new());
+        let empty = AudioPeaks {
+            asset_id: AssetId::from("e"),
+            step_ms: 20,
+            duration_us: 0,
+            peaks: Vec::new(),
+        };
         save_peaks_cache(&file, &empty)?;
         let loaded = load_peaks_cache(&file)?;
         assert!(loaded.peaks.is_empty());

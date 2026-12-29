@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, CanvasSettings, PixelFormat, Project,
-    load_project_file, resolve_asset_path, save_project_atomic,
 };
+use kerframe_session::{load_project_file, resolve_asset_path, save_project_atomic};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -361,7 +361,7 @@ fn fallback_absolute_path_and_load_project_file_resolve_sequences() {
     asset.status = AssetStatus::MissingMedia;
     let mut in_memory = Project::new(CanvasSettings::default());
     in_memory.insert_asset(asset);
-    kerframe_core::refresh_asset_statuses(&mut in_memory, &project_dir);
+    kerframe_session::refresh_asset_statuses(&mut in_memory, &project_dir);
     assert_eq!(
         in_memory.assets.get(&AssetId::from("seq")).unwrap().status,
         AssetStatus::MissingMedia

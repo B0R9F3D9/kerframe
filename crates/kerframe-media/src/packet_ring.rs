@@ -134,15 +134,13 @@ struct CachedPacket {
     key: bool,
 }
 
-pub(crate) fn l2_bytes(hardware: &kerframe_core::HardwareSettings) -> usize {
-    hardware
-        .l2_ram_limit
-        .mib()
-        .map_or(crate::contract::DEFAULT_L2_BYTES, |mib| {
-            usize::try_from(mib)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(1024 * 1024)
-        })
+pub(crate) fn l2_bytes(hardware: &kerframe_core::settings::HardwareSettings) -> usize {
+    match hardware.l2_ram_limit {
+        kerframe_core::settings::MemoryLimit::Auto => crate::contract::DEFAULT_L2_BYTES,
+        kerframe_core::settings::MemoryLimit::MiB(mib) => usize::try_from(mib)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(1024 * 1024),
+    }
 }
 
 const TOTAL_PACKET_BYTES: usize = 128 * 1024 * 1024;
@@ -1162,13 +1160,16 @@ impl SharedPacketRingCache {
     }
 
     #[must_use]
-    pub fn for_hardware(hardware: &kerframe_core::HardwareSettings) -> Self {
+    pub fn for_hardware(hardware: &kerframe_core::settings::HardwareSettings) -> Self {
         let cache = Self::new();
         cache.apply_hardware_limit(hardware);
         cache
     }
 
-    pub(crate) fn apply_hardware_limit(&self, hardware: &kerframe_core::HardwareSettings) -> usize {
+    pub(crate) fn apply_hardware_limit(
+        &self,
+        hardware: &kerframe_core::settings::HardwareSettings,
+    ) -> usize {
         let total = l2_bytes(hardware);
         let limit = self.byte_cap.min(total / 4);
         self.budget.limit.store(limit, Ordering::Relaxed);

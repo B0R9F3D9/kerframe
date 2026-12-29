@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use iced::Task;
-use kerframe_core::{ExportCommand, ExportStage, ExportStatus};
+use kerframe_core::export::{ExportCommand, ExportStage, ExportStatus};
 
 use crate::app::{App, Message};
 use crate::modals::export::{ExportModalAction, ExportModalMessage, ExportModalState};
@@ -191,7 +191,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use kerframe_core::{CanvasSettings, ExportStage, ExportStatus, Project};
+    use kerframe_core::export::{ExportStage, ExportStatus};
+    use kerframe_core::{CanvasSettings, Project};
 
     #[test]
     fn rejected_second_start_keeps_active_export() -> Result<(), Box<dyn std::error::Error>> {

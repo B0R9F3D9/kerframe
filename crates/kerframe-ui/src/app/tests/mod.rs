@@ -3,7 +3,7 @@
 pub(crate) use super::*;
 pub(crate) use crate::boot::gpu_runtime::DeviceLostInfo;
 use iced::time::Instant;
-use kerframe_render::PreviewRenderer;
+use kerframe_session::PreviewRenderer;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -29,9 +29,10 @@ use crate::panes::timeline::{
     MIN_VIEW_SPAN_US, TimelineProgram, TimelineState, TimelineTool, TimelineView, TimelineViewport,
     TimelineWidget, scrub_time_us, timeline_bound_us,
 };
-use kerframe_core::AppSettings as Settings;
+use kerframe_core::settings::AppSettings as Settings;
 use kerframe_design::theme::{HexColor, ThemeOverrides, ThemeRegistry};
-use kerframe_render::{PreviewOverride, PreviewScale};
+use kerframe_render::PreviewOverride;
+use kerframe_session::PreviewScale;
 use kerframe_session::playback::preview_control::{
     ActiveInteractiveEdit, InteractiveEditKind, SCRUB_DEBOUNCE,
 };
@@ -48,7 +49,7 @@ struct TestPreviewBackend {
 }
 
 impl PreviewBackend for TestPreviewBackend {
-    fn request(&self, request: kerframe_render::PreviewRequest) {
+    fn request(&self, request: kerframe_session::PreviewRequest) {
         self.renderer.request(request);
     }
 
@@ -59,7 +60,7 @@ impl PreviewBackend for TestPreviewBackend {
     fn frame_for_current(
         &self,
         _playhead_us: TimeUs,
-    ) -> Option<Arc<kerframe_render::PreviewFrame<kerframe_render::GpuPreviewImage>>> {
+    ) -> Option<Arc<kerframe_session::PreviewFrame<kerframe_session::GpuPreviewImage>>> {
         None
     }
 
@@ -88,9 +89,9 @@ pub(crate) fn paused_preview_request(
     app: &App,
     playhead_us: TimeUs,
     preview_override: Option<PreviewOverride>,
-) -> kerframe_render::PreviewRequest {
+) -> kerframe_session::PreviewRequest {
     let snapshot = app.snapshot();
-    kerframe_render::PreviewRequest {
+    kerframe_session::PreviewRequest {
         viewport_width: snapshot.project().canvas.width,
         viewport_height: snapshot.project().canvas.height,
         snapshot,
@@ -367,7 +368,7 @@ fn escape_key_event() -> iced::Event {
     })
 }
 
-type PreviewRequestLog = Arc<Mutex<Vec<kerframe_render::PreviewRequest>>>;
+type PreviewRequestLog = Arc<Mutex<Vec<kerframe_session::PreviewRequest>>>;
 
 fn spawn_test_preview(
     app: &mut App,
@@ -381,7 +382,7 @@ fn spawn_test_preview(
     let log: PreviewRequestLog = Arc::new(Mutex::new(Vec::new()));
     let render_log = Arc::clone(&log);
     let renderer = Arc::new(PreviewRenderer::spawn(
-        move |request: &kerframe_render::PreviewRequest| {
+        move |request: &kerframe_session::PreviewRequest| {
             render_log
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -404,7 +405,7 @@ fn spawn_test_preview(
 fn wait_logged_request(
     log: &PreviewRequestLog,
     timeout: Duration,
-    predicate: impl Fn(&kerframe_render::PreviewRequest) -> bool,
+    predicate: impl Fn(&kerframe_session::PreviewRequest) -> bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -820,12 +821,12 @@ struct ErrorPreviewBackend {
 }
 
 impl PreviewBackend for ErrorPreviewBackend {
-    fn request(&self, _request: kerframe_render::PreviewRequest) {}
+    fn request(&self, _request: kerframe_session::PreviewRequest) {}
     fn clear(&self) {}
     fn frame_for_current(
         &self,
         _playhead_us: TimeUs,
-    ) -> Option<Arc<kerframe_render::PreviewFrame<kerframe_render::GpuPreviewImage>>> {
+    ) -> Option<Arc<kerframe_session::PreviewFrame<kerframe_session::GpuPreviewImage>>> {
         None
     }
     fn current_view_key(&self) -> Option<[u8; 32]> {

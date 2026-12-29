@@ -69,7 +69,7 @@ fn crash_report_writes_lock_free_recovery_snapshot_and_trace() {
     assert!(crash_text.contains("frame 0: test_fn"));
 
     let recovery_path = recovery_path.expect("recovery snapshot must be written");
-    let loaded = kerframe_core::load_project_file(&recovery_path).unwrap();
+    let loaded = crate::load_project_file(&recovery_path).unwrap();
     assert_eq!(loaded.canvas, CanvasSettings::default());
 }
 

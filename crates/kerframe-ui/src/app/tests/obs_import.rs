@@ -5,11 +5,12 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::panes::browser::Event as BrowserEvent;
-use kerframe_audio::{AudioChunk, AudioError, AudioSourceProvider, OfflineMixer};
+use kerframe_core::settings::{MatchFirstClipPolicy, StartupBehavior};
 use kerframe_core::{
-    Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioStreamInfo, Clip, ClipId,
-    MatchFirstClipPolicy, StartupBehavior, TimeUs, TrackId, TrackKind, us_to_sample,
+    Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioStreamInfo, Clip, ClipId, TimeUs,
+    TrackId, TrackKind, us_to_sample,
 };
+use kerframe_session::audio::{AudioChunk, AudioError, AudioSourceProvider, OfflineMixer};
 use kerframe_session::importing::Destination;
 use kerframe_session::importing::PreparedImport;
 

@@ -18,9 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kerframe_core::{
     Animated, AssetId, CanvasSettings, Clip, ClipId, ColorSpace, Crop, Project, Rational, Track,
-    TrackId, TrackKind, Vec2, save_project_atomic,
+    TrackId, TrackKind, Vec2,
 };
 use kerframe_media::{INTERNAL_WORKER_JSON_PREFIX, asset_from_probe, probe_file};
+use kerframe_session::save_project_atomic;
 
 type TestResult = Result<(), Box<dyn Error>>;
 

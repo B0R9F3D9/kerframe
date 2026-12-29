@@ -71,8 +71,8 @@ pub use cache_service::{
 };
 pub use contract::{
     BufferPoolStats, ByteBufferPool, CacheStats, CpuPlanes, DEFAULT_IMAGE_SEQUENCE_FPS,
-    DecodeStats, ExternalSurface, FrameMeta, FrameOffsets, FramePayload, FrameProvider,
-    FrameRequest, FrameSet, MAX_FRAME_OFFSETS, MediaError, Plane, PlaneIter, PlaneRef, VideoFrame,
+    DecodeStats, ExternalSurface, FrameError, FrameMeta, FrameOffsets, FramePayload, FrameProvider,
+    FrameRequest, FrameSet, MAX_FRAME_OFFSETS, MediaError, Plane, PlaneRef, VideoFrame,
 };
 pub use encode::{
     AudioEncodeSpec, ChapterSpec, EncodeInputFrame, MediaEncoder, MoovPlacement, VideoEncodeSpec,

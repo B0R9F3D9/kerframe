@@ -53,7 +53,7 @@ use crate::packet_ring::{
 use crate::paths::{ensure_online, open_media_input, resolve_asset_file_in};
 use crate::util::{base_stream_ts, container_base_us, seek_target_ts, stream_start_us};
 
-pub use kerframe_core::AudioChunk;
+pub use kerframe_core::frames::AudioChunk;
 
 /// One converted audio frame emitted by [`decode_audio_frames`].
 pub(crate) struct PcmFrame {

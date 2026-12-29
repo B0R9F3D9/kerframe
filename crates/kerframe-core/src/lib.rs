@@ -1,9 +1,8 @@
-//! Core data model, edit transactions, undo/redo engine, persistence helpers and shared DTOs
-//! for Kerframe.
+//! Core data model, edit transactions, undo/redo engine and pure JSON serialization for
+//! Kerframe.
 //!
-//! `kerframe-core` has no internal crate dependencies and performs no GPU, FFmpeg, network or
-//! audio-device work. The only filesystem code lives in [`persistence`] and is limited to
-//! loading and atomically saving `.kerframe.json`; [`ProjectEngine::apply`] is pure.
+//! `kerframe-core` has no internal crate dependencies and performs no GPU, FFmpeg, network,
+//! filesystem or audio-device work; [`ProjectEngine::apply`] and JSON serialization are pure.
 //!
 //! # Quick start
 //!
@@ -38,7 +37,6 @@
 //! - [`geometry`] — normalized coordinates, [`Animated`] properties and easing curves;
 //! - [`command`] — serializable [`EditCommand`] values and internal undo operations;
 //! - [`engine`] — [`ProjectEngine`] with atomic transactions, history and snapshots;
-//! - [`export`] / [`media`] — shared serializable DTOs used by all crates.
 
 #![forbid(unsafe_code)]
 
@@ -56,12 +54,13 @@ pub mod effects;
 pub mod engine;
 pub mod error;
 pub mod export;
+pub mod frames;
 pub mod geometry;
 pub use model::ids;
-pub mod media;
+pub mod json;
 pub mod model;
-pub mod persistence;
 pub mod settings;
+pub mod telemetry;
 pub mod time;
 
 pub use animation::{
@@ -80,7 +79,6 @@ pub use engine::{
     ProjectEngine, ProjectEvent, ProjectSnapshot, UNDO_COALESCE_IDLE_WINDOW,
 };
 pub use error::CoreError;
-pub use export::*;
 pub use geometry::{
     AnimatedValue, BlendMode, Crop, FitMode, LayerParam, LayerParams, Mask, MaskKind, Rgba,
     SampledLayerParams, SampledTransform, Transform, Vec2,
@@ -88,7 +86,7 @@ pub use geometry::{
 pub use ids::{
     AssetId, ClipId, CompoundId, EffectId, LinkGroupId, MarkerId, MediaBinId, TrackId, TransitionId,
 };
-pub use media::*;
+pub use json::{from_json_str, to_json_string};
 pub use model::{
     Asset, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode, AudioCrossfade, AudioParams,
     AudioStreamInfo, CanvasSettings, Clip, ClipContent, ColorMatrix, ColorMetadata, ColorPrimaries,
@@ -101,19 +99,7 @@ pub use model::{
     projects_equivalent_for_audio, projects_equivalent_for_audio_ignoring_mix_params,
     projects_equivalent_ignoring_audio_mix_params, vec2,
 };
-pub use persistence::recovery::{
-    ActiveRecoveryTarget, JournalOp, RecoveredProject, RecoveryCandidate, RecoverySource,
-    SessionState, default_autosaves_root, default_recovery_root, discard_session,
-    load_recovered_project, scan_recovery_candidates, write_active_emergency_dump,
-};
-pub use persistence::{
-    from_json_str, load_project_file, refresh_asset_statuses, resolve_asset_path,
-    save_project_atomic, to_json_string,
-};
-pub use settings::*;
 pub use time::{
     FRAME_PTS_TOLERANCE_US, Rational, TimeUs, frame_pts_le_target, frame_target_ceiling,
     round_i128, scale_time_us, seconds_to_us, us_to_sample,
 };
-pub mod telemetry;
-pub use telemetry::*;

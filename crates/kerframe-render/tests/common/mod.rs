@@ -2,7 +2,7 @@
 //! math and FFmpeg CLI/RAII test helpers for `kerframe-render` integration tests.
 //!
 //! Synthetic frames are constructed in memory with the frozen
-//! `kerframe_media::{DecodedFrame, Plane}` contract and expected colors are computed analytically
+//! `kerframe_core::{DecodedFrame, Plane}` contract and expected colors are computed analytically
 //! from the sRGB EOTF/PQ/HLG formulas documented in `shaders/` (SDR inputs share the sRGB
 //! transfer; no BT.709 camera OETF/EOTF inverse is used on the SDR path). Real export/decode
 //! integration tests require FFmpeg 8 (`ffmpeg` and `ffprobe`, resolved from `KERFRAME_FFMPEG`,
@@ -23,12 +23,12 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use kerframe_core::frames::{FrameError, FrameProvider, FrameRequest, FrameSet, Plane, VideoFrame};
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, Clip, ClipId, ColorMatrix,
     ColorMetadata, ColorRange, ColorSpace, PixelFormat, Project, Rational, Track, TrackId,
     TrackKind, online_asset,
 };
-use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError, Plane, VideoFrame};
 use kerframe_render::{Compositor, Nv12Frame, RenderDevice};
 
 /// Standard small test canvas width.
@@ -132,15 +132,15 @@ impl MockProvider {
 }
 
 impl FrameProvider for MockProvider {
-    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
         self.calls
             .push((request.asset.id.as_str().to_owned(), request.target_pts_us));
         if self.fail_all {
-            return Err(MediaError::Decode("mock decode failure".to_owned()));
+            return Err(FrameError::Decode("mock decode failure".to_owned()));
         }
         match self.frames.get(request.asset.id.as_str()) {
             Some(frame) => Ok(FrameSet::single(frame.clone())),
-            None => Err(MediaError::AssetOffline(request.asset.id.clone())),
+            None => Err(FrameError::Offline(request.asset.id.clone())),
         }
     }
 }

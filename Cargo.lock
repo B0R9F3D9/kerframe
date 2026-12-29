@@ -2002,12 +2002,8 @@ name = "kerframe-core"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "blake3",
- "crc32fast",
- "directories",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -2063,6 +2059,7 @@ dependencies = [
  "crossbeam-channel",
  "directories",
  "kerframe-core",
+ "kerframe-session",
  "libc",
  "lz4_flex",
  "rsmpeg",
@@ -2080,11 +2077,9 @@ dependencies = [
 name = "kerframe-render"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "bytemuck",
  "image",
  "kerframe-core",
- "kerframe-media",
  "pollster 1.0.3",
  "serde",
  "tempfile",
@@ -2098,6 +2093,8 @@ name = "kerframe-session"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "blake3",
+ "crc32fast",
  "crossbeam-channel",
  "directories",
  "kerframe-audio",
@@ -2113,6 +2110,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "wgpu",
  "zeroize",
  "zip",
 ]
@@ -2127,10 +2125,8 @@ dependencies = [
  "iced",
  "iced_runtime",
  "iced_wgpu",
- "kerframe-audio",
  "kerframe-core",
  "kerframe-design",
- "kerframe-media",
  "kerframe-render",
  "kerframe-session",
  "notify",

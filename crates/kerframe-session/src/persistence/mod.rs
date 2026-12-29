@@ -19,10 +19,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod persist;
 pub mod recovery;
+pub mod settings_io;
 
-use crate::error::CoreError;
-use crate::model::{Asset, AssetKind, AssetStatus, Project};
+pub use kerframe_core::{from_json_str, to_json_string};
+
+use kerframe_core::{Asset, AssetKind, AssetStatus, CoreError, Project};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -62,22 +65,6 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
     }
     Ok(())
-}
-
-/// Serializes a validated project into human-readable JSON with a trailing newline.
-pub fn to_json_string(project: &Project) -> Result<String, CoreError> {
-    project.validate()?;
-    let mut json = serde_json::to_string_pretty(project)?;
-    json.push('\n');
-    Ok(json)
-}
-
-/// Parses and validates a `.kerframe.json` document. Runtime asset statuses stay `MissingMedia`
-/// until the loader refreshes them against the filesystem.
-pub fn from_json_str(json: &str) -> Result<Project, CoreError> {
-    let project: Project = serde_json::from_str(json)?;
-    project.validate()?;
-    Ok(project)
 }
 
 /// Resolves the on-disk path of an asset: relative to the project directory first, then fallback.

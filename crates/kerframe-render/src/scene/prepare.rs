@@ -7,7 +7,7 @@ use kerframe_core::{
     TimeUs, TrackKind,
 };
 
-use kerframe_media::{FrameOffsets, FrameProvider, FrameRequest, VideoFrame};
+use kerframe_core::frames::{FrameOffsets, FrameProvider, FrameRequest, VideoFrame};
 
 use crate::color::linear_premultiplied;
 
@@ -404,7 +404,10 @@ fn placeholder_layer(
 fn resolve_content(
     project: &Project,
     clip: &Clip,
-    decoded: Option<(TimeUs, Result<VideoFrame, kerframe_media::MediaError>)>,
+    decoded: Option<(
+        TimeUs,
+        Result<VideoFrame, kerframe_core::frames::FrameError>,
+    )>,
     canvas_w: f32,
     canvas_h: f32,
     max_texture_dimension_2d: u32,

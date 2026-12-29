@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use kerframe_core::{Asset, AssetId, AssetStatus, Project, TimeUs, TrackKind};
-use kerframe_media::{
+use kerframe_session::media::{
     AssetFingerprint, PeaksLevelRequest, ThumbnailBatchRequest, ThumbnailCache,
     select_peaks_level_for_span,
 };

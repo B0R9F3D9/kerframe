@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kerframe_core::settings::{MatchFirstClipPolicy, StartupBehavior};
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioStreamInfo, CanvasSettings,
-    EditCommand, EditSource, MatchFirstClipPolicy, Project, Rational, StartupBehavior, Track,
-    TrackId, TrackKind, Transaction,
+    EditCommand, EditSource, Project, Rational, Track, TrackId, TrackKind, Transaction,
 };
 
 use crate::app::importing::canvas_summary;
@@ -18,7 +18,7 @@ use crate::app::{
 };
 use crate::panes::browser::media_panel::plan_relink;
 use crate::protocol::ui_layout::{InspectorTab, LeftTab, UiLayout};
-use kerframe_core::AppSettings as Settings;
+use kerframe_core::settings::AppSettings as Settings;
 use kerframe_design::theme::ThemeRegistry;
 use kerframe_session::importing::{PreparedImport, parse_ass, parse_srt, prepare_import};
 
@@ -126,7 +126,7 @@ fn welcome_startup_and_explicit_cli_project() -> Result<(), Box<dyn std::error::
 
     let dir = tempfile::tempdir()?;
     let recent = dir.path().join("recent.kerframe.json");
-    kerframe_core::save_project_atomic(&Project::new(CanvasSettings::default()), &recent)?;
+    kerframe_session::save_project_atomic(&Project::new(CanvasSettings::default()), &recent)?;
     settings.record_recent_project(recent.clone(), 1);
     let app = app_with(
         Project::new(CanvasSettings::default()),
@@ -139,7 +139,7 @@ fn welcome_startup_and_explicit_cli_project() -> Result<(), Box<dyn std::error::
     // An explicit CLI project ignores startup Welcome and starts clean at its path.
     let path = dir.path().join("cli.kerframe.json");
     let project = Project::new(CanvasSettings::default());
-    kerframe_core::save_project_atomic(&project, &path)?;
+    kerframe_session::save_project_atomic(&project, &path)?;
     let mut app = app_with(
         project,
         settings,
@@ -227,7 +227,7 @@ fn save_stale_completion_does_not_mark_newer_edits_saved_and_pending_continue_wo
             track: Track::new(TrackId::from("t2"), TrackKind::Audio, "A1"),
         }],
     ))?;
-    kerframe_core::save_project_atomic(&old_project, &path)?;
+    kerframe_session::save_project_atomic(&old_project, &path)?;
     let _ = app.update(Message::SaveFinished {
         token,
         path: path.clone(),
@@ -257,7 +257,7 @@ fn save_stale_completion_does_not_mark_newer_edits_saved_and_pending_continue_wo
     let token = app.save_generation;
     let saved_revision = app.snapshot().revision();
     let saved = Box::new(app.snapshot().project().clone());
-    kerframe_core::save_project_atomic(&saved, &path)?;
+    kerframe_session::save_project_atomic(&saved, &path)?;
     let _ = app.update(Message::SaveFinished {
         token,
         path,
@@ -282,14 +282,16 @@ fn open_cancel_error_recent_and_success_preserve_or_replace_project()
         ..CanvasSettings::default()
     });
     replacement.metadata.name = "Replacement".to_owned();
-    kerframe_core::save_project_atomic(&replacement, &good_path)?;
+    kerframe_session::save_project_atomic(&replacement, &good_path)?;
 
     let settings_path = dir.path().join("settings.json");
     let mut app = dirty_app();
     app.enable_persistence_paths(Some(settings_path.clone()), None);
     app.settings_writer = Some(kerframe_session::persist::LatestFileWriter::new(
         settings_path.clone(),
-        |settings: &Settings, path| settings.save_to(path).map_err(|e| e.to_string()),
+        |settings: &Settings, path| {
+            kerframe_session::settings_io::save_to(settings, path).map_err(|e| e.to_string())
+        },
     ));
 
     // Don't Save then cancelling the Open dialog keeps the dirty project.
@@ -352,7 +354,7 @@ fn open_cancel_error_recent_and_success_preserve_or_replace_project()
     );
     let writer = app.settings_writer.clone().unwrap();
     assert!(writer.wait_idle(Duration::from_secs(2)));
-    let persisted = Settings::load_from(&settings_path)?;
+    let persisted = kerframe_session::settings_io::load_from(&settings_path)?;
     assert_eq!(
         persisted
             .recent_projects
@@ -557,7 +559,7 @@ fn theme_and_policy_changes_persist_through_settings_writer()
     ));
     let settings_writer = app.settings_writer.clone().unwrap();
     assert!(settings_writer.wait_idle(Duration::from_secs(2)));
-    let persisted = Settings::load_from(&settings_path)?;
+    let persisted = kerframe_session::settings_io::load_from(&settings_path)?;
     assert_eq!(persisted.theme, "tokyo-night");
     assert_eq!(
         persisted.general.match_first_clip,
@@ -1104,7 +1106,7 @@ fn still_frame_ui_uses_full_canvas_and_never_mutates_project()
     project.metadata.name = "Still QA".to_owned();
     let mut app = app_with(project, Settings::default(), None, None);
     let _ = app.update(Message::SetPreviewScale(
-        kerframe_render::PreviewScale::Half,
+        kerframe_session::PreviewScale::Half,
     ));
     let revision = app.snapshot().revision();
     let project = app.snapshot().project().clone();
@@ -1155,11 +1157,13 @@ fn still_frame_ui_uses_full_canvas_and_never_mutates_project()
 }
 
 struct NoMedia;
-impl kerframe_media::FrameProvider for NoMedia {
+impl kerframe_session::media::FrameProvider for NoMedia {
     fn frames(
         &mut self,
-        _request: &kerframe_media::FrameRequest<'_>,
-    ) -> Result<kerframe_media::FrameSet, kerframe_media::MediaError> {
-        Err(kerframe_media::MediaError::Other("no media".to_owned()))
+        _request: &kerframe_session::media::FrameRequest<'_>,
+    ) -> Result<kerframe_core::frames::FrameSet, kerframe_core::frames::FrameError> {
+        Err(kerframe_core::frames::FrameError::Decode(
+            "no media".to_owned(),
+        ))
     }
 }

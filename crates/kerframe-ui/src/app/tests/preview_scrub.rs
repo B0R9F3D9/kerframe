@@ -1,8 +1,8 @@
 use super::*;
 use crate::app::EditorOptions;
+use kerframe_core::settings::{HardwareSettings, PreviewScale as CorePreviewScale};
 use kerframe_core::{
-    CanvasSettings, Clip, ClipId, HardwareSettings, PreviewScale as CorePreviewScale, Rational,
-    TextClipData, Track, TrackId, TrackKind,
+    CanvasSettings, Clip, ClipId, Rational, TextClipData, Track, TrackId, TrackKind,
 };
 
 #[test]
@@ -33,7 +33,7 @@ fn deferred_preview_ready_uses_current_snapshot_and_playhead_without_gpu_workers
     let current_snapshot = app.snapshot();
     let current_revision = current_snapshot.revision();
     let renderer = Arc::new(PreviewRenderer::spawn(
-        |request: &kerframe_render::PreviewRequest| {
+        |request: &kerframe_session::PreviewRequest| {
             let (width, height) = request.render_dimensions();
             Ok(kerframe_render::RgbaFrame {
                 width,
@@ -48,7 +48,7 @@ fn deferred_preview_ready_uses_current_snapshot_and_playhead_without_gpu_workers
         .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
     let _ = app.update(Message::PreviewInitialized);
     assert!(app.preview.is_some());
-    let expected = kerframe_render::PreviewRequest {
+    let expected = kerframe_session::PreviewRequest {
         snapshot: Arc::clone(&current_snapshot),
         playhead_us: 500_000,
         preview_scale: app.preview_scale(),
@@ -82,7 +82,7 @@ fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
     project.push_track(track);
     let mut app = test_app_with_project(project)?;
     let renderer = Arc::new(PreviewRenderer::spawn(
-        |request: &kerframe_render::PreviewRequest| {
+        |request: &kerframe_session::PreviewRequest| {
             let (width, height) = request.render_dimensions();
             Ok(kerframe_render::RgbaFrame {
                 width,
@@ -100,7 +100,7 @@ fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
     // A single isolated click renders the exact selected scale immediately.
     let _ = app.update(Message::Seek(1_000_000));
     assert!(!app.preview_controller.is_interactive_scrub());
-    let exact_request = kerframe_render::PreviewRequest {
+    let exact_request = kerframe_session::PreviewRequest {
         snapshot: Arc::clone(&app.snapshot()),
         playhead_us: app.transport().playhead_us(),
         preview_scale: PreviewScale::Full,
@@ -122,7 +122,7 @@ fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
     let second_generation = app.preview_controller.scrub_generation();
     assert_ne!(first_generation, second_generation);
     assert!(app.preview_controller.is_interactive_scrub());
-    let scrub_request = kerframe_render::PreviewRequest {
+    let scrub_request = kerframe_session::PreviewRequest {
         snapshot: Arc::clone(&app.snapshot()),
         playhead_us: app.transport().playhead_us(),
         preview_scale: PreviewScale::Full,
@@ -147,7 +147,7 @@ fn seek_single_click_is_exact_and_series_uses_single_debounce_downscale()
     let latest_generation = app.preview_controller.scrub_generation();
     assert_ne!(second_generation, latest_generation);
     assert!(app.preview_controller.has_pending_scrub_debounce());
-    let final_request = kerframe_render::PreviewRequest {
+    let final_request = kerframe_session::PreviewRequest {
         snapshot: Arc::clone(&app.snapshot()),
         playhead_us: app.transport().playhead_us(),
         preview_scale: PreviewScale::Full,
@@ -183,7 +183,7 @@ fn preview_controller_debounce_runs_without_app_messages_and_cancels_on_reset()
     project.push_track(track);
     let mut app = test_app_with_project(project)?;
     let renderer = Arc::new(PreviewRenderer::spawn(
-        |request: &kerframe_render::PreviewRequest| {
+        |request: &kerframe_session::PreviewRequest| {
             let (width, height) = request.render_dimensions();
             Ok(kerframe_render::RgbaFrame {
                 width,
@@ -207,7 +207,7 @@ fn preview_controller_debounce_runs_without_app_messages_and_cancels_on_reset()
         "new movement invalidates the previous timer generation"
     );
     assert!(app.preview_controller.has_pending_scrub_debounce());
-    let final_request = kerframe_render::PreviewRequest {
+    let final_request = kerframe_session::PreviewRequest {
         snapshot: Arc::clone(&app.snapshot()),
         playhead_us: 1_250_000,
         preview_scale: PreviewScale::Full,
@@ -230,7 +230,7 @@ fn preview_controller_debounce_runs_without_app_messages_and_cancels_on_reset()
     let _ = app.update(Message::Seek(2_000_000));
     let _ = app.update(Message::Seek(2_100_000));
     assert!(app.preview_controller.has_pending_scrub_debounce());
-    let interactive_request = kerframe_render::PreviewRequest {
+    let interactive_request = kerframe_session::PreviewRequest {
         snapshot: Arc::clone(&app.snapshot()),
         playhead_us: 2_100_000,
         preview_scale: PreviewScale::Full,
@@ -276,7 +276,7 @@ fn transitions_cancel_scrub_and_pending_debounce_including_immediate_play()
     project.push_track(track);
     let mut app = test_app_with_project(project)?;
     let renderer = Arc::new(PreviewRenderer::spawn(
-        |request: &kerframe_render::PreviewRequest| {
+        |request: &kerframe_session::PreviewRequest| {
             let (width, height) = request.render_dimensions();
             Ok(kerframe_render::RgbaFrame {
                 width,
@@ -359,7 +359,7 @@ fn drag_preview_override_survives_scrub_and_final_debounce()
     push_text_track(&mut project, "t2", &[]);
     let mut app = test_app_with_project(project)?;
     let renderer = Arc::new(PreviewRenderer::spawn(
-        |request: &kerframe_render::PreviewRequest| {
+        |request: &kerframe_session::PreviewRequest| {
             let (width, height) = request.render_dimensions();
             Ok(kerframe_render::RgbaFrame {
                 width,
@@ -402,7 +402,7 @@ fn drag_preview_override_survives_scrub_and_final_debounce()
     let scrub_request = app.preview_request();
     assert_eq!(scrub_request.preview_override, Some(placement.clone()));
     assert!(scrub_request.interactive_scrub);
-    let final_request = kerframe_render::PreviewRequest {
+    let final_request = kerframe_session::PreviewRequest {
         snapshot: Arc::clone(&app.snapshot()),
         playhead_us: 1_600_000,
         preview_scale: PreviewScale::Full,

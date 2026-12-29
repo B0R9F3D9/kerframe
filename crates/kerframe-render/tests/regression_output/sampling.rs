@@ -3,10 +3,10 @@ use crate::common::{
     linear_to_srgb8, max_channel_diff, media_asset, media_clip, pixel_rgba, project_with_tracks,
     setup, solid_rgba, srgb8_to_linear, track,
 };
+use kerframe_core::frames::VideoFrame;
 use kerframe_core::{
     Animated, AssetId, AssetKind, ColorMetadata, Crop, LayerParams, Project, Rgba, TrackKind, Vec2,
 };
-use kerframe_media::VideoFrame;
 use kerframe_render::{Compositor, RenderDevice};
 use std::sync::Arc;
 

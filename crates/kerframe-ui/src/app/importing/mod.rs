@@ -7,9 +7,9 @@ mod tests;
 use std::path::{Path, PathBuf};
 
 use iced::Task;
+use kerframe_core::settings::MatchFirstClipPolicy;
 use kerframe_core::{
-    AssetId, AssetKind, CanvasSettings, CoreError, EditSource, MatchFirstClipPolicy,
-    MediaLayoutRequest, Transaction,
+    AssetId, AssetKind, CanvasSettings, CoreError, EditSource, MediaLayoutRequest, Transaction,
 };
 use kerframe_session::importing::{
     Destination, ImportContext, ImportPlan, PreparedImport, plan_import, prepare_import,

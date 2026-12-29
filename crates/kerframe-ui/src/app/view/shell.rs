@@ -19,7 +19,7 @@ use kerframe_design::style;
 use kerframe_design::style::panel_container;
 use kerframe_design::widgets::elided::ElidedText;
 use kerframe_design::{fonts, widgets::menu::MenuWidth};
-use kerframe_render::PreviewScale;
+use kerframe_session::PreviewScale;
 
 impl App {
     pub(crate) fn left_panel<'a>(&'a self, layout: &UiLayout) -> Element<'a, Message> {

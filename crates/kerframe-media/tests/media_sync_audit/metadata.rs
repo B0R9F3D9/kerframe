@@ -3,7 +3,8 @@
 use std::fs;
 use std::path::Path;
 
-use kerframe_core::{AssetId, AssetKind, EncoderKind};
+use kerframe_core::export::EncoderKind;
+use kerframe_core::{AssetId, AssetKind};
 use kerframe_media::{
     asset_from_probe, detect_encoders, detect_software_encoders, probe_file, resolve_asset_file_in,
 };
@@ -164,7 +165,7 @@ fn asset_from_probe_uses_forward_slashes_and_absolute_fallback_outside_project()
         Some(nested.clone())
     );
     assert_eq!(
-        kerframe_core::resolve_asset_path(&project, &asset),
+        kerframe_session::resolve_asset_path(&project, &asset),
         Some(nested)
     );
 
@@ -184,7 +185,7 @@ fn asset_from_probe_uses_forward_slashes_and_absolute_fallback_outside_project()
         Some(outside.clone())
     );
     assert_eq!(
-        kerframe_core::resolve_asset_path(&project, &outside_asset),
+        kerframe_session::resolve_asset_path(&project, &outside_asset),
         Some(outside)
     );
 

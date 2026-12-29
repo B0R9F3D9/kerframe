@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{SessionResult, SessionResultExt};
+use crate::persistence::recovery::unix_now_s;
+use crate::{ActiveRecoveryTarget, SessionState, save_project_atomic, write_active_emergency_dump};
 use directories::{BaseDirs, ProjectDirs};
-use kerframe_core::persistence::recovery::unix_now_s;
+use kerframe_core::export::ExportConfig;
 use kerframe_core::{
-    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, ActiveRecoveryTarget, ArcSwapOption,
-    ExportConfig, Project, ProjectSnapshot, SessionState, save_project_atomic, to_json_string,
-    write_active_emergency_dump,
+    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, ArcSwapOption, Project, ProjectSnapshot,
+    to_json_string,
 };
 use kerframe_media::{FfmpegRuntimeInfo, detect_encoders, ffmpeg_runtime_info};
 use kerframe_render::{RenderDevice, device::GpuDiagnosticDetails};
@@ -103,7 +104,7 @@ pub struct StartupBanner {
     pub total_ram_bytes: Option<u64>,
     pub gpu: GpuDiagnosticStatus,
     pub ffmpeg: FfmpegRuntimeInfo,
-    pub encoders: Vec<kerframe_core::EncoderInfo>,
+    pub encoders: Vec<kerframe_core::export::EncoderInfo>,
     pub audio_device: String,
 }
 
@@ -650,7 +651,7 @@ fn write_bundle_settings(
     if let Some(mut settings) = paths
         .settings
         .as_deref()
-        .and_then(|path| kerframe_core::AppSettings::load_from(path).ok())
+        .and_then(|path| crate::settings_io::load_from(path).ok())
     {
         settings.recent_projects.clear();
         settings.hardware.l3_cache_dir = None;

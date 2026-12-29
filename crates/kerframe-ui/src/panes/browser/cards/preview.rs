@@ -125,7 +125,7 @@ fn decode_full_preview(
     metadata: &kerframe_core::AssetMetadata,
     cancel: &AtomicBool,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let frame = match kerframe_media::thumbnails::preview_rgba(
+    let frame = match kerframe_session::media::thumbnails::preview_rgba(
         &key.path,
         metadata,
         key.time,

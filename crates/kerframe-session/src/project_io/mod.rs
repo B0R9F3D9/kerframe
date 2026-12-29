@@ -3,10 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use kerframe_core::{
-    CoreError, Project, ProjectSnapshot, RecoveryCandidate, discard_session, load_project_file,
-    save_project_atomic, scan_recovery_candidates,
+use crate::{
+    RecoveryCandidate, discard_session, load_project_file, save_project_atomic,
+    scan_recovery_candidates,
 };
+use kerframe_core::{CoreError, Project, ProjectSnapshot};
 
 /// Result of scanning recovery candidates before opening a project path.
 pub enum ProjectOpenOutcome {

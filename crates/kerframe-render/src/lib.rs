@@ -10,13 +10,13 @@
 //!
 //! ```
 //! use kerframe_core::{CanvasSettings, Project, Rational};
-//! use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError};
+//! use kerframe_core::frames::{FrameProvider, FrameRequest, FrameSet, FrameError};
 //! use kerframe_render::{Compositor, RenderDevice};
 //!
 //! struct NoFrames;
 //! impl FrameProvider for NoFrames {
-//!     fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
-//!         Err(MediaError::Other("no media".to_owned()))
+//!     fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
+//!         Err(FrameError::Decode("no media".to_owned()))
 //!     }
 //! }
 //!
@@ -126,37 +126,27 @@
 //! - Current compositor limitations: clip effects/text are not fully rendered,
 //!   and unsupported color spaces use the renderer's documented fallbacks.
 
-pub mod audio;
 pub mod color;
 mod compositor;
 pub mod device;
 pub mod error;
-pub mod export;
 pub mod frames;
 mod pipeline;
-mod preview;
 pub mod scene;
 pub use pipeline::shaders;
 pub mod still;
 #[cfg(test)]
 mod test_support;
 
-pub use audio::AudioSampleSource;
-pub use compositor::{BenchFrameTimings, BenchOutputFormat, Compositor, FramePaths, FrameTimings};
+pub use compositor::{
+    BenchFrameTimings, BenchOutputFormat, Compositor, FramePaths, FrameTimings, PendingFrame,
+};
 pub use device::RenderDevice;
 pub use device::gpu_context::GpuContext;
 pub use device::present::{PreviewPresentTracker, PreviewSlotLease};
 pub use error::RenderError;
-pub use export::{
-    ExportOptions, ExportPlan, ExportReport, ExportTimings, RawVideoFormat, export_audio_only,
-    export_video, export_video_prefetched, export_video_with_options, plan_export,
-};
 pub use frames::{Nv12Frame, P010Frame, RgbaFrame, Yuv420p10Frame, Yuv420pFrame};
-pub use preview::{
-    ClockSample, DEFAULT_VSYNC_INTERVAL, GpuPreviewImage, MasterClock, PREVIEW_QUEUE_DEPTH,
-    PREVIEW_RING_SLOTS, PreviewBackend, PreviewFrame, PreviewImage, PreviewRenderer,
-    PreviewRendererConfig, PreviewRequest, PreviewScale,
-};
+pub use pipeline::output_pass::{OutputFormat, OutputRange};
 pub use scene::{
     LayerScreenGeometry, PreviewOverride, SampledColorGrade, SceneRenderOptions,
     compute_layer_screen_geometry, displayed_source_dimensions,

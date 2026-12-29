@@ -10,7 +10,7 @@ use iced::keyboard::{
     key::{Code, Named, Physical},
 };
 use kerframe_core::TrackKind;
-use kerframe_render::PreviewScale;
+use kerframe_session::PreviewScale;
 use std::collections::BTreeMap;
 
 /// A consumed shortcut with no action suppresses a displaced built-in binding.

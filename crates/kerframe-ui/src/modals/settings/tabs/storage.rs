@@ -5,12 +5,12 @@ use super::{
     Alignment, F, Fill, M, Page, Theme, action, choices, container, path, reset, row, segments,
     style, text,
 };
-use kerframe_core::{
-    AutoProxyPolicy as Auto, CacheScope as Scope, L3Category as Category, MemoryLimit,
-    ProxyCodec as Codec, ProxyScale as Scale,
+use kerframe_core::frames::{CacheScope as Scope, L3Category as Category};
+use kerframe_core::settings::{
+    AutoProxyPolicy as Auto, MemoryLimit, ProxyCodec as Codec, ProxyScale as Scale,
 };
 use kerframe_design::theme::HexColor;
-use kerframe_media::CacheUsageSnapshot;
+use kerframe_session::media::CacheUsageSnapshot;
 fn bytes(n: u64) -> String {
     for (power, label) in [(30, "GiB"), (20, "MiB"), (10, "KiB")] {
         if n >= 1 << power {
@@ -121,9 +121,10 @@ fn cache_usage_panel(p: &mut Page<'_>) {
                         background: Some(color.to_iced().into()),
                         ..Default::default()
                     });
-                let limit = quota
-                    .mib()
-                    .map_or_else(|| "Auto".into(), |n| format!("{n} MiB"));
+                let limit = match quota {
+                    MemoryLimit::Auto => "Auto".into(),
+                    MemoryLimit::MiB(n) => format!("{n} MiB"),
+                };
                 let kind = if label == "Render Cache" {
                     "L3 total"
                 } else {
@@ -247,7 +248,7 @@ fn cache_location(p: &mut Page<'_>) {
             a,
             t,
             F::L3CacheDir,
-            &kerframe_media::resolve_cache_root(None)
+            &kerframe_session::media::resolve_cache_root(None)
                 .display()
                 .to_string(),
             M::BrowseL3CacheDir,

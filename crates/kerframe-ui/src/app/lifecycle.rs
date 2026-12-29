@@ -6,21 +6,23 @@ use std::time::Instant;
 
 use crate::app::App;
 use crate::panes::timeline::timeline_end_us;
-use kerframe_core::AppSettings as Settings;
-use kerframe_core::{CanvasSettings, JournalOp, Project, ProjectEngine, ProjectSnapshot, TimeUs};
+use kerframe_core::settings::AppSettings as Settings;
+use kerframe_core::{CanvasSettings, Project, ProjectEngine, ProjectSnapshot, TimeUs};
 use kerframe_design::style;
 use kerframe_design::theme::{DEFAULT_THEME_ID, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc};
-use kerframe_render::{
-    DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewRenderer,
-    PreviewRendererConfig, PreviewScale,
-};
+use kerframe_render::GpuContext;
+use kerframe_session::JournalOp;
 use kerframe_session::autosave::{AutosaveConfig, AutosaveService};
 use kerframe_session::playback::transport::Transport;
+use kerframe_session::{
+    DEFAULT_VSYNC_INTERVAL, MasterClock, PreviewBackend, PreviewRenderer, PreviewRendererConfig,
+    PreviewScale,
+};
 
 pub(crate) fn resolve_theme_for(
     registry: &ThemeRegistry,
     id: &str,
-    overrides: &kerframe_core::ThemeOverrides,
+    overrides: &kerframe_core::settings::ThemeOverrides,
     ui_scale: f32,
 ) -> Option<ThemeTokens> {
     let base = registry.get(id)?;
@@ -136,8 +138,8 @@ pub(crate) fn build_preview_renderer(
     gpu: &Arc<GpuContext>,
     project_dir: Option<PathBuf>,
     transport: Arc<Transport>,
-    hardware: kerframe_core::HardwareSettings,
-    shared_packet_rings: Arc<kerframe_media::SharedPacketRingCache>,
+    hardware: kerframe_core::settings::HardwareSettings,
+    shared_packet_rings: Arc<kerframe_session::media::SharedPacketRingCache>,
 ) -> Result<Arc<dyn PreviewBackend>, String> {
     let started = Instant::now();
     let clock: Arc<dyn MasterClock> = transport;
@@ -200,8 +202,8 @@ impl App {
 
     pub(crate) fn start_default_autosave(&mut self) -> Option<AutosaveService> {
         self.enable_autosave_paths(
-            kerframe_core::default_recovery_root(),
-            kerframe_core::default_autosaves_root(),
+            kerframe_session::default_recovery_root(),
+            kerframe_session::default_autosaves_root(),
         )
     }
 

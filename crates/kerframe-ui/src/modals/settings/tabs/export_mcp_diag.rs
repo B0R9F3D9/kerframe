@@ -2,7 +2,8 @@ use super::{
     Alignment, F, Fill, M, Page, action, choices, input, path, reset, row, segments, text, toggle,
     unit,
 };
-use kerframe_core::{EncoderSpeed as Speed, ExportPreset as Preset, McpTransport as Transport};
+use kerframe_core::export::{EncoderSpeed as Speed, ExportPreset as Preset};
+use kerframe_core::settings::McpTransport as Transport;
 use kerframe_session::control::McpBridgeStatus as Status;
 
 pub(crate) fn export(p: &mut Page<'_>) {

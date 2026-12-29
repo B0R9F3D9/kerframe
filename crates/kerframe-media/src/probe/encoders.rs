@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use kerframe_core::{
+use kerframe_core::export::{
     EncoderCapabilities, EncoderInfo, EncoderKind, ExportPixelFormat, RateControlKind,
 };
 use rsmpeg::ffi;
@@ -757,7 +757,7 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use kerframe_core::{EncoderKind, ExportPixelFormat, RateControlKind};
+    use kerframe_core::export::{EncoderKind, ExportPixelFormat, RateControlKind};
 
     use super::{
         CANDIDATES, detect_software_encoders, encoder_candidate_ids, encoder_capabilities,

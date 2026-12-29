@@ -278,7 +278,7 @@ fn completing_prefetch_serves_only_matching_live_playback_waiters() {
 
 #[test]
 fn scheduler_sizes_frame_cache_from_l2_and_explicit_caps() {
-    use kerframe_core::{HardwareSettings, MemoryLimit};
+    use kerframe_core::settings::{HardwareSettings, MemoryLimit};
     const MIB: usize = 1024 * 1024;
     let hardware = |size| HardwareSettings {
         l2_ram_limit: MemoryLimit::MiB(size),

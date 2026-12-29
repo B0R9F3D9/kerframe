@@ -1,21 +1,21 @@
+use kerframe_core::frames::{FrameError, FrameProvider, FrameRequest, FrameSet, VideoFrame};
 use kerframe_core::{
     AssetId, AssetKind, Clip, ClipId, ColorMetadata, PixelFormat, Project, Track, TrackId,
     TrackKind,
 };
-use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError, VideoFrame};
 use kerframe_render::scene::{LayerContent, prepare_scene};
 
 #[test]
 fn visible_layers_form_one_ordered_batch_with_independent_errors() {
     struct Batch;
     impl FrameProvider for Batch {
-        fn frames(&mut self, _: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
-            Err(MediaError::Decode("unexpected single-layer decode".into()))
+        fn frames(&mut self, _: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
+            Err(FrameError::Decode("unexpected single-layer decode".into()))
         }
         fn frames_batch(
             &mut self,
             requests: &[FrameRequest<'_>],
-        ) -> Vec<Result<FrameSet, MediaError>> {
+        ) -> Vec<Result<FrameSet, FrameError>> {
             assert_eq!(requests.len(), 2);
             assert_eq!(requests[0].virtual_lane, Some(&TrackId::from("bottom")));
             assert_eq!(requests[1].virtual_lane, Some(&TrackId::from("top")));
@@ -23,12 +23,12 @@ fn visible_layers_form_one_ordered_batch_with_independent_errors() {
                 1,
                 1,
                 PixelFormat::Rgba,
-                vec![kerframe_media::Plane::new(vec![255; 4], 4)],
+                vec![kerframe_core::frames::Plane::new(vec![255; 4], 4)],
                 ColorMetadata::default(),
                 0,
             );
             vec![
-                Err(MediaError::Decode("missing".into())),
+                Err(FrameError::Decode("missing".into())),
                 Ok(FrameSet::single(frame)),
             ]
         }
@@ -64,10 +64,10 @@ fn visible_layers_form_one_ordered_batch_with_independent_errors() {
 fn empty_scene_skips_provider_batch_and_reports_zero_decode_time() {
     struct UnusedProvider;
     impl FrameProvider for UnusedProvider {
-        fn frames(&mut self, _: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+        fn frames(&mut self, _: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
             panic!("empty scene must not request a single frame");
         }
-        fn frames_batch(&mut self, _: &[FrameRequest<'_>]) -> Vec<Result<FrameSet, MediaError>> {
+        fn frames_batch(&mut self, _: &[FrameRequest<'_>]) -> Vec<Result<FrameSet, FrameError>> {
             panic!("empty scene must not call frames_batch");
         }
     }

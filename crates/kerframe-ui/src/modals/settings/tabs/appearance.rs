@@ -3,8 +3,8 @@ use super::{
     F, Fill, M, Page, Theme, View, action, container, pick, reset, row, segments, style, text,
     toggle,
 };
-use kerframe_core::ToastPosition::*;
-use kerframe_core::WaveformStyle;
+use kerframe_core::settings::ToastPosition::*;
+use kerframe_core::settings::WaveformStyle;
 fn title(id: &str) -> String {
     id.split('-')
         .map(|word| {

@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kerframe_core::EncoderInfo;
+use kerframe_core::export::EncoderInfo;
 use serde::{Deserialize, Serialize};
 
 use crate::probe::encoders::{
@@ -501,7 +501,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use kerframe_core::{EncoderInfo, EncoderKind};
+    use kerframe_core::export::{EncoderInfo, EncoderKind};
 
     use super::{
         CACHE_LIMIT_BYTES, CACHE_SCHEMA, CacheEntry, CodecProbeIdentity, CodecProbeReport,
@@ -621,7 +621,7 @@ mod tests {
         stale.encoders[0]
             .capabilities
             .supported_rate_controls
-            .retain(|kind| *kind != kerframe_core::RateControlKind::Cbr);
+            .retain(|kind| *kind != kerframe_core::export::RateControlKind::Cbr);
         write_cache(&cache, identity.clone(), &stale)?;
         assert!(read_cache(&cache, &identity).is_none());
         tampered["schema"] = serde_json::json!(CACHE_SCHEMA + 1);

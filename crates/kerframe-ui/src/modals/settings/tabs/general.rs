@@ -1,5 +1,6 @@
 use super::{Alignment, F, M, Page, choices, input, rates, reset, row, segments, text, unit};
-use kerframe_core::{ColorSpace, MatchFirstClipPolicy as Match, StartupBehavior as Startup};
+use kerframe_core::ColorSpace;
+use kerframe_core::settings::{MatchFirstClipPolicy as Match, StartupBehavior as Startup};
 pub(crate) fn view(p: &mut Page<'_>) {
     autosave_section(p);
     default_project_section(p);

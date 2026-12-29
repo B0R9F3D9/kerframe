@@ -21,13 +21,13 @@ use crate::panes::timeline::timeline_bound_us;
 use crate::protocol::Message;
 use iced::Task;
 use iced::widget::canvas;
-use kerframe_core::AppSettings as Settings;
+use kerframe_core::settings::AppSettings as Settings;
 use kerframe_core::{
     ArcSwapOption, CanvasSettings, CoreError, Project, ProjectEngine, ProjectSnapshot,
 };
 use kerframe_design::fonts;
 use kerframe_design::theme::ThemeRegistry;
-use kerframe_render::PreviewScale;
+use kerframe_session::PreviewScale;
 use kerframe_session::playback::preview_control::PreviewController;
 use kerframe_session::playback::transport::Transport;
 use std::cell::RefCell;
@@ -50,7 +50,7 @@ struct BootState {
     timeline_view: TimelineView,
     transport: Arc<Transport>,
     preview_controller: Arc<PreviewController>,
-    shared_packet_rings: Arc<kerframe_media::SharedPacketRingCache>,
+    shared_packet_rings: Arc<kerframe_session::media::SharedPacketRingCache>,
     gpu_slot: Arc<GpuContextSlot>,
     device_lost_monitor: Arc<DeviceLostMonitor>,
     device_lost_handler: Option<DeviceLostHandler>,
@@ -145,7 +145,7 @@ impl App {
             map_scrub_scale(settings.hardware.scrub_min_scale),
         );
         let startup_project_path =
-            if settings.general.startup == kerframe_core::StartupBehavior::LastProject {
+            if settings.general.startup == kerframe_core::settings::StartupBehavior::LastProject {
                 settings
                     .recent_projects
                     .iter()
@@ -155,10 +155,10 @@ impl App {
                 None
             };
         let show_welcome = startup_project_path.is_none()
-            || settings.general.startup == kerframe_core::StartupBehavior::Welcome;
-        let shared_packet_rings = Arc::new(kerframe_media::SharedPacketRingCache::for_hardware(
-            &settings.hardware,
-        ));
+            || settings.general.startup == kerframe_core::settings::StartupBehavior::Welcome;
+        let shared_packet_rings = Arc::new(
+            kerframe_session::media::SharedPacketRingCache::for_hardware(&settings.hardware),
+        );
         let hud =
             crate::panes::telemetry::Hud::new(&settings.hardware, timeline_media.jobs.clone());
         let app = Self::assemble_app(BootState {
@@ -215,7 +215,7 @@ impl App {
             marker_menu: None, marker_rename: None,
             track_heights: std::collections::BTreeMap::new(),
             export_modal: None, export_bridge, last_export_status: None,
-            encoders: Arc::from(Vec::<kerframe_core::EncoderInfo>::new()),
+            encoders: Arc::from(Vec::<kerframe_core::export::EncoderInfo>::new()),
             rename: None, rename_focus: None, timeline_media,
             timeline_bounds: (0.0, 0.0),
             system_fonts: Arc::new(fonts::SystemFontLoader::new()),
@@ -381,7 +381,7 @@ impl App {
         );
         let explicit_project = project_path.is_some();
         let startup_project_path = if !explicit_project
-            && settings.general.startup == kerframe_core::StartupBehavior::LastProject
+            && settings.general.startup == kerframe_core::settings::StartupBehavior::LastProject
         {
             settings
                 .recent_projects
@@ -392,11 +392,11 @@ impl App {
             None
         };
         let show_welcome = !explicit_project
-            && (settings.general.startup == kerframe_core::StartupBehavior::Welcome
+            && (settings.general.startup == kerframe_core::settings::StartupBehavior::Welcome
                 || startup_project_path.is_none());
-        let shared_packet_rings = Arc::new(kerframe_media::SharedPacketRingCache::for_hardware(
-            &settings.hardware,
-        ));
+        let shared_packet_rings = Arc::new(
+            kerframe_session::media::SharedPacketRingCache::for_hardware(&settings.hardware),
+        );
         let mut app = Self::assemble_app(BootState {
             hud,
             engine,
@@ -421,8 +421,9 @@ impl App {
         });
         app.configure_browser_busy_probe();
         app.configure_export_bridge();
-        let audio_config = kerframe_audio::AudioOutputConfig::from_hardware(&app.settings.hardware);
-        if audio_config != kerframe_audio::AudioOutputConfig::default() {
+        let audio_config =
+            kerframe_session::audio::AudioOutputConfig::from_hardware(&app.settings.hardware);
+        if audio_config != kerframe_session::audio::AudioOutputConfig::default() {
             app.transport.reconfigure_audio(audio_config);
         }
         if app.project_path.is_some() {
@@ -435,7 +436,7 @@ impl App {
         mut self,
         diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
         restart_session: Option<std::path::PathBuf>,
-        startup_candidates: Vec<kerframe_core::RecoveryCandidate>,
+        startup_candidates: Vec<kerframe_session::RecoveryCandidate>,
     ) -> (Self, Task<Message>) {
         self.diagnostics = diagnostics;
         self.enable_default_persistence();
@@ -540,11 +541,11 @@ impl App {
     }
 }
 
-fn map_scrub_scale(scale: kerframe_core::PreviewScale) -> PreviewScale {
+fn map_scrub_scale(scale: kerframe_core::settings::PreviewScale) -> PreviewScale {
     match scale {
-        kerframe_core::PreviewScale::Full => PreviewScale::Full,
-        kerframe_core::PreviewScale::Half => PreviewScale::Half,
-        kerframe_core::PreviewScale::Quarter => PreviewScale::Quarter,
-        kerframe_core::PreviewScale::Eighth => PreviewScale::Eighth,
+        kerframe_core::settings::PreviewScale::Full => PreviewScale::Full,
+        kerframe_core::settings::PreviewScale::Half => PreviewScale::Half,
+        kerframe_core::settings::PreviewScale::Quarter => PreviewScale::Quarter,
+        kerframe_core::settings::PreviewScale::Eighth => PreviewScale::Eighth,
     }
 }

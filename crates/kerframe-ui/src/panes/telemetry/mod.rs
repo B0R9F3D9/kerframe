@@ -1,4 +1,5 @@
-use kerframe_core::{HardwareSettings, MemoryLimit, TelemetrySnapshot, TelemetryStore};
+use kerframe_core::settings::{HardwareSettings, MemoryLimit};
+use kerframe_core::telemetry::{TelemetrySnapshot, TelemetryStore};
 use kerframe_design::widgets::sparkline::{SparklineRing, SparklineSample, SparklineSource};
 use std::sync::{
     Arc,
@@ -19,7 +20,7 @@ pub(crate) struct Hud {
     pub(crate) recent_drop: bool,
     pub(crate) panel: Option<Panel>,
     pub(crate) probed: bool,
-    pub(crate) usage: kerframe_media::CacheUsageSnapshot,
+    pub(crate) usage: kerframe_session::media::CacheUsageSnapshot,
 }
 
 pub(crate) struct HudSparklineSource(pub Arc<TelemetryStore>);
@@ -34,7 +35,7 @@ impl SparklineSource for HudSparklineSource {
     }
 }
 
-pub(crate) fn convert_ring(ring: &kerframe_core::FrameRing) -> SparklineRing {
+pub(crate) fn convert_ring(ring: &kerframe_core::telemetry::FrameRing) -> SparklineRing {
     let mut samples = [SparklineSample::default(); 120];
     for (dst, src) in samples.iter_mut().zip(ring.samples.iter()) {
         *dst = SparklineSample {
@@ -85,7 +86,13 @@ impl Hud {
     pub(crate) fn storage(&mut self, h: &HardwareSettings) {
         self.store
             .update_meta(|m| m.zero_copy_policy = h.zero_copy_policy);
-        let bytes = |x: MemoryLimit| x.mib().unwrap_or_default().saturating_mul(1 << 20);
+        let bytes = |x: MemoryLimit| {
+            let mib = match x {
+                MemoryLimit::Auto => 0,
+                MemoryLimit::MiB(mib) => mib,
+            };
+            mib.saturating_mul(1 << 20)
+        };
 
         let mut disk = self.store.snapshot().caches.l3;
         let q = &h.l3_quotas;

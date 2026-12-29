@@ -6,7 +6,7 @@ mod windows;
 
 use crate::{McpCommandLogEntry, McpHost, server::Server};
 use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, WouldBlock};
-use kerframe_core::{McpSettings, McpTransport};
+use kerframe_core::settings::{McpSettings, McpTransport};
 use rmcp::ServiceExt;
 #[cfg(unix)]
 use rustix::io::Errno;

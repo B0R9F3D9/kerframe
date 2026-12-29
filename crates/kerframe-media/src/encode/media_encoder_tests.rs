@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kerframe_core::{AudioCodec, EncoderKind, ExportPixelFormat, Rational};
+use kerframe_core::Rational;
+use kerframe_core::export::{AudioCodec, EncoderKind, ExportPixelFormat};
 use rsmpeg::avcodec::{AVCodec, AVCodecContext};
 use rsmpeg::avutil::{AVDictionary, AVRational};
 

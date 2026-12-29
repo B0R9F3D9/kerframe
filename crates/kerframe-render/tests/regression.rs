@@ -22,11 +22,11 @@ use common::{
     single_layer_project, solid_gray, solid_nv12, solid_p010, solid_rgba, solid_yuv420p,
     srgb_decode, srgb_encode, srgb8_to_linear, track, w3c_multiply_expected,
 };
+use kerframe_core::frames::{FrameError, FrameProvider, FrameRequest, FrameSet, VideoFrame};
 use kerframe_core::{
     Animated, AssetId, AssetKind, BlendMode, Clip, ClipId, ColorMatrix, ColorMetadata, ColorRange,
     Interpolation, Keyframe, Project, TimeRemap, TrackKind, Vec2,
 };
-use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError, VideoFrame};
 use kerframe_render::{Compositor, RenderDevice, RenderError};
 
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
@@ -917,7 +917,7 @@ struct TimeColorProvider {
 }
 
 impl FrameProvider for TimeColorProvider {
-    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
         self.calls.push(request.target_pts_us);
         let ms = request.target_pts_us.max(0) / 1000;
         let color = [

@@ -574,7 +574,7 @@ async fn ruler_click_after_end_restores_status_and_notifies_stream()
         ThemeRegistry::builtin(),
     )?;
     let transport = Arc::clone(&app.transport);
-    assert!(transport.apply_playback_event(kerframe_audio::PlaybackEvent::EndOfInput));
+    assert!(transport.apply_playback_event(kerframe_session::audio::PlaybackEvent::EndOfInput));
     assert_eq!(
         app.status_line().map(|(status, _)| status),
         Some("End of input".to_owned())

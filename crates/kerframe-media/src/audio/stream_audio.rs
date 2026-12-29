@@ -9,7 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use kerframe_core::{Asset, AssetId, AudioChunk, TimeUs, TrackId, us_to_sample};
+use kerframe_core::frames::AudioChunk;
+use kerframe_core::{Asset, AssetId, TimeUs, TrackId, us_to_sample};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::audio::MixerAudioDecoder;

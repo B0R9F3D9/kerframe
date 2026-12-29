@@ -11,7 +11,8 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use kerframe_core::{AudioCodec, ExportPixelFormat, Rational};
+use kerframe_core::Rational;
+use kerframe_core::export::{AudioCodec, ExportPixelFormat};
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVPacket};
 use rsmpeg::avformat::AVFormatContextOutput;
 use rsmpeg::avutil::{

@@ -7,9 +7,12 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 
 use kerframe_audio::{NormalizationOptions, NormalizedAudio, OfflineMixer};
-use kerframe_core::{AudioCodec, ExportConfig, Project, us_to_sample};
-use kerframe_render::export::export_range_us;
-use kerframe_render::{AudioSampleSource, RenderError};
+use kerframe_core::{Project, us_to_sample};
+use kerframe_render::RenderError;
+
+use super::audio_source::AudioSampleSource;
+use super::native::export_range_us;
+use kerframe_core::export::{AudioCodec, ExportConfig};
 
 use crate::playback::MediaAudioSource;
 
@@ -280,7 +283,8 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::time::Duration;
 
-    use kerframe_core::{CanvasSettings, ExportConfig, Project};
+    use kerframe_core::export::ExportConfig;
+    use kerframe_core::{CanvasSettings, Project};
 
     use super::start_export_audio;
 
@@ -295,7 +299,7 @@ mod tests {
         });
         let config = ExportConfig {
             output_path: "cancelled.mkv".to_owned(),
-            container: kerframe_core::ExportContainer::Mkv,
+            container: kerframe_core::export::ExportContainer::Mkv,
             include_audio: true,
             target_lufs: None,
             ..ExportConfig::default()

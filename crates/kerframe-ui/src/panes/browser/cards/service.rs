@@ -71,15 +71,13 @@ impl BrowserCardsInner {
         {
             return Ok((kind, Arc::clone(m)));
         }
-        let result = kerframe_media::probe_summary_by_path_cancellable(path, cancel)
-            .map_err(|e| e.to_string())?;
-        let meta = Arc::new(result.metadata);
+        let (kind, meta) = kerframe_session::library::probe_summary(path, cancel)?;
         self.save_details(path, |d| {
-            d.kind = Some(result.kind);
+            d.kind = Some(kind);
             d.metadata = Some(Arc::clone(&meta));
             d.requested_probe = true;
         });
-        Ok((result.kind, meta))
+        Ok((kind, meta))
     }
 }
 struct DetailJob {
@@ -565,7 +563,7 @@ fn decode_request(inner: &BrowserCardsInner, request: &Request) -> Result<Decode
     } else {
         zone_target(duration, request.zone)
     };
-    let batch = kerframe_media::thumbnails::load_or_decode_batch_paced(
+    let batch = kerframe_session::library::load_thumbnail_batch_paced(
         &ThumbnailBatchRequest {
             asset,
             project_dir: request.project_dir.clone(),

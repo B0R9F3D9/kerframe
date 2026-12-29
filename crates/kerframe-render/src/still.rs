@@ -8,8 +8,8 @@ use image::ExtendedColorType;
 use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
+use kerframe_core::frames::FrameProvider;
 use kerframe_core::{Project, TimeUs};
-use kerframe_media::FrameProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::compositor::Compositor;
@@ -203,14 +203,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), RenderError> {
 mod tests {
     use super::{StillFormat, encode_still, export_still_frame, resolve_still_format};
     use crate::{Compositor, RenderDevice, RenderError};
+    use kerframe_core::frames::{FrameError, FrameProvider, FrameRequest, FrameSet};
     use kerframe_core::{CanvasSettings, Project};
-    use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError};
     use std::path::Path;
 
     struct NoFrames;
     impl FrameProvider for NoFrames {
-        fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
-            Err(MediaError::Other("no media".to_owned()))
+        fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
+            Err(FrameError::Decode("no media".to_owned()))
         }
     }
 

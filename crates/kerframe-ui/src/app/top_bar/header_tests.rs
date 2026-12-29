@@ -1,7 +1,7 @@
 use super::*;
 use kerframe_core::{CanvasSettings, Project, ProjectSnapshot};
 use kerframe_design::theme::{DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry};
-use kerframe_render::PreviewScale;
+use kerframe_session::PreviewScale;
 use kerframe_session::playback::transport::Transport;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};

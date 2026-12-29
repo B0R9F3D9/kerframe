@@ -7,7 +7,8 @@ use crate::panes::viewport::overlay::SafeZoneMode;
 use crate::protocol::ui_layout::{InspectorTab, LeftTab};
 use Message as M;
 use browser::Event as B;
-use kerframe_core::{CacheScope, KeymapLayout, L3Category, WaveformStyle};
+use kerframe_core::frames::{CacheScope, L3Category};
+use kerframe_core::settings::{KeymapLayout, WaveformStyle};
 use kerframe_core::{EditCommand, FitMode, TrackKind};
 use std::sync::Arc;
 
