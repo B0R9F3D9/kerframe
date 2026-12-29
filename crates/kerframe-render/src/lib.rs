@@ -49,9 +49,6 @@
 //! - [`scene`] — GPU-free scene preparation, placeholder fallback and transform/crop geometry.
 //! - [`color`] — CPU color math: matrix/range fallback rules, transfer functions, premultiply.
 //! - [`frames`] — [`RgbaFrame`], [`Nv12Frame`], [`Yuv420p10Frame`] output containers.
-//! - [`export`] — [`export_video`], [`export_video_with_options`], [`plan_export`],
-//!   [`ExportPlan`], [`ExportReport`], [`ExportTimings`], [`ExportOptions`].
-//! - [`AudioSampleSource`] — object-safe timeline PCM contract for native export.
 //! - [`RenderError`] — `thiserror` error enum for every failure path.
 //!
 //! # Coordinate, color and layer semantics

@@ -3,20 +3,15 @@
 //! comes from an adapter owned by the caller, not from a render dependency.
 //!
 //! ```
-//! use kerframe_session::export::{ExportOptions, RawVideoFormat, format_command, plan_export};
+//! use kerframe_session::export::{ExportOptions, plan_export};
 //!
-//! assert_eq!(RawVideoFormat::Nv12.as_str(), "nv12");
-//! assert_eq!(RawVideoFormat::P010le.as_str(), "p010le");
-//! assert_eq!(RawVideoFormat::Yuv420p.as_str(), "yuv420p");
-//! assert_eq!(RawVideoFormat::Yuv420p10le.as_str(), "yuv420p10le");
 //! let options = ExportOptions::default();
 //! assert!(options.job_id.is_empty() && options.cancel.is_none());
-//! let _ = format_command("ffmpeg", &["-y".to_owned()]);
 //! # let _ = plan_export;
 //! ```
 
-mod args;
 mod diagnostics;
+mod plan;
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -42,10 +37,9 @@ use kerframe_render::{
 
 use super::audio_source::AudioSampleSource;
 
-pub use self::args::{
-    CodecFamily, EncoderFamily, ExportPlan, FFMPEG_PROGRAM, RawVideoFormat, available_encoders,
-    build_ffmpeg_args, encoder_family, export_range_us, format_command, native_video_spec,
-    parse_encoder_list, plan_export, project_duration_us, resolve_export_config,
+pub use self::plan::{
+    CodecFamily, ExportPlan, available_encoders, export_range_us, plan_export, project_duration_us,
+    resolve_export_config,
 };
 
 /// Aggregated per-stage timings of an export run.
@@ -281,8 +275,6 @@ pub struct ExportReport {
     pub total_frames: u64,
     /// Number of frames rendered and submitted to the native encoder.
     pub frames_rendered: u64,
-    /// Legacy diagnostic command representation; this is never executed.
-    pub ffmpeg_args: Vec<String>,
     /// Total wall-clock duration of the export call.
     pub elapsed: Duration,
     /// Aggregated stage timings.
@@ -609,14 +601,12 @@ impl<'s> ExportVideoInputs<'_, 's> {
     fn start(
         self,
         project: &Project,
-        config: &ExportConfig,
         plan: &ExportPlan,
         options: &ExportOptions,
     ) -> Result<Option<(VideoEncodeSpec, SceneDecode<'s>)>, RenderError> {
-        if !config.include_video {
+        let Some(spec) = plan.video.clone() else {
             return Ok(None);
-        }
-        let spec = native_video_spec(plan, config)?;
+        };
         let gpu = self.gpu.ok_or_else(|| {
             RenderError::ExportConfig("video export requires a GPU device".to_owned())
         })?;
@@ -768,7 +758,7 @@ fn run_export(
     if cancellation_requested(options) {
         return Err(RenderError::ExportCancelled);
     }
-    let video = ExportVideoInputs { gpu, source }.start(project, config, &plan, options)?;
+    let video = ExportVideoInputs { gpu, source }.start(project, &plan, options)?;
     let chapters = collect_chapters(project, &plan, config.chapters_from_markers);
     #[cfg(test)]
     ENCODER_OPEN_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -843,7 +833,6 @@ fn run_export(
         fps: plan.fps,
         total_frames,
         frames_rendered: rendered,
-        ffmpeg_args: plan.ffmpeg_args,
         elapsed,
         timings,
         frame_intervals,

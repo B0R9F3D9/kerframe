@@ -14,7 +14,7 @@ use kerframe_media::{
     MoovPlacement, Plane, VideoEncodeSpec, VideoFrame,
 };
 use kerframe_render::{BenchFrameTimings, BenchOutputFormat, Compositor, RenderDevice};
-use kerframe_session::export::{native_video_spec, plan_export};
+use kerframe_session::export::plan_export;
 
 use super::encoder::{
     BenchOutputGuard, bench_config, bench_format, detect_encoder_candidates, select_bench_encoder,
@@ -182,10 +182,11 @@ fn benchmark_single_resolution(
             fps,
             path.to_str().context("invalid output path")?.to_owned(),
         )?;
-        Some(native_video_spec(
-            &plan_export(&project, &config)?,
-            &config,
-        )?)
+        Some(
+            plan_export(&project, &config)?
+                .video
+                .ok_or_else(|| anyhow::anyhow!("benchmark export requires video"))?,
+        )
     } else {
         None
     };
