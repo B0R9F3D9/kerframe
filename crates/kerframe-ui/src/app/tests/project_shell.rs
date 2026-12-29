@@ -1,4 +1,4 @@
-//! Tests for 3.4b: project file shell, unsaved guard, layout persistence, drag-and-drop
+//! Project file shell, unsaved guard, layout persistence, drag-and-drop
 //! import, media bins/relink, match-first-clip and still-frame UI wiring.
 
 use std::path::PathBuf;

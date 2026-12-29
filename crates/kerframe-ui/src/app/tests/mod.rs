@@ -897,24 +897,15 @@ fn drive_group_drag(
     }
 }
 
-#[cfg(test)]
-mod part1;
-#[cfg(test)]
-mod part2;
-#[cfg(test)]
-mod part3;
-#[cfg(test)]
-mod part4;
-#[cfg(test)]
-mod part5;
-#[cfg(test)]
-mod part6;
-
-mod tests_312;
-mod tests_34b;
-mod tests_35;
-mod tests_36;
-mod tests_37;
-mod tests_38;
-mod tests_39;
+mod editing;
+mod editor_layout;
+mod menus_and_status;
+mod obs_import;
+mod playback_lifecycle;
+mod preview_scrub;
+mod project_shell;
+mod recovery_autosave;
+mod scrub_gestures;
+mod track_rename;
 mod ui;
+mod viewport_gizmos;

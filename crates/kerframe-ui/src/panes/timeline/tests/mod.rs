@@ -451,12 +451,12 @@ fn keyed_project() -> Result<Project, Box<dyn std::error::Error>> {
     Ok(project)
 }
 
-#[cfg(test)]
-mod part1;
-#[cfg(test)]
-mod part2;
-#[cfg(test)]
-mod part3;
+mod move_gestures;
+mod move_targets;
+mod scrub_and_razor;
+mod snapping;
+mod track_layout;
+mod viewport_navigation;
 
 #[test]
 fn foreground_shades_locked_media_and_refreshes_markers_and_selection()

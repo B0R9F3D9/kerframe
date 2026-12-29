@@ -1,4 +1,4 @@
-//! Task 3.8 coverage: multi-track OBS-style imports auto-layout onto linked audio tracks.
+//! Multi-track OBS-style imports auto-layout onto linked audio tracks.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;

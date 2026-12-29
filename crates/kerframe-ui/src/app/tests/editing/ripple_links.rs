@@ -1,4 +1,4 @@
-//! Task 3.5 UI coverage: linked A/V selection/move/razor/trim, ripple delete/trim and J/L-cut.
+//! Linked A/V selection/move/razor/trim, ripple delete/trim and J/L-cut.
 
 use super::*;
 use iced::keyboard::key::{Code, Named, Physical};

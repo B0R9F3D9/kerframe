@@ -1,4 +1,4 @@
-//! Task 3.7 golden-frame verification: preview-only FX bypass, Contain/Cover fit and transient
+//! Preview-only FX bypass, Contain/Cover fit and transient
 //! gizmo geometry overrides matching committed transactions.
 
 use super::support::*;
