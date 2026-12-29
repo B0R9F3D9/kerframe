@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::timeline::TimelineMode;
+use crate::panes::timeline::TimelineMode;
 use iced::mouse;
 use iced::widget::{canvas, text};
 use iced::{Element, Point, Rectangle};
@@ -16,13 +16,13 @@ use kerframe_core::{
 };
 
 use super::{Action, App, EditorOptions, Message, scale_label};
-use crate::app::runtime::subscriptions::{
+use crate::app::subscriptions::{
     DeviceLostSubscriptionKey, TimelineMediaSubscriptionKey, TransportStreamEvent,
     TransportSubscriptionKey, boot_editor_or_fallback, device_lost_event_stream,
     finish_application_run, runtime_event_message, timeline_media_event_stream,
     transport_event_stream,
 };
-use crate::timeline::{
+use crate::panes::timeline::{
     MIN_VIEW_SPAN_US, TimelineProgram, TimelineState, TimelineTool, TimelineView, TimelineViewport,
     TimelineWidget, scrub_time_us, timeline_bound_us,
 };
@@ -100,7 +100,7 @@ fn paused_preview_request(
     }
 }
 
-pub(super) fn test_app_with_project(project: Project) -> Result<App, Box<dyn std::error::Error>> {
+pub(crate) fn test_app_with_project(project: Project) -> Result<App, Box<dyn std::error::Error>> {
     App::try_from_editor_options(
         EditorOptions {
             project,
@@ -240,7 +240,7 @@ fn timeline_wheel(
     )
 }
 
-pub(super) fn move_test_project() -> Project {
+pub(crate) fn move_test_project() -> Project {
     let mut project = Project::new(CanvasSettings {
         fps: Rational::new(30, 1),
         ..CanvasSettings::default()
@@ -544,7 +544,7 @@ fn audio_move_project() -> Project {
     project.push_track(audio);
     project
 }
-pub(super) fn ensure_test_fonts() {
+pub(crate) fn ensure_test_fonts() {
     use std::sync::OnceLock;
     static FONTS: OnceLock<()> = OnceLock::new();
     FONTS.get_or_init(|| {
@@ -556,7 +556,7 @@ pub(super) fn ensure_test_fonts() {
     });
 }
 
-pub(super) fn test_renderer() -> Result<iced::Renderer, Box<dyn std::error::Error>> {
+pub(crate) fn test_renderer() -> Result<iced::Renderer, Box<dyn std::error::Error>> {
     use iced::advanced::renderer::Headless;
     pollster::block_on(iced::Renderer::new(
         fonts::GEIST,
@@ -782,7 +782,7 @@ fn focus_track_name_by_click(
 ) -> Result<(), Box<dyn std::error::Error>> {
     app.show_welcome = false;
     let track_id = TrackId::from("t1");
-    let input_id = headers::track_name_input_id(&track_id);
+    let input_id = top_bar::track_name_input_id(&track_id);
     let (messages, captured) = {
         let (mut element, node) = mount_view(app, tree, renderer, size);
         let mut probe = FocusBoundsProbe {

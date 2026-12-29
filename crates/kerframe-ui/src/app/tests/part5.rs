@@ -323,7 +323,7 @@ fn compact_36px_header_fits_and_headers_share_geometry_beyond_32_tracks()
     assert!(app.set_track_height(TrackId::from("track-39"), 36.0));
     assert!(app.set_track_height(TrackId::from("track-0"), 84.0));
     let viewport = app.timeline_viewport(800.0);
-    let geometry = crate::timeline::TrackLayout::new(&viewport, 1.0);
+    let geometry = crate::panes::timeline::TrackLayout::new(&viewport, 1.0);
     assert_eq!(geometry.track_height_at(39), 36.0);
     assert_eq!(geometry.track_height_at(0), 84.0);
     let expected_top = 22.0 + 36.0 + 38.0 * 56.0;
@@ -364,7 +364,7 @@ fn compact_36px_header_fits_and_headers_share_geometry_beyond_32_tracks()
             "compact 36px header text {text} clipped: {bounds:?}"
         );
     }
-    let header_last_top = expected_top - crate::timeline::RULER_HEIGHT;
+    let header_last_top = expected_top - crate::panes::timeline::RULER_HEIGHT;
     let last_text = probe
         .texts
         .iter()
@@ -383,7 +383,8 @@ fn ui_group_move_adjacent_clips_moves_and_undo_redo() -> Result<(), Box<dyn std:
     let (mut app, cache, bounds) = group_move_fixture()?;
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry = crate::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
+    let geometry =
+        crate::panes::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let y_track = |index: usize| bounds.y + geometry.track_top(index) + 50.;
     let message = drive_group_drag(
         &mut app,
@@ -436,7 +437,8 @@ fn ui_group_move_moves_selection_across_tracks_and_undo() -> Result<(), Box<dyn 
     let (mut app, cache, bounds) = group_move_fixture()?;
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry = crate::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
+    let geometry =
+        crate::panes::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let y_track = |index: usize| bounds.y + geometry.track_top(index) + 50.;
     drive_group_drag(
         &mut app,

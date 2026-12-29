@@ -239,7 +239,7 @@ impl Cli {
 }
 
 fn main() -> Result<()> {
-    kerframe_ui::gpu_runtime::start_boot_timer();
+    kerframe_ui::boot::gpu_runtime::start_boot_timer();
     let cli = Cli::parse();
 
     // Isolated guard mode never creates log files, recovery artifacts, audio streams or UI state.
@@ -416,7 +416,7 @@ fn editor_options(args: &EditorArgs) -> Result<(kerframe_ui::app::EditorOptions,
     if option_project_path.is_some() {
         tracing::info!(
             background = false,
-            since_start_ms = kerframe_ui::gpu_runtime::since_start_ms(),
+            since_start_ms = kerframe_ui::boot::gpu_runtime::since_start_ms(),
             assets = project.assets.len(),
             tracks = project.timeline.tracks.len(),
             elapsed_ms = started.elapsed().as_millis(),
@@ -514,23 +514,24 @@ fn run_editor(
     let handler_outcome = Arc::clone(&device_lost_outcome);
     let handler_once = Arc::new(AtomicBool::new(false));
 
-    let device_lost_handler: kerframe_ui::gpu_runtime::DeviceLostHandler = Arc::new(move |info| {
-        if handler_once.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    let device_lost_handler: kerframe_ui::boot::gpu_runtime::DeviceLostHandler =
+        Arc::new(move |info| {
+            if handler_once.swap(true, Ordering::AcqRel) {
+                return;
+            }
 
-        let recorded = record_ui_device_lost(
-            &handler_paths,
-            &handler_snapshot,
-            &handler_target,
-            info,
-            can_restart,
-        );
-        let outcome = editor_device_lost_outcome(recorded, info, recovery_project_dir.clone());
-        *handler_outcome
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
-    });
+            let recorded = record_ui_device_lost(
+                &handler_paths,
+                &handler_snapshot,
+                &handler_target,
+                info,
+                can_restart,
+            );
+            let outcome = editor_device_lost_outcome(recorded, info, recovery_project_dir.clone());
+            *handler_outcome
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+        });
 
     let service = editor_diagnostics(diag_paths, current_log);
     let export_service = kerframe_session::ExportService::new();
@@ -592,7 +593,7 @@ enum EditorDeviceLostOutcome {
 
 fn editor_device_lost_outcome(
     recorded: Result<Option<RecordedRecoveryDump>>,
-    info: &kerframe_ui::gpu_runtime::DeviceLostInfo,
+    info: &kerframe_ui::boot::gpu_runtime::DeviceLostInfo,
     project_root: Option<PathBuf>,
 ) -> EditorDeviceLostOutcome {
     match recorded {
@@ -652,7 +653,7 @@ fn record_ui_device_lost(
     paths: &diagnostics::DiagnosticPaths,
     recovery_snapshot: &ArcSwapOption<ProjectSnapshot>,
     recovery_target: &ArcSwapOption<ActiveRecoveryTarget>,
-    info: &kerframe_ui::gpu_runtime::DeviceLostInfo,
+    info: &kerframe_ui::boot::gpu_runtime::DeviceLostInfo,
     can_restart: bool,
 ) -> Result<Option<RecordedRecoveryDump>> {
     let message = format!("UI GPU device lost ({}): {}", info.reason, info.message);
@@ -1060,7 +1061,7 @@ mod tests {
             kerframe_core::Project::new(kerframe_core::CanvasSettings::default()),
         );
         snapshot.store(Some(Arc::new(project)));
-        let info = kerframe_ui::gpu_runtime::DeviceLostInfo {
+        let info = kerframe_ui::boot::gpu_runtime::DeviceLostInfo {
             reason: "Lost".to_owned(),
             message: "simulated UI device loss".to_owned(),
         };
@@ -1103,7 +1104,7 @@ mod tests {
     #[test]
     fn editor_outcome_requires_nonzero_exit_without_successful_restart()
     -> Result<(), Box<dyn std::error::Error>> {
-        let info = kerframe_ui::gpu_runtime::DeviceLostInfo {
+        let info = kerframe_ui::boot::gpu_runtime::DeviceLostInfo {
             reason: "Lost".to_owned(),
             message: "device removed".to_owned(),
         };
@@ -1196,7 +1197,7 @@ mod tests {
             "normal run error lost: {error:#}"
         );
 
-        let info = kerframe_ui::gpu_runtime::DeviceLostInfo {
+        let info = kerframe_ui::boot::gpu_runtime::DeviceLostInfo {
             reason: "Lost".to_owned(),
             message: "device removed".to_owned(),
         };
@@ -1281,7 +1282,7 @@ mod tests {
         let initial = slot.load_full().ok_or("empty project snapshot stored")?;
         assert_eq!(initial.revision(), 0);
         assert!(initial.project().timeline.tracks.is_empty());
-        let info = kerframe_ui::gpu_runtime::DeviceLostInfo {
+        let info = kerframe_ui::boot::gpu_runtime::DeviceLostInfo {
             reason: "Lost".to_owned(),
             message: "empty project device loss".to_owned(),
         };
@@ -1327,7 +1328,7 @@ mod tests {
             session_dir: session_dir.clone(),
             meta_template: meta,
         })));
-        let info = kerframe_ui::gpu_runtime::DeviceLostInfo {
+        let info = kerframe_ui::boot::gpu_runtime::DeviceLostInfo {
             reason: "Lost".to_owned(),
             message: "simulated device loss".to_owned(),
         };

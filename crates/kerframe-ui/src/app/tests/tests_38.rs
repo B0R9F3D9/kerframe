@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::*;
-use crate::app::browser::Event as BrowserEvent;
+use crate::panes::browser::Event as BrowserEvent;
 use kerframe_audio::{AudioChunk, AudioError, AudioSourceProvider, OfflineMixer};
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioStreamInfo, Clip, ClipId,
@@ -109,7 +109,7 @@ fn all_clip_ids(app: &App) -> Vec<ClipId> {
 }
 
 fn displayed_audio_streams(project: &Project) -> Vec<u32> {
-    crate::timeline::display_order(project)
+    crate::panes::timeline::display_order(project)
         .into_iter()
         .filter(|&index| project.timeline.tracks[index].kind == TrackKind::Audio)
         .flat_map(|index| {
@@ -190,7 +190,7 @@ fn assert_obs_layout(
         "audio streams must keep metadata order in displayed track order"
     );
 
-    let order = crate::timeline::display_order(project);
+    let order = crate::panes::timeline::display_order(project);
     assert_eq!(order.len(), stream_count + 1);
     assert_eq!(project.timeline.tracks[order[0]].kind, TrackKind::Video);
     assert!(
@@ -253,7 +253,7 @@ fn obs_multitrack_mkv_and_mp4_layout_three_and_four_streams_in_one_transaction()
             Some(AssetKind::Video)
         );
         assert_obs_layout(&app, &asset_id, stream_count, 1, duration_us)?;
-        let displayed_tracks: Vec<_> = crate::timeline::display_order(project.project())
+        let displayed_tracks: Vec<_> = crate::panes::timeline::display_order(project.project())
             .into_iter()
             .map(|index| &project.project().timeline.tracks[index])
             .collect();
@@ -379,7 +379,7 @@ fn reimport_reuses_obs_asset_and_allocates_unique_tracks_and_clips()
     assert_eq!(groups.len(), 2);
     assert_eq!(groups.get(&first_group), Some(&5));
     assert_eq!(displayed_audio_streams(project), [1, 2, 3, 4, 1, 2, 3, 4]);
-    let audio_names: Vec<_> = crate::timeline::display_order(project)
+    let audio_names: Vec<_> = crate::panes::timeline::display_order(project)
         .into_iter()
         .map(|index| &project.timeline.tracks[index])
         .filter(|track| track.kind == TrackKind::Audio)
@@ -459,7 +459,7 @@ fn reimport_with_updated_metadata_relinks_asset_before_layout()
         .find(|(_, members)| *members == 6)
         .map(|(group, _)| group)
         .ok_or("new group")?;
-    let new_streams: Vec<u32> = crate::timeline::display_order(project)
+    let new_streams: Vec<u32> = crate::panes::timeline::display_order(project)
         .into_iter()
         .map(|index| &project.timeline.tracks[index])
         .filter(|track| track.kind == TrackKind::Audio)
@@ -768,7 +768,7 @@ fn obs_import_with_non_contiguous_stream_indices_keeps_order_and_names()
     let snapshot = app.snapshot();
     let project = snapshot.project();
     assert_eq!(displayed_audio_streams(project), [1, 3, 4]);
-    let audio_tracks: Vec<_> = crate::timeline::display_order(project)
+    let audio_tracks: Vec<_> = crate::panes::timeline::display_order(project)
         .into_iter()
         .map(|index| &project.timeline.tracks[index])
         .filter(|track| track.kind == TrackKind::Audio)

@@ -3,7 +3,7 @@
 
 use super::*;
 
-use crate::player::overlay::{
+use crate::panes::viewport::overlay::{
     GizmoEdit, GizmoEditValue, OverlayState, PlayerOverlayProgram, SafeZoneMode, fit_control_target,
 };
 use iced::widget::shader;
@@ -887,7 +887,7 @@ fn gizmo_playhead_and_keyframes_are_frame_quantized() -> Result<(), Box<dyn std:
     let clip_id = ClipId::from("clip");
     let _ = app.update(Message::Select(Some(clip_id.clone())));
     // 50_001 us lies inside 30 FPS frame 1, whose canonical boundary is 33_333 us.
-    let target = crate::player::overlay::find_gizmo_target(
+    let target = crate::panes::viewport::overlay::find_gizmo_target(
         app.snapshot().project(),
         &BTreeSet::from([clip_id.clone()]),
         50_001,

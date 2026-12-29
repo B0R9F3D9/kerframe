@@ -357,7 +357,7 @@ fn shortcuts_use_physical_keys_accept_alt_x_and_reject_shift_combinations() {
             repeat: false,
         })
     };
-    let shortcut = runtime::update::shortcut;
+    let shortcut = update::shortcut;
     assert_eq!(
         shortcut(key_event(Code::KeyC, "с", Modifiers::CTRL)),
         Some(Message::Action(Action::Copy))
@@ -826,8 +826,10 @@ fn compact_layout_keeps_whole_track_meter_ticks_and_elided_title()
         (1440.0, 1000.0, 1.0),
     ] {
         let metrics = editor_layout_metrics(iced::Size::new(width, height), scale, panel_gap);
-        let min_timeline =
-            (crate::timeline::RULER_HEIGHT + crate::timeline::DEFAULT_TRACK_HEIGHT + 28.0) * scale;
+        let min_timeline = (crate::panes::timeline::RULER_HEIGHT
+            + crate::panes::timeline::DEFAULT_TRACK_HEIGHT
+            + 28.0)
+            * scale;
         assert!(
             metrics.timeline_height + 0.01 >= min_timeline,
             "{width}x{height}@{scale}: timeline {} < {min_timeline}",
@@ -874,10 +876,10 @@ fn compact_layout_keeps_whole_track_meter_ticks_and_elided_title()
         );
         let scroll_bounds = scroll_probe.bounds.ok_or("scroll bounds")?;
         assert!(
-            scroll_bounds.height + 0.5 >= crate::timeline::DEFAULT_TRACK_HEIGHT * scale,
+            scroll_bounds.height + 0.5 >= crate::panes::timeline::DEFAULT_TRACK_HEIGHT * scale,
             "{width}x{height}@{scale}: one whole track must fit, viewport height {} < {}",
             scroll_bounds.height,
-            crate::timeline::DEFAULT_TRACK_HEIGHT * scale
+            crate::panes::timeline::DEFAULT_TRACK_HEIGHT * scale
         );
         let mut text_probe = TextProbe::default();
         element.as_widget_mut().operate(
@@ -1192,7 +1194,7 @@ fn focused_rename_input_consumes_backspace_without_deleting_clip()
     let clip_id = ClipId::from("a");
     app.selected_clips = BTreeSet::from([clip_id.clone()]);
     let size = iced::Size::new(1100.0, 760.0);
-    let input_id = headers::track_name_input_id(&track_id);
+    let input_id = top_bar::track_name_input_id(&track_id);
     let _ = app.update(Message::BeginRename(track_id.clone()));
     assert!(app.menu.is_none());
     let expected_name = app
@@ -1219,11 +1221,11 @@ fn focused_rename_input_consumes_backspace_without_deleting_clip()
     let shortcut = if captured {
         None
     } else {
-        runtime::update::shortcut(key_event.clone())
+        update::shortcut(key_event.clone())
     };
     assert_eq!(shortcut, None);
     assert_eq!(
-        runtime::update::shortcut(key_event),
+        update::shortcut(key_event),
         Some(Message::Action(Action::Delete)),
         "raw Backspace is still a global Delete shortcut when Ignored"
     );

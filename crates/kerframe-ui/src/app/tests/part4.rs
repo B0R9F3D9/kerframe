@@ -42,7 +42,7 @@ fn right_click_in_focused_track_name_clears_focus_before_menu()
     let mut app = test_app_with_project(video_project_with_work_area())?;
     let mut tree = Tree::new(app.view());
     focus_track_name_by_click(&mut app, &mut tree, &renderer, size)?;
-    let input_id = headers::track_name_input_id(&track_id);
+    let input_id = top_bar::track_name_input_id(&track_id);
     let click = {
         let (mut element, node) = mount_view(&app, &mut tree, &renderer, size);
         let mut probe = FocusBoundsProbe {
@@ -188,7 +188,7 @@ fn enter_commits_rename_unfocuses_input_and_restores_shortcuts()
         }
     }
     let mut probe = FocusStateProbe {
-        target: headers::track_name_input_id(&track_id),
+        target: top_bar::track_name_input_id(&track_id),
         focused: true,
     };
     element
@@ -485,9 +485,9 @@ fn transient_action_errors_do_not_reserve_editor_layout_space() {
         iced::Size::new(440.0, 400.0),
     ] {
         let metrics = editor_layout_metrics(size, 1.0, 1.0);
-        let min_timeline = crate::timeline::RULER_HEIGHT
-            + crate::timeline::DEFAULT_TRACK_HEIGHT
-            + headers::FOOTER_HEIGHT;
+        let min_timeline = crate::panes::timeline::RULER_HEIGHT
+            + crate::panes::timeline::DEFAULT_TRACK_HEIGHT
+            + top_bar::FOOTER_HEIGHT;
         assert!(
             metrics.timeline_height + 0.01 >= min_timeline,
             "{size:?}: timeline {} < {min_timeline}",
@@ -1051,7 +1051,7 @@ fn mixed_track_rows_hit_the_original_model_indices() -> Result<(), Box<dyn std::
     let mut app = test_app_with_project(project)?;
     assert!(app.set_track_height(TrackId::from("v2"), 84.0));
     let viewport = app.timeline_viewport(800.0);
-    let geometry = crate::timeline::TrackLayout::new(&viewport, 1.0);
+    let geometry = crate::panes::timeline::TrackLayout::new(&viewport, 1.0);
     let mut y = geometry.ruler_height;
     for index in [4, 2, 0, 1, 3] {
         assert_eq!(geometry.track_top(index), y);
@@ -1156,11 +1156,14 @@ fn visual_tracks_follow_strict_z_order_and_new_text_tracks_append_on_top()
         "T1",
     ));
     project.push_track(Track::new(TrackId::from("v2"), TrackKind::Video, "V2"));
-    assert_eq!(crate::timeline::display_order(&project), vec![3, 2, 0, 1]);
+    assert_eq!(
+        crate::panes::timeline::display_order(&project),
+        vec![3, 2, 0, 1]
+    );
     let mut app = test_app_with_project(project)?;
     let _ = app.update(Message::AddTrack(TrackKind::OverlayText));
     let snapshot = app.snapshot();
-    let order = crate::timeline::display_order(snapshot.project());
+    let order = crate::panes::timeline::display_order(snapshot.project());
     assert_eq!(order.first().copied(), Some(4));
     let tracks = &snapshot.project().timeline.tracks;
     let audio_row = order
@@ -1202,7 +1205,7 @@ fn track_height_resize_is_session_only_and_clamped() -> Result<(), Box<dyn std::
     let revision = app.snapshot().revision();
     assert_eq!(
         app.track_height(&TrackId::from("t1")),
-        crate::timeline::DEFAULT_TRACK_HEIGHT
+        crate::panes::timeline::DEFAULT_TRACK_HEIGHT
     );
     *app.timeline_key.borrow_mut() = Some(TimelineKey {
         identity: app.snapshot().identity(),
@@ -1222,7 +1225,7 @@ fn track_height_resize_is_session_only_and_clamped() -> Result<(), Box<dyn std::
     assert!(!app.can_undo());
     // Higher visual layers appear above the resized base layer.
     let viewport = app.timeline_viewport(800.0);
-    let geometry = crate::timeline::TrackLayout::new(&viewport, 1.0);
+    let geometry = crate::panes::timeline::TrackLayout::new(&viewport, 1.0);
     assert_eq!(geometry.track_height_at(0), 84.0);
     assert_eq!(geometry.track_top(0), geometry.ruler_height + 56.0);
     assert_eq!(geometry.track_index_at_y(geometry.ruler_height + 70.0), 0);
@@ -1243,7 +1246,7 @@ fn track_height_resize_is_session_only_and_clamped() -> Result<(), Box<dyn std::
     ))?;
     assert_eq!(
         app.track_height(&TrackId::from("fresh")),
-        crate::timeline::DEFAULT_TRACK_HEIGHT
+        crate::panes::timeline::DEFAULT_TRACK_HEIGHT
     );
     assert_eq!(app.engine.undo_depth(), 0);
     Ok(())
