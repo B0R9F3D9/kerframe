@@ -862,7 +862,7 @@ fn apply_journal_frame(engine: &mut ProjectEngine, frame: JournalFrame) -> Resul
             transaction,
             id_suffixes,
         } => engine
-            .apply_with_ids(transaction, std::time::Duration::ZERO, Some(&id_suffixes))
+            .apply_with_ids(transaction, std::time::Duration::MAX, Some(&id_suffixes))
             .map(|_| ()),
         JournalOp::Undo => engine.undo().map(|_| ()),
         JournalOp::Redo => engine.redo().map(|_| ()),

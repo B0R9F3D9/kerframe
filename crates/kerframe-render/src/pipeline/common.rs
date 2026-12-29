@@ -106,9 +106,8 @@ struct ErrorScopeGuard<'a> {
 }
 
 impl<'a> ErrorScopeGuard<'a> {
-    fn push(validation: &'a DeviceValidation) -> Self {
+    fn push(validation: &'a DeviceValidation, active: bool) -> Self {
         let device = &validation.device;
-        let active = !validation.shared_with_ui.load(Ordering::Acquire);
         if active {
             device.push_error_scope(wgpu::ErrorFilter::Validation);
         }
@@ -216,6 +215,10 @@ impl DeviceValidation {
         self.shared_with_ui.store(true, Ordering::Release);
     }
 
+    fn shared_with_ui(&self) -> bool {
+        self.shared_with_ui.load(Ordering::Acquire)
+    }
+
     fn is_same_device(&self, device: &wgpu::Device) -> bool {
         hal_device_address(device) == Some(self.identity)
     }
@@ -247,8 +250,11 @@ impl DeviceValidation {
         f: impl FnOnce(&wgpu::Device) -> Result<T, RenderError>,
     ) -> Result<T, RenderError> {
         // Acquire the device lock before any error scope or lazy initialization can block.
-        let lock = self.lock.acquire();
-        let mut scope = ErrorScopeGuard::push(self);
+        // A device shared with iced never opens error scopes, so its submissions need no
+        // serialization and must not contend on the scope stack lock.
+        let shared = self.shared_with_ui();
+        let lock = (!shared).then(|| self.lock.acquire());
+        let mut scope = ErrorScopeGuard::push(self, !shared);
         let result = f(&self.device);
         // Pop the scope before releasing the lock so the next thread pushes onto a balanced stack.
         let scope_error = scope.pop();
@@ -313,9 +319,10 @@ impl<T> Lazy<T> {
         if let Some(cached) = self.get_cached() {
             return cached;
         }
-        let lock = validation.lock.acquire();
+        let shared = validation.shared_with_ui();
+        let lock = (!shared).then(|| validation.lock.acquire());
         let result = self.cell.get_or_init(|| {
-            let mut scope = ErrorScopeGuard::push(validation);
+            let mut scope = ErrorScopeGuard::push(validation, !shared);
             let built = build();
             let scope_error = scope.pop();
             match scope_error {
@@ -342,9 +349,10 @@ impl<T> Lazy<Option<T>> {
         if let Some(cached) = self.get_cached() {
             return cached.ok()?.as_ref();
         }
-        let lock = validation.lock.acquire();
+        let shared = validation.shared_with_ui();
+        let lock = (!shared).then(|| validation.lock.acquire());
         let result = self.cell.get_or_init(|| {
-            let mut scope = ErrorScopeGuard::push(validation);
+            let mut scope = ErrorScopeGuard::push(validation, !shared);
             let built = build();
             let scope_error = scope.pop();
             match (built, scope_error) {
@@ -473,6 +481,11 @@ pub(crate) fn try_build_surface_pipeline(
     source: &'static str,
     entry_point: &str,
 ) -> Option<SurfaceOutputPipeline> {
+    // Pipeline creation validation needs an error scope to cache fallback accurately. Tier-1
+    // surface output only runs on isolated export/headless devices, never the UI device.
+    if validation.shared_with_ui() {
+        return None;
+    }
     if !validation
         .device
         .features()
@@ -920,6 +933,55 @@ mod tests {
 
         assert!(error.is_some());
         result
+    }
+
+    #[test]
+    fn shared_device_disables_tier1_surface_pipeline_compilation() {
+        let Ok(gpu) = crate::RenderDevice::new_headless() else {
+            return;
+        };
+        let validation = validation_for_test(&gpu.device);
+        validation.share_with_ui();
+        assert!(
+            try_build_surface_pipeline(
+                &validation,
+                "shared-nv12",
+                wgpu::TextureFormat::R8Unorm,
+                wgpu::TextureFormat::Rg8Unorm,
+                OUTPUT_SURFACE_NV12_WGSL,
+                "cs_nv12_storage",
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_device_bypasses_validation_lock_for_scopes_and_lazy() {
+        let Ok(gpu) = crate::RenderDevice::new_headless() else {
+            return;
+        };
+        let validation = validation_for_test(&gpu.device);
+        validation.share_with_ui();
+        let guard = validation.lock.acquire();
+        let lazy = Lazy::<u32>::new();
+        let worker_validation = Arc::clone(&validation);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let scope = worker_validation
+                .with_scope("shared", |_| Ok(3))
+                .map_err(|error| error.to_string());
+            let value = lazy
+                .get(&worker_validation, "shared-lazy", || 7)
+                .copied()
+                .map_err(|error| error.to_string());
+            let _ = tx.send((scope, value));
+        });
+        let outcome = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(guard);
+        worker.join().expect("shared lazy worker joins");
+        let (scope, value) = outcome.expect("shared device must bypass the scope lock");
+        assert_eq!(scope.ok(), Some(3));
+        assert_eq!(value.ok(), Some(7));
     }
 
     #[test]

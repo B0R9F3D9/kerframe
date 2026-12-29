@@ -739,7 +739,7 @@ fn paused_position(
 }
 
 fn publish_paused_at(timeline_us: TimeUs, session_id: u64, command_id: u64) {
-    CLOCK.publish_tagged(
+    CLOCK.publish_paused_tagged(
         ClockState {
             anchor_timeline_us: timeline_us,
             ..ClockState::STOPPED
@@ -1404,6 +1404,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
             writer_id: output.writer.writer_id(),
             generation: output.writer.generation(),
         };
+        CLOCK.grant_publisher(token.writer_id, token.generation);
         let renderer = match DeviceRenderer::new(self.source, position, rate, self.speed) {
             Ok(renderer) => renderer,
             Err(error) => return self.fault_with_snapshot(snapshot, &error, position),
@@ -1655,6 +1656,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
                             writer_id: output.writer.writer_id(),
                             generation: output.writer.generation(),
                         };
+                        CLOCK.grant_publisher(token.writer_id, token.generation);
                         self.renderer = Some(new_renderer);
                         self.meter = match LoudnessMeter::new(output.rate) {
                             Ok(new_meter) => Some(new_meter),

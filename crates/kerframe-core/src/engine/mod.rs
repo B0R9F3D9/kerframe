@@ -512,6 +512,7 @@ impl ProjectEngine {
         replay: Option<&[u32]>,
     ) -> Result<ApplyOutcome, CoreError> {
         validate_transaction(&transaction)?;
+        let coalesce = replay.is_none();
         let mut ids = EditIds {
             retired: &self.retired,
             recorded: Vec::new(),
@@ -524,7 +525,9 @@ impl ProjectEngine {
         }
         ensure_no_retired_ids_introduced(&self.retired, &self.project, &working)?;
         let changed_entities = diff_entities(&self.project, &working);
-        let mut merge_key = derive_merge_key(&transaction, &self.project, &working);
+        let mut merge_key = coalesce
+            .then(|| derive_merge_key(&transaction, &self.project, &working))
+            .flatten();
         if let Some(key) = &mut merge_key
             && key.property == MergeProperty::AudioFade
             && key.operation == MergeOperation::AudioFadeNoop

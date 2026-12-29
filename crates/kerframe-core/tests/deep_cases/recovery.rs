@@ -699,3 +699,51 @@ fn invalid_allocation_record_stops_replay_before_mutation() -> Result<(), Box<dy
     }
     Ok(())
 }
+
+#[test]
+fn journal_replay_does_not_coalesce_separate_resolved_transactions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let initial = rich_project();
+    let (session, lock, _) = create_session(dir.path(), None, &initial)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal_path(&session))?;
+    for (revision, value) in [(1, 0.8_f32), (2, 0.6_f32)] {
+        let transaction = Transaction::new(
+            "opacity",
+            EditSource::Human,
+            vec![EditCommand::SetProperty {
+                change: kerframe_core::PropertyChange::Opacity {
+                    clip_id: ClipId::from("clip-a"),
+                    value,
+                },
+            }],
+        );
+        append_op(
+            &mut file,
+            revision,
+            revision,
+            JournalOp::ApplyResolved {
+                transaction,
+                id_suffixes: Vec::new(),
+            },
+        )?;
+    }
+    append_op(&mut file, 3, 3, JournalOp::Undo)?;
+    drop(file);
+    drop(lock);
+
+    let candidate = scan_recovery_candidates(dir.path(), None)
+        .pop()
+        .ok_or("missing session")?;
+    let recovered = load_recovered_project(&candidate)?;
+    let clip = recovered
+        .project
+        .find_clip(&ClipId::from("clip-a"))
+        .map(|(_, _, clip)| clip)
+        .ok_or("clip-a missing")?;
+    assert!((clip.transform.opacity.sample(0) - 0.8).abs() < 1e-6);
+    Ok(())
+}
