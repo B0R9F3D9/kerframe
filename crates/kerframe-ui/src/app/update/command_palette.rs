@@ -1,15 +1,15 @@
-use crate::app::update_support::ripple_gap_target;
 use crate::app::{Action, App, AspectPreset, Message, PREVIEW_SCALES, PanelKind, ViewMode};
 use crate::modals::command_palette::{Command, Run};
 use crate::modals::settings::{SettingsMessage as S, SettingsTab as Tab};
 use crate::panes::browser;
 use crate::panes::timeline::{TimelineTool, timeline_bound_us};
 use crate::panes::viewport::overlay::SafeZoneMode;
-use crate::ui_layout::{InspectorTab, LeftTab};
+use crate::protocol::ui_layout::{InspectorTab, LeftTab};
 use Message as M;
 use browser::Event as B;
 use kerframe_core::{CacheScope, KeymapLayout, L3Category, WaveformStyle};
 use kerframe_core::{EditCommand, FitMode, TrackKind};
+use std::sync::Arc;
 
 impl Command {
     fn new(label: impl Into<String>, action: impl Into<Run>) -> Self {
@@ -49,6 +49,44 @@ impl From<M> for Run {
 }
 use Command as C;
 impl App {
+    fn ripple_gap_target(
+        tracks: &[Arc<kerframe_core::Track>],
+        now: i64,
+    ) -> Option<&kerframe_core::Track> {
+        tracks
+            .iter()
+            .filter(|track| !track.locked)
+            .find(|target| {
+                let next_index = target.clips.partition_point(|c| c.timeline_start < now);
+                let previous = next_index.checked_sub(1).and_then(|i| target.clips.get(i));
+                if previous.is_some_and(|clip| clip.timeline_end() > now) {
+                    return false;
+                }
+                let Some(next) = target.clips.get(next_index) else {
+                    return false;
+                };
+                let gap_start = previous.map_or(0, |clip| clip.timeline_end().max(0));
+                let gap_end = next.timeline_start;
+                if now < gap_start || now >= gap_end || gap_end <= gap_start {
+                    return false;
+                }
+                let gap = gap_end - gap_start;
+                tracks.iter().filter(|track| !track.locked).all(|track| {
+                    let mut previous_end = None;
+                    track.clips.iter().all(|clip| {
+                        let start = if clip.timeline_start >= gap_end {
+                            clip.timeline_start - gap
+                        } else {
+                            clip.timeline_start
+                        };
+                        let valid = start >= 0 && previous_end.is_none_or(|end| start >= end);
+                        previous_end = Some(start + clip.duration);
+                        valid
+                    })
+                })
+            })
+            .map(Arc::as_ref)
+    }
     pub(crate) fn palette_commands(&self) -> Vec<C> {
         let mut v = vec![
             C::new("settings: open settings", Run::Tab(Tab::General))
@@ -217,7 +255,7 @@ impl App {
             }),
             "No marker here",
         ));
-        let gap = ripple_gap_target(&timeline.tracks, now);
+        let gap = Self::ripple_gap_target(&timeline.tracks, now);
         v.push(edit(
             "edit: ripple delete gap at playhead",
             gap.map(|t| EditCommand::RippleDeleteGap {

@@ -16,11 +16,11 @@ use kerframe_core::{
 use kerframe_media::CacheUsageSnapshot;
 use kerframe_render::{GpuPreviewImage, PreviewBackend, PreviewFrame};
 
+use crate::app::keymap::shortcut;
 use crate::app::tests::{
     App, EditorOptions, Message, Settings, ThemeRegistry, ensure_test_fonts, project_with_clips,
     test_preview_backend, test_renderer,
 };
-use crate::app::update::shortcut;
 use crate::modals::settings::layout::modal_dimensions;
 use crate::modals::settings::{
     LimitField, SettingsField, SettingsMessage, SettingsModalState, SettingsTab,

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use kerframe_core::{Asset, AssetId, AssetKind, MediaBinId, Project};
 
-use crate::browser_types::ViewMode;
+use crate::protocol::ViewMode;
 
 #[derive(Default)]
 pub(crate) struct MediaListCache {

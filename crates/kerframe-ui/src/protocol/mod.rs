@@ -1,12 +1,17 @@
 //! Shared editor protocol messages and DTOs.
 
+pub mod browser;
 pub mod command_palette;
 pub mod export;
+pub mod export_presets;
 pub mod inspector;
+pub mod jobs;
 pub mod settings;
 pub mod timeline;
 pub mod types;
+pub mod ui_layout;
 
+pub use browser::{BrowserEvent, DirSnapshot, DragPayload, EntryKind, ViewMode};
 pub use command_palette::CommandPaletteEvent;
 pub use export::{ExportModalMessage, ExportTab};
 pub use inspector::{
@@ -24,9 +29,8 @@ pub use types::{
 };
 
 use crate::boot::gpu_runtime::DeviceLostInfo;
-use crate::browser_types::BrowserEvent;
 use crate::commands::Action;
-use crate::ui_layout::{InspectorTab, LeftTab};
+use crate::protocol::ui_layout::{InspectorTab, LeftTab};
 use kerframe_core::{
     AssetId, ClipId, EditCommand, EffectId, ExportStatus, FitMode, MarkerColor, MarkerId,
     MediaBinId, Project, PropertyChange, RecoveryCandidate, TimeUs, TrackId, TrackKind,

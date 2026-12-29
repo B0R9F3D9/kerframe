@@ -7,10 +7,10 @@ use kerframe_core::{
     ClipContent, EditCommand, EditSource, EffectKind, Project, PropertyChange, Rgba, Transaction,
 };
 
-use super::{InspectorHost, handle_inspector_hex_submit, hex_color_for, update_clip};
+use super::{InspectorHost, handle_inspector_command, hex_color_for, update_clip};
 use crate::commands::Action;
 pub(crate) use crate::protocol::inspector::{ColorPickerEvent, ColorPickerTarget};
-use crate::protocol::{Message, PanelKind, SettingsMessage};
+use crate::protocol::{HexColorTarget, Message, PanelKind, SettingsMessage};
 use kerframe_design::widgets::color_picker::{
     ChannelId, ColorPickerState as DesignColorPickerState, DragArea, Hsva, PickerTarget,
     Rgba as DesignRgba, channel_input_id, color_picker_card, format_hex, parse_hex_rgba,
@@ -695,7 +695,7 @@ pub(crate) fn color_picker_overlay<'a>(
         } else {
             size.width - layout.inspector_width_px * tokens.ui_scale
         };
-        let top_inset = (crate::ui_layout::TOP_MENU_BAR_HEIGHT + 6.0) * tokens.ui_scale;
+        let top_inset = (crate::protocol::ui_layout::TOP_MENU_BAR_HEIGHT + 6.0) * tokens.ui_scale;
         let bottom_inset = (22.0 + 6.0) * tokens.ui_scale;
         let (origin, card_size) = popover_geometry(
             size,
@@ -716,4 +716,28 @@ pub(crate) fn color_picker_overlay<'a>(
         .width(Fill)
         .height(Fill)
         .into()
+}
+
+pub(crate) fn handle_inspector_hex_submit(
+    host: &mut impl InspectorHost,
+    target: &HexColorTarget,
+) -> Task<Message> {
+    let key = target.key();
+    let draft = host
+        .insp_inspector_mut()
+        .draft(&key)
+        .unwrap_or_default()
+        .to_owned();
+    let current = hex_color_for(host.insp_snapshot().project(), target);
+    let parsed = parse_hex_rgba(&draft).map(to_core_rgba).or(current);
+    let Some(color) = parsed.map(|color| normalize_target_color(target, color)) else {
+        host.insp_record_action_error("Invalid hex color".to_owned());
+        return Task::none();
+    };
+    let command = color_command(host.insp_snapshot().project(), target, color);
+    host.insp_inspector_mut().clear_draft(&key);
+    match command {
+        Some(command) => handle_inspector_command(host, "Color", vec![command]),
+        None => Task::none(),
+    }
 }

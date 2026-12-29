@@ -12,7 +12,7 @@ pub(crate) enum Panel {
 }
 
 pub(crate) struct Hud {
-    pub(crate) jobs: crate::jobs::BackgroundJobsState,
+    pub(crate) jobs: crate::protocol::jobs::BackgroundJobsState,
     pub(crate) store: Arc<TelemetryStore>,
     pub(crate) snapshot: TelemetrySnapshot,
     pub(crate) seen: Arc<AtomicU64>,
@@ -53,7 +53,10 @@ pub(crate) fn convert_ring(ring: &kerframe_core::FrameRing) -> SparklineRing {
 }
 
 impl Hud {
-    pub(crate) fn new(h: &HardwareSettings, jobs: crate::jobs::BackgroundJobsState) -> Self {
+    pub(crate) fn new(
+        h: &HardwareSettings,
+        jobs: crate::protocol::jobs::BackgroundJobsState,
+    ) -> Self {
         let store = Arc::new(TelemetryStore::default());
         store.set_budget(1e6 / 60.);
 

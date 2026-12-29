@@ -1,104 +1,25 @@
+#[cfg(test)]
+use super::service::EXACT_CACHE_ENTRIES;
+pub(crate) use super::service::{Picture, Pictures, PreviewKey};
 use crate::panes::browser::BrowserCardsService;
 use crate::panes::browser::cards::BrowserCardsInner;
 use crate::panes::browser::cards::CardSource;
 use crate::panes::browser::cards::Job;
 use crate::panes::browser::cards::WorkerPool;
-use iced::advanced::image::{Handle, Image, Renderer};
+use iced::advanced::image::Handle;
+#[cfg(test)]
 use kerframe_core::TimeUs;
-use std::collections::VecDeque;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-const FAST_CACHE_ENTRIES: usize = 64;
-const EXACT_CACHE_ENTRIES: usize = 10;
-const PREVIEW_CACHE_BUDGET_BYTES: u64 = 48 * 1024 * 1024;
-
 pub(crate) const PREVIEW_FAST_MAX_WIDTH: u32 = 384;
 pub(crate) const PREVIEW_FAST_MAX_HEIGHT: u32 = 216;
 pub(crate) const TOOLTIP_PREVIEW_MAX_WIDTH: u32 = 768;
 pub(crate) const TOOLTIP_PREVIEW_MAX_HEIGHT: u32 = 432;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PreviewKey {
-    pub path: PathBuf,
-    pub source: u64,
-    pub time: TimeUs,
-    pub fast: bool,
-    pub max_width: u32,
-    pub max_height: u32,
-}
-
-#[derive(Clone)]
-pub(crate) struct Picture {
-    handle: Handle,
-    width: u32,
-    height: u32,
-}
-
-impl Picture {
-    pub(crate) fn draw(
-        &self,
-        renderer: &mut iced::Renderer,
-        bounds: iced::Rectangle,
-        opacity: f32,
-    ) {
-        if bounds.width <= 0.0 || bounds.height <= 0.0 || self.width == 0 || self.height == 0 {
-            return;
-        }
-        let scale = (bounds.width / self.width as f32).min(bounds.height / self.height as f32);
-        let (width, height) = (self.width as f32 * scale, self.height as f32 * scale);
-        renderer.draw_image(
-            Image::new(self.handle.clone()).opacity(opacity.clamp(0.0, 1.0)),
-            iced::Rectangle {
-                x: bounds.center_x() - width / 2.0,
-                y: bounds.center_y() - height / 2.0,
-                width,
-                height,
-            },
-            bounds,
-        );
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct Pictures(VecDeque<(PreviewKey, Picture)>);
-
-impl Pictures {
-    fn insert(&mut self, key: PreviewKey, picture: Picture) {
-        self.0.retain(|(existing, _)| existing != &key);
-        self.0.push_front((key, picture));
-        let mut counts = [0usize; 2];
-        let mut bytes = 0u64;
-        self.0.retain(|(entry_key, entry_picture)| {
-            let tier = usize::from(!entry_key.fast);
-            counts[tier] = counts[tier].saturating_add(1);
-            let limit = if entry_key.fast {
-                FAST_CACHE_ENTRIES
-            } else {
-                EXACT_CACHE_ENTRIES
-            };
-            let size = 4 * u64::from(entry_picture.width) * u64::from(entry_picture.height);
-            let keep = counts[tier] <= limit
-                && (bytes.saturating_add(size) <= PREVIEW_CACHE_BUDGET_BYTES || bytes == 0);
-            if keep {
-                bytes = bytes.saturating_add(size);
-            }
-            keep
-        });
-    }
-
-    pub(crate) fn invalidate(&mut self, paths: &[PathBuf]) {
-        self.0.retain(|(key, _)| !paths.contains(&key.path));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn keys(&self) -> Vec<PreviewKey> {
-        self.0.iter().map(|(key, _)| key.clone()).collect()
-    }
-}
 
 pub(crate) struct PreviewRequest {
     cancel: Arc<AtomicBool>,

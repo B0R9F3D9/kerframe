@@ -1,15 +1,8 @@
 use crate::app::App;
-use crate::browser_types::ViewMode;
-use crate::panes::browser::list::{CardListWidget, GUTTER_WIDTH};
-use crate::panes::browser::media_panel::{MEDIA_TABLE_COLUMNS, MediaListModel, plan_relink};
-use crate::panes::browser::{DropTarget, Event};
-use crate::protocol::{MediaMenuTarget, Message, RelinkTarget};
-use iced::{
-    Alignment, Element, Fill, Task,
-    widget::{column, container, row, stack, text, text_input},
-};
+use crate::panes::browser::media_panel::plan_relink;
+use crate::protocol::{Message, RelinkTarget};
+use iced::Task;
 use kerframe_core::{AssetId, EditCommand, EditSource, MediaBinId, Transaction};
-use kerframe_design::{style, widgets::menu::right_click_area};
 use std::path::PathBuf;
 
 impl App {
@@ -145,123 +138,5 @@ impl App {
             }
         }
         Task::none()
-    }
-
-    fn media_table_header(&self) -> Element<'_, Message> {
-        let (active, reverse) = self.browser.media_sort_state();
-        let mut header = row![];
-        for (index, (portion, label)) in MEDIA_TABLE_COLUMNS.into_iter().enumerate() {
-            header = header.push(self.table_heading(
-                label,
-                (portion * 100.0).round() as u16,
-                (active == index).then_some(reverse),
-                Event::MediaSort(index),
-            ));
-        }
-        header
-            .padding(iced::Padding::ZERO.right(GUTTER_WIDTH))
-            .into()
-    }
-
-    pub(crate) fn media_panel_body<'a>(&'a self) -> Element<'a, Message> {
-        let s = self.tokens.ui_scale;
-        let project = self.snapshot.project();
-        let missing_count = project
-            .assets
-            .values()
-            .filter(|asset| asset.status == kerframe_core::AssetStatus::MissingMedia)
-            .count();
-        let relink_label = if missing_count > 0 {
-            format!("Relink Missing ({missing_count})")
-        } else {
-            "Relink Missing".to_owned()
-        };
-        let header_buttons: Element<'a, Message> = row![
-            self.owned_compact_button("+ Bin".to_owned(), false, Message::CreateBin),
-            self.owned_compact_button(relink_label, missing_count > 0, Message::RelinkMissingMedia),
-        ]
-        .spacing(3.0 * s)
-        .align_y(Alignment::Center)
-        .into();
-        let header = right_click_area(0.0, header_buttons, |point| {
-            Message::MediaMenu(point, MediaMenuTarget::Empty)
-        });
-        let mut body: iced::widget::Column<'a, Message> = column![].spacing(2.0 * s);
-        body = body
-            .push(header)
-            .push(self.list_tools(self.browser.search_ref(), None))
-            .push(self.list_rule());
-        if let Some((bin_id, value)) = &self.bin_rename {
-            let input = text_input("Bin name", value)
-                .size(style::FONT_CONTROL * s)
-                .padding([2.0 * s, 4.0 * s])
-                .on_input(Message::BinRenameInput)
-                .on_submit(Message::CommitBinRename)
-                .style(move |_, status| {
-                    style::input_text(
-                        &self.tokens,
-                        matches!(status, text_input::Status::Focused { .. }),
-                    )
-                });
-            let _ = bin_id;
-            body = body.push(
-                row![
-                    input,
-                    self.compact_button("OK", true, Message::CommitBinRename),
-                    self.compact_button("×", false, Message::CancelBinRename),
-                ]
-                .spacing(3.0 * s)
-                .align_y(Alignment::Center),
-            );
-        }
-        if project.bins.is_empty() && project.assets.is_empty() {
-            body = body.push(
-                text("Drop media files here to import.")
-                    .size(style::FONT_HUD * s)
-                    .color(self.tokens.ui.text_muted.to_iced()),
-            );
-        }
-
-        {
-            let rows = self.browser.build_media_rows(
-                &self.snapshot,
-                self.project_dir.as_deref(),
-                self.layout.grid_columns.clamp(2, 5) as usize,
-            );
-            if self.browser.media_mode() == ViewMode::Table && !rows.rows.is_empty() {
-                body = body.push(self.media_table_header());
-            }
-            let model = MediaListModel {
-                cards: self.browser.cards_handle(),
-                dir: self.project_dir.as_deref(),
-                rows: std::sync::Arc::clone(&rows),
-                project: std::sync::Arc::clone(&self.snapshot),
-                tokens: &self.tokens,
-                selected_asset: self.asset_selection.as_ref(),
-                proxy_assets: &self.proxy_assets,
-                selected_bin: self.browser.selected_bin_value(),
-                renaming_bin: self.bin_rename.as_ref().map(|(id, _)| id),
-            };
-            let widget = CardListWidget::new(
-                model,
-                self.browser.cards_handle(),
-                std::sync::Arc::clone(&self.snapshot),
-                self.project_dir.clone(),
-                self.browser.drag_handle(),
-            );
-            body = body.push(widget);
-        }
-        let content: Element<'a, Message> = container(body)
-            .width(Fill)
-            .height(Fill)
-            .padding(6.0 * s)
-            .into();
-        stack![
-            content,
-            iced::widget::canvas(DropTarget::pool(self.browser.drag_handle(), &self.tokens))
-                .width(Fill)
-                .height(Fill)
-        ]
-        .into()
     }
 }

@@ -2,7 +2,7 @@ use crate::app::App;
 use crate::panes::inspector::{ColorPickerState, InspectorHost, State};
 use crate::protocol::Message;
 use crate::protocol::PanelKind;
-use crate::ui_layout::UiLayout;
+use crate::protocol::ui_layout::UiLayout;
 use iced::Element;
 use kerframe_core::{
     ApplyOutcome, AssetId, ClipId, CoreError, ProjectEngine, ProjectSnapshot, Transaction,

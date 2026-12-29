@@ -1,10 +1,10 @@
 use crate::app::App;
 use crate::app::tests::test_app_with_project;
-use crate::browser_types::ViewMode;
 use crate::panes::browser::list::CardListModel;
 use crate::panes::browser::list::CardListWidget;
 use crate::panes::browser::media_panel::*;
 use crate::protocol::Message;
+use crate::protocol::ViewMode;
 use iced::Element;
 use kerframe_core::{
     Asset, AssetKind, AssetMetadata, EditCommand, EditSource, MediaBinId, Project, Transaction,

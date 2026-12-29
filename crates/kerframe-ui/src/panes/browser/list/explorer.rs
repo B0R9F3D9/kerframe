@@ -8,11 +8,11 @@ use super::super::item_draw::{
     clock, date, draw_text_line, file_size, grid_border, icon, thumbnail_box,
 };
 use super::{CardListModel, DragPayload};
-use crate::browser_directory::DirSnapshot;
-use crate::browser_types::ViewMode;
 use crate::panes::browser::EntryKind;
 use crate::panes::browser::Event;
+use crate::panes::browser::directory::DirSnapshot;
 use crate::protocol::Message;
+use crate::protocol::ViewMode;
 use kerframe_design::fonts;
 use kerframe_design::style;
 use kerframe_design::theme::ThemeTokens;

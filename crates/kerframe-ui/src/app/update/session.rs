@@ -3,7 +3,9 @@
 use crate::app::App;
 use crate::app::DestructiveIntent;
 use crate::app::Message;
+use crate::app::layout;
 use iced::Task;
+use kerframe_session::autosave::AutosaveEvent;
 
 impl App {
     pub(crate) fn handle_project(&mut self, message: Message) -> Task<Message> {
@@ -49,9 +51,8 @@ impl App {
             Message::Fps(label) => {
                 if let Some(draft) = self.project_settings.as_mut() {
                     draft.custom = label == "Custom";
-                    if let Some((_, numerator, denominator)) = super::layout_support::FPS
-                        .iter()
-                        .find(|value| value.0 == label)
+                    if let Some((_, numerator, denominator)) =
+                        layout::FPS.iter().find(|value| value.0 == label)
                     {
                         draft.fps_num = numerator.to_string();
                         draft.fps_den = denominator.to_string();
@@ -226,6 +227,16 @@ impl App {
                 self.handle_still_finished(&path, result)
             }
             _ => Task::none(),
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn handle_autosave_event(&mut self, event: AutosaveEvent) {
+        match event {
+            AutosaveEvent::Error(message) => {
+                self.record_action_warning(format!("Autosave failed: {message}"));
+            }
         }
     }
 }

@@ -2,10 +2,10 @@
 
 use crate::app::tests::test_app_with_project;
 use crate::app::{App, EditorOptions, transport_end_us};
-use crate::browser_directory::EntryKind;
-use crate::browser_directory::list;
 use crate::commands::Action;
 use crate::panes::browser::Event::*;
+use crate::panes::browser::directory::EntryKind;
+use crate::panes::browser::directory::list;
 use crate::panes::browser::list::ExplorerListModel;
 use crate::panes::browser::*;
 use crate::protocol::Message;

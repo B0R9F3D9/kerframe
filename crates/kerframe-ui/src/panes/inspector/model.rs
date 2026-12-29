@@ -207,48 +207,6 @@ impl InspectorField {
         }
     }
 
-    /// Decimal places shown in the numeric field.
-    #[must_use]
-    pub(crate) fn decimals(&self) -> usize {
-        match self {
-            Self::AudioPan(_)
-            | Self::PositionX(_)
-            | Self::PositionY(_)
-            | Self::AnchorX(_)
-            | Self::AnchorY(_)
-            | Self::CornerRadius(_)
-            | Self::BorderWidth(_)
-            | Self::TextFontSize(_)
-            | Self::TextOutlineWidth(_)
-            | Self::EffectColor { .. }
-            | Self::EffectKeyColor { .. } => 3,
-            Self::Rotation(_)
-            | Self::Scale(_)
-            | Self::Opacity(_)
-            | Self::CropLeft(_)
-            | Self::CropRight(_)
-            | Self::CropTop(_)
-            | Self::CropBottom(_)
-            | Self::AudioVolume(_)
-            | Self::TrackGain(_)
-            | Self::AudioMasterGain
-            | Self::AudioMasterTruePeak
-            | Self::DuckingThreshold(_)
-            | Self::DuckingAttack(_)
-            | Self::DuckingRelease(_)
-            | Self::AudioMicroFade(_) => 1,
-            Self::TimeRemapSpeed(_)
-            | Self::DuckingRatio(_)
-            | Self::AudioEffectParam { .. }
-            | Self::EffectParam { .. } => 2,
-            Self::VideoFadeIn(_)
-            | Self::VideoFadeOut(_)
-            | Self::AudioFadeIn(_)
-            | Self::AudioFadeOut(_) => 0,
-        }
-    }
-
-    #[must_use]
     pub(crate) fn suffix(&self) -> &'static str {
         match self {
             Self::Scale(_)
