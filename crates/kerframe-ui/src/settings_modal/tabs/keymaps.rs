@@ -4,12 +4,12 @@ use super::{
 };
 use kerframe_core::KeymapLayout;
 const TELEMETRY: &str = if cfg!(target_os = "macos") {
-    "Super+Shift+T"
+    "Shift+Super+T"
 } else {
     "Ctrl+Shift+T"
 };
 const PALETTE: &str = if cfg!(target_os = "macos") {
-    "Super+Shift+P"
+    "Shift+Super+P"
 } else {
     "Ctrl+Shift+P"
 };

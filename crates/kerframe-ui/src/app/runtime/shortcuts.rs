@@ -69,7 +69,7 @@ fn recorded_shortcut_replaces_the_default_and_vegas_splits() {
 fn palette_shortcut_follows_override_in_both_layouts() {
     let mut bindings = BTreeMap::new();
     let default = if cfg!(target_os = "macos") {
-        "Super+Shift+P"
+        "Shift+Super+P"
     } else {
         "Ctrl+Shift+P"
     };
@@ -89,7 +89,7 @@ fn palette_shortcut_follows_override_in_both_layouts() {
 #[test]
 fn telemetry_shortcut_respects_layout_and_rebinding() {
     let chord = if cfg!(target_os = "macos") {
-        "Super+Shift+T"
+        "Shift+Super+T"
     } else {
         "Ctrl+Shift+T"
     };

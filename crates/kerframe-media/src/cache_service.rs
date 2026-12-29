@@ -267,7 +267,12 @@ pub fn available_disk_space(path: &Path) -> Option<u64> {
     }
     // SAFETY: `statvfs` succeeded and initialized the entire structure.
     let stat = unsafe { stat.assume_init() };
-    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+    Some(available_bytes(stat.f_bavail, stat.f_frsize))
+}
+
+#[cfg(unix)]
+fn available_bytes(blocks: impl Into<u64>, block_size: impl Into<u64>) -> u64 {
+    blocks.into().saturating_mul(block_size.into())
 }
 
 /// Available disk space query is currently only implemented for Unix targets.
@@ -285,6 +290,13 @@ mod tests {
     };
     use crate::packet_ring::SharedPacketRingCache;
     use kerframe_core::{CacheScope, L3Category};
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_space_widens_before_multiplication() {
+        assert_eq!(super::available_bytes(1_048_576_u32, 4096_u64), 1_u64 << 32);
+        assert_eq!(super::available_bytes(u64::MAX, 4096_u32), u64::MAX);
+    }
 
     #[test]
     fn purge_l3_removes_only_targeted_categories_and_reports_freed_bytes() {

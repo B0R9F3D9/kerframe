@@ -135,14 +135,14 @@ struct CachedPacket {
 }
 
 pub(crate) fn l2_bytes(hardware: &kerframe_core::HardwareSettings) -> usize {
-    hardware.l2_ram_limit.mib().map_or_else(
-        || crate::contract::DEFAULT_L2_BYTES,
-        |mib| {
+    hardware
+        .l2_ram_limit
+        .mib()
+        .map_or(crate::contract::DEFAULT_L2_BYTES, |mib| {
             usize::try_from(mib)
                 .unwrap_or(usize::MAX)
                 .saturating_mul(1024 * 1024)
-        },
-    )
+        })
 }
 
 const TOTAL_PACKET_BYTES: usize = 128 * 1024 * 1024;

@@ -83,7 +83,7 @@ fn recover_transitions_to_recovered_guards_unsaved_and_saves_explicitly()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let recovery_root = dir.path().join("recovery");
-    let original_path = dir.path().join("project.kerframe.json");
+    let original_path = dir.path().canonicalize()?.join("project.kerframe.json");
     let mut original = Project::new(CanvasSettings::default());
     original.metadata.name = "Original".to_owned();
     save_project_atomic(&original, &original_path)?;

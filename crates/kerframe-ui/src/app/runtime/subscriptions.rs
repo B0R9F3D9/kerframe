@@ -355,8 +355,13 @@ pub(crate) fn run_application(
                 Arc::clone(&boot_monitor),
                 handler_for_boot.clone(),
             );
-            *boot_worker.lock().unwrap_or_else(PoisonError::into_inner) = app.start_default_autosave();
-            let session = app.start_session(diagnostics.clone(), restart_session.clone(), startup_candidates.clone());
+            *boot_worker.lock().unwrap_or_else(PoisonError::into_inner) =
+                app.start_default_autosave();
+            let session = app.start_session(
+                diagnostics.clone(),
+                restart_session.clone(),
+                startup_candidates.clone(),
+            );
             #[cfg(target_os = "macos")]
             {
                 let app = &session.0;
