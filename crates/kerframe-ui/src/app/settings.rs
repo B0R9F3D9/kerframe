@@ -29,11 +29,6 @@ impl App {
         self.close_settings_modal();
     }
 
-    #[must_use]
-    pub fn mcp_session_token(&self) -> &str {
-        &self.mcp_session_token
-    }
-
     pub(crate) fn handle_settings_message(&mut self, message: SettingsMessage) -> Task<Message> {
         match message {
             SettingsMessage::Search(query) => {
@@ -183,9 +178,12 @@ impl App {
                     return Task::none();
                 };
                 let content = match message {
-                    SettingsMessage::CopyMcpToken => a.mcp_token.clone(),
-                    SettingsMessage::CopyMcpSnippet => a.mcp_snippet(),
-                    _ => a.diagnostics_banner.clone().unwrap_or_default(),
+                    SettingsMessage::CopyMcpToken => a.mcp.status.token().map(str::to_owned),
+                    SettingsMessage::CopyMcpSnippet => a.mcp.status.snippet(),
+                    _ => a.diagnostics_banner.clone(),
+                };
+                let Some(content) = content else {
+                    return Task::none();
                 };
                 let now = std::time::Instant::now();
                 a.copied_at = Some(now);
@@ -264,6 +262,16 @@ impl App {
                 Task::batch(tasks)
             }
             SettingsMessage::ResetTab => self.reset_settings_tab(),
+            SettingsMessage::CommitMcpPort(value) => {
+                if self
+                    .settings_modal
+                    .as_ref()
+                    .is_some_and(|state| state.text(SettingsField::McpLoopbackPort) == value)
+                {
+                    self.commit_mcp_port();
+                }
+                Task::none()
+            }
             SettingsMessage::TextChanged(field, value) => self.settings_text_changed(field, &value),
             SettingsMessage::SetMatchFirstClip(policy) => {
                 self.mutate_settings(None, |s| s.general.match_first_clip = policy)
@@ -553,12 +561,7 @@ impl App {
         let theme_ids = self.theme_registry.ids().map(str::to_owned).collect();
         let gpu = self.gpu_slot.current().map(|context| context.diagnostics());
         let banner = self.diagnostics_summary();
-        let mut state = SettingsModalState::new(
-            &self.settings,
-            theme_ids,
-            self.mcp_session_token.clone(),
-            gpu,
-        );
+        let mut state = SettingsModalState::new(&self.settings, theme_ids, self.mcp.clone(), gpu);
         state.boot_hardware = self.boot_hardware.clone();
         state.diagnostics_banner = Some(banner);
         state.audio_loading = true;
@@ -596,7 +599,21 @@ impl App {
         ])
     }
 
+    fn commit_mcp_port(&mut self) {
+        let field = SettingsField::McpLoopbackPort;
+        let Some(state) = self.settings_modal.as_ref() else {
+            return;
+        };
+        let mut candidate = state.draft.clone();
+        if apply_text_field(&mut candidate, field, state.text(field)).is_ok()
+            && candidate.mcp != self.settings.mcp
+        {
+            let _ = self.commit_settings_candidate(candidate, Some(field));
+        }
+    }
+
     fn close_settings_modal(&mut self) {
+        self.commit_mcp_port();
         if let Some(state) = self.settings_modal.take()
             && state.test_tone_active
         {
@@ -696,6 +713,9 @@ impl App {
             state.status = None;
         }
         self.settings = candidate;
+        if old.mcp != self.settings.mcp {
+            self.configure_mcp();
+        }
         self.hud.storage(&self.settings.hardware);
         self.publish_export_snapshot();
         self.schedule_settings_save();
@@ -833,6 +853,16 @@ impl App {
                 state.set_error(field, message);
             }
             return Task::none();
+        }
+        if field == SettingsField::McpLoopbackPort && candidate.mcp.loopback_port != 0 {
+            let draft = value.to_owned();
+            return Task::perform(
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    draft
+                },
+                |draft| Message::Settings(SettingsMessage::CommitMcpPort(draft)),
+            );
         }
         self.commit_settings_candidate(candidate, Some(field))
     }

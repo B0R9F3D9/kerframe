@@ -1,6 +1,6 @@
 use super::{
-    Alignment, F, Fill, M, Page, action, choices, fonts, input, path, reset, row, segments, text,
-    toggle, unit,
+    Alignment, F, Fill, M, Page, action, choices, input, path, reset, row, segments, text, toggle,
+    unit,
 };
 use kerframe_core::{EncoderSpeed as Speed, ExportPreset as Preset, McpTransport as Transport};
 pub(super) fn export(p: &mut Page<'_>) {
@@ -102,6 +102,14 @@ pub(super) fn mcp(p: &mut Page<'_>) {
     let (a, t) = (p.a, p.t);
     let x = &a.draft.mcp;
     let d = p.defaults.mcp.clone();
+    use crate::mcp_bridge::McpBridgeStatus as Status;
+    let status = &a.mcp.status;
+    let (state, color) = match status {
+        Status::Disabled => ("Disabled", t.ui.text_muted),
+        Status::Starting => ("Starting…", t.ui.text_muted),
+        Status::Error(_) => ("Error", t.ui.danger),
+        Status::Socket(_) | Status::Loopback { .. } => ("Running", t.ui.success),
+    };
     p.group("Bridge Server");
     p.row(
         "Enable MCP bridge",
@@ -109,9 +117,7 @@ pub(super) fn mcp(p: &mut Page<'_>) {
         "server",
         reset(x.enabled, d.enabled, M::ToggleMcpEnabled),
         row![
-            text("Offline")
-                .size(12. * t.ui_scale)
-                .color(t.ui.text_muted.to_iced()),
+            text(state).size(12. * t.ui_scale).color(color.to_iced()),
             toggle(t, x.enabled, M::ToggleMcpEnabled)
         ]
         .spacing(8. * t.ui_scale)
@@ -143,25 +149,39 @@ pub(super) fn mcp(p: &mut Page<'_>) {
         );
     }
     p.group("Client Setup");
+    if p.matches("Client config", "Endpoint", "config json cursor claude") {
+        p.note(&status.description());
+    }
+    if status.token().is_some() {
+        p.row(
+            "Session token",
+            "Copy credentials only to trusted clients.",
+            "bearer",
+            None,
+            action(t, "Copy Bearer Token", Some(M::CopyMcpToken), false),
+        );
+    }
     p.row(
-        "Session token",
-        "Copy credentials only to trusted clients.",
+        "Client config",
+        "Connect Claude Code or Cursor to this editor session.",
         "config json cursor claude",
         None,
-        row![
-            text("••••••••")
-                .font(fonts::GEIST_MONO)
-                .size(12. * t.ui_scale),
-            action(t, "Copy Token", Some(M::CopyMcpToken), false),
-            action(t, "Copy Config JSON", Some(M::CopyMcpSnippet), false)
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8. * t.ui_scale)
-        .into(),
+        action(
+            t,
+            "Copy MCP Client Config (JSON)",
+            matches!(status, Status::Socket(_) | Status::Loopback { .. })
+                .then_some(M::CopyMcpSnippet),
+            false,
+        ),
     );
     p.group("Recent Commands");
     if p.matches("Recent commands", "", "tools") {
-        p.note("No recent commands to show.");
+        if a.mcp.recent.is_empty() {
+            p.note("No recent commands to show.");
+        }
+        for line in &a.mcp.recent {
+            p.note(line);
+        }
     }
 }
 pub(super) fn diagnostics(p: &mut Page<'_>) {

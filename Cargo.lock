@@ -1977,10 +1977,12 @@ name = "kerframe-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "directories",
  "kerframe-audio",
  "kerframe-core",
+ "kerframe-mcp",
  "kerframe-media",
  "kerframe-render",
  "kerframe-ui",
@@ -1990,6 +1992,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -2110,6 +2113,7 @@ dependencies = [
  "wgpu",
  "windows-sys 0.61.2",
  "winit",
+ "zeroize",
 ]
 
 [[package]]

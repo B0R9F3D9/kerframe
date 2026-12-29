@@ -9,6 +9,7 @@
 
 mod bench;
 mod diagnostics;
+mod mcp;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,8 @@ static GLOBAL: MiMalloc = MiMalloc;
     about = "Native GPU-accelerated non-linear video editor"
 )]
 struct Cli {
+    #[arg(long, hide = true)]
+    mcp_connect: Option<String>,
     /// Internal self-spawn mode: probe hardware/software encoders without logs/UI/audio init
     #[arg(long = "internal-probe-encoders", hide = true)]
     internal_probe_encoders: bool,
@@ -245,6 +248,9 @@ fn main() -> Result<()> {
         return run_internal_worker(&cli);
     }
 
+    if let Some(endpoint) = cli.mcp_connect {
+        return mcp::connect(&endpoint);
+    }
     let Some(command) = cli.command else {
         anyhow::bail!("a subcommand is required; run `kerframe --help` for usage");
     };
@@ -503,6 +509,7 @@ fn run_editor(
     let export_service = kerframe_cli::ExportService::new();
     let export_bridge = export_service.bridge();
     tracing::info!("export_service_ready");
+    let (supervisor, bridge) = mcp::spawn_mcp_supervisor();
     let result = kerframe_ui::app::run_editor_with_diagnostics_and_export(
         options,
         Some(playback_factory),
@@ -511,7 +518,11 @@ fn run_editor(
         Some(Arc::new(service)),
         Some(export_bridge),
         restart_session,
+        Some(bridge),
     );
+    if let Some(supervisor) = supervisor {
+        supervisor.shutdown();
+    }
     drop(export_service);
     let outcome = device_lost_outcome
         .lock()

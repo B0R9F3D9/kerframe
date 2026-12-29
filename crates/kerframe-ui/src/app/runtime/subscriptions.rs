@@ -560,6 +560,7 @@ pub fn run_editor_with_diagnostics(
         diagnostics,
         None,
         None,
+        None,
     )
 }
 
@@ -571,6 +572,7 @@ pub fn run_editor_with_diagnostics_and_export(
     diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
     export_bridge: Option<crate::export_modal::ExportBridge>,
     restart_session: Option<std::path::PathBuf>,
+    mcp: Option<crate::mcp_bridge::Bridge>,
 ) -> iced::Result {
     let (settings, registry) = load_boot_assets();
     let policy = settings.hardware.gpu_adapter.clone();
@@ -610,7 +612,7 @@ pub fn run_editor_with_diagnostics_and_export(
                     handler,
                 );
             };
-            boot_editor_or_fallback_with_export(
+            let mut app = boot_editor_or_fallback_with_export(
                 options,
                 playback_factory,
                 recovery_snapshot,
@@ -620,7 +622,9 @@ pub fn run_editor_with_diagnostics_and_export(
                 monitor,
                 handler,
                 export_bridge,
-            )
+            );
+            app.attach_mcp(mcp.clone());
+            app
         },
         diagnostics,
         &policy,
@@ -689,6 +693,11 @@ impl App {
             Subscription::none()
         };
         Subscription::batch([
+            self.mcp_bridge
+                .as_ref()
+                .map_or_else(Subscription::none, |bridge| {
+                    bridge.subscription().map(Message::Mcp)
+                }),
             self.hud_subscription(),
             #[cfg(target_os = "macos")]
             Subscription::run(crate::macos::quit_events).map(|()| Message::CloseRequested),
