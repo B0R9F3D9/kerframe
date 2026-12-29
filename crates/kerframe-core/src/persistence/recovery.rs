@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{from_json_str, refresh_asset_statuses, to_json_string, write_atomic};
 use crate::command::{EditCommand, Transaction};
-use crate::engine::{ProjectEngine, ProjectSnapshot};
+use crate::engine::{ApplyOutcome, ProjectEngine, ProjectSnapshot};
 use crate::error::CoreError;
 use crate::model::Project;
 
@@ -181,19 +181,46 @@ pub struct ActiveRecoveryTarget {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum JournalOp {
-    Apply { transaction: Transaction },
+    Apply {
+        transaction: Transaction,
+    },
+    ApplyResolved {
+        transaction: Transaction,
+        id_suffixes: Vec<u32>,
+    },
     Undo,
     Redo,
-    JumpToHistory { index: usize },
+    JumpToHistory {
+        index: usize,
+    },
 }
 
 impl JournalOp {
-    /// History stacks and retired clip/effect IDs are private to the live engine.
+    /// Pair an applied transaction with its allocation decisions, including temporary
+    /// IDs created and removed within the same transaction.
+    #[must_use]
+    pub fn applied(transaction: Transaction, outcome: &ApplyOutcome) -> Self {
+        if Self::generates_ids(&transaction) {
+            Self::ApplyResolved {
+                transaction,
+                id_suffixes: outcome.id_suffixes.clone(),
+            }
+        } else {
+            Self::Apply { transaction }
+        }
+    }
+
+    /// History and unresolved allocations depend on state outside the checkpoint.
     #[must_use]
     pub fn requires_checkpoint(&self) -> bool {
-        let Self::Apply { transaction } = self else {
-            return true;
-        };
+        match self {
+            Self::ApplyResolved { .. } => false,
+            Self::Apply { transaction } => Self::generates_ids(transaction),
+            _ => true,
+        }
+    }
+
+    fn generates_ids(transaction: &Transaction) -> bool {
         transaction.commands.iter().any(|command| {
             matches!(
                 command,
@@ -831,6 +858,12 @@ fn verified_journal_frame(frame: JournalFrame) -> Option<JournalFrame> {
 fn apply_journal_frame(engine: &mut ProjectEngine, frame: JournalFrame) -> Result<(), CoreError> {
     match frame.payload {
         JournalOp::Apply { transaction } => engine.apply(transaction).map(|_| ()),
+        JournalOp::ApplyResolved {
+            transaction,
+            id_suffixes,
+        } => engine
+            .apply_with_ids(transaction, std::time::Duration::ZERO, Some(&id_suffixes))
+            .map(|_| ()),
         JournalOp::Undo => engine.undo().map(|_| ()),
         JournalOp::Redo => engine.redo().map(|_| ()),
         JournalOp::JumpToHistory { index } => engine.jump_to_history(index).map(|_| ()),

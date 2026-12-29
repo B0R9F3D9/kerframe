@@ -142,8 +142,8 @@ pub(crate) struct ClockTag {
 }
 
 /// A seqlock with atomic fields so contested reads remain defined in Rust.
-/// Only the running callback publishes while the stream exists; dropping the
-/// stream returns ownership to the transport thread before it publishes again.
+/// During pause fades, transport publishes the stopped position while the
+/// callback can still be active. Only transport may retry a contested write.
 pub struct ClockSeqlock {
     sequence: AtomicU64,
     anchor_timeline_us: AtomicI64,
@@ -264,8 +264,28 @@ impl ClockSeqlock {
     }
 
     pub(crate) fn publish_tagged(&self, state: ClockState, tag: ClockTag) {
-        // These are a handful of operations per callback, never per sample.
-        self.sequence.fetch_add(1, Ordering::Relaxed);
+        while !self.try_publish_tagged(state, tag) {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// The callback skips one clock update if transport is publishing a pause.
+    pub(crate) fn try_publish_tagged(&self, state: ClockState, tag: ClockTag) -> bool {
+        let sequence = self.sequence.load(Ordering::Relaxed);
+        if sequence & 1 != 0
+            || self
+                .sequence
+                .compare_exchange(
+                    sequence,
+                    sequence.wrapping_add(1),
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+        {
+            return false;
+        }
+
         fence(Ordering::Release);
         self.anchor_timeline_us
             .store(state.anchor_timeline_us, Ordering::Relaxed);
@@ -291,13 +311,15 @@ impl ClockSeqlock {
         self.session_id.store(tag.session_id, Ordering::Relaxed);
         self.command_id.store(tag.command_id, Ordering::Relaxed);
         self.writer_id.store(tag.writer_id, Ordering::Relaxed);
-        self.sequence.fetch_add(1, Ordering::Release);
+        self.sequence
+            .store(sequence.wrapping_add(2), Ordering::Release);
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ClockSeqlock, ClockState, ShuttleRate};
+    use super::{ClockSeqlock, ClockState, ClockTag, ShuttleRate};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
@@ -347,6 +369,57 @@ mod tests {
         assert_eq!(clock.try_anchor_generation(), Some(3));
         clock.publish(ClockState::STOPPED);
         assert_eq!(clock.try_anchor_generation(), Some(0));
+    }
+
+    #[test]
+    fn callback_skips_a_busy_writer_and_resumes_after_sequence_wrap() {
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        let state = ClockState {
+            played_samples: 42,
+            ..ClockState::STOPPED
+        };
+        clock.sequence.store(u64::MAX, Ordering::Relaxed);
+
+        assert!(!clock.try_publish_tagged(state, ClockTag::default()));
+        assert!(clock.try_snapshot().is_none());
+        assert_eq!(clock.played_samples.load(Ordering::Relaxed), 0);
+
+        clock.sequence.store(0, Ordering::Release);
+        assert!(clock.try_publish_tagged(state, ClockTag::default()));
+        assert_eq!(clock.try_snapshot(), Some(state));
+    }
+
+    #[test]
+    fn pause_and_callback_publish_coherent_snapshots() {
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        let publish = |id| {
+            let state = ClockState {
+                played_samples: id,
+                ..ClockState::STOPPED
+            };
+            let tag = ClockTag {
+                command_id: id,
+                ..ClockTag::default()
+            };
+            (state, tag)
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for id in 1..=128 {
+                    let (state, tag) = publish(id);
+                    clock.publish_tagged(state, tag);
+                }
+            });
+            for id in 129..=256 {
+                let (state, tag) = publish(id);
+                clock.try_publish_tagged(state, tag);
+                if let Some(snapshot) = clock.try_snapshot_full() {
+                    assert_eq!(snapshot.state.played_samples, snapshot.command_id);
+                }
+            }
+        });
+        let snapshot = clock.snapshot_full();
+        assert_eq!(snapshot.state.played_samples, snapshot.command_id);
     }
 
     #[test]

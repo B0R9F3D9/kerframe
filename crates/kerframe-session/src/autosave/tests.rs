@@ -249,7 +249,7 @@ fn service_thread_acknowledges_clean_close() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
-fn split_respects_retired_ids_and_next_edit_replays_after_truncation()
+fn split_replays_retired_id_collision_across_checkpoint_without_compacting()
 -> Result<(), Box<dyn std::error::Error>> {
     use kerframe_core::{
         Clip, ClipId, EditCommand, EditSource, ProjectEngine, TextClipData, Track, TrackId,
@@ -289,16 +289,20 @@ fn split_respects_retired_ids_and_next_edit_replays_after_truncation()
     ];
     for command in commands {
         let transaction = Transaction::new("edit", EditSource::Human, vec![command]);
-        let snapshot = engine.apply(transaction.clone())?.snapshot;
+        let outcome = engine.apply(transaction.clone())?;
+        let op = JournalOp::applied(transaction, &outcome);
         core.record_change(
-            snapshot,
+            outcome.snapshot,
             engine.revision(),
-            Some(JournalOp::Apply { transaction }),
+            Some(op),
             Duration::from_secs(5),
         )?;
+        if engine.revision() == 1 {
+            core.compact_session(Duration::from_secs(5))?;
+        }
     }
     let published = target.load_full().ok_or("recovery target")?;
-    assert_eq!(published.meta_template.checkpoint_revision, 2);
+    assert_eq!(published.meta_template.checkpoint_revision, 1);
     let bytes = fs::read(journal_path(&published.session_dir))?;
     assert_eq!(bytes.first(), Some(&b'{'));
     drop(core);

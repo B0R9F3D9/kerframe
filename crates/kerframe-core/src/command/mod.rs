@@ -483,9 +483,39 @@ pub(crate) struct RetiredIds {
     pub(crate) markers: BTreeSet<MarkerId>,
 }
 
-impl RetiredIds {
-    pub(crate) fn is_clip_retired(&self, id: &ClipId) -> bool {
-        self.clips.contains(id)
+/// Split and duplicate IDs have deterministic bases. Only the chosen suffix
+/// depends on history that may predate the recovery checkpoint.
+pub(crate) struct EditIds<'a> {
+    pub(crate) retired: &'a RetiredIds,
+    pub(crate) recorded: Vec<u32>,
+    pub(crate) replay: Option<&'a [u32]>,
+}
+
+impl EditIds<'_> {
+    fn allocate<T>(
+        &mut self,
+        candidate: impl Fn(u32) -> T,
+        mut available: impl FnMut(&T) -> bool,
+    ) -> Result<T, CoreError> {
+        let range = match self.replay {
+            Some(ids) => {
+                let suffix = ids
+                    .get(self.recorded.len())
+                    .copied()
+                    .filter(|n| *n != 0)
+                    .ok_or_else(|| CoreError::validation("invalid journal ID suffix"))?;
+                suffix..=suffix
+            }
+            None => 1..=u32::MAX,
+        };
+        for suffix in range {
+            let id = candidate(suffix);
+            if available(&id) {
+                self.recorded.push(suffix);
+                return Ok(id);
+            }
+        }
+        Err(CoreError::validation("generated ID unavailable"))
     }
 }
 
@@ -546,15 +576,15 @@ impl FreshInsertGroups {
     }
 }
 
-struct CommandContext<'a> {
+struct CommandContext<'a, 'ids> {
     project: &'a mut crate::model::Project,
-    retired: &'a RetiredIds,
+    ids: &'a mut EditIds<'ids>,
     insert_link_group: Option<LinkGroupId>,
     split_link_group: Option<&'a LinkGroupId>,
     fresh_groups: &'a mut FreshInsertGroups,
 }
 
-impl CommandContext<'_> {
+impl CommandContext<'_, '_> {
     fn apply(&mut self, command: &EditCommand) -> Result<(), CoreError> {
         if let Some(result) = self.apply_lifecycle(command) {
             return result;
@@ -583,7 +613,7 @@ impl CommandContext<'_> {
                 clip_ids,
                 *delta_us,
                 *target_track_offset,
-                self.retired,
+                self.ids,
             ),
             EditCommand::InsertClip {
                 track_id,
@@ -594,7 +624,7 @@ impl CommandContext<'_> {
                 track_id,
                 clip,
                 *ripple_scope,
-                self.retired,
+                self.ids,
                 self.insert_link_group.clone(),
                 self.fresh_groups,
             ),
@@ -602,7 +632,7 @@ impl CommandContext<'_> {
                 self.project,
                 track_id,
                 clip,
-                self.retired,
+                self.ids,
                 self.insert_link_group.clone(),
             ),
             EditCommand::LinkClips {
@@ -620,7 +650,7 @@ impl CommandContext<'_> {
                 self.project,
                 clip_id,
                 *at_us,
-                self.retired,
+                self.ids,
                 self.split_link_group,
             ),
             EditCommand::TrimClip {
@@ -787,14 +817,14 @@ impl CommandContext<'_> {
 pub(crate) fn apply_command(
     project: &mut crate::model::Project,
     command: &EditCommand,
-    retired: &RetiredIds,
+    ids: &mut EditIds<'_>,
     insert_link_group: Option<LinkGroupId>,
     split_link_group: Option<&LinkGroupId>,
     fresh_groups: &mut FreshInsertGroups,
 ) -> Result<(), CoreError> {
     let mut context = CommandContext {
         project,
-        retired,
+        ids,
         insert_link_group,
         split_link_group,
         fresh_groups,

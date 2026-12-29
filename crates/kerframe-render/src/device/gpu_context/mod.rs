@@ -111,7 +111,9 @@ impl GpuContext {
             "kerframe-ui",
             device_lost_handler,
         )?;
-        Self::from_render_device(device)
+        let context = Self::from_render_device(device)?;
+        crate::pipeline::common::device_validation_for(context.device())?.share_with_ui();
+        Ok(context)
     }
 
     fn from_render_device(device: RenderDevice) -> Result<Self, RenderError> {

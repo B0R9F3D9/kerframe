@@ -180,6 +180,9 @@ fn checkpoint_plus_wal_replays_apply_undo_redo_and_history_jump()
                 seq: &mut u64|
      -> Result<(), Box<dyn std::error::Error>> {
         match &op_for_engine {
+            JournalOp::ApplyResolved { .. } => {
+                return Err("expected unresolved history fixture".into());
+            }
             JournalOp::Apply { transaction } => {
                 engine.apply(transaction.clone())?;
             }
@@ -579,5 +582,120 @@ fn scan_and_restore_choose_the_freshest_revision_and_its_warnings()
     assert_eq!(recovered.source, RecoverySource::CheckpointOnly);
     assert_eq!(recovered.project, project);
     assert!(recovered.warnings.is_empty());
+    Ok(())
+}
+
+#[test]
+fn journal_replays_generated_clip_and_effect_ids_in_command_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::new(CanvasSettings::default());
+    let track_id = TrackId::from("titles");
+    let mut track = Track::new(track_id.clone(), TrackKind::OverlayText, "Titles");
+    let mut title = text_clip("a", 0, 1_000_000, "A");
+    title
+        .effects
+        .push(Effect::new(EffectId::from("fx"), EffectKind::color_grade()));
+    track.push_clip(title);
+    let mut obsolete = text_clip("b", 1_000_000, 100_000, "B");
+    obsolete.effects.push(Effect::new(
+        EffectId::from("fx__a_split_2000000"),
+        EffectKind::color_grade(),
+    ));
+    track.push_clip(obsolete);
+    project.push_track(track);
+    let mut engine = ProjectEngine::new(project)?;
+    engine.apply(Transaction::new(
+        "remove",
+        EditSource::Human,
+        vec![EditCommand::RemoveClip {
+            clip_id: ClipId::from("b"),
+        }],
+    ))?;
+    let (session, lock, _) = create_session(dir.path(), None, engine.project())?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal_path(&session))?;
+    let transaction = Transaction::new(
+        "layout",
+        EditSource::Agent,
+        vec![
+            EditCommand::DuplicateClips {
+                clip_ids: vec![ClipId::from("a")],
+                delta_us: 2_000_000,
+                target_track_offset: 0,
+            },
+            EditCommand::InsertClip {
+                track_id: track_id.clone(),
+                clip: Box::new(text_clip("insert", 500_000, 100_000, "I")),
+                ripple_scope: kerframe_core::RippleScope::TrackOnly,
+            },
+            EditCommand::OverwriteClip {
+                track_id,
+                clip: Box::new(text_clip("overwrite", 100_000, 100_000, "O")),
+            },
+        ],
+    );
+
+    let outcome = engine.apply(transaction.clone())?;
+    let op = JournalOp::applied(transaction, &outcome);
+    assert!(!op.requires_checkpoint());
+    assert!(matches!(&op, JournalOp::ApplyResolved { id_suffixes, .. }
+        if id_suffixes == &[1, 2, 1, 1, 1, 1]));
+    append_op(&mut file, 1, 1, op)?;
+    drop(file);
+    drop(lock);
+
+    let candidate = scan_recovery_candidates(dir.path(), None)
+        .pop()
+        .ok_or("missing session")?;
+    let recovered = load_recovered_project(&candidate)?;
+    assert_eq!(recovered.project, *engine.project());
+    assert!(recovered.warnings.is_empty());
+    Ok(())
+}
+
+#[test]
+fn invalid_allocation_record_stops_replay_before_mutation() -> Result<(), Box<dyn std::error::Error>>
+{
+    for id_suffixes in [vec![], vec![0, 1], vec![1], vec![1, 1, 2]] {
+        let dir = tempfile::tempdir()?;
+        let initial = rich_project();
+        let (session, lock, _) = create_session(dir.path(), None, &initial)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(journal_path(&session))?;
+        let transaction = Transaction::new(
+            "duplicate",
+            EditSource::Human,
+            vec![EditCommand::DuplicateClips {
+                clip_ids: vec![ClipId::from("clip-a")],
+                delta_us: 3_000_000,
+                target_track_offset: 0,
+            }],
+        );
+
+        append_op(
+            &mut file,
+            1,
+            1,
+            JournalOp::ApplyResolved {
+                transaction,
+                id_suffixes,
+            },
+        )?;
+        drop(file);
+        drop(lock);
+
+        let candidate = scan_recovery_candidates(dir.path(), None)
+            .pop()
+            .ok_or("missing session")?;
+        assert_eq!(candidate.effective_revision, 0);
+        let recovered = load_recovered_project(&candidate)?;
+        assert_eq!(recovered.project, initial);
+        assert!(!recovered.warnings.is_empty());
+    }
     Ok(())
 }

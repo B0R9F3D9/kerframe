@@ -562,7 +562,7 @@ impl AudioDeviceReader {
             callback_period_ns: period_ns,
         };
         self.last_published = Some(state);
-        clock.publish_tagged(
+        clock.try_publish_tagged(
             state,
             ClockTag {
                 session_id: self.anchor.session_id,

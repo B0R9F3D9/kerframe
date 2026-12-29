@@ -2,6 +2,7 @@
 //! keep-alive arena and texture/buffer helpers.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::ThreadId;
 
@@ -105,12 +106,13 @@ struct ErrorScopeGuard<'a> {
 }
 
 impl<'a> ErrorScopeGuard<'a> {
-    fn push(device: &'a wgpu::Device) -> Self {
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        Self {
-            device,
-            active: true,
+    fn push(validation: &'a DeviceValidation) -> Self {
+        let device = &validation.device;
+        let active = !validation.shared_with_ui.load(Ordering::Acquire);
+        if active {
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
         }
+        Self { device, active }
     }
 
     fn pop(&mut self) -> Option<wgpu::Error> {
@@ -133,6 +135,7 @@ impl Drop for ErrorScopeGuard<'_> {
 pub(crate) struct DeviceValidation {
     device: wgpu::Device,
     identity: usize,
+    shared_with_ui: AtomicBool,
     lock: ValidationScopeLock,
 }
 
@@ -196,6 +199,7 @@ pub(crate) fn device_validation_for(
     let validation = Arc::new(DeviceValidation {
         device: device.clone(),
         identity,
+        shared_with_ui: AtomicBool::new(false),
         lock: ValidationScopeLock::new(),
     });
     registry.push(DeviceValidationEntry {
@@ -206,6 +210,12 @@ pub(crate) fn device_validation_for(
 }
 
 impl DeviceValidation {
+    /// Called before handing the device to iced. Its submissions cannot participate in
+    /// our scope lock, so validation errors must go to the device callback.
+    pub(crate) fn share_with_ui(&self) {
+        self.shared_with_ui.store(true, Ordering::Release);
+    }
+
     fn is_same_device(&self, device: &wgpu::Device) -> bool {
         hal_device_address(device) == Some(self.identity)
     }
@@ -238,7 +248,7 @@ impl DeviceValidation {
     ) -> Result<T, RenderError> {
         // Acquire the device lock before any error scope or lazy initialization can block.
         let lock = self.lock.acquire();
-        let mut scope = ErrorScopeGuard::push(&self.device);
+        let mut scope = ErrorScopeGuard::push(self);
         let result = f(&self.device);
         // Pop the scope before releasing the lock so the next thread pushes onto a balanced stack.
         let scope_error = scope.pop();
@@ -305,7 +315,7 @@ impl<T> Lazy<T> {
         }
         let lock = validation.lock.acquire();
         let result = self.cell.get_or_init(|| {
-            let mut scope = ErrorScopeGuard::push(&validation.device);
+            let mut scope = ErrorScopeGuard::push(validation);
             let built = build();
             let scope_error = scope.pop();
             match scope_error {
@@ -334,7 +344,7 @@ impl<T> Lazy<Option<T>> {
         }
         let lock = validation.lock.acquire();
         let result = self.cell.get_or_init(|| {
-            let mut scope = ErrorScopeGuard::push(&validation.device);
+            let mut scope = ErrorScopeGuard::push(validation);
             let built = build();
             let scope_error = scope.pop();
             match (built, scope_error) {
@@ -888,6 +898,28 @@ mod tests {
     fn validation_for_test(device: &wgpu::Device) -> Arc<DeviceValidation> {
         device_validation_for(device)
             .unwrap_or_else(|error| panic!("native validation scope required: {error}"))
+    }
+
+    #[test]
+    fn shared_device_leaves_ui_validation_errors_to_the_caller() -> Result<(), RenderError> {
+        let gpu = crate::RenderDevice::new_headless()?;
+        let device = &gpu.device;
+        let validation = device_validation_for(device)?;
+        validation.share_with_ui();
+        let other = device_validation_for(&device.clone())?;
+        let lazy = Lazy::new();
+
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = other.with_validation_scope(|device| {
+            lazy.get(&other, "lazy", || {
+                let _ = shader_module(device, "foreign invalid shader", "invalid wgsl");
+            })
+            .copied()
+        });
+        let error = pollster::block_on(device.pop_error_scope());
+
+        assert!(error.is_some());
+        result
     }
 
     #[test]
