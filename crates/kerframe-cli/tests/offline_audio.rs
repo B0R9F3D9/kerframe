@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kerframe_audio::OfflineMixer;
-use kerframe_cli::MediaAudioSource;
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AudioStreamInfo, CanvasSettings, Clip, ClipId,
     Project, Track, TrackId, TrackKind, online_asset,
 };
+use kerframe_session::MediaAudioSource;
 
 static NEXT_WAV: AtomicU64 = AtomicU64::new(0);
 

@@ -15,10 +15,10 @@ use kerframe_render::export::{
     export_audio_only, export_video_prefetched_device, resolve_export_config,
 };
 use kerframe_render::{ExportOptions, GpuContext};
-use kerframe_ui::export_modal::{ExportBridge, ExportProjectSnapshot};
 use tokio::sync::mpsc;
 
-use crate::start_export_audio;
+use super::audio::start_export_audio;
+use super::bridge::{ExportBridge, ExportProjectSnapshot};
 
 const STATUS_THROTTLE: Duration = Duration::from_millis(250);
 
@@ -394,7 +394,7 @@ mod tests {
         writer.finish()?;
 
         let audio = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/offline-tones.mp4");
+            .join("../kerframe-cli/tests/fixtures/offline-tones.mp4");
 
         let mut project = Project::new(CanvasSettings {
             width: 160,

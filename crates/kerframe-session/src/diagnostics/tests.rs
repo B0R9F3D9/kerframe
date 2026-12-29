@@ -76,11 +76,11 @@ fn crash_report_writes_lock_free_recovery_snapshot_and_trace() {
 fn bundle_fixture(dir: &TempDir) -> DiagnosticPaths {
     let mut paths = DiagnosticPaths::from_base_dir(dir.path());
     let layout_path = dir.path().join("layout.json");
-    let mut layout = kerframe_ui::UiLayout::default();
-    layout
-        .explorer_favorites
-        .push(PathBuf::from("/mnt/SecretClient"));
-    layout.save_to(&layout_path).unwrap();
+    fs::write(
+        &layout_path,
+        r#"{"schema_version":1,"explorer_favorites":["/mnt/SecretClient"]}"#,
+    )
+    .unwrap();
     paths.layout = Some(layout_path);
     fs::create_dir_all(&paths.logs_dir).unwrap();
     fs::create_dir_all(&paths.crash_dir).unwrap();
@@ -272,7 +272,7 @@ fn sanitize_text_preserves_json_keys_with_short_usernames_and_redacts_paths_case
     assert_eq!(parsed_alice["path"], "/Volumes/<USER>/file.mov");
 }
 #[test]
-fn rotation_caps_total_bytes() -> Result<()> {
+fn rotation_caps_total_bytes() -> SessionResult<()> {
     let dir = tempfile::tempdir()?;
     File::create(dir.path().join("kerframe-1.log"))?.set_len(100 * 1024 * 1024)?;
     fs::write(dir.path().join("kerframe-2.log"), "new")?;

@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [features]
 default = ["playback"]
-playback = ["kerframe-audio/playback"]
+playback = ["kerframe-audio/playback", "kerframe-session/playback"]
 
 [dependencies]
 async-trait.workspace = true
@@ -25,8 +25,8 @@ tokio-util.workspace = true
 anyhow.workspace = true
 time.workspace = true
 clap.workspace = true
-directories.workspace = true
 kerframe-audio.workspace = true
+kerframe-session.workspace = true
 kerframe-core.workspace = true
 kerframe-media.workspace = true
 kerframe-render.workspace = true
@@ -35,8 +35,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "net"] }
 tracing.workspace = true
-tracing-appender.workspace = true
-tracing-subscriber.workspace = true
 zip.workspace = true
 mimalloc.workspace = true
 

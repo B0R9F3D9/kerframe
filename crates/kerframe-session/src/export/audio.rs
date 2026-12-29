@@ -11,7 +11,7 @@ use kerframe_core::{AudioCodec, ExportConfig, Project, us_to_sample};
 use kerframe_render::export::export_range_us;
 use kerframe_render::{AudioSampleSource, RenderError};
 
-use crate::MediaAudioSource;
+use crate::playback::MediaAudioSource;
 
 struct Request {
     frames: usize,
