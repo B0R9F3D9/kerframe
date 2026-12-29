@@ -1,6 +1,7 @@
 //! Tests for the parent module.
 
 pub(crate) use super::*;
+pub(crate) use crate::boot::gpu_runtime::DeviceLostInfo;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -73,7 +74,7 @@ impl PreviewBackend for TestPreviewBackend {
     }
 }
 
-fn test_preview_backend(
+pub(crate) fn test_preview_backend(
     renderer: &Arc<PreviewRenderer<kerframe_render::RgbaFrame>>,
 ) -> Arc<dyn PreviewBackend> {
     Arc::new(TestPreviewBackend {
@@ -81,7 +82,7 @@ fn test_preview_backend(
     })
 }
 
-fn paused_preview_request(
+pub(crate) fn paused_preview_request(
     app: &App,
     playhead_us: TimeUs,
     preview_override: Option<PreviewOverride>,
@@ -115,7 +116,7 @@ pub(crate) fn test_app_with_project(project: Project) -> Result<App, Box<dyn std
     .map_err(Into::into)
 }
 
-fn text_clip(id: &str, start_us: TimeUs, duration_us: TimeUs) -> Arc<Clip> {
+pub(crate) fn text_clip(id: &str, start_us: TimeUs, duration_us: TimeUs) -> Arc<Clip> {
     Arc::new(Clip::new_text(
         ClipId::from(id),
         TextClipData::plain(id),
@@ -124,7 +125,11 @@ fn text_clip(id: &str, start_us: TimeUs, duration_us: TimeUs) -> Arc<Clip> {
     ))
 }
 
-fn push_text_track(project: &mut Project, track_id: &str, clips: &[(&str, TimeUs, TimeUs)]) {
+pub(crate) fn push_text_track(
+    project: &mut Project,
+    track_id: &str,
+    clips: &[(&str, TimeUs, TimeUs)],
+) {
     let mut track = Track::new(TrackId::from(track_id), TrackKind::OverlayText, track_id);
     for (clip_id, start_us, duration_us) in clips {
         track
@@ -134,7 +139,7 @@ fn push_text_track(project: &mut Project, track_id: &str, clips: &[(&str, TimeUs
     project.push_track(track);
 }
 
-fn project_with_clips(fps: Rational, clips: &[(&str, TimeUs, TimeUs)]) -> Project {
+pub(crate) fn project_with_clips(fps: Rational, clips: &[(&str, TimeUs, TimeUs)]) -> Project {
     let mut project = Project::new(CanvasSettings {
         fps,
         ..CanvasSettings::default()
@@ -544,27 +549,7 @@ fn audio_move_project() -> Project {
     project.push_track(audio);
     project
 }
-pub(crate) fn ensure_test_fonts() {
-    use std::sync::OnceLock;
-    static FONTS: OnceLock<()> = OnceLock::new();
-    FONTS.get_or_init(|| {
-        if let Ok(mut font_system) = iced::advanced::graphics::text::font_system().write() {
-            for font in fonts::EMBEDDED_FONTS {
-                font_system.load_font(std::borrow::Cow::Borrowed(font));
-            }
-        }
-    });
-}
-
-pub(crate) fn test_renderer() -> Result<iced::Renderer, Box<dyn std::error::Error>> {
-    use iced::advanced::renderer::Headless;
-    pollster::block_on(iced::Renderer::new(
-        fonts::GEIST,
-        iced::Pixels(16.),
-        Some("tiny-skia"),
-    ))
-    .ok_or_else(|| "missing renderer".into())
-}
+pub(crate) use crate::test_support::{ensure_test_fonts, test_renderer};
 
 #[derive(Default)]
 struct ScrollProbe {
@@ -603,7 +588,7 @@ impl iced::advanced::widget::Operation for ScrollProbe {
 }
 
 #[derive(Default)]
-struct TextProbe {
+pub(crate) struct TextProbe {
     texts: Vec<(String, Rectangle)>,
 }
 
@@ -923,7 +908,6 @@ mod part5;
 #[cfg(test)]
 mod part6;
 
-mod settings_tests;
 mod tests_312;
 mod tests_34b;
 mod tests_35;
@@ -931,3 +915,4 @@ mod tests_36;
 mod tests_37;
 mod tests_38;
 mod tests_39;
+mod ui;

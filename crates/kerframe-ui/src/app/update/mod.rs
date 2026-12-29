@@ -1,109 +1,32 @@
 //! Central message coordinator for the application.
 
 mod actions;
-mod helpers;
+mod browser;
+mod command_palette;
+mod command_palette_runtime;
+mod command_palette_view;
+pub(crate) mod export;
+mod inspector_host;
+#[cfg(test)]
+mod keymap;
+pub(crate) mod layout_support;
 mod messages;
 mod session;
+pub(crate) mod settings;
+mod still_frame;
+pub(crate) mod telemetry;
 
 use crate::app::Action;
 use crate::app::App;
 use crate::app::Message;
 use crate::app::Message as M;
-use crate::app::PanelKind;
+pub(crate) use crate::app::update_support::{custom_shortcut, next_shuttle_rate, shortcut};
 #[cfg(target_os = "macos")]
 use crate::boot::platform;
-pub(crate) use crate::commands::keymap::custom_shortcut;
 use crate::modals::settings::SettingsMessage;
-use crate::panes::browser;
-use crate::panes::timeline::TimelineTool;
-pub(crate) use helpers::next_shuttle_rate;
 use iced::Task;
-use iced::keyboard::{
-    Event, Key, Modifiers,
-    key::{Code, Named, Physical},
-};
 use kerframe_core::PropertyChange;
 use kerframe_design::widgets::toast::ToastLifetime;
-use kerframe_render::PreviewScale;
-
-pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {
-    const NONE: Modifiers = Modifiers::empty();
-    const CMD: Modifiers = Modifiers::COMMAND;
-    const ALT: Modifiers = Modifiers::ALT;
-    const SHIFT: Modifiers = Modifiers::SHIFT;
-    const CMD_SHIFT: Modifiers = Modifiers::COMMAND.union(Modifiers::SHIFT);
-
-    let iced::Event::Keyboard(Event::KeyPressed {
-        key,
-        physical_key,
-        modifiers,
-        repeat: false,
-        ..
-    }) = event
-    else {
-        return None;
-    };
-
-    match (key, modifiers) {
-        (Key::Named(Named::Escape), NONE) => return Some(Message::Action(Action::Close)),
-        (Key::Named(Named::Delete | Named::Backspace), SHIFT) => {
-            return Some(Message::Action(Action::RippleDelete));
-        }
-        (Key::Named(Named::Delete | Named::Backspace), NONE) => {
-            return Some(Message::Action(Action::Delete));
-        }
-        _ => {}
-    }
-
-    let Physical::Code(code) = physical_key else {
-        return None;
-    };
-
-    #[cfg(target_os = "macos")]
-    let modifiers = if modifiers.contains(Modifiers::CTRL) && !modifiers.contains(CMD) {
-        (modifiers - Modifiers::CTRL) | CMD
-    } else {
-        modifiers
-    };
-    let msg = match (code, modifiers) {
-        (Code::Enter, NONE) => Message::Browser(browser::Event::OpenSelection),
-        (Code::Space, NONE) => Message::TogglePlayback,
-        (Code::KeyC, NONE) => Message::SetTimelineTool(TimelineTool::Razor),
-        (Code::KeyV, NONE) => Message::SetTimelineTool(TimelineTool::Move),
-        (Code::KeyC, CMD) => Message::Action(Action::Copy),
-        (Code::KeyX, CMD) => Message::Action(Action::Cut),
-        (Code::KeyV, CMD) => Message::Action(Action::Paste),
-        (Code::KeyX, ALT) => Message::Action(Action::Clear),
-        (Code::KeyA, NONE) => Message::Action(Action::Forward),
-        (Code::KeyD, NONE) => Message::Action(Action::Toggle),
-        (Code::KeyL, CMD) => Message::Action(Action::ToggleLinkGroup),
-        (Code::KeyI, NONE) => Message::Action(Action::In),
-        (Code::KeyO, NONE) => Message::Action(Action::Out),
-        (Code::KeyS, CMD) => Message::RequestSave,
-        (Code::KeyS, CMD_SHIFT) => Message::RequestSaveAs,
-        (Code::KeyO, CMD) => Message::OpenProject,
-        (Code::KeyN, CMD) => Message::NewProject,
-        (Code::KeyZ, CMD) => Message::Undo,
-        (Code::KeyZ, CMD_SHIFT) => Message::Redo,
-        (Code::Comma, CMD) => Message::Settings(SettingsMessage::Open),
-        (Code::Digit1, CMD) => Message::SetPreviewScale(PreviewScale::Full),
-        (Code::Digit2, CMD) => Message::SetPreviewScale(PreviewScale::Half),
-        (Code::Digit3, CMD) => Message::SetPreviewScale(PreviewScale::Quarter),
-        (Code::Digit4, CMD) => Message::SetPreviewScale(PreviewScale::Eighth),
-        (Code::KeyJ, NONE) => Message::ShuttleReverse,
-        (Code::KeyK, NONE) => Message::ShuttleStop,
-        (Code::KeyL, NONE) => Message::ShuttleForward,
-        (Code::KeyM, NONE) => Message::Action(Action::AddMarker),
-        (Code::KeyM, SHIFT) => Message::Action(Action::NextMarker),
-        (Code::KeyM, CMD_SHIFT) => Message::Action(Action::PreviousMarker),
-        (Code::Digit1, SHIFT) => Message::TogglePanel(PanelKind::Left),
-        (Code::Digit2, SHIFT) => Message::TogglePanel(PanelKind::Inspector),
-        (Code::Digit3, SHIFT) => Message::TogglePanel(PanelKind::Timeline),
-        _ => return None,
-    };
-
-    Some(msg)
-}
 
 impl App {
     /// Opens the modal Settings window and starts background discovery tasks.

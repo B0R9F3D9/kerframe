@@ -1,4 +1,5 @@
 //! On-canvas gizmo target selection, hit-testing and gesture math (pure, GPU-free).
+pub use crate::protocol::types::{GizmoEdit, GizmoEditValue};
 
 use std::collections::BTreeSet;
 
@@ -137,23 +138,6 @@ impl GizmoDragStart {
     pub fn update(&self, cursor_canvas: Vec2, modifiers: GizmoModifiers) -> GizmoDragUpdate {
         compute_drag_update(self, cursor_canvas, modifiers)
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum GizmoEditValue {
-    Position(Vec2),
-    Scale(f32),
-    Rotation(f32),
-    Crop(Crop),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct GizmoEdit {
-    pub snapshot_id: u64,
-    pub revision: u64,
-    pub clip_id: ClipId,
-    pub local_time_us: TimeUs,
-    pub value: GizmoEditValue,
 }
 
 #[derive(Clone, Debug, PartialEq)]

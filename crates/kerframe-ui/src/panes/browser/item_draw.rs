@@ -13,8 +13,8 @@ use kerframe_core::{Asset, AssetKind};
 
 use super::cards;
 use super::directory::EntryKind;
-use crate::app::Message;
 use crate::gpu_primitives::BrowserFilmstripPrimitive;
+use crate::protocol::Message;
 use kerframe_design::fonts;
 use kerframe_design::theme::ThemeTokens;
 use kerframe_design::widgets::elided::elide_text;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::export_presets as presets;
 use std::sync::Arc;
 
 use kerframe_core::{
@@ -470,8 +471,8 @@ fn advanced_form_scrolls_with_fixed_pipeline_and_footer() -> Result<(), Box<dyn 
     use iced::Size;
     use iced::advanced::{layout::Limits, widget::Tree};
 
-    crate::app::tests::ensure_test_fonts();
-    let renderer = crate::app::tests::test_renderer()?;
+    crate::test_support::ensure_test_fonts();
+    let renderer = crate::test_support::test_renderer()?;
     let tokens = kerframe_design::theme::ThemeRegistry::builtin().resolve(
         "shadcn-zinc",
         &kerframe_design::theme::ThemeOverrides::default(),

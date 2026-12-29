@@ -358,3 +358,58 @@ mod imp {
         }
     }
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reveals a file in the platform file manager"
+)]
+pub(crate) fn reveal(path: &std::path::Path) -> std::io::Result<()> {
+    use std::process::Command;
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open").arg("-R").arg(path).status()?;
+    #[cfg(windows)]
+    let status = {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path.as_os_str());
+        Command::new("explorer").arg(arg).status()?
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let status = {
+        use std::os::unix::ffi::OsStrExt;
+        let mut uri = String::from("file://");
+        for &b in path.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || b == b'/' {
+                uri.push(char::from(b));
+            } else {
+                use std::fmt::Write;
+                let _ = write!(uri, "%{b:02X}");
+            }
+        }
+        if Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.FileManager1",
+                "--object-path",
+                "/org/freedesktop/FileManager1",
+                "--method",
+                "org.freedesktop.FileManager1.ShowItems",
+                &format!("['{uri}']"),
+                "",
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(());
+        }
+        Command::new("xdg-open")
+            .arg(path.parent().unwrap_or(path))
+            .status()?
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("Could not reveal file"))
+    }
+}

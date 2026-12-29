@@ -16,7 +16,6 @@ use crate::app::SubmenuId;
 use crate::app::TopMenu;
 use crate::app::UnsavedDecision;
 use crate::app::top_bar as top_menu;
-use crate::app::top_bar;
 use crate::panes::browser;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, Widget, tree};
@@ -32,26 +31,10 @@ use kerframe_design::style::button_ghost;
 use kerframe_design::style::panel_container;
 use kerframe_design::widgets::elided::ElidedText;
 use kerframe_render::PreviewScale;
-#[path = "../toast_queue/mod.rs"]
-pub mod toast_queue;
 
-#[path = "menu.rs"]
 mod menu_entries;
-pub mod ui_layout;
-use kerframe_design::widgets::menu::{self, MenuWidth};
+use kerframe_design::widgets::menu::MenuWidth;
 
-pub(crate) const PANEL_HEADER_HEIGHT: f32 = 28.;
-
-pub(crate) const FPS: [(&str, u32, u32); 8] = [
-    ("23.976", 24000, 1001),
-    ("24", 24, 1),
-    ("25", 25, 1),
-    ("29.97", 30000, 1001),
-    ("30", 30, 1),
-    ("50", 50, 1),
-    ("59.94", 60000, 1001),
-    ("60", 60, 1),
-];
 pub(crate) const SPLITTER_THICKNESS: f32 = 6.0;
 
 type TopMenuEntry = (&'static str, Message, Option<bool>, Option<String>);
@@ -540,91 +523,6 @@ impl App {
         })
     }
 
-    pub(crate) fn effective_layout(&self, size: Size) -> UiLayout {
-        let scale = self.tokens.ui_scale.max(0.01);
-        let viewport_width = size.width / scale;
-        let viewport_height = size.height / scale;
-        let mut layout = self.layout.clone();
-        layout.clamp_for_viewport(viewport_width, viewport_height);
-        let rows: f32 = self
-            .snapshot
-            .project()
-            .timeline
-            .tracks
-            .iter()
-            .map(|t| self.track_height(&t.id))
-            .sum();
-        let full = rows + crate::panes::timeline::RULER_HEIGHT + top_bar::FOOTER_HEIGHT;
-        if (0.0..=style::CONTROL_HEIGHT).contains(&(full - layout.timeline_height_px)) {
-            layout.timeline_height_px = full;
-            layout.clamp_for_viewport(viewport_width, viewport_height);
-        }
-        if viewport_width < 780. {
-            layout.inspector_collapsed = true;
-        }
-        if viewport_width < 580. {
-            layout.left_collapsed = true;
-        }
-        layout
-    }
-
-    pub(crate) fn tab<'a>(
-        &'a self,
-        label: &'a str,
-        active: bool,
-        msg: Message,
-    ) -> Element<'a, Message> {
-        let s = self.tokens.ui_scale;
-        let ui = &self.tokens.ui;
-        let label = container(
-            text(label)
-                .wrapping(text::Wrapping::None)
-                .size(11. * s)
-                .color(
-                    if active {
-                        ui.text_primary
-                    } else {
-                        ui.text_muted
-                    }
-                    .to_iced(),
-                ),
-        )
-        .padding([0., 5. * s])
-        .center_y(26. * s);
-        let underline = container(space())
-            .width(Fill)
-            .height(2. * s)
-            .style(move |_| container::Style {
-                background: active.then(|| ui.text_primary.to_iced().into()),
-                ..Default::default()
-            });
-        button(column![label, underline].width(Length::Shrink))
-            .padding(0)
-            .on_press(msg)
-            .style(|_, st| button_ghost(&self.tokens, st))
-            .into()
-    }
-    pub(crate) fn panel_header<'a>(
-        &'a self,
-        kind: PanelKind,
-        tabs: Element<'a, Message>,
-    ) -> Element<'a, Message> {
-        let content = container(
-            iced::widget::scrollable(tabs)
-                .direction(iced::widget::scrollable::Direction::Horizontal(
-                    iced::widget::scrollable::Scrollbar::hidden(),
-                ))
-                .width(Fill),
-        )
-        .clip(true)
-        .width(Fill)
-        .height(PANEL_HEADER_HEIGHT * self.tokens.ui_scale)
-        .style(|_| container::Style {
-            background: Some(self.tokens.ui.bg_surface.to_iced().into()),
-            ..Default::default()
-        });
-        menu::right_click_area(0., content, move |point| Message::PanelMenu(point, kind))
-    }
     pub(crate) fn left_panel<'a>(&'a self, layout: &UiLayout) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
         let tabs: [(&str, LeftTab); 4] = [
@@ -884,7 +782,7 @@ impl App {
             backdrop,
             pin(opaque(popup))
                 .x(active.popup_x() * s)
-                .y(top_menu::TOP_MENU_BAR_HEIGHT * s)
+                .y(crate::ui_layout::TOP_MENU_BAR_HEIGHT * s)
         ];
         if active == TopMenu::File && self.submenu_open == Some(SubmenuId::OpenRecent) {
             let metrics = self.open_recent_metrics();
@@ -1431,13 +1329,13 @@ impl App {
         draft: &'a crate::app::ProjectSettingsDraft,
         s: f32,
     ) -> Element<'a, Message> {
-        let current = FPS
+        let current = crate::app::update::layout_support::FPS
             .iter()
             .find(|(_, n, d)| {
                 !draft.custom && draft.fps_num == n.to_string() && draft.fps_den == d.to_string()
             })
             .map_or("Custom", |v| v.0);
-        let rates = FPS
+        let rates = crate::app::update::layout_support::FPS
             .iter()
             .map(|v| v.0)
             .chain(["Custom"])
@@ -1811,59 +1709,5 @@ fn stacked<'a>(base: Element<'a, Message>, layer: Element<'a, Message>) -> Eleme
     stack![base, layer].width(Fill).height(Fill).into()
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reveals a file in the platform file manager"
-)]
-pub(crate) fn reveal(path: &std::path::Path) -> std::io::Result<()> {
-    use std::process::Command;
-    #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg("-R").arg(path).status()?;
-    #[cfg(windows)]
-    let status = {
-        let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(path.as_os_str());
-        Command::new("explorer").arg(arg).status()?
-    };
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let status = {
-        use std::os::unix::ffi::OsStrExt;
-        let mut uri = String::from("file://");
-        for &b in path.as_os_str().as_bytes() {
-            if b.is_ascii_alphanumeric() || b == b'/' {
-                uri.push(char::from(b));
-            } else {
-                use std::fmt::Write;
-                let _ = write!(uri, "%{b:02X}");
-            }
-        }
-        if Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.freedesktop.FileManager1",
-                "--object-path",
-                "/org/freedesktop/FileManager1",
-                "--method",
-                "org.freedesktop.FileManager1.ShowItems",
-                &format!("['{uri}']"),
-                "",
-            ])
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            return Ok(());
-        }
-        Command::new("xdg-open")
-            .arg(path.parent().unwrap_or(path))
-            .status()?
-    };
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other("Could not reveal file"))
-    }
-}
 #[cfg(test)]
 mod tests;

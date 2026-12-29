@@ -11,7 +11,7 @@ use super::super::model::{HexColorTarget, InspectorField};
 use super::super::{
     blend_from_label, blend_label, text_clip_data, text_style_command, time_remap_label,
 };
-use crate::app::Message;
+use crate::protocol::Message;
 use kerframe_design::style;
 
 use super::{

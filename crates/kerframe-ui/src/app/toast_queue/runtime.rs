@@ -1,6 +1,3 @@
-#[path = "../mcp_control/mod.rs"]
-pub mod mcp_control;
-
 use crate::app::{
     App, Message,
     toast_queue::{Toast, ToastAction, ToastKind},
@@ -14,6 +11,7 @@ use kerframe_core::ToastPosition::{
     BottomCenter, BottomLeft, BottomRight, TopCenter, TopLeft, TopRight,
 };
 use kerframe_design::widgets::toast::{ToastContent, ToastTone, toast_card};
+use std::path::Path;
 impl App {
     pub(crate) fn run_toast_action(&mut self, id: u64) -> Task<Message> {
         let can_undo = !self.edit_input_blocked();
@@ -26,7 +24,7 @@ impl App {
                 self.dismiss_toast(id);
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || crate::app::layout::reveal(&path))
+                        tokio::task::spawn_blocking(move || crate::boot::platform::reveal(&path))
                             .await
                             .map_err(|e| e.to_string())?
                             .map_err(|e| e.to_string())
@@ -126,6 +124,40 @@ impl App {
     }
 }
 
+impl App {
+    pub(crate) fn begin_relink_dialog(&mut self) -> Task<Message> {
+        self.relink_generation = self.relink_generation.wrapping_add(1);
+        let generation = self.project_generation;
+        let directory = self.project_dir.clone().or_else(|| {
+            self.project_path
+                .as_ref()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+        });
+        Task::perform(
+            async move {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .add_filter(
+                        "Media",
+                        &[
+                            "mp4", "mov", "mkv", "webm", "avi", "m4v", "mp3", "wav", "flac", "aac",
+                            "ogg", "m4a", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff",
+                            "cube",
+                        ],
+                    )
+                    .set_title("Relink Missing Media");
+                if let Some(directory) = directory {
+                    dialog = dialog.set_directory(directory);
+                }
+                let path = dialog
+                    .pick_file()
+                    .await
+                    .map(|handle| handle.path().to_path_buf());
+                Message::RelinkPickFinished { generation, path }
+            },
+            |message| message,
+        )
+    }
+}
+
 #[cfg(test)]
-#[path = "tests.rs"]
 mod tests;

@@ -2,19 +2,19 @@
 pub(crate) mod bench_support;
 
 pub(crate) mod cards;
-mod directory;
 pub(crate) mod item_draw;
 pub(crate) mod list;
 pub(crate) mod media_model;
 pub(crate) mod media_panel;
-mod monitor;
-mod ops;
-mod view;
-use crate::app::Action;
-use crate::app::Message;
+pub(crate) mod monitor;
+mod watch;
+use crate::browser_directory as directory;
+use crate::browser_directory::{DirSnapshot, EntryKind};
+pub(crate) use crate::browser_types::BrowserEvent as Event;
+use crate::commands::Action;
+use crate::protocol::Message;
 use cards::BrowserCardsService as CardsService;
 pub(crate) use cards::{BrowserCardsService, CardRef};
-use directory::{DirSnapshot, EntryKind};
 use iced::{Subscription, Task};
 use kerframe_core::{
     ArcSwapOption, AssetId, CanvasSettings, CoreError, EditSource, MediaBinId, Project,
@@ -24,10 +24,10 @@ use kerframe_core::{
     Asset, AssetKind, Clip, EditCommand, RippleScope, Track, TrackKind, Transaction,
 };
 use kerframe_session::importing as import_contract;
-use list::{CardListWidget, DragSlot, ExplorerListModel};
+use list::DragSlot;
 pub(crate) use list::{DragPayload, DropTarget, TimelineDropTarget};
 #[cfg(test)]
-pub(crate) use monitor::{
+pub(crate) use monitor::layout_probe::{
     PlayerTag, SourceButtonsTag, SourceControlsTag, SourceScrubberTag, SourceTimecodeTag, Tagged,
     TimelineAreaTag,
 };
@@ -41,49 +41,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use kerframe_session::importing::Destination;
-
-pub(crate) use crate::app::model::view_mode::ViewMode;
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Event {
-    Browse(PathBuf),
-    Listed(u64, Result<Arc<DirSnapshot>, String>),
-    Back(bool),
-    Refresh(PathBuf),
-    Invalidate(Vec<PathBuf>),
-    Query(String),
-    Sequences,
-    Hidden,
-    Options,
-    FavoritesBar,
-    ExplorerView(ViewMode),
-    MediaView(ViewMode),
-    Sort(usize),
-    MediaSort(usize),
-    MediaStats(u64, BTreeMap<AssetId, (u64, i64)>),
-    SortedStats(u64, Arc<DirSnapshot>),
-    Select(PathBuf),
-    OpenSelection,
-    Info(PathBuf, Box<Option<kerframe_core::AssetMetadata>>),
-    Favorite,
-    Filter(&'static str),
-    Search(String),
-    Columns(u8),
-    Jump(usize),
-    Open(PathBuf),
-    Prepared(u64, Box<Result<import_contract::PreparedImport, String>>),
-    Program(bool),
-    Seek(i64),
-    SeekRelease,
-    CancelScrub,
-    StepSource(i64),
-    Place(bool),
-    Scope,
-    Drop(DragPayload, Destination),
-    CardsReady,
-    DragEnded,
-}
+pub(crate) use crate::browser_types::ViewMode;
 
 pub(crate) struct Browser {
     pub dir: PathBuf,
@@ -92,29 +50,29 @@ pub(crate) struct Browser {
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     history_cache: Vec<(PathBuf, Arc<DirSnapshot>)>,
-    query: String,
+    pub(crate) query: String,
     expanded: bool,
-    hidden: bool,
+    pub(crate) hidden: bool,
     pub options: bool,
     hide_favorites: bool,
     pub explorer_view: ViewMode,
     pub media_view: ViewMode,
-    sort: usize,
-    reverse: bool,
+    pub(crate) sort: usize,
+    pub(crate) reverse: bool,
     stats_loaded: bool,
     pub media_sort: usize,
     pub media_reverse: bool,
     pub media_stats: BTreeMap<AssetId, (u64, i64)>,
     pub media_stats_revision: u64,
     pub media_stats_generation: u64,
-    generation: Arc<AtomicU64>,
+    pub(crate) generation: Arc<AtomicU64>,
     error: Option<String>,
     pub selected: Option<PathBuf>,
     pub info: Option<kerframe_core::AssetMetadata>,
     filter: Option<&'static str>,
-    listing: u64,
+    pub(crate) listing: u64,
     scroll_epoch: u64,
-    filter_revision: u64,
+    pub(crate) filter_revision: u64,
 
     pub search: String,
     pub open: u64,
@@ -186,13 +144,13 @@ pub(crate) enum ProgramTransition {
 
 pub(crate) struct Source {
     peaks: Arc<ArcSwapOption<kerframe_media::PeaksLevel>>,
-    asset: Asset,
+    pub(crate) asset: Asset,
     pub snapshot: Arc<ProjectSnapshot>,
     pub pos: i64,
     start: i64,
     end: i64,
-    len: i64,
-    scope: RippleScope,
+    pub(crate) len: i64,
+    pub(crate) scope: RippleScope,
 }
 
 /// Inputs read from the source monitor for one insert/overwrite placement.
@@ -224,7 +182,7 @@ impl Browser {
         self.media_stats_generation = self.media_stats_generation.wrapping_add(1).max(1);
     }
 
-    fn sort_label(&self, i: usize, label: &str) -> String {
+    pub(crate) fn sort_label(&self, i: usize, label: &str) -> String {
         if self.sort == i {
             format!("{label} {}", if self.reverse { "▼" } else { "▲" })
         } else {
@@ -236,11 +194,11 @@ impl Browser {
         if self.dir.as_os_str().is_empty() {
             Subscription::none()
         } else {
-            Subscription::run_with(self.dir.clone(), |path| directory::watch(path))
+            Subscription::run_with(self.dir.clone(), |path| watch::watch(path))
         }
     }
 
-    fn filter_entries(&mut self) {
+    pub(crate) fn filter_entries(&mut self) {
         self.filter_revision = self.filter_revision.wrapping_add(1);
         let query = if self.query.is_ascii() {
             self.query.to_ascii_lowercase()
@@ -317,7 +275,12 @@ impl Browser {
             .map(|(_, snapshot)| Arc::clone(snapshot))
     }
 
-    fn apply_snapshot(&mut self, path: PathBuf, snapshot: Arc<DirSnapshot>, cache: bool) {
+    pub(crate) fn apply_snapshot(
+        &mut self,
+        path: PathBuf,
+        snapshot: Arc<DirSnapshot>,
+        cache: bool,
+    ) {
         if self.dir != path {
             self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
             self.dir = path.clone();
@@ -336,7 +299,7 @@ impl Browser {
         }
     }
 
-    fn load(&mut self, path: PathBuf) -> Task<Message> {
+    pub(crate) fn load(&mut self, path: PathBuf) -> Task<Message> {
         self.listing = self.listing.wrapping_add(1).max(1);
         let n = self.listing;
         let generation = Arc::clone(&self.generation);
@@ -1140,8 +1103,3 @@ impl Source {
         }
     }
 }
-
-#[cfg(test)]
-mod source_tests;
-#[cfg(test)]
-mod tests;

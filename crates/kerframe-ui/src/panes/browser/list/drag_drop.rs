@@ -7,9 +7,9 @@ use iced::{Point, Rectangle, Size, Theme};
 use kerframe_core::{Project, TimeUs};
 
 use super::{DragPayload, DragSlot};
-use crate::app::Message;
 use crate::panes::browser::Event;
 use crate::panes::timeline::geometry::{TimelineView, TimelineViewport};
+use crate::protocol::Message;
 use kerframe_design::fonts;
 use kerframe_design::style;
 use kerframe_design::theme::ThemeTokens;

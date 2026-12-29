@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::directory::{self, DirSnapshot};
 use super::{Browser, CardRef};
+use crate::browser_directory::{self, DirSnapshot};
 
 impl Browser {
     pub(crate) fn benchmark_scan(&self, dir: &Path) -> Result<Arc<DirSnapshot>, String> {

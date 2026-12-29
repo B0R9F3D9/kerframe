@@ -1,9 +1,5 @@
 //! User-invoked editing actions and copy/paste attribute commands.
 
-pub(crate) mod keymap;
-#[path = "../modals/mod.rs"]
-pub mod modals;
-
 use kerframe_core::ClipId;
 use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, AudioChannelMode, AudioEffect, AudioTimeStretch,

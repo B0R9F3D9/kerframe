@@ -17,7 +17,7 @@ use kerframe_core::{
     EditCommand, EditSource, Marker, PropertyChange, Track, TrackKind, Transaction,
 };
 
-use super::helpers::{edit_command_label, marker_command_is_noop, next_marker_name};
+use crate::app::update_support::{edit_command_label, marker_command_is_noop, next_marker_name};
 
 impl App {
     pub(crate) fn handle_hud(&mut self, message: &Message) -> Task<Message> {

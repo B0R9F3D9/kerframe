@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app::App;
-use crate::app::Message;
+use crate::protocol::{MenuItemId, Message, SafeTriangle, SubmenuId, TopMenu};
+use crate::ui_layout::TOP_MENU_BAR_HEIGHT;
 use iced::Task;
 use iced::widget::{button, canvas, column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Fill, Length, Point, Rectangle, Size, Theme, mouse};
@@ -24,7 +25,6 @@ use kerframe_session::playback::preview_control::{
     ActiveInteractiveEdit, InteractiveEditKind, PreviewController,
 };
 
-pub(crate) const TOP_MENU_BAR_HEIGHT: f32 = 36.0;
 pub(crate) const TOP_MENU_PAD: f32 = 4.0;
 pub(crate) const TOP_MENU_RULE_HEIGHT: f32 = 9.0;
 pub(crate) const TOP_MENU_ITEM_HEIGHT: f32 = style::CONTROL_HEIGHT;
@@ -39,32 +39,6 @@ const SUBMENU_VERTICAL_PADDING: f32 = 8.0;
 const SAFE_TRIANGLE_VERTICAL_MARGIN: f32 = 6.0;
 const MENU_SCREEN_MARGIN: f32 = 6.0;
 pub(crate) const SUBMENU_GRACE: Duration = Duration::from_millis(190);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TopMenu {
-    File,
-    Edit,
-    View,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SubmenuId {
-    OpenRecent,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MenuItemId {
-    NewProject,
-    OpenProject,
-    OpenRecent,
-    Save,
-    SaveAs,
-    ProjectSettings,
-    Export,
-    ExportStill,
-    OpenLogs,
-    ExportDiagnostics,
-}
 
 impl TopMenu {
     #[must_use]
@@ -105,12 +79,6 @@ const FILE_MENU_ITEMS: [(MenuItemId, &str, Option<&str>); FILE_MENU_ITEM_COUNT] 
 
 /// Vertical rules follow the first three groups of the File menu.
 const FILE_MENU_GROUP_BREAKS: [usize; FILE_MENU_RULE_COUNT] = [2, 4, 5];
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct SafeTriangle {
-    pub points: [Point; 3],
-    pub anchor: Point,
-}
 
 impl SafeTriangle {
     fn new(anchor: Point, top: Point, bottom: Point) -> Self {

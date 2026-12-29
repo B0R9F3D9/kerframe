@@ -13,8 +13,8 @@ use super::super::item_draw::{Inspection, InspectionInfo, asset_path, inspect_li
 use super::{
     CardListModel, CardListWidget, ListLayout, ListState, Tooltip, scroll_offset, visible_range,
 };
-use crate::app::Message;
 use crate::panes::browser::EntryKind;
+use crate::protocol::Message;
 
 impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardListWidget<'a, M> {
     fn tag(&self) -> tree::Tag {

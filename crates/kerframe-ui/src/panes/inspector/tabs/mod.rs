@@ -20,7 +20,7 @@ use super::{
     field_input_id, format_field_value,
     model::{HexColorTarget, InspectorField},
 };
-use crate::app::Message;
+use crate::protocol::Message;
 use kerframe_design::fonts;
 use kerframe_design::style;
 use kerframe_design::widgets::color_picker::color_field_row;

@@ -18,7 +18,7 @@ use super::super::{
     audio_channel_mode_from_label, audio_effect_kind_label, audio_effect_name, audio_stretch_label,
     ducking_source_label, ducking_would_cycle, pitch_preserved_compatible, selected_label_channel,
 };
-use crate::app::Message;
+use crate::protocol::Message;
 use kerframe_design::fonts;
 use kerframe_design::style;
 use kerframe_design::theme::ThemeTokens;

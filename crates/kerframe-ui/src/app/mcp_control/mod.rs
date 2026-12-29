@@ -1,6 +1,6 @@
 use crate::app::App;
 
-pub mod subscription;
+pub(crate) mod subscription;
 use kerframe_core::EditSource;
 use kerframe_session::control::{Bridge, Delivery, UiControlError, UiEvent, UiMcpRequest};
 use std::sync::Arc;

@@ -17,9 +17,10 @@ pub(crate) use super::item_draw::{
     grid_border, thumbnail_box,
 };
 use super::monitor::ScrubPacer;
-use crate::app::Message;
+pub(crate) use crate::browser_types::DragPayload;
 use crate::gpu_primitives::BrowserFilmstripPrimitive;
 use crate::panes::browser::cards;
+use crate::protocol::Message;
 use iced::widget::canvas;
 use iced::{Element, Fill, Length, Point, Rectangle};
 use kerframe_core::{ArcSwapOption, AssetId, ProjectSnapshot};
@@ -29,42 +30,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use super::cards::{PREVIEW_FAST_MAX_WIDTH, TOOLTIP_PREVIEW_MAX_HEIGHT, TOOLTIP_PREVIEW_MAX_WIDTH};
-#[cfg(test)]
-use super::item_draw::inspect_lines;
-#[cfg(test)]
-use crate::app::ViewMode;
-#[cfg(test)]
-use iced::advanced::Renderer as _;
-#[cfg(test)]
-use iced::advanced::Shell;
-#[cfg(test)]
-use iced::advanced::layout::Layout;
-#[cfg(test)]
-use iced::advanced::widget::{Widget, tree};
-#[cfg(test)]
-use iced::{Size, Theme, Vector};
-#[cfg(test)]
-use kerframe_design::fonts;
-
 pub(crate) use drag_drop::{DragOverlay, DropTarget, TimelineDropTarget};
 pub(crate) use explorer::ExplorerListModel;
 pub(crate) use scrollbar::GUTTER_WIDTH;
-use scrollbar::ListLayout;
+pub(crate) use scrollbar::ListLayout;
 
-const DRAG_THRESHOLD: f32 = 6.0;
-const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
-const WHEEL_LINE_PX: f32 = 60.0;
-const TOOLTIP_OPEN_DELAY: Duration = Duration::from_millis(275);
-const TOOLTIP_PREFETCH_DELAY: Duration = Duration::from_millis(60);
-const TOOLTIP_HIGH_RES_DEBOUNCE: Duration = Duration::from_millis(200);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DragPayload {
-    Path(PathBuf),
-    Asset(AssetId),
-}
+pub(crate) const DRAG_THRESHOLD: f32 = 6.0;
+pub(crate) const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
+pub(crate) const WHEEL_LINE_PX: f32 = 60.0;
+pub(crate) const TOOLTIP_OPEN_DELAY: Duration = Duration::from_millis(275);
+pub(crate) const TOOLTIP_PREFETCH_DELAY: Duration = Duration::from_millis(60);
+pub(crate) const TOOLTIP_HIGH_RES_DEBOUNCE: Duration = Duration::from_millis(200);
 
 pub(crate) type DragSlot = Arc<ArcSwapOption<DragPayload>>;
 
@@ -105,24 +81,29 @@ pub(crate) trait CardListModel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct VisualKey {
-    revision: u64,
-    cards_version: u64,
-    hover: Option<(usize, usize, u8)>,
-    scroll_bits: u32,
-    width_bits: u32,
-    height_bits: u32,
+pub(crate) struct VisualKey {
+    pub(crate) revision: u64,
+    pub(crate) cards_version: u64,
+    pub(crate) hover: Option<(usize, usize, u8)>,
+    pub(crate) scroll_bits: u32,
+    pub(crate) width_bits: u32,
+    pub(crate) height_bits: u32,
 }
 
 #[derive(Clone, Copy)]
-struct Tooltip {
-    item: (usize, usize),
-    due: Instant,
-    prefetch_due: Instant,
-    point: Point,
+pub(crate) struct Tooltip {
+    pub(crate) item: (usize, usize),
+    pub(crate) due: Instant,
+    pub(crate) prefetch_due: Instant,
+    pub(crate) point: Point,
 }
 impl Tooltip {
-    fn moved(previous: Option<Self>, item: (usize, usize), point: Point, now: Instant) -> Self {
+    pub(crate) fn moved(
+        previous: Option<Self>,
+        item: (usize, usize),
+        point: Point,
+        now: Instant,
+    ) -> Self {
         let (due, prefetch_due) = previous.filter(|t| t.item == item).map_or(
             (now + TOOLTIP_OPEN_DELAY, now + TOOLTIP_PREFETCH_DELAY),
             |t| (t.due, t.prefetch_due),
@@ -135,13 +116,13 @@ impl Tooltip {
         }
     }
 }
-struct RenderCache {
-    tooltip_info: Option<Arc<InspectionInfo>>,
-    primitive: BrowserFilmstripPrimitive,
-    visual_key: Option<VisualKey>,
-    tooltip_primitive: BrowserFilmstripPrimitive,
-    tooltip_key: Option<(usize, usize, u8, u64)>,
-    tooltip_info_key: Option<(usize, usize, u64)>,
+pub(crate) struct RenderCache {
+    pub(crate) tooltip_info: Option<Arc<InspectionInfo>>,
+    pub(crate) primitive: BrowserFilmstripPrimitive,
+    pub(crate) visual_key: Option<VisualKey>,
+    pub(crate) tooltip_primitive: BrowserFilmstripPrimitive,
+    pub(crate) tooltip_key: Option<(usize, usize, u8, u64)>,
+    pub(crate) tooltip_info_key: Option<(usize, usize, u64)>,
 }
 impl Default for RenderCache {
     fn default() -> Self {
@@ -156,31 +137,31 @@ impl Default for RenderCache {
     }
 }
 pub(crate) struct ListState {
-    render: RefCell<RenderCache>,
-    scroll: f32,
-    epoch: u64,
-    content_revision: u64,
-    hover: Option<(usize, usize, u8)>,
+    pub(crate) render: RefCell<RenderCache>,
+    pub(crate) scroll: f32,
+    pub(crate) epoch: u64,
+    pub(crate) content_revision: u64,
+    pub(crate) hover: Option<(usize, usize, u8)>,
 
-    geometry_cache: canvas::Cache,
+    pub(crate) geometry_cache: canvas::Cache,
 
-    tooltip: Option<Tooltip>,
-    tooltip_pacer: ScrubPacer,
-    tooltip_request: Option<PreviewRequest>,
-    tooltip_preview_item: Option<(usize, usize)>,
-    tooltip_last_key: Option<PreviewKey>,
-    tooltip_moved_at: Option<Instant>,
-    displayed_picture: Option<(CardSource, cards::Picture)>,
+    pub(crate) tooltip: Option<Tooltip>,
+    pub(crate) tooltip_pacer: ScrubPacer,
+    pub(crate) tooltip_request: Option<PreviewRequest>,
+    pub(crate) tooltip_preview_item: Option<(usize, usize)>,
+    pub(crate) tooltip_last_key: Option<PreviewKey>,
+    pub(crate) tooltip_moved_at: Option<Instant>,
+    pub(crate) displayed_picture: Option<(CardSource, cards::Picture)>,
 
-    grab: Option<f32>,
-    quiet_until: Option<Instant>,
-    pending_cursor: Option<Option<Point>>,
-    visible_due: Option<Instant>,
-    visible_dirty: bool,
-    press: Option<PressState>,
-    dragging: bool,
-    last_drag: Option<DragPayload>,
-    last_click: Option<(Instant, usize, usize)>,
+    pub(crate) grab: Option<f32>,
+    pub(crate) quiet_until: Option<Instant>,
+    pub(crate) pending_cursor: Option<Option<Point>>,
+    pub(crate) visible_due: Option<Instant>,
+    pub(crate) visible_dirty: bool,
+    pub(crate) press: Option<PressState>,
+    pub(crate) dragging: bool,
+    pub(crate) last_drag: Option<DragPayload>,
+    pub(crate) last_click: Option<(Instant, usize, usize)>,
 }
 
 impl Default for ListState {
@@ -225,7 +206,7 @@ impl ListState {
     }
 }
 
-struct PressState {
+pub(crate) struct PressState {
     origin: Point,
     row: usize,
     col: usize,
@@ -234,7 +215,7 @@ struct PressState {
 
 pub(crate) struct CardListWidget<'a, M> {
     model: M,
-    revision: u64,
+    pub(crate) revision: u64,
     service: Arc<BrowserCardsService>,
     project: Arc<ProjectSnapshot>,
     project_dir: Option<PathBuf>,
@@ -357,6 +338,3 @@ fn ndc_rect(rect: Rectangle, scroll: f32, bounds: Rectangle) -> [f32; 4] {
     let y1 = 1.0 - ((top + rect.height) / bounds.height) * 2.0;
     [x0, y0, x1, y1]
 }
-
-#[cfg(test)]
-mod tests;
