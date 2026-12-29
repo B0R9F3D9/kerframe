@@ -2,7 +2,6 @@ use crate::app::{
     Action, App, Message, SafeZoneMode,
     tests::{move_test_project, test_app_with_project},
 };
-use crate::preview_control::InteractiveEditKind;
 use crate::settings_modal::{SettingsField, SettingsMessage as Settings};
 use InteractiveEditKind::{
     DuplicateClips, FadeDrag, InspectorDrag, MarkerDrag, MoveClip, TrackGainDrag, TrimClip,
@@ -10,6 +9,7 @@ use InteractiveEditKind::{
 };
 use kerframe_session::control::{Bridge, McpBridgeStatus};
 use kerframe_session::control::{UiControlError, UiEvent, UiMcpRequest as Request};
+use kerframe_session::playback::preview_control::InteractiveEditKind;
 
 use iced::{
     advanced::subscription::into_recipes,

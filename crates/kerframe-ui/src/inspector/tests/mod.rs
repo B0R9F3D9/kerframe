@@ -351,7 +351,7 @@ fn scrub_drag_previews_locally_and_commits_once() -> Result<(), Box<dyn std::err
     assert!(messages.is_empty(), "Redraw must not publish");
     assert_eq!(
         harness.app.active_interactive_edit().map(|edit| edit.kind),
-        Some(crate::preview_control::InteractiveEditKind::InspectorDrag)
+        Some(kerframe_session::playback::preview_control::InteractiveEditKind::InspectorDrag)
     );
     assert_eq!(
         harness.app.engine.revision(),

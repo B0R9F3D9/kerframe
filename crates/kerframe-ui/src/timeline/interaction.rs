@@ -15,7 +15,7 @@ use super::{
     TimelineTool, TimelineViewport, clamp_point_to_bounds, clip_drag_pointer, hit_test_timeline,
     nearest_frame_boundary_us, scrub_time_us,
 };
-use crate::preview_control::InteractiveEditKind;
+use kerframe_session::playback::preview_control::InteractiveEditKind;
 
 impl<'a> TimelineProgram<'a> {
     pub(super) fn invalid_move(&self, drag: &ClipDrag) -> bool {

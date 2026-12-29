@@ -19,9 +19,11 @@ use kerframe_core::ProjectSnapshot;
 use super::model::InspectorField;
 use crate::app::Message;
 use crate::fonts;
-use crate::preview_control::{ActiveInteractiveEdit, InteractiveEditKind, PreviewController};
 use crate::style;
 use crate::theme::ThemeTokens;
+use kerframe_session::playback::preview_control::{
+    ActiveInteractiveEdit, InteractiveEditKind, PreviewController,
+};
 
 const DRAG_THRESHOLD: f32 = 3.0;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(320);

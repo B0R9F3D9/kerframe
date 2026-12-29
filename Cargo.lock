@@ -2083,6 +2083,7 @@ dependencies = [
 name = "kerframe-session"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "crossbeam-channel",
  "directories",
  "kerframe-audio",

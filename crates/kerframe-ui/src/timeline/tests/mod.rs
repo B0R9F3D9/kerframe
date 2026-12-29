@@ -14,8 +14,8 @@ use kerframe_core::{
 };
 use kerframe_render::{PreviewOverride, PreviewScale};
 
-use crate::preview_control::PreviewController;
-use crate::transport::Transport;
+use kerframe_session::playback::preview_control::PreviewController;
+use kerframe_session::playback::transport::Transport;
 
 use super::{
     DEFAULT_TIMELINE_SPAN_US, DEFAULT_TRACK_HEIGHT, MIN_VIEW_SPAN_US, TimecodeProgram,

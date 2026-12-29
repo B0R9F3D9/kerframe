@@ -15,7 +15,6 @@ pub mod jobs;
 #[path = "support/macos.rs"]
 pub mod macos;
 pub mod player;
-pub mod preview_control;
 pub mod settings_modal;
 pub mod style;
 #[cfg(test)]
@@ -25,13 +24,11 @@ pub mod theme;
 pub mod timeline;
 pub(crate) mod timeline_geometry;
 pub mod timeline_media;
-pub mod transport;
 #[path = "support/ui_layout.rs"]
 pub mod ui_layout;
 mod widgets;
 
 pub use player::overlay::{SafeZoneMode, ViewportDisplayOptions};
-pub use preview_control::{ActiveInteractiveEdit, ActivePreviewOverride, InteractiveEditKind};
 pub use ui_layout::{
     DEFAULT_INSPECTOR_WIDTH_PX, DEFAULT_LEFT_WIDTH_PX, DEFAULT_TIMELINE_HEIGHT_PX, InspectorTab,
     LeftTab, MIN_INSPECTOR_WIDTH_PX, MIN_LEFT_WIDTH_PX, MIN_PLAYER_HEIGHT_PX,

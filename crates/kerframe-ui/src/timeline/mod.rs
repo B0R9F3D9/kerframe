@@ -21,9 +21,9 @@ use kerframe_core::{
     AssetId, ClipId, MarkerId, Project, ProjectSnapshot, TimeUs, TrackId, TrackKind,
 };
 
-use crate::preview_control::{ActiveInteractiveEdit, PreviewController};
 use crate::theme::ThemeTokens;
 use crate::timeline_media::TimelineMediaService;
+use kerframe_session::playback::preview_control::{ActiveInteractiveEdit, PreviewController};
 use move_drag::ClipDrag;
 
 #[cfg(test)]

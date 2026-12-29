@@ -174,7 +174,7 @@ fn color_picker_sv_drag_previews_without_touching_engine() -> Result<(), Box<dyn
     apply_messages(&mut app, &messages);
     assert_eq!(
         app.active_interactive_edit().map(|edit| edit.kind),
-        Some(crate::preview_control::InteractiveEditKind::InspectorDrag)
+        Some(kerframe_session::playback::preview_control::InteractiveEditKind::InspectorDrag)
     );
     assert_eq!(
         app.engine.revision(),

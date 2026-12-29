@@ -12,6 +12,9 @@ pub mod persist;
 pub mod playback;
 pub mod project_io;
 pub mod settings_io;
+#[cfg(test)]
+mod test_support;
+pub mod timeline_media;
 
 pub use error::{SessionError, SessionResult, SessionResultExt};
 pub use export::{ExportBridge, ExportProjectSnapshot, ExportService, start_export_audio};

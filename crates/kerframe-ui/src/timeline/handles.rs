@@ -1,5 +1,3 @@
-use crate::ActiveInteractiveEdit;
-use crate::InteractiveEditKind;
 use crate::fonts;
 use crate::timeline::TimelineMode;
 use crate::timeline::TimelineProgram;
@@ -16,6 +14,8 @@ use iced::{Point, Rectangle, Size};
 use kerframe_core::{Animated, EditCommand as Cmd, PropertyChange, RippleScope, TrimEdge};
 use kerframe_core::{Clip, ClipId, MarkerId, Project, TimeUs, TrackKind};
 use kerframe_render::PreviewOverride;
+use kerframe_session::playback::preview_control::ActiveInteractiveEdit;
+use kerframe_session::playback::preview_control::InteractiveEditKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FadeKind {
@@ -809,7 +809,7 @@ impl TimelineProgram<'_> {
     }
 
     fn volume_motion(
-        controller: &crate::preview_control::PreviewController,
+        controller: &kerframe_session::playback::preview_control::PreviewController,
         project: &Project,
         id: &ClipId,
         top: f32,

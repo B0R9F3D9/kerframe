@@ -78,7 +78,6 @@ use kerframe_render::{
 use crate::fonts;
 use crate::gpu_runtime::{DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot};
 use crate::player::overlay::{GizmoEdit, SafeZoneMode, ViewportDisplayOptions, fit_control_target};
-use crate::preview_control::{ActiveInteractiveEdit, PreviewController};
 use crate::settings_modal::{SettingsMessage, SettingsModalState};
 use crate::style;
 use crate::theme::{
@@ -89,11 +88,12 @@ use crate::timeline::{
     timeline_end_us,
 };
 use crate::timeline_media::TimelineMediaService;
-use crate::transport::{Transport, TransportPlaybackEvent};
 use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
 use crate::widgets::color_picker::{ColorPickerEvent, ColorPickerState};
 use kerframe_core::AppSettings as Settings;
 use kerframe_session::persist::LatestFileWriter;
+use kerframe_session::playback::preview_control::{ActiveInteractiveEdit, PreviewController};
+use kerframe_session::playback::transport::{Transport, TransportPlaybackEvent};
 
 #[derive(Default, Clone)]
 struct TimelineClipboard {

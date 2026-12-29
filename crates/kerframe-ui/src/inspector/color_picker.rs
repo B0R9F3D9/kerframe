@@ -11,12 +11,12 @@ use super::{
     HexColorTarget, InspectorHost, handle_inspector_hex_submit, hex_color_for, update_clip,
 };
 use crate::app::{Action, Message, PanelKind};
-use crate::preview_control::InteractiveEditKind;
 use crate::settings_modal::SettingsMessage;
 use crate::widgets::color_picker::{
     ChannelId, ColorPickerEvent, DragArea, Hsva, channel_input_id, color_picker_card, format_hex,
     parse_hex_rgba, popover_geometry,
 };
+use kerframe_session::playback::preview_control::InteractiveEditKind;
 
 fn same_rgba(left: Rgba, right: Rgba) -> bool {
     (left.r - right.r).abs() <= 1e-4

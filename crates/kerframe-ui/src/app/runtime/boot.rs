@@ -15,13 +15,11 @@ use crate::fonts;
 use crate::gpu_runtime::DeviceLostHandler;
 use crate::gpu_runtime::DeviceLostMonitor;
 use crate::gpu_runtime::GpuContextSlot;
-use crate::preview_control::PreviewController;
 use crate::theme::ThemeRegistry;
 use crate::timeline::TimelineTool;
 use crate::timeline::timeline_bound_us;
 use crate::timeline_geometry::TimelineView;
 use crate::timeline_media::TimelineMediaService;
-use crate::transport::Transport;
 use iced::Task;
 use iced::widget::canvas;
 use kerframe_core::AppSettings as Settings;
@@ -29,6 +27,8 @@ use kerframe_core::{
     ArcSwapOption, CanvasSettings, CoreError, Project, ProjectEngine, ProjectSnapshot,
 };
 use kerframe_render::PreviewScale;
+use kerframe_session::playback::preview_control::PreviewController;
+use kerframe_session::playback::transport::Transport;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;

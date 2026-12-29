@@ -1,11 +1,8 @@
 pub(super) use super::controls::FOOTER_HEIGHT;
-use crate::ActiveInteractiveEdit;
 use crate::app::App;
 use crate::app::Message;
 use crate::app::menu;
 use crate::fonts;
-use crate::preview_control::InteractiveEditKind;
-use crate::preview_control::PreviewController;
 use crate::style;
 use crate::style::button_ghost;
 use crate::style::panel_container;
@@ -17,6 +14,9 @@ use iced::{Alignment, Element, Fill, Length, Theme};
 use iced::{Point, Rectangle, Size, mouse};
 use kerframe_core::TrackId;
 use kerframe_core::{PropertyChange as P, TrackColor as C, TrackKind, TrackKind as K};
+use kerframe_session::playback::preview_control::ActiveInteractiveEdit;
+use kerframe_session::playback::preview_control::InteractiveEditKind;
+use kerframe_session::playback::preview_control::PreviewController;
 use std::sync::Arc;
 
 pub(super) const HEADERS_WIDTH: f32 = 206.0;
@@ -983,9 +983,9 @@ struct TrackHeaderParts<'a> {
 mod tests {
     use super::*;
     use crate::theme::{DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry};
-    use crate::transport::Transport;
     use kerframe_core::{CanvasSettings, Project, ProjectSnapshot};
     use kerframe_render::PreviewScale;
+    use kerframe_session::playback::transport::Transport;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, PoisonError};
 
