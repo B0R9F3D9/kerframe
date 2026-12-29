@@ -166,7 +166,7 @@ fn scrub_element(
         })
         .on_submit(Message::InspectorSubmitText(submit_field))
         .style(move |_, status| {
-            crate::style::input_numeric(
+            kerframe_design::style::input_numeric(
                 &tokens,
                 matches!(status, text_input::Status::Focused { .. }),
             )

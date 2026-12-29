@@ -7,7 +7,7 @@ use kerframe_core::{AssetId, ClipId, EffectId, EffectKind, EffectParam, Project,
 
 use super::super::model::InspectorField;
 use crate::app::Message;
-use crate::{fonts, style};
+use kerframe_design::{fonts, style};
 
 use super::{
     inspector_empty_state, pick_list_control, scrub_row, section, selector_row, wheel_pick,

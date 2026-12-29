@@ -4,19 +4,90 @@ use std::sync::Arc;
 
 use iced::{Element, Fill, Task};
 use kerframe_core::{
-    ClipContent, EditCommand, EditSource, EffectKind, Project, PropertyChange, Rgba, Transaction,
+    ClipContent, ClipId, EditCommand, EditSource, EffectId, EffectKind, Project, PropertyChange,
+    Rgba, Transaction,
 };
 
-use super::{
-    HexColorTarget, InspectorHost, handle_inspector_hex_submit, hex_color_for, update_clip,
-};
+use super::{InspectorHost, handle_inspector_hex_submit, hex_color_for, update_clip};
 use crate::app::{Action, Message, PanelKind};
 use crate::settings_modal::SettingsMessage;
-use crate::widgets::color_picker::{
-    ChannelId, ColorPickerEvent, DragArea, Hsva, channel_input_id, color_picker_card, format_hex,
-    parse_hex_rgba, popover_geometry,
+use kerframe_design::widgets::color_picker::{
+    ChannelId, ColorPickerEvent as DesignColorPickerEvent,
+    ColorPickerState as DesignColorPickerState, DragArea, Hsva, PickerTarget, Rgba as DesignRgba,
+    channel_input_id, color_picker_card, format_hex, parse_hex_rgba, popover_geometry,
 };
-use kerframe_session::playback::preview_control::InteractiveEditKind;
+use kerframe_session::playback::preview_control::{ActiveInteractiveEdit, InteractiveEditKind};
+
+/// Inspector color field that can own the open color picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColorPickerTarget {
+    Border(ClipId),
+    Text(ClipId),
+    EffectKey {
+        clip_id: ClipId,
+        effect_id: EffectId,
+    },
+}
+
+impl ColorPickerTarget {
+    #[must_use]
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Self::Border(id) => format!("border-color:{id}"),
+            Self::Text(id) => format!("text-color:{id}"),
+            Self::EffectKey { clip_id, effect_id } => {
+                format!("effect-key-color:{clip_id}:{effect_id}")
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn show_alpha(&self) -> bool {
+        !matches!(self, Self::EffectKey { .. })
+    }
+
+    #[must_use]
+    pub(crate) fn default_color(&self) -> Rgba {
+        match self {
+            Self::EffectKey { .. } => Rgba::new(0.0, 1.0, 0.0, 1.0),
+            Self::Border(_) | Self::Text(_) => Rgba::WHITE,
+        }
+    }
+}
+
+impl PickerTarget for ColorPickerTarget {
+    fn key(&self) -> String {
+        match self {
+            Self::Border(id) => format!("border-color:{id}"),
+            Self::Text(id) => format!("text-color:{id}"),
+            Self::EffectKey { clip_id, effect_id } => {
+                format!("effect-key-color:{clip_id}:{effect_id}")
+            }
+        }
+    }
+
+    fn show_alpha(&self) -> bool {
+        !matches!(self, Self::EffectKey { .. })
+    }
+
+    fn default_color(&self) -> DesignRgba {
+        match self {
+            Self::EffectKey { .. } => DesignRgba::new(0.0, 1.0, 0.0, 1.0),
+            Self::Border(_) | Self::Text(_) => DesignRgba::WHITE,
+        }
+    }
+}
+
+pub(crate) type ColorPickerEvent = DesignColorPickerEvent<ColorPickerTarget>;
+pub(crate) type ColorPickerState = DesignColorPickerState<ColorPickerTarget, ActiveInteractiveEdit>;
+
+pub(super) fn to_design_rgba(color: Rgba) -> DesignRgba {
+    DesignRgba::new(color.r, color.g, color.b, color.a)
+}
+
+pub(super) fn to_core_rgba(color: DesignRgba) -> Rgba {
+    Rgba::new(color.r, color.g, color.b, color.a)
+}
 
 fn same_rgba(left: Rgba, right: Rgba) -> bool {
     (left.r - right.r).abs() <= 1e-4
@@ -53,7 +124,7 @@ fn sanitize_hsva(hsva: Hsva, show_alpha: bool) -> Hsva {
     }
 }
 
-pub(super) fn normalize_target_color(target: &HexColorTarget, color: Rgba) -> Rgba {
+pub(super) fn normalize_target_color(target: &ColorPickerTarget, color: Rgba) -> Rgba {
     if target.show_alpha() {
         color
     } else {
@@ -63,17 +134,17 @@ pub(super) fn normalize_target_color(target: &HexColorTarget, color: Rgba) -> Rg
 
 pub(super) fn color_command(
     project: &Project,
-    target: &HexColorTarget,
+    target: &ColorPickerTarget,
     color: Rgba,
 ) -> Option<EditCommand> {
     match target {
-        HexColorTarget::Border(clip_id) => Some(EditCommand::SetProperty {
+        ColorPickerTarget::Border(clip_id) => Some(EditCommand::SetProperty {
             change: PropertyChange::LayerBorderColor {
                 clip_id: clip_id.clone(),
                 value: color,
             },
         }),
-        HexColorTarget::Text(clip_id) => {
+        ColorPickerTarget::Text(clip_id) => {
             let mut data = project.find_clip(clip_id)?.2.text()?.clone();
             data.style.color = color;
             Some(EditCommand::SetProperty {
@@ -83,7 +154,7 @@ pub(super) fn color_command(
                 },
             })
         }
-        HexColorTarget::EffectKey { clip_id, effect_id } => Some(EditCommand::SetProperty {
+        ColorPickerTarget::EffectKey { clip_id, effect_id } => Some(EditCommand::SetProperty {
             change: PropertyChange::EffectKeyColor {
                 clip_id: clip_id.clone(),
                 effect_id: effect_id.clone(),
@@ -93,26 +164,28 @@ pub(super) fn color_command(
     }
 }
 
-fn apply_color_preview(project: &mut Project, target: &HexColorTarget, color: Rgba) -> bool {
+fn apply_color_preview(project: &mut Project, target: &ColorPickerTarget, color: Rgba) -> bool {
     match target {
-        HexColorTarget::Border(clip_id) => update_clip(project, clip_id, |clip| {
+        ColorPickerTarget::Border(clip_id) => update_clip(project, clip_id, |clip| {
             clip.layer_params.border_color = color;
         }),
-        HexColorTarget::Text(clip_id) => update_clip(project, clip_id, |clip| {
+        ColorPickerTarget::Text(clip_id) => update_clip(project, clip_id, |clip| {
             if let ClipContent::Text(data) = &mut clip.content {
                 data.style.color = color;
             }
         }),
-        HexColorTarget::EffectKey { clip_id, effect_id } => update_clip(project, clip_id, |clip| {
-            if let Some(effect) = clip
-                .effects
-                .iter_mut()
-                .find(|effect| &effect.id == effect_id)
-                && let EffectKind::ChromaKey { key_color, .. } = &mut effect.kind
-            {
-                *key_color = color;
-            }
-        }),
+        ColorPickerTarget::EffectKey { clip_id, effect_id } => {
+            update_clip(project, clip_id, |clip| {
+                if let Some(effect) = clip
+                    .effects
+                    .iter_mut()
+                    .find(|effect| &effect.id == effect_id)
+                    && let EffectKind::ChromaKey { key_color, .. } = &mut effect.kind
+                {
+                    *key_color = color;
+                }
+            })
+        }
     }
 }
 
@@ -204,11 +277,11 @@ fn preview_picker_color(host: &mut impl InspectorHost, hsva: Hsva) {
     let Some(token) = token else {
         return;
     };
-    let color = if show_alpha {
+    let color = to_core_rgba(if show_alpha {
         hsva.to_rgba()
     } else {
         hsva.with_alpha(1.0).to_rgba()
-    };
+    });
     let mut project = snapshot.project().clone();
     if apply_color_preview(&mut project, &target, color) {
         controller.preview_inspector_project(token, project);
@@ -229,11 +302,11 @@ fn apply_picker_color(host: &mut impl InspectorHost, hsva: Hsva, gesture: bool) 
         open.editing_channel = None;
         open.channel_draft = None;
         let target = open.target.clone();
-        let color = if show_alpha {
+        let color = to_core_rgba(if show_alpha {
             hsva.to_rgba()
         } else {
             hsva.with_alpha(1.0).to_rgba()
-        };
+        });
         (target, color)
     };
     let current = hex_color_for(host.insp_snapshot().project(), &target)
@@ -268,11 +341,11 @@ fn finish_picker_drag(host: &mut impl InspectorHost, hsva: Hsva) {
         open.channel_draft = None;
         (target, show_alpha, token, final_hsva)
     };
-    let final_color = if show_alpha {
+    let final_color = to_core_rgba(if show_alpha {
         final_hsva.to_rgba()
     } else {
         final_hsva.with_alpha(1.0).to_rgba()
-    };
+    });
     let current = hex_color_for(host.insp_snapshot().project(), &target)
         .map(|value| normalize_target_color(&target, value));
     let changed = current.is_none_or(|existing| !same_rgba(existing, final_color));
@@ -300,7 +373,7 @@ fn update_picker_from_project(host: &mut impl InspectorHost) {
         return;
     };
     let color = normalize_target_color(&target, color);
-    let hsva = Hsva::from_rgba_preserving_hue(color, Some(current_hue));
+    let hsva = Hsva::from_rgba_preserving_hue(to_design_rgba(color), Some(current_hue));
     if let Some(open) = host.insp_color_picker_mut().open_mut() {
         open.hsva = hsva;
         open.drag_start_hsva = None;
@@ -352,7 +425,7 @@ fn submit_picker_hex(host: &mut impl InspectorHost) {
     let color = if show_alpha {
         color
     } else {
-        Rgba::new(color.r, color.g, color.b, 1.0)
+        DesignRgba::new(color.r, color.g, color.b, 1.0)
     };
     let hsva = Hsva::from_rgba_preserving_hue(color, Some(previous_hue));
     let _ = apply_picker_color(host, hsva, false);
@@ -500,7 +573,7 @@ pub(crate) fn handle_color_picker_message(
 
 fn picker_open(
     host: &mut impl InspectorHost,
-    target: HexColorTarget,
+    target: ColorPickerTarget,
     anchor: iced::Rectangle,
 ) -> Task<Message> {
     let Some(color) = hex_color_for(host.insp_snapshot().project(), &target) else {
@@ -513,11 +586,12 @@ fn picker_open(
     let color = normalize_target_color(&target, color);
     host.insp_inspector_mut().clear_editing();
     host.insp_end_undo_coalescing_series();
-    host.insp_color_picker_mut().open_at(target, anchor, color);
+    host.insp_color_picker_mut()
+        .open_at(target, anchor, to_design_rgba(color));
     Task::none()
 }
 
-fn picker_reset(host: &mut impl InspectorHost, target: &HexColorTarget) -> Task<Message> {
+fn picker_reset(host: &mut impl InspectorHost, target: &ColorPickerTarget) -> Task<Message> {
     let color = normalize_target_color(target, target.default_color());
     let current = hex_color_for(host.insp_snapshot().project(), target)
         .map(|value| normalize_target_color(target, value));
@@ -577,7 +651,7 @@ fn picker_wheel(
     Task::none()
 }
 
-fn picker_pick_preset(host: &mut impl InspectorHost, color: Rgba) -> Task<Message> {
+fn picker_pick_preset(host: &mut impl InspectorHost, color: DesignRgba) -> Task<Message> {
     let Some((show_alpha, hue)) = host
         .insp_color_picker()
         .open()
@@ -588,7 +662,7 @@ fn picker_pick_preset(host: &mut impl InspectorHost, color: Rgba) -> Task<Messag
     let color = if show_alpha {
         color
     } else {
-        Rgba::new(color.r, color.g, color.b, 1.0)
+        DesignRgba::new(color.r, color.g, color.b, 1.0)
     };
     let hsva = Hsva::from_rgba_preserving_hue(color, Some(hue));
     let _ = apply_picker_color(host, hsva, true);

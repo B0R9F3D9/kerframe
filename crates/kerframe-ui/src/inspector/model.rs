@@ -33,7 +33,7 @@ pub enum AudioEffectKind {
     PeakLimiter,
 }
 
-pub use crate::widgets::color_picker::ColorPickerTarget as HexColorTarget;
+pub use super::color_picker::ColorPickerTarget as HexColorTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct AudioEffectParamSpec {

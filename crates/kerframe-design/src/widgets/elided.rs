@@ -11,10 +11,10 @@ use iced::{
 
 type IcedParagraph = <iced::Renderer as text::Renderer>::Paragraph;
 
-pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(450);
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(450);
 
 #[derive(Clone)]
-pub(crate) struct TooltipConfig {
+pub struct TooltipConfig {
     font: iced::Font,
     size: f32,
     color: Color,
@@ -25,7 +25,7 @@ pub(crate) struct TooltipConfig {
 }
 
 impl TooltipConfig {
-    pub(crate) fn new(
+    pub fn new(
         font: iced::Font,
         size: f32,
         color: Color,
@@ -82,7 +82,7 @@ struct ElidedState {
 }
 
 /// Single-line text clipped at a character boundary with a trailing ellipsis.
-pub(crate) struct ElidedText {
+pub struct ElidedText {
     text: String,
     single_line: String,
     size: f32,
@@ -110,7 +110,7 @@ fn normalize_single_line(text: &str) -> String {
 }
 
 impl ElidedText {
-    pub(crate) fn new(text: impl Into<String>, size: f32, font: iced::Font, color: Color) -> Self {
+    pub fn new(text: impl Into<String>, size: f32, font: iced::Font, color: Color) -> Self {
         let text = text.into();
         let single_line = normalize_single_line(&text);
         Self {
@@ -123,7 +123,7 @@ impl ElidedText {
         }
     }
 
-    pub(crate) fn with_tooltip(mut self, tooltip: TooltipConfig) -> Self {
+    pub fn with_tooltip(mut self, tooltip: TooltipConfig) -> Self {
         self.tooltip = Some(tooltip);
         self
     }
@@ -150,7 +150,7 @@ fn build_paragraph(
     })
 }
 
-pub(crate) fn measure_text(content: &str, size: f32, font: iced::Font) -> f32 {
+pub fn measure_text(content: &str, size: f32, font: iced::Font) -> f32 {
     if content.is_empty() {
         return 0.0;
     }
@@ -165,7 +165,7 @@ pub(crate) fn measure_text(content: &str, size: f32, font: iced::Font) -> f32 {
     paragraph.min_bounds().width
 }
 
-pub(crate) fn elide_text(content: &str, size: f32, font: iced::Font, max_width: f32) -> String {
+pub fn elide_text(content: &str, size: f32, font: iced::Font, max_width: f32) -> String {
     if max_width <= 0.0 {
         return String::new();
     }
@@ -570,7 +570,7 @@ mod tests {
     }
 
     fn renderer() -> iced::Renderer {
-        pollster::block_on(iced::Renderer::new(
+        iced::futures::executor::block_on(iced::Renderer::new(
             crate::fonts::GEIST,
             Pixels(16.),
             Some("tiny-skia"),

@@ -8,8 +8,8 @@ use kerframe_core::{
 };
 
 use crate::app::{App, EditorOptions};
-use crate::theme::ThemeRegistry;
 use kerframe_core::AppSettings as Settings;
+use kerframe_design::theme::ThemeRegistry;
 use kerframe_session::importing::{Destination, PreparedImport};
 
 fn metadata(kind: AssetKind, stream_count: u32, duration_us: TimeUs) -> AssetMetadata {

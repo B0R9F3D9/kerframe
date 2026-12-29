@@ -5,11 +5,11 @@ use super::{
     Alignment, F, Fill, M, Page, Theme, action, choices, container, path, reset, row, segments,
     style, text,
 };
-use crate::theme::HexColor;
 use kerframe_core::{
     AutoProxyPolicy as Auto, CacheScope as Scope, L3Category as Category, MemoryLimit,
     ProxyCodec as Codec, ProxyScale as Scale,
 };
+use kerframe_design::theme::HexColor;
 use kerframe_media::CacheUsageSnapshot;
 fn bytes(n: u64) -> String {
     for (power, label) in [(30, "GiB"), (20, "MiB"), (10, "KiB")] {

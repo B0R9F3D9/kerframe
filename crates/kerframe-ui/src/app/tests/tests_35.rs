@@ -856,7 +856,7 @@ fn ripple_delete_skips_locked_linked_partner_without_failing()
 
 #[test]
 fn theme_override_supports_linked_ring() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::theme::{HexColor, ThemeOverrides, ThemeRegistry};
+    use kerframe_design::theme::{HexColor, ThemeOverrides, ThemeRegistry};
     let registry = ThemeRegistry::builtin();
     let overrides = ThemeOverrides {
         values: [("nle.linked_ring".to_owned(), "#11223344".to_owned())].into(),

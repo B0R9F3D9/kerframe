@@ -18,9 +18,9 @@ use iced::{Color, Point, Rectangle, Size, Theme};
 use kerframe_audio::PlaybackMeters;
 use kerframe_render::{PreviewFrame, PreviewSlotLease};
 
-use crate::fonts;
-use crate::style;
-use crate::theme::{HexColor, ThemeTokens};
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::theme::{HexColor, ThemeTokens};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]

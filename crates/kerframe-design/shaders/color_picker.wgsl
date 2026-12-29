@@ -1,16 +1,26 @@
 struct PickerVertex {
     @builtin(position) position: vec4f,
     @location(0) p: vec2f,
-    @location(1) @interpolate(flat) color: vec4f,
-    @location(2) @interpolate(flat) original: vec4f,
-    @location(3) @interpolate(flat) geom: vec4f,
-    @location(4) @interpolate(flat) hsva: vec4f,
-    @location(5) @interpolate(flat) checker_a: vec4f,
-    @location(6) @interpolate(flat) checker_b: vec4f,
-    @location(7) @interpolate(flat) ink_light: vec4f,
-    @location(8) @interpolate(flat) ink_dark: vec4f,
-    @location(9) @interpolate(flat) border: vec4f,
-    @location(10) @interpolate(flat) params: vec4f,
+    @interpolate(flat)
+    @location(1) color: vec4f,
+    @interpolate(flat)
+    @location(2) original: vec4f,
+    @interpolate(flat)
+    @location(3) geom: vec4f,
+    @interpolate(flat)
+    @location(4) hsva: vec4f,
+    @interpolate(flat)
+    @location(5) checker_a: vec4f,
+    @interpolate(flat)
+    @location(6) checker_b: vec4f,
+    @interpolate(flat)
+    @location(7) ink_light: vec4f,
+    @interpolate(flat)
+    @location(8) ink_dark: vec4f,
+    @interpolate(flat)
+    @location(9) border: vec4f,
+    @interpolate(flat)
+    @location(10) params: vec4f,
 }
 
 @vertex
@@ -30,7 +40,20 @@ fn vs_main(
     let corner = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0))[index];
     let size = geom.xy;
     let p = vec2f((corner.x * 0.5 + 0.5) * size.x, (0.5 - corner.y * 0.5) * size.y);
-    return PickerVertex(vec4f(corner, 0.0, 1.0), p, color, original, geom, hsva, checker_a, checker_b, ink_light, ink_dark, border, params);
+    return PickerVertex(
+            vec4f(corner, 0.0, 1.0),
+            p,
+            color,
+            original,
+            geom,
+            hsva,
+            checker_a,
+            checker_b,
+            ink_light,
+            ink_dark,
+            border,
+            params,
+        );
 }
 
 fn srgb_to_linear(color: vec3f) -> vec3f {
@@ -41,7 +64,7 @@ fn srgb_to_linear(color: vec3f) -> vec3f {
 }
 
 fn work_color(color: vec3f, linear_target: bool) -> vec3f {
-    if (linear_target) {
+    if linear_target {
         return srgb_to_linear(color);
     }
     return clamp(color, vec3f(0.0), vec3f(1.0));
@@ -55,11 +78,7 @@ fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> vec3f {
     let h = fract(hue / 360.0) * 6.0;
     let s = clamp(saturation, 0.0, 1.0);
     let v = clamp(value, 0.0, 1.0);
-    let k = clamp(
-        abs((vec3f(h) + vec3f(0.0, 4.0, 2.0)) % 6.0 - 3.0) - 1.0,
-        vec3f(0.0),
-        vec3f(1.0),
-    );
+    let k = clamp(abs((vec3f(h) + vec3f(0.0, 4.0, 2.0)) % 6.0 - 3.0) - 1.0, vec3f(0.0), vec3f(1.0));
     return v * mix(vec3f(1.0), k, s);
 }
 
@@ -132,7 +151,7 @@ fn shade(v: PickerVertex, frag: vec2f, linear_target: bool) -> vec4f {
     let ink_light = work_color4(v.ink_light, linear_target);
     let ink_dark = work_color4(v.ink_dark, linear_target);
 
-    if (mode == 0) {
+    if mode == 0 {
         // Saturation (x) / value (y) square, hue supplied by hsva.x.
         let mask = rounded_mask(p, size, radius, aa);
         let s = clamp(p.x / size.x, 0.0, 1.0);
@@ -149,7 +168,7 @@ fn shade(v: PickerVertex, frag: vec2f, linear_target: bool) -> vec4f {
         return finish(out_rgb, mask);
     }
 
-    if (mode == 1) {
+    if mode == 1 {
         // Hue capsule; the handle center tracks the same padded span as the Rust hit-test.
         let mask = rounded_mask(p, size, radius, aa);
         let pad = size.y * 0.5;
@@ -162,7 +181,7 @@ fn shade(v: PickerVertex, frag: vec2f, linear_target: bool) -> vec4f {
         return finish(out_rgb, mask);
     }
 
-    if (mode == 2) {
+    if mode == 2 {
         // Alpha capsule: checkerboard under a color-to-transparent gradient.
         let mask = rounded_mask(p, size, radius, aa);
         let check = work_color(checker(p, 4.0 * scale, v.checker_a, v.checker_b), linear_target);
@@ -181,24 +200,24 @@ fn shade(v: PickerVertex, frag: vec2f, linear_target: bool) -> vec4f {
     let check = work_color(checker(p, 4.0 * scale, v.checker_a, v.checker_b), linear_target);
     let curr = mix(check, work_color(v.color.rgb, linear_target), v.color.a);
     var out_rgb = curr;
-    if (split) {
+    if split {
         let orig = mix(check, work_color(v.original.rgb, linear_target), v.original.a);
         let side = smoothstep(size.x * 0.5 - aa, size.x * 0.5 + aa, p.x);
         out_rgb = mix(orig, curr, side);
     }
-    if (border_width > 0.0 && v.border.a > 0.0) {
+    if border_width > 0.0 && v.border.a > 0.0 {
         let inner_size = max(size - vec2f(2.0 * border_width), vec2f(0.0));
         let has_inner = inner_size.x > 0.0 && inner_size.y > 0.0;
         let inner = select(
-            0.0,
-            rounded_mask(
-                p - vec2f(border_width),
-                max(inner_size, vec2f(1.0)),
-                max(radius - border_width, 0.0),
-                aa,
-            ),
-            has_inner,
-        );
+                0.0,
+                rounded_mask(
+                    p - vec2f(border_width),
+                    max(inner_size, vec2f(1.0)),
+                    max(radius - border_width, 0.0),
+                    aa,
+                ),
+                has_inner,
+            );
         let border_work = work_color(v.border.rgb, linear_target);
         out_rgb = mix(out_rgb, border_work, (1.0 - inner) * v.border.a);
     }

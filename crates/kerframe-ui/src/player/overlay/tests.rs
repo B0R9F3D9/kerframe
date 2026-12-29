@@ -15,7 +15,7 @@ use super::shader::{
 };
 use super::zones::safe_zone_instances;
 use super::{CanvasMapping, SafeZoneMode};
-use crate::theme::{ThemeOverrides, ThemeRegistry};
+use kerframe_design::theme::{ThemeOverrides, ThemeRegistry};
 
 fn identity_transform() -> SampledTransform {
     SampledTransform {
@@ -434,8 +434,10 @@ fn overlay_buffer_versioning_skips_unchanged_writes() -> Result<(), Box<dyn std:
 
 #[test]
 fn safe_zone_modes_build_expected_guide_instances() -> Result<(), Box<dyn std::error::Error>> {
-    let tokens = ThemeRegistry::builtin()
-        .resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+    let tokens = ThemeRegistry::builtin().resolve(
+        kerframe_design::theme::DEFAULT_THEME_ID,
+        &ThemeOverrides::default(),
+    )?;
     let rect = Rectangle {
         x: 10.0,
         y: 20.0,

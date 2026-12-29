@@ -11,9 +11,9 @@ use iced::advanced::widget::Tree;
 use kerframe_core::{CanvasSettings, Project};
 
 use super::{App, EditorOptions};
-use crate::fonts;
-use crate::theme::ThemeRegistry;
 use kerframe_core::AppSettings as Settings;
+use kerframe_design::fonts;
+use kerframe_design::theme::ThemeRegistry;
 
 const BENCH_ENTRIES: usize = 5000;
 const SCROLL_SAMPLES: usize = 101;

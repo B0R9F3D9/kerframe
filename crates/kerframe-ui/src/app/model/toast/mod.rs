@@ -5,6 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use kerframe_design::widgets::toast::ToastLifetime;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum ToastKind {
     Info,
@@ -27,62 +29,6 @@ impl ToastAction {
             Self::CopyError => "Copy",
             Self::Undo { .. } => "Undo",
         }
-    }
-}
-#[derive(Clone, Copy)]
-pub(in crate::app) enum ToastLifetime {
-    Timed {
-        duration: Duration,
-        elapsed: Duration,
-        resumed_at: Option<Instant>,
-    },
-    Persistent,
-}
-impl ToastLifetime {
-    pub(in crate::app) fn timed(now: Instant, duration: Duration) -> Self {
-        Self::Timed {
-            duration,
-            elapsed: Duration::ZERO,
-            resumed_at: Some(now),
-        }
-    }
-    pub(in crate::app) fn hover(&mut self, inside: bool, now: Instant) {
-        if let Self::Timed {
-            elapsed,
-            resumed_at,
-            ..
-        } = self
-        {
-            if inside {
-                if let Some(start) = resumed_at.take() {
-                    *elapsed += now.saturating_duration_since(start);
-                }
-            } else {
-                resumed_at.get_or_insert(now);
-            }
-        }
-    }
-    pub(in crate::app) fn remaining(self, now: Instant) -> Option<Duration> {
-        let Self::Timed {
-            duration,
-            elapsed,
-            resumed_at,
-        } = self
-        else {
-            return None;
-        };
-        let running =
-            resumed_at.map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
-        Some(duration.saturating_sub(elapsed.saturating_add(running)))
-    }
-    pub(in crate::app) fn progress(self, now: Instant) -> Option<f32> {
-        let Self::Timed { duration, .. } = self else {
-            return None;
-        };
-        if duration.is_zero() {
-            return Some(0.);
-        }
-        Some((self.remaining(now)?.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.))
     }
 }
 pub(in crate::app) struct Toast {

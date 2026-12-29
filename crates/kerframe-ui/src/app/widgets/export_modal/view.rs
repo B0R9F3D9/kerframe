@@ -8,7 +8,7 @@ use iced::{
 use kerframe_core::{EncoderInfo, Project};
 
 use super::{BUILTIN_PRESETS, ExportModalMessage as M, ExportModalState as State, fields, monitor};
-use crate::{
+use kerframe_design::{
     fonts,
     style::{self, divider},
     theme::ThemeTokens as Theme,

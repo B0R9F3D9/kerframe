@@ -1,6 +1,7 @@
 //! Test group.
 
 use super::*;
+use kerframe_design::widgets::menu;
 
 #[test]
 fn shrink_buttons_leave_room_for_siblings() -> Result<(), Box<dyn std::error::Error>> {
@@ -172,7 +173,7 @@ fn app_resolves_settings_overrides_and_falls_back_on_broken_override()
 
     let broken = Settings {
         theme: "catppuccin-latte".to_owned(),
-        theme_overrides: ThemeOverrides {
+        theme_overrides: kerframe_core::ThemeOverrides {
             values: [("nle.unknown".to_owned(), "#ff0000".to_owned())].into(),
         },
         ..Settings::default()

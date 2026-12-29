@@ -1,37 +1,96 @@
-use super::{Arc, Message, TelemetryStore};
+//! GPU frame-time sparkline for telemetry drawers.
+
+use std::sync::Arc;
+
 use iced::{
     Color, Rectangle, mouse,
     widget::shader::{self, Pipeline, Primitive, Viewport},
 };
 
-pub(super) struct Chart {
-    pub store: Arc<TelemetryStore>,
+const SPARKLINE_WGSL: &str = include_str!("../../shaders/telemetry_sparkline.wgsl");
+
+/// Flat copyable frame timing sample consumed by the GPU sparkline.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SparklineSample {
+    pub decode_us: f32,
+    pub upload_us: f32,
+    pub composite_us: f32,
+    pub output_us: f32,
+    pub ui_us: f32,
+}
+
+impl SparklineSample {
+    #[must_use]
+    pub fn stages(self) -> [f32; 5] {
+        [
+            self.decode_us,
+            self.upload_us,
+            self.composite_us,
+            self.output_us,
+            self.ui_us,
+        ]
+    }
+
+    #[must_use]
+    pub fn total(self) -> f32 {
+        self.stages().into_iter().sum()
+    }
+}
+
+/// Copyable 120-frame ring snapshot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SparklineRing {
+    pub samples: [SparklineSample; 120],
+    pub head: u8,
+    pub len: u8,
+}
+
+impl Default for SparklineRing {
+    fn default() -> Self {
+        Self {
+            samples: [SparklineSample::default(); 120],
+            head: 0,
+            len: 0,
+        }
+    }
+}
+
+/// Source of telemetry ring snapshots read by the sparkline program.
+pub trait SparklineSource: Send + Sync + 'static {
+    fn generation(&self) -> u64;
+    fn frame_ring(&self) -> SparklineRing;
+}
+
+pub struct Chart {
+    pub source: Arc<dyn SparklineSource>,
     pub colors: [Color; 8],
     pub budget: f32,
 }
 
 #[derive(Debug)]
-pub(super) struct Bars {
-    ring: kerframe_core::FrameRing,
+pub struct Bars {
+    ring: SparklineRing,
     colors: [Color; 8],
     budget: f32,
     generation: u64,
 }
 
-impl shader::Program<Message> for Chart {
+impl<Message> shader::Program<Message> for Chart {
     type State = ();
     type Primitive = Bars;
+
     fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> Bars {
         Bars {
-            generation: self.store.generation(),
-            ring: self.store.frame_ring(),
+            generation: self.source.generation(),
+            ring: self.source.frame_ring(),
             colors: self.colors,
             budget: self.budget,
         }
     }
 }
 
-pub(super) fn stats(r: &kerframe_core::FrameRing, budget: f32) -> (f32, f32, f32) {
+#[must_use]
+pub fn stats(r: &SparklineRing, budget: f32) -> (f32, f32, f32) {
     let mut times = [0.; 120];
     let len = usize::from(r.len);
 
@@ -47,7 +106,7 @@ pub(super) fn stats(r: &kerframe_core::FrameRing, budget: f32) -> (f32, f32, f32
     )
 }
 
-pub(super) struct ChartPipeline {
+pub struct ChartPipeline {
     pipeline: wgpu::RenderPipeline,
     data: wgpu::Buffer,
     srgb: bool,
@@ -59,9 +118,7 @@ impl Pipeline for ChartPipeline {
     fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("telemetry sparkline"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("../../../../shaders/telemetry_sparkline.wgsl").into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(SPARKLINE_WGSL.into()),
         });
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -113,6 +170,7 @@ impl Pipeline for ChartPipeline {
 
 impl Primitive for Bars {
     type Pipeline = ChartPipeline;
+
     fn prepare(
         &self,
         p: &mut ChartPipeline,
@@ -178,5 +236,44 @@ impl Primitive for Bars {
         pass.set_vertex_buffer(0, p.data.slice(..));
         pass.draw(0..3, 0..723);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_sparkline() -> Result<(), Box<dyn std::error::Error>> {
+        use wgpu::naga;
+        let module = naga::front::wgsl::parse_str(SPARKLINE_WGSL)?;
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cold_spike_does_not_flatten_working_range() {
+        let budget = 1e6 / 240.;
+        let mut ring = SparklineRing::default();
+        assert_eq!(stats(&ring, budget).2, budget * 2.2);
+
+        for (i, sample) in ring.samples.iter_mut().enumerate() {
+            *sample = SparklineSample {
+                decode_us: if i == 0 { 426_100. } else { 4000. },
+                ..Default::default()
+            };
+        }
+        ring.len = 120;
+        ring.head = 0;
+
+        let (p95, peak, scale) = stats(&ring, budget);
+        assert_eq!(p95, 4000.);
+        assert_eq!(peak, 426_100.);
+        assert_eq!(scale, budget * 2.2);
+        assert!(peak > scale);
     }
 }

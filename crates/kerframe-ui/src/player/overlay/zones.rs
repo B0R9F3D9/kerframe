@@ -3,7 +3,7 @@
 use iced::{Color, Rectangle};
 use kerframe_core::Vec2;
 
-use crate::theme::{HexColor, ThemeTokens};
+use kerframe_design::theme::{HexColor, ThemeTokens};
 
 use super::SafeZoneMode;
 use super::shader::OverlayInstance;

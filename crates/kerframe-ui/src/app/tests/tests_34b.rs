@@ -17,9 +17,9 @@ use crate::app::{
     App, AspectPreset, DestructiveIntent, EditorOptions, Message, PanelKind, ProjectSettingsField,
     SplitterKind, UnsavedDecision,
 };
-use crate::theme::ThemeRegistry;
 use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
 use kerframe_core::AppSettings as Settings;
+use kerframe_design::theme::ThemeRegistry;
 use kerframe_session::importing::{PreparedImport, parse_ass, parse_srt, prepare_import};
 
 const PNG_2X2: &[u8] = &[

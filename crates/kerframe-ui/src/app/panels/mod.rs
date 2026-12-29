@@ -7,7 +7,6 @@ use crate::app::Action;
 use crate::app::App;
 use crate::app::AspectPreset;
 use crate::app::DestructiveIntent;
-use crate::app::ElidedText;
 use crate::app::MediaMenuTarget;
 use crate::app::Message;
 use crate::app::PanelKind;
@@ -19,10 +18,6 @@ use crate::app::UnsavedDecision;
 use crate::app::browser;
 use crate::app::headers;
 use crate::app::top_menu;
-use crate::fonts;
-use crate::style;
-use crate::style::button_ghost;
-use crate::style::panel_container;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell};
@@ -31,10 +26,15 @@ use iced::widget::{column, mouse_area, opaque, pin, responsive, stack, text_inpu
 use iced::{Alignment, Element, Fill, Length, Theme};
 use iced::{Background, Border, Point, Rectangle, Shadow, Size, Vector, mouse};
 use kerframe_core::EditSource;
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::style::button_ghost;
+use kerframe_design::style::panel_container;
+use kerframe_design::widgets::elided::ElidedText;
 use kerframe_render::PreviewScale;
 #[path = "menu.rs"]
 mod menu_entries;
-use super::menu::{self, MenuWidth};
+use kerframe_design::widgets::menu::{self, MenuWidth};
 
 pub(super) const PANEL_HEADER_HEIGHT: f32 = 28.;
 

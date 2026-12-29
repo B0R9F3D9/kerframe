@@ -298,7 +298,7 @@ fn project_settings_scrolls_only_the_body_in_short_windows()
             let [_, _, body, _, footer] = column.children() else {
                 return Err("missing modal sections".into());
             };
-            let footer_height = (crate::style::MODAL_HEIGHT + 20.) * scale;
+            let footer_height = (kerframe_design::style::MODAL_HEIGHT + 20.) * scale;
             assert!((footer.size().height - footer_height).abs() < 0.01);
             assert!(footer.bounds().y + footer_height <= size.height + 0.01);
             let content = &body.children()[0].children()[0];
@@ -311,7 +311,7 @@ fn project_settings_scrolls_only_the_body_in_short_windows()
 #[test]
 fn short_context_menu_keeps_full_height_rows_inside_a_scrollable()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::app::widgets::menu::MenuWidth;
+    use kerframe_design::widgets::menu::MenuWidth;
     let app = crate::app::tests::test_app_with_project(kerframe_core::Project::new(
         kerframe_core::CanvasSettings::default(),
     ))?;
@@ -336,7 +336,9 @@ fn short_context_menu_keeps_full_height_rows_inside_a_scrollable()
     let entries = &scroll.children()[0];
     assert!(entries.size().height > scroll.size().height);
     for entry in entries.children() {
-        assert!((entry.size().height - crate::style::CONTROL_HEIGHT * scale).abs() < 0.01);
+        assert!(
+            (entry.size().height - kerframe_design::style::CONTROL_HEIGHT * scale).abs() < 0.01
+        );
     }
     Ok(())
 }

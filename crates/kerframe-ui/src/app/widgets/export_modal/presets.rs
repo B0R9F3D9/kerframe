@@ -15,7 +15,7 @@ pub struct ExportTemplate {
 /// Directory containing user templates under the platform config root.
 #[must_use]
 pub fn presets_dir() -> Option<PathBuf> {
-    crate::theme::config_dir().map(|dir| dir.join("export_presets"))
+    kerframe_design::theme::config_dir().map(|dir| dir.join("export_presets"))
 }
 
 fn template_name_from_path(path: &Path) -> Option<String> {

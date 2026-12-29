@@ -14,10 +14,10 @@ use kerframe_core::{Asset, AssetKind};
 use super::cards;
 use super::directory::EntryKind;
 use crate::app::Message;
-use crate::app::elided::elide_text;
-use crate::fonts;
 use crate::gpu_primitives::BrowserFilmstripPrimitive;
-use crate::theme::ThemeTokens;
+use kerframe_design::fonts;
+use kerframe_design::theme::ThemeTokens;
+use kerframe_design::widgets::elided::elide_text;
 
 /// Small helper used by list models to paint one text line clipped to `max_width`.
 pub(crate) fn draw_text_line(

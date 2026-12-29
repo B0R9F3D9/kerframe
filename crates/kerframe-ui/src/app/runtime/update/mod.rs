@@ -12,7 +12,6 @@ use crate::app::Message;
 use crate::app::Message as M;
 use crate::app::PanelKind;
 use crate::app::browser;
-use crate::app::model::toast::ToastLifetime;
 #[cfg(target_os = "macos")]
 use crate::macos;
 use crate::settings_modal::SettingsMessage;
@@ -23,6 +22,7 @@ use iced::keyboard::{
     key::{Code, Named, Physical},
 };
 use kerframe_core::PropertyChange;
+use kerframe_design::widgets::toast::ToastLifetime;
 use kerframe_render::PreviewScale;
 
 pub(crate) fn shortcut(event: iced::Event) -> Option<Message> {

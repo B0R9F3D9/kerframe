@@ -195,7 +195,7 @@ struct RealMediaFixture {
     cache_root: PathBuf,
     project: Project,
     snapshot: kerframe_core::ProjectSnapshot,
-    tokens: crate::theme::ThemeTokens,
+    tokens: kerframe_design::theme::ThemeTokens,
     viewport: TimelineViewport,
     video_path: PathBuf,
 }
@@ -241,9 +241,12 @@ impl RealMediaFixture {
         let viewport = TimelineViewport::new(0, 3_000_000, 800.0).expect("viewport");
         let cache_root = dir.path().join("cache");
         let snapshot = kerframe_core::ProjectSnapshot::new(0, project.clone());
-        let registry = crate::theme::ThemeRegistry::builtin();
+        let registry = kerframe_design::theme::ThemeRegistry::builtin();
         let tokens = registry
-            .resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())
+            .resolve(
+                kerframe_design::theme::DEFAULT_THEME_ID,
+                &Default::default(),
+            )
             .expect("tokens");
         Some(Self {
             _dir: dir,
@@ -521,7 +524,7 @@ fn prune_acked_tile_updates_drops_snapshot_tile_copies_after_upload() {
 
 struct TenTrackFixture {
     snapshot: kerframe_core::ProjectSnapshot,
-    tokens: crate::theme::ThemeTokens,
+    tokens: kerframe_design::theme::ThemeTokens,
     service: TimelineMediaService,
 }
 
@@ -557,8 +560,11 @@ impl TenTrackFixture {
             project.push_track(track);
         }
         let snapshot = kerframe_core::ProjectSnapshot::new(1, project);
-        let registry = crate::theme::ThemeRegistry::builtin();
-        let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())?;
+        let registry = kerframe_design::theme::ThemeRegistry::builtin();
+        let tokens = registry.resolve(
+            kerframe_design::theme::DEFAULT_THEME_ID,
+            &Default::default(),
+        )?;
         let service = TimelineMediaService::new();
         {
             let mut state = service.inner.state.lock().map_err(|_| "state poisoned")?;
@@ -932,9 +938,12 @@ fn reset_project_discards_late_results_from_old_session() {
     }
     let _ = service.process_ready_events();
     let snapshot = kerframe_core::ProjectSnapshot::new(0, project.clone());
-    let registry = crate::theme::ThemeRegistry::builtin();
+    let registry = kerframe_design::theme::ThemeRegistry::builtin();
     let tokens = registry
-        .resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())
+        .resolve(
+            kerframe_design::theme::DEFAULT_THEME_ID,
+            &Default::default(),
+        )
         .expect("tokens");
     let frame = service.build_gpu_frame(&snapshot, &tokens, &viewport, 800.0, 300.0);
     assert!(frame.peaks.is_none());
@@ -981,9 +990,12 @@ fn hiding_timeline_thumbnails_skips_and_cancels_thumbnail_jobs() {
     service.sync_visible(1, &project, None, &viewport, 800.0, 300.0, 1.0, 1.0);
     assert_eq!(service.pending_counts().1, 0);
     let snapshot = kerframe_core::ProjectSnapshot::new(0, project);
-    let registry = crate::theme::ThemeRegistry::builtin();
+    let registry = kerframe_design::theme::ThemeRegistry::builtin();
     let tokens = registry
-        .resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())
+        .resolve(
+            kerframe_design::theme::DEFAULT_THEME_ID,
+            &Default::default(),
+        )
         .expect("tokens");
     let frame = service.build_gpu_frame(&snapshot, &tokens, &viewport, 800.0, 300.0);
     assert!(frame.filmstrip.is_none());

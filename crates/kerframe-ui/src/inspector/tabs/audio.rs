@@ -19,9 +19,9 @@ use super::super::{
     ducking_source_label, ducking_would_cycle, pitch_preserved_compatible, selected_label_channel,
 };
 use crate::app::Message;
-use crate::fonts;
-use crate::style;
-use crate::theme::ThemeTokens;
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::theme::ThemeTokens;
 use kerframe_session::playback::transport::Transport;
 
 struct LufsMeter {

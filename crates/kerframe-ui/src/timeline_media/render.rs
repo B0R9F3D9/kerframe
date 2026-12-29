@@ -7,8 +7,8 @@ use crate::gpu_primitives::{
     FilmstripInstance, FilmstripPrimitive, PeakInstance, PeaksPrimitive, encode_filmstrip_slots,
     encode_peak_bars_i16_with_style,
 };
-use crate::theme::ThemeTokens;
 use crate::timeline_geometry::TimelineGeometry;
+use kerframe_design::theme::ThemeTokens;
 
 use super::visibility::{VisibleClip, filmstrip_slot_plans, visible_timeline_clips};
 use super::{

@@ -227,7 +227,7 @@ pub(super) fn diagnostics(p: &mut Page<'_>) {
                 .spacing(12. * s),
             )
             .padding(12. * s)
-            .style(|_| crate::style::card_surface(t))
+            .style(|_| kerframe_design::style::card_surface(t))
             .into(),
         );
     }

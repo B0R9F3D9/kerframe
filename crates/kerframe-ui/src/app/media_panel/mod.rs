@@ -13,10 +13,10 @@ use kerframe_media::probe_file;
 
 use super::browser::list::{CardListModel, CardListWidget, DragPayload, DropTarget};
 use super::browser::{CardRef, ViewMode};
-use super::menu::right_click_area;
 use super::{App, MediaMenuTarget, Message, RelinkTarget, style};
-use crate::fonts;
-use crate::theme::ThemeTokens;
+use kerframe_design::fonts;
+use kerframe_design::theme::ThemeTokens;
+use kerframe_design::widgets::menu::right_click_area;
 
 pub(super) use super::media_model::{
     MediaCell, MediaRowKind, MediaRows, asset_display_name, asset_kind_label,
@@ -1316,7 +1316,7 @@ mod tests {
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, iced::Size::new(320.0, 240.0)),
         );
-        let theme = crate::theme::iced_theme(&app.tokens);
+        let theme = kerframe_design::theme::iced_theme(&app.tokens);
         let style = iced::advanced::renderer::Style::default();
         element.as_widget().draw(
             &tree,

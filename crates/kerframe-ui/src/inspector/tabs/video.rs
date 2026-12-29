@@ -12,7 +12,7 @@ use super::super::{
     blend_from_label, blend_label, text_clip_data, text_style_command, time_remap_label,
 };
 use crate::app::Message;
-use crate::style;
+use kerframe_design::style;
 
 use super::{
     hex_color_row, info_row, inspector_empty_state, pick_list_control, scrub_row, section,

@@ -1,9 +1,9 @@
 use super::{SettingsField as F, SettingsMessage as M, SettingsModalState as State};
-use crate::{fonts, style, theme::ThemeTokens as Theme};
 use iced::{
     Alignment, Element, Fill,
     widget::{Column, button, container, pick_list, row, text, text_input},
 };
+use kerframe_design::{fonts, style, theme::ThemeTokens as Theme};
 pub(super) type View<'a> = Element<'a, M>;
 
 pub(super) fn action<'a>(t: &'a Theme, label: &'a str, msg: Option<M>, ghost: bool) -> View<'a> {
@@ -57,7 +57,7 @@ pub(super) fn pick<'a, T: ToString + Clone + PartialEq + 'a>(
         shadow: Default::default(),
     })
     .into();
-    crate::widgets::wheel::attach_wheel(content, options, index, true, move |v| {
+    kerframe_design::widgets::wheel::attach_wheel(content, options, index, true, move |v| {
         M::Selected(Box::new(select(v)))
     })
 }

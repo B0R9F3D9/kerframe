@@ -4,10 +4,9 @@ use std::sync::Arc;
 
 use iced::widget::shader::{self, Action};
 use iced::{Rectangle, keyboard, mouse, window};
-use kerframe_core::Rgba;
 
 use super::primitive::{PickerData, PickerPrimitive, PickerTheme, next_picker_id};
-use super::{ColorPickerEvent, ColorPickerTarget, DragArea, Hsva};
+use super::{ColorPickerEvent, DragArea, Hsva, Rgba};
 use crate::widgets::wheel::Wheel;
 
 fn hsva_array(hsva: Hsva) -> [f32; 4] {
@@ -25,7 +24,7 @@ struct AreaDrag {
     current: Hsva,
 }
 
-pub(crate) struct AreaState {
+pub struct AreaState {
     id: u64,
     drag: Option<AreaDrag>,
     pending_cursor: Option<iced::Point>,
@@ -46,7 +45,11 @@ impl Default for AreaState {
 }
 
 impl AreaState {
-    fn apply_pending<M>(&mut self, program: &AreaProgram<M>, bounds: Rectangle) -> bool {
+    fn apply_pending<M, Target>(
+        &mut self,
+        program: &AreaProgram<M, Target>,
+        bounds: Rectangle,
+    ) -> bool {
         let Some(position) = self.pending_cursor.take() else {
             return false;
         };
@@ -62,19 +65,19 @@ impl AreaState {
     }
 }
 
-pub(crate) struct AreaProgram<M> {
+pub struct AreaProgram<M, Target> {
     area: DragArea,
     hsva: Hsva,
     theme: PickerTheme,
-    on_event: Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+    on_event: Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
 }
 
-impl<M> AreaProgram<M> {
-    pub(crate) fn new(
+impl<M, Target> AreaProgram<M, Target> {
+    pub fn new(
         area: DragArea,
         hsva: Hsva,
         theme: PickerTheme,
-        on_event: Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+        on_event: Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
     ) -> Self {
         Self {
             area,
@@ -109,12 +112,12 @@ impl<M> AreaProgram<M> {
         }
     }
 
-    fn emit(&self, event: ColorPickerEvent) -> Action<M> {
+    fn emit(&self, event: ColorPickerEvent<Target>) -> Action<M> {
         Action::publish((self.on_event)(event)).and_capture()
     }
 }
 
-impl<M> shader::Program<M> for AreaProgram<M> {
+impl<M, Target> shader::Program<M> for AreaProgram<M, Target> {
     type State = AreaState;
     type Primitive = PickerPrimitive;
 
@@ -220,7 +223,7 @@ impl<M> shader::Program<M> for AreaProgram<M> {
     }
 }
 
-pub(crate) struct SwatchState {
+pub struct SwatchState {
     id: u64,
 }
 
@@ -232,30 +235,30 @@ impl Default for SwatchState {
     }
 }
 
-pub(crate) enum SwatchKind {
-    Trigger(ColorPickerTarget),
+pub enum SwatchKind<Target> {
+    Trigger(Target),
     Split,
     Preset(Rgba),
 }
 
-pub(crate) struct SwatchProgram<M> {
-    kind: SwatchKind,
+pub struct SwatchProgram<M, Target> {
+    kind: SwatchKind<Target>,
     color: Rgba,
     original: Option<Rgba>,
     active: bool,
     radius: f32,
     theme: PickerTheme,
-    on_event: Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+    on_event: Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
 }
 
-impl<M> SwatchProgram<M> {
+impl<M, Target> SwatchProgram<M, Target> {
     #[must_use]
-    pub(crate) fn trigger(
-        target: ColorPickerTarget,
+    pub fn trigger(
+        target: Target,
         color: Rgba,
         active: bool,
         theme: PickerTheme,
-        on_event: Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+        on_event: Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
     ) -> Self {
         Self {
             kind: SwatchKind::Trigger(target),
@@ -269,11 +272,11 @@ impl<M> SwatchProgram<M> {
     }
 
     #[must_use]
-    pub(crate) fn split(
+    pub fn split(
         original: Rgba,
         color: Rgba,
         theme: PickerTheme,
-        on_event: Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+        on_event: Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
     ) -> Self {
         Self {
             kind: SwatchKind::Split,
@@ -287,11 +290,11 @@ impl<M> SwatchProgram<M> {
     }
 
     #[must_use]
-    pub(crate) fn preset(
+    pub fn preset(
         color: Rgba,
         active: bool,
         theme: PickerTheme,
-        on_event: Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+        on_event: Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
     ) -> Self {
         Self {
             kind: SwatchKind::Preset(color),
@@ -304,12 +307,12 @@ impl<M> SwatchProgram<M> {
         }
     }
 
-    fn emit(&self, event: ColorPickerEvent) -> Action<M> {
+    fn emit(&self, event: ColorPickerEvent<Target>) -> Action<M> {
         Action::publish((self.on_event)(event)).and_capture()
     }
 }
 
-impl<M> shader::Program<M> for SwatchProgram<M> {
+impl<M, Target: Clone> shader::Program<M> for SwatchProgram<M, Target> {
     type State = SwatchState;
     type Primitive = PickerPrimitive;
 

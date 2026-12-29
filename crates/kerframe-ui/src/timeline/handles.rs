@@ -1,4 +1,3 @@
-use crate::fonts;
 use crate::timeline::TimelineMode;
 use crate::timeline::TimelineProgram;
 use crate::timeline::TimelineState;
@@ -13,6 +12,7 @@ use iced::widget::canvas;
 use iced::{Point, Rectangle, Size};
 use kerframe_core::{Animated, EditCommand as Cmd, PropertyChange, RippleScope, TrimEdge};
 use kerframe_core::{Clip, ClipId, MarkerId, Project, TimeUs, TrackKind};
+use kerframe_design::fonts;
 use kerframe_render::PreviewOverride;
 use kerframe_session::playback::preview_control::ActiveInteractiveEdit;
 use kerframe_session::playback::preview_control::InteractiveEditKind;
@@ -1043,7 +1043,7 @@ impl TimelineProgram<'_> {
         frame: &mut canvas::Frame,
         v: &TimelineViewport,
         g: &TrackLayout,
-        n: &crate::theme::NleTokens,
+        n: &kerframe_design::theme::NleTokens,
         clip_ids: &[ClipId],
         edge: TrimEdge,
         new_boundary: TimeUs,

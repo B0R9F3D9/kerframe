@@ -1,6 +1,6 @@
 //! Pure HSVA conversion and hex parsing for the GPU color picker.
 
-use kerframe_core::Rgba;
+use super::Rgba;
 
 /// Hue is stored in degrees `[0, 360]`, saturation/value/alpha in `[0, 1]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13,7 +13,7 @@ pub struct Hsva {
 
 impl Hsva {
     #[must_use]
-    pub(crate) fn from_rgba(rgba: Rgba) -> Self {
+    pub fn from_rgba(rgba: Rgba) -> Self {
         let (h, s, v) = srgb_to_hsv([rgba.r, rgba.g, rgba.b]);
         Self {
             h,
@@ -25,7 +25,7 @@ impl Hsva {
 
     /// Rebuilds HSVA from an RGB edit without losing the hue when the new color is achromatic.
     #[must_use]
-    pub(crate) fn from_rgba_preserving_hue(rgba: Rgba, previous_hue: Option<f32>) -> Self {
+    pub fn from_rgba_preserving_hue(rgba: Rgba, previous_hue: Option<f32>) -> Self {
         let mut hsva = Self::from_rgba(rgba);
         if (hsva.s < 1e-4 || hsva.v < 1e-4)
             && let Some(hue) = previous_hue
@@ -36,13 +36,13 @@ impl Hsva {
     }
 
     #[must_use]
-    pub(crate) fn to_rgba(self) -> Rgba {
+    pub fn to_rgba(self) -> Rgba {
         let [r, g, b] = hsv_to_rgb(self.h, self.s, self.v);
         Rgba::new(r, g, b, clamp_unit(self.a))
     }
 
     #[must_use]
-    pub(crate) fn with_alpha(self, alpha: f32) -> Self {
+    pub fn with_alpha(self, alpha: f32) -> Self {
         Self {
             a: clamp_unit(alpha),
             ..self
@@ -122,7 +122,7 @@ pub(crate) fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> [f32; 3] {
 
 /// Parses `#RGB`, `#RGBA`, `#RRGGBB` and `#RRGGBBAA` with or without `#`.
 #[must_use]
-pub(crate) fn parse_hex_rgba(text: &str) -> Option<Rgba> {
+pub fn parse_hex_rgba(text: &str) -> Option<Rgba> {
     let trimmed = text.trim();
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
     if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -151,7 +151,7 @@ pub(crate) fn parse_hex_rgba(text: &str) -> Option<Rgba> {
 
 /// Formats an RGBA color as `#RRGGBB` or `#RRGGBBAA`.
 #[must_use]
-pub(crate) fn format_hex(color: Rgba, include_alpha: bool) -> String {
+pub fn format_hex(color: Rgba, include_alpha: bool) -> String {
     let channel = |value: f32| {
         if value.is_finite() {
             (value.clamp(0.0, 1.0) * 255.0).round() as u8

@@ -1,14 +1,15 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/kerframe-core",
-    "crates/kerframe-media",
-    "crates/kerframe-render",
-    "crates/kerframe-audio",
-    "crates/kerframe-ui",
-    "crates/kerframe-session",
-    "crates/kerframe-mcp",
-    "crates/kerframe-cli",
+  "crates/kerframe-core",
+  "crates/kerframe-media",
+  "crates/kerframe-render",
+  "crates/kerframe-audio",
+  "crates/kerframe-design",
+  "crates/kerframe-ui",
+  "crates/kerframe-session",
+  "crates/kerframe-mcp",
+  "crates/kerframe-cli",
 ]
 
 [workspace.package]
@@ -32,12 +33,20 @@ crc32fast = "1"
 
 # Media (all FFmpeg/rsmpeg FFI stays in kerframe-media)
 rsmpeg = { version = "0.18.0", features = ["link_system_ffmpeg"] }
-bindgen_upstream = { package = "bindgen", version = "=0.73.2", default-features = false, features = ["logging", "runtime"] }
+bindgen_upstream = { package = "bindgen", version = "=0.73.2", default-features = false, features = [
+  "logging",
+  "runtime",
+] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 blake3 = "1"
 directories = "6"
 libc = "0.2"
-lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = [
+  "std",
+  "safe-encode",
+  "safe-decode",
+  "checked-decode",
+] }
 
 # Offline audio resampling
 rubato = "5.1.1"
@@ -49,20 +58,54 @@ rayon = "1.12"
 tempfile = "3.27"
 
 # Render — wgpu version is locked to iced_wgpu 0.14 (wgpu ^27.0).
-wgpu = { version = "27.0", default-features = false, features = ["std", "dx12", "metal", "gles", "vulkan", "wgsl"] }
+wgpu = { version = "27.0", default-features = false, features = [
+  "std",
+  "dx12",
+  "metal",
+  "gles",
+  "vulkan",
+  "wgsl",
+] }
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "1.0"
 
 # UI (iced_wgpu 0.14 pairs with wgpu 27.0)
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "thread-pool", "x11", "wayland", "canvas", "tokio", "advanced", "image-without-codecs"] }
+iced = { version = "0.14", default-features = false, features = [
+  "wgpu",
+  "tiny-skia",
+  "crisp",
+  "web-colors",
+  "thread-pool",
+  "x11",
+  "wayland",
+  "canvas",
+  "tokio",
+  "advanced",
+  "image-without-codecs",
+] }
 iced_runtime = "0.14"
 iced_wgpu = "0.14"
 winit = { version = "0.30", default-features = false }
 notify = "8.2"
 objc2 = { version = "0.6", default-features = false, features = ["std", "exception"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow", "objc2-quartz-core"] }
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-graphics"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSApplication",
+  "NSResponder",
+  "NSView",
+  "NSWindow",
+  "objc2-quartz-core",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+  "std",
+  "CALayer",
+  "CAMetalLayer",
+  "objc2-core-graphics",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+  "std",
+  "CGColorSpace",
+] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 rfd = "0.17.2"
 
@@ -78,7 +121,10 @@ interprocess = { version = "2.4", features = ["tokio"] }
 widestring = "1"
 win-security-identifier = "0.2"
 async-trait = "0.1"
-rmcp = { version = "3.17.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "3.17.1", default-features = false, features = [
+  "server",
+  "transport-streamable-http-server",
+] }
 tokio-util = "0.7"
 zeroize = "1"
 
@@ -99,6 +145,7 @@ kerframe-media = { path = "crates/kerframe-media" }
 kerframe-render = { path = "crates/kerframe-render" }
 kerframe-session = { path = "crates/kerframe-session" }
 kerframe-audio = { path = "crates/kerframe-audio" }
+kerframe-design = { path = "crates/kerframe-design" }
 kerframe-ui = { path = "crates/kerframe-ui" }
 kerframe-mcp = { path = "crates/kerframe-mcp" }
 

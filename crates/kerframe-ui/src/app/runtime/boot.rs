@@ -11,11 +11,9 @@ use crate::app::current_unix_s;
 use crate::app::resolve_theme;
 use crate::app::transport_end_us;
 use crate::export_modal::ExportBridge;
-use crate::fonts;
 use crate::gpu_runtime::DeviceLostHandler;
 use crate::gpu_runtime::DeviceLostMonitor;
 use crate::gpu_runtime::GpuContextSlot;
-use crate::theme::ThemeRegistry;
 use crate::timeline::TimelineTool;
 use crate::timeline::timeline_bound_us;
 use crate::timeline_geometry::TimelineView;
@@ -26,6 +24,8 @@ use kerframe_core::AppSettings as Settings;
 use kerframe_core::{
     ArcSwapOption, CanvasSettings, CoreError, Project, ProjectEngine, ProjectSnapshot,
 };
+use kerframe_design::fonts;
+use kerframe_design::theme::ThemeRegistry;
 use kerframe_render::PreviewScale;
 use kerframe_session::playback::preview_control::PreviewController;
 use kerframe_session::playback::transport::Transport;
@@ -42,7 +42,7 @@ struct BootState {
     hud: crate::app::telemetry_ui::Hud,
     engine: ProjectEngine,
     snapshot: Arc<ProjectSnapshot>,
-    tokens: crate::theme::ThemeTokens,
+    tokens: kerframe_design::theme::ThemeTokens,
     settings: Settings,
     theme_registry: ThemeRegistry,
     timeline_media: Arc<TimelineMediaService>,
@@ -67,8 +67,10 @@ impl App {
     pub fn boot() -> Self {
         let settings = kerframe_session::settings_io::load_or_default();
         let mut registry = ThemeRegistry::builtin();
-        if let Some(dir) = crate::theme::user_themes_dir() {
-            registry.load_user_dir(&dir);
+        if let Some(dir) = kerframe_design::theme::user_themes_dir() {
+            for (path, error) in registry.load_user_dir(&dir) {
+                tracing::warn!(path = %path.display(), %error, "skipping user theme");
+            }
         }
         Self::from_settings(settings, registry)
     }

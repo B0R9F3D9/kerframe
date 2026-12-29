@@ -1200,7 +1200,7 @@ fn ghost_colors_and_snap_guide_use_theme_tokens() -> Result<(), Box<dyn std::err
 fn timeline_program_publishes_layout_bounds_once_from_redraw_events()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::{TimelineMessage, TimelineProgram, TimelineState, TimelineViewport};
-    use crate::theme::{ThemeOverrides, ThemeRegistry};
+    use kerframe_design::theme::{ThemeOverrides, ThemeRegistry};
     #[derive(Debug, PartialEq)]
     struct BoundsMessage(u32, u32);
     impl TimelineMessage for BoundsMessage {
@@ -1209,7 +1209,10 @@ fn timeline_program_publishes_layout_bounds_once_from_redraw_events()
         }
     }
     let registry = ThemeRegistry::builtin();
-    let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+    let tokens = registry.resolve(
+        kerframe_design::theme::DEFAULT_THEME_ID,
+        &ThemeOverrides::default(),
+    )?;
     let snapshot = Arc::new(ProjectSnapshot::new(
         1,
         Project::new(CanvasSettings::default()),

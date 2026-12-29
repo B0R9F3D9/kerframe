@@ -1,13 +1,15 @@
 //! Color picker widget, preview, commit and popover integration tests.
 
+use super::super::color_picker::ColorPickerTarget;
 use super::*;
-use crate::widgets::color_picker::channel::ChannelField;
-use crate::widgets::color_picker::primitive::PickerTheme;
-use crate::widgets::color_picker::program::{AreaProgram, SwatchProgram};
-use crate::widgets::color_picker::{
-    ChannelId, ChannelMode, ColorPickerEvent, ColorPickerTarget, DragArea, Hsva,
-};
+use crate::app::runtime::inspector::ColorPickerEvent;
 use iced::Length;
+use kerframe_design::widgets::color_picker::channel::ChannelField;
+use kerframe_design::widgets::color_picker::primitive::PickerTheme;
+use kerframe_design::widgets::color_picker::program::{AreaProgram, SwatchProgram};
+use kerframe_design::widgets::color_picker::{
+    ChannelId, ChannelMode, DragArea, Hsva, Rgba as DesignRgba,
+};
 
 fn area_widget(
     app: &App,
@@ -37,8 +39,8 @@ fn split_widget(
 ) -> Element<'static, Message> {
     let theme = PickerTheme::from_tokens(&app.tokens);
     iced::widget::shader(SwatchProgram::split(
-        original,
-        current,
+        DesignRgba::new(original.r, original.g, original.b, original.a),
+        DesignRgba::new(current.r, current.g, current.b, current.a),
         theme,
         Arc::new(Message::ColorPicker),
     ))
@@ -138,6 +140,19 @@ impl PickerHarness {
     fn redraw(&mut self) -> (Vec<Message>, bool) {
         self.send(&redraw(), mouse::Cursor::Unavailable)
     }
+}
+
+#[test]
+fn target_alpha_and_defaults_follow_color_fields() {
+    use kerframe_core::{EffectId, Rgba};
+    let border = ColorPickerTarget::Border(ClipId::from("c"));
+    assert!(border.show_alpha());
+    let key = ColorPickerTarget::EffectKey {
+        clip_id: ClipId::from("c"),
+        effect_id: EffectId::from("fx"),
+    };
+    assert!(!key.show_alpha());
+    assert_eq!(key.default_color(), Rgba::new(0.0, 1.0, 0.0, 1.0));
 }
 
 #[test]
@@ -446,7 +461,7 @@ fn split_swatch_reverts_original_and_right_click_is_ignored()
         vec![Message::ColorPicker(ColorPickerEvent::RevertOriginal)]
     );
     let _ = app.update(Message::ColorPicker(ColorPickerEvent::PickPreset(
-        Rgba::new(0.0, 0.0, 1.0, 1.0),
+        DesignRgba::new(0.0, 0.0, 1.0, 1.0),
     )));
     assert_eq!(app.engine.undo_depth(), 2);
     let border = border_color(&app, &clip_id).ok_or("border clip")?;
@@ -491,7 +506,7 @@ fn chroma_key_color_ignores_alpha_and_channel_mode_toggles()
     open_picker(&mut app, key_target.clone());
     assert!(!key_target.show_alpha());
     let _ = app.update(Message::ColorPicker(ColorPickerEvent::PickPreset(
-        Rgba::new(0.2, 0.4, 0.6, 0.5),
+        DesignRgba::new(0.2, 0.4, 0.6, 0.5),
     )));
     let key_color = |app: &App| -> Option<Rgba> {
         let clip = app.snapshot.project().find_clip(&clip_id)?.2;
@@ -703,7 +718,8 @@ fn color_picker_idle_redraw_requests_nothing() -> Result<(), Box<dyn std::error:
         theme,
         Arc::new(Message::ColorPicker),
     );
-    let mut state = <AreaProgram<Message> as ShaderProgram<Message>>::State::default();
+    let mut state =
+        <AreaProgram<Message, ColorPickerTarget> as ShaderProgram<Message>>::State::default();
     let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 132.0));
     let cursor = mouse::Cursor::Available(Point::new(100.0, 60.0));
     assert!(

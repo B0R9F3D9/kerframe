@@ -1,5 +1,10 @@
+//! Toast widget integration tests.
+
 use super::*;
-use crate::app::tests::{ensure_test_fonts, test_app_with_project, test_renderer};
+use crate::app::tests::{
+    ensure_test_fonts, test_app_with_project, test_redraw_instant, test_renderer,
+};
+use iced::Fill;
 use iced::{
     Rectangle, Size,
     advanced::{
@@ -8,22 +13,11 @@ use iced::{
         widget::Tree,
     },
     mouse,
+    widget::Space,
 };
-use kerframe_core::{CanvasSettings, Project};
+use kerframe_core::{CanvasSettings, Project, ToastPosition};
+use kerframe_design::widgets::toast::{CLOSE_SIZE, ToastLifetime};
 use std::time::Duration;
-
-#[test]
-fn countdown_excludes_hover_and_persistent_has_no_deadline() {
-    let now = crate::app::tests::test_redraw_instant();
-    let at = |n| now + Duration::from_secs(n);
-    let mut timer = ToastLifetime::timed(now, Duration::from_secs(5));
-    timer.hover(true, at(2));
-    assert_eq!(timer.progress(at(30)), Some(0.6));
-    timer.hover(false, at(30));
-    assert_eq!(timer.progress(at(32)), Some(0.2));
-    assert_eq!(timer.progress(at(33)), Some(0.));
-    assert_eq!(ToastLifetime::Persistent.progress(at(300)), None);
-}
 
 fn close_bounds(layout: Layout<'_>, side: f32) -> Option<Rectangle> {
     let b = layout.bounds();
@@ -139,64 +133,6 @@ fn toast_click_closes_each_lifetime_in_all_positions() -> Result<(), Box<dyn std
 }
 
 #[test]
-fn ring_requests_frames_only_while_running_and_expires_once() {
-    use iced::widget::shader::Program;
-    let start = crate::app::tests::test_redraw_instant();
-    let mut ring = ring::Ring {
-        id: 7,
-        lifetime: ToastLifetime::timed(start, Duration::from_secs(5)),
-        color: iced::Color::default(),
-        track: iced::Color::default(),
-    };
-    let mut sent = ring::RingState::default();
-    let frame = |ring: &ring::Ring, sent: &mut ring::RingState, seconds| {
-        ring.update(
-            sent,
-            &iced::Event::Window(iced::window::Event::RedrawRequested(
-                start + Duration::from_secs(seconds),
-            )),
-            Rectangle::default(),
-            mouse::Cursor::Unavailable,
-        )
-        .map(iced::widget::Action::into_inner)
-    };
-    assert!(matches!(
-        frame(&ring, &mut sent, 1),
-        Some((None, iced::window::RedrawRequest::At(at), _)) if at==start+Duration::from_secs(1)+ring::RING_FRAME_STEP
-    ));
-    let deadline = start + Duration::from_secs(5);
-    let at = deadline - Duration::from_millis(6);
-    let last = ring
-        .update(
-            &mut sent,
-            &iced::Event::Window(iced::window::Event::RedrawRequested(at)),
-            Rectangle::default(),
-            mouse::Cursor::Unavailable,
-        )
-        .map(iced::widget::Action::into_inner);
-    assert!(matches!(last,Some((None,iced::window::RedrawRequest::At(t),_)) if t==deadline));
-    ring.lifetime.hover(true, start + Duration::from_secs(2));
-    assert!(frame(&ring, &mut sent, 10).is_none());
-    ring.lifetime.hover(false, start + Duration::from_secs(11));
-    assert!(matches!(
-        frame(&ring, &mut sent, 14),
-        Some((Some(Message::DismissToast(7)), _, _))
-    ));
-    assert!(frame(&ring, &mut sent, 15).is_none());
-}
-
-#[test]
-fn toast_shader_validates_without_device() -> Result<(), Box<dyn std::error::Error>> {
-    use wgpu::naga::{
-        front::wgsl,
-        valid::{Capabilities, ValidationFlags, Validator},
-    };
-    let module = wgsl::parse_str(include_str!("shaders/toast_ring.wgsl"))?;
-    Validator::new(ValidationFlags::all(), Capabilities::empty()).validate(&module)?;
-    Ok(())
-}
-
-#[test]
 fn replacement_priority_and_modal_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     use crate::settings_modal::SettingsMessage;
     let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
@@ -247,10 +183,7 @@ fn replacement_priority_and_modal_lifecycle() -> Result<(), Box<dyn std::error::
         elapsed: Duration::ZERO,
         resumed_at: None,
     };
-    assert_eq!(
-        zero.progress(crate::app::tests::test_redraw_instant()),
-        Some(0.)
-    );
+    assert_eq!(zero.progress(test_redraw_instant()), Some(0.));
     Ok(())
 }
 

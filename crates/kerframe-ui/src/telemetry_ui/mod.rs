@@ -1,18 +1,19 @@
 use super::{App, Message};
 use crate::jobs::JobKind;
-use crate::{fonts, jobs::JobStatus, style};
+use crate::jobs::JobStatus;
 use iced::{
     Element, Fill, Subscription, Task,
     widget::{button, column, container, mouse_area, opaque, row, scrollable, space, stack, text},
 };
 use kerframe_core::{HardwareSettings, MemoryLimit, TelemetrySnapshot, TelemetryStore};
+use kerframe_design::widgets::sparkline::{SparklineRing, SparklineSample, SparklineSource};
+use kerframe_design::{fonts, style};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 
 mod drawer;
-mod sparkline;
 mod status_bar;
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,36 @@ pub(super) struct Hud {
     pub(super) panel: Option<Panel>,
     pub(super) probed: bool,
     pub(super) usage: kerframe_media::CacheUsageSnapshot,
+}
+
+pub(super) struct HudSparklineSource(pub Arc<TelemetryStore>);
+
+impl SparklineSource for HudSparklineSource {
+    fn generation(&self) -> u64 {
+        self.0.generation()
+    }
+
+    fn frame_ring(&self) -> SparklineRing {
+        convert_ring(&self.0.frame_ring())
+    }
+}
+
+pub(super) fn convert_ring(ring: &kerframe_core::FrameRing) -> SparklineRing {
+    let mut samples = [SparklineSample::default(); 120];
+    for (dst, src) in samples.iter_mut().zip(ring.samples.iter()) {
+        *dst = SparklineSample {
+            decode_us: src.decode_us,
+            upload_us: src.upload_us,
+            composite_us: src.composite_us,
+            output_us: src.output_us,
+            ui_us: src.ui_us,
+        };
+    }
+    SparklineRing {
+        samples,
+        head: ring.head,
+        len: ring.len,
+    }
 }
 
 impl Hud {

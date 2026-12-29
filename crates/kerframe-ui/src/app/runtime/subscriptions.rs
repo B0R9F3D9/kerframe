@@ -8,17 +8,17 @@ use crate::app::Message;
 use crate::app::PlaybackFactory;
 use crate::app::browser;
 use crate::app::runtime::update;
-use crate::fonts;
 use crate::gpu_runtime::DeviceLostHandler;
 use crate::gpu_runtime::DeviceLostInfo;
 use crate::gpu_runtime::DeviceLostMonitor;
 use crate::gpu_runtime::GpuContextSlot;
 use crate::gpu_runtime::install_gpu_hooks;
-use crate::theme::ThemeRegistry;
 use crate::timeline_media::TimelineMediaService;
 use iced::Subscription;
 use kerframe_core::AppSettings as Settings;
 use kerframe_core::{ArcSwapOption, GpuAdapterPolicy, ProjectSnapshot};
+use kerframe_design::fonts;
+use kerframe_design::theme::ThemeRegistry;
 use kerframe_session::autosave::{AutosaveEvent, AutosaveHandle};
 use kerframe_session::playback::transport::Transport;
 use kerframe_session::playback::transport::TransportPlaybackEvent;
@@ -236,8 +236,6 @@ pub(crate) fn system_fonts_event_stream(
             let loader = weak.upgrade()?;
             let notify = loader.subscribe_notify();
             let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             if loader.take_done() {
                 drop(loader);
                 return Some(((), weak));
@@ -408,8 +406,10 @@ pub(crate) fn run_application(
 pub(crate) fn load_boot_assets() -> (Settings, ThemeRegistry) {
     let settings = kerframe_session::settings_io::load_or_default();
     let mut registry = ThemeRegistry::builtin();
-    if let Some(dir) = crate::theme::user_themes_dir() {
-        registry.load_user_dir(&dir);
+    if let Some(dir) = kerframe_design::theme::user_themes_dir() {
+        for (path, error) in registry.load_user_dir(&dir) {
+            tracing::warn!(path = %path.display(), %error, "skipping user theme");
+        }
     }
     (settings, registry)
 }

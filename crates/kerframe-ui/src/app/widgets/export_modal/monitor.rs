@@ -5,8 +5,8 @@ use iced::{Element, Fill};
 use kerframe_core::{EncoderInfo, ExportBottleneck, ExportStage};
 
 use super::state::{ExportModalMessage, ExportModalState};
-use crate::fonts::GEIST_MONO;
-use crate::theme::ThemeTokens;
+use kerframe_design::fonts::GEIST_MONO;
+use kerframe_design::theme::ThemeTokens;
 
 fn stage_label(stage: ExportStage) -> &'static str {
     match stage {

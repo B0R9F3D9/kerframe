@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::Rgba;
 use bytemuck::{Pod, Zeroable};
 use iced::Rectangle;
 use iced::widget::shader::{Pipeline, Primitive, Viewport};
-use kerframe_core::Rgba;
 
 use crate::theme::ThemeTokens;
 
-pub(crate) const COLOR_PICKER_WGSL: &str = include_str!("../../../../../shaders/color_picker.wgsl");
+pub(crate) const COLOR_PICKER_WGSL: &str = include_str!("../../../shaders/color_picker.wgsl");
 
 static NEXT_PICKER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -21,7 +21,7 @@ pub(crate) fn next_picker_id() -> u64 {
 
 /// Straight-sRGB inputs shared by all color picker primitives.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PickerTheme {
+pub struct PickerTheme {
     pub checker_a: [f32; 4],
     pub checker_b: [f32; 4],
     pub ink_light: [f32; 4],
@@ -35,7 +35,7 @@ pub(crate) struct PickerTheme {
 
 impl PickerTheme {
     #[must_use]
-    pub(crate) fn from_tokens(tokens: &ThemeTokens) -> Self {
+    pub fn from_tokens(tokens: &ThemeTokens) -> Self {
         // The shader consumes raw sRGB channels and converts once for sRGB targets.
         let color = |value: crate::theme::HexColor| {
             let value = value.to_iced();
@@ -62,7 +62,7 @@ fn rgba_array(value: Rgba) -> [f32; 4] {
 /// Per-instance vertex data. Layout matches the `@location(0..9)` attributes in WGSL.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
-pub(crate) struct PickerData {
+pub struct PickerData {
     pub color: [f32; 4],
     pub original: [f32; 4],
     pub geom: [f32; 4],
@@ -99,17 +99,17 @@ impl PickerData {
     }
 
     #[must_use]
-    pub(crate) fn sv(width: f32, height: f32, hsva: [f32; 4], theme: &PickerTheme) -> Self {
+    pub fn sv(width: f32, height: f32, hsva: [f32; 4], theme: &PickerTheme) -> Self {
         Self::base(width, height, theme.radius_sm, 0.0, hsva, theme)
     }
 
     #[must_use]
-    pub(crate) fn hue(width: f32, height: f32, hsva: [f32; 4], theme: &PickerTheme) -> Self {
+    pub fn hue(width: f32, height: f32, hsva: [f32; 4], theme: &PickerTheme) -> Self {
         Self::base(width, height, height.max(1.0) * 0.5, 1.0, hsva, theme)
     }
 
     #[must_use]
-    pub(crate) fn alpha(width: f32, height: f32, hsva: [f32; 4], theme: &PickerTheme) -> Self {
+    pub fn alpha(width: f32, height: f32, hsva: [f32; 4], theme: &PickerTheme) -> Self {
         let mut data = Self::base(width, height, height.max(1.0) * 0.5, 2.0, hsva, theme);
         data.color = rgba_array(
             super::Hsva {
@@ -124,7 +124,7 @@ impl PickerData {
     }
 
     #[must_use]
-    pub(crate) fn swatch(
+    pub fn swatch(
         width: f32,
         height: f32,
         radius: f32,
@@ -209,7 +209,7 @@ impl PickerSlots {
     }
 }
 
-pub(crate) struct ColorPickerPipeline {
+pub struct ColorPickerPipeline {
     pipeline: wgpu::RenderPipeline,
     slots: PickerSlots,
 }
@@ -286,14 +286,14 @@ impl Pipeline for ColorPickerPipeline {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PickerPrimitive {
+pub struct PickerPrimitive {
     id: u64,
     data: PickerData,
 }
 
 impl PickerPrimitive {
     #[must_use]
-    pub(crate) fn new(id: u64, data: PickerData) -> Self {
+    pub fn new(id: u64, data: PickerData) -> Self {
         Self { id, data }
     }
 }

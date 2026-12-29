@@ -3,10 +3,6 @@
 use crate::app::Action;
 use crate::app::App;
 use crate::app::Message;
-use crate::app::widgets::menu::MenuWidth;
-use crate::fonts;
-use crate::style;
-use crate::style::button_ghost;
 use iced::widget::column;
 use iced::widget::{
     button, container, mouse_area, opaque, pin, responsive, row, space, stack, text,
@@ -14,6 +10,10 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Length, Point, Shadow, Vector};
 use kerframe_core::PropertyChange as P;
 use kerframe_core::{ClipId, EditCommand, MarkerId, TimeUs, TrackId, TrackKind};
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::style::button_ghost;
+use kerframe_design::widgets::menu::MenuWidth;
 
 impl App {
     pub(crate) fn menu_style(&self) -> container::Style {

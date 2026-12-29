@@ -7,7 +7,10 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use color_picker::{color_picker_overlay, handle_color_picker_message, pre_update};
+pub(crate) use color_picker::{
+    ColorPickerEvent, ColorPickerState, color_picker_overlay, handle_color_picker_message,
+    pre_update,
+};
 pub use model::{
     AudioEffectKind, AudioEffectTarget, HexColorTarget, InspectorEffectKind, InspectorField,
 };
@@ -28,16 +31,17 @@ use kerframe_core::{
 
 use crate::InspectorTab;
 use crate::UiLayout;
+use crate::app::PanelKind;
 use crate::app::{App, Message};
-use crate::widgets::color_picker::{ColorPickerState, parse_hex_rgba};
-use crate::{app::PanelKind, fonts, style};
+use kerframe_design::widgets::color_picker::parse_hex_rgba;
+use kerframe_design::{fonts, style};
 use kerframe_session::playback::preview_control::PreviewController;
 const MAX_UI_AUDIO_EFFECTS: usize = 16;
 
 /// App capabilities used by inspector views and handlers. Keeping the trait free
 /// of `App` in its signatures keeps the inspector independent of the app shell.
 pub(crate) trait InspectorHost {
-    fn insp_tokens(&self) -> &crate::theme::ThemeTokens;
+    fn insp_tokens(&self) -> &kerframe_design::theme::ThemeTokens;
     fn insp_snapshot(&self) -> &Arc<ProjectSnapshot>;
     fn insp_inspector(&self) -> &State;
     fn insp_inspector_mut(&mut self) -> &mut State;
@@ -112,7 +116,7 @@ pub(crate) trait InspectorHost {
 }
 
 impl InspectorHost for App {
-    fn insp_tokens(&self) -> &crate::theme::ThemeTokens {
+    fn insp_tokens(&self) -> &kerframe_design::theme::ThemeTokens {
         &self.tokens
     }
 
@@ -805,7 +809,9 @@ fn handle_inspector_hex_submit(
         .unwrap_or_default()
         .to_owned();
     let current = hex_color_for(host.insp_snapshot().project(), target);
-    let parsed = parse_hex_rgba(&draft).or(current);
+    let parsed = parse_hex_rgba(&draft)
+        .map(color_picker::to_core_rgba)
+        .or(current);
     let Some(color) = parsed.map(|color| color_picker::normalize_target_color(target, color))
     else {
         host.insp_record_action_error("Invalid hex color".to_owned());

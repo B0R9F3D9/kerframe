@@ -271,9 +271,9 @@ fn view_builds_on_dark_and_light_themes() -> Result<(), Box<dyn std::error::Erro
         &project,
         &encoders,
     );
-    let registry = crate::theme::ThemeRegistry::builtin();
+    let registry = kerframe_design::theme::ThemeRegistry::builtin();
     for id in ["shadcn-zinc", "catppuccin-latte"] {
-        let tokens = registry.resolve(id, &crate::theme::ThemeOverrides::default())?;
+        let tokens = registry.resolve(id, &kerframe_design::theme::ThemeOverrides::default())?;
         let _view = view(&state, &tokens, &project, &encoders);
     }
     Ok(())
@@ -472,8 +472,10 @@ fn advanced_form_scrolls_with_fixed_pipeline_and_footer() -> Result<(), Box<dyn 
 
     crate::app::tests::ensure_test_fonts();
     let renderer = crate::app::tests::test_renderer()?;
-    let tokens = crate::theme::ThemeRegistry::builtin()
-        .resolve("shadcn-zinc", &crate::theme::ThemeOverrides::default())?;
+    let tokens = kerframe_design::theme::ThemeRegistry::builtin().resolve(
+        "shadcn-zinc",
+        &kerframe_design::theme::ThemeOverrides::default(),
+    )?;
     let project = work_project(Some((0, 2_000_000)));
     let encoders = encoders();
     let mut state = open(&project, None, &ExportDefaults::default(), &encoders);

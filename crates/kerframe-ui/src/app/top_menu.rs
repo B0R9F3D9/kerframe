@@ -2,14 +2,14 @@
 
 use std::path::Path;
 
-use super::menu;
 use crate::app::App;
 use crate::app::Message;
-use crate::app::elided;
-use crate::fonts;
-use crate::style;
 use iced::Task;
 use iced::{Point, Rectangle, Size};
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::widgets::elided;
+use kerframe_design::widgets::menu;
 use std::time::Duration;
 
 pub(super) const TOP_MENU_BAR_HEIGHT: f32 = 36.0;

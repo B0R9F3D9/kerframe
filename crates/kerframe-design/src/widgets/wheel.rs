@@ -3,16 +3,16 @@ use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, overlay};
 use iced::{Element, Length, Rectangle, Size, Theme, Vector, mouse};
 
-pub(crate) struct WheelPickList<'a, Message> {
+pub struct WheelPickList<'a, Message> {
     pub content: Element<'a, Message>,
     pub step: Box<dyn Fn(bool) -> Option<Message> + 'a>,
 }
 #[derive(Default)]
-pub(crate) struct Wheel {
+pub struct Wheel {
     pixels: f32,
 }
 impl Wheel {
-    pub(crate) fn direction(&mut self, delta: mouse::ScrollDelta) -> Option<bool> {
+    pub fn direction(&mut self, delta: mouse::ScrollDelta) -> Option<bool> {
         let y = match delta {
             mouse::ScrollDelta::Lines { y, .. } => {
                 self.pixels = 0.;
@@ -183,7 +183,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for WheelPickList<'_, Messa
 
 /// Wraps an enabled pick list so mouse-wheel steps through its options.
 /// Disabled controls are returned untouched so scrolling passes to the parent.
-pub(crate) fn attach_wheel<'a, T, Message>(
+pub fn attach_wheel<'a, T, Message>(
     content: Element<'a, Message>,
     options: std::rc::Rc<[T]>,
     selected_index: Option<usize>,
