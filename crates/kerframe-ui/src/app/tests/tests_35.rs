@@ -98,7 +98,8 @@ fn clip_duration(app: &App, clip_id: &str) -> TimeUs {
 }
 
 fn track_mid_y(app: &App, bounds: Rectangle, track_index: usize) -> f32 {
-    let geometry = crate::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
+    let geometry =
+        crate::panes::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let (top, bottom) = geometry.clip_vertical_range(track_index);
     bounds.y + (top + bottom) * 0.5
 }
@@ -240,7 +241,7 @@ fn link_unlink_and_shortcuts_toggle_groups() -> Result<(), Box<dyn std::error::E
         None
     );
 
-    let shortcut = runtime::update::shortcut;
+    let shortcut = update::shortcut;
     let named = |key: Named, modifiers: Modifiers| {
         iced::Event::Keyboard(KeyEvent::KeyPressed {
             key: Key::Named(key),

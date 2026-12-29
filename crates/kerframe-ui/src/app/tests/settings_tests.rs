@@ -20,9 +20,9 @@ use super::{
     App, EditorOptions, Message, Settings, ThemeRegistry, ensure_test_fonts, project_with_clips,
     test_preview_backend, test_renderer,
 };
-use crate::app::runtime::update::shortcut;
-use crate::settings_modal::layout::modal_dimensions;
-use crate::settings_modal::{
+use crate::app::update::shortcut;
+use crate::modals::settings::layout::modal_dimensions;
+use crate::modals::settings::{
     LimitField, SettingsField, SettingsMessage, SettingsModalState, SettingsTab,
 };
 use crate::test_support;

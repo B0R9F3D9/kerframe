@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use crate::ui_layout::UiLayout;
+use crate::app::layout::ui_layout::UiLayout;
 use iced::Task;
+#[path = "../boot/mod.rs"]
+pub mod boot;
+
 use kerframe_core::{
     CanvasSettings, EditCommand, EditSource, Project, Rational, RecoveredProject,
     RecoveryCandidate, Transaction, load_recovered_project,
@@ -17,7 +20,7 @@ use kerframe_session::project_io::{
     ensure_project_extension, load_project_for_open, save_project_snapshot, unix_now,
 };
 
-use super::{
+use crate::app::{
     App, AspectPreset, DestructiveIntent, Message, ProjectSettingsDraft, ProjectSettingsField,
     RecoveryPromptState, SplitterKind, UnsavedDecision,
 };
@@ -53,7 +56,7 @@ fn load_task(
                     assets = project.assets.len(),
                     tracks = project.timeline.tracks.len(),
                     elapsed_ms = started.elapsed().as_millis(),
-                    since_start_ms = startup.then(crate::gpu_runtime::since_start_ms),
+                    since_start_ms = startup.then(boot::gpu_runtime::since_start_ms),
                     "project_loaded"
                 );
             }
@@ -84,7 +87,7 @@ impl App {
         if let Some(path) = settings_path {
             self.settings_writer = Some(LatestFileWriter::new(
                 path,
-                |settings: &super::Settings, path| {
+                |settings: &crate::app::Settings, path| {
                     settings.save_to(path).map_err(|error| error.to_string())
                 },
             ));
@@ -95,9 +98,9 @@ impl App {
     pub fn enable_default_persistence(&mut self) {
         self.enable_persistence_paths(
             kerframe_session::settings_io::settings_path(),
-            crate::ui_layout::ui_layout_path(),
+            crate::app::layout::ui_layout::ui_layout_path(),
         );
-        tracing::info!(since_start_ms=crate::gpu_runtime::since_start_ms(),theme=%self.settings.theme,"config_loaded");
+        tracing::info!(since_start_ms=boot::gpu_runtime::since_start_ms(),theme=%self.settings.theme,"config_loaded");
         self.schedule_settings_save();
     }
 
@@ -106,7 +109,7 @@ impl App {
         Self::flush_writers(self.layout_writer.as_ref(), self.settings_writer.as_ref());
     }
 
-    pub(super) fn flush_writers(
+    pub(crate) fn flush_writers(
         layout: Option<&LatestFileWriter<UiLayout>>,
         settings: Option<&LatestFileWriter<kerframe_core::AppSettings>>,
     ) {
@@ -128,13 +131,13 @@ impl App {
     }
 
     #[must_use]
-    pub fn save_state(&self) -> super::SaveState {
+    pub fn save_state(&self) -> crate::app::SaveState {
         if self.recovered {
-            super::SaveState::Recovered
+            crate::app::SaveState::Recovered
         } else if self.saved_project.as_ref() != Some(self.snapshot.project()) {
-            super::SaveState::Unsaved
+            crate::app::SaveState::Unsaved
         } else {
-            super::SaveState::Saved
+            crate::app::SaveState::Saved
         }
     }
 
@@ -164,27 +167,27 @@ impl App {
     }
 
     #[must_use]
-    pub fn is_panel_collapsed(&self, kind: super::PanelKind) -> bool {
+    pub fn is_panel_collapsed(&self, kind: crate::app::PanelKind) -> bool {
         match kind {
-            super::PanelKind::Left => self.layout.left_collapsed,
-            super::PanelKind::Inspector => self.layout.inspector_collapsed,
-            super::PanelKind::Timeline => self.layout.timeline_collapsed,
+            crate::app::PanelKind::Left => self.layout.left_collapsed,
+            crate::app::PanelKind::Inspector => self.layout.inspector_collapsed,
+            crate::app::PanelKind::Timeline => self.layout.timeline_collapsed,
         }
     }
 
-    pub(super) fn invalidate_in_flight_saves(&mut self) {
+    pub(crate) fn invalidate_in_flight_saves(&mut self) {
         self.save_generation = self.save_generation.wrapping_add(1);
         self.save_latest
             .store(self.save_generation, Ordering::SeqCst);
     }
 
-    pub(super) fn record_recent(&mut self, path: PathBuf) {
+    pub(crate) fn record_recent(&mut self, path: PathBuf) {
         self.settings.record_recent_project(path, unix_now());
         self.schedule_settings_save();
     }
 
     /// Entry point for destructive intents; prompts `Save / Don't Save / Cancel` when dirty.
-    pub(super) fn request_destructive(&mut self, intent: DestructiveIntent) -> Task<Message> {
+    pub(crate) fn request_destructive(&mut self, intent: DestructiveIntent) -> Task<Message> {
         self.panel_menu = None;
         self.browser.set_options_closed();
         if self.is_project_dirty() {
@@ -204,7 +207,7 @@ impl App {
         }
     }
 
-    pub(super) fn new_project_now(&mut self) -> Task<Message> {
+    pub(crate) fn new_project_now(&mut self) -> Task<Message> {
         self.unsaved_prompt = None;
         self.pending_destructive = None;
         self.project_settings = None;
@@ -227,7 +230,7 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn begin_open_dialog(&mut self) -> Task<Message> {
+    pub(crate) fn begin_open_dialog(&mut self) -> Task<Message> {
         self.open_generation = self.open_generation.wrapping_add(1);
         let token = self.open_generation;
         let directory = self
@@ -253,7 +256,7 @@ impl App {
         )
     }
 
-    pub(super) fn begin_open_path(&mut self, path: &Path, startup: bool) -> Task<Message> {
+    pub(crate) fn begin_open_path(&mut self, path: &Path, startup: bool) -> Task<Message> {
         self.open_generation = self.open_generation.wrapping_add(1);
         let token = self.open_generation;
         load_task(
@@ -264,7 +267,7 @@ impl App {
         )
     }
 
-    pub(super) fn begin_save_as_dialog(
+    pub(crate) fn begin_save_as_dialog(
         &mut self,
         pending: Option<DestructiveIntent>,
     ) -> Task<Message> {
@@ -296,7 +299,7 @@ impl App {
         )
     }
 
-    pub(super) fn start_save_to_path(
+    pub(crate) fn start_save_to_path(
         &mut self,
         path: PathBuf,
         pending_intent: Option<DestructiveIntent>,
@@ -342,7 +345,7 @@ impl App {
         )
     }
 
-    pub(super) fn request_save(&mut self) -> Task<Message> {
+    pub(crate) fn request_save(&mut self) -> Task<Message> {
         self.browser.set_options_closed();
         if let Some(path) = self.project_path.clone() {
             self.start_save_to_path(path, None)
@@ -351,12 +354,12 @@ impl App {
         }
     }
 
-    pub(super) fn request_save_as(&mut self) -> Task<Message> {
+    pub(crate) fn request_save_as(&mut self) -> Task<Message> {
         self.browser.set_options_closed();
         self.begin_save_as_dialog(None)
     }
 
-    pub(super) fn apply_unsaved_decision(&mut self, decision: UnsavedDecision) -> Task<Message> {
+    pub(crate) fn apply_unsaved_decision(&mut self, decision: UnsavedDecision) -> Task<Message> {
         let Some(intent) = self.unsaved_prompt.take() else {
             return Task::none();
         };
@@ -373,7 +376,7 @@ impl App {
         }
     }
 
-    pub(super) fn handle_save_pick(&mut self, token: u64, path: Option<PathBuf>) -> Task<Message> {
+    pub(crate) fn handle_save_pick(&mut self, token: u64, path: Option<PathBuf>) -> Task<Message> {
         if token != self.save_as_generation {
             return Task::none();
         }
@@ -388,7 +391,7 @@ impl App {
         }
     }
 
-    pub(super) fn handle_save_finished(
+    pub(crate) fn handle_save_finished(
         &mut self,
         token: u64,
         path: PathBuf,
@@ -428,7 +431,7 @@ impl App {
         }
     }
 
-    pub(super) fn handle_open_pick(&mut self, token: u64, path: Option<PathBuf>) -> Task<Message> {
+    pub(crate) fn handle_open_pick(&mut self, token: u64, path: Option<PathBuf>) -> Task<Message> {
         if token != self.open_generation {
             return Task::none();
         }
@@ -442,7 +445,7 @@ impl App {
         }
     }
 
-    pub(super) fn handle_open_finished(
+    pub(crate) fn handle_open_finished(
         &mut self,
         token: u64,
         path: PathBuf,
@@ -492,7 +495,7 @@ impl App {
         }
     }
 
-    pub(super) fn restart_preview_for_project(&mut self, reason: &'static str) -> Task<Message> {
+    pub(crate) fn restart_preview_for_project(&mut self, reason: &'static str) -> Task<Message> {
         self.preview = None;
         self.preview_controller.set_backend(None);
         self.preview_init_started = false;
@@ -500,7 +503,7 @@ impl App {
         self.start_preview_init_task(reason)
     }
 
-    pub(super) fn close_window_now(&mut self) -> Task<Message> {
+    pub(crate) fn close_window_now(&mut self) -> Task<Message> {
         tracing::info!("window_closing");
         self.unsaved_prompt = None;
         self.pending_destructive = None;
@@ -511,7 +514,7 @@ impl App {
 
     // ----- Project Settings dialog -----
 
-    pub(super) fn open_project_settings(&mut self) {
+    pub(crate) fn open_project_settings(&mut self) {
         self.browser.set_options_closed();
         self.action_error = None;
         let canvas = &self.snapshot.project().canvas;
@@ -526,7 +529,7 @@ impl App {
         self.panel_menu = None;
     }
 
-    pub(super) fn project_settings_input(&mut self, field: ProjectSettingsField, value: String) {
+    pub(crate) fn project_settings_input(&mut self, field: ProjectSettingsField, value: String) {
         let Some(draft) = self.project_settings.as_mut() else {
             return;
         };
@@ -539,7 +542,7 @@ impl App {
         }
     }
 
-    pub(super) fn project_settings_aspect(&mut self, preset: AspectPreset) {
+    pub(crate) fn project_settings_aspect(&mut self, preset: AspectPreset) {
         let Some(draft) = self.project_settings.as_mut() else {
             return;
         };
@@ -552,7 +555,7 @@ impl App {
         draft.height = height.to_string();
     }
 
-    pub(super) fn apply_project_settings(&mut self) {
+    pub(crate) fn apply_project_settings(&mut self) {
         let Some(draft) = self.project_settings.clone() else {
             return;
         };
@@ -614,7 +617,7 @@ impl App {
 
     // ----- Layout helpers -----
 
-    pub(super) fn commit_splitter(&mut self, kind: SplitterKind, size: f32) {
+    pub(crate) fn commit_splitter(&mut self, kind: SplitterKind, size: f32) {
         if !size.is_finite() {
             return;
         }
@@ -634,14 +637,14 @@ impl App {
         self.schedule_layout_save();
     }
 
-    pub(super) fn reset_layout(&mut self) {
+    pub(crate) fn reset_layout(&mut self) {
         self.layout = UiLayout::default();
         self.schedule_layout_save();
     }
 }
 
 impl App {
-    pub(super) fn begin_diagnostics(&mut self, reveal: bool) -> Task<Message> {
+    pub(crate) fn begin_diagnostics(&mut self, reveal: bool) -> Task<Message> {
         let Some(service) = self.diagnostics.clone() else {
             self.record_action_error("Diagnostics unavailable".to_owned());
             return Task::none();
@@ -652,7 +655,7 @@ impl App {
             async move {
                 if reveal {
                     return tokio::task::spawn_blocking(move || {
-                        super::panels::reveal(&service.current_log)
+                        crate::app::layout::reveal(&service.current_log)
                     })
                     .await
                     .map_err(|e| e.to_string())?
@@ -685,7 +688,7 @@ impl App {
         )
     }
 
-    pub(super) fn start_preview_init_task(&mut self, reason: &'static str) -> Task<Message> {
+    pub(crate) fn start_preview_init_task(&mut self, reason: &'static str) -> Task<Message> {
         if self.preview_init_started {
             return Task::none();
         }
@@ -700,7 +703,7 @@ impl App {
             async move {
                 let result = match gpu_slot.wait().await {
                     Ok(gpu) => tokio::task::spawn_blocking(move || {
-                        super::build_preview_renderer(
+                        crate::app::build_preview_renderer(
                             reason,
                             &gpu,
                             project_dir,
@@ -738,7 +741,7 @@ impl App {
         }
     }
 
-    pub(super) fn recovery_found(
+    pub(crate) fn recovery_found(
         &mut self,
         token: u64,
         path: PathBuf,
@@ -752,7 +755,7 @@ impl App {
         }
     }
 
-    pub(super) fn recovery_recover(&mut self, index: usize) -> Task<Message> {
+    pub(crate) fn recovery_recover(&mut self, index: usize) -> Task<Message> {
         let Some(candidate) = self
             .recovery_prompt
             .as_ref()
@@ -777,7 +780,7 @@ impl App {
         )
     }
 
-    pub(super) fn recovery_loaded(
+    pub(crate) fn recovery_loaded(
         &mut self,
         token: u64,
         index: usize,
@@ -839,7 +842,7 @@ impl App {
         self.restart_preview_for_project("project_recovered")
     }
 
-    pub(super) fn recovery_discard(&mut self, index: Option<usize>) -> Task<Message> {
+    pub(crate) fn recovery_discard(&mut self, index: Option<usize>) -> Task<Message> {
         let Some(prompt) = self.recovery_prompt.as_mut() else {
             return Task::none();
         };
@@ -871,7 +874,7 @@ impl App {
         )
     }
 
-    pub(super) fn recovery_discarded(
+    pub(crate) fn recovery_discarded(
         &mut self,
         token: u64,
         result: Result<Option<(PathBuf, Box<Project>)>, String>,

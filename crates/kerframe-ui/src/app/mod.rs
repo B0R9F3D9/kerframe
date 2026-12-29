@@ -1,29 +1,33 @@
 //! Native `iced` application shell wiring themes, fonts, timeline, player and meters.
 
-mod browser;
-pub use runtime::command_palette;
-use runtime::inspector;
-pub use runtime::inspector::{
-    AudioEffectKind, AudioEffectTarget, HexColorTarget, InspectorEffectKind, InspectorField,
-};
-mod headers;
-mod importing;
+mod controls;
+pub mod importing;
+pub(crate) mod model;
+pub(crate) mod subscriptions;
+pub(crate) mod update;
+pub(crate) mod view;
+
+pub(crate) use crate::panes::inspector::top_bar;
+pub(crate) use importing::layout;
+pub(crate) use importing::layout::toast_queue;
+pub(crate) use importing::layout::toast_queue::runtime::mcp_control;
+pub use importing::layout::toast_queue::runtime::mcp_control::subscription::project_io::boot;
+
+use crate::panes::{browser, inspector, telemetry};
 use kerframe_session::autosave::{AutosaveConfig, AutosaveEvent, AutosaveService};
 use kerframe_session::control::{Bridge, Delivery, McpView};
-mod media_panel;
-mod model;
-mod panels;
-mod project_io;
-mod runtime;
-mod settings;
 
-mod settings_support;
-#[path = "../telemetry_ui/mod.rs"]
-mod telemetry_ui;
-use model::toast;
-mod top_menu;
-mod widgets;
-pub use widgets::export_modal;
+pub use crate::commands::Action;
+pub use crate::panes::inspector::{
+    AudioEffectKind, AudioEffectTarget, HexColorTarget, InspectorEffectKind, InspectorField,
+};
+pub(crate) use crate::panes::inspector::{ColorPickerEvent, ColorPickerState};
+pub use model::view_mode::ViewMode;
+pub use subscriptions::{
+    run, run_editor, run_editor_with_diagnostics, run_editor_with_diagnostics_and_export,
+    run_editor_with_init, run_editor_with_init_and_handler,
+};
+pub use top_bar::TopMenu;
 
 #[cfg(feature = "bench")]
 #[doc(hidden)]
@@ -34,20 +38,13 @@ pub struct EditorDiagnostics {
     pub current_log: PathBuf,
     pub export: Box<DiagnosticExporter>,
 }
-type DiagnosticExporter =
+pub(crate) type DiagnosticExporter =
     dyn Fn(&std::path::Path, &Project, Option<&GpuContext>) -> Result<(), String> + Send + Sync;
 
-pub use model::Action;
-pub use model::view_mode::ViewMode;
-pub use runtime::subscriptions::{
-    run, run_editor, run_editor_with_diagnostics, run_editor_with_diagnostics_and_export,
-    run_editor_with_init, run_editor_with_init_and_handler,
-};
-pub use top_menu::TopMenu;
-
-pub(crate) use model::{actions, media_model, view_mode};
-use top_menu::{MenuItemId, SafeTriangle, SubmenuId};
-type MenuTarget = (iced::Point, Option<ClipId>, Option<TrackId>, TimeUs);
+use crate::app::top_bar::{MenuItemId, SafeTriangle, SubmenuId};
+use crate::commands::ClipAttributes;
+use crate::modals::command_palette;
+pub(crate) type MenuTarget = (iced::Point, Option<ClipId>, Option<TrackId>, TimeUs);
 use kerframe_core::{PropertyChange, TrackKind};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -56,7 +53,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use crate::export_modal::{
+use crate::modals::export::{
     ExportBridge, ExportModalMessage, ExportModalState, ExportProjectSnapshot,
 };
 use iced::Theme;
@@ -73,15 +70,19 @@ use kerframe_render::{
     PreviewRenderer, PreviewRendererConfig, PreviewScale,
 };
 
-use crate::gpu_runtime::{DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot};
-use crate::player::overlay::{GizmoEdit, SafeZoneMode, ViewportDisplayOptions, fit_control_target};
-use crate::settings_modal::{SettingsMessage, SettingsModalState};
-use crate::timeline::{
+use crate::app::layout::ui_layout::{InspectorTab, LeftTab, UiLayout};
+use crate::boot::gpu_runtime::{
+    DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot,
+};
+use crate::modals::settings::{SettingsMessage, SettingsModalState};
+use crate::panes::timeline::media::TimelineMediaService;
+use crate::panes::timeline::{
     TimelineMessage, TimelineTool, TimelineView, TimelineViewport, timeline_bound_us,
     timeline_end_us,
 };
-use crate::timeline_media::TimelineMediaService;
-use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
+use crate::panes::viewport::overlay::{
+    GizmoEdit, SafeZoneMode, ViewportDisplayOptions, fit_control_target,
+};
 use kerframe_core::AppSettings as Settings;
 use kerframe_design::fonts;
 use kerframe_design::style;
@@ -89,22 +90,21 @@ use kerframe_design::theme::{DEFAULT_THEME_ID, ThemeRegistry, ThemeTokens, fallb
 use kerframe_session::persist::LatestFileWriter;
 use kerframe_session::playback::preview_control::{ActiveInteractiveEdit, PreviewController};
 use kerframe_session::playback::transport::{Transport, TransportPlaybackEvent};
-use runtime::inspector::{ColorPickerEvent, ColorPickerState};
 
 #[derive(Default, Clone)]
-struct TimelineClipboard {
-    clips: Vec<(usize, TrackKind, kerframe_core::Clip)>,
-    anchor_us: TimeUs,
+pub(crate) struct TimelineClipboard {
+    pub(crate) clips: Vec<(usize, TrackKind, kerframe_core::Clip)>,
+    pub(crate) anchor_us: TimeUs,
 }
-const MAX_COLOR_SPACE_ATTEMPTS: u8 = 16;
-const PREVIEW_SCALES: [PreviewScale; 4] = [
+pub(crate) const MAX_COLOR_SPACE_ATTEMPTS: u8 = 16;
+pub(crate) const PREVIEW_SCALES: [PreviewScale; 4] = [
     PreviewScale::Full,
     PreviewScale::Half,
     PreviewScale::Quarter,
     PreviewScale::Eighth,
 ];
 
-struct PreviewErrorIcon<'a>(&'a ThemeTokens);
+pub(crate) struct PreviewErrorIcon<'a>(&'a ThemeTokens);
 
 impl canvas::Program<Message> for PreviewErrorIcon<'_> {
     type State = ();
@@ -226,7 +226,7 @@ pub struct RelinkTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ProjectSettingsDraft {
+pub(crate) struct ProjectSettingsDraft {
     pub width: String,
     pub height: String,
     pub custom: bool,
@@ -646,11 +646,11 @@ pub type PlaybackFactory = Box<
         + 'static,
 >;
 
-type PreviewInitSlot = Arc<Mutex<Option<Result<Arc<dyn PreviewBackend>, String>>>>;
-type PlaybackInitSlot = Arc<Mutex<Option<Result<DevicePlayback, String>>>>;
+pub(crate) type PreviewInitSlot = Arc<Mutex<Option<Result<Arc<dyn PreviewBackend>, String>>>>;
+pub(crate) type PlaybackInitSlot = Arc<Mutex<Option<Result<DevicePlayback, String>>>>;
 
 #[derive(Clone, Copy)]
-struct TimelineKey {
+pub(crate) struct TimelineKey {
     identity: u64,
     revision: u64,
     view: TimelineView,
@@ -658,120 +658,120 @@ struct TimelineKey {
 }
 
 pub struct App {
-    hud: telemetry_ui::Hud,
-    palette: command_palette::State,
-    inspector: inspector::State,
-    color_picker: ColorPickerState,
-    browser: browser::Browser,
-    cursor_tracker: Arc<Mutex<iced::Point>>,
-    player_viewport: Arc<Mutex<(u32, u32)>>,
-    engine: ProjectEngine,
-    snapshot: Arc<ProjectSnapshot>,
-    tokens: ThemeTokens,
-    settings: Settings,
-    boot_hardware: kerframe_core::HardwareSettings,
-    settings_modal: Option<SettingsModalState>,
-    mcp: McpView,
-    mcp_bridge: Option<Bridge>,
-    theme_registry: ThemeRegistry,
-    theme_generation: u64,
-    timeline_cache: canvas::Cache,
-    timeline_label_cache: canvas::Cache,
-    ruler_cache: canvas::Cache,
-    timeline_key: RefCell<Option<TimelineKey>>,
-    timeline_view: TimelineView,
-    timeline_tool: TimelineTool,
-    selected_clips: BTreeSet<ClipId>,
-    selection_anchor: Option<ClipId>,
-    attributes_clipboard: Option<actions::ClipAttributes>,
-    proxy_assets: BTreeSet<AssetId>,
-    clipboard: TimelineClipboard,
-    menu: Option<MenuTarget>,
-    gap_menu: Option<(iced::Point, Option<TrackId>, TimeUs)>,
-    marker_menu: Option<(iced::Point, MarkerId)>,
-    marker_rename: Option<(MarkerId, String)>,
-    track_heights: std::collections::BTreeMap<TrackId, f32>,
-    export_modal: Option<ExportModalState>,
-    export_bridge: Option<ExportBridge>,
-    last_export_status: Option<ExportStatus>,
-    encoders: Arc<[EncoderInfo]>,
-    rename: Option<(TrackId, String)>,
-    rename_focus: Option<TrackId>,
-    timeline_media: Arc<TimelineMediaService>,
-    timeline_bounds: (f32, f32),
-    system_fonts: Arc<fonts::SystemFontLoader>,
-    system_fonts_scan_started: bool,
-    system_fonts_reloaded: bool,
-    action_error: Option<String>,
-    window: Option<iced::window::Id>,
-    srgb_configured: bool,
-    color_space_attempts: u8,
-    transport: Arc<Transport>,
-    preview: Option<Arc<dyn PreviewBackend>>,
-    preview_controller: Arc<PreviewController>,
-    preview_scale: PreviewScale,
-    preview_error: Option<String>,
-    project_generation: u64,
-    meter_generation: Arc<AtomicU64>,
-    project_dir: Option<PathBuf>,
-    playback_factory: Option<PlaybackFactory>,
-    shared_packet_rings: Arc<kerframe_media::SharedPacketRingCache>,
-    preview_slot: PreviewInitSlot,
-    playback_slot: PlaybackInitSlot,
-    preview_init_started: bool,
+    pub(crate) hud: telemetry::Hud,
+    pub(crate) palette: command_palette::State,
+    pub(crate) inspector: inspector::State,
+    pub(crate) color_picker: ColorPickerState,
+    pub(crate) browser: browser::Browser,
+    pub(crate) cursor_tracker: Arc<Mutex<iced::Point>>,
+    pub(crate) player_viewport: Arc<Mutex<(u32, u32)>>,
+    pub(crate) engine: ProjectEngine,
+    pub(crate) snapshot: Arc<ProjectSnapshot>,
+    pub(crate) tokens: ThemeTokens,
+    pub(crate) settings: Settings,
+    pub(crate) boot_hardware: kerframe_core::HardwareSettings,
+    pub(crate) settings_modal: Option<SettingsModalState>,
+    pub(crate) mcp: McpView,
+    pub(crate) mcp_bridge: Option<Bridge>,
+    pub(crate) theme_registry: ThemeRegistry,
+    pub(crate) theme_generation: u64,
+    pub(crate) timeline_cache: canvas::Cache,
+    pub(crate) timeline_label_cache: canvas::Cache,
+    pub(crate) ruler_cache: canvas::Cache,
+    pub(crate) timeline_key: RefCell<Option<TimelineKey>>,
+    pub(crate) timeline_view: TimelineView,
+    pub(crate) timeline_tool: TimelineTool,
+    pub(crate) selected_clips: BTreeSet<ClipId>,
+    pub(crate) selection_anchor: Option<ClipId>,
+    pub(crate) attributes_clipboard: Option<ClipAttributes>,
+    pub(crate) proxy_assets: BTreeSet<AssetId>,
+    pub(crate) clipboard: TimelineClipboard,
+    pub(crate) menu: Option<MenuTarget>,
+    pub(crate) gap_menu: Option<(iced::Point, Option<TrackId>, TimeUs)>,
+    pub(crate) marker_menu: Option<(iced::Point, MarkerId)>,
+    pub(crate) marker_rename: Option<(MarkerId, String)>,
+    pub(crate) track_heights: std::collections::BTreeMap<TrackId, f32>,
+    pub(crate) export_modal: Option<ExportModalState>,
+    pub(crate) export_bridge: Option<ExportBridge>,
+    pub(crate) last_export_status: Option<ExportStatus>,
+    pub(crate) encoders: Arc<[EncoderInfo]>,
+    pub(crate) rename: Option<(TrackId, String)>,
+    pub(crate) rename_focus: Option<TrackId>,
+    pub(crate) timeline_media: Arc<TimelineMediaService>,
+    pub(crate) timeline_bounds: (f32, f32),
+    pub(crate) system_fonts: Arc<fonts::SystemFontLoader>,
+    pub(crate) system_fonts_scan_started: bool,
+    pub(crate) system_fonts_reloaded: bool,
+    pub(crate) action_error: Option<String>,
+    pub(crate) window: Option<iced::window::Id>,
+    pub(crate) srgb_configured: bool,
+    pub(crate) color_space_attempts: u8,
+    pub(crate) transport: Arc<Transport>,
+    pub(crate) preview: Option<Arc<dyn PreviewBackend>>,
+    pub(crate) preview_controller: Arc<PreviewController>,
+    pub(crate) preview_scale: PreviewScale,
+    pub(crate) preview_error: Option<String>,
+    pub(crate) project_generation: u64,
+    pub(crate) meter_generation: Arc<AtomicU64>,
+    pub(crate) project_dir: Option<PathBuf>,
+    pub(crate) playback_factory: Option<PlaybackFactory>,
+    pub(crate) shared_packet_rings: Arc<kerframe_media::SharedPacketRingCache>,
+    pub(crate) preview_slot: PreviewInitSlot,
+    pub(crate) playback_slot: PlaybackInitSlot,
+    pub(crate) preview_init_started: bool,
 
-    diagnostics: Option<Arc<EditorDiagnostics>>,
-    gpu_slot: Arc<GpuContextSlot>,
-    device_lost_monitor: Arc<DeviceLostMonitor>,
-    device_lost_handler: Option<DeviceLostHandler>,
-    device_lost_handled: bool,
-    project_path: Option<PathBuf>,
-    saved_project: Option<Project>,
-    recovered: bool,
-    recovery_prompt: Option<RecoveryPromptState>,
-    autosave: Option<kerframe_session::autosave::AutosaveHandle>,
-    autosave_target: Arc<ArcSwapOption<ActiveRecoveryTarget>>,
-    recovery_root: Option<PathBuf>,
-    show_welcome: bool,
-    unsaved_prompt: Option<DestructiveIntent>,
-    pending_destructive: Option<DestructiveIntent>,
-    project_settings: Option<ProjectSettingsDraft>,
-    save_generation: u64,
-    save_latest: Arc<AtomicU64>,
-    save_lock: Arc<tokio::sync::Mutex<()>>,
-    save_as_generation: u64,
-    pending_save_as_intent: Option<DestructiveIntent>,
-    open_generation: u64,
-    startup_project_path: Option<PathBuf>,
-    layout: UiLayout,
-    layout_writer: Option<LatestFileWriter<UiLayout>>,
-    settings_writer: Option<LatestFileWriter<Settings>>,
-    viewport_size: iced::Size,
-    panel_menu: Option<(iced::Point, PanelKind)>,
-    active_menu: Option<TopMenu>,
-    submenu_open: Option<SubmenuId>,
-    cursor_pos: iced::Point,
-    safe_triangle: Option<SafeTriangle>,
-    submenu_timer_gen: u64,
-    pending_parent_hover: Option<MenuItemId>,
-    submenu_timer_pending: bool,
-    snap_enabled: bool,
-    link_selection: bool,
-    viewport_display: ViewportDisplayOptions,
-    native_zoom: bool,
-    window_scale_factor: f32,
-    overlay_primitive_id: u64,
-    match_banner: Option<CanvasSettings>,
-    asset_selection: Option<AssetId>,
-    bin_rename: Option<(MediaBinId, String)>,
-    media_menu: Option<(iced::Point, MediaMenuTarget)>,
-    relink_generation: u64,
-    still_generation: u64,
-    pending_still_time_us: TimeUs,
+    pub(crate) diagnostics: Option<Arc<EditorDiagnostics>>,
+    pub(crate) gpu_slot: Arc<GpuContextSlot>,
+    pub(crate) device_lost_monitor: Arc<DeviceLostMonitor>,
+    pub(crate) device_lost_handler: Option<DeviceLostHandler>,
+    pub(crate) device_lost_handled: bool,
+    pub(crate) project_path: Option<PathBuf>,
+    pub(crate) saved_project: Option<Project>,
+    pub(crate) recovered: bool,
+    pub(crate) recovery_prompt: Option<RecoveryPromptState>,
+    pub(crate) autosave: Option<kerframe_session::autosave::AutosaveHandle>,
+    pub(crate) autosave_target: Arc<ArcSwapOption<ActiveRecoveryTarget>>,
+    pub(crate) recovery_root: Option<PathBuf>,
+    pub(crate) show_welcome: bool,
+    pub(crate) unsaved_prompt: Option<DestructiveIntent>,
+    pub(crate) pending_destructive: Option<DestructiveIntent>,
+    pub(crate) project_settings: Option<ProjectSettingsDraft>,
+    pub(crate) save_generation: u64,
+    pub(crate) save_latest: Arc<AtomicU64>,
+    pub(crate) save_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) save_as_generation: u64,
+    pub(crate) pending_save_as_intent: Option<DestructiveIntent>,
+    pub(crate) open_generation: u64,
+    pub(crate) startup_project_path: Option<PathBuf>,
+    pub(crate) layout: UiLayout,
+    pub(crate) layout_writer: Option<LatestFileWriter<UiLayout>>,
+    pub(crate) settings_writer: Option<LatestFileWriter<Settings>>,
+    pub(crate) viewport_size: iced::Size,
+    pub(crate) panel_menu: Option<(iced::Point, PanelKind)>,
+    pub(crate) active_menu: Option<TopMenu>,
+    pub(crate) submenu_open: Option<SubmenuId>,
+    pub(crate) cursor_pos: iced::Point,
+    pub(crate) safe_triangle: Option<SafeTriangle>,
+    pub(crate) submenu_timer_gen: u64,
+    pub(crate) pending_parent_hover: Option<MenuItemId>,
+    pub(crate) submenu_timer_pending: bool,
+    pub(crate) snap_enabled: bool,
+    pub(crate) link_selection: bool,
+    pub(crate) viewport_display: ViewportDisplayOptions,
+    pub(crate) native_zoom: bool,
+    pub(crate) window_scale_factor: f32,
+    pub(crate) overlay_primitive_id: u64,
+    pub(crate) match_banner: Option<CanvasSettings>,
+    pub(crate) asset_selection: Option<AssetId>,
+    pub(crate) bin_rename: Option<(MediaBinId, String)>,
+    pub(crate) media_menu: Option<(iced::Point, MediaMenuTarget)>,
+    pub(crate) relink_generation: u64,
+    pub(crate) still_generation: u64,
+    pub(crate) pending_still_time_us: TimeUs,
 
-    notice: Option<toast::Toast>,
-    notice_id: u64,
-    toast_hover_owner: Option<u64>,
+    pub(crate) notice: Option<toast_queue::Toast>,
+    pub(crate) notice_id: u64,
+    pub(crate) toast_hover_owner: Option<u64>,
 }
 
 impl App {
@@ -802,7 +802,7 @@ impl App {
     }
 }
 
-fn resolve_theme_for(
+pub(crate) fn resolve_theme_for(
     registry: &ThemeRegistry,
     id: &str,
     overrides: &kerframe_core::ThemeOverrides,
@@ -824,7 +824,7 @@ fn resolve_theme_for(
     Some(tokens)
 }
 
-fn resolve_theme(registry: &ThemeRegistry, settings: &Settings) -> ThemeTokens {
+pub(crate) fn resolve_theme(registry: &ThemeRegistry, settings: &Settings) -> ThemeTokens {
     let ui_scale = settings.appearance.ui_scale;
     resolve_theme_for(
         registry,
@@ -848,17 +848,17 @@ fn resolve_theme(registry: &ThemeRegistry, settings: &Settings) -> ThemeTokens {
     })
 }
 
-fn transport_end_us(project: &Project) -> TimeUs {
+pub(crate) fn transport_end_us(project: &Project) -> TimeUs {
     timeline_end_us(project).max(project.timeline.work_area.map_or(0, |(_, end)| end))
 }
 
-fn current_unix_s() -> u64 {
+pub(crate) fn current_unix_s() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
 }
 
-fn blank_engine() -> ProjectEngine {
+pub(crate) fn blank_engine() -> ProjectEngine {
     match ProjectEngine::new(Project::new(CanvasSettings::default())) {
         Ok(engine) => engine,
         Err(error) => {
@@ -868,7 +868,7 @@ fn blank_engine() -> ProjectEngine {
     }
 }
 
-fn scale_label(scale: PreviewScale) -> &'static str {
+pub(crate) fn scale_label(scale: PreviewScale) -> &'static str {
     match scale {
         PreviewScale::Full => "Full",
         PreviewScale::Half => "1/2",
@@ -878,32 +878,37 @@ fn scale_label(scale: PreviewScale) -> &'static str {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct EditorLayoutMetrics {
+pub(crate) struct EditorLayoutMetrics {
     timeline_height: f32,
     meter_width: f32,
 }
 
-fn editor_layout_metrics(size: iced::Size, scale: f32, panel_gap: f32) -> EditorLayoutMetrics {
+pub(crate) fn editor_layout_metrics(
+    size: iced::Size,
+    scale: f32,
+    panel_gap: f32,
+) -> EditorLayoutMetrics {
     let toolbar_height = (style::CONTROL_HEIGHT + 8.0) * scale;
     let transport_height = (style::CONTROL_HEIGHT + 6.0) * scale;
     let controls_height = (style::CONTROL_HEIGHT + 6.0) * scale;
     let content_height = (size.height - 2.0 * panel_gap).max(0.0);
     let fixed = toolbar_height + transport_height + controls_height + 4.0 * panel_gap;
     let remaining = (content_height - fixed).max(0.0);
-    let min_timeline = (crate::timeline::RULER_HEIGHT
-        + crate::timeline::DEFAULT_TRACK_HEIGHT
-        + headers::FOOTER_HEIGHT)
+    let min_timeline = (crate::panes::timeline::RULER_HEIGHT
+        + crate::panes::timeline::DEFAULT_TRACK_HEIGHT
+        + top_bar::FOOTER_HEIGHT)
         * scale;
     let desired_timeline = remaining * 3.0 / 8.0;
     let timeline_height = desired_timeline.max(min_timeline).min(remaining);
-    let meter_width = crate::player::meters_width_for_timeline_height(timeline_height, scale);
+    let meter_width =
+        crate::panes::viewport::meters_width_for_timeline_height(timeline_height, scale);
     EditorLayoutMetrics {
         timeline_height,
         meter_width,
     }
 }
 
-fn project_is_empty(project: &Project) -> bool {
+pub(crate) fn project_is_empty(project: &Project) -> bool {
     project
         .timeline
         .tracks
@@ -911,7 +916,7 @@ fn project_is_empty(project: &Project) -> bool {
         .all(|track| track.clips.is_empty())
 }
 
-fn build_preview_renderer(
+pub(crate) fn build_preview_renderer(
     reason: &'static str,
     gpu: &Arc<GpuContext>,
     project_dir: Option<PathBuf>,
@@ -936,7 +941,7 @@ fn build_preview_renderer(
     tracing::info!(
         reason,
         elapsed_us = started.elapsed().as_micros(),
-        since_start_ms = (reason == "boot").then(crate::gpu_runtime::since_start_ms),
+        since_start_ms = (reason == "boot").then(boot::gpu_runtime::since_start_ms),
         "preview_ready"
     );
     Ok(Arc::new(renderer))
@@ -1068,7 +1073,7 @@ impl App {
         .is_ok()
     }
 
-    fn fit_control_target(&self) -> Option<(ClipId, FitMode)> {
+    pub(crate) fn fit_control_target(&self) -> Option<(ClipId, FitMode)> {
         let primary = self.primary_selected_clip();
         fit_control_target(
             self.snapshot.project(),
@@ -1104,8 +1109,8 @@ impl App {
         self.with_track_heights(&self.timeline_view.viewport(width))
     }
 
-    fn with_track_heights(&self, viewport: &TimelineViewport) -> TimelineViewport {
-        crate::timeline_geometry::apply_track_heights(
+    pub(crate) fn with_track_heights(&self, viewport: &TimelineViewport) -> TimelineViewport {
+        crate::panes::timeline::geometry::apply_track_heights(
             viewport,
             self.snapshot.project(),
             &self.track_heights,
@@ -1120,7 +1125,7 @@ impl App {
         self.track_heights
             .get(track_id)
             .copied()
-            .unwrap_or(crate::timeline::DEFAULT_TRACK_HEIGHT)
+            .unwrap_or(crate::panes::timeline::DEFAULT_TRACK_HEIGHT)
     }
 
     /// Updates one track's session display height (clamped to a usable range), invalidating
@@ -1222,7 +1227,7 @@ impl App {
         self.set_timeline_view(next)
     }
 
-    fn toast_hidden(&self) -> bool {
+    pub(crate) fn toast_hidden(&self) -> bool {
         self.show_welcome
             || self.palette.open
             || self.project_settings.is_some()
@@ -1232,7 +1237,7 @@ impl App {
             || self.settings_modal.is_some()
     }
 
-    fn normalize_timeline_view(&mut self) {
+    pub(crate) fn normalize_timeline_view(&mut self) {
         let next = self
             .timeline_view
             .normalize(timeline_bound_us(self.snapshot.project()));
@@ -1242,17 +1247,17 @@ impl App {
         }
     }
 
-    fn clear_timeline_caches(&self) {
+    pub(crate) fn clear_timeline_caches(&self) {
         self.timeline_cache.clear();
         self.timeline_label_cache.clear();
         self.ruler_cache.clear();
     }
 
-    fn reset_scrub(&mut self) {
+    pub(crate) fn reset_scrub(&mut self) {
         self.preview_controller.reset_scrub();
     }
 
-    fn ordered_clip_ids(project: &Project) -> Vec<ClipId> {
+    pub(crate) fn ordered_clip_ids(project: &Project) -> Vec<ClipId> {
         project
             .timeline
             .tracks
@@ -1261,7 +1266,7 @@ impl App {
             .collect()
     }
 
-    fn select_single(&mut self, id: Option<ClipId>) {
+    pub(crate) fn select_single(&mut self, id: Option<ClipId>) {
         self.selection_anchor = id.clone();
         self.selected_clips = id.into_iter().collect();
         if self.link_selection
@@ -1286,7 +1291,7 @@ impl App {
         self.clear_timeline_caches();
     }
 
-    fn toggle_clip_selection(&mut self, id: ClipId) {
+    pub(crate) fn toggle_clip_selection(&mut self, id: ClipId) {
         if self.selected_clips.contains(&id) {
             self.selected_clips.remove(&id);
             if self.selection_anchor.as_ref() == Some(&id) {
@@ -1299,9 +1304,9 @@ impl App {
         self.clear_timeline_caches();
     }
 
-    fn select_clip_range(&mut self, id: ClipId) {
+    pub(crate) fn select_clip_range(&mut self, id: ClipId) {
         let project = self.snapshot.project();
-        let ordered: Vec<ClipId> = crate::timeline::display_order(project)
+        let ordered: Vec<ClipId> = crate::panes::timeline::display_order(project)
             .into_iter()
             .map(|i| &project.timeline.tracks[i])
             .filter(|track| !track.locked)
@@ -1327,7 +1332,7 @@ impl App {
         self.clear_timeline_caches();
     }
 
-    fn select_box(&mut self, ids: Vec<ClipId>, additive: bool) {
+    pub(crate) fn select_box(&mut self, ids: Vec<ClipId>, additive: bool) {
         if additive {
             self.selected_clips.extend(ids.iter().cloned());
         } else {
@@ -1343,7 +1348,7 @@ impl App {
         self.clear_timeline_caches();
     }
 
-    fn primary_selected_clip(&self) -> Option<ClipId> {
+    pub(crate) fn primary_selected_clip(&self) -> Option<ClipId> {
         self.selection_anchor
             .as_ref()
             .filter(|id| self.selected_clips.contains(*id))
@@ -1359,7 +1364,7 @@ impl App {
         let Some((track, _, clip)) = self.snapshot.project().find_clip(&id) else {
             return false;
         };
-        self.attributes_clipboard = Some(actions::ClipAttributes::from_clip(clip, track.kind));
+        self.attributes_clipboard = Some(ClipAttributes::from_clip(clip, track.kind));
         true
     }
 
@@ -1378,7 +1383,7 @@ impl App {
                 let Some((track, _, clip)) = project.find_clip(&id) else {
                     continue;
                 };
-                commands.extend(actions::paste_attribute_commands(
+                commands.extend(crate::commands::paste_attribute_commands(
                     &clipboard,
                     project,
                     &self.engine,
@@ -1476,7 +1481,7 @@ impl App {
 
     /// Applies an independent pointer/inspector gesture. The series is ended on both sides so a
     /// single-command gesture never joins a keyboard series before or after it.
-    fn apply_gesture_transaction(
+    pub(crate) fn apply_gesture_transaction(
         &mut self,
         transaction: Transaction,
     ) -> Result<ApplyOutcome, CoreError> {
@@ -1488,7 +1493,7 @@ impl App {
         result
     }
 
-    fn commit_clip_move(
+    pub(crate) fn commit_clip_move(
         &mut self,
         clip_id: ClipId,
         target_track_id: TrackId,
@@ -1554,7 +1559,7 @@ impl App {
         Ok(outcome)
     }
 
-    fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
+    pub(crate) fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
         inspector::reset_inspector_editing(self);
         self.menu = None;
         self.gap_menu = None;
@@ -1585,7 +1590,7 @@ impl App {
                 snapshot.project(),
             );
         self.snapshot = Arc::clone(snapshot);
-        if matches!(self.notice.as_ref().and_then(|t|t.action.as_ref()),Some(toast::ToastAction::Undo{revision}) if *revision!=snapshot.revision())
+        if matches!(self.notice.as_ref().and_then(|t|t.action.as_ref()),Some(toast_queue::ToastAction::Undo { revision }) if *revision!=snapshot.revision())
         {
             self.dismiss_toast(self.notice_id);
         }
@@ -1617,7 +1622,7 @@ impl App {
         self.publish_export_snapshot();
     }
 
-    fn sync_timeline_media(&self) {
+    pub(crate) fn sync_timeline_media(&self) {
         self.timeline_media
             .set_show_thumbnails(self.settings.appearance.show_timeline_thumbnails);
         let (width, height) = self.timeline_bounds;
@@ -1639,7 +1644,7 @@ impl App {
         );
     }
 
-    fn cursor_over_media_pool(&self) -> bool {
+    pub(crate) fn cursor_over_media_pool(&self) -> bool {
         if self.layout.active_left_tab != LeftTab::Media {
             return false;
         }
@@ -1660,7 +1665,7 @@ impl App {
         point.x >= 0.0 && point.x <= left && point.y >= 0.0 && point.y <= timeline_top
     }
 
-    fn submit_preview_request(&self) {
+    pub(crate) fn submit_preview_request(&self) {
         if let Ok(guard) = self.player_viewport.lock() {
             let (width, height) = *guard;
             if width > 0 && height > 0 {
@@ -1670,7 +1675,7 @@ impl App {
         self.preview_controller.submit_current();
     }
 
-    fn preview_needs_redraw(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    pub(crate) fn preview_needs_redraw(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
         let preview = self.preview.clone();
         let transport = Arc::clone(&self.transport);
         Arc::new(move || {
@@ -1682,11 +1687,11 @@ impl App {
     }
 
     #[cfg(test)]
-    fn preview_request(&self) -> kerframe_render::PreviewRequest {
+    pub(crate) fn preview_request(&self) -> kerframe_render::PreviewRequest {
         self.preview_controller.current_request()
     }
 
-    fn install_preview_result(&mut self) {
+    pub(crate) fn install_preview_result(&mut self) {
         let result = self
             .preview_slot
             .lock()
@@ -1708,7 +1713,7 @@ impl App {
         }
     }
 
-    fn install_playback_result(&mut self) {
+    pub(crate) fn install_playback_result(&mut self) {
         let result = self
             .playback_slot
             .lock()
@@ -1740,11 +1745,11 @@ impl App {
         }
     }
 
-    fn rename_active(&self) -> bool {
+    pub(crate) fn rename_active(&self) -> bool {
         self.rename_focus.is_some() || self.rename.is_some()
     }
 
-    fn edit_input_blocked(&self) -> bool {
+    pub(crate) fn edit_input_blocked(&self) -> bool {
         self.inspector.text_input_active()
             || self.color_picker.is_open()
             || self.rename_active()
@@ -1758,21 +1763,21 @@ impl App {
             || self.active_interactive_edit().is_some()
     }
 
-    fn clear_rename_state(&mut self) {
+    pub(crate) fn clear_rename_state(&mut self) {
         self.rename = None;
         self.rename_focus = None;
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 impl App {
-    pub(in crate::app) fn schedule_settings_save(&self) {
+    pub(crate) fn schedule_settings_save(&self) {
         kerframe_session::persist::schedule_latest(self.settings_writer.as_ref(), &self.settings);
     }
 
-    pub(in crate::app) fn schedule_layout_save(&self) {
+    pub(crate) fn schedule_layout_save(&self) {
         kerframe_session::persist::schedule_latest(self.layout_writer.as_ref(), &self.layout);
     }
 
@@ -1810,7 +1815,7 @@ impl App {
         )
     }
 
-    pub(in crate::app) fn attach_autosave_current(
+    pub(crate) fn attach_autosave_current(
         &mut self,
         original_path: Option<PathBuf>,
         mark_dirty: bool,
@@ -1828,18 +1833,14 @@ impl App {
         );
     }
 
-    pub(in crate::app) fn record_autosave_op(
-        &mut self,
-        op: JournalOp,
-        snapshot: &Arc<ProjectSnapshot>,
-    ) {
+    pub(crate) fn record_autosave_op(&mut self, op: JournalOp, snapshot: &Arc<ProjectSnapshot>) {
         let Some(handle) = self.autosave.as_ref() else {
             return;
         };
         handle.record_change(Arc::clone(snapshot), snapshot.revision(), op);
     }
 
-    pub(in crate::app) fn notify_autosave_saved(
+    pub(crate) fn notify_autosave_saved(
         &mut self,
         project: &Project,
         path: &std::path::Path,
@@ -1852,7 +1853,7 @@ impl App {
         handle.notify_saved(snapshot, path.to_path_buf(), revision);
     }
 
-    pub(in crate::app) fn update_autosave_config(&mut self) {
+    pub(crate) fn update_autosave_config(&mut self) {
         let Some(handle) = self.autosave.as_ref() else {
             return;
         };
@@ -1862,7 +1863,7 @@ impl App {
         );
     }
 
-    pub(in crate::app) fn flush_autosave_and_close(&mut self) {
+    pub(crate) fn flush_autosave_and_close(&mut self) {
         let Some(handle) = self.autosave.take() else {
             return;
         };

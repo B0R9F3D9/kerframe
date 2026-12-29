@@ -16,7 +16,7 @@ use kerframe_core::{
 use super::super::{
     Action, App, DestructiveIntent, EditorOptions, Message, SaveState, UnsavedDecision,
 };
-use crate::settings_modal::{SettingsField, SettingsMessage};
+use crate::modals::settings::{SettingsField, SettingsMessage};
 use kerframe_core::AppSettings as Settings;
 use kerframe_design::theme::ThemeRegistry;
 

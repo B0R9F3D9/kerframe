@@ -1,8 +1,8 @@
 //! Task 3.6 coverage: timeline markers and J/K/L shuttle.
 
 use super::*;
-use crate::app::runtime::update::next_shuttle_rate;
-use crate::timeline::{TimelineMode, TimelineProgram, TimelineState, TimelineViewport};
+use crate::app::update::next_shuttle_rate;
+use crate::panes::timeline::{TimelineMode, TimelineProgram, TimelineState, TimelineViewport};
 use iced::advanced::graphics::geometry::Renderer as _;
 use iced::advanced::renderer::{Headless, Renderer as _};
 use iced::keyboard::{Key, Modifiers, key::Code, key::Physical};
@@ -32,7 +32,7 @@ fn key_event(code: Code, key: &str, modifiers: Modifiers) -> iced::Event {
 
 #[test]
 fn marker_and_shuttle_shortcuts_are_bound_to_physical_keys() {
-    use crate::app::runtime::update::shortcut;
+    use crate::app::update::shortcut;
     assert_eq!(
         shortcut(key_event(Code::KeyJ, "о", Modifiers::NONE)),
         Some(Message::ShuttleReverse)

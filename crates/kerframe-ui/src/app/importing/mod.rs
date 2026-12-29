@@ -1,6 +1,9 @@
 //! UI adapter for OS drag-and-drop import: probes in the background, applies the session plan
 //! as one atomic transaction and updates modal/banner state.
 
+#[path = "../layout/mod.rs"]
+pub mod layout;
+
 #[cfg(test)]
 mod tests;
 
@@ -15,10 +18,10 @@ use kerframe_session::importing::{
     Destination, ImportContext, ImportPlan, PreparedImport, plan_import, prepare_import,
 };
 
-use super::{App, Message};
+use crate::app::{App, Message};
 
 impl App {
-    pub(super) fn handle_file_dropped(&mut self, path: PathBuf) -> Task<Message> {
+    pub(crate) fn handle_file_dropped(&mut self, path: PathBuf) -> Task<Message> {
         let destination = if self.cursor_over_media_pool() {
             Destination::Pool
         } else {
@@ -27,7 +30,7 @@ impl App {
         self.drop_at(path, destination)
     }
 
-    pub(super) fn drop_existing_asset(
+    pub(crate) fn drop_existing_asset(
         &mut self,
         asset_id: AssetId,
         at: Destination,
@@ -81,7 +84,7 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn drop_at(&mut self, path: PathBuf, at: Destination) -> Task<Message> {
+    pub(crate) fn drop_at(&mut self, path: PathBuf, at: Destination) -> Task<Message> {
         let generation = self.project_generation;
         let project_dir = self.project_dir.clone();
         Task::perform(
@@ -104,7 +107,7 @@ impl App {
         )
     }
 
-    pub(super) fn handle_import_finished(
+    pub(crate) fn handle_import_finished(
         &mut self,
         generation: u64,
         path: &Path,
@@ -160,7 +163,7 @@ impl App {
         Ok(plan)
     }
 
-    pub(super) fn accept_match_first_clip(&mut self) -> Task<Message> {
+    pub(crate) fn accept_match_first_clip(&mut self) -> Task<Message> {
         let Some(canvas) = self.match_banner.take() else {
             return Task::none();
         };
@@ -172,12 +175,12 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn dismiss_match_first_clip(&mut self) -> Task<Message> {
+    pub(crate) fn dismiss_match_first_clip(&mut self) -> Task<Message> {
         self.match_banner = None;
         Task::none()
     }
 
-    pub(super) fn set_match_first_clip_policy(
+    pub(crate) fn set_match_first_clip_policy(
         &mut self,
         policy: MatchFirstClipPolicy,
     ) -> Task<Message> {
@@ -194,7 +197,7 @@ impl App {
 
 /// Formats a canvas settings summary for the Match First Clip banner.
 #[must_use]
-pub(super) fn canvas_summary(canvas: &CanvasSettings) -> String {
+pub(crate) fn canvas_summary(canvas: &CanvasSettings) -> String {
     format!(
         "{}×{} {} fps",
         canvas.width,
