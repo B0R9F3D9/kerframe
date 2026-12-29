@@ -1,4 +1,4 @@
-//! Task 3.6 coverage: timeline markers and J/K/L shuttle.
+//! Timeline markers and J/K/L shuttle.
 
 use super::*;
 use crate::app::update::next_shuttle_rate;

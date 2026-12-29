@@ -1,4 +1,4 @@
-//! Task 3.7 coverage: session-only viewport flags, fit control, gizmo coalescing/commit/cancel,
+//! Session-only viewport flags, fit control, gizmo coalescing/commit/cancel,
 //! keyframed transform updates and locked/source guards.
 
 use super::*;
