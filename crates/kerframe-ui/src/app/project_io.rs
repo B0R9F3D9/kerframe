@@ -852,6 +852,7 @@ impl App {
             return Task::none();
         }
         self.recovered = true;
+        self.startup_project_path = None;
         self.project_path = original_path.clone();
         self.project_dir = project_dir;
         self.show_welcome = false;

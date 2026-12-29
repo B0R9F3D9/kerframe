@@ -79,7 +79,9 @@ fn recover_transitions_to_recovered_guards_unsaved_and_saves_explicitly()
     assert!(app.recovery_prompt.is_some(), "crash candidate must prompt");
     assert_eq!(app.save_state(), SaveState::Saved);
 
+    app.startup_project_path = Some(dir.path().join("previous.kerframe.json"));
     let _ = app.update(Message::RecoveryRecover(0));
+    assert!(app.startup_project_path.is_none());
     assert!(app.recovery_prompt.is_none());
     assert_eq!(app.save_state(), SaveState::Recovered);
     assert!(app.is_project_dirty());

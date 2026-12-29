@@ -26,11 +26,7 @@ impl App {
             self.settings.general.autosave_interval_s,
             self.settings.general.autosave_depth,
         );
-        match AutosaveService::start(
-            config,
-            Arc::clone(&self.autosave_target),
-            Some(self.engine.recovery_snapshot()),
-        ) {
+        match AutosaveService::start(config, Arc::clone(&self.autosave_target)) {
             Ok(service) => {
                 self.autosave = Some(service.handle());
                 self.recovery_root = Some(recovery_root);

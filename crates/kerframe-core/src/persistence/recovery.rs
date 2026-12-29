@@ -337,6 +337,26 @@ pub fn write_checkpoint(session_dir: &Path, project: &Project) -> Result<(), Cor
     write_atomic(&checkpoint_path(session_dir), json.as_bytes())
 }
 
+/// Publish the replay boundary atomically with the project. A crash may leave the
+/// previous journal in place until the worker has truncated it.
+pub fn write_snapshot_checkpoint(
+    session_dir: &Path,
+    snapshot: &ProjectSnapshot,
+) -> Result<(), CoreError> {
+    #[derive(Serialize)]
+    struct Checkpoint<'a> {
+        checkpoint_revision: u64,
+        #[serde(flatten)]
+        project: &'a Project,
+    }
+    snapshot.project().validate()?;
+    let bytes = serde_json::to_vec_pretty(&Checkpoint {
+        checkpoint_revision: snapshot.revision(),
+        project: snapshot.project(),
+    })?;
+    write_atomic(&checkpoint_path(session_dir), &bytes)
+}
+
 /// Atomically writes an emergency dump into the active session directory.
 pub fn write_emergency_dump(session_dir: &Path, project: &Project) -> Result<PathBuf, CoreError> {
     let json = to_json_string(project)?;
@@ -791,6 +811,14 @@ fn load_checkpoint_with_journal(
             return None;
         }
     };
+    #[derive(Deserialize)]
+    struct Boundary {
+        checkpoint_revision: Option<u64>,
+    }
+    let boundary = serde_json::from_str::<Boundary>(&checkpoint_text)
+        .ok()?
+        .checkpoint_revision
+        .unwrap_or(candidate.meta.checkpoint_revision);
     let mut engine = match ProjectEngine::new(project) {
         Ok(engine) => engine,
         Err(error) => {
@@ -836,6 +864,9 @@ fn load_checkpoint_with_journal(
                     break;
                 }
             }
+            if frame.revision <= boundary {
+                continue;
+            }
             let result = match frame.payload {
                 JournalOp::Apply { transaction } => engine.apply(transaction).map(|_| ()),
                 JournalOp::Undo => engine.undo().map(|_| ()),
@@ -846,6 +877,7 @@ fn load_checkpoint_with_journal(
                 Ok(()) => replayed_ops += 1,
                 Err(error) => {
                     tracing::warn!(%error, seq = frame.seq, "stopping recovery journal replay at last valid state");
+                    truncated_tail = true;
                     break;
                 }
             }
