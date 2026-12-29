@@ -23,13 +23,13 @@ use crate::app::runtime::subscriptions::{
     transport_event_stream,
 };
 use crate::preview_control::{ActiveInteractiveEdit, InteractiveEditKind, SCRUB_DEBOUNCE};
-use crate::settings::Settings;
 use crate::theme::{HexColor, ThemeOverrides, ThemeRegistry};
 use crate::timeline::{
     MIN_VIEW_SPAN_US, TimelineProgram, TimelineState, TimelineTool, TimelineView, TimelineViewport,
     TimelineWidget, scrub_time_us, timeline_bound_us,
 };
 use crate::transport::Transport;
+use kerframe_core::AppSettings as Settings;
 use kerframe_render::{PreviewOverride, PreviewScale};
 
 /// Synthetic redraw timestamp for tests that only need a well-formed iced event payload.

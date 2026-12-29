@@ -15,6 +15,7 @@ default = ["playback"]
 playback = ["kerframe-audio/playback"]
 
 [dependencies]
+crossbeam-channel.workspace = true
 directories.workspace = true
 kerframe-audio.workspace = true
 kerframe-core.workspace = true
@@ -28,6 +29,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+zeroize.workspace = true
 zip.workspace = true
 
 [dev-dependencies]

@@ -121,6 +121,8 @@ check-dag: ## Enforce workspace crate dependency rules
 	check_forbidden kerframe-core '^(wgpu|wgpu-.*|rsmpeg|rusty_ffmpeg|ffmpeg-.*|iced.*|cpal|tokio|rmcp)$$' kerframe-core ""; \
 	check_internal kerframe-mcp '^kerframe-(core|mcp)$$' kerframe-mcp; \
 	check_forbidden kerframe-mcp '^(wgpu|wgpu-.*|rsmpeg|rusty_ffmpeg|ffmpeg-.*|iced.*|cpal)$$' kerframe-mcp ""; \
+	check_internal kerframe-session '^kerframe-(core|media|audio|render|session)$$' kerframe-session; \
+	check_forbidden kerframe-session '^(iced.*|kerframe-mcp|rmcp|rfd|clap|anyhow)$$' kerframe-session ""; \
 	check_internal kerframe-media '^kerframe-(core|media)$$' kerframe-media; \
 	check_forbidden kerframe-media '^(wgpu|wgpu-.*|iced.*|cpal|rmcp)$$' kerframe-media ""; \
 	check_internal kerframe-audio '^kerframe-(core|audio)$$' kerframe-audio; \
@@ -128,7 +130,7 @@ check-dag: ## Enforce workspace crate dependency rules
 	check_internal kerframe-render '^kerframe-(core|media|render)$$' kerframe-render; \
 	check_forbidden kerframe-render '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|cpal|iced.*|kerframe-audio|kerframe-ui|kerframe-mcp)$$' kerframe-render 1; \
 	check_forbidden kerframe-render '^(cpal|iced.*|kerframe-audio|kerframe-ui|kerframe-mcp)$$' kerframe-render ""; \
-	check_forbidden kerframe-ui '^(kerframe-mcp|rmcp)$$' kerframe-ui ""; \
+	check_forbidden kerframe-ui '^(kerframe-cli|kerframe-mcp|rmcp)$$' kerframe-ui ""; \
 	if [ "$$fail" -ne 0 ]; then exit 1; fi; \
 	echo "DAG OK: crate dependency rules satisfied"
 

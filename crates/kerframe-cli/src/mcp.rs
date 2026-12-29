@@ -1,6 +1,6 @@
 use kerframe_core::{ApplyOutcome, CoreError, McpSettings, Transaction};
 use kerframe_mcp::{HostProjectSnapshot, McpCommandLogEntry, McpError, McpHost, McpServerHandle};
-use kerframe_ui::mcp_bridge::{
+use kerframe_session::control::{
     Bridge, BridgeConfig, McpBridgeStatus as Status, UiControlError, UiEvent,
     UiMcpRequest as Request,
 };

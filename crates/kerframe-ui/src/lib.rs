@@ -2,8 +2,6 @@
 //! inspector, export monitor, command palette and HUD (Phase 3).
 
 pub mod app;
-#[path = "support/autosave/mod.rs"]
-pub mod autosave;
 pub use app::export_modal;
 #[path = "support/fonts.rs"]
 pub mod fonts;
@@ -16,14 +14,8 @@ pub mod gpu_runtime;
 pub mod jobs;
 #[path = "support/macos.rs"]
 pub mod macos;
-#[path = "support/mcp_bridge.rs"]
-pub mod mcp_bridge;
-#[path = "support/persist.rs"]
-pub mod persist;
 pub mod player;
 pub mod preview_control;
-#[path = "support/settings.rs"]
-pub mod settings;
 pub mod settings_modal;
 pub mod style;
 #[cfg(test)]

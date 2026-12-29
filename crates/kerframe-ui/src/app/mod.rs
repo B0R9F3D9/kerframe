@@ -8,7 +8,8 @@ pub use runtime::inspector::{
 };
 mod headers;
 mod importing;
-use crate::mcp_bridge;
+use kerframe_session::autosave::{AutosaveConfig, AutosaveEvent, AutosaveService};
+use kerframe_session::control::{Bridge, Delivery, McpView};
 mod media_panel;
 mod model;
 mod panels;
@@ -44,7 +45,7 @@ pub use runtime::subscriptions::{
 };
 pub use top_menu::TopMenu;
 
-pub(crate) use model::{actions, import_contract, media_model, view_mode};
+pub(crate) use model::{actions, media_model, view_mode};
 use top_menu::{MenuItemId, SafeTriangle, SubmenuId};
 use widgets::elided::ElidedText;
 pub(super) use widgets::{controls, elided, menu};
@@ -76,10 +77,8 @@ use kerframe_render::{
 
 use crate::fonts;
 use crate::gpu_runtime::{DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot};
-use crate::persist::LatestFileWriter;
 use crate::player::overlay::{GizmoEdit, SafeZoneMode, ViewportDisplayOptions, fit_control_target};
 use crate::preview_control::{ActiveInteractiveEdit, PreviewController};
-use crate::settings::Settings;
 use crate::settings_modal::{SettingsMessage, SettingsModalState};
 use crate::style;
 use crate::theme::{
@@ -93,6 +92,8 @@ use crate::timeline_media::TimelineMediaService;
 use crate::transport::{Transport, TransportPlaybackEvent};
 use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
 use crate::widgets::color_picker::{ColorPickerEvent, ColorPickerState};
+use kerframe_core::AppSettings as Settings;
+use kerframe_session::persist::LatestFileWriter;
 
 #[derive(Default, Clone)]
 struct TimelineClipboard {
@@ -240,7 +241,7 @@ pub(super) struct ProjectSettingsDraft {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
-    Mcp(mcp_bridge::Delivery),
+    Mcp(Delivery),
     OpenMcp,
     ToggleTelemetry,
     ToggleJobs,
@@ -386,7 +387,7 @@ pub enum Message {
     RecoveryRecover(usize),
     RecoveryDiscard(usize),
     RecoveryDiscardAll,
-    AutosaveEvent(crate::autosave::AutosaveEvent),
+    AutosaveEvent(AutosaveEvent),
     SavePickFinished {
         token: u64,
         path: Option<PathBuf>,
@@ -432,14 +433,14 @@ pub enum Message {
     ImportCompleted {
         generation: u64,
         path: PathBuf,
-        destination: import_contract::Destination,
-        result: Box<Result<import_contract::PreparedImport, String>>,
+        destination: kerframe_session::importing::Destination,
+        result: Box<Result<kerframe_session::importing::PreparedImport, String>>,
     },
     #[cfg(test)]
     ImportFinished {
         generation: u64,
         path: PathBuf,
-        result: Result<importing::PreparedImport, String>,
+        result: Result<kerframe_session::importing::PreparedImport, String>,
     },
     MatchFirstClip,
     DismissMatchBanner,
@@ -674,8 +675,8 @@ pub struct App {
     settings: Settings,
     boot_hardware: kerframe_core::HardwareSettings,
     settings_modal: Option<SettingsModalState>,
-    mcp: mcp_bridge::McpView,
-    mcp_bridge: Option<mcp_bridge::Bridge>,
+    mcp: McpView,
+    mcp_bridge: Option<Bridge>,
     theme_registry: ThemeRegistry,
     theme_generation: u64,
     timeline_cache: canvas::Cache,
@@ -732,7 +733,7 @@ pub struct App {
     saved_project: Option<Project>,
     recovered: bool,
     recovery_prompt: Option<RecoveryPromptState>,
-    autosave: Option<crate::autosave::AutosaveHandle>,
+    autosave: Option<kerframe_session::autosave::AutosaveHandle>,
     autosave_target: Arc<ArcSwapOption<ActiveRecoveryTarget>>,
     recovery_root: Option<PathBuf>,
     show_welcome: bool,
@@ -1765,3 +1766,116 @@ impl App {
 
 #[cfg(test)]
 mod tests;
+
+impl App {
+    pub(in crate::app) fn schedule_settings_save(&self) {
+        kerframe_session::persist::schedule_latest(self.settings_writer.as_ref(), &self.settings);
+    }
+
+    pub(in crate::app) fn schedule_layout_save(&self) {
+        kerframe_session::persist::schedule_latest(self.layout_writer.as_ref(), &self.layout);
+    }
+
+    /// Starts the background autosave worker for explicit recovery/autosave directories.
+    /// The window runner owns the service until the event loop returns.
+    pub fn enable_autosave_paths(
+        &mut self,
+        recovery_root: PathBuf,
+        autosaves_root: PathBuf,
+    ) -> Option<AutosaveService> {
+        let config = AutosaveConfig::new(
+            recovery_root.clone(),
+            autosaves_root,
+            self.settings.general.autosave_interval_s,
+            self.settings.general.autosave_depth,
+        );
+        match AutosaveService::start(config, Arc::clone(&self.autosave_target)) {
+            Ok(service) => {
+                self.autosave = Some(service.handle());
+                self.recovery_root = Some(recovery_root);
+                tracing::info!("autosave_service_started");
+                Some(service)
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to start autosave service");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn start_default_autosave(&mut self) -> Option<AutosaveService> {
+        self.enable_autosave_paths(
+            kerframe_core::default_recovery_root(),
+            kerframe_core::default_autosaves_root(),
+        )
+    }
+
+    pub(in crate::app) fn attach_autosave_current(
+        &mut self,
+        original_path: Option<PathBuf>,
+        mark_dirty: bool,
+        replace_session: Option<PathBuf>,
+    ) {
+        let Some(handle) = self.autosave.as_ref() else {
+            return;
+        };
+        handle.attach_project(
+            Arc::clone(&self.snapshot),
+            original_path,
+            self.snapshot.revision(),
+            mark_dirty,
+            replace_session,
+        );
+    }
+
+    pub(in crate::app) fn record_autosave_op(
+        &mut self,
+        op: JournalOp,
+        snapshot: &Arc<ProjectSnapshot>,
+    ) {
+        let Some(handle) = self.autosave.as_ref() else {
+            return;
+        };
+        handle.record_change(Arc::clone(snapshot), snapshot.revision(), op);
+    }
+
+    pub(in crate::app) fn notify_autosave_saved(
+        &mut self,
+        project: &Project,
+        path: &std::path::Path,
+        revision: u64,
+    ) {
+        let Some(handle) = self.autosave.as_ref() else {
+            return;
+        };
+        let snapshot = Arc::new(ProjectSnapshot::new(revision, project.clone()));
+        handle.notify_saved(snapshot, path.to_path_buf(), revision);
+    }
+
+    pub(in crate::app) fn update_autosave_config(&mut self) {
+        let Some(handle) = self.autosave.as_ref() else {
+            return;
+        };
+        handle.update_config(
+            self.settings.general.autosave_interval_s,
+            self.settings.general.autosave_depth,
+        );
+    }
+
+    pub(in crate::app) fn flush_autosave_and_close(&mut self) {
+        let Some(handle) = self.autosave.take() else {
+            return;
+        };
+        if !handle.mark_clean_and_close(std::time::Duration::from_secs(2)) {
+            tracing::warn!("autosave worker did not acknowledge clean close");
+        }
+    }
+
+    pub(crate) fn handle_autosave_event(&mut self, event: AutosaveEvent) {
+        match event {
+            AutosaveEvent::Error(message) => {
+                self.record_action_warning(format!("Autosave failed: {message}"));
+            }
+        }
+    }
+}

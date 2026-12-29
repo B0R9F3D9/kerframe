@@ -141,7 +141,7 @@ impl App {
                 generation,
                 &path,
                 result,
-                &crate::app::import_contract::Destination::Timeline(
+                &kerframe_session::importing::Destination::Timeline(
                     self.transport.playhead_us(),
                     None,
                 ),

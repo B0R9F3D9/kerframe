@@ -96,7 +96,7 @@ pub fn save_export_template_in(
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let path = dir.join(format!("{stem}.json"));
     let json = serde_json::to_vec_pretty(config).map_err(|error| error.to_string())?;
-    crate::persist::write_atomic(&path, &json)?;
+    kerframe_session::persist::write_atomic(&path, &json)?;
     Ok(ExportTemplate {
         name: stem,
         path,

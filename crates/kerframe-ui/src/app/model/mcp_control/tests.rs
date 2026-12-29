@@ -2,14 +2,14 @@ use crate::app::{
     Action, App, Message, SafeZoneMode,
     tests::{move_test_project, test_app_with_project},
 };
-use crate::mcp_bridge::{Bridge, McpBridgeStatus};
-use crate::mcp_bridge::{UiControlError, UiEvent, UiMcpRequest as Request};
 use crate::preview_control::InteractiveEditKind;
 use crate::settings_modal::{SettingsField, SettingsMessage as Settings};
 use InteractiveEditKind::{
     DuplicateClips, FadeDrag, InspectorDrag, MarkerDrag, MoveClip, TrackGainDrag, TrimClip,
     VolumeDrag, WorkAreaDrag,
 };
+use kerframe_session::control::{Bridge, McpBridgeStatus};
+use kerframe_session::control::{UiControlError, UiEvent, UiMcpRequest as Request};
 
 use iced::{
     advanced::subscription::into_recipes,
@@ -126,7 +126,7 @@ async fn mcp_subscription_delivers_once_and_updates_open_settings()
     let (events, rx) = mpsc::channel(4);
     let (control, requests) = mpsc::channel(2);
     let bridge = Bridge::new(settings, requests, rx);
-    let mut messages = into_recipes(bridge.subscription().map(Message::Mcp))
+    let mut messages = into_recipes(super::subscription::subscription(&bridge).map(Message::Mcp))
         .pop()
         .ok_or("missing subscription")?
         .stream(Box::pin(stream::pending()));

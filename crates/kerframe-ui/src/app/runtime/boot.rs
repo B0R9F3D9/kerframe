@@ -16,7 +16,6 @@ use crate::gpu_runtime::DeviceLostHandler;
 use crate::gpu_runtime::DeviceLostMonitor;
 use crate::gpu_runtime::GpuContextSlot;
 use crate::preview_control::PreviewController;
-use crate::settings::Settings;
 use crate::theme::ThemeRegistry;
 use crate::timeline::TimelineTool;
 use crate::timeline::timeline_bound_us;
@@ -25,6 +24,7 @@ use crate::timeline_media::TimelineMediaService;
 use crate::transport::Transport;
 use iced::Task;
 use iced::widget::canvas;
+use kerframe_core::AppSettings as Settings;
 use kerframe_core::{
     ArcSwapOption, CanvasSettings, CoreError, Project, ProjectEngine, ProjectSnapshot,
 };
@@ -65,7 +65,7 @@ impl App {
     /// Boots state from `settings.json`, user themes and a blank project canvas.
     #[must_use]
     pub fn boot() -> Self {
-        let settings = crate::settings::load_or_default();
+        let settings = kerframe_session::settings_io::load_or_default();
         let mut registry = ThemeRegistry::builtin();
         if let Some(dir) = crate::theme::user_themes_dir() {
             registry.load_user_dir(&dir);
@@ -231,7 +231,7 @@ impl App {
             device_lost_handler, device_lost_handled: false,
             project_path, saved_project,
             recovered: false, recovery_prompt: None, autosave: None,
-            autosave_target: crate::autosave::active_recovery_target_slot(),
+            autosave_target: kerframe_session::autosave::active_recovery_target_slot(),
             recovery_root: None, show_welcome, unsaved_prompt: None,
             pending_destructive: None, project_settings: None,
             save_generation: 0, save_latest: Arc::new(AtomicU64::new(0)),

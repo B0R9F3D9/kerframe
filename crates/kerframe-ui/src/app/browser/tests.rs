@@ -6,8 +6,8 @@ use crate::app::browser::directory::list;
 use crate::app::runtime;
 use crate::app::tests::test_app_with_project;
 use crate::app::{App, EditorOptions, MediaMenuTarget, TopMenu, transport_end_us};
-use crate::settings::Settings;
 use crate::theme::ThemeRegistry;
+use kerframe_core::AppSettings as Settings;
 use kerframe_core::{
     AssetId, AssetMetadata, ClipId, EditSource, LinkGroupId, Track, TrackId, TrackKind,
     Transaction, Transition, TransitionAlignment, TransitionId, TransitionKind, TransitionParams,

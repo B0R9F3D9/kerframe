@@ -7,10 +7,10 @@ use kerframe_core::{
     MatchFirstClipPolicy, Project, Rational, StartupBehavior, TimeUs, TrackKind,
 };
 
-use super::{Destination, PreparedImport};
 use crate::app::{App, EditorOptions};
-use crate::settings::Settings;
 use crate::theme::ThemeRegistry;
+use kerframe_core::AppSettings as Settings;
+use kerframe_session::importing::{Destination, PreparedImport};
 
 fn metadata(kind: AssetKind, stream_count: u32, duration_us: TimeUs) -> AssetMetadata {
     let visual = kind.is_visual();

@@ -478,7 +478,8 @@ pub(super) fn open_settings_file(settings: AppSettings) -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                let path = crate::settings::settings_path().ok_or("Settings folder unavailable")?;
+                let path = kerframe_session::settings_io::settings_path()
+                    .ok_or("Settings folder unavailable")?;
                 if !path.try_exists().map_err(|e| e.to_string())? {
                     settings.save_to(&path).map_err(|e| e.to_string())?;
                 }

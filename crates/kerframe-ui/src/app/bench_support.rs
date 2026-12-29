@@ -12,8 +12,8 @@ use kerframe_core::{CanvasSettings, Project};
 
 use super::{App, EditorOptions};
 use crate::fonts;
-use crate::settings::Settings;
 use crate::theme::ThemeRegistry;
+use kerframe_core::AppSettings as Settings;
 
 const BENCH_ENTRIES: usize = 5000;
 const SCROLL_SAMPLES: usize = 101;

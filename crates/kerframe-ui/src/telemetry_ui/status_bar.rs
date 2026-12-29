@@ -1,5 +1,4 @@
 use super::{App, Element, Fill, Message, button, bytes, container, row, style, text};
-use crate::mcp_bridge::McpBridgeStatus as Mcp;
 use crate::{
     app::{ElidedText, elided},
     fonts,
@@ -7,6 +6,7 @@ use crate::{
 use iced::widget::tooltip;
 use iced::{Alignment, Length, widget::space};
 use kerframe_core::ZeroCopyPath;
+use kerframe_session::control::McpBridgeStatus as Mcp;
 
 impl App {
     pub(crate) fn preview_failure(&self) -> Option<String> {

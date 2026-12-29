@@ -8,21 +8,21 @@ use crate::app::Message;
 use crate::app::PlaybackFactory;
 use crate::app::browser;
 use crate::app::runtime::update;
-use crate::autosave::{AutosaveEvent, AutosaveHandle};
 use crate::fonts;
 use crate::gpu_runtime::DeviceLostHandler;
 use crate::gpu_runtime::DeviceLostInfo;
 use crate::gpu_runtime::DeviceLostMonitor;
 use crate::gpu_runtime::GpuContextSlot;
 use crate::gpu_runtime::install_gpu_hooks;
-use crate::settings::Settings;
 use crate::theme::ThemeRegistry;
 use crate::timeline_media::TimelineMediaService;
 use crate::transport::Transport;
 use crate::transport::TransportPlaybackEvent;
 use crate::transport::transport_monotonic_ns;
 use iced::Subscription;
+use kerframe_core::AppSettings as Settings;
 use kerframe_core::{ArcSwapOption, GpuAdapterPolicy, ProjectSnapshot};
+use kerframe_session::autosave::{AutosaveEvent, AutosaveHandle};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -406,7 +406,7 @@ pub(crate) fn run_application(
 }
 
 pub(crate) fn load_boot_assets() -> (Settings, ThemeRegistry) {
-    let settings = crate::settings::load_or_default();
+    let settings = kerframe_session::settings_io::load_or_default();
     let mut registry = ThemeRegistry::builtin();
     if let Some(dir) = crate::theme::user_themes_dir() {
         registry.load_user_dir(&dir);
@@ -572,7 +572,7 @@ pub fn run_editor_with_diagnostics_and_export(
     diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
     export_bridge: Option<crate::export_modal::ExportBridge>,
     restart_session: Option<std::path::PathBuf>,
-    mcp: Option<crate::mcp_bridge::Bridge>,
+    mcp: Option<kerframe_session::control::Bridge>,
 ) -> iced::Result {
     let (settings, registry) = load_boot_assets();
     let policy = settings.hardware.gpu_adapter.clone();
@@ -648,7 +648,8 @@ impl App {
             self.mcp_bridge
                 .as_ref()
                 .map_or_else(Subscription::none, |bridge| {
-                    bridge.subscription().map(Message::Mcp)
+                    crate::app::model::mcp_control::subscription::subscription(bridge)
+                        .map(Message::Mcp)
                 }),
             self.hud_subscription(),
         ];

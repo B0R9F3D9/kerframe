@@ -5,13 +5,13 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::app::browser::Event as BrowserEvent;
-use crate::app::import_contract::Destination;
-use crate::app::importing::PreparedImport;
 use kerframe_audio::{AudioChunk, AudioError, AudioSourceProvider, OfflineMixer};
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioStreamInfo, Clip, ClipId,
     MatchFirstClipPolicy, StartupBehavior, TimeUs, TrackId, TrackKind, us_to_sample,
 };
+use kerframe_session::importing::Destination;
+use kerframe_session::importing::PreparedImport;
 
 fn audio_stream(stream_index: u32, language: Option<&str>) -> AudioStreamInfo {
     AudioStreamInfo {
