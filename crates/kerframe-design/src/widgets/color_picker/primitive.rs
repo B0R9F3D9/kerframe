@@ -12,7 +12,10 @@ use iced::widget::shader::{Pipeline, Primitive, Viewport};
 use crate::theme::ThemeTokens;
 use crate::widgets::gpu_instances::GpuInstances;
 
-pub(crate) const COLOR_PICKER_WGSL: &str = include_str!("../../../shaders/color_picker.wgsl");
+pub(crate) const COLOR_PICKER_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/color_picker.wgsl"
+));
 
 static NEXT_PICKER_ID: AtomicU64 = AtomicU64::new(1);
 

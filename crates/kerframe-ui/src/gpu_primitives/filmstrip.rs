@@ -29,7 +29,10 @@ impl FilmstripInstance {
     }
 }
 
-pub(crate) const FILMSTRIP_WGSL: &str = include_str!("../../../../shaders/filmstrip.wgsl");
+pub(crate) const FILMSTRIP_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/filmstrip.wgsl"
+));
 
 pub struct FilmstripPipeline<const ATLAS: u8 = 0> {
     pipeline: wgpu::RenderPipeline,

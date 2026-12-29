@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 use crate::widgets::gpu_instances::GpuInstances;
 
 pub(super) const RING_FRAME_STEP: Duration = Duration::from_millis(33);
-pub(crate) const TOAST_RING_WGSL: &str = include_str!("../../../shaders/toast_ring.wgsl");
+pub(crate) const TOAST_RING_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/toast_ring.wgsl"
+));
 
 #[derive(Default)]
 pub(super) struct RingState {

@@ -1,7 +1,7 @@
 //! WGSL shader sources embedded with `include_str!` and the uniform buffer layouts shared
 //! with those shaders.
 //!
-//! Every shader lives in the workspace-level `shaders/` directory and is pure WGSL (no WESL).
+//! Every shader lives in the crate-local `shaders/` directory and is pure WGSL (no WESL).
 //! Uniform structs use only `vec4` rows so the Rust `#[repr(C)]` layout matches WGSL's uniform
 //! and storage address space alignment rules exactly; unit tests below pin the byte sizes.
 //!
@@ -24,41 +24,66 @@
 
 /// Input Convert Pass for 8-bit NV12 / YUV420P / YUVA420P / Gray -> linear `Rgba16Float`.
 /// Specialized per format through `override FORMAT_KIND` (0 NV12, 1 YUV420P, 2 YUVA420P, 3 Gray).
-pub const INPUT_YUV8_WGSL: &str = include_str!("../../../../shaders/input_yuv8.wgsl");
+pub const INPUT_YUV8_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/input_yuv8.wgsl"
+));
 /// Input Convert Pass for 10-bit P010 via `R16Unorm`/`Rg16Unorm` (requires
 /// `Features::TEXTURE_FORMAT_16BIT_NORM`) -> linear `Rgba16Float`.
-pub const INPUT_P010_WGSL: &str = include_str!("../../../../shaders/input_p010.wgsl");
+pub const INPUT_P010_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/input_p010.wgsl"
+));
 /// Input Convert Pass for 10-bit P010 fallback via `R16Uint`/`Rg16Uint` (shifts `>> 6`, masks
 /// `& 0x3FF`, normalizes `/ 1023`, manual bilinear chroma) -> linear `Rgba16Float`.
-pub const INPUT_P010_U32_WGSL: &str = include_str!("../../../../shaders/input_p010_u32.wgsl");
+pub const INPUT_P010_U32_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/input_p010_u32.wgsl"
+));
 /// Input Convert Pass for RGBA8/BGRA/ARGB/ABGR straight-alpha sRGB -> linear premultiplied
 /// `Rgba16Float`, specialized per channel order through `override CHANNEL_ORDER`. Opaque
 /// RGBA/BGRA uploads directly to an sRGB texture and bypasses this shader.
-pub const INPUT_RGBA_WGSL: &str = include_str!("../../../../shaders/input_rgba.wgsl");
+pub const INPUT_RGBA_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/input_rgba.wgsl"
+));
 /// Layer Uber-Shader: transform, crop, rotation, SDF rounded corners, border, opacity,
 /// placeholder, `FAST_PATH`/`IS_PLACEHOLDER` override specializations, storage-buffer layer
 /// parameters and the W3C Multiply backdrop path (pipeline override `BACKDROP_MULTIPLY`) over a
 /// screen-space AABB scratch copy of the work texture.
-pub const LAYER_WGSL: &str = include_str!("../../../../shaders/layer.wgsl");
+pub const LAYER_WGSL: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/layer.wgsl"));
 /// Mip-chain downsample pass: fullscreen triangle with linear filtering from mip N-1 to mip N.
-pub const MIPGEN_WGSL: &str = include_str!("../../../../shaders/mipgen.wgsl");
+pub const MIPGEN_WGSL: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/mipgen.wgsl"));
 /// Output Compute Pass (aligned fast path: `width % 4 == 0` for NV12/P010/Y10,
 /// `width % 8 == 0` for YUV420P): dense little-endian non-atomic stores, deterministic IGN dithering
 /// and exact sRGB OETF without buffer aliasing.
-pub const OUTPUT_WGSL: &str = include_str!("../../../../shaders/output.wgsl");
+pub const OUTPUT_WGSL: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/output.wgsl"));
 /// Output Compute Pass fallback for YUV widths outside the non-atomic stride alignment
 /// (`width % 4 == 2` for NV12/P010/Y10 or `!width.is_multiple_of(8)` for YUV420P).
-pub const OUTPUT_ATOMIC_WGSL: &str = include_str!("../../../../shaders/output_atomic.wgsl");
+pub const OUTPUT_ATOMIC_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/output_atomic.wgsl"
+));
 /// Tier-1 direct HW storage-texture output pass for 8-bit `NV12` (`R8Unorm` + `Rg8Unorm`).
-pub const OUTPUT_SURFACE_NV12_WGSL: &str =
-    include_str!("../../../../shaders/output_surface_nv12.wgsl");
+pub const OUTPUT_SURFACE_NV12_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/output_surface_nv12.wgsl"
+));
 /// Tier-1 direct HW storage-texture output pass for 10-bit `P010` (`R16Unorm` + `Rg16Unorm`).
-pub const OUTPUT_SURFACE_P010_WGSL: &str =
-    include_str!("../../../../shaders/output_surface_p010.wgsl");
+pub const OUTPUT_SURFACE_P010_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/output_surface_p010.wgsl"
+));
 /// Preview render-pass output into the shared `Rgba8UnormSrgb` slot textures: samples the
 /// linear premultiplied `Rgba16Float` work texture and writes linear premultiplied RGBA
 /// clamped to `[0, 1]`, which the hardware sRGB target encodes on store.
-pub const OUTPUT_PREVIEW_WGSL: &str = include_str!("../../../../shaders/output_preview.wgsl");
+pub const OUTPUT_PREVIEW_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/output_preview.wgsl"
+));
 
 /// Packs a 4-component `f32` row. Used by all uniform structs to mirror WGSL `vec4<f32>`.
 pub type RowF32 = [f32; 4];

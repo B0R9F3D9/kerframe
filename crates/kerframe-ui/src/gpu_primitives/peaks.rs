@@ -29,7 +29,8 @@ impl PeakInstance {
     }
 }
 
-pub(crate) const PEAKS_WGSL: &str = include_str!("../../../../shaders/peaks.wgsl");
+pub(crate) const PEAKS_WGSL: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/peaks.wgsl"));
 
 pub struct PeaksPipeline {
     pipeline: wgpu::RenderPipeline,

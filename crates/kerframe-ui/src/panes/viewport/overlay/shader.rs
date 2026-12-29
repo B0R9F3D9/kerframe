@@ -10,7 +10,10 @@ use iced::widget::shader::{Pipeline, Primitive, Viewport};
 use iced::{Color, Rectangle};
 use kerframe_core::Vec2;
 
-pub const PLAYER_OVERLAY_WGSL: &str = include_str!("../../../../../../shaders/player_overlay.wgsl");
+pub const PLAYER_OVERLAY_WGSL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/shaders/player_overlay.wgsl"
+));
 
 static NEXT_OVERLAY_ID: AtomicU64 = AtomicU64::new(1);
 
