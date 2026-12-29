@@ -18,10 +18,33 @@ Kerframe — нативный кроссплатформенный NLE на Rust
 - `kerframe-audio` → `kerframe-core`
 - `kerframe-render` → `kerframe-core`, `kerframe-media`
 - `kerframe-mcp` → `kerframe-core` только (`rmcp` + async trait `McpHost`)
-- `kerframe-ui` → `kerframe-core`, `kerframe-media`, `kerframe-render`, `kerframe-audio` (без `kerframe-mcp`)
-- `kerframe-cli` → все крейты (composition root: бинарник `kerframe`, проводка UI/MCP, адаптер PCM, `ExportService`)
-- **FFI:** весь `rsmpeg`/FFmpeg-FFI — только в `kerframe-media` (`kerframe-render`/`kerframe-audio`/`kerframe-cli` используют безопасные API `FramePayload`, `MediaEncoder`, PCM-блоки); платформенный `unsafe` вне `kerframe-media` допускается только точечно для `wgpu::hal`, DXGI/D3D12 interop Windows-экспорта (`kerframe-render`) и OS/Win32-телеметрии (под `#[expect(unsafe_code)]`). Полный экспортный цикл принадлежит `kerframe-render::export`; `ExportService` собирает зависимости и прокидывает статус. На Windows экспорт всегда рендерит через `wgpu DX12`: нативный `AV_PIX_FMT_D3D12` при прямой поддержке энкодера либо один Shared NT Handle только на финальном кольце 3–4 текстур `NV12`/`P010` (промежуточные `Rgba16Float` остаются в DX12 с DCC), иначе pinned staging.
+- `kerframe-session` → `kerframe-core`, `kerframe-media`, `kerframe-audio`, `kerframe-render`. Исключены `iced*`, `kerframe-design`, `kerframe-ui`, `kerframe-mcp`, `rmcp`, `rfd`, `clap`, `anyhow`.
+- `kerframe-design` → нет зависимостей от `kerframe-*`.
+- `kerframe-ui` → `kerframe-core`, `kerframe-media`, `kerframe-render`, `kerframe-audio`, `kerframe-session`, `kerframe-design`. Исключены `kerframe-cli`, `kerframe-mcp`, `rmcp`.
+- `kerframe-cli` → `kerframe-core`, `kerframe-media`, `kerframe-audio`, `kerframe-render`, `kerframe-session`, `kerframe-ui`, `kerframe-mcp`.
+
+Подробные границы и проводка сервисов — [ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.2–4.4.
+
+- **FFI:** весь `rsmpeg`/FFmpeg-FFI — только в `kerframe-media` (`kerframe-render`/`kerframe-audio`/`kerframe-session`/`kerframe-cli` используют безопасные API `FramePayload`, `MediaEncoder`, PCM-блоки); платформенный `unsafe` вне `kerframe-media` допускается только точечно для `wgpu::hal`, DXGI/D3D12 interop Windows-экспорта (`kerframe-render`) и OS/Win32-телеметрии (под `#[expect(unsafe_code)]`). Полный экспортный цикл принадлежит `kerframe-render::export`; `kerframe_session::ExportService` собирает зависимости и прокидывает статус. На Windows экспорт всегда рендерит через `wgpu DX12`: нативный `AV_PIX_FMT_D3D12` при прямой поддержке энкодера либо один Shared NT Handle только на финальном кольце 3–4 текстур `NV12`/`P010` (промежуточные `Rgba16Float` остаются в DX12 с DCC), иначе pinned staging.
 - **Общие DTO:** `ExportConfig`, `ExportPreset`, `ExportCommand`, `ExportStatus`, `EncoderInfo`, `AudioPeaks` определены один раз в `kerframe-core`.
+
+### Слои `kerframe-ui/src/`
+
+| Уровень | Модули                                                     | Ответственность                                                         |
+| ------- | ---------------------------------------------------------- | ----------------------------------------------------------------------- |
+| 0       | `format`, `boot`, `commands`, `protocol`, `gpu_primitives` | Форматирование, запуск платформы и GPU, команды, сообщения, примитивы   |
+| 1       | `panes/`, `modals/`                                        | Панели и диалоги на основе уровня 0 и виджетов `kerframe-design`        |
+| 2       | `app/`                                                     | Состояние редактора, подписки, обработка событий и сборка представления |
+
+Зависимости направлены от верхних уровней к нижним. `make check-dag` запрещает атрибуты `#[path]` во всём `src/`, ссылки `crate::app` и реализации `impl App` вне `app/`, типы `Element<…>` в `app/update/`. Сборка виджетов относится к `app/view/`.
+
+### Куда добавлять функциональность
+
+- Модель эффектов, масок и субтитров, валидация и команды проекта — `kerframe-core`.
+- Декод и кодеки — `kerframe-media`, DSP — `kerframe-audio`, композитинг — `kerframe-render`. WGSL хранится в `crates/kerframe-{render,design,ui}/shaders/` у владельца пайплайна.
+- Оркестрация без GUI, кэши сессии, импорт, воспроизведение и экспорт — `kerframe-session`. Каналы MCP находятся в `control`, управление превью — в `playback::preview_control`, экспорт — в `export`.
+- Общие виджеты и темы — `kerframe-design`. Панели, модальные окна и их интеграция — `crates/kerframe-ui/src/{panes,modals,app}/`.
+- MCP-протокол и инструменты — `kerframe-mcp`. Реализация `McpHost`, команды CLI и сборка приложения — `kerframe-cli`.
 
 ## Non-Goals (Never Implement)
 
@@ -48,18 +71,19 @@ Kerframe — нативный кроссплатформенный NLE на Rust
 - В спеках и комментариях кода фиксируется только актуальный целевой контракт; история переписки («перенесено из Фазы X», «вместо старого Y», «раньше было Z», «чтобы не писать дважды», «эквивалент X») запрещена.
 - Запрещены ИИ-шаблоны и защитные оговорки («это X, а не Y», «никакого Electron/веб-прослоек», «не вслепую», «5 систем, 1 программа», рекламные эпитеты, вводная вода); писать прямо, что система делает.
 - Строгий SSOT: факт, структура или список полей описываются ровно в одном профильном документе, в остальных — только ссылка. Номера фаз и задач живут только в `docs/ROADMAP.md`.
-- Комментарии в коде объясняют только *почему* (инварианты, unsafe/FFI-контракты, неочевидная математика/layout GPU); пересказ кода и changelog-заметки запрещены.
+- Комментарии в коде объясняют только _почему_ (инварианты, unsafe/FFI-контракты, неочевидная математика/layout GPU); пересказ кода и changelog-заметки запрещены.
 - После правок документации перепроверять ссылки на разделы и актуальность имён типов/структур во всех файлах.
 
 ## Agent Code Hygiene
 
 - Отделять пустой строкой валидацию, подготовку, действие и возврат результата, методы и фазы Arrange / Act / Assert в тестах. Не добавлять комментарии-заголовки для разделения шагов. Импорты `use` размещать на уровне модуля.
 - Сохранять читаемый симметричный `match`. Для раннего выхода использовать `let ... else` или `?`. Не дробить связную функцию на одноразовые хелперы с пятью и более параметрами ради лимита строк.
-- Мягкие бюджеты: файл до ~1000 строк, функция до 100 строк, каталог модуля до ~12 записей; при превышении делить по предметным границам, не механически. Не расширять уже переполненные каталоги (`kerframe-core/src`, `kerframe-audio/src`, `kerframe-cli/src/bench.rs` + `bench/tests.rs`) без выделения нового модуля.
+- Для продакшн-файлов `kerframe-ui` ориентир 300–900 строк, жёсткий потолок 1200. Для остальных крейтов ориентир до 1000 строк на файл. Функции до 100 строк и каталоги до 12 записей — мягкие бюджеты. Делить по предметным границам. Не расширять уже переполненные каталоги (`kerframe-core/src`, `kerframe-audio/src`, `kerframe-cli/src/bench/`) без выделения нового модуля.
 - Модуль-каталог оформляется как `foo/mod.rs` с предметными дочерними файлами; не смешивать `foo.rs` и `foo/` для одного модуля.
 - Не добавлять тривиальные геттеры/сеттеры и не раскрывать приватные поля ради обхода линта или «уменьшения связности»; исправлять владение и API либо фиксировать узкое исключение с причиной.
 - В тестах не ждать реальные таймеры (`sleep`/wall-clock); использовать управляемые часы, ручные события и детерминированные дедлайны.
-- Не создавать механические файлы `part1.rs`, `part2.rs`, ... : новые файлы и тесты именовать по предметной области; существующие `partN` не расширять.
+- Именовать модули и тесты по предметной области. Запрещены `partN.rs`, `part_*.rs`, `tests_3xx.rs`, `taskN.rs` и числовые суффиксы по номеру задачи.
+- Не создавать каталоги `support/`, `utils/`, `helpers/`, `misc/` и файлы `*_support.rs`. Исключения — `test_support.rs` под `#[cfg(test)]` и `bench_support.rs` для бенчмарков.
 - `.githooks/pre-commit` запускает быстрый контур (`fmt-check`, `check-dag`, `deslop`); `.githooks/pre-push` и обязательный финальный шаг агента — полный `make gate` с исправлением всех падений.
 
 ## Workflow
@@ -76,6 +100,6 @@ Kerframe — нативный кроссплатформенный NLE на Rust
 make gate
 ```
 
-Он покрывает `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, проверку DAG, `deslop-please`, `cargo deny check` и `cargo machete`.
+Он покрывает `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `make check-dag` для workspace и модулей UI, `deslop-please`, `cargo deny check` и `cargo machete`.
 
 **Лицензия:** проект и документация — MIT (`LICENSE`). Официальные релизы используют LGPL-сборку FFmpeg (shared libs, без `libx264`/`libx265`); GPLv3-сборка FFmpeg допустима только локально.

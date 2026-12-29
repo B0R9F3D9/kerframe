@@ -87,54 +87,66 @@ check-ffmpeg: ## Verify pkg-config resolves FFmpeg 8 (libavcodec 62.x)
 	esac
 
 # kerframe-render reaches rsmpeg/rusty_ffmpeg transitively through kerframe-media, so its
-# FFmpeg ban is checked on direct dependencies while all other edges use the full tree.
-check-dag: ## Enforce workspace crate dependency rules
+# FFmpeg ban applies to direct dependencies. CLI reaches design only through UI.
+check-dag: ## Enforce workspace dependencies and UI module boundaries
 	@set -eu; \
 	fail=0; \
+	checked=""; \
 	tree_deps() { \
 		crate="$$1"; depth="$$2"; \
-		if [ -n "$$depth" ]; then \
-			$(CARGO) tree -p "$$crate" --edges normal --depth "$$depth" --prefix none --no-dedupe -f '{p}' | awk '{print $$1}' | sort -u; \
-		else \
-			$(CARGO) tree -p "$$crate" --edges normal --prefix none --no-dedupe -f '{p}' | awk '{print $$1}' | sort -u; \
-		fi; \
+		set -- -p "$$crate" --all-features --edges normal --prefix none -f '{p}'; \
+		if [ -n "$$depth" ]; then set -- "$$@" --depth "$$depth"; fi; \
+		tree="$$($(CARGO) tree "$$@")" || exit 1; \
+		printf '%s\n' "$$tree" | awk 'NF {print $$1}' | sort -u; \
 	}; \
 	check_internal() { \
-		crate="$$1"; allowed="$$2"; name="$$3"; \
-		bad="$$(tree_deps "$$crate" "" | grep -E '^kerframe-' | grep -Ev "$$allowed" || true)"; \
+		checked="$$checked $$1"; \
+		deps="$$(tree_deps "$$1" "")"; \
+		bad="$$(printf '%s\n' "$$deps" | grep -E '^kerframe-' | grep -Ev "$$2" || true)"; \
 		if [ -n "$$bad" ]; then \
-			echo "DAG violation: $$name has disallowed internal dependencies:"; \
+			echo "DAG violation: $$1 has disallowed internal dependencies:"; \
 			echo "$$bad"; \
 			fail=1; \
 		fi; \
 	}; \
 	check_forbidden() { \
-		crate="$$1"; pattern="$$2"; name="$$3"; depth="$$4"; \
-		bad="$$(tree_deps "$$crate" "$$depth" | grep -E "$$pattern" || true)"; \
+		deps="$$(tree_deps "$$1" "$$3")"; \
+		bad="$$(printf '%s\n' "$$deps" | grep -E "$$2" || true)"; \
 		if [ -n "$$bad" ]; then \
-			echo "DAG violation: $$name pulled forbidden dependencies:"; \
+			echo "DAG violation: $$1 pulled forbidden dependencies:"; \
 			echo "$$bad"; \
 			fail=1; \
 		fi; \
 	}; \
-	check_internal kerframe-core '^kerframe-core$$' kerframe-core; \
-	check_forbidden kerframe-core '^(wgpu|wgpu-.*|rsmpeg|rusty_ffmpeg|ffmpeg-.*|iced.*|cpal|tokio|rmcp)$$' kerframe-core ""; \
-	check_internal kerframe-mcp '^kerframe-(core|mcp)$$' kerframe-mcp; \
-	check_forbidden kerframe-mcp '^(wgpu|wgpu-.*|rsmpeg|rusty_ffmpeg|ffmpeg-.*|iced.*|cpal)$$' kerframe-mcp ""; \
-	check_internal kerframe-design '^kerframe-design$$' kerframe-design; \
-	check_forbidden kerframe-design '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|cpal|rmcp|rfd|clap|anyhow)$$' kerframe-design ""; \
-	check_internal kerframe-session '^kerframe-(core|media|audio|render|session)$$' kerframe-session; \
-	check_forbidden kerframe-session '^(iced.*|kerframe-design|kerframe-mcp|rmcp|rfd|clap|anyhow)$$' kerframe-session ""; \
-	check_internal kerframe-media '^kerframe-(core|media)$$' kerframe-media; \
-	check_forbidden kerframe-media '^(wgpu|wgpu-.*|iced.*|cpal|rmcp)$$' kerframe-media ""; \
-	check_internal kerframe-audio '^kerframe-(core|audio)$$' kerframe-audio; \
-	check_forbidden kerframe-audio '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|wgpu|wgpu-.*|iced.*|kerframe-render|kerframe-media|kerframe-ui|kerframe-mcp)$$' kerframe-audio ""; \
-	check_internal kerframe-render '^kerframe-(core|media|render)$$' kerframe-render; \
-	check_forbidden kerframe-render '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|cpal|iced.*|kerframe-audio|kerframe-ui|kerframe-mcp)$$' kerframe-render 1; \
-	check_forbidden kerframe-render '^(cpal|iced.*|kerframe-audio|kerframe-ui|kerframe-mcp)$$' kerframe-render ""; \
-	check_forbidden kerframe-ui '^(kerframe-cli|kerframe-mcp|rmcp)$$' kerframe-ui ""; \
-	if [ "$$fail" -ne 0 ]; then exit 1; fi; \
-	echo "DAG OK: crate dependency rules satisfied"
+	check_internal kerframe-core '^kerframe-core$$'; \
+	check_forbidden kerframe-core '^(wgpu|wgpu-.*|rsmpeg|rusty_ffmpeg|ffmpeg-.*|iced.*|cpal|tokio|rmcp)$$' ""; \
+	check_internal kerframe-mcp '^kerframe-(core|mcp)$$'; \
+	check_forbidden kerframe-mcp '^(wgpu|wgpu-.*|rsmpeg|rusty_ffmpeg|ffmpeg-.*|iced.*|cpal)$$' ""; \
+	check_internal kerframe-design '^kerframe-design$$'; \
+	check_forbidden kerframe-design '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|cpal|rmcp|rfd|clap|anyhow)$$' ""; \
+	check_internal kerframe-session '^kerframe-(core|media|audio|render|session)$$'; \
+	check_forbidden kerframe-session '^(iced.*|kerframe-design|kerframe-mcp|rmcp|rfd|clap|anyhow)$$' ""; \
+	check_internal kerframe-media '^kerframe-(core|media)$$'; \
+	check_forbidden kerframe-media '^(wgpu|wgpu-.*|iced.*|cpal|rmcp)$$' ""; \
+	check_internal kerframe-audio '^kerframe-(core|audio)$$'; \
+	check_forbidden kerframe-audio '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|wgpu|wgpu-.*|iced.*|kerframe-render|kerframe-media|kerframe-ui|kerframe-mcp)$$' ""; \
+	check_internal kerframe-render '^kerframe-(core|media|render)$$'; \
+	check_forbidden kerframe-render '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|cpal|iced.*|kerframe-audio|kerframe-ui|kerframe-mcp)$$' 1; \
+	check_forbidden kerframe-render '^(cpal|iced.*|kerframe-audio|kerframe-ui|kerframe-mcp)$$' ""; \
+	check_internal kerframe-ui '^kerframe-(core|media|audio|render|session|design|ui)$$'; \
+	check_forbidden kerframe-ui '^(kerframe-cli|kerframe-mcp|rmcp)$$' ""; \
+	check_internal kerframe-cli '^kerframe-(core|media|audio|render|session|design|ui|mcp|cli)$$'; \
+	check_forbidden kerframe-cli '^kerframe-design$$' 1; \
+	workspace="$$($(CARGO) tree --workspace --edges normal --depth 0 --prefix none -f '{p}')"; \
+	members="$$(printf '%s\n' "$$workspace" | awk 'NF {print $$1}' | sort -u)"; \
+	if [ "$$members" != "$$(printf '%s\n' $$checked | sort -u)" ]; then \
+		echo "DAG violation: workspace members differ from checked crates:"; \
+		echo "$$members"; \
+		exit 1; \
+	fi; \
+	if [ "$$fail" -ne 0 ]; then exit 1; fi
+	@find crates/kerframe-ui/src -type f -name '*.rs' -exec awk -f scripts/check-ui.awk {} +
+	@echo "DAG OK: workspace dependencies and UI module boundaries"
 
 check-wgpu: ## Ensure exactly one wgpu version (and one major) in the workspace
 	@set -eu; \

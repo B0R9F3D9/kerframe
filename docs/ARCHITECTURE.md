@@ -36,20 +36,20 @@
 
 ## 3. Технологический стек
 
-| Слой           | Технологии                                                                                                         | Роль                                                                                                                                                                                                         |
-| :------------- | :----------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Язык           | Rust (Edition 2024, stable)                                                                                        | Вся кодовая база                                                                                                                                                                                             |
-| GUI            | `iced` 0.14+ (`vendor/iced_wgpu` через `[patch.crates-io]`, `DeviceFactory` единого устройства)                    | Интерфейс, двухслойный `Canvas` таймлайна, `shader::Primitive` плеера с `wgpu::TextureView` без копий и GPU-`Primitive` вейвформ/filmstrip                                                                   |
-| GPU            | `wgpu` 27 + WGSL (чистый WGSL, build-time склейка общих модулей; все исходники в `shaders/*.wgsl`, `include_str!`) | Композитинг, конвертация цвета, эффекты, текст, превью и экспорт                                                                                                                                             |
-| Медиа          | `rsmpeg` (FFmpeg 8.x C API)                                                                                        | Декод, probe, HW-декод, аудио → `f32` PCM, `.peaks`, энкодер/муксер, прокси, remux; весь FFI/`unsafe` — в `kerframe-media`                                                                                   |
-| Аудио          | `rubato`, `signalsmith-stretch`/WSOLA, `cpal`, `rtrb`                                                              | DSP-микшер `f32`, ресемплинг/varispeed, pitch-preserved stretch, живой LUFS-метр и 2-pass нормализация, ducking, lock-free вывод                                                                             |
-| Текст          | `cosmic-text` + `tiny-skia` (или `vello`)                                                                          | Растеризация субтитров/плашек в `wgpu::Texture`                                                                                                                                                              |
-| Данные         | `serde`, `serde_json`                                                                                              | `.kerframe.json`, команды, темы, настройки                                                                                                                                                                   |
-| Диалоги файлов | `rfd` (асинхронный API)                                                                                            | Нативные диалоги `Open`/`Save As`/`Relink Missing Media`/`l3_cache_dir`/`Export Still Frame`/путь экспорта; вызываются асинхронно, не блокируют UI-поток и не требуют прав на запись до подтверждения выбора |
-| MCP            | `rmcp`                                                                                                             | Локальный сервер и async trait `McpHost`                                                                                                                                                                     |
-| Асинхронность  | `tokio`, `rayon`, OS-треды                                                                                         | Фоновые задачи, IPC/MCP, декод, DSP, экспорт                                                                                                                                                                 |
-| Диагностика    | `tracing`, `tracing-appender`, `directories`                                                                       | Ротация логов по сессиям, стартовый баннер, `kerframe doctor`, crash-recovery                                                                                                                                |
-| Аллокатор      | `mimalloc` (в `kerframe-cli`)                                                                                      | Снижение фрагментации/page-fault на 4K-потоках                                                                                                                                                               |
+| Слой           | Технологии                                                                                      | Роль                                                                                                                                                                                                         |
+| :------------- | :---------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Язык           | Rust (Edition 2024, stable)                                                                     | Вся кодовая база                                                                                                                                                                                             |
+| GUI            | `iced` 0.14+ (`vendor/iced_wgpu` через `[patch.crates-io]`, `DeviceFactory` единого устройства) | Интерфейс, двухслойный `Canvas` таймлайна, `shader::Primitive` плеера с `wgpu::TextureView` без копий и GPU-`Primitive` вейвформ/filmstrip                                                                   |
+| GPU            | `wgpu` 27 + WGSL (`crates/kerframe-{render,design,ui}/shaders/*.wgsl`, `include_str!`)          | Композитинг, конвертация цвета, эффекты, текст, превью и экспорт                                                                                                                                             |
+| Медиа          | `rsmpeg` (FFmpeg 8.x C API)                                                                     | Декод, probe, HW-декод, аудио → `f32` PCM, `.peaks`, энкодер/муксер, прокси, remux; весь FFI/`unsafe` — в `kerframe-media`                                                                                   |
+| Аудио          | `rubato`, `signalsmith-stretch`/WSOLA, `cpal`, `rtrb`                                           | DSP-микшер `f32`, ресемплинг/varispeed, pitch-preserved stretch, живой LUFS-метр и 2-pass нормализация, ducking, lock-free вывод                                                                             |
+| Текст          | `cosmic-text` + `tiny-skia` (или `vello`)                                                       | Растеризация субтитров/плашек в `wgpu::Texture`                                                                                                                                                              |
+| Данные         | `serde`, `serde_json`                                                                           | `.kerframe.json`, команды, темы, настройки                                                                                                                                                                   |
+| Диалоги файлов | `rfd` (асинхронный API)                                                                         | Нативные диалоги `Open`/`Save As`/`Relink Missing Media`/`l3_cache_dir`/`Export Still Frame`/путь экспорта; вызываются асинхронно, не блокируют UI-поток и не требуют прав на запись до подтверждения выбора |
+| MCP            | `rmcp`                                                                                          | Локальный сервер и async trait `McpHost`                                                                                                                                                                     |
+| Асинхронность  | `tokio`, `rayon`, OS-треды                                                                      | Фоновые задачи, IPC/MCP, декод, DSP, экспорт                                                                                                                                                                 |
+| Диагностика    | `tracing`, `tracing-appender`, `directories`                                                    | Ротация логов по сессиям, стартовый баннер, `kerframe doctor`, crash-recovery                                                                                                                                |
+| Аллокатор      | `mimalloc` (в `kerframe-cli`)                                                                   | Снижение фрагментации/page-fault на 4K-потоках                                                                                                                                                               |
 
 ### GPU-бэкенды редактора
 
@@ -77,11 +77,11 @@ kerframe/
 ├── Cargo.toml
 ├── LICENSE                  # MIT
 ├── README.md
-├── shaders/                 # WGSL-исходники и общие модули (build-time склейка)
 ├── assets/
 │   ├── fonts/               # Geist / Geist Mono
 │   └── themes/              # Встроенные JSON-темы
 ├── scripts/
+│   ├── check-ui.awk             # границы модулей kerframe-ui
 │   ├── ffmpeg8_rpath.rs         # общий build.rs-хелпер link-search/rpath для Linux-таргета
 │   ├── pkg-config-ffmpeg8.sh    # маршрутизация pkg-config на локальный FFmpeg 8.x (Linux/macOS)
 │   ├── setup-ffmpeg-linux.sh    # pinned LGPL shared FFmpeg 8.x для Linux x64
@@ -96,35 +96,43 @@ kerframe/
     ├── kerframe-media/      # rsmpeg: декод/probe/энкодер/муксер, HW, кэш, .peaks, прокси
     ├── kerframe-render/     # wgpu-композитор, шейдеры, текст, kerframe-render::export
     ├── kerframe-audio/      # f32 DSP-микшер, rubato, cpal playback, offline-микс
-    ├── kerframe-ui/         # Iced GUI: плеер, таймлайн, инспектор, HUD, темы
+    ├── kerframe-session/    # I/O проекта, автосохранение, импорт, превью, экспорт, каналы управления
+    ├── kerframe-design/     # темы, стили, шрифты, общие виджеты и их WGSL
+    ├── kerframe-ui/         # Iced GUI, панели, диалоги, App, WGSL плеера и таймлайна
     ├── kerframe-mcp/        # rmcp-сервер + async trait McpHost
-    └── kerframe-cli/        # Composition root: бинарник kerframe, ExportService, CLI
+    └── kerframe-cli/        # бинарник kerframe, запуск редактора, CLI и реализация McpHost
 ```
 
 ### 4.2 Матрица зависимостей
+
+Стрелка обозначает прямую зависимость внутри workspace. `make check-dag` сверяет состав workspace и проверяет дерево обычных зависимостей с `--all-features`.
 
 - `kerframe-core` → нет внутренних зависимостей (0 GPU / FFmpeg / Iced / MCP).
 - `kerframe-media` → `kerframe-core`.
 - `kerframe-audio` → `kerframe-core`.
 - `kerframe-render` → `kerframe-core`, `kerframe-media`.
 - `kerframe-mcp` → только `kerframe-core` (+ `rmcp`/`tokio`/`serde`; без GPU, FFmpeg, Iced, audio, UI).
-- `kerframe-ui` → `kerframe-core`, `kerframe-media`, `kerframe-render`, `kerframe-audio` (без `kerframe-mcp`).
-- `kerframe-cli` → все крейты.
+- `kerframe-session` → `kerframe-core`, `kerframe-media`, `kerframe-audio`, `kerframe-render`.
+- `kerframe-design` → нет внутренних зависимостей.
+- `kerframe-ui` → `kerframe-core`, `kerframe-media`, `kerframe-render`, `kerframe-audio`, `kerframe-session`, `kerframe-design`.
+- `kerframe-cli` → `kerframe-core`, `kerframe-media`, `kerframe-audio`, `kerframe-render`, `kerframe-session`, `kerframe-ui`, `kerframe-mcp`.
 
 ### 4.3 Правила границ
 
 - `kerframe-core` — чистые данные, валидация, транзакции и сериализуемые DTO; единственное I/O — модуль `persistence` (атомарная запись `.kerframe.json`), `ProjectEngine::apply` I/O не выполняет.
-- Весь `rsmpeg`/FFmpeg и `unsafe` FFI изолированы в `kerframe-media`. `kerframe-render` получает `VideoFrame`/`FramePayload` и вызывает безопасный `MediaEncoder`/декодер; `kerframe-audio` получает готовые `f32` PCM-блоки.
+- Весь FFI для `rsmpeg`/FFmpeg изолирован в `kerframe-media`. `kerframe-render` получает `VideoFrame`/`FramePayload` и вызывает безопасный `MediaEncoder`/декодер; `kerframe-audio` получает готовые `f32` PCM-блоки.
 - `kerframe-render` и `kerframe-audio` не зависят друг от друга: в превью их связывают `ProjectSnapshot` и `playhead_us`, в экспорте — `AudioSampleSource`-адаптер.
-- `kerframe-mcp` работает с хостом только через async trait `McpHost` (реализация в `kerframe-cli`); `kerframe-ui` не импортирует `kerframe-mcp`/`rmcp`.
+- `kerframe-session` предоставляет сервисы без GUI. В дереве зависимостей запрещены `iced*`, `kerframe-design`, `kerframe-ui`, `kerframe-mcp`, `rmcp`, `rfd`, `clap` и `anyhow`.
+- `kerframe-design` поставляет общие виджеты, стили и темы без зависимостей от `kerframe-*`. CLI получает дизайн-систему через UI.
+- `kerframe-ui` не зависит от `kerframe-cli`, `kerframe-mcp` и `rmcp`. Внутренние уровни и правила импорта описаны в [AGENTS.md](../AGENTS.md).
 - Единственный бинарник — `kerframe` в `kerframe-cli`; библиотечные крейты не содержат `main`.
 
 ### 4.4 `McpHost` и оркестрация экспорта
 
 - **Общие DTO (`kerframe-core`):** `ExportConfig`, `ExportPreset`, `ExportCommand`, `ExportStatus`, `EncoderInfo` (модуль `export`), `AudioPeaks` (модуль `media`), `AppSettings`/`HardwareSettings` (модуль `settings`), `EffectPreset` (модуль `effects`) и `TelemetrySnapshot` (модуль `telemetry`). Дублирование в других крейтах запрещено; поля — в [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 3.7.
-- **MCP:** `kerframe-cli` поднимает `kerframe-mcp` в `tokio`-задаче и передаёт реализацию `McpHost`; хост отправляет `Transaction` с `EditSource::Agent` в очередь `ProjectEngine`, вызывает сервисы `kerframe-media`/`kerframe-render`/`ExportService` и возвращает сериализуемые ответы. В headless-режиме `kerframe-cli` владеет управляющим контуром сам.
-- **Экспорт:** `kerframe-render` определяет `AudioSampleSource` (блоки `f32` PCM в частоте/канальности проекта). **`kerframe-render::export` владеет развязанным 3-стадийным циклом** `Decode → GPU Composite → Encode + Mux`, сам вызывает безопасные декодер/`MediaEncoder` из `kerframe-media` и сводит видео/PCM в контейнер. `kerframe-cli::ExportService` создаёт адаптер над offline-микшером `kerframe-audio`, собирает зависимости, запускает/отменяет задачу и прокидывает `ExportStatus` в UI и MCP.
-- **GUI-экспорт:** `kerframe-cli` передаёт в `kerframe-ui` handle (`tokio::sync::mpsc`) для `StartExport(ExportConfig)`/`CancelExport` и канал событий `ExportStatus`; UI зависит только от DTO `kerframe-core`.
+- **MCP.** В режиме редактора `kerframe-cli` запускает `kerframe_mcp::start_server` в фоновой задаче Tokio. `GuiMcpHost` реализует `McpHost` и передаёт запросы через `kerframe_session::control::Bridge` в управляющий контур UI. Он владеет `ProjectEngine` и применяет транзакции с `EditSource::Agent`. Контракт headless-режима и каналов описан в [MCP_SPEC.md](MCP_SPEC.md) §1.
+- **Экспорт:** `kerframe-render` определяет `AudioSampleSource` (блоки `f32` PCM в частоте/канальности проекта). **`kerframe-render::export` владеет развязанным 3-стадийным циклом** `Decode → GPU Composite → Encode + Mux`, сам вызывает безопасные декодер/`MediaEncoder` из `kerframe-media` и сводит видео/PCM в контейнер. `kerframe_session::ExportService` создаёт адаптер над offline-микшером `kerframe-audio`, собирает зависимости, запускает/отменяет задачу и прокидывает `ExportStatus` в UI и MCP.
+- **GUI-экспорт.** `kerframe-cli` создаёт `ExportService` и передаёт редактору `kerframe_session::ExportBridge`. UI публикует `ExportProjectSnapshot`, отправляет `ExportCommand` по каналу `mpsc` и получает события `ExportStatus`.
 
 ---
 
@@ -146,7 +154,7 @@ kerframe/
 
 - **Единственный медиа-бэкенд — `rsmpeg 0.18` / FFmpeg 8.x** (`rusty_ffmpeg 0.16.7+ffmpeg.8`, FFmpeg 9.x не линкуется). Probe, автодетект энкодеров, декод, энкодер/муксер, прокси и Fast Lossless remux выполняются через API FFmpeg; `ffmpeg`/`ffprobe` CLI не являются обязательной зависимостью релиза.
 - **Биндинги FFmpeg:** `rusty_ffmpeg 0.16.7+ffmpeg.8` требует `bindgen ^0.71`, но `bindgen 0.71` с `libclang 23` генерирует непрозрачные FFmpeg-структуры (`AVFormatContext`, `AVBitStreamFilter`); в `[patch.crates-io]` подключён `vendor/bindgen` (версия `0.71.1`, реэкспорт `bindgen 0.73.2`), поэтому биндинги генерируются из заголовков установленного FFmpeg на каждой ОС с корректными платформенными константами. Нужны `libclang`/`clang` для bindgen и заголовки/библиотеки FFmpeg 8.x.
-- **Линковка:** динамическая к локальному FFmpeg 8.x через `pkg-config` на Linux/macOS; `.cargo/config.toml` направляет `pkg-config` через `scripts/pkg-config-ffmpeg8.sh` на `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8` или Homebrew `ffmpeg@8`. `scripts/setup-ffmpeg-linux.sh` ставит pinned LGPL shared FFmpeg 8.x в `~/.local/share/kerframe/ffmpeg8`, проверяет SHA-256/артефакты и переписывает `prefix=` в `.pc`; `scripts/setup-ffmpeg-win.ps1` делает то же для Windows x64 и настраивает `FFMPEG_LIBS_DIR`, `FFMPEG_INCLUDE_DIR`, `FFMPEG_LINK_MODE=dynamic`. `Makefile` экспортирует `PKG_CONFIG_PATH`/`PATH` и на Linux `LD_LIBRARY_PATH`. На Linux сборочные скрипты `kerframe-media`/`kerframe-render`/`kerframe-ui`/`kerframe-cli` для всех крейтов добавляют `rustc-link-search=native=<libdir>` и dev-`rpath` на `libdir` FFmpeg 8 (при `KERFRAME_RELEASE_BUILD=1` — `$ORIGIN/lib` для релизного архива), чтобы `-L /usr/lib` от других pkg-config зависимостей не выбирал системный FFmpeg 9. Нужны `pkg-config` и заголовки/библиотеки FFmpeg 8.x.
+- **Линковка:** динамическая к локальному FFmpeg 8.x через `pkg-config` на Linux/macOS; `.cargo/config.toml` направляет `pkg-config` через `scripts/pkg-config-ffmpeg8.sh` на `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8` или Homebrew `ffmpeg@8`. `scripts/setup-ffmpeg-linux.sh` ставит pinned LGPL shared FFmpeg 8.x в `~/.local/share/kerframe/ffmpeg8`, проверяет SHA-256/артефакты и переписывает `prefix=` в `.pc`; `scripts/setup-ffmpeg-win.ps1` делает то же для Windows x64 и настраивает `FFMPEG_LIBS_DIR`, `FFMPEG_INCLUDE_DIR`, `FFMPEG_LINK_MODE=dynamic`. `Makefile` экспортирует `PKG_CONFIG_PATH`/`PATH` и на Linux `LD_LIBRARY_PATH`. На Linux сборочные скрипты `kerframe-media`, `kerframe-render`, `kerframe-session`, `kerframe-ui` и `kerframe-cli` подключают `scripts/ffmpeg8_rpath.rs` и добавляют `rustc-link-search=native=<libdir>` и dev-`rpath` на `libdir` FFmpeg 8 (при `KERFRAME_RELEASE_BUILD=1` — `$ORIGIN/lib` для релизного архива), чтобы `-L /usr/lib` от других pkg-config зависимостей не выбирал системный FFmpeg 9. Нужны `pkg-config` и заголовки/библиотеки FFmpeg 8.x.
 - **Опции энкодера:** CLI принимает пары `--ffmpeg-arg -имя --ffmpeg-arg значение` и `--encoder-option имя=значение`. При совпадении ключей после удаления ведущего дефиса и суффикса `:v` приоритет имеет `--encoder-option`. Дополнительные параметры передаются через `ExportConfig.encoder_options: BTreeMap<String, String>` в `AVDictionary` (`av_opt_set` при открытии кодека/контейнера); остаток нераспознанных ключей после `avcodec_open2`/`avformat_write_header` логируется как `WARN`, а для внутренних опций `MediaEncoder` отклоняется тестом.
 - **Лицензия:** исходный код и документация — MIT (`LICENSE`). Официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (HW-энкодеры NVENC/AMF/QSV/VideoToolbox/VAAPI и software `libopenh264`/`libsvtav1`); `libx264`/`libx265` в них отсутствуют. GPLv3-сборка FFmpeg допустима только локально при соблюдении GPLv3 для этой сборки.
 - **Безопасность FFI:** размеры кадра ограничиваются (`max_pixels = 16384 * 16384`), проверяются `linesize`/указатели, повреждённый кадр (`AV_FRAME_FLAG_CORRUPT`) логируется; `AV_EF_EXPLODE` в продакшн-декодерах не используется, один `AVCodecContext` не разделяется между потоками; опасные пробы HW-кодеков/энкодеров и импорт битых файлов выполняются в self-spawn процессе `kerframe --internal-*` (детали — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 1.2 и 4).
@@ -186,7 +194,7 @@ kerframe/
 
 ### 5.7 Ошибки, диагностика, линты и тесты
 
-- **Ошибки:** `thiserror` во всех библиотечных крейтах, `anyhow` только в `kerframe-cli`; `unwrap()`/`expect()` запрещены в парсинге, декодере, медиа-путях и пользовательских JSON/темах.
+- **Ошибки:** `thiserror` во всех библиотечных крейтах, включая `kerframe-session` и `kerframe-design`, `anyhow` только в `kerframe-cli`; `unwrap()`/`expect()` запрещены в парсинге, декодере, медиа-путях и пользовательских JSON/темах.
 - **Логи и устойчивость:** настройка сессии, диагностика и восстановление описаны в [MEDIA_AND_RENDER.md, §4](MEDIA_AND_RENDER.md).
 - **Линты и гейты:** `clippy::all` как ошибки; обязательны `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - **Тесты:** `kerframe-core` — транзакции, `Undo/Redo`, кейфреймы, сериализация; `kerframe-render` — golden-frame тесты и экспортный конвейер; `kerframe-media` — VFR/PTS, probe/декодер; `kerframe-audio` — детерминированные offline PCM/DSP. Кросс-платформенная валидация `kerframe-render` (Tier 1 `texture_storage_2d`, Tier 2 GPU planar copy где доступен, Tier 3 `array<u32>` readback) выполняется в CI на DX12 (`WARP`), Vulkan (`llvmpipe`) и Metal.
