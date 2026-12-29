@@ -92,7 +92,7 @@ impl App {
         let base = iced::widget::responsive(move |size| self.editor_view(size));
         let base = self.overlay(base.into());
         let base = self.shell_overlays(base);
-        let editor = menu::arrows(crate::panes::inspector::color_picker_overlay(self, base));
+        let editor = crate::panes::inspector::color_picker_overlay(self, base);
         let drag_guard = canvas(browser_pane::list::DragOverlay {
             cursor_tracker: Arc::clone(&self.cursor_tracker),
             drag: self.browser.drag_handle(),

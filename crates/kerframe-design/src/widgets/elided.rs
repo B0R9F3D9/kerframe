@@ -748,6 +748,19 @@ mod tests {
     }
 
     #[test]
+    fn elision_preserves_combining_marks_and_joined_emoji() {
+        for cluster in ["é", "👩‍💻"] {
+            let source = format!("a{cluster}b");
+            let end = 1 + cluster.len();
+
+            for limit in 1..end {
+                assert_eq!(grapheme_boundary_at_or_before(&source, limit), 1);
+            }
+            assert_eq!(grapheme_boundary_at_or_before(&source, end), end);
+        }
+    }
+
+    #[test]
     fn unbounded_limits_return_finite_natural_width() {
         fonts();
         let renderer = renderer();

@@ -173,143 +173,6 @@ pub fn right_click_area<'a, Message: 'a>(
     Element::new(RightClickArea::new(content, on_right_press))
 }
 
-struct PointerArea<'a, Message> {
-    content: Element<'a, Message>,
-}
-
-impl<Message> Widget<Message, Theme, iced::Renderer> for PointerArea<'_, Message> {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<RightClickState>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(RightClickState)
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
-    }
-
-    fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_ref(&self.content));
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &iced::Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &iced::Renderer,
-        operation: &mut dyn iced::advanced::widget::Operation,
-    ) {
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &iced::Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &iced::Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        self.content.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) && cursor.is_over(*viewport) {
-            mouse::Interaction::Pointer
-        } else {
-            self.content.as_widget().mouse_interaction(
-                &tree.children[0],
-                layout,
-                cursor,
-                viewport,
-                renderer,
-            )
-        }
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut iced::Renderer,
-        theme: &Theme,
-        style: &iced::advanced::renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        renderer: &iced::Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
-    }
-}
-
-pub fn arrows<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    Element::new(PointerArea {
-        content: content.into(),
-    })
-}
-
 const MENU_CONTAINER_PAD_X: f32 = 8.0;
 const MENU_ITEM_PAD_X: f32 = 16.0;
 const MENU_CHECK_GUTTER: f32 = 16.0;
@@ -364,5 +227,58 @@ impl MenuWidth {
             width += MENU_SHORTCUT_GAP * self.scale + self.max_hint;
         }
         width.clamp(MENU_MIN_WIDTH * self.scale, MENU_MAX_WIDTH * self.scale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::renderer::Headless;
+    use iced::widget::{button, row, space};
+    use mouse::{Cursor, Interaction};
+
+    #[test]
+    fn context_area_preserves_button_and_empty_space_cursors() -> Result<(), &'static str> {
+        let renderer = iced::futures::executor::block_on(iced::Renderer::new(
+            fonts::GEIST,
+            iced::Pixels(14.),
+            Some("tiny-skia"),
+        ))
+        .ok_or("missing renderer")?;
+        let mut area = right_click_area(
+            row![
+                button(space()).width(40.).height(30.).on_press(()),
+                space().width(60.).height(30.)
+            ],
+            |_| (),
+        );
+        let mut tree = Tree::new(&area);
+        let node = area.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(200., 100.)),
+        );
+        let layout = Layout::new(&node);
+
+        for (cursor, expected) in [
+            (
+                Cursor::Available(Point::new(20., 15.)),
+                Interaction::Pointer,
+            ),
+            (Cursor::Available(Point::new(80., 15.)), Interaction::None),
+            (Cursor::Available(Point::new(120., 15.)), Interaction::None),
+            (Cursor::Unavailable, Interaction::None),
+        ] {
+            let actual = area.as_widget().mouse_interaction(
+                &tree,
+                layout,
+                cursor,
+                &layout.bounds(),
+                &renderer,
+            );
+
+            assert_eq!(actual, expected, "{cursor:?}");
+        }
+        Ok(())
     }
 }

@@ -803,6 +803,22 @@ mod tests {
     use super::{Appearance, HexColor, NEUTRAL_VIEWPORT, ThemeError, ThemeTokens};
 
     #[test]
+    fn validates_ui_scale_at_both_limits() {
+        let mut tokens = super::fallback_shadcn_zinc();
+
+        for scale in [0.5, 4.] {
+            tokens.ui_scale = scale;
+            assert!(tokens.validate().is_ok());
+        }
+        for scale in [f32::NAN, f32::INFINITY, -1., 0., 0.49, 4.01] {
+            tokens.ui_scale = scale;
+            assert!(
+                matches!(tokens.validate(), Err(ThemeError::InvalidField(field)) if field == "ui_scale")
+            );
+        }
+    }
+
+    #[test]
     fn parses_colors_including_alpha_and_rejects_malformed_hex() {
         assert_eq!(
             HexColor::parse("#09090b").ok(),

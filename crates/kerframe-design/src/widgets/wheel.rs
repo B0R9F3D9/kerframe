@@ -222,6 +222,24 @@ where
 mod tests {
     use super::*;
     #[test]
+    fn nonfinite_scroll_resets_partial_step() {
+        let mut wheel = Wheel::default();
+        let pixels = |y| mouse::ScrollDelta::Pixels { x: 0., y };
+
+        assert_eq!(wheel.direction(pixels(20.)), None);
+        assert_eq!(wheel.direction(pixels(f32::NAN)), None);
+        assert_eq!(wheel.direction(pixels(4.)), None);
+        assert_eq!(wheel.direction(pixels(20.)), Some(false));
+        assert_eq!(
+            wheel.direction(mouse::ScrollDelta::Lines {
+                x: 0.,
+                y: f32::INFINITY
+            }),
+            None
+        );
+    }
+
+    #[test]
     fn wheel_steps_and_reverses_without_residual_motion() {
         let mut wheel = Wheel::default();
         let pixels = |y| mouse::ScrollDelta::Pixels { x: 0., y };

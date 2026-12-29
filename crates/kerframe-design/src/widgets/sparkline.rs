@@ -325,6 +325,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_ring_uses_only_available_samples() {
+        let mut ring = SparklineRing {
+            len: u8::MAX,
+            head: u8::MAX,
+            ..Default::default()
+        };
+        ring.samples[119].decode_us = 12.;
+
+        let (p95, peak, _) = stats(&ring, 1.);
+
+        assert_eq!((p95, peak), (0., 12.));
+    }
+
+    #[test]
+    fn invalid_budgets_keep_chart_scale_finite_and_positive() {
+        let ring = SparklineRing::default();
+
+        for budget in [0., -1., f32::NAN, f32::INFINITY] {
+            let (_, _, scale) = stats(&ring, budget);
+
+            assert!(scale.is_finite() && scale > 0.);
+        }
+    }
+
+    #[test]
     fn validates_sparkline() -> Result<(), Box<dyn std::error::Error>> {
         use wgpu::naga;
         let module = naga::front::wgsl::parse_str(SPARKLINE_WGSL)?;

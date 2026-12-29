@@ -343,3 +343,36 @@ fn short_context_menu_keeps_full_height_rows_inside_a_scrollable()
     }
     Ok(())
 }
+
+#[test]
+fn empty_editor_background_keeps_default_cursor() -> Result<(), Box<dyn std::error::Error>> {
+    let app =
+        crate::app::tests::test_app_with_project(kerframe_core::Project::new(Default::default()))?;
+    let renderer = renderer();
+    let mut view = app.view();
+    let mut tree = Tree::new(&view);
+    let size = Size::new(1280., 800.);
+    let node =
+        view.as_widget_mut()
+            .layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+    let layout = Layout::new(&node);
+
+    for (cursor, expected) in [
+        (
+            mouse::Cursor::Available(Point::new(640., 220.)),
+            mouse::Interaction::Idle,
+        ),
+        (mouse::Cursor::Unavailable, mouse::Interaction::None),
+        (
+            mouse::Cursor::Available(Point::new(1300., 820.)),
+            mouse::Interaction::None,
+        ),
+    ] {
+        let interaction =
+            view.as_widget()
+                .mouse_interaction(&tree, layout, cursor, &layout.bounds(), &renderer);
+
+        assert_eq!(interaction, expected, "{cursor:?}");
+    }
+    Ok(())
+}
