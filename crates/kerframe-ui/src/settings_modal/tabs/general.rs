@@ -9,14 +9,14 @@ pub(super) fn view(p: &mut Page<'_>) {
     p.group("Autosave");
     p.field(
         "Autosave interval",
-        "Save a recovery copy every 5–3600 seconds.",
-        "backup",
+        "Checkpoint and backup period in seconds [5–3600] when edits exist; changes between checkpoints are journaled for crash recovery.",
+        "backup recovery journal",
         F::AutosaveInterval,
         unit(a, t, F::AutosaveInterval, "sec"),
     );
     p.field(
         "Recovery snapshots",
-        "Keep the most recent 1–100 copies of each project.",
+        "Number of rolling recovery copies kept per project [1–100]; older copies are removed.",
         "backup history",
         F::AutosaveDepth,
         unit(a, t, F::AutosaveDepth, "files"),

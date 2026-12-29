@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["b0r9f3d9"]
 repository = "https://github.com/B0R9F3D9/kerframe"
 
@@ -27,6 +27,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 rustc-hash = "2.1"
 arc-swap = "1.9"
+crc32fast = "1"
 
 # Media (all FFmpeg/rsmpeg FFI stays in kerframe-media)
 rsmpeg = { version = "0.18.0", features = ["link_system_ffmpeg"] }

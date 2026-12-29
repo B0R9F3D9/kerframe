@@ -1819,6 +1819,9 @@ name = "kerframe-core"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "blake3",
+ "crc32fast",
+ "directories",
  "serde",
  "serde_json",
  "tempfile",
@@ -1875,6 +1878,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "bytemuck",
+ "crossbeam-channel",
  "directories",
  "iced",
  "iced_runtime",

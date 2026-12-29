@@ -21,3 +21,4 @@ mod part_persistence;
 mod part_persistence_extra;
 mod part_properties;
 mod part_trim_split;
+mod recovery;

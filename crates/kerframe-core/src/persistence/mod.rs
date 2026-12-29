@@ -19,10 +19,50 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod recovery;
+
 use crate::error::CoreError;
 use crate::model::{Asset, AssetKind, AssetStatus, Project};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `bytes` through a uniquely named sibling temp file, `sync_all` and atomic rename.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| CoreError::validation("path must contain a file name"))?
+        .to_string_lossy()
+        .into_owned();
+    let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{sequence}",
+        std::process::id()
+    ));
+    let write_result = (|| -> Result<(), CoreError> {
+        let mut file = fs::File::create(&temp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return write_result;
+    }
+    #[cfg(unix)]
+    {
+        let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
+    }
+    Ok(())
+}
 
 /// Serializes a validated project into human-readable JSON with a trailing newline.
 pub fn to_json_string(project: &Project) -> Result<String, CoreError> {
@@ -240,35 +280,5 @@ pub fn load_project_file(path: &Path) -> Result<Project, CoreError> {
 /// Atomically writes a project: temp file in the same directory, fsync, then rename.
 pub fn save_project_atomic(project: &Project, path: &Path) -> Result<(), CoreError> {
     let json = to_json_string(project)?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if parent != Path::new(".") {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| CoreError::validation("project path must contain a file name"))?
-        .to_string_lossy()
-        .into_owned();
-    let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent.join(format!(
-        ".{file_name}.tmp-{}-{sequence}",
-        std::process::id()
-    ));
-
-    let write_result = (|| -> Result<(), CoreError> {
-        let mut file = fs::File::create(&temp_path)?;
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp_path, path)?;
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    write_result
+    write_atomic(path, json.as_bytes())
 }

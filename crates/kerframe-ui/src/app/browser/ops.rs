@@ -172,7 +172,12 @@ impl App {
                 match self.engine.jump_to_history(i) {
                     Ok(_) => {
                         self.action_error = None;
-                        self.sync_after_engine_change(&self.engine.snapshot())
+                        let snapshot = self.engine.snapshot();
+                        self.sync_after_engine_change(&snapshot);
+                        self.record_autosave_op(
+                            kerframe_core::JournalOp::JumpToHistory { index: i },
+                            &snapshot,
+                        );
                     }
                     Err(err) => self.record_action_error(err.to_string()),
                 }

@@ -890,6 +890,9 @@ impl App {
         if self.show_welcome {
             result = self.welcome_overlay(result);
         }
+        if self.recovery_prompt.is_some() {
+            result = self.recovery_overlay(result);
+        }
         if let Some(modal) = self.settings_modal.as_ref() {
             let view = crate::settings_modal::view(modal, &self.tokens, self.viewport_size)
                 .map(Message::Settings);
@@ -1051,6 +1054,190 @@ impl App {
             ),
         )
     }
+    fn recovery_overlay<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let Some(prompt) = self.recovery_prompt.as_ref() else {
+            return base;
+        };
+        let format_time = |ts: u64| -> String {
+            let Ok(timestamp) = i64::try_from(ts) else {
+                return ts.to_string();
+            };
+            let Ok(datetime) = time::OffsetDateTime::from_unix_timestamp(timestamp) else {
+                return ts.to_string();
+            };
+            datetime
+                .format(time::macros::format_description!(
+                    "[year]-[month]-[day] [hour]:[minute]:[second] UTC"
+                ))
+                .unwrap_or_else(|_| ts.to_string())
+        };
+        let mut list = column![].spacing(10. * s).width(Fill);
+        for (index, candidate) in prompt.candidates.iter().enumerate() {
+            let meta = &candidate.meta;
+            let name = if meta.project_name.trim().is_empty() {
+                "Untitled Project".to_owned()
+            } else {
+                meta.project_name.clone()
+            };
+            let reason = match meta.state {
+                kerframe_core::SessionState::Panic => "Unexpected termination",
+                kerframe_core::SessionState::DeviceLost => "GPU device was lost",
+                kerframe_core::SessionState::Active => "Editor session ended unexpectedly",
+                kerframe_core::SessionState::CleanExit => "Clean exit",
+            };
+            let path_label = meta.original_project_path.as_ref().map_or_else(
+                || "Unsaved project".to_owned(),
+                |path| path.display().to_string(),
+            );
+            let replay = match candidate.source {
+                kerframe_core::RecoverySource::CheckpointWithJournal { replayed_ops, .. } => {
+                    format!(" · {replayed_ops} journal ops")
+                }
+                kerframe_core::RecoverySource::CheckpointOnly => " · checkpoint".to_owned(),
+                kerframe_core::RecoverySource::EmergencyDump => " · emergency dump".to_owned(),
+                kerframe_core::RecoverySource::RollingAutosave => " · rolling autosave".to_owned(),
+            };
+            let mut info = column![
+                row![
+                    text(name)
+                        .size(style::FONT_PRIMARY * s)
+                        .font(iced::Font {
+                            weight: iced::font::Weight::Semibold,
+                            ..fonts::GEIST
+                        })
+                        .color(self.tokens.ui.text_primary.to_iced()),
+                    space::horizontal(),
+                    text(format!("rev {}", candidate.effective_revision))
+                        .size(style::FONT_HUD * s)
+                        .font(fonts::GEIST_MONO)
+                        .color(self.tokens.ui.text_secondary.to_iced()),
+                ]
+                .align_y(Alignment::Center)
+                .width(Fill),
+                text(format!(
+                    "{reason} · {} · {}{}",
+                    format_time(candidate.updated_at_unix_s),
+                    path_label,
+                    replay
+                ))
+                .size(style::FONT_HUD * s)
+                .font(fonts::GEIST_MONO)
+                .color(self.tokens.ui.text_secondary.to_iced())
+                .width(Fill),
+            ]
+            .spacing(4. * s)
+            .width(Fill);
+            if candidate.original_modified_externally {
+                let warning = container(
+                    text("Original project file changed on disk since this backup was created")
+                        .size(style::FONT_HUD * s)
+                        .color(self.tokens.ui.warning.to_iced()),
+                )
+                .padding([4. * s, 7. * s])
+                .width(Fill)
+                .style(|_| container::Style {
+                    border: Border {
+                        color: self.tokens.ui.warning.to_iced(),
+                        width: self.tokens.metrics.border_width,
+                        radius: self.tokens.metrics.radius_sm.into(),
+                    },
+                    ..Default::default()
+                });
+                info = info.push(warning);
+            }
+            let tokens = self.tokens.clone();
+            let recover_label = "Recover";
+            let discard_label = "Discard";
+            let recover_button: Element<'a, Message> = button(style::button_label(
+                recover_label,
+                style::FONT_CONTROL * s,
+                None,
+                false,
+            ))
+            .height(Length::Fixed(style::MODAL_HEIGHT * s))
+            .padding([0., 12. * s])
+            .on_press(Message::RecoveryRecover(index))
+            .style(move |_, status| style::button_primary(&tokens, status))
+            .into();
+            let discard_button: Element<'a, Message> = button(style::button_label(
+                discard_label,
+                style::FONT_CONTROL * s,
+                None,
+                false,
+            ))
+            .height(Length::Fixed(style::MODAL_HEIGHT * s))
+            .padding([0., 12. * s])
+            .on_press(Message::RecoveryDiscard(index))
+            .style(move |_, status| style::button_danger(&self.tokens, status))
+            .into();
+            info = info.push(
+                row![space::horizontal(), discard_button, recover_button]
+                    .spacing(8. * s)
+                    .align_y(Alignment::Center),
+            );
+            let card = container(info)
+                .padding(10. * s)
+                .width(Fill)
+                .style(|_| style::card_surface(&self.tokens));
+            list = list.push(card);
+        }
+        let header = text("Crash recovery detected")
+            .size(style::FONT_PRIMARY * s)
+            .font(iced::Font {
+                weight: iced::font::Weight::Semibold,
+                ..fonts::GEIST
+            })
+            .color(self.tokens.ui.text_primary.to_iced());
+        let body = column![
+            header,
+            text("Choose Recover to restore the unsaved session, or Discard to remove it. The original project file is not modified until you save.")
+                .size(style::FONT_HUD * s)
+                .color(self.tokens.ui.text_secondary.to_iced()),
+            iced::widget::scrollable(list).height(Length::Shrink),
+        ]
+        .spacing(10. * s)
+        .width(Fill);
+        let mut contents = column![
+            container(body)
+                .padding(16. * s)
+                .width(Fill)
+                .max_height((self.viewport_size.height - 160. * s).max(160. * s))
+        ]
+        .width(Fill);
+        if prompt.candidates.len() > 1 {
+            let footer = button(style::button_label(
+                "Discard All",
+                style::FONT_CONTROL * s,
+                None,
+                false,
+            ))
+            .height(Length::Fixed(style::MODAL_HEIGHT * s))
+            .padding([0., 12. * s])
+            .on_press(Message::RecoveryDiscardAll)
+            .style(|_, status| style::button_secondary(&self.tokens, status));
+            let separator = container(space().width(Fill).height(self.tokens.metrics.border_width))
+                .style(|_| container::Style {
+                    background: Some(Background::Color(self.tokens.ui.border_subtle.to_iced())),
+                    ..Default::default()
+                });
+            contents = contents
+                .push(separator)
+                .push(container(footer).padding([10. * s, 16. * s]).width(Fill));
+        }
+        let card = container(contents)
+            .width(Length::Fixed(520. * s))
+            .style(|_| style::modal_card(&self.tokens));
+        let backdrop = opaque(mouse_area(space().width(Fill).height(Fill)));
+        let layer = container(opaque(card))
+            .width(Fill)
+            .height(Fill)
+            .center(Fill)
+            .style(move |_| style::modal_backdrop(&self.tokens));
+        let overlay: Element<'a, Message> = stack![backdrop, layer].width(Fill).height(Fill).into();
+        stacked(base, overlay)
+    }
+
     fn unsaved_overlay<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
         let action_label = match self.unsaved_prompt.as_ref() {

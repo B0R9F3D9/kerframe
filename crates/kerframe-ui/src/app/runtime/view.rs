@@ -7,6 +7,7 @@ use crate::app::Message;
 use crate::app::PREVIEW_SCALES;
 use crate::app::PanelKind;
 use crate::app::PreviewErrorIcon;
+use crate::app::SaveState;
 use crate::app::SplitterKind;
 use crate::app::TimelineKey;
 use crate::app::TopMenu;
@@ -822,12 +823,10 @@ impl App {
         let tokens = self.tokens.clone();
         let scale = tokens.ui_scale;
         let full_title = self.snapshot.project().metadata.name.clone();
-        let dirty = self.is_project_dirty();
-        let status_label = if dirty { "Unsaved" } else { "Saved" };
-        let status_color = if dirty {
-            tokens.ui.warning.to_iced()
-        } else {
-            tokens.ui.text_muted.to_iced()
+        let (status_label, status_color) = match self.save_state() {
+            SaveState::Saved => ("Saved", tokens.ui.text_muted.to_iced()),
+            SaveState::Unsaved => ("Unsaved", tokens.ui.warning.to_iced()),
+            SaveState::Recovered => ("Recovered", tokens.ui.warning.to_iced()),
         };
         let title_cap = if size.width <= 640.0 {
             (size.width * 0.10).max(28.0)

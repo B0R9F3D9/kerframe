@@ -63,9 +63,10 @@ use iced::Theme;
 use iced::widget::canvas;
 use kerframe_audio::DevicePlayback;
 use kerframe_core::{
-    ApplyOutcome, AssetId, CanvasSettings, ClipId, CoreError, EditCommand, EditSource, EffectId,
-    EncoderInfo, ExportStatus, FitMode, MarkerColor, MarkerId, MediaBinId, Project, ProjectEngine,
-    ProjectSnapshot, TimeUs, TrackId, Transaction,
+    ActiveRecoveryTarget, ApplyOutcome, ArcSwapOption, AssetId, CanvasSettings, ClipId, CoreError,
+    EditCommand, EditSource, EffectId, EncoderInfo, ExportStatus, FitMode, JournalOp, MarkerColor,
+    MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, RecoveryCandidate, TimeUs,
+    TrackId, Transaction,
 };
 use kerframe_render::{
     DEFAULT_VSYNC_INTERVAL, GpuContext, MasterClock, PreviewBackend, PreviewOverride,
@@ -158,6 +159,21 @@ pub enum UnsavedDecision {
     Save,
     DontSave,
     Cancel,
+}
+
+/// Top-toolbar save indicator, including crash-recovered projects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveState {
+    Saved,
+    Unsaved,
+    Recovered,
+}
+
+/// Pending `Recover / Discard` modal state populated before loading a project.
+#[derive(Clone, Debug)]
+pub(crate) struct RecoveryPromptState {
+    pub candidates: Vec<RecoveryCandidate>,
+    pub requested_path: Option<PathBuf>,
 }
 
 /// Collapsible shell panels.
@@ -350,6 +366,24 @@ pub enum Message {
     ApplyProjectSettings,
     CancelProjectSettings,
     UnsavedDecision(UnsavedDecision),
+    RecoveryFound {
+        token: u64,
+        path: PathBuf,
+        candidates: Vec<RecoveryCandidate>,
+    },
+    RecoveryLoaded {
+        token: u64,
+        index: usize,
+        result: Result<Box<kerframe_core::RecoveredProject>, String>,
+    },
+    RecoveryDiscarded {
+        token: u64,
+        result: Result<Option<(PathBuf, Box<Project>)>, String>,
+    },
+    RecoveryRecover(usize),
+    RecoveryDiscard(usize),
+    RecoveryDiscardAll,
+    AutosaveEvent(crate::autosave::AutosaveEvent),
     SavePickFinished {
         token: u64,
         path: Option<PathBuf>,
@@ -361,6 +395,7 @@ pub enum Message {
     SaveFinished {
         token: u64,
         path: PathBuf,
+        revision: u64,
         project: Box<Project>,
         result: Result<(), String>,
     },
@@ -691,6 +726,11 @@ pub struct App {
     device_lost_handled: bool,
     project_path: Option<PathBuf>,
     saved_project: Option<Project>,
+    recovered: bool,
+    recovery_prompt: Option<RecoveryPromptState>,
+    autosave: Option<crate::autosave::AutosaveHandle>,
+    autosave_target: Arc<ArcSwapOption<ActiveRecoveryTarget>>,
+    recovery_root: Option<PathBuf>,
     show_welcome: bool,
     unsaved_prompt: Option<DestructiveIntent>,
     pending_destructive: Option<DestructiveIntent>,
@@ -1182,6 +1222,7 @@ impl App {
             || self.palette.open
             || self.project_settings.is_some()
             || self.unsaved_prompt.is_some()
+            || self.recovery_prompt.is_some()
             || self.export_modal.is_some()
             || self.settings_modal.is_some()
     }
@@ -1387,6 +1428,7 @@ impl App {
         self.panel_menu = None;
         self.close_top_menu();
         self.project_settings = None;
+        self.recovered = false;
         self.saved_project = Some(snapshot.project().clone());
         self.asset_selection = None;
         self.bin_rename = None;
@@ -1411,6 +1453,7 @@ impl App {
         &mut self,
         transaction: Transaction,
     ) -> Result<ApplyOutcome, CoreError> {
+        let journal_transaction = self.autosave.is_some().then(|| transaction.clone());
         let outcome = match self.engine.apply(transaction) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -1420,6 +1463,9 @@ impl App {
         };
         self.action_error = None;
         self.sync_after_engine_change(&outcome.snapshot);
+        if let Some(transaction) = journal_transaction {
+            self.record_autosave_op(JournalOp::Apply { transaction }, &outcome.snapshot);
+        }
         Ok(outcome)
     }
 
@@ -1484,6 +1530,7 @@ impl App {
         };
         self.action_error = None;
         self.sync_after_engine_change(&outcome.snapshot);
+        self.record_autosave_op(JournalOp::Undo, &outcome.snapshot);
         Ok(outcome)
     }
 
@@ -1498,6 +1545,7 @@ impl App {
         };
         self.action_error = None;
         self.sync_after_engine_change(&outcome.snapshot);
+        self.record_autosave_op(JournalOp::Redo, &outcome.snapshot);
         Ok(outcome)
     }
 
@@ -1700,6 +1748,7 @@ impl App {
             || self.settings_modal.is_some()
             || self.export_modal.is_some()
             || self.unsaved_prompt.is_some()
+            || self.recovery_prompt.is_some()
             || self.show_welcome
             || self.active_interactive_edit().is_some()
     }

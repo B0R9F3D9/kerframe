@@ -754,6 +754,11 @@ impl App {
             *self.timeline_key.borrow_mut() = None;
         }
 
+        if old.general.autosave_interval_s != new.general.autosave_interval_s
+            || old.general.autosave_depth != new.general.autosave_depth
+        {
+            self.update_autosave_config();
+        }
         if old.hardware.scrub_downscale_enabled != new.hardware.scrub_downscale_enabled
             || old.hardware.scrub_debounce_ms != new.hardware.scrub_debounce_ms
             || old.hardware.scrub_min_scale != new.hardware.scrub_min_scale

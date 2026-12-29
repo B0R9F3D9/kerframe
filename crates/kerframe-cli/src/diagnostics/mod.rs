@@ -11,9 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use directories::{BaseDirs, ProjectDirs};
+use kerframe_core::persistence::recovery::unix_now_s;
 use kerframe_core::{
-    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, ArcSwapOption, ExportConfig, Project,
-    ProjectSnapshot, save_project_atomic, to_json_string,
+    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, ActiveRecoveryTarget, ArcSwapOption,
+    ExportConfig, Project, ProjectSnapshot, SessionState, save_project_atomic, to_json_string,
+    write_active_emergency_dump,
 };
 use kerframe_media::{FfmpegRuntimeInfo, detect_encoders, ffmpeg_runtime_info};
 use kerframe_render::{RenderDevice, device::GpuDiagnosticDetails};
@@ -227,6 +229,7 @@ pub(crate) fn log_startup_banner(banner: &StartupBanner) {
 pub(crate) fn install_panic_hook(
     paths: DiagnosticPaths,
     recovery_snapshot: Arc<ArcSwapOption<ProjectSnapshot>>,
+    recovery_target: Arc<ArcSwapOption<ActiveRecoveryTarget>>,
 ) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -235,9 +238,11 @@ pub(crate) fn install_panic_hook(
             .location()
             .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-        let _ = write_crash_report(
+        let _ = write_crash_report_with_target(
             &paths,
             &recovery_snapshot,
+            Some(&recovery_target),
+            SessionState::Panic,
             &message,
             location.as_deref(),
             &backtrace,
@@ -257,9 +262,31 @@ fn panic_payload_message(info: &std::panic::PanicHookInfo<'_>) -> String {
 }
 
 /// Writes a crash text file and lock-free recovery project copy from `recovery_snapshot`.
+#[cfg(test)]
 pub(crate) fn write_crash_report(
     paths: &DiagnosticPaths,
     recovery_snapshot: &ArcSwapOption<ProjectSnapshot>,
+    message: &str,
+    location: Option<&str>,
+    backtrace: &str,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    write_crash_report_with_target(
+        paths,
+        recovery_snapshot,
+        None,
+        SessionState::Panic,
+        message,
+        location,
+        backtrace,
+    )
+}
+
+/// Writes the crash report and, when an autosave session is active, its unified emergency dump.
+pub(crate) fn write_crash_report_with_target(
+    paths: &DiagnosticPaths,
+    recovery_snapshot: &ArcSwapOption<ProjectSnapshot>,
+    recovery_target: Option<&ArcSwapOption<ActiveRecoveryTarget>>,
+    recovery_state: SessionState,
     message: &str,
     location: Option<&str>,
     backtrace: &str,
@@ -285,13 +312,29 @@ pub(crate) fn write_crash_report(
     fs::write(&crash_path, body)
         .with_context(|| format!("failed to write crash report {}", crash_path.display()))?;
 
+    let active_target = match recovery_target {
+        Some(slot) => slot.load_full(),
+        None => None,
+    };
     let recovery_path = if let Some(snapshot) = recovery_snapshot.load_full() {
-        let out = paths
-            .crash_dir
-            .join(format!("recovery-{stamp}-{pid}.kerframe.json"));
-        save_project_atomic(&snapshot, &out)
-            .with_context(|| format!("failed to write recovery snapshot to {}", out.display()))?;
-        Some(out)
+        if let Some(target) = active_target {
+            let out = write_active_emergency_dump(&target, &snapshot, recovery_state, unix_now_s())
+                .with_context(|| {
+                    format!(
+                        "failed to write emergency recovery dump in {}",
+                        target.session_dir.display()
+                    )
+                })?;
+            Some(out)
+        } else {
+            let out = paths
+                .crash_dir
+                .join(format!("recovery-{stamp}-{pid}.kerframe.json"));
+            save_project_atomic(&snapshot, &out).with_context(|| {
+                format!("failed to write recovery snapshot to {}", out.display())
+            })?;
+            Some(out)
+        }
     } else {
         None
     };
