@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crossbeam_channel::Receiver;
-use kerframe_core::AudioPeaks;
+use kerframe_core::frames::AudioPeaks;
 use kerframe_media::MediaError;
 
 use crate::common::{path_str, run_ffmpeg, strs};

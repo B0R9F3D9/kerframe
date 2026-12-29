@@ -658,7 +658,7 @@ const ATOMIC_WORKGROUP: u32 = 8;
 
 /// Output pixel format produced by the compute shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutputFormat {
+pub enum OutputFormat {
     /// Straight-alpha sRGB RGBA8.
     Rgba8,
     /// 8-bit limited-range NV12 (dense semi-planar bytes).
@@ -673,19 +673,12 @@ pub(crate) enum OutputFormat {
 
 /// Output quantization range encoded into [`OutputParams`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutputRange {
+pub enum OutputRange {
     /// Limited (TV) range: code values 16..235 / 16..240 (8-bit) or 64..940 / 64..960 (10-bit).
     Limited,
     /// Full (PC) range: code values 0..255 (8-bit) or 0..1023 (10-bit). Plumbed through
     /// [`OutputParams`] for future explicit full-range export; current public render paths
     /// always pass [`OutputRange::Limited`].
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "plumbed into OutputParams for future explicit full-range export"
-        )
-    )]
     Full,
 }
 

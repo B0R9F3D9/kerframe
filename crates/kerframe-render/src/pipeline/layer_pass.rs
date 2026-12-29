@@ -62,7 +62,7 @@
 use std::sync::Arc;
 
 use kerframe_core::BlendMode;
-use kerframe_media::VideoFrame;
+use kerframe_core::frames::VideoFrame;
 
 use crate::error::RenderError;
 use crate::pipeline::common::{

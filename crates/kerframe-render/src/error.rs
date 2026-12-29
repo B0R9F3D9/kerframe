@@ -64,7 +64,7 @@ pub enum RenderError {
     #[error("audio export configuration: {0}")]
     AudioUnsupported(String),
 
-    /// The [`kerframe_core::ExportConfig`] cannot be satisfied (empty path, odd canvas, ...).
+    /// The [`kerframe_core::export::ExportConfig`] cannot be satisfied (empty path, odd canvas, ...).
     #[error("export configuration error: {0}")]
     ExportConfig(String),
 
@@ -74,7 +74,7 @@ pub enum RenderError {
 
     /// A native codec or container step failed.
     #[error("native media export failed: {0}")]
-    NativeEncode(#[from] kerframe_media::MediaError),
+    NativeEncode(String),
 
     /// Spawning the legacy ffmpeg CLI process failed.
     #[error("failed to launch ffmpeg: {0}")]

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
-use kerframe_core::EncoderSpeed;
+use kerframe_core::export::EncoderSpeed;
 use kerframe_render::BenchOutputFormat;
 use serde::Serialize;
 

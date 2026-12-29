@@ -1,10 +1,10 @@
 //! Layer texture cache keys and content fingerprints.
 
+use kerframe_core::frames::{FramePayload, VideoFrame};
 use kerframe_core::{
     AssetId, ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange, PixelFormat, TimeUs,
     TransferFunction,
 };
-use kerframe_media::{FramePayload, VideoFrame};
 
 /// Hashable projection of a frame's [`ColorMetadata`] used by the layer texture cache key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,7 +66,7 @@ pub struct LayerFrameKey {
     pub asset_id: AssetId,
     /// Requested source timestamp passed to the provider.
     pub source_time_us: TimeUs,
-    /// Timestamp carried by the returned [`kerframe_media::FrameMeta::pts_us`].
+    /// Timestamp carried by the returned [`kerframe_core::frames::FrameMeta::pts_us`].
     pub frame_pts_us: TimeUs,
     /// Frame width in pixels.
     pub width: u32,

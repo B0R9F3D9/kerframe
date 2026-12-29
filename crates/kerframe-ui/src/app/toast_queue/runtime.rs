@@ -7,7 +7,7 @@ use iced::{
     alignment::{Horizontal, Vertical},
     widget::{container, stack},
 };
-use kerframe_core::ToastPosition::{
+use kerframe_core::settings::ToastPosition::{
     BottomCenter, BottomLeft, BottomRight, TopCenter, TopLeft, TopRight,
 };
 use kerframe_design::widgets::toast::{ToastContent, ToastTone, toast_card};

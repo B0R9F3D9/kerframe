@@ -1,7 +1,7 @@
 use super::*;
 
-fn exact_scrub_request(app: &App, playhead_us: TimeUs) -> kerframe_render::PreviewRequest {
-    kerframe_render::PreviewRequest {
+fn exact_scrub_request(app: &App, playhead_us: TimeUs) -> kerframe_session::PreviewRequest {
+    kerframe_session::PreviewRequest {
         snapshot: Arc::clone(&app.snapshot()),
         playhead_us,
         preview_scale: PreviewScale::Full,
@@ -328,7 +328,7 @@ fn widget_ruler_drag_during_playback_pauses_and_arms_once() -> Result<(), Box<dy
     assert!(
         matches!(
             commands.as_slice(),
-            [kerframe_audio::PlaybackCommand::Pause]
+            [kerframe_session::audio::PlaybackCommand::Pause]
         ),
         "only Pause on press: {commands:?}"
     );
@@ -361,7 +361,7 @@ fn widget_ruler_drag_during_playback_pauses_and_arms_once() -> Result<(), Box<dy
         "drag release arms exactly once: {commands:?}"
     );
     let token = match commands[0] {
-        kerframe_audio::PlaybackCommand::Arm {
+        kerframe_session::audio::PlaybackCommand::Arm {
             timeline_us, token, ..
         } => {
             assert_eq!(timeline_us, release_time);
@@ -371,7 +371,7 @@ fn widget_ruler_drag_during_playback_pauses_and_arms_once() -> Result<(), Box<dy
     };
     assert_eq!(
         commands[1],
-        kerframe_audio::PlaybackCommand::StartArmed { token }
+        kerframe_session::audio::PlaybackCommand::StartArmed { token }
     );
     Ok(())
 }
@@ -392,7 +392,7 @@ fn widget_ruler_click_during_playback_arms_once() -> Result<(), Box<dyn std::err
     let commands = app.transport().take_test_command_log();
     assert!(matches!(
         commands.as_slice(),
-        [kerframe_audio::PlaybackCommand::Pause]
+        [kerframe_session::audio::PlaybackCommand::Pause]
     ));
     let release = harness.move_to(click_point);
     assert!(release.captured);
@@ -409,7 +409,7 @@ fn widget_ruler_click_during_playback_arms_once() -> Result<(), Box<dyn std::err
         "click release arms exactly once: {commands:?}"
     );
     let token = match commands[0] {
-        kerframe_audio::PlaybackCommand::Arm {
+        kerframe_session::audio::PlaybackCommand::Arm {
             timeline_us, token, ..
         } => {
             assert_eq!(timeline_us, click_time);
@@ -419,7 +419,7 @@ fn widget_ruler_click_during_playback_arms_once() -> Result<(), Box<dyn std::err
     };
     assert_eq!(
         commands[1],
-        kerframe_audio::PlaybackCommand::StartArmed { token }
+        kerframe_session::audio::PlaybackCommand::StartArmed { token }
     );
     Ok(())
 }

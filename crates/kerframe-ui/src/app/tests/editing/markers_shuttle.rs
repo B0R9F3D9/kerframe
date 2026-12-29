@@ -6,8 +6,8 @@ use crate::panes::timeline::{TimelineMode, TimelineProgram, TimelineState, Timel
 use iced::advanced::graphics::geometry::Renderer as _;
 use iced::advanced::renderer::{Headless, Renderer as _};
 use iced::keyboard::{Key, Modifiers, key::Code, key::Physical};
-use kerframe_audio::ShuttleRate;
 use kerframe_core::{EditCommand, Marker, MarkerColor, MarkerId, TrackId};
+use kerframe_session::audio::ShuttleRate;
 
 fn marker_project() -> Project {
     let mut project = project_with_clips(Rational::new(30, 1), &[("a", 0, 10_000_000)]);
@@ -656,7 +656,7 @@ fn next_marker_does_not_stick_on_marker_past_transport_end()
 
 #[test]
 fn preview_clock_sample_uses_signed_shuttle_speed_for_lookahead() {
-    use kerframe_render::ClockSample;
+    use kerframe_session::ClockSample;
     let sample = |speed_num, speed_den| ClockSample {
         playhead_us: 1_000_000,
         playing: true,

@@ -112,7 +112,7 @@ impl App {
                 let snapshot = self.engine.snapshot();
                 self.sync_after_engine_change(&snapshot);
                 self.record_autosave_op(
-                    kerframe_core::JournalOp::JumpToHistory { index },
+                    kerframe_session::JournalOp::JumpToHistory { index },
                     &snapshot,
                 );
             }

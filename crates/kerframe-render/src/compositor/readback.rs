@@ -13,7 +13,7 @@ use super::{Compositor, FinishedOutput, FrameTimings, PendingFrame, gpu_elapsed,
 impl Compositor {
     /// Completes a pending frame readback and passes the dense rawvideo bytes straight to `read`
     /// while the staging buffer stays mapped, avoiding a duplicate host allocation.
-    pub(crate) fn finish_pending_with<R, F>(
+    pub fn finish_pending_with<R, F>(
         &self,
         device: &wgpu::Device,
         frame: PendingFrame,

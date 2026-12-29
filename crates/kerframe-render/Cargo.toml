@@ -13,8 +13,6 @@ workspace = true
 [dependencies]
 serde.workspace = true
 kerframe-core.workspace = true
-kerframe-media.workspace = true
-blake3.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true

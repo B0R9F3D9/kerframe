@@ -2,8 +2,8 @@ use crate::common::{
     MockProvider, assert_pixel_close, canvas, media_asset, media_clip, pixel_rgba, quadrant_rgba,
     reorder_rgba_frame, setup, solid_rgba, track,
 };
+use kerframe_core::frames::{FrameError, FrameProvider, FrameRequest, FrameSet};
 use kerframe_core::{Animated, AssetId, AssetKind, BlendMode, PixelFormat, Project, TrackKind};
-use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError};
 use kerframe_render::Compositor;
 
 #[test]
@@ -179,7 +179,7 @@ struct KeyedProvider {
 }
 
 impl FrameProvider for KeyedProvider {
-    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
         self.calls
             .push((request.asset.id.as_str().to_owned(), request.target_pts_us));
         let (r, g, b) = match request.asset.id.as_str() {

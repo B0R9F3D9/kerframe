@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
-use kerframe_core::{HardwareSettings, TimeUs};
+use kerframe_core::TimeUs;
+use kerframe_core::settings::HardwareSettings;
 
 use super::{
     AudioDeviceReader, CLOCK, DeviceInfo, DeviceTiming, MAX_RING_FRAMES, Outlet, PlaybackError,
@@ -291,7 +292,7 @@ fn resolve_stream_config(
 }
 
 pub(super) fn open_output(
-    telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
+    telemetry: Option<Arc<kerframe_core::telemetry::TelemetryStore>>,
     host: &cpal::Host,
     config: &AudioOutputConfig,
     position: TimeUs,

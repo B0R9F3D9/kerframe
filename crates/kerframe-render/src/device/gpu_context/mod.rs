@@ -8,8 +8,8 @@ use crate::device::background::BackgroundPacer;
 use crate::device::present::PreviewPresentTracker;
 use crate::scene::PreparedScene;
 use crate::{Compositor, FrameTimings, PreviewOverride, RenderDevice, RenderError, RgbaFrame};
+use kerframe_core::frames::FrameProvider;
 use kerframe_core::{Project, TimeUs};
-use kerframe_media::FrameProvider;
 
 /// Tier-2 GPU planar output format (`R8`/`RG8` for NV12, `R16`/`RG16` for P010).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +91,9 @@ impl GpuContext {
 
     /// Creates an isolated export-only context; dropping it releases the export device
     /// without affecting the UI context.
-    pub fn new_for_export(hardware: &kerframe_core::HardwareSettings) -> Result<Self, RenderError> {
+    pub fn new_for_export(
+        hardware: &kerframe_core::settings::HardwareSettings,
+    ) -> Result<Self, RenderError> {
         let device = RenderDevice::new_headless_for_policy(&hardware.gpu_adapter)?;
         Self::from_render_device(device)
     }
@@ -149,7 +151,7 @@ impl GpuContext {
     }
 
     /// Allocates one preview ring target texture with render-attachment and texture-binding usage.
-    pub(crate) fn allocate_preview_target(&self, width: u32, height: u32) -> wgpu::Texture {
+    pub fn allocate_preview_target(&self, width: u32, height: u32) -> wgpu::Texture {
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("kerframe-preview-slot"),
             size: wgpu::Extent3d {
@@ -161,13 +163,9 @@ impl GpuContext {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: {
-                let usage =
-                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-                #[cfg(test)]
-                let usage = usage | wgpu::TextureUsages::COPY_SRC;
-                usage
-            },
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     }
@@ -213,7 +211,7 @@ impl GpuContext {
         self.present_tracker.presented_epoch()
     }
 
-    pub(crate) fn present_tracker(&self) -> PreviewPresentTracker {
+    pub fn present_tracker(&self) -> PreviewPresentTracker {
         self.present_tracker.clone()
     }
 
@@ -222,8 +220,9 @@ impl GpuContext {
         self.present_tracker.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn background_pacing_state_for_test(&self) -> (bool, bool) {
+    /// Returns `(foreground_active, credit)` pacing state for integration diagnostics.
+    #[must_use]
+    pub fn background_pacing_state(&self) -> (bool, bool) {
         self.background.pacing_state()
     }
 
@@ -246,7 +245,7 @@ impl GpuContext {
     /// Preview worker activity hook: true while playback/scrub/preview work is foreground,
     /// false while the worker is idle so background GPU jobs are not paced/blocked. The
     /// preview worker exclusively owns foreground-activity transitions and its cleanup guard.
-    pub(crate) fn set_preview_activity(&self, active: bool) {
+    pub fn set_preview_activity(&self, active: bool) {
         self.background.set_foreground_active(active);
     }
 
@@ -255,7 +254,7 @@ impl GpuContext {
     /// provider decoding run outside the compositor mutex and validation error scope; only the
     /// GPU submission part is serialized. Failed renders never credit background pacing and do
     /// not change foreground activity: the calling preview worker owns that transition.
-    pub(crate) fn render_preview_to_view(
+    pub fn render_preview_to_view(
         &self,
         project: &Project,
         time_us: TimeUs,

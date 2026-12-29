@@ -1,9 +1,10 @@
 use super::*;
-use kerframe_core::{CanvasSettings, ColorSpace, ExportConfig, Project, Rational};
+use kerframe_core::export::ExportConfig;
+use kerframe_core::{CanvasSettings, ColorSpace, Project, Rational};
 
 const SAMPLE_ENCODERS: &str = "Encoders:\n ------\n V..... = Video\n ------\n V....D libx264              libx264 H.264\n V....D h264_videotoolbox    VideoToolbox H.264\n V..... libsvtav1            SVT-AV1\n A..... aac                  AAC\n ------";
 
-use kerframe_core::EncoderCapabilities;
+use kerframe_core::export::EncoderCapabilities;
 
 fn sample_project(width: u32, height: u32, fps: Rational, duration_us: TimeUs) -> Project {
     let mut project = Project::new(CanvasSettings {
@@ -44,7 +45,7 @@ fn config_for(codec: &str, encoder: &str) -> ExportConfig {
     ExportConfig {
         output_path: "out.mp4".to_owned(),
         codec: codec.to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(encoder.to_owned()),
+        encoder_id: EncoderSelection::Specific(encoder.to_owned()),
         ..ExportConfig::default()
     }
 }
@@ -392,7 +393,7 @@ fn vaapi_is_never_auto_selected_and_explicit_args_upload_hardware_frames() {
     let auto_config = ExportConfig {
         output_path: "out.mp4".to_owned(),
         codec: "h264".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::AutoHw,
+        encoder_id: EncoderSelection::AutoHw,
         ..ExportConfig::default()
     };
     assert_eq!(
@@ -400,7 +401,7 @@ fn vaapi_is_never_auto_selected_and_explicit_args_upload_hardware_frames() {
         "libx264"
     );
     let explicit_vaapi = ExportConfig {
-        encoder_id: kerframe_core::EncoderSelection::Specific("h264_vaapi".to_owned()),
+        encoder_id: EncoderSelection::Specific("h264_vaapi".to_owned()),
         ..config_for("h264", "h264_vaapi")
     };
     assert_eq!(
@@ -629,13 +630,13 @@ fn crf_rate_control_bounds_and_finiteness_are_enforced_per_family() {
 }
 #[test]
 fn auto_selection_uses_functional_probe_and_explicit_encoder_must_match_codec() {
-    use kerframe_core::{EncoderInfo, EncoderKind};
+    use kerframe_core::export::{EncoderInfo, EncoderKind};
 
     let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
     let auto_config = ExportConfig {
         output_path: "out.mp4".to_owned(),
         codec: "h264".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::AutoHw,
+        encoder_id: EncoderSelection::AutoHw,
         ..ExportConfig::default()
     };
     let detected = vec![
@@ -814,17 +815,17 @@ fn export_presets_plan_for_standard_encoders() {
     // ExportPreset::*.build_config keeps ExportConfig::preset valid for FFmpeg encoders.
     for (preset, encoder_id, out_name) in [
         (
-            kerframe_core::ExportPreset::YouTube1080p60,
+            kerframe_core::export::ExportPreset::YouTube1080p60,
             "libx264",
             "yt1080.mp4",
         ),
         (
-            kerframe_core::ExportPreset::YouTube4k60,
+            kerframe_core::export::ExportPreset::YouTube4k60,
             "libx265",
             "yt4k.mp4",
         ),
         (
-            kerframe_core::ExportPreset::Discord10Mb,
+            kerframe_core::export::ExportPreset::Discord10Mb,
             "libopenh264",
             "discord.mp4",
         ),
@@ -832,7 +833,7 @@ fn export_presets_plan_for_standard_encoders() {
         let mut preset_cfg = preset
             .build_config(out_name, 10_000_000, false)
             .expect("preset config");
-        preset_cfg.encoder_id = kerframe_core::EncoderSelection::Specific(encoder_id.to_owned());
+        preset_cfg.encoder_id = EncoderSelection::Specific(encoder_id.to_owned());
         let preset_plan = plan_export(&project, &preset_cfg).expect("preset plan_export");
         assert_eq!(preset_plan.encoder, encoder_id);
     }
@@ -921,25 +922,25 @@ fn export_presets_plan_for_lgpl_and_hardware_encoders() {
     // ExportPreset::build_config works end-to-end with LGPL and hardware encoders too.
     for (preset, codec, encoder_id, out_name) in [
         (
-            kerframe_core::ExportPreset::YouTube1080p60,
+            kerframe_core::export::ExportPreset::YouTube1080p60,
             "av1",
             "libsvtav1",
             "yt1080.mp4",
         ),
         (
-            kerframe_core::ExportPreset::YouTube4k60,
+            kerframe_core::export::ExportPreset::YouTube4k60,
             "hevc",
             "hevc_videotoolbox",
             "yt4k.mp4",
         ),
         (
-            kerframe_core::ExportPreset::Discord10Mb,
+            kerframe_core::export::ExportPreset::Discord10Mb,
             "h264",
             "libopenh264",
             "discord.mp4",
         ),
         (
-            kerframe_core::ExportPreset::Discord10Mb,
+            kerframe_core::export::ExportPreset::Discord10Mb,
             "h264",
             "h264_qsv",
             "discord_qsv.mp4",
@@ -949,7 +950,7 @@ fn export_presets_plan_for_lgpl_and_hardware_encoders() {
             .build_config(out_name, 10_000_000, false)
             .expect("preset config");
         cfg.codec = codec.to_owned();
-        cfg.encoder_id = kerframe_core::EncoderSelection::Specific(encoder_id.to_owned());
+        cfg.encoder_id = EncoderSelection::Specific(encoder_id.to_owned());
         let plan = plan_export(&project, &cfg)
             .unwrap_or_else(|e| panic!("{preset:?} / {encoder_id} failed: {e}"));
         assert_eq!(plan.encoder, encoder_id);
@@ -961,7 +962,7 @@ fn native_nvenc_uses_split_defaults_and_explicit_overrides() -> Result<(), Rende
     let project = Project::new(CanvasSettings::default());
     let mut config = ExportConfig {
         output_path: "out.mp4".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific("h264_nvenc".to_owned()),
+        encoder_id: EncoderSelection::Specific("h264_nvenc".to_owned()),
         rate_control: RateControl::Vbr {
             target_kbps: 6_000,
             max_kbps: None,
@@ -1005,7 +1006,7 @@ fn nvenc_uses_hardware_planes_cqp_disables_multipass_and_fast_omits_aq_strength(
     let mut config = ExportConfig {
         output_path: "out.mp4".to_owned(),
         codec: "hevc".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific("hevc_nvenc".to_owned()),
+        encoder_id: EncoderSelection::Specific("hevc_nvenc".to_owned()),
         pixel_format: ExportPixelFormat::Yuv420p10le,
         rate_control: RateControl::Cqp { qp: 20 },
         encoder_speed: EncoderSpeed::Quality,
@@ -1122,10 +1123,10 @@ fn cbr_sets_encoder_specific_limits_in_diagnostic_and_native_options() -> Result
 #[test]
 fn youtube_4k_preset_drives_plan_and_native_stream_on_a_1080p_canvas() {
     let project = sample_project(1920, 1080, Rational::new(30, 1), 1_000_000);
-    let mut config = kerframe_core::ExportPreset::YouTube4k60
+    let mut config = kerframe_core::export::ExportPreset::YouTube4k60
         .build_config("out.mp4", 1_000_000, false)
         .unwrap();
-    config.encoder_id = kerframe_core::EncoderSelection::Specific("libx265".into());
+    config.encoder_id = EncoderSelection::Specific("libx265".into());
     let plan = plan_export(&project, &config).unwrap();
     let spec = native_video_spec(&plan, &config).unwrap();
     assert_eq!((spec.width, spec.height), (3840, 2160));
@@ -1188,7 +1189,7 @@ fn typed_advanced_fields_map_to_canonical_keys_and_user_options_override_last()
     let mut config = ExportConfig {
         output_path: "out.mp4".to_owned(),
         codec: "h264".to_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific("h264_nvenc".to_owned()),
+        encoder_id: EncoderSelection::Specific("h264_nvenc".to_owned()),
         rate_control: RateControl::Vbr {
             target_kbps: 6_000,
             max_kbps: None,

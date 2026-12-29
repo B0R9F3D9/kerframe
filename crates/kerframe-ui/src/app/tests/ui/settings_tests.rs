@@ -8,13 +8,15 @@ use std::time::Duration;
 use iced::Size;
 use iced::keyboard::key::{Code, Physical};
 use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
-use kerframe_audio::{AudioOutputConfig, PlaybackCommand};
-use kerframe_core::{
-    ExportPreset, HardwareSettings, McpTransport, MemoryLimit, PreviewScale as CorePreviewScale,
-    Project, ThreadLimit, WaveformStyle,
+use kerframe_core::Project;
+use kerframe_core::export::ExportPreset;
+use kerframe_core::settings::{
+    HardwareSettings, McpTransport, MemoryLimit, PreviewScale as CorePreviewScale, ThreadLimit,
+    WaveformStyle,
 };
-use kerframe_media::CacheUsageSnapshot;
-use kerframe_render::{GpuPreviewImage, PreviewBackend, PreviewFrame};
+use kerframe_session::audio::{AudioOutputConfig, PlaybackCommand};
+use kerframe_session::media::CacheUsageSnapshot;
+use kerframe_session::{GpuPreviewImage, PreviewBackend, PreviewFrame};
 
 use crate::app::keymap::shortcut;
 use crate::app::tests::{
@@ -47,7 +49,7 @@ struct RecordingPreview {
 }
 
 impl PreviewBackend for RecordingPreview {
-    fn request(&self, _request: kerframe_render::PreviewRequest) {}
+    fn request(&self, _request: kerframe_session::PreviewRequest) {}
     fn clear(&self) {}
     fn frame_for_current(&self, _playhead_us: i64) -> Option<Arc<PreviewFrame<GpuPreviewImage>>> {
         None
@@ -168,11 +170,11 @@ fn settings_valid_changes_apply_runtime_and_persist() -> Result<(), Box<dyn std:
 
     let _ = app.view();
     let _ = app.update(Message::Settings(SettingsMessage::SetToastPosition(
-        kerframe_core::ToastPosition::TopCenter,
+        kerframe_core::settings::ToastPosition::TopCenter,
     )));
     assert_eq!(
         app.settings().appearance.toast_position,
-        kerframe_core::ToastPosition::TopCenter
+        kerframe_core::settings::ToastPosition::TopCenter
     );
     let _ = app.update(Message::Settings(SettingsMessage::SetWaveformStyle(
         WaveformStyle::Rectified,
@@ -187,10 +189,10 @@ fn settings_valid_changes_apply_runtime_and_persist() -> Result<(), Box<dyn std:
     assert!(writer.wait_idle(Duration::from_secs(2)));
     let raw = std::fs::read_to_string(&path)?;
     assert!(raw.contains("\"waveform_style\": \"rectified\""), "{raw}");
-    let saved = Settings::load_from(&path)?;
+    let saved = kerframe_session::settings_io::load_from(&path)?;
     assert_eq!(
         saved.appearance.toast_position,
-        kerframe_core::ToastPosition::TopCenter
+        kerframe_core::settings::ToastPosition::TopCenter
     );
     assert_eq!(saved.theme, "tokyo-night");
     assert_eq!(saved.appearance.ui_scale, 1.25);
@@ -209,7 +211,7 @@ fn settings_reset_tab_restores_active_tab_defaults_and_persists()
         "tokyo-night".to_owned(),
     )));
     let _ = app.update(Message::Settings(SettingsMessage::SetToastPosition(
-        kerframe_core::ToastPosition::TopCenter,
+        kerframe_core::settings::ToastPosition::TopCenter,
     )));
     let _ = app.update(Message::Settings(SettingsMessage::SetWaveformStyle(
         WaveformStyle::Rectified,
@@ -225,7 +227,7 @@ fn settings_reset_tab_restores_active_tab_defaults_and_persists()
     assert_eq!(app.settings().appearance, defaults.appearance);
     assert_eq!(app.settings().theme, defaults.theme);
     assert!(writer.wait_idle(Duration::from_secs(2)));
-    let saved = Settings::load_from(&path)?;
+    let saved = kerframe_session::settings_io::load_from(&path)?;
     assert_eq!(saved.appearance.waveform_style, WaveformStyle::Bipolar);
     assert_eq!(saved.theme, defaults.theme);
     Ok(())
@@ -245,7 +247,7 @@ fn invalid_input_is_rejected_inline_without_corrupting_saved_settings()
     )));
     let writer = app.settings_writer.clone().ok_or("persistence writer")?;
     assert!(writer.wait_idle(Duration::from_secs(2)));
-    let expected_before = Settings::load_from(&path)?;
+    let expected_before = kerframe_session::settings_io::load_from(&path)?;
     let sequence = writer.last_submitted_seq();
 
     let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
@@ -260,7 +262,10 @@ fn invalid_input_is_rejected_inline_without_corrupting_saved_settings()
     assert!(error.contains("0.5") || error.contains("within"), "{error}");
     assert_eq!(app.settings().appearance.ui_scale, 1.25);
     assert_eq!(writer.last_submitted_seq(), sequence);
-    assert_eq!(Settings::load_from(&path)?, expected_before);
+    assert_eq!(
+        kerframe_session::settings_io::load_from(&path)?,
+        expected_before
+    );
 
     let _ = app.update(Message::Settings(SettingsMessage::TextChanged(
         SettingsField::UiScale,
@@ -274,7 +279,10 @@ fn invalid_input_is_rejected_inline_without_corrupting_saved_settings()
         "parse error must be shown inline"
     );
     assert_eq!(writer.last_submitted_seq(), sequence);
-    assert_eq!(Settings::load_from(&path)?, expected_before);
+    assert_eq!(
+        kerframe_session::settings_io::load_from(&path)?,
+        expected_before
+    );
 
     // L1=0 is rejected by shared validation; L3=0 is accepted.
     let _ = app.update(Message::Settings(SettingsMessage::SetLimitMode {
@@ -338,7 +346,7 @@ fn scrub_settings_reach_preview_controller_and_backend_hardware_update()
     )));
     assert_eq!(
         app.preview_controller.scrub_min_scale(),
-        kerframe_render::PreviewScale::Half
+        kerframe_session::PreviewScale::Half
     );
     assert_eq!(app.settings().hardware.scrub_debounce_ms, 125);
 
@@ -421,7 +429,7 @@ fn audio_settings_reconfigure_existing_playback_and_stop_tone_on_close()
 
     let writer = app.settings_writer.clone().ok_or("persistence writer")?;
     assert!(writer.wait_idle(Duration::from_secs(2)));
-    let saved = Settings::load_from(&path)?;
+    let saved = kerframe_session::settings_io::load_from(&path)?;
     assert_eq!(
         saved.hardware.audio_device.as_deref(),
         Some("Built-in Output")
@@ -480,7 +488,7 @@ fn mcp_session_token_is_memory_only_and_never_serialized() -> Result<(), Box<dyn
     );
     assert!(!raw.contains("mcp_token"));
     assert!(!serde_json::to_string(app.settings())?.contains(&token));
-    let saved = Settings::load_from(&path)?;
+    let saved = kerframe_session::settings_io::load_from(&path)?;
     assert_eq!(saved.mcp.transport, McpTransport::LoopbackTcp);
     assert_eq!(saved.mcp.loopback_port, 9433);
     let state = app.settings_modal_state().ok_or("modal state")?;
@@ -618,7 +626,7 @@ fn export_defaults_and_cache_controls_update_saved_settings()
     );
     let writer = app.settings_writer.clone().ok_or("persistence writer")?;
     assert!(writer.wait_idle(Duration::from_secs(2)));
-    let saved = Settings::load_from(&path)?;
+    let saved = kerframe_session::settings_io::load_from(&path)?;
     assert_eq!(
         saved.export_defaults.default_preset,
         ExportPreset::Master10Bit
@@ -751,7 +759,7 @@ fn settings_presets_and_gpu_revert_survive_reopening() -> Result<(), Box<dyn std
         M::Open,
         M::Dimensions(Some((1080, 1920))),
         M::Fps(Some((30000, 1001))),
-        M::SetGpuAdapter(kerframe_core::GpuAdapterPolicy::SoftwareFallback),
+        M::SetGpuAdapter(kerframe_core::settings::GpuAdapterPolicy::SoftwareFallback),
         M::Close,
         M::Open,
     ] {
@@ -788,8 +796,8 @@ fn closing_settings_during_playback_keeps_transport_and_preview_running()
         Settings::default(),
         ThemeRegistry::builtin(),
     )?;
-    let renderer = Arc::new(kerframe_render::PreviewRenderer::spawn(
-        |request: &kerframe_render::PreviewRequest| {
+    let renderer = Arc::new(kerframe_session::PreviewRenderer::spawn(
+        |request: &kerframe_session::PreviewRequest| {
             let (width, height) = request.render_dimensions();
             Ok(kerframe_render::RgbaFrame {
                 width,

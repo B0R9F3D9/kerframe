@@ -3,18 +3,20 @@ pub(crate) use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(crate) use std::sync::{Arc, Condvar, Mutex};
 pub(crate) use std::time::Duration;
 
+pub(crate) use kerframe_core::frames::{
+    FrameError, FrameProvider, FrameRequest, FrameSet, VideoFrame,
+};
 pub(crate) use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, Clip, ClipId, ColorMetadata,
     PixelFormat, Project, ProjectSnapshot, Rational, TextClipData, Track, TrackId, TrackKind,
 };
-pub(crate) use kerframe_media::{FrameProvider, FrameRequest, FrameSet, MediaError, VideoFrame};
 
 pub(crate) use super::super::{
     ClockSample, MasterClock, PREVIEW_GPU_QUEUE_DEPTH, PREVIEW_QUEUE_DEPTH, PREVIEW_RING_SLOTS,
     PreviewImage, PreviewRenderer, PreviewRendererConfig, PreviewRequest, PreviewScale,
 };
-pub(crate) use crate::color::{linear_to_srgb, srgb_to_linear};
-pub(crate) use crate::{GpuContext, PreviewOverride, RenderError, RgbaFrame};
+pub(crate) use kerframe_render::color::{linear_to_srgb, srgb_to_linear};
+pub(crate) use kerframe_render::{GpuContext, PreviewOverride, RenderError, RgbaFrame};
 
 pub(super) fn project_with_canvas(width: u32, height: u32) -> Project {
     Project::new(CanvasSettings {
@@ -60,7 +62,7 @@ pub(super) struct StaticFrameProvider {
 }
 
 impl FrameProvider for StaticFrameProvider {
-    fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+    fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
         Ok(FrameSet::single(self.frame.clone()))
     }
 }

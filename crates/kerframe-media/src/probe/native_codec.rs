@@ -9,7 +9,7 @@ use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use kerframe_core::ExportPixelFormat;
+use kerframe_core::export::ExportPixelFormat;
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters};
 use rsmpeg::avutil::{AVDictionary, AVFrame, AVHWDeviceContext, AVRational};
 use rsmpeg::error::RsmpegError;

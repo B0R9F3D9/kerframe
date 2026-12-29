@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use kerframe_core::{Asset, AssetId, HardwareSettings, TimeUs, TrackId};
+use kerframe_core::settings::HardwareSettings;
+use kerframe_core::{Asset, AssetId, TimeUs, TrackId};
 
 use crate::contract::{FrameOffsets, FrameRequest};
 use crate::packet_ring::PacketRingStats;

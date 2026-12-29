@@ -18,7 +18,7 @@ use crate::gpu_primitives::{
     FilmstripInstance, FilmstripTileUpdate, ThumbnailAtlas, TileKey,
 };
 use kerframe_core::{Asset, AssetId, AssetStatus, TimeUs};
-use kerframe_media::{ThumbnailBatchRequest, ThumbnailCache, ThumbnailTile};
+use kerframe_session::media::{ThumbnailBatchRequest, ThumbnailCache, ThumbnailTile};
 #[cfg(test)]
 pub(crate) use preview::test_picture;
 pub(crate) use preview::{
@@ -128,7 +128,7 @@ impl CardEntry {
         self.duration_us = Some(1_000_000);
         self.keyframes = Some(vec![0].into());
         self.cover = Some(Arc::new(ThumbnailTile {
-            asset_fingerprint: kerframe_media::AssetFingerprint(1),
+            asset_fingerprint: kerframe_session::media::AssetFingerprint(1),
             stream_index: 0,
             pts_us: 0,
             rgba: vec![96u8; ATLAS_TILE_WIDTH as usize * ATLAS_TILE_HEIGHT as usize * 4]
@@ -599,7 +599,7 @@ pub(crate) fn zone_target(duration: TimeUs, zone: u8) -> TimeUs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kerframe_media::{AssetFingerprint, THUMBNAIL_BYTES};
+    use kerframe_session::media::{AssetFingerprint, THUMBNAIL_BYTES};
 
     fn fake_tile(pts_us: TimeUs) -> Arc<ThumbnailTile> {
         let rgba: Arc<[u8]> = vec![7u8; THUMBNAIL_BYTES].into_boxed_slice().into();

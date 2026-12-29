@@ -1,7 +1,8 @@
 use std::fs;
 
 use super::*;
-use kerframe_core::{CanvasSettings, Project, scan_recovery_candidates};
+use crate::scan_recovery_candidates;
+use kerframe_core::{CanvasSettings, Project};
 
 fn edit() -> JournalOp {
     JournalOp::Apply {
@@ -70,7 +71,7 @@ fn history_after_save_survives_crash_and_stale_journal() -> Result<(), Box<dyn s
     let recover = || -> Result<Project, Box<dyn std::error::Error>> {
         let candidates = scan_recovery_candidates(&root, None);
         let candidate = candidates.first().ok_or("missing candidate")?;
-        Ok(kerframe_core::load_recovered_project(candidate)?.project)
+        Ok(crate::load_recovered_project(candidate)?.project)
     };
     assert_eq!(&recover()?, undone.project());
     // Simulate process death between checkpoint rename and journal truncation.
@@ -121,7 +122,7 @@ fn full_queue_keeps_save_and_project_switch_in_order() -> Result<(), Box<dyn std
     assert!(events.pop().is_none());
     let candidates = scan_recovery_candidates(&root, None);
     assert_eq!(candidates.len(), 1);
-    let recovered = kerframe_core::load_recovered_project(&candidates[0])?;
+    let recovered = crate::load_recovered_project(&candidates[0])?;
     assert_eq!(
         recovered.original_project_path,
         Some(normalize_project_path(&path))
@@ -310,7 +311,7 @@ fn split_replays_retired_id_collision_across_checkpoint_without_compacting()
         .pop()
         .ok_or("missing candidate")?;
     assert_eq!(candidate.effective_revision, 3);
-    let restored = kerframe_core::load_recovered_project(&candidate)?;
+    let restored = crate::load_recovered_project(&candidate)?;
     assert_eq!(&restored.project, engine.project());
     assert!(restored.warnings.is_empty());
     Ok(())
@@ -319,7 +320,7 @@ fn split_replays_retired_id_collision_across_checkpoint_without_compacting()
 #[test]
 fn metadata_tracks_dirty_transition_and_history_without_rewriting_each_edit()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kerframe_core::persistence::recovery::read_session_meta;
+    use crate::persistence::recovery::read_session_meta;
     let dir = tempfile::tempdir()?;
     let target = Arc::new(ArcSwapOption::empty());
     let config = AutosaveConfig::new(

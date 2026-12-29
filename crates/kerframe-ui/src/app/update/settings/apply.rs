@@ -1,6 +1,7 @@
 use crate::app::{App, Message};
 use iced::Task;
-use kerframe_core::{AppSettings, CachePurgeReport, CacheScope, L3Category, MemoryLimit};
+use kerframe_core::frames::{CachePurgeReport, CacheScope, L3Category};
+use kerframe_core::settings::{AppSettings, MemoryLimit};
 
 use crate::modals::settings::support::{
     apply_text_field, cache_scope_label, codec_probes_task, format_bytes, refresh_cache_usage_task,
@@ -30,7 +31,7 @@ impl App {
                 )
             },
         );
-        let ffmpeg = kerframe_media::ffmpeg_runtime_info();
+        let ffmpeg = kerframe_session::media::ffmpeg_runtime_info();
         format!(
             "Kerframe: {}\nGPU: {gpu}\nFFmpeg: avcodec {} · avformat {} · {} ({})\nAudio: {} · {} · {}",
             env!("CARGO_PKG_VERSION"),
@@ -189,8 +190,10 @@ impl App {
             if let Some(preview) = &self.preview {
                 preview.update_hardware(new.hardware.clone());
             }
-            let old_audio = kerframe_audio::AudioOutputConfig::from_hardware(&old.hardware);
-            let new_audio = kerframe_audio::AudioOutputConfig::from_hardware(&new.hardware);
+            let old_audio =
+                kerframe_session::audio::AudioOutputConfig::from_hardware(&old.hardware);
+            let new_audio =
+                kerframe_session::audio::AudioOutputConfig::from_hardware(&new.hardware);
             if old_audio != new_audio {
                 self.transport.reconfigure_audio(new_audio);
             }
@@ -417,9 +420,11 @@ impl App {
         codec_probes_task(self.hud.jobs.clone(), true, self.codec_probe_identity())
     }
 
-    pub(crate) fn codec_probe_identity(&self) -> Option<kerframe_media::CodecProbeIdentity> {
+    pub(crate) fn codec_probe_identity(
+        &self,
+    ) -> Option<kerframe_session::media::CodecProbeIdentity> {
         let details = self.gpu_slot.current()?.diagnostics();
-        Some(kerframe_media::CodecProbeIdentity::new(
+        Some(kerframe_session::media::CodecProbeIdentity::new(
             format!(
                 "{}+{}",
                 env!("CARGO_PKG_VERSION"),
@@ -438,7 +443,7 @@ impl App {
             return Task::none();
         };
         let hardware = state.draft.hardware.clone();
-        let root = kerframe_media::resolve_cache_root(hardware.l3_cache_dir.as_deref());
+        let root = kerframe_session::media::resolve_cache_root(hardware.l3_cache_dir.as_deref());
         match scope {
             CacheScope::L1 => {
                 let bytes = self
@@ -453,7 +458,7 @@ impl App {
                 self.finish_cache_purge(scope, &Ok(report))
             }
             CacheScope::L2 => {
-                let report = kerframe_media::purge_caches(
+                let report = kerframe_session::media::purge_caches(
                     CacheScope::L2,
                     &root,
                     None,
@@ -470,7 +475,7 @@ impl App {
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            kerframe_media::purge_caches_with_proxy_dir(
+                            kerframe_session::media::purge_caches_with_proxy_dir(
                                 scope,
                                 &root,
                                 proxy_dir.as_deref(),

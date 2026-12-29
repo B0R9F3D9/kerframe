@@ -1,6 +1,7 @@
 //! Export modal parsing helpers.
 
-use kerframe_core::{ExportContainer, Project, Rational, TimeUs, TrackKind};
+use kerframe_core::export::ExportContainer;
+use kerframe_core::{Project, Rational, TimeUs, TrackKind};
 use std::path::Path;
 
 pub(crate) fn timeline_duration_us(project: &Project) -> TimeUs {

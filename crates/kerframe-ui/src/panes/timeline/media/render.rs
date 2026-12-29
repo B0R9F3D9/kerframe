@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use kerframe_core::{ProjectSnapshot, TimeUs, TrackKind};
-use kerframe_media::{PeaksLevel, select_peaks_level_for_span};
+use kerframe_session::media::{PeaksLevel, select_peaks_level_for_span};
 
 use crate::gpu_primitives::{
     FilmstripInstance, FilmstripPrimitive, PeakInstance, PeaksPrimitive, encode_filmstrip_slots,

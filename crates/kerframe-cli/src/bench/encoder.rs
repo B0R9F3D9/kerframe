@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use kerframe_core::{
+use kerframe_core::Rational;
+use kerframe_core::export::{
     EncoderInfo, EncoderSelection, EncoderSpeed, ExportConfig, ExportContainer, ExportPixelFormat,
-    RateControl, RateControlKind, Rational,
+    RateControl, RateControlKind,
 };
 use kerframe_media::probe_encoders_with_timeout;
 use kerframe_render::BenchOutputFormat;

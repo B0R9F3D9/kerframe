@@ -2,7 +2,7 @@
 
 use crate::protocol::export::ExportTab;
 use crate::protocol::export_presets::ExportTemplate;
-use kerframe_core::{ExportConfig, ExportPreset, ExportStatus, RateControlKind};
+use kerframe_core::export::{ExportConfig, ExportPreset, ExportStatus, RateControlKind};
 use std::path::PathBuf;
 
 /// Built-in export presets.

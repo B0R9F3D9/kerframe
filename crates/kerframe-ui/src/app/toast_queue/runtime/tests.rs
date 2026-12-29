@@ -15,7 +15,8 @@ use iced::{
     mouse,
     widget::Space,
 };
-use kerframe_core::{CanvasSettings, Project, ToastPosition};
+use kerframe_core::settings::ToastPosition;
+use kerframe_core::{CanvasSettings, Project};
 use kerframe_design::widgets::toast::{CLOSE_SIZE, ToastLifetime};
 use std::time::Duration;
 

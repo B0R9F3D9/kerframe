@@ -4,7 +4,7 @@ use crate::panes::telemetry::*;
 use crate::protocol::Message;
 use crate::protocol::jobs::{BackgroundJobsState, JobKind, JobStatus};
 use iced::widget::shader::Program;
-use kerframe_core::AppSettings as Settings;
+use kerframe_core::settings::AppSettings as Settings;
 use kerframe_design::theme::ThemeRegistry;
 use std::sync::{Arc, atomic::Ordering};
 
@@ -107,7 +107,8 @@ fn independent_jobs_and_bounded_history() {
 #[test]
 fn export_status_syncs_job_cancel_uses_bridge_and_action_opens_modal()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kerframe_core::{ArcSwapOption, ExportCommand, ExportStage, ExportStatus};
+    use kerframe_core::ArcSwapOption;
+    use kerframe_core::export::{ExportCommand, ExportStage, ExportStatus};
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
     let (_status_tx, status_rx) = tokio::sync::mpsc::unbounded_channel();
     let snapshot = Arc::new(ArcSwapOption::empty());
@@ -136,7 +137,7 @@ fn export_status_syncs_job_cancel_uses_bridge_and_action_opens_modal()
 
 #[test]
 fn export_cancellation_waits_for_terminal_status() {
-    use kerframe_core::{ExportCommand, ExportStage, ExportStatus};
+    use kerframe_core::export::{ExportCommand, ExportStage, ExportStatus};
     let jobs = BackgroundJobsState::default();
 
     let mut s = ExportStatus {
@@ -163,14 +164,14 @@ fn export_cancellation_waits_for_terminal_status() {
     assert_eq!(jobs.active_count(), 0);
 }
 
-struct CachedPreview(std::sync::Mutex<kerframe_media::FrameCache>);
-impl kerframe_render::PreviewBackend for CachedPreview {
-    fn request(&self, _: kerframe_render::PreviewRequest) {}
+struct CachedPreview(std::sync::Mutex<kerframe_session::media::FrameCache>);
+impl kerframe_session::PreviewBackend for CachedPreview {
+    fn request(&self, _: kerframe_session::PreviewRequest) {}
     fn clear(&self) {}
     fn frame_for_current(
         &self,
         _: i64,
-    ) -> Option<Arc<kerframe_render::PreviewFrame<kerframe_render::GpuPreviewImage>>> {
+    ) -> Option<Arc<kerframe_session::PreviewFrame<kerframe_session::GpuPreviewImage>>> {
         None
     }
 
@@ -201,7 +202,7 @@ impl kerframe_render::PreviewBackend for CachedPreview {
 async fn purge_task_reclaims_frame_payload_and_preserves_history()
 -> Result<(), Box<dyn std::error::Error>> {
     use iced::futures::StreamExt;
-    use kerframe_media::{FrameCache, FrameCacheConfig, Plane, VideoFrame};
+    use kerframe_session::media::{FrameCache, FrameCacheConfig, Plane, VideoFrame};
     let mut a = App::from_settings(Settings::default(), ThemeRegistry::builtin());
     a.show_welcome = false;
 

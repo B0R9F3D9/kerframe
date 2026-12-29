@@ -25,7 +25,9 @@ use rsmpeg::swscale::SwsContext;
 
 use crate::contract::{ByteBufferPool, PooledPlane};
 use crate::contract::{CpuPlanes, FrameMeta, MediaError, VideoFrame};
-use crate::contract::{FrameOwnerError, OwnedAvFrame};
+use crate::contract::{
+    FrameOwnerError, OwnedAvFrame, cpu_planes_from_av_frame, cpu_planes_from_pooled,
+};
 
 /// Converts a decoded FFmpeg frame into a [`VideoFrame`], reusing `pool` only for fallback paths.
 pub(crate) fn video_frame_from_av_frame(
@@ -266,13 +268,13 @@ fn native_planes(
             FrameOwnerError::Decode(msg) => MediaError::Decode(msg),
         })?;
     if let Some(owned) = owned_attempt {
-        return Ok(CpuPlanes::from_av_frame(owned));
+        return Ok(cpu_planes_from_av_frame(owned));
     }
     let mut pooled = Vec::with_capacity(layout.len());
     for (index, &(row_bytes, rows, _)) in layout.iter().enumerate() {
         pooled.push(pooled_plane(frame, index, row_bytes, rows, pool)?);
     }
-    Ok(CpuPlanes::from_pooled(pooled))
+    Ok(cpu_planes_from_pooled(pooled))
 }
 
 fn convert_planes(
@@ -503,7 +505,7 @@ fn yuv420p10le_to_p010(
             Ok::<(), MediaError>(())
         })
     }?;
-    Ok(CpuPlanes::from_pooled(vec![
+    Ok(cpu_planes_from_pooled(vec![
         PooledPlane::new(luma, luma_row),
         PooledPlane::new(chroma, row_bytes),
     ]))
@@ -555,7 +557,7 @@ fn convert_to_rgba(
     let rgba_plane = pooled_plane(&destination, 0, row_bytes, height_usize, pool)?;
     Ok((
         PixelFormat::Rgba,
-        CpuPlanes::from_pooled(vec![rgba_plane]),
+        cpu_planes_from_pooled(vec![rgba_plane]),
         swscale_rgba_color(color),
     ))
 }

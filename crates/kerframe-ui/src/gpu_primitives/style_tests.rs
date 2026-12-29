@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use iced::widget::shader::{Pipeline, Primitive, Viewport};
 use iced::{Color, Rectangle, Size};
-use kerframe_core::{AssetId, Clip, ClipId, WaveformStyle};
-use kerframe_media::PeakBlock;
+use kerframe_core::settings::WaveformStyle;
+use kerframe_core::{AssetId, Clip, ClipId};
+use kerframe_session::media::PeakBlock;
 
 use super::{PeakInstance, PeaksPipeline, PeaksPrimitive, encode_peak_bars_i16_with_style};
 

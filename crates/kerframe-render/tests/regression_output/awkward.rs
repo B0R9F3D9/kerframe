@@ -2,8 +2,8 @@ use crate::common::{
     MockProvider, linear_rgb_to_nv12_codes, media_asset, media_clip, pixel_rgba,
     project_with_tracks, setup, srgb8_to_linear, track,
 };
+use kerframe_core::frames::VideoFrame;
 use kerframe_core::{AssetId, AssetKind, ColorMetadata, Project, TrackKind};
-use kerframe_media::VideoFrame;
 
 const AWKWARD_WIDTH: u32 = 322;
 const AWKWARD_HEIGHT: u32 = 182;

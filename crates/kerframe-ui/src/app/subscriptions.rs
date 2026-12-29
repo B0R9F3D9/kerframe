@@ -17,9 +17,10 @@ use crate::panes::browser;
 use crate::panes::timeline::media::TimelineMediaService;
 use iced::Subscription;
 use iced::futures::Stream;
-use kerframe_core::AppSettings as Settings;
-use kerframe_core::ExportStatus;
-use kerframe_core::{ArcSwapOption, GpuAdapterPolicy, ProjectSnapshot};
+use kerframe_core::export::ExportStatus;
+use kerframe_core::settings::AppSettings as Settings;
+use kerframe_core::settings::GpuAdapterPolicy;
+use kerframe_core::{ArcSwapOption, ProjectSnapshot};
 use kerframe_design::fonts;
 use kerframe_design::theme::ThemeRegistry;
 use kerframe_session::autosave::{AutosaveEvent, AutosaveHandle};
@@ -337,7 +338,7 @@ pub(crate) fn run_application(
     adapter_policy: &GpuAdapterPolicy,
     device_lost_handler: Option<&DeviceLostHandler>,
     restart_session: Option<std::path::PathBuf>,
-    startup_candidates: Vec<kerframe_core::RecoveryCandidate>,
+    startup_candidates: Vec<kerframe_session::RecoveryCandidate>,
 ) -> iced::Result {
     let gpu_slot = Arc::new(GpuContextSlot::new());
     let device_lost_monitor = Arc::new(DeviceLostMonitor::new());
@@ -439,7 +440,10 @@ pub fn run() -> iced::Result {
         &policy,
         None,
         None,
-        kerframe_core::scan_recovery_candidates(&kerframe_core::default_recovery_root(), None),
+        kerframe_session::scan_recovery_candidates(
+            &kerframe_session::default_recovery_root(),
+            None,
+        ),
     )
 }
 
@@ -617,8 +621,8 @@ pub fn run_editor_with_diagnostics_and_export(
     let (settings, registry) = load_boot_assets();
     let policy = settings.hardware.gpu_adapter.clone();
     let startup_candidates = if restart_session.is_none() {
-        kerframe_core::scan_recovery_candidates(
-            &kerframe_core::default_recovery_root(),
+        kerframe_session::scan_recovery_candidates(
+            &kerframe_session::default_recovery_root(),
             options.project_path.as_deref(),
         )
     } else {
@@ -765,7 +769,7 @@ impl App {
                 .then_some((event, status, window))
             })
             .with((
-                self.settings.keymap_layout == kerframe_core::KeymapLayout::Vegas,
+                self.settings.keymap_layout == kerframe_core::settings::KeymapLayout::Vegas,
                 self.settings.keymap_overrides.clone(),
             ))
             .filter_map(|((vegas, bindings), (event, status, window))| {

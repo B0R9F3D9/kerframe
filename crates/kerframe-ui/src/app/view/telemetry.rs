@@ -8,7 +8,8 @@ use iced::widget::{
     button, column, container, mouse_area, opaque, row, scrollable, space, stack, text, tooltip,
 };
 use iced::{Alignment, Element, Fill, Length};
-use kerframe_core::{ActiveRenderPath, ZeroCopyPath, ZeroCopyPolicy};
+use kerframe_core::settings::ZeroCopyPolicy;
+use kerframe_core::telemetry::{ActiveRenderPath, ZeroCopyPath};
 use kerframe_design::fonts;
 use kerframe_design::style;
 use kerframe_design::theme::{HexColor, PaletteColor};
@@ -828,7 +829,7 @@ impl App {
         .into()
     }
 
-    fn telemetry_hint(&self, x: kerframe_core::FrameTimingSample) -> String {
+    fn telemetry_hint(&self, x: kerframe_core::telemetry::FrameTimingSample) -> String {
         let g = &self.hud.snapshot.gpu;
 
         let chord = crate::modals::settings::tabs::keymaps::effective_chord(

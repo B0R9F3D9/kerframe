@@ -17,7 +17,9 @@ mod view;
 use std::path::Path;
 
 use iced::Element;
-use kerframe_core::{EncoderInfo, ExportDefaults, Project};
+use kerframe_core::Project;
+use kerframe_core::export::EncoderInfo;
+use kerframe_core::settings::ExportDefaults;
 
 pub use crate::protocol::export_presets::ExportTemplate;
 use kerframe_design::theme::ThemeTokens;

@@ -172,7 +172,7 @@ impl PreviewPresentTracker {
     }
 
     /// Marks that one or more preview leases will be sampled by `epoch`'s UI present.
-    pub(crate) fn mark_present_sampled(&self, epoch: u64) {
+    pub fn mark_present_sampled(&self, epoch: u64) {
         self.shared
             .completion
             .sampled_present_epoch
@@ -180,7 +180,7 @@ impl PreviewPresentTracker {
     }
 
     /// Registers a completion callback for a worker render submission and returns its ticket.
-    pub(crate) fn register_submit(&self) -> u64 {
+    pub fn register_submit(&self) -> u64 {
         let ticket = self
             .shared
             .next_ticket
@@ -197,12 +197,12 @@ impl PreviewPresentTracker {
     }
 
     /// Non-blocking device poll so completion callbacks can run.
-    pub(crate) fn poll(&self) {
+    pub fn poll(&self) {
         let _ = self.shared.device.poll(wgpu::PollType::Poll);
     }
 
     #[must_use]
-    pub(crate) fn completed_ticket(&self) -> u64 {
+    pub fn completed_ticket(&self) -> u64 {
         self.shared
             .completion
             .completed_ticket
@@ -210,22 +210,22 @@ impl PreviewPresentTracker {
     }
 
     #[must_use]
-    pub(crate) fn completed_present_epoch(&self) -> u64 {
+    pub fn completed_present_epoch(&self) -> u64 {
         self.shared
             .completion
             .completed_present_epoch
             .load(Ordering::Acquire)
     }
 
-    pub(crate) fn notify(&self) {
+    pub fn notify(&self) {
         self.shared.completion.wake.notify();
     }
 
-    pub(crate) fn change_sequence(&self) -> u64 {
+    pub fn change_sequence(&self) -> u64 {
         self.shared.completion.wake.sequence()
     }
 
-    pub(crate) fn wait_for_change(&self, observed: u64, timeout: Duration) -> u64 {
+    pub fn wait_for_change(&self, observed: u64, timeout: Duration) -> u64 {
         self.shared
             .completion
             .wake
@@ -247,14 +247,16 @@ impl PreviewPresentTracker {
     }
 }
 
-pub(crate) struct SlotShared {
+/// Slot reference/completion bookkeeping shared with the preview lease.
+pub struct SlotShared {
     tracker: PreviewPresentTracker,
     active: AtomicUsize,
     used_present_epoch: AtomicU64,
 }
 
 impl SlotShared {
-    pub(crate) fn new(tracker: PreviewPresentTracker) -> Arc<Self> {
+    /// Creates an empty slot bound to `tracker`.
+    pub fn new(tracker: PreviewPresentTracker) -> Arc<Self> {
         Arc::new(Self {
             tracker,
             active: AtomicUsize::new(0),
@@ -262,11 +264,12 @@ impl SlotShared {
         })
     }
 
-    pub(crate) fn active_refs(&self) -> usize {
+    /// Number of active leases referencing this slot.
+    pub fn active_refs(&self) -> usize {
         self.active.load(Ordering::Acquire)
     }
 
-    pub(crate) fn used_present_epoch(&self) -> u64 {
+    pub fn used_present_epoch(&self) -> u64 {
         self.used_present_epoch.load(Ordering::Acquire)
     }
 
@@ -274,7 +277,7 @@ impl SlotShared {
     /// finished both its last worker render and every UI present that sampled it. The caller
     /// polls the device non-blockingly once before scanning all slots, then re-checks wake
     /// generations on the tracker.
-    pub(crate) fn is_free(&self, min_render_ticket: u64) -> bool {
+    pub fn is_free(&self, min_render_ticket: u64) -> bool {
         if self.active_refs() != 0 {
             return false;
         }
@@ -283,7 +286,7 @@ impl SlotShared {
     }
 }
 
-/// Lease held by a published [`crate::PreviewFrame`] and by the UI bind group currently
+/// Lease held by a published `kerframe_session::PreviewFrame` and by the UI bind group currently
 /// sampling that slot. Clones increment the active reference count; dropping the last clone
 /// wakes a worker waiting for a free slot.
 pub struct PreviewSlotLease {
@@ -301,7 +304,7 @@ impl std::fmt::Debug for PreviewSlotLease {
 }
 
 impl PreviewSlotLease {
-    pub(crate) fn new(shared: Arc<SlotShared>) -> Self {
+    pub fn new(shared: Arc<SlotShared>) -> Self {
         shared.active.fetch_add(1, Ordering::AcqRel);
         Self { shared }
     }

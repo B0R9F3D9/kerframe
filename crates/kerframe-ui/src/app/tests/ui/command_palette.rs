@@ -12,7 +12,7 @@ use iced::keyboard::{
     key::{Code, Named, Physical},
 };
 use iced::{Element, Point, Rectangle};
-use kerframe_core::AppSettings as Settings;
+use kerframe_core::settings::AppSettings as Settings;
 use kerframe_design::theme::ThemeRegistry;
 
 struct FocusProbe {
@@ -104,7 +104,7 @@ fn commands_use_project_history_and_session_recency() {
     run(&mut a, "add marker");
     assert_eq!(a.snapshot.project().timeline.markers.len(), 1);
     run(&mut a, "ps12");
-    assert_eq!(a.preview_scale, kerframe_render::PreviewScale::Half);
+    assert_eq!(a.preview_scale, kerframe_session::PreviewScale::Half);
     run(&mut a, "tokyo night");
     assert_eq!(a.tokens.id, "tokyo-night");
     send(&mut a, Event::Toggle);
@@ -187,7 +187,10 @@ fn palette_settings_apply_without_modal_and_close_releases_results() {
     run(&mut a, "toggle waveform style");
     assert_ne!(a.settings.appearance.waveform_style, old);
     run(&mut a, "vegas pro");
-    assert_eq!(a.settings.keymap_layout, kerframe_core::KeymapLayout::Vegas);
+    assert_eq!(
+        a.settings.keymap_layout,
+        kerframe_core::settings::KeymapLayout::Vegas
+    );
     assert!(a.settings_modal.is_none());
     let _ = a.update(M::Browser(crate::panes::browser::Event::Options));
     assert!(a.browser.options_open());

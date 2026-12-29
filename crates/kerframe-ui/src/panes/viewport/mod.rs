@@ -15,8 +15,9 @@ use bytemuck::{Pod, Zeroable};
 use iced::widget::canvas::{self, Frame};
 use iced::widget::shader::{self, Pipeline, Primitive, Viewport};
 use iced::{Color, Point, Rectangle, Size, Theme};
-use kerframe_audio::PlaybackMeters;
-use kerframe_render::{PreviewFrame, PreviewSlotLease};
+use kerframe_render::PreviewSlotLease;
+use kerframe_session::PreviewFrame;
+use kerframe_session::audio::PlaybackMeters;
 
 use kerframe_design::fonts;
 use kerframe_design::style;

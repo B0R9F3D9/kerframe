@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use iced::Color;
-use kerframe_audio::{LoudnessReading, PlaybackMeters};
-use kerframe_render::{GpuContext, GpuPreviewImage, PreviewFrame};
+use kerframe_render::GpuContext;
+use kerframe_session::audio::{LoudnessReading, PlaybackMeters};
+use kerframe_session::{GpuPreviewImage, PreviewFrame};
 
 use super::{
     MetersProgram, MetersState, PlayerPrimitive, PlayerProgram, fit_vertices, meters_changed,

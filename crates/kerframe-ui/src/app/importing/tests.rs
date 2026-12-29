@@ -2,13 +2,14 @@
 
 use std::path::Path;
 
+use kerframe_core::settings::{MatchFirstClipPolicy, StartupBehavior};
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, AudioStreamInfo, CanvasSettings,
-    MatchFirstClipPolicy, Project, Rational, StartupBehavior, TimeUs, TrackKind,
+    Project, Rational, TimeUs, TrackKind,
 };
 
 use crate::app::{App, EditorOptions};
-use kerframe_core::AppSettings as Settings;
+use kerframe_core::settings::AppSettings as Settings;
 use kerframe_design::theme::ThemeRegistry;
 use kerframe_session::importing::{Destination, PreparedImport};
 

@@ -148,12 +148,6 @@ impl ExportPixelFormat {
     pub fn is_10bit(self) -> bool {
         matches!(self, Self::P010le | Self::Yuv420p10le)
     }
-
-    /// Returns whether this format is an 8-bit format.
-    #[must_use]
-    pub fn is_8bit(self) -> bool {
-        !self.is_10bit()
-    }
 }
 
 /// Hardware/archival speed-vs-quality preset for encoders (e.g. NVENC split defaults).
@@ -191,12 +185,6 @@ impl AudioCodec {
             Self::Opus => 128,
         }
     }
-}
-
-/// Infers the default container audio codec from `output_path` (`Opus` for MKV/WebM, else `Aac`).
-#[must_use]
-pub fn default_audio_codec_for_path(output_path: &str) -> AudioCodec {
-    ExportContainer::from_output_path(output_path).default_audio_codec()
 }
 
 /// Rate-control mode identifier paired with [`RateControl`] for capability checks.
@@ -301,23 +289,6 @@ pub enum EncoderSelection {
     Specific(String),
 }
 
-impl EncoderSelection {
-    /// Returns the explicitly selected encoder identifier, if any.
-    #[must_use]
-    pub fn specific_id(&self) -> Option<&str> {
-        match self {
-            Self::AutoHw => None,
-            Self::Specific(id) => Some(id.as_str()),
-        }
-    }
-
-    /// Returns whether the selection is automatic hardware-first selection.
-    #[must_use]
-    pub fn is_auto_hw(&self) -> bool {
-        matches!(self, Self::AutoHw)
-    }
-}
-
 /// Scaling quality used by export pipelines (`render_frame` always uses `HighQuality`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -337,15 +308,6 @@ pub enum KeyframeInterval {
 }
 
 impl KeyframeInterval {
-    /// Returns explicit frame interval if configured.
-    #[must_use]
-    pub const fn frames(self) -> Option<u32> {
-        match self {
-            Self::Auto => None,
-            Self::Frames(frames) => Some(frames),
-        }
-    }
-
     /// Validates that explicit keyframe intervals are positive.
     pub fn validate(self) -> Result<(), CoreError> {
         if matches!(self, Self::Frames(0)) {
@@ -581,7 +543,7 @@ impl ExportConfig {
         self.include_video
             && !self.include_audio
             && !self.chapters_from_markers
-            && self.encoder_id.specific_id() == Some("rawvideo")
+            && matches!(&self.encoder_id, EncoderSelection::Specific(id) if id == "rawvideo")
             && std::path::Path::new(&self.output_path)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("yuv"))
@@ -769,6 +731,17 @@ impl ExportConfig {
             .capabilities
             .validate_config(&encoder.id, self, width, height)
     }
+
+    /// Validates encoder capabilities against this configuration using explicit encoder id.
+    pub fn validate_capabilities(
+        &self,
+        encoder_id: &str,
+        capabilities: &EncoderCapabilities,
+        width: u32,
+        height: u32,
+    ) -> Result<(), CoreError> {
+        capabilities.validate_config(encoder_id, self, width, height)
+    }
 }
 
 /// Commands sent from the UI/host to `ExportService`.
@@ -891,7 +864,7 @@ pub struct EncoderCapabilities {
 
 impl EncoderCapabilities {
     /// Checks whether `pixel_format`, `rate_control` and frame dimensions fit these capabilities.
-    pub fn validate_target(
+    fn validate_target(
         &self,
         encoder_id: &str,
         pixel_format: ExportPixelFormat,
@@ -930,7 +903,7 @@ impl EncoderCapabilities {
     }
 
     /// Checks full config compatibility including alpha, profile/level and advanced controls.
-    pub fn validate_config(
+    fn validate_config(
         &self,
         encoder_id: &str,
         config: &ExportConfig,

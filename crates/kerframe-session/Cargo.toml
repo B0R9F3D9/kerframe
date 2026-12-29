@@ -16,6 +16,8 @@ playback = ["kerframe-audio/playback"]
 
 [dependencies]
 arc-swap.workspace = true
+blake3.workspace = true
+crc32fast.workspace = true
 crossbeam-channel.workspace = true
 directories.workspace = true
 kerframe-audio.workspace = true
@@ -28,6 +30,7 @@ thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+wgpu.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true

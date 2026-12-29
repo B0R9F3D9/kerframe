@@ -2,7 +2,7 @@ use super::{
     Alignment, AppSettings, F, Fill, M, Page, action, container, divider, fonts, input, reset, row,
     segments, style, text,
 };
-use kerframe_core::KeymapLayout;
+use kerframe_core::settings::KeymapLayout;
 const TELEMETRY: &str = if cfg!(target_os = "macos") {
     "Shift+Super+T"
 } else {

@@ -22,7 +22,7 @@ use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use kerframe_core::{HardwareSettings, HwDecodeBackend, HwDecodePolicy};
+use kerframe_core::settings::{HardwareSettings, HwDecodeBackend, HwDecodePolicy};
 
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters, AVPacket};
 use rsmpeg::avutil::{AVHWDeviceContext, AVRational};
@@ -91,10 +91,10 @@ impl HwDecodeLimiter {
 
     pub fn from_settings(settings: &HardwareSettings) -> Self {
         let limit = match settings.hw_decode_sessions {
-            kerframe_core::SessionLimit::Limit(limit) => {
+            kerframe_core::settings::SessionLimit::Limit(limit) => {
                 usize::try_from(limit).unwrap_or(usize::MAX).max(1)
             }
-            kerframe_core::SessionLimit::Auto => 4,
+            kerframe_core::settings::SessionLimit::Auto => 4,
         };
         Self::new(limit)
     }
@@ -741,7 +741,7 @@ fn is_hwaccel_format(format: ffi::AVPixelFormat) -> bool {
 ))]
 mod tests {
     use super::{HwDecodeLimiter, base_context, pick_format, resolve_hw_policy};
-    use kerframe_core::{HardwareSettings, HwDecodeBackend, HwDecodePolicy};
+    use kerframe_core::settings::{HardwareSettings, HwDecodeBackend, HwDecodePolicy};
     use rsmpeg::avcodec::{AVCodec, AVCodecParameters};
     use rsmpeg::avutil::AVRational;
     use rsmpeg::ffi;

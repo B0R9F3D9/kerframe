@@ -13,8 +13,8 @@ pub mod present;
 pub use init::DeviceLostHandler;
 pub use init::RenderDevice;
 
+use kerframe_core::frames::FrameProvider;
 use kerframe_core::{Project, TimeUs};
-use kerframe_media::FrameProvider;
 
 use crate::compositor::{Compositor, le_bytes_to_u16, scaled_dimensions};
 use crate::error::RenderError;

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use kerframe_core::GpuAdapterPolicy;
+use kerframe_core::settings::GpuAdapterPolicy;
 use kerframe_render::GpuContext;
 use tokio::sync::Notify;
 
@@ -346,7 +346,7 @@ mod tests {
     use super::{
         DeviceLostInfo, DeviceLostMonitor, GpuContextSlot, install_gpu_hooks, map_adapter_policy,
     };
-    use kerframe_core::GpuAdapterPolicy;
+    use kerframe_core::settings::GpuAdapterPolicy;
 
     #[test]
     fn adapter_policy_mapping_preserves_id_and_software_fallback() {

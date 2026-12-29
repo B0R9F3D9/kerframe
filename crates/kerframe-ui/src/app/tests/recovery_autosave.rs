@@ -4,20 +4,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iced::futures::StreamExt;
-use kerframe_core::persistence::recovery::{
+use kerframe_core::{ArcSwapOption, CanvasSettings, Project};
+use kerframe_session::persistence::recovery::{
     RECOVERY_SCHEMA_VERSION, RecoveryMeta, SessionLock, file_fingerprint, normalize_project_path,
     project_key_for_path, unix_now_s, write_checkpoint, write_session_meta,
 };
-use kerframe_core::{
-    ArcSwapOption, CanvasSettings, Project, SessionState, load_project_file, save_project_atomic,
-    scan_recovery_candidates,
+use kerframe_session::{
+    SessionState, load_project_file, save_project_atomic, scan_recovery_candidates,
 };
 
 use super::super::{
     Action, App, DestructiveIntent, EditorOptions, Message, SaveState, UnsavedDecision,
 };
 use crate::modals::settings::{SettingsField, SettingsMessage};
-use kerframe_core::AppSettings as Settings;
+use kerframe_core::settings::AppSettings as Settings;
 use kerframe_design::theme::ThemeRegistry;
 
 fn finish_io(app: &mut App, message: Message) -> Result<(), Box<dyn std::error::Error>> {
@@ -275,7 +275,7 @@ fn settings_general_validates_and_persists_autosave_controls_immediately()
     assert_eq!(app.settings().general.autosave_depth, 3);
     let writer = app.settings_writer.clone().ok_or("settings writer")?;
     assert!(writer.wait_idle(std::time::Duration::from_secs(2)));
-    let persisted = Settings::load_from(&settings_path)?;
+    let persisted = kerframe_session::settings_io::load_from(&settings_path)?;
     assert_eq!(persisted.general.autosave_interval_s, 15);
     assert_eq!(persisted.general.autosave_depth, 3);
     app.flush_autosave_and_close();
@@ -322,7 +322,7 @@ fn untitled_edits_are_recoverable_after_startup_and_welcome_discard()
         let candidates = scan_recovery_candidates(&root, None);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].meta.original_project_path, None);
-        let recovered = kerframe_core::load_recovered_project(&candidates[0])?;
+        let recovered = kerframe_session::load_recovered_project(&candidates[0])?;
         assert_eq!(&recovered.project, app.snapshot().project());
     }
     Ok(())

@@ -6,19 +6,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use kerframe_core::{
-    ArcSwapOption, ExportCommand, ExportConfig, ExportStage, ExportStatus, HardwareSettings,
-    ProjectSnapshot,
-};
+use kerframe_core::export::{ExportCommand, ExportConfig, ExportStage, ExportStatus};
+use kerframe_core::settings::HardwareSettings;
+use kerframe_core::{ArcSwapOption, ProjectSnapshot};
 use kerframe_media::MediaEngine;
-use kerframe_render::export::{
-    export_audio_only, export_video_prefetched_device, resolve_export_config,
-};
-use kerframe_render::{ExportOptions, GpuContext};
+use kerframe_render::GpuContext;
 use tokio::sync::mpsc;
 
 use super::audio::start_export_audio;
 use super::bridge::{ExportBridge, ExportProjectSnapshot};
+use super::native::{
+    ExportOptions, export_audio_only, export_video_prefetched_device, resolve_export_config,
+};
 
 const STATUS_THROTTLE: Duration = Duration::from_millis(250);
 
@@ -316,11 +315,11 @@ fn throttled_emitter<'a>(
 mod tests {
     use std::time::Duration;
 
-    use kerframe_core::{
-        CanvasSettings, EncoderCapabilities, EncoderInfo, EncoderKind, EncoderSelection,
-        ExportCommand, ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, Project,
-        ProjectSnapshot, RateControl, Rational,
+    use kerframe_core::export::{
+        EncoderCapabilities, EncoderInfo, EncoderKind, EncoderSelection, ExportCommand,
+        ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, RateControl,
     };
+    use kerframe_core::{CanvasSettings, Project, ProjectSnapshot, Rational};
     use kerframe_media::detect_software_encoders;
 
     use super::{ExportBridge, ExportProjectSnapshot, ExportService};
@@ -351,7 +350,7 @@ mod tests {
         let snapshot = ExportProjectSnapshot {
             project: std::sync::Arc::new(ProjectSnapshot::new(1, project)),
             project_dir: Some(dir.to_path_buf()),
-            hardware: kerframe_core::HardwareSettings::default(),
+            hardware: kerframe_core::settings::HardwareSettings::default(),
             encoders: std::sync::Arc::from([encoder]),
         };
         let bridge = service.bridge();
@@ -592,9 +591,7 @@ mod tests {
             pixel_format: ExportPixelFormat::Yuv420p,
             ..ExportConfig::default()
         };
-        assert!(
-            kerframe_render::export::resolve_export_config(&project, &config, &[info]).is_err()
-        );
+        assert!(super::resolve_export_config(&project, &config, &[info]).is_err());
         Ok(())
     }
 }

@@ -189,7 +189,8 @@ pub struct HistoryEntry {
 /// Result of a committed `apply`, `undo` or `redo`.
 #[derive(Debug, Clone)]
 pub struct ApplyOutcome {
-    pub(crate) id_suffixes: Vec<u32>,
+    /// Numeric clip/effect ID suffixes allocated while applying a replayable transaction.
+    pub id_suffixes: Vec<u32>,
     pub revision: u64,
     pub event: ProjectEvent,
     pub snapshot: Arc<ProjectSnapshot>,
@@ -505,7 +506,8 @@ impl ProjectEngine {
         self.apply_with_ids(transaction, elapsed, None)
     }
 
-    pub(crate) fn apply_with_ids(
+    /// Applies a transaction while validating and reusing journal-recorded ID suffixes.
+    pub fn apply_with_ids(
         &mut self,
         transaction: Transaction,
         elapsed: Duration,

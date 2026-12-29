@@ -1,15 +1,13 @@
 //! Edge-case regression tests for `kerframe-core`: animation precision, atomic transactions,
 //! change tracking, trim/split invariants, persistence and shared contracts.
 use std::collections::BTreeSet;
-use std::fs;
 
 use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, Asset, AssetId, AssetKind, AssetMetadata,
     CanvasSettings, Clip, ClipId, CoreError, EditCommand, EditSource, Effect, EffectId, EffectKind,
     Interpolation, Keyframe, PixelFormat, Project, ProjectEngine, ProjectEvent, ProjectMetadata,
     PropertyChange, Rational, Rgba, TextClipData, TextStyle, TimeRemap, Track, TrackId, TrackKind,
-    Transaction, TrimEdge, Vec2, WordTiming, from_json_str, load_project_file, resolve_asset_path,
-    save_project_atomic, scale_time_us, seconds_to_us,
+    Transaction, TrimEdge, Vec2, WordTiming, scale_time_us, seconds_to_us,
 };
 
 fn canvas() -> CanvasSettings {
@@ -966,91 +964,6 @@ fn split_text_clip_rebuilds_text_and_keeps_effect_ids_unique() {
     assert_eq!(effect_ids.len(), 3);
 }
 
-#[test]
-fn persistence_atomic_load_priority_unknown_fields_and_errors() {
-    let dir = std::env::temp_dir().join(format!("kerframe-core-persist-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let relative_file = dir.join("rel.mp4");
-    let fallback_file = dir.join("fallback.mp4");
-    fs::write(&relative_file, b"relative").unwrap();
-    fs::write(&fallback_file, b"fallback").unwrap();
-
-    let asset = Asset::new(
-        AssetId::from("a1"),
-        AssetKind::Video,
-        "rel.mp4",
-        fallback_file.to_string_lossy().into_owned(),
-        AssetMetadata {
-            duration_us: 1_000_000,
-            width: 320,
-            height: 180,
-            ..AssetMetadata::default()
-        },
-    );
-    let mut project = Project::new(canvas());
-    project.insert_asset(asset);
-    let project_path = dir.join("project.kerframe.json");
-    save_project_atomic(&project, &project_path).unwrap();
-    let names: BTreeSet<String> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(
-        names,
-        BTreeSet::from([
-            "fallback.mp4".to_owned(),
-            "project.kerframe.json".to_owned(),
-            "rel.mp4".to_owned(),
-        ])
-    );
-
-    let loaded = load_project_file(&project_path).unwrap();
-    let loaded_asset = loaded.assets.get(&AssetId::from("a1")).unwrap();
-    assert_eq!(
-        resolve_asset_path(&dir, loaded_asset),
-        Some(relative_file.clone())
-    );
-    assert_eq!(loaded_asset.status, kerframe_core::AssetStatus::Online);
-
-    fs::remove_file(&relative_file).unwrap();
-    let loaded = load_project_file(&project_path).unwrap();
-    let loaded_asset = loaded.assets.get(&AssetId::from("a1")).unwrap();
-    assert_eq!(
-        resolve_asset_path(&dir, loaded_asset),
-        Some(fallback_file.clone())
-    );
-    assert_eq!(loaded_asset.status, kerframe_core::AssetStatus::Online);
-
-    fs::remove_file(&fallback_file).unwrap();
-    let loaded = load_project_file(&project_path).unwrap();
-    assert_eq!(
-        loaded.assets.get(&AssetId::from("a1")).unwrap().status,
-        kerframe_core::AssetStatus::MissingMedia
-    );
-
-    let mut value: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&project_path).unwrap()).unwrap();
-    value["future_root_field"] = serde_json::json!({"answer": 42});
-    value["canvas"]["future_canvas_field"] = serde_json::json!(true);
-    let json = serde_json::to_string(&value).unwrap();
-    let parsed = from_json_str(&json).unwrap();
-    assert_eq!(parsed.canvas.width, 640);
-
-    assert!(matches!(
-        from_json_str("{ not valid json"),
-        Err(CoreError::Json(_))
-    ));
-    value["schema_version"] = serde_json::json!(2);
-    let json = serde_json::to_string(&value).unwrap();
-    assert!(matches!(
-        from_json_str(&json),
-        Err(CoreError::InvalidSchemaVersion { found: 2, .. })
-    ));
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
 fn new_property_engine() -> ProjectEngine {
     engine_with(vec![
         EditCommand::AddAsset {
@@ -1492,7 +1405,7 @@ fn image_sequence_supports_source_in_split_trim_and_pattern_paths() {
     );
     let mut engine = engine_with(vec![
         EditCommand::AddAsset {
-            asset: sequence_asset.clone(),
+            asset: sequence_asset,
         },
         EditCommand::AddTrack {
             track: track("t1", TrackKind::Video),
@@ -1541,22 +1454,6 @@ fn image_sequence_supports_source_in_split_trim_and_pattern_paths() {
         .2;
     assert_eq!(left.source_in, 500_000);
     assert_eq!(left.duration, 500_000);
-
-    let dir = std::env::temp_dir().join(format!("kerframe-core-seq-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("seq")).unwrap();
-    fs::write(dir.join("seq/frame_0001.png"), b"png").unwrap();
-    fs::write(dir.join("seq/frame_0002.png"), b"png").unwrap();
-    let resolved = resolve_asset_path(&dir, &sequence_asset);
-    assert_eq!(resolved, Some(dir.join("seq/frame_0001.png")));
-
-    let mut directory_asset = sequence_asset;
-    directory_asset.relative_path = "seq".to_owned();
-    assert_eq!(
-        resolve_asset_path(&dir, &directory_asset),
-        Some(dir.join("seq"))
-    );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

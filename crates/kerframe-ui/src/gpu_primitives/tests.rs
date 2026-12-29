@@ -11,8 +11,9 @@ use iced::Color;
 use iced::Rectangle;
 use iced::Size;
 use iced::widget::shader::{Pipeline, Primitive, Viewport};
-use kerframe_core::{AssetId, AudioPeak, Clip, ClipId, TimeRemap};
-use kerframe_media::PeakBlock;
+use kerframe_core::frames::AudioPeak;
+use kerframe_core::{AssetId, Clip, ClipId, TimeRemap};
+use kerframe_session::media::PeakBlock;
 
 #[test]
 fn peak_bars_cull_to_viewport_and_stay_inside_non_zero_bounds() {

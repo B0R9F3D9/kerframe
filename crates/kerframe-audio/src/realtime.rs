@@ -65,7 +65,7 @@ pub struct AudioDeviceWriter {
 
 /// Callback-owned endpoints; work per invocation is bounded.
 pub struct AudioDeviceReader {
-    pub(crate) telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
+    pub(crate) telemetry: Option<Arc<kerframe_core::telemetry::TelemetryStore>>,
     last_fill: Option<u16>,
     capacity: usize,
     underruns: Arc<AtomicU64>,
@@ -1130,7 +1130,7 @@ mod tests {
     fn end_of_stream_drains_queued_tail_without_counting_underruns()
     -> Result<(), Box<dyn std::error::Error>> {
         let (mut writer, mut reader) = device_audio_ring(8)?;
-        let t = std::sync::Arc::new(kerframe_core::TelemetryStore::default());
+        let t = std::sync::Arc::new(kerframe_core::telemetry::TelemetryStore::default());
         reader.telemetry = Some(std::sync::Arc::clone(&t));
         let clock = ClockSeqlock::new(ClockState::STOPPED);
         let timing = DeviceTiming {

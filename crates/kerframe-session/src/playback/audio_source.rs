@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use kerframe_audio::{AudioError, AudioSourceProvider};
-use kerframe_core::{Asset, AudioChunk, TimeUs, TrackId};
+use kerframe_core::frames::AudioChunk;
+use kerframe_core::{Asset, TimeUs, TrackId};
 
 use kerframe_media::{MediaError, MixerAudioDecoder};
 

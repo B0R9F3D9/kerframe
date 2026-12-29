@@ -121,7 +121,7 @@ pub enum PlaybackError {
 }
 
 struct PlaybackShared {
-    telemetry: OnceLock<Arc<kerframe_core::TelemetryStore>>,
+    telemetry: OnceLock<Arc<kerframe_core::telemetry::TelemetryStore>>,
     commands: CommandSender,
     session_id: u64,
     next_command_id: AtomicU64,
@@ -378,7 +378,7 @@ impl Drop for EventSink {
 }
 
 impl DevicePlayback {
-    pub fn attach_telemetry(&self, t: Arc<kerframe_core::TelemetryStore>) {
+    pub fn attach_telemetry(&self, t: Arc<kerframe_core::telemetry::TelemetryStore>) {
         let _ = self.shared.telemetry.set(t);
     }
 
@@ -590,7 +590,7 @@ impl Drop for DevicePlayback {
 }
 
 struct Outlet {
-    telemetry: Option<Arc<kerframe_core::TelemetryStore>>,
+    telemetry: Option<Arc<kerframe_core::telemetry::TelemetryStore>>,
     // Drop the stream (and its consumer) before the producer.
     stream: cpal::Stream,
     writer: AudioDeviceWriter,

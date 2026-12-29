@@ -523,7 +523,7 @@ fn stream_reports_drain_partial_callbacks_across_reopens() -> Result<(), Box<dyn
 #[test]
 fn audio_reconfigure_test_tone_commands_are_not_coalesced_and_apply_reconnect_policy()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kerframe_core::HardwareSettings;
+    use kerframe_core::settings::HardwareSettings;
 
     let config = AudioOutputConfig::from_hardware(&HardwareSettings {
         audio_host: Some("ALSA".to_owned()),

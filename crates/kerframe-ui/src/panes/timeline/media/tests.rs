@@ -8,11 +8,12 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kerframe_core::settings::WaveformStyle;
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, CanvasSettings, Clip, ClipId, Project,
-    TimeRemap, Track, TrackId, TrackKind, WaveformStyle,
+    TimeRemap, Track, TrackId, TrackKind,
 };
-use kerframe_media::{
+use kerframe_session::media::{
     AssetFingerprint, PeakBlock, PeaksHeader, PeaksLevel, ThumbnailBatchResult, ThumbnailEntry,
     ThumbnailTile, asset_from_probe, probe_file,
 };

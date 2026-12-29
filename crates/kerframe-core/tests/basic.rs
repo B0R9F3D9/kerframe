@@ -3,18 +3,20 @@
 use std::sync::Arc;
 
 use kerframe_core::export::{
+    AudioCodec, EncoderCapabilities, EncoderSpeed, ExportContainer, ExportPreset, RateControlKind,
+};
+use kerframe_core::export::{
     EncoderInfo, EncoderKind, ExportCommand, ExportConfig, ExportPixelFormat, ExportStage,
     ExportStatus, RateControl,
 };
-use kerframe_core::media::{AudioPeak, AudioPeaks};
+use kerframe_core::frames::{AudioPeak, AudioPeaks};
 use kerframe_core::{
     Animated, AnimatedProperty, AnimatedValue, Asset, AssetId, AssetKind, AssetMetadata,
-    AssetStatus, AudioCodec, AudioStreamInfo, CanvasSettings, Clip, ClipId, CoreError, Crop,
-    EditCommand, EditSource, Effect, EffectId, EffectKind, EncoderCapabilities, EncoderSpeed,
-    ExportContainer, ExportPreset, Interpolation, Keyframe, LayerParam, MAX_UNDO_STEPS,
-    PixelFormat, Project, ProjectEngine, ProjectEvent, PropertyChange, RateControlKind, Rational,
-    TextClipData, TextStyle, TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge, Vec2,
-    WordTiming, from_json_str, online_asset, to_json_string,
+    AssetStatus, AudioStreamInfo, CanvasSettings, Clip, ClipId, CoreError, Crop, EditCommand,
+    EditSource, Effect, EffectId, EffectKind, Interpolation, Keyframe, LayerParam, MAX_UNDO_STEPS,
+    PixelFormat, Project, ProjectEngine, ProjectEvent, PropertyChange, Rational, TextClipData,
+    TextStyle, TimeUs, Track, TrackId, TrackKind, Transaction, TrimEdge, Vec2, WordTiming,
+    from_json_str, online_asset, to_json_string,
 };
 
 fn video_metadata(duration_us: i64) -> AssetMetadata {
@@ -761,15 +763,15 @@ fn shared_dto_serde_roundtrip() {
     let json = serde_json::to_string(&encoder).unwrap();
     assert_eq!(serde_json::from_str::<EncoderInfo>(&json).unwrap(), encoder);
 
-    let peaks = AudioPeaks::new(
-        AssetId::from("a1"),
-        100,
-        1_000_000,
-        vec![AudioPeak {
+    let peaks = AudioPeaks {
+        asset_id: AssetId::from("a1"),
+        step_ms: 100,
+        duration_us: 1_000_000,
+        peaks: vec![AudioPeak {
             min: -0.5,
             max: 0.75,
         }],
-    );
+    };
     let json = serde_json::to_string(&peaks).unwrap();
     assert_eq!(serde_json::from_str::<AudioPeaks>(&json).unwrap(), peaks);
 }
@@ -1253,7 +1255,7 @@ fn export_preset_defaults_and_youtube_master_presets() {
     assert_eq!(yt1080.output_width, Some(1920));
     assert_eq!(yt1080.output_height, Some(1080));
     assert_eq!(yt1080.output_fps, Some(Rational::new(60, 1)));
-    assert!(yt1080.pixel_format.is_8bit());
+    assert!(!yt1080.pixel_format.is_10bit());
     yt1080.validate().unwrap();
 
     let yt4k = ExportPreset::YouTube4k60
@@ -1264,7 +1266,7 @@ fn export_preset_defaults_and_youtube_master_presets() {
     assert_eq!(yt4k.output_width, Some(3840));
     assert_eq!(yt4k.output_height, Some(2160));
     assert_eq!(yt4k.output_fps, Some(Rational::new(60, 1)));
-    assert!(yt4k.pixel_format.is_8bit());
+    assert!(!yt4k.pixel_format.is_10bit());
     yt4k.validate().unwrap();
 
     let master = ExportPreset::Master10Bit

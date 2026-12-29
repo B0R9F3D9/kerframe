@@ -25,7 +25,7 @@ use thiserror::Error;
 
 pub use clock::{ClockSeqlock, ClockSnapshot, ClockState, ShuttleRate};
 pub use device_render::{DeviceRenderer, PlaybackSource, ProjectUpdate};
-pub use kerframe_core::AudioChunk;
+pub use kerframe_core::frames::AudioChunk;
 pub use live::LiveAudioOverride;
 pub use loudness::{LoudnessMeter, LoudnessReading, NormalizationOptions, NormalizedAudio};
 pub use meters::PlaybackMeters;

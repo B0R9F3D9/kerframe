@@ -2,7 +2,13 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kerframe_core::persistence::recovery::{
+use kerframe_core::{
+    Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, CanvasSettings, Clip, ClipId,
+    CompoundId, CoreError, EditCommand, EditSource, Effect, EffectId, EffectKind, Marker, MarkerId,
+    MediaBin, MediaBinId, Project, ProjectEngine, Timeline, Track, TrackId, TrackKind, Transaction,
+    Transition, TransitionAlignment, TransitionId, TransitionKind, TransitionParams,
+};
+use kerframe_session::persistence::recovery::{
     ActiveRecoveryTarget, FileFingerprint, JournalFrame, JournalOp, RECOVERY_SCHEMA_VERSION,
     RecoveryCandidate, RecoveryMeta, RecoverySource, SessionLock, SessionState,
     append_journal_entry, checkpoint_path, discard_session, emergency_path, file_fingerprint,
@@ -10,11 +16,7 @@ use kerframe_core::persistence::recovery::{
     prune_rolling_autosaves, scan_recovery_candidates, unix_now_s, write_checkpoint,
     write_emergency_dump, write_rolling_autosave, write_session_meta,
 };
-use kerframe_core::{
-    Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, CanvasSettings, Clip, ClipId,
-    CompoundId, CoreError, EditCommand, EditSource, Effect, EffectId, EffectKind, Marker, MarkerId,
-    MediaBin, MediaBinId, Project, ProjectEngine, Timeline, Track, TrackId, TrackKind, Transaction,
-    Transition, TransitionAlignment, TransitionId, TransitionKind, TransitionParams,
+use kerframe_session::{
     load_recovered_project, refresh_asset_statuses, resolve_asset_path, save_project_atomic,
     write_active_emergency_dump,
 };
@@ -532,7 +534,7 @@ fn active_emergency_dump_writes_session_artifact_with_state()
     let path = write_active_emergency_dump(&target, &snapshot, SessionState::DeviceLost, 42)?;
     assert_eq!(path, emergency_path(&session_dir));
     assert!(path.is_file());
-    let meta = kerframe_core::persistence::recovery::read_session_meta(&session_dir)?;
+    let meta = kerframe_session::persistence::recovery::read_session_meta(&session_dir)?;
     assert_eq!(meta.state, SessionState::DeviceLost);
     assert_eq!(meta.latest_revision, 9);
     assert!(meta.has_unsaved_changes);
@@ -545,7 +547,7 @@ fn active_emergency_dump_writes_session_artifact_with_state()
 fn scan_and_restore_choose_the_freshest_revision_and_its_warnings()
 -> Result<(), Box<dyn std::error::Error>> {
     use kerframe_core::ProjectSnapshot;
-    use kerframe_core::persistence::recovery::write_snapshot_checkpoint;
+    use kerframe_session::persistence::recovery::write_snapshot_checkpoint;
     let dir = tempfile::tempdir()?;
     let project = Project::new(CanvasSettings::default());
     let (session, lock, meta) = create_session(dir.path(), None, &project)?;

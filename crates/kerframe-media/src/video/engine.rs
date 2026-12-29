@@ -43,16 +43,17 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use directories::ProjectDirs;
+use kerframe_core::settings::HardwareSettings;
 use kerframe_core::{
-    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, AssetId, AssetKind, HardwareSettings,
-    Rational, TimeUs, TrackId,
+    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, AssetId, AssetKind, Rational, TimeUs,
+    TrackId,
 };
 use rustc_hash::FxHashMap;
 
 use crate::contract::{BufferPoolStats, ByteBufferPool};
 use crate::contract::{
-    CacheStats, DEFAULT_IMAGE_SEQUENCE_FPS, DecodeStats, FrameProvider, FrameRequest, FrameSet,
-    MAX_FRAME_OFFSETS, MediaError, VideoFrame,
+    CacheStats, DEFAULT_IMAGE_SEQUENCE_FPS, DecodeStats, FrameError, FrameProvider, FrameRequest,
+    FrameSet, MAX_FRAME_OFFSETS, MediaError, VideoFrame,
 };
 use crate::index::{FramePtsIndex, IndexStream, PtsIndexJob, resolve_stream, spawn_packet_index};
 use crate::packet_ring::SharedPacketRingCache;
@@ -397,7 +398,7 @@ impl MediaEngine {
         asset: &Asset,
         stream_index: u32,
         step_ms: u32,
-    ) -> Result<kerframe_core::AudioPeaks, MediaError> {
+    ) -> Result<kerframe_core::frames::AudioPeaks, MediaError> {
         crate::audio::peaks::compute_peaks_in(
             asset,
             self.project_dir.as_deref(),
@@ -412,7 +413,7 @@ impl MediaEngine {
         asset: &Asset,
         stream_index: u32,
         step_ms: u32,
-    ) -> Result<kerframe_core::AudioPeaks, MediaError> {
+    ) -> Result<kerframe_core::frames::AudioPeaks, MediaError> {
         match self.peaks_cache_dir.as_deref() {
             Some(cache_dir) => crate::audio::peaks::load_or_compute_peaks_in_cache_dir(
                 asset,
@@ -441,7 +442,7 @@ impl MediaEngine {
         asset: Asset,
         stream_index: u32,
         step_ms: u32,
-    ) -> crossbeam_channel::Receiver<Result<kerframe_core::AudioPeaks, MediaError>> {
+    ) -> crossbeam_channel::Receiver<Result<kerframe_core::frames::AudioPeaks, MediaError>> {
         crate::audio::peaks::spawn_peaks_generation_in(
             asset,
             self.project_dir.clone(),
@@ -1634,8 +1635,8 @@ impl FrameProvider for MediaEngine {
         Some((self.cache_stats(), self.decode_stats()))
     }
 
-    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
-        self.decode_frames(request, None)
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
+        self.decode_frames(request, None).map_err(FrameError::from)
     }
 }
 

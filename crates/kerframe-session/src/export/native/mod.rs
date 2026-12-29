@@ -3,7 +3,7 @@
 //! comes from an adapter owned by the caller, not from a render dependency.
 //!
 //! ```
-//! use kerframe_render::export::{ExportOptions, RawVideoFormat, format_command, plan_export};
+//! use kerframe_session::export::{ExportOptions, RawVideoFormat, format_command, plan_export};
 //!
 //! assert_eq!(RawVideoFormat::Nv12.as_str(), "nv12");
 //! assert_eq!(RawVideoFormat::P010le.as_str(), "p010le");
@@ -26,21 +26,21 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use kerframe_core::{
-    ExportBottleneck, ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, Project,
-    Rational, SmartCutStats, us_to_sample,
+use kerframe_core::export::{
+    ExportBottleneck, ExportConfig, ExportPixelFormat, ExportStage, ExportStatus, SmartCutStats,
 };
+use kerframe_core::frames::{CacheStats, DecodeStats, FrameProvider};
+use kerframe_core::{Project, Rational, us_to_sample};
 use kerframe_media::{
-    AudioEncodeSpec, CacheStats, ChapterSpec, DecodeStats, EncodeInputFrame, FrameProvider,
-    MediaEncoder, MoovPlacement, VideoEncodeSpec,
+    AudioEncodeSpec, ChapterSpec, EncodeInputFrame, MediaEncoder, MoovPlacement, VideoEncodeSpec,
 };
 
-use crate::audio::AudioSampleSource;
-use crate::compositor::{Compositor, FrameTimings, PendingFrame};
-use crate::device::RenderDevice;
-use crate::error::RenderError;
-use crate::pipeline::output_pass::OutputFormat;
-use crate::scene::{PreparedScene, prepare_scene};
+use kerframe_render::scene::{PreparedScene, prepare_scene};
+use kerframe_render::{
+    Compositor, FrameTimings, OutputFormat, PendingFrame, RenderDevice, RenderError,
+};
+
+use super::audio_source::AudioSampleSource;
 
 pub use self::args::{
     CodecFamily, EncoderFamily, ExportPlan, FFMPEG_PROGRAM, RawVideoFormat, available_encoders,
@@ -128,8 +128,8 @@ impl ExportTimings {
     ///
     /// ```
     /// use std::time::Duration;
-    /// use kerframe_core::ExportBottleneck;
-    /// use kerframe_render::export::ExportTimings;
+    /// use kerframe_core::export::ExportBottleneck;
+    /// use kerframe_session::export::ExportTimings;
     ///
     /// let timings = ExportTimings {
     ///     frames: 2,
@@ -266,7 +266,7 @@ fn cancellation_requested(options: &ExportOptions) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportReport {
     /// Video transfer and compositing paths.
-    pub paths: crate::FramePaths,
+    pub paths: kerframe_render::FramePaths,
     /// Atomically published destination file path.
     pub output_path: String,
     /// Encoder id used (explicit or auto-selected).
@@ -835,7 +835,7 @@ fn run_export(
     frame_samples = merge_encode_samples(options, frame_samples, encode_samples);
 
     Ok(ExportReport {
-        paths: crate::FramePaths::default(),
+        paths: kerframe_render::FramePaths::default(),
         output_path,
         encoder: plan.encoder,
         width: plan.width,
@@ -959,7 +959,8 @@ impl RenderPipeline<'_, '_> {
         let ((), stage) = self
             .compositor
             .finish_pending_with(self.device, pending, |bytes| {
-                slot.copy_from(bytes).map_err(RenderError::from)
+                slot.copy_from(bytes)
+                    .map_err(|error| RenderError::NativeEncode(error.to_string()))
             })?;
         self.encoder.submit(slot)?;
         self.accumulate(&stage);
@@ -1049,7 +1050,8 @@ fn render_frames(
     };
     let slots = (0..EXPORT_PIPELINE_DEPTH)
         .map(|_| EncodeInputFrame::new(video))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
     let pipeline = RenderPipeline {
         device,
         queue,
@@ -1304,7 +1306,8 @@ impl EncodeWorker {
                     audio_spec,
                     moov,
                     &chapters,
-                )?;
+                )
+                .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
                 if has_audio && video.is_some() {
                     encoder.defer_video_packets();
                 }
@@ -1392,9 +1395,7 @@ impl Drop for EncodeWorker {
 }
 
 fn worker_disappeared() -> RenderError {
-    RenderError::NativeEncode(kerframe_media::MediaError::Ffmpeg(
-        "native encode worker stopped unexpectedly".to_owned(),
-    ))
+    RenderError::NativeEncode("native encode worker stopped unexpectedly".to_owned())
 }
 
 fn cancel_encode(options: &ExportOptions, stop: &AtomicBool) -> bool {
@@ -1441,7 +1442,9 @@ impl VideoEncodeRun<'_> {
         }
         tracing::debug!("mux_finalize");
         let finalize_started = Instant::now();
-        self.encoder.finish()?;
+        self.encoder
+            .finish()
+            .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
         self.timings.finalize_total = self
             .timings
             .finalize_total
@@ -1457,7 +1460,9 @@ impl VideoEncodeRun<'_> {
             return Err(RenderError::ExportCancelled);
         }
         let begin = Instant::now();
-        self.encoder.write_prepared_video(&mut frame)?;
+        self.encoder
+            .write_prepared_video(&mut frame)
+            .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
         let encode_elapsed = begin.elapsed();
         self.timings.encode_total += encode_elapsed;
         add_progress_ns(&self.state.encode_ns, encode_elapsed);
@@ -1484,7 +1489,9 @@ impl VideoEncodeRun<'_> {
             if self.normalize {
                 self.state.audio_pass.store(2, Ordering::Release);
             }
-            self.encoder.begin_muxing_audio()?;
+            self.encoder
+                .begin_muxing_audio()
+                .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
         }
         if self.audio_started {
             let time =
@@ -1502,7 +1509,9 @@ impl VideoEncodeRun<'_> {
                 self.state,
             )?;
             if !self.deferred_flushed {
-                self.encoder.finish_deferred_video()?;
+                self.encoder
+                    .finish_deferred_video()
+                    .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
                 self.deferred_flushed = true;
             }
         }
@@ -1529,7 +1538,9 @@ impl VideoEncodeRun<'_> {
             if self.normalize {
                 self.state.audio_pass.store(2, Ordering::Release);
             }
-            self.encoder.begin_muxing_audio()?;
+            self.encoder
+                .begin_muxing_audio()
+                .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
         }
         feed.feed_until(
             &mut self.encoder,
@@ -1541,7 +1552,9 @@ impl VideoEncodeRun<'_> {
             self.state,
         )?;
         if !self.deferred_flushed {
-            self.encoder.finish_deferred_video()?;
+            self.encoder
+                .finish_deferred_video()
+                .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
         }
         Ok(())
     }
@@ -1654,7 +1667,9 @@ impl AudioFeed {
                 ));
             }
             let started = Instant::now();
-            encoder.write_audio(&data)?;
+            encoder
+                .write_audio(&data)
+                .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
             let encode_elapsed = started.elapsed();
             timings.encode_total += encode_elapsed;
             add_progress_ns(&state.encode_ns, encode_elapsed);
@@ -1780,8 +1795,9 @@ mod tests {
             fn frames(
                 &mut self,
                 _request: &kerframe_media::FrameRequest<'_>,
-            ) -> Result<kerframe_media::FrameSet, kerframe_media::MediaError> {
-                Err(kerframe_media::MediaError::Other(
+            ) -> Result<kerframe_core::frames::FrameSet, kerframe_core::frames::FrameError>
+            {
+                Err(kerframe_core::frames::FrameError::Decode(
                     "must not decode".to_owned(),
                 ))
             }
@@ -1808,7 +1824,7 @@ mod tests {
         let config = ExportConfig {
             output_path,
             codec: "h264".to_owned(),
-            encoder_id: kerframe_core::EncoderSelection::Specific("libx264".to_owned()),
+            encoder_id: kerframe_core::export::EncoderSelection::Specific("libx264".to_owned()),
             ..ExportConfig::default()
         };
         let options = ExportOptions {

@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use directories::ProjectDirs;
+use kerframe_core::frames::{AudioChunk, AudioPeaks};
 use kerframe_core::{
-    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, AudioChunk, AudioPeaks, TimeUs,
-    us_to_sample,
+    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, TimeUs, us_to_sample,
 };
 
 use crate::audio::peaks::{

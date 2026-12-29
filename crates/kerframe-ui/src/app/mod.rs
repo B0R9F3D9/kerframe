@@ -64,13 +64,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::modals::export::{ExportBridge, ExportModalState, ExportProjectSnapshot};
 use iced::Theme;
 use iced::widget::canvas;
-use kerframe_audio::DevicePlayback;
+use kerframe_core::export::{EncoderInfo, ExportStatus};
 use kerframe_core::{
-    ActiveRecoveryTarget, ApplyOutcome, ArcSwapOption, AssetId, CanvasSettings, ClipId, CoreError,
-    EditCommand, EditSource, EncoderInfo, ExportStatus, FitMode, JournalOp, MarkerId, MediaBinId,
-    Project, ProjectEngine, ProjectSnapshot, TimeUs, TrackId, Transaction,
+    ApplyOutcome, ArcSwapOption, AssetId, CanvasSettings, ClipId, CoreError, EditCommand,
+    EditSource, FitMode, MarkerId, MediaBinId, Project, ProjectEngine, ProjectSnapshot, TimeUs,
+    TrackId, Transaction,
 };
-use kerframe_render::{GpuContext, PreviewBackend, PreviewOverride, PreviewScale};
+use kerframe_render::{GpuContext, PreviewOverride};
+use kerframe_session::audio::DevicePlayback;
+use kerframe_session::{ActiveRecoveryTarget, JournalOp};
+use kerframe_session::{PreviewBackend, PreviewScale};
 
 use crate::boot::gpu_runtime::{DeviceLostHandler, DeviceLostMonitor, GpuContextSlot};
 use crate::modals::settings::SettingsModalState;
@@ -78,7 +81,7 @@ use crate::panes::timeline::media::TimelineMediaService;
 use crate::panes::timeline::{TimelineTool, TimelineView, TimelineViewport, timeline_bound_us};
 use crate::panes::viewport::overlay::fit_control_target;
 use crate::protocol::ui_layout::{LeftTab, UiLayout};
-use kerframe_core::AppSettings as Settings;
+use kerframe_core::settings::AppSettings as Settings;
 use kerframe_design::fonts;
 use kerframe_design::theme::{ThemeRegistry, ThemeTokens};
 use kerframe_session::persist::LatestFileWriter;
@@ -148,7 +151,9 @@ pub struct EditorOptions {
 
 /// Deferred playback creation executed after the first window is shown.
 pub type PlaybackFactory = Box<
-    dyn FnOnce(Arc<kerframe_media::SharedPacketRingCache>) -> Result<DevicePlayback, String>
+    dyn FnOnce(
+            Arc<kerframe_session::media::SharedPacketRingCache>,
+        ) -> Result<DevicePlayback, String>
         + Send
         + 'static,
 >;
@@ -176,7 +181,7 @@ pub struct App {
     pub(crate) snapshot: Arc<ProjectSnapshot>,
     pub(crate) tokens: ThemeTokens,
     pub(crate) settings: Settings,
-    pub(crate) boot_hardware: kerframe_core::HardwareSettings,
+    pub(crate) boot_hardware: kerframe_core::settings::HardwareSettings,
     pub(crate) settings_modal: Option<SettingsModalState>,
     pub(crate) mcp: McpView,
     pub(crate) mcp_bridge: Option<Bridge>,
@@ -223,7 +228,7 @@ pub struct App {
     pub(crate) meter_generation: Arc<AtomicU64>,
     pub(crate) project_dir: Option<PathBuf>,
     pub(crate) playback_factory: Option<PlaybackFactory>,
-    pub(crate) shared_packet_rings: Arc<kerframe_media::SharedPacketRingCache>,
+    pub(crate) shared_packet_rings: Arc<kerframe_session::media::SharedPacketRingCache>,
     pub(crate) preview_slot: PreviewInitSlot,
     pub(crate) playback_slot: PlaybackInitSlot,
     pub(crate) preview_init_started: bool,
@@ -1050,7 +1055,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(crate) fn preview_request(&self) -> kerframe_render::PreviewRequest {
+    pub(crate) fn preview_request(&self) -> kerframe_session::PreviewRequest {
         self.preview_controller.current_request()
     }
 
@@ -1094,9 +1099,10 @@ impl App {
                         .unwrap_or_else(|| transport_end_us(self.snapshot.project())),
                 );
                 self.transport.attach_playback(playback);
-                let config =
-                    kerframe_audio::AudioOutputConfig::from_hardware(&self.settings.hardware);
-                if config != kerframe_audio::AudioOutputConfig::default() {
+                let config = kerframe_session::audio::AudioOutputConfig::from_hardware(
+                    &self.settings.hardware,
+                );
+                if config != kerframe_session::audio::AudioOutputConfig::default() {
                     self.transport.reconfigure_audio(config);
                 }
             }

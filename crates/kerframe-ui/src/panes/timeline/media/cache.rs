@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use kerframe_core::{AssetId, TimeUs};
-use kerframe_media::{AssetFingerprint, MediaError, PeaksLevel};
+use kerframe_session::media::{AssetFingerprint, MediaError, PeaksLevel};
 
 use super::{
     ATLAS_TILE_BYTES, AssetKeyframes, AssetMediaState, AssetSourceIdentity, FilmstripAtlas,
@@ -236,7 +236,7 @@ impl TimelineMediaState {
     pub(crate) fn apply_thumbnail_event(
         &mut self,
         batch_id: u64,
-        result: Result<kerframe_media::ThumbnailBatchResult, MediaError>,
+        result: Result<kerframe_session::media::ThumbnailBatchResult, MediaError>,
     ) {
         let Some(pending) = self.pending_thumbnails.remove(&batch_id) else {
             return;
@@ -267,7 +267,7 @@ impl TimelineMediaState {
     pub(crate) fn apply_thumbnail_success(
         &mut self,
         pending: &PendingThumbnail,
-        batch: kerframe_media::ThumbnailBatchResult,
+        batch: kerframe_session::media::ThumbnailBatchResult,
     ) {
         if batch.asset_id != pending.asset_id {
             return;
@@ -306,7 +306,7 @@ impl TimelineMediaState {
     pub(crate) fn update_thumbnail_keyframes(
         &mut self,
         asset_id: &AssetId,
-        batch: &kerframe_media::ThumbnailBatchResult,
+        batch: &kerframe_session::media::ThumbnailBatchResult,
     ) -> bool {
         let new_keyframes = (!batch.keyframe_pts.is_empty()).then(|| AssetKeyframes {
             stream_index: batch.stream_index,
@@ -331,7 +331,7 @@ impl TimelineMediaState {
 
     pub(crate) fn apply_thumbnail_entries(
         &mut self,
-        batch: &kerframe_media::ThumbnailBatchResult,
+        batch: &kerframe_session::media::ThumbnailBatchResult,
     ) -> (bool, bool) {
         let mut atlas_changed = false;
         let mut resolved_changed = false;
@@ -377,7 +377,7 @@ impl TimelineMediaState {
     pub(crate) fn apply_thumbnail_failures(
         &mut self,
         asset_id: &AssetId,
-        failures: Vec<kerframe_media::ThumbnailFailure>,
+        failures: Vec<kerframe_session::media::ThumbnailFailure>,
     ) {
         let keyframes_for_resolve = self
             .states

@@ -1,7 +1,7 @@
-//! Timeline-synchronous PCM contract. The render crate has no dependency on
+//! Timeline-synchronous PCM contract. The export pipeline has no dependency on
 //! the audio mixer; adapters may prepare their PCM asynchronously.
 //!
-use crate::error::RenderError;
+use kerframe_render::RenderError;
 
 /// Object-safe source of interleaved `f32` PCM samples synchronized with the export timeline.
 ///
@@ -9,7 +9,8 @@ use crate::error::RenderError;
 /// `frames * channels` samples in timeline order aligned to the selected interval's first sample.
 ///
 /// ```
-/// use kerframe_render::{AudioSampleSource, RenderError};
+/// use kerframe_render::RenderError;
+/// use kerframe_session::export::AudioSampleSource;
 ///
 /// struct Silence {
 ///     sample_rate: u32,

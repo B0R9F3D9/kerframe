@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kerframe_core::BlendMode;
-use kerframe_media::VideoFrame;
+use kerframe_core::frames::VideoFrame;
 
 use crate::error::RenderError;
 use crate::pipeline::common::{KeepAlive, create_texture};

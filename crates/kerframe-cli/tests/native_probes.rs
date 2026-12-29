@@ -10,7 +10,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use kerframe_core::{AssetKind, EncoderInfo};
+use kerframe_core::AssetKind;
+use kerframe_core::export::EncoderInfo;
 use kerframe_media::{
     DecoderProbeInfo, INTERNAL_WORKER_JSON_PREFIX, ProbeResult, probe_file_isolated,
 };
@@ -242,7 +243,7 @@ fn make_tone_project(dir: &Path) -> Result<std::path::PathBuf, Box<dyn std::erro
     track.push_clip(Clip::new_media(ClipId::from("clip"), id, 0, 0, 1_000_000));
     project.push_track(track);
     let path = dir.join("tone.kerframe.json");
-    kerframe_core::save_project_atomic(&project, &path)?;
+    kerframe_session::save_project_atomic(&project, &path)?;
     Ok(path)
 }
 
@@ -344,7 +345,7 @@ fn make_empty_project(dir: &Path) -> Result<std::path::PathBuf, Box<dyn std::err
         ..CanvasSettings::default()
     });
     let path = dir.join("empty.kerframe.json");
-    kerframe_core::save_project_atomic(&project, &path)?;
+    kerframe_session::save_project_atomic(&project, &path)?;
     Ok(path)
 }
 

@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use kerframe_core::{Asset, AssetId, Project, ProjectSnapshot, TimeUs, WaveformStyle};
-use kerframe_media::{
+use kerframe_core::settings::WaveformStyle;
+use kerframe_core::{Asset, AssetId, Project, ProjectSnapshot, TimeUs};
+use kerframe_session::media::{
     AssetFingerprint, MediaError, PeaksLevel, PeaksLevelRequest, ThumbnailBatchRequest,
     ThumbnailCache, ThumbnailJobHandle, spawn_peaks_level_generation_cancellable,
     spawn_thumbnail_batch_cancellable,
@@ -167,7 +168,7 @@ enum MediaEvent {
     },
     Thumbnails {
         batch_id: u64,
-        result: Result<kerframe_media::ThumbnailBatchResult, MediaError>,
+        result: Result<kerframe_session::media::ThumbnailBatchResult, MediaError>,
     },
 }
 

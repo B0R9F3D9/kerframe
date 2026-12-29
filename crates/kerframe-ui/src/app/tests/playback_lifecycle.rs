@@ -358,7 +358,7 @@ fn deferred_playback_error_keeps_current_snapshot_and_silent_position()
     );
     assert!(
         app.transport()
-            .apply_playback_event(kerframe_audio::PlaybackEvent::EndOfInput)
+            .apply_playback_event(kerframe_session::audio::PlaybackEvent::EndOfInput)
     );
     assert_eq!(app.transport().status_text(), "End of input");
     app.transport().seek(100_000);
@@ -387,7 +387,10 @@ async fn event_stream_wakes_for_silent_end_without_polling_and_ends_cleanly()
         return Err("expected playback event".into());
     };
     assert!(item.silent);
-    assert_eq!(item.event, kerframe_audio::PlaybackEvent::EndOfInput);
+    assert_eq!(
+        item.event,
+        kerframe_session::audio::PlaybackEvent::EndOfInput
+    );
     assert_eq!(transport.status_text(), "End of input");
     assert!(!transport.status_text().contains("Audio"));
     assert!(!transport.is_playing());
@@ -413,7 +416,7 @@ async fn paused_timeline_media_results_wake_app_and_render_gpu_frame_without_tic
     use super::{TimelineMediaSubscriptionKey, timeline_media_event_stream};
     use iced::futures::StreamExt as _;
     use kerframe_core::{AssetId, AssetStatus};
-    use kerframe_media::{asset_from_probe, probe_file};
+    use kerframe_session::media::{asset_from_probe, probe_file};
 
     let dir = tempfile::tempdir()?;
     let wav = dir.path().join("tone.wav");

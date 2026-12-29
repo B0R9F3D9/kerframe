@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::ptr;
 
-use kerframe_core::{AudioCodec, ExportPixelFormat, Rational};
+use kerframe_core::Rational;
+use kerframe_core::export::{AudioCodec, ExportPixelFormat};
 use kerframe_media::{
     AudioEncodeSpec, ChapterSpec, EncodeInputFrame, MediaEncoder, MoovPlacement, VideoEncodeSpec,
 };

@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kerframe_core::{
-    ArcSwapOption, EncoderInfo, ExportCommand, ExportStatus, HardwareSettings, ProjectSnapshot,
-};
+use kerframe_core::export::{EncoderInfo, ExportCommand, ExportStatus};
+use kerframe_core::settings::HardwareSettings;
+use kerframe_core::{ArcSwapOption, ProjectSnapshot};
 use tokio::sync::mpsc;
 
 /// Immutable project/settings snapshot consumed when an export job starts.

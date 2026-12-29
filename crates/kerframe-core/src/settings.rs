@@ -2,9 +2,7 @@
 //! GUI, CLI and headless MCP host (`CORE_SCHEMA.md` 3.7.2, `DESIGN_SYSTEM.md` 3).
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -99,16 +97,7 @@ pub enum MemoryLimit {
     MiB(u64),
 }
 
-impl MemoryLimit {
-    /// Returns the explicit mebibyte count, or `None` for adaptive mode.
-    #[must_use]
-    pub const fn mib(self) -> Option<u64> {
-        match self {
-            Self::Auto => None,
-            Self::MiB(value) => Some(value),
-        }
-    }
-}
+impl MemoryLimit {}
 
 /// Per-category L3 cache quotas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -241,7 +230,7 @@ impl Default for HardwareSettings {
 
 impl HardwareSettings {
     /// Validates explicit hardware, thread, and cache limits.
-    pub fn validate(&self) -> Result<(), SettingsError> {
+    fn validate(&self) -> Result<(), SettingsError> {
         if matches!(self.hw_decode_sessions, SessionLimit::Limit(0)) {
             return Err(SettingsError::Invalid(
                 "hardware.hw_decode_sessions limit must be >= 1".to_owned(),
@@ -257,12 +246,12 @@ impl HardwareSettings {
                 "hardware.cpu_export_threads must be >= 1".to_owned(),
             ));
         }
-        if self.l1_vram_limit.mib() == Some(0) {
+        if matches!(self.l1_vram_limit, MemoryLimit::MiB(0)) {
             return Err(SettingsError::Invalid(
                 "hardware.l1_vram_limit MiB must be positive".to_owned(),
             ));
         }
-        if self.l2_ram_limit.mib() == Some(0) {
+        if matches!(self.l2_ram_limit, MemoryLimit::MiB(0)) {
             return Err(SettingsError::Invalid(
                 "hardware.l2_ram_limit MiB must be positive".to_owned(),
             ));
@@ -353,7 +342,7 @@ pub struct ThemeOverrides {
 }
 
 impl ThemeOverrides {
-    pub fn validate(&self) -> Result<(), SettingsError> {
+    fn validate(&self) -> Result<(), SettingsError> {
         for (key, value) in &self.values {
             let Some((section, field)) = key.split_once('.') else {
                 return Err(SettingsError::Invalid(format!(
@@ -477,7 +466,7 @@ impl Default for GeneralSettings {
 }
 
 impl GeneralSettings {
-    pub fn validate(&self) -> Result<(), SettingsError> {
+    fn validate(&self) -> Result<(), SettingsError> {
         if !(5..=3600).contains(&self.autosave_interval_s) {
             return Err(SettingsError::Invalid(
                 "general.autosave_interval_s must be within [5; 3600]".to_owned(),
@@ -560,7 +549,7 @@ impl Default for AppearanceSettings {
 }
 
 impl AppearanceSettings {
-    pub fn validate(&self) -> Result<(), SettingsError> {
+    fn validate(&self) -> Result<(), SettingsError> {
         if !self.base_font_size.is_finite() || !(9.0..=24.0).contains(&self.base_font_size) {
             return Err(SettingsError::Invalid(
                 "appearance.base_font_size must be within [9.0; 24.0]".to_owned(),
@@ -625,7 +614,7 @@ impl Default for ExportDefaults {
 }
 
 impl ExportDefaults {
-    pub fn validate(&self) -> Result<(), SettingsError> {
+    fn validate(&self) -> Result<(), SettingsError> {
         if self
             .output_dir
             .as_deref()
@@ -675,7 +664,7 @@ impl Default for McpSettings {
 }
 
 impl McpSettings {
-    pub fn validate(&self) -> Result<(), SettingsError> {
+    fn validate(&self) -> Result<(), SettingsError> {
         if self.loopback_port == 0 {
             return Err(SettingsError::Invalid(
                 "mcp.loopback_port must be within [1; 65535]".to_owned(),
@@ -734,8 +723,6 @@ pub enum SettingsError {
     Json(#[from] serde_json::Error),
 }
 
-static SETTINGS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 impl AppSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
         if self.schema_version != SETTINGS_SCHEMA_VERSION {
@@ -785,98 +772,6 @@ impl AppSettings {
         Ok(settings)
     }
 
-    pub fn load_from(path: &Path) -> Result<Self, SettingsError> {
-        let text = std::fs::read_to_string(path)?;
-        Self::parse(&text)
-    }
-
-    /// Loads settings from an explicit path; a missing or invalid file yields defaults.
-    #[must_use]
-    pub fn load_or_default_from(path: &Path) -> Self {
-        match Self::load_from(path) {
-            Ok(settings) => settings,
-            Err(SettingsError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                Self::default()
-            }
-            Err(_) => Self::default(),
-        }
-    }
-
-    /// Returns the platform `settings.json` path (`~/.config/kerframe/settings.json` on
-    /// Unix/macOS, `%APPDATA%\kerframe\settings.json` on Windows).
-    #[must_use]
-    pub fn default_path() -> Option<PathBuf> {
-        #[cfg(windows)]
-        {
-            std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .map(|base| base.join("kerframe").join("settings.json"))
-        }
-        #[cfg(not(windows))]
-        {
-            let base = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .map(|home| home.join(".config"))
-                })?;
-            Some(base.join("kerframe").join("settings.json"))
-        }
-    }
-
-    /// Backwards-compatible loader using the platform config directory.
-    #[must_use]
-    pub fn load_or_default() -> Self {
-        match Self::default_path() {
-            Some(path) => Self::load_or_default_from(&path),
-            None => Self::default(),
-        }
-    }
-
-    /// Records a recent project path (alias for [`Self::record_recent_project`]).
-    pub fn add_recent_project(&mut self, path: PathBuf, opened_at_unix_s: u64) {
-        self.record_recent_project(path, opened_at_unix_s);
-    }
-
-    /// Writes atomically through a unique sibling temporary file, syncing data before persist.
-    pub fn save_to(&self, path: &Path) -> Result<(), SettingsError> {
-        self.validate()?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let bytes = serde_json::to_vec_pretty(self)?;
-        let file_name = path
-            .file_name()
-            .ok_or_else(|| {
-                SettingsError::Invalid("settings path must have a file name".to_owned())
-            })?
-            .to_string_lossy()
-            .into_owned();
-        let sequence = SETTINGS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(
-            ".{file_name}.tmp-{}-{sequence}",
-            std::process::id()
-        ));
-        let write_result = (|| -> Result<(), SettingsError> {
-            let mut file = std::fs::File::create(&temp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&temp_path, path)?;
-            Ok(())
-        })();
-        if write_result.is_err() {
-            let _ = std::fs::remove_file(&temp_path);
-        }
-        write_result?;
-        #[cfg(unix)]
-        let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
-        Ok(())
-    }
-
     /// Adds or promotes a project path in the recent history (newest first, max 10).
     pub fn record_recent_project(&mut self, path: PathBuf, opened_at_unix_s: u64) {
         if path.as_os_str().is_empty() {
@@ -906,8 +801,8 @@ mod tests {
 
     use super::{
         AppSettings, AutoProxyPolicy, HardwareSettings, HwDecodeBackend, HwDecodePolicy, L3Quotas,
-        MatchFirstClipPolicy, MemoryLimit, ProxyCodec, ProxyScale, SessionLimit, SettingsError,
-        StartupBehavior, ThreadLimit, WaveformStyle,
+        MatchFirstClipPolicy, MemoryLimit, ProxyCodec, ProxyScale, SessionLimit, StartupBehavior,
+        ThreadLimit, WaveformStyle,
     };
 
     #[test]
@@ -1161,64 +1056,15 @@ mod tests {
         assert_eq!(parsed.hardware.cpu_export_threads, ThreadLimit::Manual(6));
         assert_eq!(parsed.hardware.l1_vram_limit, MemoryLimit::MiB(512));
         assert_eq!(parsed.hardware.l2_ram_limit, MemoryLimit::MiB(1024));
-        assert_eq!(parsed.hardware.l3_total_limit.mib(), Some(0));
+        assert!(matches!(
+            parsed.hardware.l3_total_limit,
+            MemoryLimit::MiB(0)
+        ));
         assert_eq!(
             parsed.hardware.auto_proxy_policy,
             AutoProxyPolicy::HeavyLongGop
         );
         assert_eq!(parsed.hardware.proxy_codec, ProxyCodec::H264AllIntra);
         assert_eq!(parsed.hardware.proxy_scale, ProxyScale::Quarter);
-    }
-
-    #[test]
-    fn broken_settings_fall_back_and_atomic_save_roundtrips() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        assert_eq!(
-            AppSettings::load_or_default_from(&path),
-            AppSettings::default()
-        );
-        std::fs::write(&path, "{not json").unwrap();
-        assert_eq!(
-            AppSettings::load_or_default_from(&path),
-            AppSettings::default()
-        );
-        std::fs::write(
-            &path,
-            r#"{"schema_version":1,"hardware":{"l1_vram_limit":{"mib":0}}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            AppSettings::load_or_default_from(&path),
-            AppSettings::default()
-        );
-
-        let mut settings = AppSettings {
-            theme: "tokyo-night".to_owned(),
-            general: super::GeneralSettings {
-                match_first_clip: MatchFirstClipPolicy::Never,
-                ..super::GeneralSettings::default()
-            },
-            ..AppSettings::default()
-        };
-        settings.record_recent_project(std::path::PathBuf::from("/tmp/a.kerframe.json"), 1);
-        let nested = dir.path().join("nested").join("settings.json");
-        settings.save_to(&nested).unwrap();
-        assert_eq!(AppSettings::load_from(&nested).unwrap(), settings);
-        let entries: Vec<_> = std::fs::read_dir(nested.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(entries, vec![std::ffi::OsString::from("settings.json")]);
-
-        let invalid = AppSettings {
-            theme: String::new(),
-            ..settings.clone()
-        };
-        assert!(matches!(
-            invalid.save_to(&nested),
-            Err(SettingsError::Invalid(_))
-        ));
-        assert_eq!(AppSettings::load_from(&nested).unwrap(), settings);
     }
 }

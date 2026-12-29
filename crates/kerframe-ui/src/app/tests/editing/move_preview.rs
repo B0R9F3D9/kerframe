@@ -322,7 +322,7 @@ fn move_tool_drag_previews_without_engine_churn() -> Result<(), Box<dyn std::err
     assert_eq!(app.engine.undo_depth(), undo_before);
     assert_eq!(app.transport().playhead_us(), playhead_before);
     assert_eq!(app.preview_override(), Some(preview_override.clone()));
-    let expected_preview = kerframe_render::PreviewRequest {
+    let expected_preview = kerframe_session::PreviewRequest {
         snapshot: Arc::clone(&app.snapshot()),
         playhead_us: app.transport().playhead_us(),
         preview_scale: app.preview_scale(),

@@ -1,7 +1,8 @@
 //! Export modal capability validation and encoder selection.
 
 use super::parse::{codec_canonical, profile_visible};
-use kerframe_core::{EncoderInfo, EncoderKind, EncoderSelection, Project, RateControlKind};
+use kerframe_core::Project;
+use kerframe_core::export::{EncoderInfo, EncoderKind, EncoderSelection, RateControlKind};
 
 use super::types::{ExportField, ExportModalState};
 

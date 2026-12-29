@@ -10,6 +10,7 @@
     reason = "integration test helpers report failures directly"
 )]
 
+#[path = "../../kerframe-render/tests/common/mod.rs"]
 mod common;
 
 use std::collections::BTreeMap;
@@ -21,14 +22,13 @@ use common::{
     media_clip, nv12_to_yuv420p, pixel_rgba, probe_video, psnr, require_ffmpeg, require_ffprobe,
     run_ffmpeg, srgb8_to_linear, track,
 };
-use kerframe_core::{
-    Asset, AssetId, AssetKind, ExportConfig, PixelFormat, Project, RateControl, TrackKind,
-};
+use kerframe_core::export::{ExportConfig, RateControl};
+use kerframe_core::{Asset, AssetId, AssetKind, PixelFormat, Project, TrackKind};
 use kerframe_media::{
     FrameOffsets, FrameProvider, FrameRequest, MediaEngine, asset_from_probe, probe_file,
 };
-use kerframe_render::export::{available_encoders, plan_export};
-use kerframe_render::{Compositor, RenderDevice, export_video};
+use kerframe_render::{Compositor, RenderDevice};
+use kerframe_session::export::{available_encoders, export_video, plan_export};
 
 fn setup() -> (RenderDevice, Compositor) {
     let gpu = match RenderDevice::new_headless() {
@@ -58,7 +58,7 @@ fn pick_h264_encoder() -> (String, RateControl) {
         let rc = if detected
             .capabilities
             .supported_rate_controls
-            .contains(&kerframe_core::RateControlKind::Crf)
+            .contains(&kerframe_core::export::RateControlKind::Crf)
         {
             RateControl::Crf { crf: 12.0 }
         } else {
@@ -342,7 +342,7 @@ impl RenderTarget<'_> {
         let config = ExportConfig {
             output_path: out_path.to_string_lossy().into_owned(),
             codec: "h264".to_owned(),
-            encoder_id: kerframe_core::EncoderSelection::Specific(encoder.to_owned()),
+            encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder.to_owned()),
             rate_control,
             preset: Some("ultrafast".to_owned()),
             ..ExportConfig::default()
@@ -752,19 +752,19 @@ fn prefetched_export_isolates_shared_asset_tracks_by_virtual_lane() {
     let out_path = dir.join("lane_export.mp4");
     let config = ExportConfig {
         output_path: out_path.to_string_lossy().into_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(export_encoder),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(export_encoder),
         rate_control: export_rc,
         preset: Some("ultrafast".to_owned()),
         ..ExportConfig::default()
     };
-    let report = kerframe_render::export_video_prefetched(
+    let report = kerframe_session::export::export_video_prefetched(
         &gpu,
         &compositor,
         &project,
         &config,
         || MediaEngine::new().with_hardware_decode(false),
         None,
-        &kerframe_render::ExportOptions::default(),
+        &kerframe_session::export::ExportOptions::default(),
         &mut |_| {},
     )
     .expect("prefetched export with shared asset tracks");
@@ -818,19 +818,19 @@ fn prefetched_export_reuses_session_across_jump_cut_clips() {
     let out_path = dir.join("jump_export.mp4");
     let config = ExportConfig {
         output_path: out_path.to_string_lossy().into_owned(),
-        encoder_id: kerframe_core::EncoderSelection::Specific(export_encoder),
+        encoder_id: kerframe_core::export::EncoderSelection::Specific(export_encoder),
         rate_control: export_rc,
         preset: Some("ultrafast".to_owned()),
         ..ExportConfig::default()
     };
-    let report = kerframe_render::export_video_prefetched(
+    let report = kerframe_session::export::export_video_prefetched(
         &gpu,
         &compositor,
         &project,
         &config,
         || MediaEngine::new().with_hardware_decode(false),
         None,
-        &kerframe_render::ExportOptions::default(),
+        &kerframe_session::export::ExportOptions::default(),
         &mut |_| {},
     )
     .expect("jump-cut export with shared asset");

@@ -1,6 +1,7 @@
 //! Event-driven control channel shared with the GUI composition root.
 
-use kerframe_core::{ApplyOutcome, CoreError, McpSettings, ProjectSnapshot, Transaction};
+use kerframe_core::settings::McpSettings;
+use kerframe_core::{ApplyOutcome, CoreError, ProjectSnapshot, Transaction};
 use serde_json::json;
 use std::{collections::VecDeque, hash::Hash, path::PathBuf, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};

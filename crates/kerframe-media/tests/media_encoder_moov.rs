@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::Mutex;
 
-use kerframe_core::{ExportPixelFormat, Rational};
+use kerframe_core::Rational;
+use kerframe_core::export::ExportPixelFormat;
 use kerframe_media::{EncodeInputFrame, MediaEncoder, VideoEncodeSpec};
 use rsmpeg::avcodec::AVCodec;
 use rsmpeg::ffi;

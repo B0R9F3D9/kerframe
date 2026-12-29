@@ -264,7 +264,7 @@ fn port_changes_only_on_current_draft_commit() -> Result<(), Box<dyn std::error:
 
     let _ = app.update(Message::OpenMcp);
     let _ = app.update(Message::Settings(Settings::SetMcpTransport(
-        kerframe_core::McpTransport::LoopbackTcp,
+        kerframe_core::settings::McpTransport::LoopbackTcp,
     )));
     let initial = config.borrow_and_update().clone().ok_or("config")?;
     let field = SettingsField::McpLoopbackPort;

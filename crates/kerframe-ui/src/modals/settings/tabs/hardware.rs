@@ -4,9 +4,10 @@ use super::{
     segments, style, text, toggle, unit,
 };
 use iced::Length::FillPortion;
-use kerframe_core::{
-    EncoderInfo, EncoderKind, GpuAdapterPolicy as Adapter, HwDecodeBackend as Backend,
-    HwDecodePolicy as Policy, PreviewScale as Scale, ZeroCopyPolicy as Zero,
+use kerframe_core::export::{EncoderInfo, EncoderKind};
+use kerframe_core::settings::{
+    GpuAdapterPolicy as Adapter, HwDecodeBackend as Backend, HwDecodePolicy as Policy,
+    PreviewScale as Scale, ZeroCopyPolicy as Zero,
 };
 
 pub(crate) fn gpu(p: &mut Page<'_>) {

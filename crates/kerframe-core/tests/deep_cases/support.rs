@@ -5,7 +5,9 @@
 
 #![expect(
     clippy::panic,
-    reason = "test fixture assertions report harness failures"
+    unused_imports,
+    dead_code,
+    reason = "shared fixtures are consumed selectively by multiple test binaries"
 )]
 
 use std::path::{Path, PathBuf};

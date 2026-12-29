@@ -1,7 +1,8 @@
 //! Tests for synthetic benchmark rendering.
 
-use kerframe_core::{
-    EncoderInfo, EncoderSpeed, ExportPixelFormat, RateControl, RateControlKind, Rational,
+use kerframe_core::Rational;
+use kerframe_core::export::{
+    EncoderInfo, EncoderSpeed, ExportPixelFormat, RateControl, RateControlKind,
 };
 use kerframe_render::{BenchOutputFormat, Compositor, RenderDevice};
 
@@ -131,17 +132,17 @@ fn execute_bench_produces_positive_timings_and_fps() {
 
 #[test]
 fn encoder_selection_prefers_hardware_and_respects_explicit_id() {
-    let caps = |formats: Vec<ExportPixelFormat>| kerframe_core::EncoderCapabilities {
+    let caps = |formats: Vec<ExportPixelFormat>| kerframe_core::export::EncoderCapabilities {
         supported_pixel_formats: formats,
         max_width: 4096,
         max_height: 4096,
-        ..kerframe_core::EncoderCapabilities::default()
+        ..kerframe_core::export::EncoderCapabilities::default()
     };
     let detected = vec![
         EncoderInfo {
             id: "h264_nvenc".to_owned(),
             codec: "h264".to_owned(),
-            kind: kerframe_core::EncoderKind::Hardware,
+            kind: kerframe_core::export::EncoderKind::Hardware,
             available: true,
             reason: None,
             measured_ms: Some(1.0),
@@ -150,7 +151,7 @@ fn encoder_selection_prefers_hardware_and_respects_explicit_id() {
         EncoderInfo {
             id: "libopenh264".to_owned(),
             codec: "h264".to_owned(),
-            kind: kerframe_core::EncoderKind::Software,
+            kind: kerframe_core::export::EncoderKind::Software,
             available: true,
             reason: None,
             measured_ms: Some(1.0),

@@ -47,7 +47,7 @@
 use std::borrow::Cow;
 
 use kerframe_core::PixelFormat;
-use kerframe_media::{PlaneRef, VideoFrame};
+use kerframe_core::frames::{PlaneRef, VideoFrame};
 
 use crate::color::{
     P010_UNORM_RAW_SCALE, select_transfer_function, yuv8_conversion, yuv10_conversion,
@@ -1187,7 +1187,7 @@ impl InputConvertPipelines {
 mod tests {
     use super::*;
     use kerframe_core::ColorMetadata;
-    use kerframe_media::Plane;
+    use kerframe_core::frames::Plane;
 
     #[test]
     fn rgba_alpha_scan_honors_stride_and_ignores_row_padding() {

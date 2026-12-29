@@ -5,13 +5,15 @@
 //! invariants (canvas, assets, clip exclusivity, text/audio track rules, sorted non-overlapping
 //! clips), and preservation of normalized coordinates across canvas aspect and proxy changes.
 
-use super::support::*;
+#[path = "../../kerframe-core/tests/deep_cases/support.rs"]
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
+use support::*;
 
-use kerframe_core::{
-    from_json_str, load_project_file, resolve_asset_path, save_project_atomic, to_json_string,
-};
+use kerframe_core::{from_json_str, to_json_string};
+use kerframe_session::{load_project_file, resolve_asset_path, save_project_atomic};
 
 #[test]
 fn json_schema_version_missing_wrong_and_broken_documents_rejected() {

@@ -3,8 +3,8 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use kerframe_core::frames::FrameProvider;
 use kerframe_core::{Project, TimeUs};
-use kerframe_media::FrameProvider;
 
 use crate::error::RenderError;
 use crate::pipeline::common::KeepAlive;

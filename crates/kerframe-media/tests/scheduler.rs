@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{TestDir, path_str, run_ffmpeg, strs};
+use kerframe_core::settings::{HardwareSettings, HwDecodePolicy, SessionLimit};
 use kerframe_core::{
-    Asset, AssetId, CanvasSettings, Clip, ClipId, HardwareSettings, HwDecodePolicy, Project,
-    Rational, SessionLimit, Track, TrackId, TrackKind,
+    Asset, AssetId, CanvasSettings, Clip, ClipId, Project, Rational, Track, TrackId, TrackKind,
 };
 use kerframe_media::{
     CUT_LOOKAHEAD_FRAMES, FrameProvider, FrameRequest, MediaDecodeMode, MediaPriority,
@@ -325,7 +325,7 @@ fn hardware_cpu_only_and_session_limit_settings_are_applied() -> TestResult {
     let hardware = HardwareSettings {
         hw_decode: HwDecodePolicy::CpuOnly,
         hw_decode_sessions: SessionLimit::Limit(1),
-        cpu_decode_threads: kerframe_core::ThreadLimit::Manual(2),
+        cpu_decode_threads: kerframe_core::settings::ThreadLimit::Manual(2),
         ..HardwareSettings::default()
     };
     let mut config = MediaSchedulerConfig {

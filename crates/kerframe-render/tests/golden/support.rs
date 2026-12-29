@@ -21,13 +21,13 @@ pub(crate) use crate::common::{
     pq_decode, quadrant_rgba, reorder_rgba_frame, solid_gray, solid_nv12, solid_p010, solid_rgba,
     solid_yuv420p, solid_yuva420p, srgb_decode, srgb_encode, srgb8_to_linear, track,
 };
+pub(crate) use kerframe_core::frames::{Plane, VideoFrame};
 pub(crate) use kerframe_core::{
     Animated, Asset, AssetId, AssetKind, AssetMetadata, BlendMode, Clip, ClipId, ColorMatrix,
     ColorMetadata, ColorRange, Crop, EditCommand, EditSource, LayerParams, PixelFormat, Project,
     ProjectEngine, PropertyChange, Rgba, TimeRemap, Track, TrackId, TrackKind, Transaction,
     TransferFunction, Transform, TrimEdge, Vec2,
 };
-pub(crate) use kerframe_media::{Plane, VideoFrame};
 pub(crate) use kerframe_render::{Compositor, PreviewOverride, RenderDevice, RenderError};
 
 pub(crate) fn setup() -> (RenderDevice, Compositor) {

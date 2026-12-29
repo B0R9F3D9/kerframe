@@ -13,9 +13,10 @@ use iced::{
     Alignment, Fill,
     widget::{Row, button, column, container, pick_list, row, text, text_input},
 };
-use kerframe_core::{
+use kerframe_core::Project;
+use kerframe_core::export::{
     AudioCodec, EncoderInfo, EncoderKind, EncoderSelection, EncoderSpeed, ExportContainer,
-    KeyframeInterval, Project, RateControlKind, ResampleQuality,
+    KeyframeInterval, RateControlKind, ResampleQuality,
 };
 
 pub(crate) struct Form<'a> {

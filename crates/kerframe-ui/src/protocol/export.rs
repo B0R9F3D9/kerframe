@@ -1,7 +1,7 @@
 //! Export modal message contract.
 
 use crate::protocol::export_presets::ExportTemplate;
-use kerframe_core::{
+use kerframe_core::export::{
     AudioCodec, EncoderSelection, EncoderSpeed, ExportContainer, ExportPreset, RateControlKind,
     ResampleQuality,
 };

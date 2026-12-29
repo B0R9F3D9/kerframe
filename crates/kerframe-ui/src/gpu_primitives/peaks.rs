@@ -6,8 +6,10 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use iced::widget::shader::{Pipeline, Primitive, Viewport};
 use iced::{Color, Rectangle};
-use kerframe_core::{AudioPeak, Clip, TimeRemap, TimeUs, WaveformStyle};
-use kerframe_media::PeakBlock;
+use kerframe_core::frames::AudioPeak;
+use kerframe_core::settings::WaveformStyle;
+use kerframe_core::{Clip, TimeRemap, TimeUs};
+use kerframe_session::media::PeakBlock;
 
 use super::slot_buffers::{SlotBuffers, next_primitive_id};
 

@@ -13,20 +13,20 @@ Kerframe — нативный кроссплатформенный NLE на Rust
 
 ## Workspace DAG (Strict Dependency Rules)
 
-- `kerframe-core` → нет внутренних зависимостей (0 GPU / FFmpeg / Iced / MCP)
-- `kerframe-media` → `kerframe-core`
-- `kerframe-audio` → `kerframe-core`
-- `kerframe-render` → `kerframe-core`, `kerframe-media`
-- `kerframe-mcp` → `kerframe-core` только (`rmcp` + async trait `McpHost`)
+- `kerframe-core` → нет внутренних зависимостей (0 GPU / FFmpeg / Iced / MCP), доменная модель, чистая JSON-сериализация и сериализуемые DTO без `std::fs` (файловый I/O настроек и recovery — в `kerframe-session`).
+- `kerframe-media` → `kerframe-core`.
+- `kerframe-audio` → `kerframe-core`.
+- `kerframe-render` → `kerframe-core` (без `kerframe-media`/FFmpeg, только композитор, шейдеры и GPU-примитивы).
+- `kerframe-mcp` → `kerframe-core` (`rmcp` + async trait `McpHost`).
 - `kerframe-session` → `kerframe-core`, `kerframe-media`, `kerframe-audio`, `kerframe-render`. Исключены `iced*`, `kerframe-design`, `kerframe-ui`, `kerframe-mcp`, `rmcp`, `rfd`, `clap`, `anyhow`.
 - `kerframe-design` → нет зависимостей от `kerframe-*`.
-- `kerframe-ui` → `kerframe-core`, `kerframe-media`, `kerframe-render`, `kerframe-audio`, `kerframe-session`, `kerframe-design`. Исключены `kerframe-cli`, `kerframe-mcp`, `rmcp`.
+- `kerframe-ui` → `kerframe-core`, `kerframe-render`, `kerframe-session`, `kerframe-design`. Прямые зависимости на `kerframe-media` и `kerframe-audio` запрещены; исключены `kerframe-cli`, `kerframe-mcp`, `rmcp`.
 - `kerframe-cli` → `kerframe-core`, `kerframe-media`, `kerframe-audio`, `kerframe-render`, `kerframe-session`, `kerframe-ui`, `kerframe-mcp`.
 
 Подробные границы и проводка сервисов — [ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.2–4.4.
 
-- **FFI:** весь `rsmpeg`/FFmpeg-FFI — только в `kerframe-media` (`kerframe-render`/`kerframe-audio`/`kerframe-session`/`kerframe-cli` используют безопасные API `FramePayload`, `MediaEncoder`, PCM-блоки); платформенный `unsafe` вне `kerframe-media` допускается только точечно для `wgpu::hal`, DXGI/D3D12 interop Windows-экспорта (`kerframe-render`) и OS/Win32-телеметрии (под `#[expect(unsafe_code)]`). Полный экспортный цикл принадлежит `kerframe-render::export`; `kerframe_session::ExportService` собирает зависимости и прокидывает статус. На Windows экспорт всегда рендерит через `wgpu DX12`: нативный `AV_PIX_FMT_D3D12` при прямой поддержке энкодера либо один Shared NT Handle только на финальном кольце 3–4 текстур `NV12`/`P010` (промежуточные `Rgba16Float` остаются в DX12 с DCC), иначе pinned staging.
-- **Общие DTO:** `ExportConfig`, `ExportPreset`, `ExportCommand`, `ExportStatus`, `EncoderInfo`, `AudioPeaks` определены один раз в `kerframe-core`.
+- **FFI:** весь `rsmpeg`/FFmpeg-FFI — только в `kerframe-media` (`kerframe-render` не зависит от FFmpeg; `kerframe-audio`/`kerframe-session`/`kerframe-cli` используют безопасные API `FramePayload`, `MediaEncoder`, PCM-блоки); платформенный `unsafe` вне `kerframe-media` допускается только точечно для `wgpu::hal`, DXGI/D3D12 interop Windows-экспорта (`kerframe-render`) и OS/Win32-телеметрии (под `#[expect(unsafe_code)]`). Полный экспортный цикл принадлежит `kerframe-session::export`; `kerframe_session::ExportService` собирает зависимости и прокидывает статус. На Windows экспорт всегда рендерит через `wgpu DX12`: нативный `AV_PIX_FMT_D3D12` при прямой поддержке энкодера либо один Shared NT Handle только на финальном кольце 3–4 текстур `NV12`/`P010` (промежуточные `Rgba16Float` остаются в DX12 с DCC), иначе pinned staging.
+- **Общие DTO:** `ExportConfig`, `ExportPreset`, `ExportCommand`, `ExportStatus`, `EncoderInfo`, `AudioPeaks`, `TelemetrySnapshot`, `AppSettings`/`HardwareSettings` и FFI-независимый контракт кадров определены один раз в `kerframe-core`; файловый I/O настроек и recovery живёт в `kerframe-session`.
 
 ### Слои `kerframe-ui/src/`
 

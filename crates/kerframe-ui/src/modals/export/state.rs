@@ -10,10 +10,12 @@ use super::parse::{
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use kerframe_core::{
-    EncoderInfo, ExportConfig, ExportContainer, ExportDefaults, ExportStage, ExportStatus,
-    KeyframeInterval, Project, RateControl, RateControlKind,
+use kerframe_core::Project;
+use kerframe_core::export::{
+    EncoderInfo, ExportConfig, ExportContainer, ExportStage, ExportStatus, KeyframeInterval,
+    RateControl, RateControlKind,
 };
+use kerframe_core::settings::ExportDefaults;
 
 pub use crate::protocol::export::{ExportModalMessage, ExportTab};
 
@@ -131,11 +133,10 @@ impl ExportModalState {
             .config
             .target_lufs
             .map_or_else(|| "-14".to_owned(), |lufs| format!("{lufs}"));
-        self.keyframe_text = self
-            .config
-            .keyframe_interval
-            .frames()
-            .map_or_else(String::new, |frames| frames.to_string());
+        self.keyframe_text = match self.config.keyframe_interval {
+            KeyframeInterval::Frames(frames) => frames.to_string(),
+            KeyframeInterval::Auto => String::new(),
+        };
         self.b_frames_text = self
             .config
             .b_frames

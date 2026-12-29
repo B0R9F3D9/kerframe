@@ -91,7 +91,6 @@ impl BackgroundPacer {
         self.ready.notify_all();
     }
 
-    #[cfg(test)]
     pub(crate) fn pacing_state(&self) -> (bool, bool) {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         (state.foreground_active, state.credit)

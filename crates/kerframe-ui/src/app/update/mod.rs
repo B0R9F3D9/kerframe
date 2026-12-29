@@ -83,7 +83,7 @@ impl App {
             return Task::none();
         }
 
-        let discrete = matches!(&message, Message::TransportEvent(e) if matches!(e.event, kerframe_audio::PlaybackEvent::Device { .. }))
+        let discrete = matches!(&message, Message::TransportEvent(e) if matches!(e.event, kerframe_session::audio::PlaybackEvent::Device { .. }))
             || matches!(message, Message::PreviewInitialized);
         let task = self.handle_message(message);
 

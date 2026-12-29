@@ -6,9 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
-use kerframe_core::{
-    APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, CachePurgeReport, CacheScope, L3Category,
-};
+use kerframe_core::frames::{CachePurgeReport, CacheScope, L3Category};
+use kerframe_core::{APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER};
 
 use crate::packet_ring::SharedPacketRingCache;
 use crate::scheduler::MediaScheduler;
@@ -289,7 +288,7 @@ mod tests {
         purge_caches_with_proxy_dir,
     };
     use crate::packet_ring::SharedPacketRingCache;
-    use kerframe_core::{CacheScope, L3Category};
+    use kerframe_core::frames::{CacheScope, L3Category};
 
     #[cfg(unix)]
     #[test]

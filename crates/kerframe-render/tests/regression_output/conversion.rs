@@ -3,8 +3,8 @@ use crate::common::{
     media_asset, media_clip, pixel_rgba, project_with_tracks, render_single_frame, setup,
     solid_gray, solid_nv12, solid_p010, solid_rgba, solid_yuv420p, solid_yuva420p, track,
 };
+use kerframe_core::frames::{Plane, VideoFrame};
 use kerframe_core::{AssetId, AssetKind, ColorMatrix, ColorRange, PixelFormat, TrackKind};
-use kerframe_media::{Plane, VideoFrame};
 use kerframe_render::Compositor;
 use kerframe_render::wgpu;
 

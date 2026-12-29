@@ -8,10 +8,11 @@ pub use contract::{
 
 use std::path::{Path, PathBuf};
 
+use kerframe_core::settings::MatchFirstClipPolicy;
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, Clip, CoreError, EditCommand,
-    EditSource, MatchFirstClipPolicy, MediaLayoutRequest, Project, ProjectEngine, TextClipData,
-    TimeUs, Track, TrackId, TrackKind, Transaction,
+    EditSource, MediaLayoutRequest, Project, ProjectEngine, TextClipData, TimeUs, Track, TrackId,
+    TrackKind, Transaction,
 };
 use kerframe_media::{ProbeResult, probe_file};
 
