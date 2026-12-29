@@ -8,7 +8,6 @@
 )]
 
 mod bench;
-mod diagnostics;
 mod mcp;
 
 use std::collections::BTreeMap;
@@ -29,6 +28,7 @@ use kerframe_media::{
     encoder_candidate_ids, preload_codec_cache, probe_file, probe_file_isolated, spawn_codec_probe,
 };
 use kerframe_render::{Compositor, ExportOptions, RenderDevice, export_video_prefetched};
+use kerframe_session::diagnostics;
 use mimalloc::MiMalloc;
 
 #[global_allocator]
@@ -491,7 +491,7 @@ fn run_editor(
         Box::new(move |shared_packet_rings| {
             #[cfg(feature = "playback")]
             {
-                kerframe_cli::project_playback_with_shared_packet_rings(
+                kerframe_session::project_playback_with_shared_packet_rings(
                     Arc::new(audio_project),
                     audio_dir,
                     shared_packet_rings,
@@ -533,7 +533,7 @@ fn run_editor(
     });
 
     let service = editor_diagnostics(diag_paths, current_log);
-    let export_service = kerframe_cli::ExportService::new();
+    let export_service = kerframe_session::ExportService::new();
     let export_bridge = export_service.bridge();
     tracing::info!("export_service_ready");
 
@@ -877,7 +877,7 @@ fn run_render(
     let allow_hw = !args.no_hardware_decode;
     let config = render_config(args, output_path, encoder_options)?;
     let export_options = ExportOptions::default();
-    let audio = kerframe_cli::start_export_audio(
+    let audio = kerframe_session::start_export_audio(
         project,
         Some(project_dir.clone()),
         &config,

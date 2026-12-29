@@ -1,11 +1,11 @@
 use super::{DiagnosticPaths, MAX_RETAINED_LOGS, rotate_logs};
-use anyhow::Result;
+use crate::error::{SessionError, SessionResult};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::{EnvFilter, Layer, prelude::*};
 
-pub(crate) struct LogSession {
+pub struct LogSession {
     pub path: PathBuf,
     dropped: ErrorCounter,
     _file: WorkerGuard,
@@ -136,7 +136,7 @@ fn queue() -> NonBlockingBuilder {
         .lossy(true)
 }
 
-pub(crate) fn init_session_logging(paths: &DiagnosticPaths, editor: bool) -> Result<LogSession> {
+pub fn init_session_logging(paths: &DiagnosticPaths, editor: bool) -> SessionResult<LogSession> {
     std::fs::create_dir_all(&paths.logs_dir)?;
     rotate_logs(&paths.logs_dir, MAX_RETAINED_LOGS - 1)?;
     let stamp = time::OffsetDateTime::now_utc().format(time::macros::format_description!(
@@ -195,7 +195,8 @@ pub(crate) fn init_session_logging(paths: &DiagnosticPaths, editor: bool) -> Res
                 .with_ansi(io::stderr().is_terminal())
                 .with_filter(filter(level, &overrides)),
         )
-        .try_init()?;
+        .try_init()
+        .map_err(|error| SessionError::Logging(error.to_string()))?;
     Ok(LogSession {
         path,
         dropped,

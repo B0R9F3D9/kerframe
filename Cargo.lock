@@ -1979,12 +1979,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
- "directories",
  "kerframe-audio",
  "kerframe-core",
  "kerframe-mcp",
  "kerframe-media",
  "kerframe-render",
+ "kerframe-session",
  "kerframe-ui",
  "mimalloc",
  "serde",
@@ -1994,8 +1994,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-appender",
- "tracing-subscriber",
  "zip",
 ]
 
@@ -2082,6 +2080,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerframe-session"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "kerframe-audio",
+ "kerframe-core",
+ "kerframe-media",
+ "kerframe-render",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "zip",
+]
+
+[[package]]
 name = "kerframe-ui"
 version = "0.1.0"
 dependencies = [
@@ -2096,6 +2115,7 @@ dependencies = [
  "kerframe-core",
  "kerframe-media",
  "kerframe-render",
+ "kerframe-session",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

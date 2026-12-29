@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use crate::error::{SessionResult, SessionResultExt};
 use directories::{BaseDirs, ProjectDirs};
 use kerframe_core::persistence::recovery::unix_now_s;
 use kerframe_core::{
@@ -21,20 +21,20 @@ use kerframe_media::{FfmpegRuntimeInfo, detect_encoders, ffmpeg_runtime_info};
 use kerframe_render::{RenderDevice, device::GpuDiagnosticDetails};
 use serde::Serialize;
 mod session;
-pub(crate) use session::init_session_logging;
+pub use session::{LogSession, init_session_logging};
 
 use zip::CompressionMethod;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 /// Maximum number of session log files retained in [`DiagnosticPaths::logs_dir`].
-pub(crate) const MAX_RETAINED_LOGS: usize = 10;
+pub const MAX_RETAINED_LOGS: usize = 10;
 /// Maximum number of most recent log files included inside a Diagnostic Bundle `.zip`.
-pub(crate) const BUNDLE_RECENT_LOGS: usize = 2;
+pub const BUNDLE_RECENT_LOGS: usize = 2;
 
 /// Filesystem directories for session logs and crash recovery artifacts.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DiagnosticPaths {
+pub struct DiagnosticPaths {
     pub logs_dir: PathBuf,
     pub crash_dir: PathBuf,
     settings: Option<PathBuf>,
@@ -45,10 +45,10 @@ pub(crate) struct DiagnosticPaths {
 impl DiagnosticPaths {
     /// Resolves OS-standard application directories via `ProjectDirs` (or `KERFRAME_DIAGNOSTICS_DIR`),
     /// falling back to `temp_dir`.
-    pub(crate) fn system() -> Self {
+    pub fn system() -> Self {
         Self {
-            settings: kerframe_ui::settings::settings_path(),
-            layout: kerframe_ui::ui_layout_path(),
+            settings: config_dir().map(|dir| dir.join("settings.json")),
+            layout: config_dir().map(|dir| dir.join("ui_layout.json")),
             codec_cache: Some(codec_cache_path()),
             ..Self::system_directories()
         }
@@ -67,7 +67,7 @@ impl DiagnosticPaths {
     }
 
     /// Creates isolated log/crash directories beneath `base_dir` (used by tests and sandboxes).
-    pub(crate) fn from_base_dir(base_dir: &Path) -> Self {
+    pub fn from_base_dir(base_dir: &Path) -> Self {
         Self {
             settings: None,
             layout: None,
@@ -78,7 +78,18 @@ impl DiagnosticPaths {
     }
 }
 
-pub(crate) fn codec_cache_path() -> PathBuf {
+fn config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("kerframe"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .map(|base| base.join("kerframe"))
+    }
+}
+
+pub fn codec_cache_path() -> PathBuf {
     if let Some(custom) = std::env::var_os("KERFRAME_DIAGNOSTICS_DIR")
         && !custom.is_empty()
     {
@@ -94,7 +105,7 @@ pub(crate) fn codec_cache_path() -> PathBuf {
 
 /// Hardware/OS/FFmpeg environment summary recorded at startup and inside Diagnostic Bundles.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct StartupBanner {
+pub struct StartupBanner {
     pub kerframe_version: &'static str,
     pub git_commit: &'static str,
     pub os: &'static str,
@@ -110,18 +121,18 @@ pub(crate) struct StartupBanner {
 /// GPU adapter status recorded for startup diagnostics.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum GpuDiagnosticStatus {
+pub enum GpuDiagnosticStatus {
     Available(Box<GpuDiagnosticDetails>),
     Unavailable { reason: String },
 }
 
-pub(crate) enum BundleSource<'a> {
+pub enum BundleSource<'a> {
     Editor(Option<&'a kerframe_render::GpuContext>),
     Doctor { run_encoder_probe: bool },
 }
 
 /// Optional artifacts included when exporting a Diagnostic Bundle `.zip`.
-pub(crate) struct DoctorBundleOptions<'a> {
+pub struct DoctorBundleOptions<'a> {
     pub current_log: Option<&'a Path>,
     pub source: BundleSource<'a>,
     pub project: Option<&'a Project>,
@@ -130,7 +141,7 @@ pub(crate) struct DoctorBundleOptions<'a> {
 
 /// Summary of the generated Diagnostic Bundle archive.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct DiagnosticBundleReport {
+pub struct DiagnosticBundleReport {
     pub output_zip: PathBuf,
     pub banner: StartupBanner,
     pub logs_included: Vec<String>,
@@ -140,7 +151,7 @@ pub(crate) struct DiagnosticBundleReport {
 }
 
 /// Deletes the oldest `kerframe-*.log` files in `logs_dir` until at most `max_keep` remain.
-pub(crate) fn rotate_logs(logs_dir: &Path, max_keep: usize) -> Result<usize> {
+pub fn rotate_logs(logs_dir: &Path, max_keep: usize) -> SessionResult<usize> {
     let entries = list_matching_files(logs_dir, "kerframe-", ".log")?;
     let mut bytes = 0u64;
     let mut removed = 0;
@@ -156,7 +167,7 @@ pub(crate) fn rotate_logs(logs_dir: &Path, max_keep: usize) -> Result<usize> {
 /// Collects hardware, OS, GPU and FFmpeg diagnostics for the startup banner and `kerframe doctor`.
 ///
 /// Reuses `existing_device` when provided so cold startup avoids initializing a duplicate GPU device.
-pub(crate) fn collect_startup_banner(
+pub fn collect_startup_banner(
     run_encoder_probe: bool,
     existing_device: Option<&RenderDevice>,
 ) -> StartupBanner {
@@ -194,7 +205,7 @@ fn banner_with_gpu(gpu: GpuDiagnosticStatus, run_encoder_probe: bool) -> Startup
 }
 
 /// Logs the collected startup banner through `tracing::info!`.
-pub(crate) fn log_startup_banner(banner: &StartupBanner) {
+pub fn log_startup_banner(banner: &StartupBanner) {
     let gpu_summary = match &banner.gpu {
         GpuDiagnosticStatus::Available(details) => format!(
             "{} ({}, nv12_storage={}, p010_storage={}, 16bit_norm={})",
@@ -226,7 +237,7 @@ pub(crate) fn log_startup_banner(banner: &StartupBanner) {
 }
 
 /// Installs a global panic hook that writes a crash report and saves a lock-free recovery snapshot.
-pub(crate) fn install_panic_hook(
+pub fn install_panic_hook(
     paths: DiagnosticPaths,
     recovery_snapshot: Arc<ArcSwapOption<ProjectSnapshot>>,
     recovery_target: Arc<ArcSwapOption<ActiveRecoveryTarget>>,
@@ -269,7 +280,7 @@ pub(crate) fn write_crash_report(
     message: &str,
     location: Option<&str>,
     backtrace: &str,
-) -> Result<(PathBuf, Option<PathBuf>)> {
+) -> SessionResult<(PathBuf, Option<PathBuf>)> {
     write_crash_report_with_target(
         paths,
         recovery_snapshot,
@@ -282,7 +293,7 @@ pub(crate) fn write_crash_report(
 }
 
 /// Writes the crash report and, when an autosave session is active, its unified emergency dump.
-pub(crate) fn write_crash_report_with_target(
+pub fn write_crash_report_with_target(
     paths: &DiagnosticPaths,
     recovery_snapshot: &ArcSwapOption<ProjectSnapshot>,
     recovery_target: Option<&ArcSwapOption<ActiveRecoveryTarget>>,
@@ -290,8 +301,8 @@ pub(crate) fn write_crash_report_with_target(
     message: &str,
     location: Option<&str>,
     backtrace: &str,
-) -> Result<(PathBuf, Option<PathBuf>)> {
-    fs::create_dir_all(&paths.crash_dir).with_context(|| {
+) -> SessionResult<(PathBuf, Option<PathBuf>)> {
+    fs::create_dir_all(&paths.crash_dir).session_with_context(|| {
         format!(
             "failed to create crash directory {}",
             paths.crash_dir.display()
@@ -309,8 +320,9 @@ pub(crate) fn write_crash_report_with_target(
         message,
         backtrace
     );
-    fs::write(&crash_path, body)
-        .with_context(|| format!("failed to write crash report {}", crash_path.display()))?;
+    fs::write(&crash_path, body).session_with_context(|| {
+        format!("failed to write crash report {}", crash_path.display())
+    })?;
 
     let active_target = match recovery_target {
         Some(slot) => slot.load_full(),
@@ -319,7 +331,7 @@ pub(crate) fn write_crash_report_with_target(
     let recovery_path = if let Some(snapshot) = recovery_snapshot.load_full() {
         if let Some(target) = active_target {
             let out = write_active_emergency_dump(&target, &snapshot, recovery_state, unix_now_s())
-                .with_context(|| {
+                .session_with_context(|| {
                     format!(
                         "failed to write emergency recovery dump in {}",
                         target.session_dir.display()
@@ -330,7 +342,7 @@ pub(crate) fn write_crash_report_with_target(
             let out = paths
                 .crash_dir
                 .join(format!("recovery-{stamp}-{pid}.kerframe.json"));
-            save_project_atomic(&snapshot, &out).with_context(|| {
+            save_project_atomic(&snapshot, &out).session_with_context(|| {
                 format!("failed to write recovery snapshot to {}", out.display())
             })?;
             Some(out)
@@ -614,11 +626,11 @@ impl Drop for TempZipGuard {
 
 /// Builds a compressed Diagnostic Bundle `.zip` (banner, latest 2 logs, latest crash dump,
 /// active export config and sanitized project without media files or personal paths).
-pub(crate) fn build_diagnostic_bundle(
+pub fn build_diagnostic_bundle(
     output_zip: &Path,
     paths: &DiagnosticPaths,
     options: &DoctorBundleOptions<'_>,
-) -> Result<DiagnosticBundleReport> {
+) -> SessionResult<DiagnosticBundleReport> {
     let base_dirs = BaseDirs::new();
     let env_home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -637,7 +649,7 @@ fn write_bundle_settings(
     zip: &mut ZipWriter<File>,
     paths: &DiagnosticPaths,
     scrub: &impl Fn(&str) -> String,
-) -> Result<()> {
+) -> SessionResult<()> {
     if let Some(cache) = paths
         .codec_cache
         .as_deref()
@@ -662,12 +674,14 @@ fn write_bundle_settings(
         )?;
     }
 
-    if let Some(mut layout) = paths
+    if let Some(layout_text) = paths
         .layout
         .as_deref()
-        .and_then(|path| kerframe_ui::UiLayout::load_from(path).ok())
+        .and_then(|path| fs::read_to_string(path).ok())
+        && let Ok(mut layout) = serde_json::from_str::<serde_json::Value>(&layout_text)
+        && let Some(object) = layout.as_object_mut()
     {
-        layout.explorer_favorites.clear();
+        object.remove("explorer_favorites");
         write_zip_text(
             zip,
             "ui_layout.json",
@@ -683,7 +697,7 @@ fn write_bundle_logs(
     paths: &DiagnosticPaths,
     current_log: Option<&Path>,
     scrub: &impl Fn(&str) -> String,
-) -> Result<(Vec<String>, Option<String>)> {
+) -> SessionResult<(Vec<String>, Option<String>)> {
     let mut logs = Vec::new();
     let mut crash_dump = None;
 
@@ -720,7 +734,7 @@ fn build_diagnostic_bundle_with_env(
     options: &DoctorBundleOptions<'_>,
     home_dir: Option<&Path>,
     username: Option<&str>,
-) -> Result<DiagnosticBundleReport> {
+) -> SessionResult<DiagnosticBundleReport> {
     let banner = match options.source {
         BundleSource::Editor(Some(gpu)) if !gpu.is_lost() => banner_with_gpu(
             GpuDiagnosticStatus::Available(Box::new(gpu.diagnostics())),
@@ -743,7 +757,7 @@ fn build_diagnostic_bundle_with_env(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        .session_with_context(|| format!("failed to create directory {}", parent.display()))?;
     let temp_zip = parent.join(format!(
         ".{}.tmp-{}",
         output_zip
@@ -764,12 +778,13 @@ fn build_diagnostic_bundle_with_env(
     };
 
     {
-        let file = File::create(&temp_zip)
-            .with_context(|| format!("failed to create temporary zip {}", temp_zip.display()))?;
+        let file = File::create(&temp_zip).session_with_context(|| {
+            format!("failed to create temporary zip {}", temp_zip.display())
+        })?;
         let mut zip = ZipWriter::new(file);
 
         let banner_json = serde_json::to_string_pretty(&banner)
-            .context("failed to serialize diagnostic banner")?;
+            .session_context("failed to serialize diagnostic banner")?;
         write_zip_text(&mut zip, "banner.json", &scrub(&banner_json))?;
 
         let summary = format_doctor_summary(&banner);
@@ -782,23 +797,24 @@ fn build_diagnostic_bundle_with_env(
         if let Some(config) = options.export_config {
             let safe_config = sanitize_export_config(config);
             let json = serde_json::to_string_pretty(&safe_config)
-                .context("failed to serialize sanitized export config")?;
+                .session_context("failed to serialize sanitized export config")?;
             write_zip_text(&mut zip, "export_config.json", &scrub(&json))?;
             report.included_export_config = true;
         }
 
         if let Some(project) = options.project {
             let safe_project = sanitize_project_for_bundle(project);
-            let json =
-                to_json_string(&safe_project).context("failed to serialize sanitized project")?;
+            let json = to_json_string(&safe_project)
+                .session_context("failed to serialize sanitized project")?;
             write_zip_text(&mut zip, "project.sanitized.kerframe.json", &scrub(&json))?;
             report.included_project = true;
         }
 
-        zip.finish().context("failed to finalize diagnostic zip")?;
+        zip.finish()
+            .session_context("failed to finalize diagnostic zip")?;
     }
 
-    fs::rename(&temp_zip, output_zip).with_context(|| {
+    fs::rename(&temp_zip, output_zip).session_with_context(|| {
         format!(
             "failed to move diagnostic bundle into {}",
             output_zip.display()
@@ -809,17 +825,17 @@ fn build_diagnostic_bundle_with_env(
     Ok(report)
 }
 
-fn write_zip_text(zip: &mut ZipWriter<File>, entry_name: &str, content: &str) -> Result<()> {
+fn write_zip_text(zip: &mut ZipWriter<File>, entry_name: &str, content: &str) -> SessionResult<()> {
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     zip.start_file(entry_name, options)
-        .with_context(|| format!("failed to start zip entry {entry_name}"))?;
+        .session_with_context(|| format!("failed to start zip entry {entry_name}"))?;
     zip.write_all(content.as_bytes())
-        .with_context(|| format!("failed to write zip entry {entry_name}"))?;
+        .session_with_context(|| format!("failed to write zip entry {entry_name}"))?;
     Ok(())
 }
 
 /// Formats a concise human-readable diagnostic summary for terminal output and bundle txt.
-pub(crate) fn format_doctor_summary(banner: &StartupBanner) -> String {
+pub fn format_doctor_summary(banner: &StartupBanner) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -881,7 +897,12 @@ pub(crate) fn format_doctor_summary(banner: &StartupBanner) -> String {
     out
 }
 
-fn recent_files(dir: &Path, prefix: &str, suffix: &str, count: usize) -> Result<Vec<PathBuf>> {
+fn recent_files(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+    count: usize,
+) -> SessionResult<Vec<PathBuf>> {
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -890,13 +911,13 @@ fn recent_files(dir: &Path, prefix: &str, suffix: &str, count: usize) -> Result<
     Ok(files[start..].to_vec())
 }
 
-fn list_matching_files(dir: &Path, prefix: &str, suffix: &str) -> Result<Vec<PathBuf>> {
+fn list_matching_files(dir: &Path, prefix: &str, suffix: &str) -> SessionResult<Vec<PathBuf>> {
     if !dir.exists() {
         return Ok(Vec::new());
     }
     let mut sorted = BTreeSet::new();
     for entry in fs::read_dir(dir)
-        .with_context(|| format!("failed to inspect directory {}", dir.display()))?
+        .session_with_context(|| format!("failed to inspect directory {}", dir.display()))?
     {
         let entry = entry?;
         let path = entry.path();
@@ -930,7 +951,7 @@ fn unix_millis_stamp() -> String {
         reason = "queries the platform sysctl utility for total RAM in diagnostics"
     )
 )]
-pub(crate) fn query_total_ram_bytes() -> Option<u64> {
+pub fn query_total_ram_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         let output = std::process::Command::new("sysctl")

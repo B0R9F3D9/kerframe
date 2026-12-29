@@ -17,7 +17,7 @@ pub(super) fn detect_encoder_candidates(
     if !fresh
         && kerframe_media::preload_codec_cache(
             &crate::codec_identity(gpu),
-            &crate::diagnostics::codec_cache_path(),
+            &kerframe_session::diagnostics::codec_cache_path(),
         )
     {
         let cached = kerframe_media::detect_encoders();
@@ -42,7 +42,7 @@ pub(super) fn detect_encoder_candidates(
     if let Ok(task) = kerframe_media::spawn_codec_probe_with_refresh(
         executable.clone(),
         crate::codec_identity(gpu),
-        crate::diagnostics::codec_cache_path(),
+        kerframe_session::diagnostics::codec_cache_path(),
         fresh,
     ) && let Ok(report) = task.recv()
     {

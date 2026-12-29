@@ -6,6 +6,7 @@ members = [
     "crates/kerframe-render",
     "crates/kerframe-audio",
     "crates/kerframe-ui",
+    "crates/kerframe-session",
     "crates/kerframe-mcp",
     "crates/kerframe-cli",
 ]
@@ -96,6 +97,7 @@ mimalloc = { version = "0.1", default-features = false }
 kerframe-core = { path = "crates/kerframe-core" }
 kerframe-media = { path = "crates/kerframe-media" }
 kerframe-render = { path = "crates/kerframe-render" }
+kerframe-session = { path = "crates/kerframe-session" }
 kerframe-audio = { path = "crates/kerframe-audio" }
 kerframe-ui = { path = "crates/kerframe-ui" }
 kerframe-mcp = { path = "crates/kerframe-mcp" }

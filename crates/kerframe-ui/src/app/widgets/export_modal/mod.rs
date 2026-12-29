@@ -1,7 +1,6 @@
 //! Export modal: progressive-disclosure form, capability gating, custom templates
 //! and render monitor. Talks to `ExportService` only through `ExportBridge`.
 
-mod bridge;
 mod controls;
 mod fields;
 mod monitor;
@@ -17,7 +16,7 @@ use iced::Element;
 use kerframe_core::{EncoderInfo, ExportDefaults, Project};
 
 use crate::theme::ThemeTokens;
-pub use bridge::{ExportBridge, ExportProjectSnapshot};
+pub use kerframe_session::export::{ExportBridge, ExportProjectSnapshot};
 pub use presets::ExportTemplate;
 pub use state::{
     BUILTIN_PRESETS, ExportField, ExportModalAction, ExportModalMessage, ExportModalState,
