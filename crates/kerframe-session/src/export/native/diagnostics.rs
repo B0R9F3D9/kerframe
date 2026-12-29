@@ -27,6 +27,9 @@ pub(super) fn completed(
     let avg_fps = timings.frames as f64 / wall_s.max(f64::EPSILON);
     tracing::info!(
         encoder = %plan.encoder,
+        pixel_format = ?plan.video.as_ref().map(|video| video.pixel_format),
+        internal_options = ?plan.video.as_ref().map(|video| &video.internal_options),
+        user_options = ?plan.video.as_ref().map(|video| &video.user_options),
         frames = timings.frames,
         wall_s = %format_args!("{wall_s:.3}"),
         avg_fps = %format_args!("{avg_fps:.2}"),

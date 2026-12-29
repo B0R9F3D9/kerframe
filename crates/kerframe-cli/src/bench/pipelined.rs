@@ -12,7 +12,7 @@ use kerframe_media::{MediaEngine, asset_from_probe, probe_file_isolated};
 use kerframe_render::{BenchOutputFormat, Compositor, RenderDevice};
 use kerframe_session::export::{
     ExportFrameSample, ExportOptions, ExportReport, ExportTimings, export_video_prefetched,
-    native_video_spec, plan_export,
+    plan_export,
 };
 
 use super::encoder::{
@@ -112,7 +112,9 @@ pub(super) fn execute_pipelined_bench(
         plan.start_us,
         plan.start_us.saturating_add(plan.duration_us),
     ];
-    let video_spec = native_video_spec(&plan, &config)?;
+    let video_spec = plan
+        .video
+        .ok_or_else(|| anyhow::anyhow!("pipelined benchmark requires video"))?;
     let output_pixel_format = video_spec.pixel_format.as_str().to_owned();
 
     let report = run_pipelined_export(&gpu, &compositor, &setup, &config, no_hardware_decode)?;

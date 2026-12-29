@@ -33,8 +33,8 @@ use kerframe_core::{
 };
 use kerframe_render::{Compositor, RenderDevice, RenderError};
 use kerframe_session::export::{
-    AudioSampleSource, ExportOptions, ExportPlan, ExportReport, RawVideoFormat, available_encoders,
-    export_video, export_video_with_options, plan_export,
+    AudioSampleSource, ExportOptions, ExportPlan, ExportReport, available_encoders, export_video,
+    export_video_with_options, plan_export,
 };
 
 fn setup() -> (RenderDevice, Compositor) {
@@ -310,7 +310,7 @@ impl H264Run {
         };
         assert_eq!(plan.total_frames, 10);
         assert_eq!(plan.encoder, encoder);
-        assert_eq!(plan.ffmpeg_args.last(), Some(&output_path));
+        assert_eq!(plan.output_path, output_path);
 
         let mut statuses: Vec<ExportStatus> = Vec::new();
         let report = match export_video(
@@ -352,46 +352,20 @@ impl H264Run {
         assert_eq!(self.report.output_path, self.output_path);
         assert_eq!(self.report.encoder, self.encoder);
         assert_eq!(self.report.timings.frames, 10);
-        assert_eq!(self.report.ffmpeg_args, self.plan.ffmpeg_args);
         assert!(self.report.elapsed > Duration::ZERO);
         assert!(self.report.timings.composite_total > Duration::ZERO);
     }
 
     fn assert_ffmpeg_arg_contract(&self) {
-        // ffmpeg argument contract: raw input color flags before -i, output tags after.
-        let args = &self.report.ffmpeg_args;
-        let joined = args.join(" ");
-        let expected_prefix = format!(
-            "-f rawvideo -pix_fmt yuv420p -s 320x180 -r 30/1 -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -i pipe:0 -an -c:v {}",
-            self.encoder
-        );
-        assert!(joined.contains(&expected_prefix), "{joined}");
-        let Some(input_index) = args.iter().position(|arg| arg == "-i") else {
-            panic!("-i present");
+        let Some(spec) = self.plan.video.as_ref() else {
+            panic!("video spec");
         };
-        for flag in [
-            "-color_range",
-            "-colorspace",
-            "-color_primaries",
-            "-color_trc",
-        ] {
-            assert!(
-                args[..input_index].iter().any(|arg| arg == flag),
-                "missing input-side {flag} before -i: {joined}"
-            );
-            assert!(
-                args[input_index..].iter().any(|arg| arg == flag),
-                "missing output-side {flag} after -i: {joined}"
-            );
-        }
-        assert!(joined.contains("-pix_fmt yuv420p"));
-        assert!(
-            joined.contains(
-                "-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"
-            )
-        );
-        assert!(joined.contains("-movflags +faststart"));
-        assert!(args.last().map(String::as_str) == Some(self.output_path.as_str()));
+        assert_eq!(spec.encoder, self.encoder);
+        assert_eq!(spec.width, 320);
+        assert_eq!(spec.height, 180);
+        assert_eq!(spec.fps, Rational::new(30, 1));
+        assert_eq!(spec.pixel_format, ExportPixelFormat::Yuv420p);
+        assert!(spec.internal_options.contains_key("b"));
     }
 
     fn assert_status_lifecycle(&self) {
@@ -553,7 +527,10 @@ fn export_solid_h264_target(
         Err(error) => panic!("plan_export failed: {error}"),
     };
     assert_eq!(plan.total_frames, 1);
-    assert_eq!(plan.raw_pixel_format, RawVideoFormat::Yuv420p);
+    let Some(video) = plan.video.as_ref() else {
+        panic!("video spec");
+    };
+    assert_eq!(video.pixel_format, ExportPixelFormat::Yuv420p);
     let report = match export_video(
         gpu,
         compositor,
@@ -632,15 +609,11 @@ fn export_solid_10bit_target(
         Ok(plan) => plan,
         Err(error) => panic!("10-bit plan_export failed: {error}"),
     };
-    assert_eq!(plan.raw_pixel_format, RawVideoFormat::Yuv420p10le);
+    let Some(video) = plan.video.as_ref() else {
+        panic!("video spec");
+    };
+    assert_eq!(video.pixel_format, ExportPixelFormat::Yuv420p10le);
     assert_eq!(plan.total_frames, 1);
-    let joined = plan.ffmpeg_args.join(" ");
-    assert!(
-        joined.contains(
-            "-f rawvideo -pix_fmt yuv420p10le -s 160x90 -r 30/1 -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -i pipe:0"
-        ),
-        "{joined}"
-    );
     let report = match export_video(
         gpu,
         compositor,
@@ -958,11 +931,16 @@ fn export_range_and_encoder_options_work_end_to_end() {
     let plan = plan_export(&project, &config).expect("ranged plan_export");
     assert_eq!(plan.total_frames, 6);
     assert_eq!(plan.start_us, 100_000);
+    let spec = plan.video.as_ref().expect("video spec");
+    let key = expected_flag.trim_start_matches('-');
     assert!(
-        plan.ffmpeg_args
-            .windows(2)
-            .any(|pair| pair == [expected_cli_flag.as_str(), expected_val])
+        spec.internal_options.get(key).map(String::as_str) == Some(expected_val)
+            || spec.user_options.get(key).map(String::as_str) == Some(expected_val),
+        "missing native option {key}={expected_val}: {:?} / {:?}",
+        spec.internal_options,
+        spec.user_options
     );
+    let _ = expected_cli_flag;
     let report = export_video(
         &gpu,
         &compositor,
@@ -1003,7 +981,10 @@ fn export_raw_nv12_and_p010_pipelines_are_byte_exact() {
         ..ExportConfig::default()
     };
     let nv12_plan = plan_export(&solid, &nv12_config).expect("raw nv12 plan");
-    assert_eq!(nv12_plan.raw_pixel_format, RawVideoFormat::Nv12);
+    assert_eq!(
+        nv12_plan.video.as_ref().expect("video").pixel_format,
+        ExportPixelFormat::Nv12
+    );
     let nv12_report = export_video(
         &gpu,
         &compositor,
@@ -1036,7 +1017,10 @@ fn export_raw_nv12_and_p010_pipelines_are_byte_exact() {
         ..ExportConfig::default()
     };
     let p010_plan = plan_export(&solid, &p010_config).expect("raw p010 plan");
-    assert_eq!(p010_plan.raw_pixel_format, RawVideoFormat::P010le);
+    assert_eq!(
+        p010_plan.video.as_ref().expect("video").pixel_format,
+        ExportPixelFormat::P010le
+    );
     let p010_report = export_video(
         &gpu,
         &compositor,
@@ -1092,7 +1076,10 @@ fn export_hardware_nv12_mp4_matches_render_nv12() {
         ..ExportConfig::default()
     };
     let plan = plan_export(&solid, &config).expect("nv12 plan");
-    assert_eq!(plan.raw_pixel_format, RawVideoFormat::Nv12);
+    assert_eq!(
+        plan.video.as_ref().expect("video").pixel_format,
+        ExportPixelFormat::Nv12
+    );
     let report = export_video(
         &gpu,
         &compositor,
@@ -1152,7 +1139,10 @@ fn export_hardware_p010_mp4_matches_render_yuv420p10() {
         ..ExportConfig::default()
     };
     let plan = plan_export(&solid, &config).expect("p010 plan");
-    assert_eq!(plan.raw_pixel_format, RawVideoFormat::P010le);
+    assert_eq!(
+        plan.video.as_ref().expect("video").pixel_format,
+        ExportPixelFormat::P010le
+    );
     let report = export_video(
         &gpu,
         &compositor,
@@ -1604,7 +1594,6 @@ fn export_applies_output_geometry_fps_and_nonprogressive_m4v() {
     let info = probe_video(&path).expect("ffprobe scaled export");
     assert_stream_tags(&info, "320", "180", "h264", "yuv420p", "12");
     assert_eq!(info["avg_frame_rate"], "60/1");
-    assert!(!report.ffmpeg_args.iter().any(|arg| arg == "+faststart"));
     let bytes = std::fs::read(path).unwrap();
     let boxes = mp4::top_level_boxes(&bytes).expect("valid M4V box layout");
     assert_eq!(boxes[0].0, b"ftyp");
@@ -1849,11 +1838,14 @@ fn svt_av1_vertical_export_rate_controls() -> Result<(), Box<dyn std::error::Err
             config.rate_control = rate;
 
             let plan = plan_export(&project, &config)?;
+            let spec = plan.video.as_ref().expect("video spec");
             assert!(
-                !plan
-                    .ffmpeg_args
-                    .iter()
-                    .any(|arg| matches!(arg.as_str(), "-maxrate" | "-minrate" | "-bufsize"))
+                !spec
+                    .internal_options
+                    .keys()
+                    .any(|key| matches!(key.as_str(), "maxrate" | "minrate" | "bufsize")),
+                "SVT-AV1 must not emit maxrate/minrate/bufsize: {:?}",
+                spec.internal_options
             );
             run(&config)?;
 
