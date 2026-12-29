@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use crate::ui_layout::UiLayout;
+use crate::protocol::ui_layout::UiLayout;
 use iced::Task;
 
 use kerframe_core::{
@@ -97,7 +97,7 @@ impl App {
     pub fn enable_default_persistence(&mut self) {
         self.enable_persistence_paths(
             kerframe_session::settings_io::settings_path(),
-            crate::ui_layout::ui_layout_path(),
+            crate::protocol::ui_layout::ui_layout_path(),
         );
         tracing::info!(since_start_ms=gpu_runtime::since_start_ms(),theme=%self.settings.theme,"config_loaded");
         self.schedule_settings_save();

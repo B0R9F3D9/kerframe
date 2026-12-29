@@ -17,7 +17,7 @@ impl TimelineMediaService {
             let jobs = self.jobs.clone();
             let token = Arc::new(AtomicBool::new(false));
             let id = jobs.start(
-                crate::jobs::JobKind::Peaks,
+                crate::protocol::jobs::JobKind::Peaks,
                 job.request.asset.relative_path.clone(),
                 Some(Arc::clone(&token)),
             );
@@ -54,7 +54,7 @@ impl TimelineMediaService {
             let jobs = self.jobs.clone();
             let token = Arc::new(AtomicBool::new(false));
             let id = jobs.start(
-                crate::jobs::JobKind::Thumbnails,
+                crate::protocol::jobs::JobKind::Thumbnails,
                 job.req.asset.relative_path.clone(),
                 Some(Arc::clone(&token)),
             );

@@ -31,7 +31,7 @@ use crate::panes::inspector::{
     AudioEffectKind, AudioEffectTarget, HexColorTarget, InspectorEffectKind, InspectorField,
 };
 use crate::protocol::Message;
-use crate::ui_layout::InspectorTab;
+use crate::protocol::ui_layout::InspectorTab;
 
 const SIZE: Size = Size::new(180.0, 28.0);
 

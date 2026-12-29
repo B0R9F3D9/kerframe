@@ -2,19 +2,19 @@
 pub(crate) mod bench_support;
 
 pub(crate) mod cards;
+pub(crate) mod directory;
 pub(crate) mod item_draw;
 pub(crate) mod list;
 pub(crate) mod media_model;
 pub(crate) mod media_panel;
 pub(crate) mod monitor;
 mod watch;
-use crate::browser_directory as directory;
-use crate::browser_directory::{DirSnapshot, EntryKind};
-pub(crate) use crate::browser_types::BrowserEvent as Event;
 use crate::commands::Action;
+pub(crate) use crate::protocol::BrowserEvent as Event;
 use crate::protocol::Message;
 use cards::BrowserCardsService as CardsService;
 pub(crate) use cards::{BrowserCardsService, CardRef};
+pub(crate) use directory::{DirSnapshot, EntryKind};
 use iced::{Subscription, Task};
 use kerframe_core::{
     ArcSwapOption, AssetId, CanvasSettings, CoreError, EditSource, MediaBinId, Project,
@@ -41,7 +41,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-pub(crate) use crate::browser_types::ViewMode;
+pub(crate) use crate::protocol::ViewMode;
 
 pub(crate) struct Browser {
     pub dir: PathBuf,

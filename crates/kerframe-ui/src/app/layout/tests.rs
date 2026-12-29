@@ -7,8 +7,9 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::Tree;
 use iced::{Event, Point, Rectangle, Size, mouse};
 
-use super::{SplitterKind, SplitterOrientation, SplitterWidget};
+use super::SplitterKind;
 use crate::app::Message;
+use crate::app::view::chrome::{SplitterOrientation, SplitterWidget};
 
 fn renderer() -> iced::Renderer {
     use iced::advanced::renderer::Headless;

@@ -17,9 +17,9 @@ pub(crate) use super::item_draw::{
     grid_border, thumbnail_box,
 };
 use super::monitor::ScrubPacer;
-pub(crate) use crate::browser_types::DragPayload;
 use crate::gpu_primitives::BrowserFilmstripPrimitive;
 use crate::panes::browser::cards;
+pub(crate) use crate::protocol::DragPayload;
 use crate::protocol::Message;
 use iced::widget::canvas;
 use iced::{Element, Fill, Length, Point, Rectangle};

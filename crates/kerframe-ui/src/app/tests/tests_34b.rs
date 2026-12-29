@@ -17,7 +17,7 @@ use crate::app::{
     SplitterKind, UnsavedDecision,
 };
 use crate::panes::browser::media_panel::plan_relink;
-use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
+use crate::protocol::ui_layout::{InspectorTab, LeftTab, UiLayout};
 use kerframe_core::AppSettings as Settings;
 use kerframe_design::theme::ThemeRegistry;
 use kerframe_session::importing::{PreparedImport, parse_ass, parse_srt, prepare_import};

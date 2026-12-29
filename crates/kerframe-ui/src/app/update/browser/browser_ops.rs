@@ -3,9 +3,7 @@
 use crate::LeftTab;
 use crate::app::App;
 use crate::app::transport_end_us;
-use crate::app::update_support::{
-    SourcePlacementPlan, collect_media_stats, placement_audio_streams, prepared_asset,
-};
+use crate::panes::browser;
 use crate::panes::browser::DragPayload;
 use crate::panes::browser::Event;
 use crate::panes::browser::ProgramTransition;
@@ -15,7 +13,9 @@ use kerframe_core::{
     Asset, AssetStatus, Clip, EditCommand, EditSource, LinkGroupId, Project, TimeUs, Track,
     TrackKind, Transaction,
 };
+use kerframe_core::{AssetId, AssetKind, RippleScope, TrackId};
 use kerframe_session::importing as import_contract;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -434,4 +434,168 @@ impl App {
             self.restore_program_monitor();
         }
     }
+}
+
+fn collect_media_stats(
+    project: &Project,
+    dir: Option<&std::path::Path>,
+) -> BTreeMap<AssetId, (u64, i64)> {
+    project
+        .assets
+        .values()
+        .filter_map(|asset| {
+            let path = browser::list::asset_path(asset, dir);
+            let metadata = std::fs::metadata(path).ok()?;
+            let mtime = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_secs() as i64);
+            Some((asset.id.clone(), (metadata.len(), mtime)))
+        })
+        .collect()
+}
+
+fn prepared_asset(p: import_contract::PreparedImport, id: AssetId) -> Option<Asset> {
+    if let import_contract::PreparedImport::Media {
+        kind,
+        metadata,
+        relative_path,
+        fallback_absolute_path,
+        ..
+    } = p
+    {
+        Some(Asset {
+            id,
+            kind,
+            metadata,
+            relative_path,
+            fallback_absolute_path,
+            status: AssetStatus::Online,
+        })
+    } else {
+        None
+    }
+}
+
+fn ripple_affected_tracks(
+    project: &Project,
+    target: &TrackId,
+    start: TimeUs,
+    scope: RippleScope,
+) -> BTreeSet<TrackId> {
+    let mut affected = BTreeSet::new();
+    affected.insert(target.clone());
+    match scope {
+        RippleScope::TrackOnly => {}
+        RippleScope::AllUnlockedTracks => {
+            for track in &project.timeline.tracks {
+                if !track.locked {
+                    affected.insert(track.id.clone());
+                }
+            }
+        }
+        RippleScope::LinkedTracks => {
+            let target_groups: BTreeSet<LinkGroupId> = project
+                .timeline
+                .tracks
+                .iter()
+                .find(|track| &track.id == target)
+                .into_iter()
+                .flat_map(|track| &track.clips)
+                .filter(|clip| clip.timeline_end() > start)
+                .filter_map(|clip| clip.link_group.clone())
+                .collect();
+            if !target_groups.is_empty() {
+                for track in &project.timeline.tracks {
+                    if &track.id == target || track.locked {
+                        continue;
+                    }
+                    if track.clips.iter().any(|clip| {
+                        clip.link_group
+                            .as_ref()
+                            .is_some_and(|group| target_groups.contains(group))
+                            && (clip.timeline_end() > start || clip.timeline_start >= start)
+                    }) {
+                        affected.insert(track.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    affected
+}
+
+struct SourcePlacementPlan {
+    asset: Asset,
+    start: TimeUs,
+    duration: TimeUs,
+    source_in: TimeUs,
+    scope: RippleScope,
+    insert: bool,
+    commands: Vec<EditCommand>,
+    audio_streams: Vec<u32>,
+    link_group: Option<LinkGroupId>,
+    first_insert: bool,
+    ripple_affected: Option<BTreeSet<TrackId>>,
+    used_track_ids: Vec<TrackId>,
+}
+
+impl SourcePlacementPlan {
+    fn clip_command(&mut self, project: &Project, track_id: TrackId, clip: Clip) -> EditCommand {
+        if !self.insert {
+            return EditCommand::OverwriteClip {
+                track_id,
+                clip: Box::new(clip),
+            };
+        }
+        if self.first_insert {
+            self.first_insert = false;
+            self.ripple_affected = Some(ripple_affected_tracks(
+                project, &track_id, self.start, self.scope,
+            ));
+            return EditCommand::InsertClip {
+                track_id,
+                clip: Box::new(clip),
+                ripple_scope: self.scope,
+            };
+        }
+        let already_rippled = self
+            .ripple_affected
+            .as_ref()
+            .is_some_and(|set| set.contains(&track_id));
+        if self.scope == RippleScope::AllUnlockedTracks
+            || (self.scope == RippleScope::LinkedTracks && already_rippled)
+        {
+            EditCommand::OverwriteClip {
+                track_id,
+                clip: Box::new(clip),
+            }
+        } else {
+            EditCommand::InsertClip {
+                track_id,
+                clip: Box::new(clip),
+                ripple_scope: RippleScope::TrackOnly,
+            }
+        }
+    }
+}
+
+fn placement_audio_streams(asset: &Asset) -> Vec<u32> {
+    if !matches!(asset.kind, AssetKind::Video | AssetKind::Audio) {
+        return Vec::new();
+    }
+    if asset.metadata.audio_streams.is_empty() {
+        return if asset.kind == AssetKind::Audio {
+            vec![0]
+        } else {
+            Vec::new()
+        };
+    }
+    asset
+        .metadata
+        .audio_streams
+        .iter()
+        .map(|stream| stream.stream_index)
+        .collect()
 }

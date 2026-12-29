@@ -1,5 +1,6 @@
 //! Message families for editor interaction, transport, timeline and layout.
 
+use kerframe_core::Project;
 use std::collections::BTreeSet;
 
 use crate::app::Action;
@@ -17,9 +18,38 @@ use kerframe_core::{
     EditCommand, EditSource, Marker, PropertyChange, Track, TrackKind, Transaction,
 };
 
-use crate::app::update_support::{edit_command_label, marker_command_is_noop, next_marker_name};
-
 impl App {
+    fn edit_command_label(command: &EditCommand) -> &'static str {
+        match command {
+            EditCommand::AddMarker { .. } => "Add marker",
+            EditCommand::RemoveMarker { .. } => "Remove marker",
+            EditCommand::MoveMarker { .. } => "Move marker",
+            EditCommand::SetMarkerLabel { .. } => "Rename marker",
+            EditCommand::SetMarkerColor { .. } => "Marker color",
+            EditCommand::TrimClip { .. } => "Trim clip",
+            EditCommand::RippleTrimClip { .. } | EditCommand::RippleTrimClips { .. } => {
+                "Ripple trim"
+            }
+            EditCommand::RippleDelete { .. }
+            | EditCommand::RippleDeleteClips { .. }
+            | EditCommand::RippleDeleteGap { .. } => "Ripple delete",
+            _ => "Timeline edit",
+        }
+    }
+    fn marker_command_is_noop(project: &Project, command: &EditCommand) -> bool {
+        match command {
+            EditCommand::MoveMarker { marker_id, time_us } => project
+                .find_marker(marker_id)
+                .is_some_and(|(_, marker)| marker.time_us == *time_us),
+            EditCommand::SetMarkerLabel { marker_id, name } => project
+                .find_marker(marker_id)
+                .is_some_and(|(_, marker)| marker.name == *name),
+            EditCommand::SetMarkerColor { marker_id, color } => project
+                .find_marker(marker_id)
+                .is_some_and(|(_, marker)| marker.color == *color),
+            _ => false,
+        }
+    }
     pub(crate) fn handle_hud(&mut self, message: &Message) -> Task<Message> {
         match message {
             Message::ToggleTelemetry
@@ -129,7 +159,7 @@ impl App {
                 let marker = Marker {
                     id: self.engine.fresh_marker_id("marker"),
                     time_us: time_us.max(0),
-                    name: next_marker_name(self.snapshot.project()),
+                    name: Self::next_marker_name(self.snapshot.project()),
                     color: None,
                 };
                 let _ = self.apply_transaction(Transaction::new(
@@ -234,7 +264,7 @@ impl App {
                 }
                 let forward = matches!(message, Message::ShuttleForward);
                 self.reset_scrub();
-                let rate = super::next_shuttle_rate(
+                let rate = next_shuttle_rate(
                     self.transport.playback_rate(),
                     self.transport.is_playing(),
                     forward,
@@ -469,9 +499,9 @@ impl App {
             Message::Edit(identity, revision, command) => {
                 if self.snapshot.identity() == identity
                     && self.snapshot.revision() == revision
-                    && !marker_command_is_noop(self.snapshot.project(), &command)
+                    && !Self::marker_command_is_noop(self.snapshot.project(), &command)
                 {
-                    let label = edit_command_label(&command);
+                    let label = Self::edit_command_label(&command);
                     let _ = self.apply_gesture_transaction(Transaction::new(
                         label,
                         EditSource::Human,
@@ -978,6 +1008,38 @@ impl App {
                 Task::none()
             }
             _ => Task::none(),
+        }
+    }
+}
+
+pub(crate) fn next_shuttle_rate(current: ShuttleRate, playing: bool, forward: bool) -> ShuttleRate {
+    let rate = |numerator| ShuttleRate::new(numerator, 1).unwrap_or(ShuttleRate::PAUSED);
+    if !playing || current.numerator() == 0 {
+        return if forward {
+            ShuttleRate::NORMAL
+        } else {
+            rate(-1)
+        };
+    }
+    if forward {
+        if current.numerator() < 0 {
+            return ShuttleRate::NORMAL;
+        }
+        match (current.numerator(), current.denominator()) {
+            (1, 1) => rate(2),
+            (2, 1) => rate(4),
+            (4, 1) => rate(8),
+            _ => rate(8),
+        }
+    } else {
+        if current.numerator() > 0 {
+            return rate(-1);
+        }
+        match (-current.numerator(), current.denominator()) {
+            (1, 1) => rate(-2),
+            (2, 1) => rate(-4),
+            (4, 1) => rate(-8),
+            _ => rate(-8),
         }
     }
 }

@@ -2,16 +2,16 @@
 
 use crate::app::App;
 use crate::app::tests::{test_app_with_project, test_renderer};
-use crate::browser_directory as directory;
-use crate::browser_types::ViewMode;
 use crate::gpu_primitives::BrowserFilmstripPrimitive;
 use crate::panes::browser::cards::{
     BrowserCardsService, CardRef, PREVIEW_FAST_MAX_WIDTH, PreviewKey, TOOLTIP_PREVIEW_MAX_HEIGHT,
     TOOLTIP_PREVIEW_MAX_WIDTH,
 };
+use crate::panes::browser::directory;
 use crate::panes::browser::list::*;
 use crate::panes::browser::{cards, item_draw::inspect_lines};
 use crate::protocol::Message;
+use crate::protocol::ViewMode;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Renderer as _, Shell};

@@ -2,6 +2,8 @@
 
 pub(crate) use super::*;
 pub(crate) use crate::boot::gpu_runtime::DeviceLostInfo;
+use iced::time::Instant;
+use kerframe_render::PreviewRenderer;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};

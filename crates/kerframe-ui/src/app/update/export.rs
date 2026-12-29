@@ -1,7 +1,5 @@
 //! Export modal orchestration, bridge snapshot publishing and status routing.
 
-pub(crate) use crate::app::update_support::export_status_subscription;
-use crate::app::update_support::load_templates_task;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -12,9 +10,19 @@ use crate::app::{App, Message};
 use crate::modals::export::{ExportModalAction, ExportModalMessage, ExportModalState};
 
 impl App {
+    fn load_templates_task() -> Task<Message> {
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(crate::protocol::export_presets::load_export_templates)
+                    .await
+                    .unwrap_or_default()
+            },
+            |templates| Message::ExportModal(ExportModalMessage::TemplatesLoaded(templates)),
+        )
+    }
     pub(crate) fn open_export_modal(&mut self) -> Task<Message> {
         self.open_export_modal_state();
-        load_templates_task()
+        Self::load_templates_task()
     }
 
     pub(crate) fn open_export_modal_state(&mut self) {
@@ -105,11 +113,11 @@ impl App {
                     ))
                 },
             ),
-            ExportModalAction::LoadTemplates => load_templates_task(),
+            ExportModalAction::LoadTemplates => Self::load_templates_task(),
             ExportModalAction::SaveTemplate { name, config } => Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        crate::export_presets::save_export_template(&name, &config)
+                        crate::protocol::export_presets::save_export_template(&name, &config)
                     })
                     .await
                     .map_err(|error| error.to_string())
@@ -122,7 +130,7 @@ impl App {
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            crate::export_presets::delete_export_template(&delete_path)
+                            crate::protocol::export_presets::delete_export_template(&delete_path)
                         })
                         .await
                         .map_err(|error| error.to_string())

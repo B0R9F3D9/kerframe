@@ -238,3 +238,18 @@ impl App {
         .into()
     }
 }
+
+impl App {
+    pub(crate) fn palette_scale(&self) -> f32 {
+        self.tokens.ui_scale.min(
+            (self.viewport_size.width / 520.)
+                .min(self.viewport_size.height / 170.)
+                .max(0.65),
+        )
+    }
+
+    pub(crate) fn list_height(&self) -> f32 {
+        let s = self.palette_scale();
+        (360. * s).min((self.viewport_size.height - 140. * s).max(ROW * s))
+    }
+}

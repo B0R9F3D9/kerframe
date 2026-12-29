@@ -8,7 +8,7 @@ use kerframe_core::{
 };
 use thiserror::Error;
 
-pub use crate::ui_layout::{DEFAULT_TRACK_HEIGHT, RULER_HEIGHT};
+pub use crate::protocol::ui_layout::{DEFAULT_TRACK_HEIGHT, RULER_HEIGHT};
 pub const MIN_VIEW_SPAN_US: TimeUs = 100_000;
 const CLIP_VERTICAL_INSET: f32 = 4.0;
 const CLIP_HEADER_HEIGHT: f32 = 14.0;

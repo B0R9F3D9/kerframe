@@ -1,8 +1,8 @@
 use crate::app::App;
-use crate::app::update::telemetry as drawer;
-use crate::jobs::{BackgroundJobsState, JobKind, JobStatus};
+use crate::app::view::telemetry as drawer;
 use crate::panes::telemetry::*;
 use crate::protocol::Message;
+use crate::protocol::jobs::{BackgroundJobsState, JobKind, JobStatus};
 use iced::widget::shader::Program;
 use kerframe_core::AppSettings as Settings;
 use kerframe_design::theme::ThemeRegistry;

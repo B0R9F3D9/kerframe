@@ -12,10 +12,13 @@ use crate::boot::gpu_runtime::DeviceLostInfo;
 use crate::boot::gpu_runtime::DeviceLostMonitor;
 use crate::boot::gpu_runtime::GpuContextSlot;
 use crate::boot::gpu_runtime::install_gpu_hooks;
+use crate::modals::export::ExportBridge;
 use crate::panes::browser;
 use crate::panes::timeline::media::TimelineMediaService;
 use iced::Subscription;
+use iced::futures::Stream;
 use kerframe_core::AppSettings as Settings;
+use kerframe_core::ExportStatus;
 use kerframe_core::{ArcSwapOption, GpuAdapterPolicy, ProjectSnapshot};
 use kerframe_design::fonts;
 use kerframe_design::theme::ThemeRegistry;
@@ -59,7 +62,7 @@ pub(crate) enum TransportStreamEvent {
 }
 
 pub(crate) type TransportEventStream =
-    std::pin::Pin<Box<dyn iced::futures::Stream<Item = TransportStreamEvent> + Send + 'static>>;
+    std::pin::Pin<Box<dyn Stream<Item = TransportStreamEvent> + Send + 'static>>;
 
 pub(crate) fn transport_event_stream(key: &TransportSubscriptionKey) -> TransportEventStream {
     let weak = Arc::downgrade(&key.0);
@@ -142,7 +145,7 @@ impl std::hash::Hash for TimelineMediaSubscriptionKey {
 }
 
 pub(crate) type TimelineMediaEventStream =
-    std::pin::Pin<Box<dyn iced::futures::Stream<Item = ()> + Send + 'static>>;
+    std::pin::Pin<Box<dyn Stream<Item = ()> + Send + 'static>>;
 
 pub(crate) fn timeline_media_event_stream(
     key: &TimelineMediaSubscriptionKey,
@@ -224,8 +227,7 @@ impl std::hash::Hash for SystemFontsSubscriptionKey {
     }
 }
 
-pub(crate) type SystemFontsEventStream =
-    std::pin::Pin<Box<dyn iced::futures::Stream<Item = ()> + Send + 'static>>;
+pub(crate) type SystemFontsEventStream = std::pin::Pin<Box<dyn Stream<Item = ()> + Send + 'static>>;
 
 pub(crate) fn system_fonts_event_stream(
     key: &SystemFontsSubscriptionKey,
@@ -266,7 +268,7 @@ impl std::hash::Hash for DeviceLostSubscriptionKey {
 }
 
 pub(crate) type DeviceLostEventStream =
-    std::pin::Pin<Box<dyn iced::futures::Stream<Item = DeviceLostInfo> + Send + 'static>>;
+    std::pin::Pin<Box<dyn Stream<Item = DeviceLostInfo> + Send + 'static>>;
 
 pub(crate) fn device_lost_event_stream(key: &DeviceLostSubscriptionKey) -> DeviceLostEventStream {
     let weak = Arc::downgrade(&key.0);
@@ -296,7 +298,7 @@ impl std::hash::Hash for AutosaveSubscriptionKey {
 }
 
 pub(crate) type AutosaveEventStream =
-    std::pin::Pin<Box<dyn iced::futures::Stream<Item = AutosaveEvent> + Send + 'static>>;
+    std::pin::Pin<Box<dyn Stream<Item = AutosaveEvent> + Send + 'static>>;
 
 pub(crate) fn autosave_event_stream(key: &AutosaveSubscriptionKey) -> AutosaveEventStream {
     let handle = key.0.clone();
@@ -456,6 +458,44 @@ pub fn run_editor_with_init(
     run_editor_with_init_and_handler(options, playback_factory, recovery_snapshot, None)
 }
 
+#[derive(Clone)]
+struct ExportStatusSubscriptionKey(Arc<tokio::sync::Mutex<Option<StatusReceiver>>>);
+
+impl std::hash::Hash for ExportStatusSubscriptionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+type StatusReceiver = tokio::sync::mpsc::UnboundedReceiver<ExportStatus>;
+
+type StatusStream = std::pin::Pin<Box<dyn Stream<Item = ExportStatus> + Send + 'static>>;
+
+fn status_stream(key: &ExportStatusSubscriptionKey) -> StatusStream {
+    let slot = Arc::clone(&key.0);
+    Box::pin(iced::futures::stream::unfold(slot, |slot| async move {
+        let mut guard = slot.lock().await;
+        let receiver = guard.as_mut()?;
+        let outcome = receiver.recv().await;
+        drop(guard);
+        match outcome {
+            Some(status) => Some((status, slot)),
+            None => {
+                slot.lock().await.take();
+                None
+            }
+        }
+    }))
+}
+
+pub(crate) fn export_status_subscription(bridge: &ExportBridge) -> Subscription<Message> {
+    Subscription::run_with(
+        ExportStatusSubscriptionKey(Arc::clone(&bridge.status_rx)),
+        status_stream,
+    )
+    .map(Message::ExportStatus)
+}
+
 #[cfg(test)]
 pub(crate) fn boot_editor_or_fallback(
     options: EditorOptions,
@@ -493,7 +533,7 @@ pub(crate) fn boot_editor_or_fallback_with_export(
     gpu_slot: Arc<GpuContextSlot>,
     monitor: Arc<DeviceLostMonitor>,
     handler: Option<DeviceLostHandler>,
-    export_bridge: Option<crate::modals::export::ExportBridge>,
+    export_bridge: Option<ExportBridge>,
 ) -> App {
     let try_gpu_slot = Arc::clone(&gpu_slot);
     let try_monitor = Arc::clone(&monitor);
@@ -570,7 +610,7 @@ pub fn run_editor_with_diagnostics_and_export(
     recovery_snapshot: Option<Arc<ArcSwapOption<ProjectSnapshot>>>,
     device_lost_handler: Option<&DeviceLostHandler>,
     diagnostics: Option<Arc<crate::app::EditorDiagnostics>>,
-    export_bridge: Option<crate::modals::export::ExportBridge>,
+    export_bridge: Option<ExportBridge>,
     restart_session: Option<std::path::PathBuf>,
     mcp: Option<kerframe_session::control::Bridge>,
 ) -> iced::Result {
@@ -786,10 +826,10 @@ impl App {
             .map_or_else(Subscription::none, |handle| {
                 autosave_event_subscription(handle.clone())
             });
-        let export_status = self.export_bridge.as_ref().map_or_else(
-            Subscription::none,
-            update::export::export_status_subscription,
-        );
+        let export_status = self
+            .export_bridge
+            .as_ref()
+            .map_or_else(Subscription::none, export_status_subscription);
         let top_menu_cursor = if self.active_menu.is_some() {
             iced::event::listen_with(|event, _, _| {
                 if let iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) = event {

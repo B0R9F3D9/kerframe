@@ -2,11 +2,16 @@
 //! and render monitor. Talks to `ExportService` only through `ExportBridge`.
 
 mod controls;
+mod estimate;
 mod fields;
 mod monitor;
+mod parse;
 mod state;
 #[cfg(test)]
 mod tests;
+mod types;
+mod update;
+mod validation;
 mod view;
 
 use std::path::Path;
@@ -14,7 +19,7 @@ use std::path::Path;
 use iced::Element;
 use kerframe_core::{EncoderInfo, ExportDefaults, Project};
 
-pub use crate::export_presets::ExportTemplate;
+pub use crate::protocol::export_presets::ExportTemplate;
 use kerframe_design::theme::ThemeTokens;
 pub use kerframe_session::export::{ExportBridge, ExportProjectSnapshot};
 pub use state::{

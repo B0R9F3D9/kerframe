@@ -4,12 +4,7 @@ mod actions;
 mod browser;
 mod command_palette;
 mod command_palette_runtime;
-mod command_palette_view;
 pub(crate) mod export;
-mod inspector_host;
-#[cfg(test)]
-mod keymap;
-pub(crate) mod layout_support;
 mod messages;
 mod session;
 pub(crate) mod settings;
@@ -20,7 +15,7 @@ use crate::app::Action;
 use crate::app::App;
 use crate::app::Message;
 use crate::app::Message as M;
-pub(crate) use crate::app::update_support::{custom_shortcut, next_shuttle_rate, shortcut};
+pub(crate) use crate::app::keymap::{custom_shortcut, shortcut};
 #[cfg(target_os = "macos")]
 use crate::boot::platform;
 use crate::modals::settings::SettingsMessage;
@@ -451,3 +446,6 @@ impl App {
         crate::panes::inspector::handle_inspector_message(self, message)
     }
 }
+
+#[cfg(test)]
+pub(crate) use messages::next_shuttle_rate;

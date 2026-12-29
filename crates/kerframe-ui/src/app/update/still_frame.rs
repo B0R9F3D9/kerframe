@@ -73,7 +73,7 @@ impl App {
         let project_dir = self.project_dir.clone();
         let jobs = self.hud.jobs.clone();
         let id = jobs.start(
-            crate::jobs::JobKind::StillExport,
+            crate::protocol::jobs::JobKind::StillExport,
             path.display().to_string(),
             None,
         );

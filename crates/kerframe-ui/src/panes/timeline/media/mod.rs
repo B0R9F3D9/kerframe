@@ -443,7 +443,7 @@ impl Drop for TimelineMediaInner {
 /// Shared UI-side timeline media service. Cheap to clone as an `Arc`.
 #[derive(Clone)]
 pub struct TimelineMediaService {
-    pub jobs: crate::jobs::BackgroundJobsState,
+    pub jobs: crate::protocol::jobs::BackgroundJobsState,
     inner: Arc<TimelineMediaInner>,
 }
 

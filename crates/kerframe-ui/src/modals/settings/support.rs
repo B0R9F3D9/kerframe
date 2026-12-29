@@ -320,10 +320,14 @@ pub(crate) fn cache_scope_label(scope: CacheScope) -> &'static str {
 }
 
 pub(crate) fn refresh_cache_usage_task(
-    jobs: crate::jobs::BackgroundJobsState,
+    jobs: crate::protocol::jobs::BackgroundJobsState,
     settings: &AppSettings,
 ) -> Task<Message> {
-    let id = jobs.start(crate::jobs::JobKind::CacheScan, "Disk cache".into(), None);
+    let id = jobs.start(
+        crate::protocol::jobs::JobKind::CacheScan,
+        "Disk cache".into(),
+        None,
+    );
     let cache_dir = settings.hardware.l3_cache_dir.clone();
     let proxy_dir = settings.hardware.proxy_dir.clone();
     Task::perform(
@@ -353,12 +357,12 @@ pub(crate) fn refresh_audio_outputs_task() -> Task<Message> {
 }
 
 pub(crate) fn codec_probes_task(
-    jobs: crate::jobs::BackgroundJobsState,
+    jobs: crate::protocol::jobs::BackgroundJobsState,
     reset_cache: bool,
     identity: Option<kerframe_media::CodecProbeIdentity>,
 ) -> Task<Message> {
     let id = jobs.start(
-        crate::jobs::JobKind::CodecProbes,
+        crate::protocol::jobs::JobKind::CodecProbes,
         "Codec probes".into(),
         None,
     );
@@ -403,7 +407,7 @@ pub(crate) fn refresh_export_templates_task() -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(|| {
-                crate::export_presets::load_export_templates()
+                crate::protocol::export_presets::load_export_templates()
                     .into_iter()
                     .map(|template| ExportTemplateInfo {
                         name: template.name,
@@ -423,7 +427,7 @@ pub(crate) fn delete_export_template_task(path: PathBuf) -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                crate::export_presets::delete_export_template(&path)
+                crate::protocol::export_presets::delete_export_template(&path)
             })
             .await
             .map_err(|error| error.to_string())?

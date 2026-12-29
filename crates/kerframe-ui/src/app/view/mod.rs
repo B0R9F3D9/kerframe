@@ -1,5 +1,13 @@
 //! View composition and toolbar rendering.
 
+pub(crate) mod browser;
+pub(crate) mod chrome;
+pub(crate) mod command_palette;
+pub(crate) mod dialogs;
+pub(crate) mod inspector_host;
+pub(crate) mod shell;
+pub(crate) mod telemetry;
+
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -17,11 +25,10 @@ use crate::app::TimelineKey;
 use crate::app::TopMenu;
 use crate::app::editor_layout_metrics;
 use crate::app::importing;
-use crate::app::layout;
 use crate::app::project_is_empty;
 use crate::app::scale_label;
 use crate::modals::settings::SettingsMessage;
-use crate::panes::browser;
+use crate::panes::browser as browser_pane;
 use crate::panes::timeline::TimecodeProgram;
 use crate::panes::timeline::TimelineMode;
 use crate::panes::timeline::TimelineProgram;
@@ -33,7 +40,7 @@ use crate::panes::viewport::PlayerFrameState;
 use crate::panes::viewport::PlayerProgram;
 use crate::panes::viewport::overlay::{PlayerOverlayProgram, SafeZoneMode};
 use iced::widget::column;
-use iced::widget::{button, canvas, container, row, shader, space, text};
+use iced::widget::{button, canvas, container, row, shader, space, stack, text};
 use iced::{Alignment, Element, Fill, Length, Theme};
 use kerframe_core::TimeUs;
 use kerframe_design::fonts;
@@ -85,7 +92,7 @@ impl App {
         let base = self.overlay(base.into());
         let base = self.shell_overlays(base);
         let editor = menu::arrows(crate::panes::inspector::color_picker_overlay(self, base));
-        let drag_guard = canvas(browser::list::DragOverlay {
+        let drag_guard = canvas(browser_pane::list::DragOverlay {
             cursor_tracker: Arc::clone(&self.cursor_tracker),
             drag: self.browser.drag_handle(),
             tokens: &self.tokens,
@@ -118,7 +125,8 @@ impl App {
             .then(|| {
                 iced::Point::new(
                     scene.layout.left_width_px * scene.scale,
-                    (crate::ui_layout::TOP_MENU_BAR_HEIGHT + crate::ui_layout::PANEL_HEADER_HEIGHT)
+                    (crate::protocol::ui_layout::TOP_MENU_BAR_HEIGHT
+                        + crate::protocol::ui_layout::PANEL_HEADER_HEIGHT)
                         * scene.scale
                         + self.tokens.metrics.border_width,
                 )
@@ -178,11 +186,12 @@ impl App {
             None => player_widget,
         };
         #[cfg(test)]
-        let player_widget: Element<'a, Message> =
-            Element::new(browser::Tagged::<browser::PlayerTag>::new(player_widget));
+        let player_widget: Element<'a, Message> = Element::new(browser_pane::Tagged::<
+            browser_pane::PlayerTag,
+        >::new(player_widget));
         #[cfg(test)]
-        let transport_panel: Element<'a, Message> = Element::new(browser::Tagged::<
-            browser::SourceControlsTag,
+        let transport_panel: Element<'a, Message> = Element::new(browser_pane::Tagged::<
+            browser_pane::SourceControlsTag,
         >::new(transport_panel));
         let mut center_column = column![program_bar, player_widget, transport_panel];
         if let Some(banner) = self.match_banner(scene) {
@@ -206,7 +215,7 @@ impl App {
             &src.snapshot.project().canvas
         });
         let preview_fps = canvas_settings.fps;
-        let last = source.map(browser::Source::last_frame);
+        let last = source.map(browser_pane::Source::last_frame);
         let frame_state = Arc::new(move |playhead_us: TimeUs| -> PlayerFrameState {
             let playhead_us = last.map_or(playhead_us, |end| playhead_us.min(end));
             if empty_project {
@@ -530,12 +539,12 @@ impl App {
                 self.toolbar_toggle(
                     "Source",
                     self.browser.is_active(),
-                    Message::Browser(browser::Event::Program(true))
+                    Message::Browser(browser_pane::Event::Program(true))
                 ),
                 self.toolbar_toggle(
                     "Program",
                     !self.browser.is_active(),
-                    Message::Browser(browser::Event::Program(false))
+                    Message::Browser(browser_pane::Event::Program(false))
                 ),
                 self.divider(),
                 fit_controls,
@@ -690,10 +699,10 @@ impl App {
                         self.headers(),
                         container(iced::widget::stack![
                             timeline_widget,
-                            canvas(browser::DropTarget::timeline(
+                            canvas(browser_pane::DropTarget::timeline(
                                 self.browser.drag_handle(),
                                 &self.tokens,
-                                browser::TimelineDropTarget {
+                                browser_pane::TimelineDropTarget {
                                     view: self.timeline_view,
                                     project: self.snapshot.project(),
                                     track_heights: &self.track_heights,
@@ -755,8 +764,8 @@ impl App {
         .height(Length::Fixed(scene.layout.timeline_height_px * scene.scale))
         .into();
         #[cfg(test)]
-        let timeline_area: Element<'a, Message> = Element::new(browser::Tagged::<
-            browser::TimelineAreaTag,
+        let timeline_area: Element<'a, Message> = Element::new(browser_pane::Tagged::<
+            browser_pane::TimelineAreaTag,
         >::new(timeline_area));
         timeline_area
     }
@@ -795,7 +804,7 @@ impl App {
                 )
                 .push(self.splitter_handle(
                     SplitterKind::LeftWidth,
-                    layout::SplitterOrientation::Vertical,
+                    chrome::SplitterOrientation::Vertical,
                     layout.left_width_px,
                     crate::MIN_LEFT_WIDTH_PX,
                     max_left,
@@ -815,7 +824,7 @@ impl App {
             mid_row = mid_row
                 .push(self.splitter_handle(
                     SplitterKind::InspectorWidth,
-                    layout::SplitterOrientation::Vertical,
+                    chrome::SplitterOrientation::Vertical,
                     layout.inspector_width_px,
                     crate::MIN_INSPECTOR_WIDTH_PX,
                     max_inspector,
@@ -855,7 +864,7 @@ impl App {
             content = content
                 .push(self.splitter_handle(
                     SplitterKind::TimelineHeight,
-                    layout::SplitterOrientation::Horizontal,
+                    chrome::SplitterOrientation::Horizontal,
                     layout.timeline_height_px,
                     crate::MIN_TIMELINE_HEIGHT_PX,
                     max_timeline,
@@ -884,7 +893,7 @@ impl App {
         };
         button(
             container(
-                canvas(layout::HistoryIcon(
+                canvas(chrome::HistoryIcon(
                     matches!(msg, Message::Redo),
                     color.to_iced(),
                 ))
@@ -1049,7 +1058,7 @@ impl App {
                     !self.layout.inspector_collapsed,
                 ),
             ] {
-                let icon = canvas(layout::DockIcon(
+                let icon = canvas(chrome::DockIcon(
                     kind,
                     if shown {
                         tokens.ui.text_primary
@@ -1115,7 +1124,7 @@ impl App {
             ]
             .align_y(Alignment::Center),
         )
-        .center_y(crate::ui_layout::TOP_MENU_BAR_HEIGHT * scale)
+        .center_y(crate::protocol::ui_layout::TOP_MENU_BAR_HEIGHT * scale)
         .padding([0., 6. * scale])
         .width(Fill)
         .clip(true)
@@ -1137,4 +1146,11 @@ impl App {
     pub(crate) fn theme(&self) -> Theme {
         iced_theme(&self.tokens)
     }
+}
+
+pub(crate) fn stacked<'a>(
+    base: Element<'a, Message>,
+    layer: Element<'a, Message>,
+) -> Element<'a, Message> {
+    stack![base, layer].width(Fill).height(Fill).into()
 }
