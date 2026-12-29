@@ -837,7 +837,7 @@ impl App {
         self.action_error = None;
         self.sync_after_engine_change(&outcome.snapshot);
         if let Some(transaction) = journal_transaction {
-            self.record_autosave_op(JournalOp::Apply { transaction }, &outcome.snapshot);
+            self.record_autosave_op(JournalOp::applied(transaction, &outcome), &outcome.snapshot);
         }
         Ok(outcome)
     }

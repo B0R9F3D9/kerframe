@@ -1,6 +1,6 @@
-//! Device-frame timeline mapping and a lock-free, single-writer clock snapshot.
+//! Device-frame timeline mapping and a lock-free clock snapshot.
 
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 use kerframe_core::TimeUs;
 
@@ -141,9 +141,13 @@ pub(crate) struct ClockTag {
     pub anchor_generation: u64,
 }
 
+const PUBLISHER_ANY: u8 = 0;
+const PUBLISHER_NONE: u8 = 1;
+const PUBLISHER_ANCHOR: u8 = 2;
+
 /// A seqlock with atomic fields so contested reads remain defined in Rust.
-/// Only the running callback publishes while the stream exists; dropping the
-/// stream returns ownership to the transport thread before it publishes again.
+/// Transport can suspend callback publications when it publishes a paused
+/// state, then grant the next anchor generation after queueing a fresh anchor.
 pub struct ClockSeqlock {
     sequence: AtomicU64,
     anchor_timeline_us: AtomicI64,
@@ -160,6 +164,9 @@ pub struct ClockSeqlock {
     session_id: AtomicU64,
     command_id: AtomicU64,
     writer_id: AtomicU64,
+    publisher_role: AtomicU8,
+    publisher_writer_id: AtomicU64,
+    publisher_generation: AtomicU64,
 }
 
 impl ClockSeqlock {
@@ -181,6 +188,9 @@ impl ClockSeqlock {
             session_id: AtomicU64::new(0),
             command_id: AtomicU64::new(0),
             writer_id: AtomicU64::new(0),
+            publisher_role: AtomicU8::new(PUBLISHER_ANY),
+            publisher_writer_id: AtomicU64::new(0),
+            publisher_generation: AtomicU64::new(0),
         }
     }
 
@@ -263,9 +273,57 @@ impl ClockSeqlock {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_tagged(&self, state: ClockState, tag: ClockTag) {
-        // These are a handful of operations per callback, never per sample.
-        self.sequence.fetch_add(1, Ordering::Relaxed);
+        let sequence = self.begin_write();
+        self.write_payload(state, tag);
+        self.sequence
+            .store(sequence.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Publishes transport-owned paused state and blocks callback publications until the
+    /// transport grants the next anchor generation.
+    pub(crate) fn publish_paused_tagged(&self, state: ClockState, tag: ClockTag) {
+        let sequence = self.begin_write();
+        self.publisher_role.store(PUBLISHER_NONE, Ordering::Relaxed);
+        self.write_payload(state, tag);
+        self.sequence
+            .store(sequence.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Allows callback publications only for the queued anchor `(writer_id, generation)`.
+    pub(crate) fn grant_publisher(&self, writer_id: u64, generation: u64) {
+        let sequence = self.begin_write();
+        self.publisher_writer_id.store(writer_id, Ordering::Relaxed);
+        self.publisher_generation
+            .store(generation, Ordering::Relaxed);
+        self.publisher_role
+            .store(PUBLISHER_ANCHOR, Ordering::Relaxed);
+        self.sequence
+            .store(sequence.wrapping_add(2), Ordering::Release);
+    }
+
+    fn begin_write(&self) -> u64 {
+        loop {
+            let sequence = self.sequence.load(Ordering::Relaxed);
+            if sequence & 1 == 0
+                && self
+                    .sequence
+                    .compare_exchange(
+                        sequence,
+                        sequence.wrapping_add(1),
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                return sequence;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn write_payload(&self, state: ClockState, tag: ClockTag) {
         fence(Ordering::Release);
         self.anchor_timeline_us
             .store(state.anchor_timeline_us, Ordering::Relaxed);
@@ -291,13 +349,48 @@ impl ClockSeqlock {
         self.session_id.store(tag.session_id, Ordering::Relaxed);
         self.command_id.store(tag.command_id, Ordering::Relaxed);
         self.writer_id.store(tag.writer_id, Ordering::Relaxed);
-        self.sequence.fetch_add(1, Ordering::Release);
+    }
+
+    /// The callback skips one clock update if transport is publishing or has suspended it.
+    #[must_use]
+    pub(crate) fn try_publish_tagged(&self, state: ClockState, tag: ClockTag) -> bool {
+        let sequence = self.sequence.load(Ordering::Relaxed);
+        if sequence & 1 != 0
+            || self
+                .sequence
+                .compare_exchange(
+                    sequence,
+                    sequence.wrapping_add(1),
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+        {
+            return false;
+        }
+        let allowed = match self.publisher_role.load(Ordering::Relaxed) {
+            PUBLISHER_ANY => true,
+            PUBLISHER_ANCHOR => {
+                self.publisher_writer_id.load(Ordering::Relaxed) == tag.writer_id
+                    && self.publisher_generation.load(Ordering::Relaxed) == tag.anchor_generation
+            }
+            _ => false,
+        };
+        if !allowed {
+            self.sequence
+                .store(sequence.wrapping_add(2), Ordering::Release);
+            return false;
+        }
+        self.write_payload(state, tag);
+        self.sequence
+            .store(sequence.wrapping_add(2), Ordering::Release);
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ClockSeqlock, ClockState, ShuttleRate};
+    use super::{ClockSeqlock, ClockState, ClockTag, ShuttleRate};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
@@ -347,6 +440,104 @@ mod tests {
         assert_eq!(clock.try_anchor_generation(), Some(3));
         clock.publish(ClockState::STOPPED);
         assert_eq!(clock.try_anchor_generation(), Some(0));
+    }
+
+    #[test]
+    fn callback_skips_a_busy_writer_and_resumes_after_sequence_wrap() {
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        let state = ClockState {
+            played_samples: 42,
+            ..ClockState::STOPPED
+        };
+        clock.sequence.store(u64::MAX, Ordering::Relaxed);
+
+        assert!(!clock.try_publish_tagged(state, ClockTag::default()));
+        assert!(clock.try_snapshot().is_none());
+        assert_eq!(clock.played_samples.load(Ordering::Relaxed), 0);
+
+        clock.sequence.store(0, Ordering::Release);
+        assert!(clock.try_publish_tagged(state, ClockTag::default()));
+        assert_eq!(clock.try_snapshot(), Some(state));
+    }
+
+    #[test]
+    fn paused_publication_suspends_stale_callback_until_anchor_grant() {
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        let playing = ClockState {
+            anchor_timeline_us: 1_000_000,
+            played_samples: 480,
+            speed: ShuttleRate::NORMAL,
+            ..ClockState::STOPPED
+        };
+        let old_tag = ClockTag {
+            session_id: 5,
+            command_id: 1,
+            writer_id: 7,
+            anchor_generation: 1,
+        };
+        assert!(clock.try_publish_tagged(playing, old_tag));
+
+        clock.publish_paused_tagged(
+            ClockState {
+                anchor_timeline_us: 900_000,
+                ..ClockState::STOPPED
+            },
+            ClockTag {
+                session_id: 5,
+                command_id: 2,
+                ..ClockTag::default()
+            },
+        );
+        assert!(!clock.try_publish_tagged(playing, old_tag));
+        assert_eq!(clock.snapshot().anchor_timeline_us, 900_000);
+
+        clock.grant_publisher(7, 2);
+        assert!(!clock.try_publish_tagged(playing, old_tag));
+        let paused = ClockState {
+            anchor_timeline_us: 900_000,
+            ..ClockState::STOPPED
+        };
+        let new_tag = ClockTag {
+            writer_id: 7,
+            anchor_generation: 2,
+            ..old_tag
+        };
+        assert!(clock.try_publish_tagged(paused, new_tag));
+        assert_eq!(clock.snapshot().anchor_timeline_us, 900_000);
+        assert_eq!(clock.snapshot_full().anchor_generation, 2);
+    }
+
+    #[test]
+    fn pause_and_callback_publish_coherent_snapshots() {
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        let publish = |id| {
+            let state = ClockState {
+                played_samples: id,
+                ..ClockState::STOPPED
+            };
+            let tag = ClockTag {
+                command_id: id,
+                ..ClockTag::default()
+            };
+            (state, tag)
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for id in 1..=128 {
+                    let (state, tag) = publish(id);
+                    clock.publish_tagged(state, tag);
+                }
+            });
+            for id in 129..=256 {
+                let (state, tag) = publish(id);
+                let _ = clock.try_publish_tagged(state, tag);
+                if let Some(snapshot) = clock.try_snapshot_full() {
+                    assert_eq!(snapshot.state.played_samples, snapshot.command_id);
+                }
+            }
+        });
+        let snapshot = clock.snapshot_full();
+        assert_eq!(snapshot.state.played_samples, snapshot.command_id);
     }
 
     #[test]

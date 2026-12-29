@@ -561,8 +561,7 @@ impl AudioDeviceReader {
             speed: published_speed,
             callback_period_ns: period_ns,
         };
-        self.last_published = Some(state);
-        clock.publish_tagged(
+        if clock.try_publish_tagged(
             state,
             ClockTag {
                 session_id: self.anchor.session_id,
@@ -570,7 +569,9 @@ impl AudioDeviceReader {
                 writer_id: self.writer_id,
                 anchor_generation: self.anchor.generation,
             },
-        );
+        ) {
+            self.last_published = Some(state);
+        }
     }
 
     fn drop_stale(&mut self, budget: &mut usize) {
@@ -610,7 +611,7 @@ impl AudioDeviceReader {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceTiming, device_audio_ring};
+    use super::{ClockTag, DeviceTiming, device_audio_ring};
     use crate::{ClockSeqlock, ClockState, ShuttleRate};
 
     #[test]
@@ -700,6 +701,57 @@ mod tests {
         let state = clock.try_snapshot().ok_or("paused snapshot")?;
         assert_eq!(state.anchor_timeline_us, 5_000_000);
         assert_eq!(state.playhead_us(2_000_000_000), 5_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_pause_blocks_stale_callback_publication_and_last_published()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut writer, mut reader) = device_audio_ring(8)?;
+        let clock = ClockSeqlock::new(ClockState::STOPPED);
+        assert!(writer.try_set_anchor_tagged(1_000_000, ShuttleRate::NORMAL, 5, 1));
+        assert_eq!(writer.push_planar(&[0.5, 0.5], &[0.5, 0.5]), 2);
+        let timing = DeviceTiming {
+            device_rate: 1000,
+            callback_monotonic_ns: 1_000_000_000,
+            output_latency_samples: 0,
+        };
+        let mut out = [0.0; 8];
+        reader.render(&mut out, 2, timing, &clock, |x| x);
+        let published = reader.last_published.ok_or("published state")?;
+        let playing = clock.try_snapshot().ok_or("playing snapshot")?;
+        assert_eq!(playing.anchor_timeline_us, 1_000_000);
+        assert_eq!(playing.speed, ShuttleRate::NORMAL);
+
+        clock.publish_paused_tagged(
+            ClockState {
+                anchor_timeline_us: 500_000,
+                ..ClockState::STOPPED
+            },
+            ClockTag {
+                session_id: 5,
+                command_id: 2,
+                ..ClockTag::default()
+            },
+        );
+        reader.render(&mut out, 2, timing, &clock, |x| x);
+        assert_eq!(reader.last_published, Some(published));
+        assert_eq!(
+            clock
+                .try_snapshot()
+                .ok_or("paused snapshot")?
+                .anchor_timeline_us,
+            500_000
+        );
+
+        assert!(writer.try_set_anchor_tagged(500_000, ShuttleRate::PAUSED, 5, 2));
+        clock.grant_publisher(writer.writer_id(), writer.generation());
+        reader.render(&mut out, 2, timing, &clock, |x| x);
+        assert_ne!(reader.last_published, Some(published));
+        let paused = clock.try_snapshot_full().ok_or("granted snapshot")?;
+        assert_eq!(paused.state.anchor_timeline_us, 500_000);
+        assert_eq!(paused.state.speed, ShuttleRate::PAUSED);
+        assert_eq!(paused.anchor_generation, 2);
         Ok(())
     }
 

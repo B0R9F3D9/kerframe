@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::{
-    RetiredIds, TrimEdge, ensure_clip_id_unique, ensure_effect_id_unique, locate_effect,
+    EditIds, TrimEdge, ensure_clip_id_unique, ensure_effect_id_unique, locate_effect,
     writable_track,
 };
 use crate::RippleScope;
@@ -258,24 +258,23 @@ fn generate_right_clip_id(
     project: &Project,
     original: &Clip,
     at_us: TimeUs,
-    retired: &RetiredIds,
-) -> ClipId {
+    allocator: &mut EditIds<'_>,
+) -> Result<ClipId, CoreError> {
     let base = format!("{}_split_{at_us}", original.id);
-    for suffix in 1u32..=u32::MAX {
-        let candidate = if suffix == 1 {
-            base.clone()
-        } else {
-            format!("{base}_{suffix}")
-        };
-        let id = ClipId::new(candidate);
-        if !project.clip_id_exists(&id) && !retired.is_clip_retired(&id) {
-            return id;
-        }
-    }
-    ClipId::new(base)
+    let retired = allocator.retired;
+    allocator.allocate(
+        |suffix| {
+            ClipId::new(if suffix == 1 {
+                base.clone()
+            } else {
+                format!("{base}_{suffix}")
+            })
+        },
+        |id| !project.clip_id_exists(id) && !retired.clips.contains(id),
+    )
 }
 
-fn collect_effect_ids(project: &Project, retired: &RetiredIds, used: &mut BTreeSet<EffectId>) {
+fn collect_effect_ids(project: &Project, used: &mut BTreeSet<EffectId>) {
     for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
         for track in &timeline.tracks {
             for clip in &track.clips {
@@ -285,46 +284,44 @@ fn collect_effect_ids(project: &Project, retired: &RetiredIds, used: &mut BTreeS
             }
         }
     }
-    used.extend(retired.effects.iter().cloned());
-}
-
-fn fresh_effect_id(base: &str, used: &mut BTreeSet<EffectId>) -> EffectId {
-    for suffix in 1u32..=u32::MAX {
-        let candidate = if suffix == 1 {
-            base.to_owned()
-        } else {
-            format!("{base}__{suffix}")
-        };
-        let id = EffectId::new(candidate);
-        if used.insert(id.clone()) {
-            return id;
-        }
-    }
-    EffectId::new(base)
 }
 
 fn assign_unique_split_effect_ids(
     project: &Project,
-    retired: &RetiredIds,
+    allocator: &mut EditIds<'_>,
     right: &mut Clip,
     right_id: &ClipId,
-) {
+) -> Result<(), CoreError> {
+    if right.effects.is_empty() {
+        return Ok(());
+    }
     let mut used = BTreeSet::new();
-    collect_effect_ids(project, retired, &mut used);
+    collect_effect_ids(project, &mut used);
+    let retired = allocator.retired;
     for effect in &mut right.effects {
         let base = format!("{}__{}", effect.id, right_id);
-        effect.id = fresh_effect_id(&base, &mut used);
+        effect.id = allocator.allocate(
+            |suffix| {
+                EffectId::new(if suffix == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}__{suffix}")
+                })
+            },
+            |id| !retired.effects.contains(id) && used.insert(id.clone()),
+        )?;
     }
+    Ok(())
 }
 
 pub(super) fn apply_split_clip(
     project: &mut Project,
     clip_id: &ClipId,
     at_us: TimeUs,
-    retired: &RetiredIds,
+    allocator: &mut EditIds<'_>,
     split_link_group: Option<&LinkGroupId>,
 ) -> Result<(), CoreError> {
-    split_clip(project, clip_id, at_us, retired, split_link_group).map(|_| ())
+    split_clip(project, clip_id, at_us, allocator, split_link_group).map(|_| ())
 }
 
 struct SplitRemap {
@@ -410,7 +407,7 @@ fn split_clip(
     project: &mut Project,
     clip_id: &ClipId,
     at_us: TimeUs,
-    retired: &RetiredIds,
+    allocator: &mut EditIds<'_>,
     split_link_group: Option<&LinkGroupId>,
 ) -> Result<ClipId, CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
@@ -435,7 +432,7 @@ fn split_clip(
             original.timeline_end()
         )));
     }
-    let right_id = generate_right_clip_id(project, &original, at_us, retired);
+    let right_id = generate_right_clip_id(project, &original, at_us, allocator)?;
     let right_duration = original
         .duration
         .checked_sub(cut)
@@ -466,7 +463,7 @@ fn split_clip(
     right.link_group = split_link_group.cloned();
     right.time_remap = split_remap.right_remap;
     right.source_in = split_remap.right_source_in;
-    assign_unique_split_effect_ids(project, retired, &mut right, &right_id);
+    assign_unique_split_effect_ids(project, allocator, &mut right, &right_id)?;
     trim_clip_animations_start(&mut right, cut);
     if let Some(text) = right.text_mut() {
         let had_words = !text.words.is_empty();
@@ -767,7 +764,7 @@ pub(super) fn duplicate(
     ids: &[ClipId],
     delta: TimeUs,
     offset: i32,
-    retired: &RetiredIds,
+    allocator: &mut EditIds<'_>,
 ) -> Result<(), CoreError> {
     if ids.is_empty() || ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
         return Err(CoreError::validation("expected distinct clips"));
@@ -798,8 +795,8 @@ pub(super) fn duplicate(
             .timeline_start
             .checked_add(delta)
             .ok_or_else(|| CoreError::validation("duplicate time overflow"))?;
-        let fresh = generate_right_clip_id(project, original, copy.timeline_start, retired);
-        assign_unique_split_effect_ids(project, retired, &mut copy, &fresh);
+        let fresh = generate_right_clip_id(project, original, copy.timeline_start, allocator)?;
+        assign_unique_split_effect_ids(project, allocator, &mut copy, &fresh)?;
         copy.link_group = copy.link_group.take().and_then(|group| {
             (source_groups.get(&group).copied().unwrap_or(0) >= 2).then(|| {
                 groups
@@ -831,7 +828,7 @@ pub(super) fn overwrite(
     project: &mut Project,
     target: &TrackId,
     clip: &Clip,
-    retired: &RetiredIds,
+    allocator: &mut EditIds<'_>,
     link_override: Option<LinkGroupId>,
 ) -> Result<(), CoreError> {
     let i = writable_track(project, target)?;
@@ -854,7 +851,7 @@ pub(super) fn overwrite(
     for c in affected {
         match (c.timeline_start < start, c.timeline_end() > end) {
             (true, true) => {
-                apply_split_clip(project, &c.id, end, retired, None)?;
+                apply_split_clip(project, &c.id, end, allocator, None)?;
                 apply_trim_clip(project, &c.id, TrimEdge::End, start)?;
             }
             (true, false) => apply_trim_clip(project, &c.id, TrimEdge::End, start)?,
@@ -913,7 +910,7 @@ fn insert_affected_tracks(
 fn split_insert_halves(
     project: &mut Project,
     at: TimeUs,
-    retired: &RetiredIds,
+    allocator: &mut EditIds<'_>,
     affected: &[InsertAffectedTrack],
     target_groups: &BTreeSet<LinkGroupId>,
 ) -> Result<Vec<(LinkGroupId, ClipId)>, CoreError> {
@@ -934,7 +931,7 @@ fn split_insert_halves(
             .map(|clip| (clip.id.clone(), clip.link_group.clone()))
             .collect();
         for (id, group) in cuts {
-            let right_id = split_clip(project, &id, at, retired, None)?;
+            let right_id = split_clip(project, &id, at, allocator, None)?;
             if let Some(group) = group {
                 set_clip_link_group(project, &right_id, Some(group.clone()));
                 right_halves.push((group, right_id));
@@ -1003,7 +1000,7 @@ pub(super) fn insert(
     target: &TrackId,
     clip: &Clip,
     scope: RippleScope,
-    retired: &RetiredIds,
+    allocator: &mut EditIds<'_>,
     link_group: Option<LinkGroupId>,
     fresh_groups: &mut super::FreshInsertGroups,
 ) -> Result<(), CoreError> {
@@ -1023,7 +1020,7 @@ pub(super) fn insert(
         .filter_map(|clip| clip.link_group.clone())
         .collect();
     let affected = insert_affected_tracks(project, index, at, scope, &target_groups);
-    let right_halves = split_insert_halves(project, at, retired, &affected, &target_groups)?;
+    let right_halves = split_insert_halves(project, at, allocator, &affected, &target_groups)?;
     shift_insert_tracks(project, at, clip.duration, &affected, &target_groups)?;
     reassign_right_halves(project, right_halves, fresh_groups);
 

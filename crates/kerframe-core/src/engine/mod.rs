@@ -35,7 +35,7 @@ use arc_swap::ArcSwapOption;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{
-    EditCommand, EditSource, PropertyChange, RetiredIds, Transaction, apply_command,
+    EditCommand, EditIds, EditSource, PropertyChange, RetiredIds, Transaction, apply_command,
     apply_move_clips_group,
 };
 use crate::error::CoreError;
@@ -189,6 +189,7 @@ pub struct HistoryEntry {
 /// Result of a committed `apply`, `undo` or `redo`.
 #[derive(Debug, Clone)]
 pub struct ApplyOutcome {
+    pub(crate) id_suffixes: Vec<u32>,
     pub revision: u64,
     pub event: ProjectEvent,
     pub snapshot: Arc<ProjectSnapshot>,
@@ -501,11 +502,32 @@ impl ProjectEngine {
         transaction: Transaction,
         elapsed: Duration,
     ) -> Result<ApplyOutcome, CoreError> {
+        self.apply_with_ids(transaction, elapsed, None)
+    }
+
+    pub(crate) fn apply_with_ids(
+        &mut self,
+        transaction: Transaction,
+        elapsed: Duration,
+        replay: Option<&[u32]>,
+    ) -> Result<ApplyOutcome, CoreError> {
         validate_transaction(&transaction)?;
-        let working = execute_commands(&self.project, &transaction.commands, &self.retired)?;
+        let coalesce = replay.is_none();
+        let mut ids = EditIds {
+            retired: &self.retired,
+            recorded: Vec::new(),
+            replay,
+        };
+        let working = execute_commands(&self.project, &transaction.commands, &mut ids)?;
+        let id_suffixes = ids.recorded;
+        if replay.is_some_and(|values| values.len() != id_suffixes.len()) {
+            return Err(CoreError::validation("unused journal ID suffixes"));
+        }
         ensure_no_retired_ids_introduced(&self.retired, &self.project, &working)?;
         let changed_entities = diff_entities(&self.project, &working);
-        let mut merge_key = derive_merge_key(&transaction, &self.project, &working);
+        let mut merge_key = coalesce
+            .then(|| derive_merge_key(&transaction, &self.project, &working))
+            .flatten();
         if let Some(key) = &mut merge_key
             && key.property == MergeProperty::AudioFade
             && key.operation == MergeOperation::AudioFadeNoop
@@ -568,6 +590,7 @@ impl ProjectEngine {
         };
         let snapshot = self.publish(&event);
         Ok(ApplyOutcome {
+            id_suffixes,
             revision: self.revision,
             event,
             snapshot,
@@ -606,6 +629,7 @@ impl ProjectEngine {
         });
         let snapshot = self.publish(&event);
         Ok(ApplyOutcome {
+            id_suffixes: Vec::new(),
             revision: self.revision,
             event,
             snapshot,
@@ -647,6 +671,7 @@ impl ProjectEngine {
         }
         let snapshot = self.publish(&event);
         Ok(ApplyOutcome {
+            id_suffixes: Vec::new(),
             revision: self.revision,
             event,
             snapshot,
@@ -1210,7 +1235,7 @@ fn validate_transaction(transaction: &Transaction) -> Result<(), CoreError> {
 fn execute_commands(
     base: &Project,
     commands: &[EditCommand],
-    retired: &RetiredIds,
+    ids: &mut EditIds<'_>,
 ) -> Result<Project, CoreError> {
     let mut working = base.clone();
     if commands.len() > 1
@@ -1239,7 +1264,7 @@ fn execute_commands(
             apply_command(
                 &mut working,
                 command,
-                retired,
+                ids,
                 insert_links.get(&index).cloned().flatten(),
                 split_links.get(&index),
                 &mut fresh_groups,
