@@ -47,8 +47,6 @@ pub use top_menu::TopMenu;
 
 pub(crate) use model::{actions, media_model, view_mode};
 use top_menu::{MenuItemId, SafeTriangle, SubmenuId};
-use widgets::elided::ElidedText;
-pub(super) use widgets::{controls, elided, menu};
 type MenuTarget = (iced::Point, Option<ClipId>, Option<TrackId>, TimeUs);
 use kerframe_core::{PropertyChange, TrackKind};
 use std::cell::RefCell;
@@ -75,25 +73,23 @@ use kerframe_render::{
     PreviewRenderer, PreviewRendererConfig, PreviewScale,
 };
 
-use crate::fonts;
 use crate::gpu_runtime::{DeviceLostHandler, DeviceLostInfo, DeviceLostMonitor, GpuContextSlot};
 use crate::player::overlay::{GizmoEdit, SafeZoneMode, ViewportDisplayOptions, fit_control_target};
 use crate::settings_modal::{SettingsMessage, SettingsModalState};
-use crate::style;
-use crate::theme::{
-    DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc,
-};
 use crate::timeline::{
     TimelineMessage, TimelineTool, TimelineView, TimelineViewport, timeline_bound_us,
     timeline_end_us,
 };
 use crate::timeline_media::TimelineMediaService;
 use crate::ui_layout::{InspectorTab, LeftTab, UiLayout};
-use crate::widgets::color_picker::{ColorPickerEvent, ColorPickerState};
 use kerframe_core::AppSettings as Settings;
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::theme::{DEFAULT_THEME_ID, ThemeRegistry, ThemeTokens, fallback_shadcn_zinc};
 use kerframe_session::persist::LatestFileWriter;
 use kerframe_session::playback::preview_control::{ActiveInteractiveEdit, PreviewController};
 use kerframe_session::playback::transport::{Transport, TransportPlaybackEvent};
+use runtime::inspector::{ColorPickerEvent, ColorPickerState};
 
 #[derive(Default, Clone)]
 struct TimelineClipboard {
@@ -809,13 +805,17 @@ impl App {
 fn resolve_theme_for(
     registry: &ThemeRegistry,
     id: &str,
-    overrides: &ThemeOverrides,
+    overrides: &kerframe_core::ThemeOverrides,
     ui_scale: f32,
 ) -> Option<ThemeTokens> {
     let base = registry.get(id)?;
     let mut tokens = base.clone();
     tokens.ui_scale = ui_scale;
-    if let Err(error) = crate::theme::apply_theme_overrides(overrides, &mut tokens) {
+    let design_overrides =
+        kerframe_design::theme::ThemeOverrides::from_values(overrides.values.clone());
+    if let Err(error) =
+        kerframe_design::theme::apply_theme_overrides(&design_overrides, &mut tokens)
+    {
         tracing::warn!(theme=id,%error,"invalid theme override; loading selected theme without overrides");
         let mut tokens = base.clone();
         tokens.ui_scale = ui_scale;

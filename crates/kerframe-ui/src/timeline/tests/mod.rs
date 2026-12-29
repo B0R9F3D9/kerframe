@@ -23,7 +23,7 @@ use super::{
     TimelineViewport, format_timecode_us, hit_test_timeline, nearest_frame_boundary_us,
     scrub_time_us, snap_time_us, timeline_bound_us, timeline_end_us, visible_clips,
 };
-use crate::theme::{ThemeOverrides, ThemeRegistry};
+use kerframe_design::theme::{ThemeOverrides, ThemeRegistry};
 
 fn track_with_clips(count: usize) -> Track {
     let mut track = Track::new(TrackId::from("t"), TrackKind::Video, "Video");
@@ -472,8 +472,10 @@ fn foreground_shades_locked_media_and_refreshes_markers_and_selection()
     let mut track = track_with_clips(1);
     track.locked = true;
     project.push_track(track);
-    let tokens = ThemeRegistry::builtin()
-        .resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+    let tokens = ThemeRegistry::builtin().resolve(
+        kerframe_design::theme::DEFAULT_THEME_ID,
+        &ThemeOverrides::default(),
+    )?;
     let viewport = TimelineViewport::new(0, 1_000_000, 240.)?;
     let base = canvas::Cache::new();
     let foreground = canvas::Cache::new();

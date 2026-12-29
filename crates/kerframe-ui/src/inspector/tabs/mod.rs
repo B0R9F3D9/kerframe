@@ -13,16 +13,18 @@ use iced::widget::{button, container, pick_list, row, space, text, text_input};
 use iced::{Alignment, Element, Fill, Length};
 use kerframe_core::Rgba;
 
+use super::ColorPickerEvent;
+use super::color_picker::to_design_rgba;
 use super::scrub::ScrubField;
 use super::{
     field_input_id, format_field_value,
     model::{HexColorTarget, InspectorField},
 };
 use crate::app::Message;
-use crate::fonts;
-use crate::style;
-use crate::widgets::color_picker::{ColorPickerEvent, color_field_row};
-use crate::widgets::wheel::WheelPickList;
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::widgets::color_picker::color_field_row;
+use kerframe_design::widgets::wheel::WheelPickList;
 
 pub(super) fn section<'a>(
     host: &'a impl InspectorHost,
@@ -252,7 +254,7 @@ pub(super) fn hex_color_row<'a>(
         host.insp_tokens(),
         label,
         target,
-        color,
+        to_design_rgba(color),
         draft.as_deref(),
         open,
         &on_event,

@@ -21,8 +21,8 @@ use crate::gpu_primitives::{
     ATLAS_TILE_BYTES, FilmstripAtlas, FilmstripPrimitive, FilmstripTileUpdate, PeaksPrimitive,
     ThumbnailAtlas, TileKey,
 };
-use crate::theme::ThemeTokens;
 use crate::timeline_geometry::{TimelineGeometry, TimelineViewport};
+use kerframe_design::theme::ThemeTokens;
 #[cfg(test)]
 use visibility::filmstrip_slot_plans;
 use visibility::visible_timeline_clips;

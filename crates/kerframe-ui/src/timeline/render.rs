@@ -5,9 +5,9 @@ use iced::widget::canvas;
 use iced::{Point, Rectangle, Size};
 use kerframe_core::TrackKind;
 
-use crate::fonts;
 use crate::timeline_geometry::{TimelineGeometry, TimelineViewport, visible_clips};
 use crate::timeline_media::TimelineGpuFrame;
+use kerframe_design::fonts;
 
 use super::draw;
 use super::draw::{badge_background_width, clip_badge_text, draw_move_overlay, timeline_label};

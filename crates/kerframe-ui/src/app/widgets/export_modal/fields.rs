@@ -2,7 +2,7 @@ use super::{
     ExportField, ExportModalMessage as M, ExportModalState as State, ExportTab,
     controls::{View, action, fps_label, heading},
 };
-use crate::{
+use kerframe_design::{
     fonts,
     style::{self, divider, hint, segments, toggle},
     theme::ThemeTokens as Theme,
@@ -165,9 +165,13 @@ impl<'a> Form<'a> {
                 shadow: Default::default(),
             })
             .into();
-            crate::widgets::wheel::attach_wheel(widget, options, index, true, move |value| {
-                select(value)
-            })
+            kerframe_design::widgets::wheel::attach_wheel(
+                widget,
+                options,
+                index,
+                true,
+                move |value| select(value),
+            )
         } else {
             container(
                 text(selected)

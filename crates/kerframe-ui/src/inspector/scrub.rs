@@ -18,9 +18,9 @@ use kerframe_core::ProjectSnapshot;
 
 use super::model::InspectorField;
 use crate::app::Message;
-use crate::fonts;
-use crate::style;
-use crate::theme::ThemeTokens;
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::theme::ThemeTokens;
 use kerframe_session::playback::preview_control::{
     ActiveInteractiveEdit, InteractiveEditKind, PreviewController,
 };
@@ -56,7 +56,7 @@ pub(crate) struct State {
     last_click: Option<(Instant, Point)>,
     token: Option<ActiveInteractiveEdit>,
     shift: bool,
-    wheel: crate::widgets::wheel::Wheel,
+    wheel: kerframe_design::widgets::wheel::Wheel,
 }
 
 impl State {

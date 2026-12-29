@@ -20,10 +20,10 @@ use super::monitor::ScrubPacer;
 use crate::app::Message;
 use crate::app::browser::cards;
 use crate::gpu_primitives::BrowserFilmstripPrimitive;
-use crate::theme::ThemeTokens;
 use iced::widget::canvas;
 use iced::{Element, Fill, Length, Point, Rectangle};
 use kerframe_core::{ArcSwapOption, AssetId, ProjectSnapshot};
+use kerframe_design::theme::ThemeTokens;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,8 +36,6 @@ use super::item_draw::inspect_lines;
 #[cfg(test)]
 use crate::app::ViewMode;
 #[cfg(test)]
-use crate::fonts;
-#[cfg(test)]
 use iced::advanced::Renderer as _;
 #[cfg(test)]
 use iced::advanced::Shell;
@@ -47,6 +45,8 @@ use iced::advanced::layout::Layout;
 use iced::advanced::widget::{Widget, tree};
 #[cfg(test)]
 use iced::{Size, Theme, Vector};
+#[cfg(test)]
+use kerframe_design::fonts;
 
 pub(crate) use drag_drop::{DragOverlay, DropTarget, TimelineDropTarget};
 pub(crate) use explorer::ExplorerListModel;

@@ -13,10 +13,10 @@ use crate::app::ViewMode;
 use crate::app::browser::EntryKind;
 use crate::app::browser::Event;
 use crate::app::browser::directory::DirSnapshot;
-use crate::app::elided;
-use crate::fonts;
-use crate::style;
-use crate::theme::ThemeTokens;
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::theme::ThemeTokens;
+use kerframe_design::widgets::elided;
 
 pub(crate) struct ExplorerListModel<'a> {
     pub cards: Arc<BrowserCardsService>,

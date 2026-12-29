@@ -9,9 +9,9 @@ use kerframe_core::{
 };
 use kerframe_render::PreviewOverride;
 
-use crate::theme::ThemeTokens;
 use crate::timeline::{TimelineGeometry, TimelineViewport};
 use kerframe_core::Marker;
+use kerframe_design::theme::ThemeTokens;
 use kerframe_session::playback::preview_control::ActiveInteractiveEdit;
 
 pub(super) const MOVE_DRAG_THRESHOLD_PX: f32 = 4.0;

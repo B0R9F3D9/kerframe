@@ -22,12 +22,12 @@ use crate::app::runtime::subscriptions::{
     finish_application_run, runtime_event_message, timeline_media_event_stream,
     transport_event_stream,
 };
-use crate::theme::{HexColor, ThemeOverrides, ThemeRegistry};
 use crate::timeline::{
     MIN_VIEW_SPAN_US, TimelineProgram, TimelineState, TimelineTool, TimelineView, TimelineViewport,
     TimelineWidget, scrub_time_us, timeline_bound_us,
 };
 use kerframe_core::AppSettings as Settings;
+use kerframe_design::theme::{HexColor, ThemeOverrides, ThemeRegistry};
 use kerframe_render::{PreviewOverride, PreviewScale};
 use kerframe_session::playback::preview_control::{
     ActiveInteractiveEdit, InteractiveEditKind, SCRUB_DEBOUNCE,

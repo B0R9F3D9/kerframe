@@ -415,7 +415,7 @@ pub fn pick_list_style(tokens: &ThemeTokens, highlighted: bool) -> pick_list::St
     }
 }
 
-pub(crate) fn thin_scrollbar(
+pub fn thin_scrollbar(
     t: &ThemeTokens,
     theme: &iced::Theme,
     status: iced::widget::scrollable::Status,
@@ -435,7 +435,7 @@ pub(crate) fn thin_scrollbar(
     style
 }
 
-pub(crate) fn hint<'a, M: 'a>(
+pub fn hint<'a, M: 'a>(
     t: &'a ThemeTokens,
     control: Element<'a, M>,
     reason: Option<String>,
@@ -450,7 +450,7 @@ pub(crate) fn hint<'a, M: 'a>(
     .into()
 }
 
-pub(crate) fn segments<'a, M: Clone + 'a, T: PartialEq + Copy>(
+pub fn segments<'a, M: Clone + 'a, T: PartialEq + Copy>(
     t: &'a ThemeTokens,
     options: impl IntoIterator<Item = (&'static str, T, Option<String>)>,
     selected: T,
@@ -493,7 +493,7 @@ pub(crate) fn segments<'a, M: Clone + 'a, T: PartialEq + Copy>(
         .into()
 }
 
-pub(crate) fn toggle<'a, M: 'a>(
+pub fn toggle<'a, M: 'a>(
     t: &'a ThemeTokens,
     value: bool,
     select: Option<fn(bool) -> M>,
@@ -546,7 +546,7 @@ pub(crate) fn toggle<'a, M: 'a>(
         .into()
 }
 
-pub(crate) fn divider<M: 'static>(t: &ThemeTokens, vertical: bool) -> Element<'_, M> {
+pub fn divider<M: 'static>(t: &ThemeTokens, vertical: bool) -> Element<'_, M> {
     let mut line = container(iced::widget::space());
     let w = t.metrics.border_width;
     line = if vertical {

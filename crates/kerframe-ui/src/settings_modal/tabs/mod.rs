@@ -10,12 +10,12 @@ use super::{
     SettingsField as F, SettingsMessage as M, SettingsModalState as State, SettingsTab as Tab,
     widgets::{View, action, choices, divider, input, path, pick, segments, toggle, unit},
 };
-use crate::{fonts, style, theme::ThemeTokens as Theme};
 use iced::{
     Alignment, Fill, Font,
     widget::{Column, column, container, row, text, tooltip},
 };
 use kerframe_core::AppSettings;
+use kerframe_design::{fonts, style, theme::ThemeTokens as Theme};
 
 struct Page<'a> {
     a: &'a State,

@@ -15,9 +15,9 @@ use super::{
     WHEEL_LINE_SCROLL_PX, WHEEL_LINE_ZOOM_BASE, WHEEL_PIXEL_ZOOM_SENSITIVITY,
     WHEEL_ZOOM_MAX_FACTOR, WHEEL_ZOOM_MIN_FACTOR,
 };
-use crate::fonts;
-use crate::theme::{HexColor, ThemeTokens};
 use crate::timeline_geometry::{TimelineGeometry, TimelineViewport};
+use kerframe_design::fonts;
+use kerframe_design::theme::{HexColor, ThemeTokens};
 
 // Canvas text wraps vertically with no height limit. Reserve a single line of
 // Geist Mono, including padding, even when a split leaves a very short clip.

@@ -2,11 +2,11 @@ use super::{
     SettingsMessage as M, SettingsModalState as State, SettingsTab as Tab, tabs,
     widgets::{View, action, divider},
 };
-use crate::{fonts, style, theme::ThemeTokens as Theme};
 use iced::{
     Alignment, Fill, Font,
     widget::{button, column, container, row, scrollable, space, text, text_input},
 };
+use kerframe_design::{fonts, style, theme::ThemeTokens as Theme};
 
 pub const SIDEBAR_WIDTH: f32 = 230.;
 pub const SEARCH: &str = "settings-search";

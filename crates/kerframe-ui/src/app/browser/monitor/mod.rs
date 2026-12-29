@@ -4,10 +4,6 @@ use crate::app::browser::BrowserCardsService as CardsService;
 use crate::app::browser::Event;
 use crate::app::browser::Source;
 use crate::app::browser::cards;
-use crate::app::elided;
-use crate::fonts;
-use crate::style;
-use crate::theme::ThemeTokens;
 use crate::timeline_media::TimelineMediaService;
 #[cfg(test)]
 use iced::Element;
@@ -19,6 +15,10 @@ use iced::advanced::{
 use iced::{Fill, Length, Theme};
 use iced::{Point, Rectangle, Size, mouse, widget::canvas};
 use kerframe_core::{AssetKind, TimeUs};
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::theme::ThemeTokens;
+use kerframe_design::widgets::elided;
 use kerframe_session::playback::transport::Transport;
 use std::path::Path;
 use std::path::PathBuf;

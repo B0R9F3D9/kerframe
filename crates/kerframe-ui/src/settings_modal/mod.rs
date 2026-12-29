@@ -401,7 +401,7 @@ pub struct SettingsModalState {
     pub export_templates: Vec<ExportTemplateInfo>,
     pub keymap_search_recording: bool,
     pub keymap_search_exact: bool,
-    fitted_tokens: Option<crate::theme::ThemeTokens>,
+    fitted_tokens: Option<kerframe_design::theme::ThemeTokens>,
     pub loading_frame: usize,
     pub keymap_editing: Option<String>,
     pub mcp: McpView,
@@ -493,7 +493,11 @@ impl SettingsModalState {
         self.errors.clear();
     }
 
-    pub(crate) fn fit_to_window(&mut self, tokens: &crate::theme::ThemeTokens, window: iced::Size) {
+    pub(crate) fn fit_to_window(
+        &mut self,
+        tokens: &kerframe_design::theme::ThemeTokens,
+        window: iced::Size,
+    ) {
         // Keep the scale control reachable even when the editor exceeds the viewport.
         let size = layout::modal_dimensions(window);
         let limit = (size.width / 650.).min(size.height / 460.).max(0.5);
@@ -672,7 +676,7 @@ pub fn render_scrub_scale(scale: PreviewScale) -> kerframe_render::PreviewScale 
 #[must_use]
 pub fn view<'a>(
     state: &'a SettingsModalState,
-    tokens: &'a crate::theme::ThemeTokens,
+    tokens: &'a kerframe_design::theme::ThemeTokens,
     window_size: iced::Size,
 ) -> iced::Element<'a, SettingsMessage> {
     layout::modal_shell(

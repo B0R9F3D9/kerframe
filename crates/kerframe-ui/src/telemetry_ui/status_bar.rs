@@ -1,11 +1,11 @@
 use super::{App, Element, Fill, Message, button, bytes, container, row, style, text};
-use crate::{
-    app::{ElidedText, elided},
-    fonts,
-};
 use iced::widget::tooltip;
 use iced::{Alignment, Length, widget::space};
 use kerframe_core::ZeroCopyPath;
+use kerframe_design::{
+    fonts,
+    widgets::elided::{self, ElidedText},
+};
 use kerframe_session::control::McpBridgeStatus as Mcp;
 
 impl App {

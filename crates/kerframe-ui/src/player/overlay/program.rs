@@ -9,7 +9,7 @@ use iced::{Color, Point, Rectangle};
 use kerframe_core::{ClipId, Crop, ProjectSnapshot, SampledTransform, TimeUs, TrackId, Vec2};
 use kerframe_render::PreviewOverride;
 
-use crate::theme::{HexColor, ThemeTokens};
+use kerframe_design::theme::{HexColor, ThemeTokens};
 use kerframe_session::playback::preview_control::{
     ActiveInteractiveEdit, InteractiveEditKind, PreviewController,
 };

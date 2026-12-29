@@ -1,5 +1,4 @@
 use super::elided;
-use crate::app::{App, Message};
 use crate::fonts;
 use crate::style;
 use iced::advanced::layout::{self, Layout};
@@ -9,13 +8,13 @@ use iced::{Element, Length, Point, Rectangle, Size, Theme, Vector, mouse};
 
 /// Wraps a widget and emits a context-menu message with the pointer position on right click,
 /// while delegating every other interaction (including cursor shape) to the wrapped content.
-struct RightClickArea<'a> {
+struct RightClickArea<'a, Message> {
     track_top: f32,
     content: Element<'a, Message>,
     on_right_press: Option<Box<dyn Fn(Point) -> Message + 'a>>,
 }
 
-impl<'a> RightClickArea<'a> {
+impl<'a, Message> RightClickArea<'a, Message> {
     fn new(
         track_top: f32,
         content: impl Into<Element<'a, Message>>,
@@ -32,7 +31,7 @@ impl<'a> RightClickArea<'a> {
 #[derive(Default)]
 struct RightClickState;
 
-impl<'a> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a> {
+impl<'a, Message> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<RightClickState>()
     }
@@ -180,7 +179,7 @@ impl<'a> Widget<Message, Theme, iced::Renderer> for RightClickArea<'a> {
     }
 }
 
-pub(crate) fn right_click_area<'a>(
+pub fn right_click_area<'a, Message: 'a>(
     track_top: f32,
     content: impl Into<Element<'a, Message>>,
     on_right_press: impl Fn(Point) -> Message + 'a,
@@ -188,7 +187,7 @@ pub(crate) fn right_click_area<'a>(
     Element::new(RightClickArea::new(track_top, content, on_right_press))
 }
 
-pub(crate) fn arrows(content: Element<'_, Message>) -> Element<'_, Message> {
+pub fn arrows<'a, Message: 'a>(content: Element<'a, Message>) -> Element<'a, Message> {
     Element::new(RightClickArea {
         track_top: 0.,
         content,
@@ -205,7 +204,7 @@ const MENU_MAX_WIDTH: f32 = 260.0;
 
 /// Computes the compact width of one dropdown/context menu from its actual labels,
 /// shortcut hints and checkmark gutter instead of using one fixed wide constant.
-pub(crate) struct MenuWidth {
+pub struct MenuWidth {
     scale: f32,
     max_label: f32,
     max_hint: f32,
@@ -214,7 +213,7 @@ pub(crate) struct MenuWidth {
 }
 
 impl MenuWidth {
-    pub(crate) fn new(scale: f32) -> Self {
+    pub fn new(scale: f32) -> Self {
         Self {
             scale: if scale.is_finite() && scale > 0.0 {
                 scale
@@ -228,7 +227,7 @@ impl MenuWidth {
         }
     }
 
-    pub(crate) fn add(&mut self, label: &str, hint: Option<&str>, checkable: bool) {
+    pub fn add(&mut self, label: &str, hint: Option<&str>, checkable: bool) {
         let label_width =
             elided::measure_text(label, style::FONT_CONTROL * self.scale, fonts::GEIST);
         self.max_label = self.max_label.max(label_width);
@@ -241,7 +240,7 @@ impl MenuWidth {
         self.has_checkable |= checkable;
     }
 
-    pub(crate) fn width(&self) -> f32 {
+    pub fn width(&self) -> f32 {
         let mut width = (MENU_CONTAINER_PAD_X + MENU_ITEM_PAD_X) * self.scale + self.max_label;
         if self.has_checkable {
             width += MENU_CHECK_GUTTER * self.scale;
@@ -250,40 +249,5 @@ impl MenuWidth {
             width += MENU_SHORTCUT_GAP * self.scale + self.max_hint;
         }
         width.clamp(MENU_MIN_WIDTH * self.scale, MENU_MAX_WIDTH * self.scale)
-    }
-}
-
-impl App {
-    pub(crate) fn menu_hint(label: &str, hint_override: Option<&str>) -> String {
-        if let Some(hint) = hint_override {
-            return hint.to_owned();
-        }
-        let key = match label {
-            "New Project" => "N",
-            "Open…" => "O",
-            "Save" => "S",
-            "Save As…" => "⇧S",
-            "Undo" => "Z",
-            "Redo" => "⇧Z",
-            "Copy" => "C",
-            "Cut" => "X",
-            "Paste" => "V",
-            _ => "",
-        };
-        if key.is_empty() {
-            match label {
-                "Set In" => "I",
-                "Set Out" => "O",
-                "Add Marker" => "M",
-                "Enable / Disable" => "D",
-                "Delete" => "Del",
-                _ => "",
-            }
-            .to_owned()
-        } else if cfg!(target_os = "macos") {
-            format!("⌘{key}")
-        } else {
-            format!("Ctrl+{}", key.replace('⇧', "Shift+"))
-        }
     }
 }

@@ -1,5 +1,4 @@
 use super::{App, Entry, Event, INPUT, LIST, M, ROW, input::QueryInput, keymaps};
-use crate::{fonts, style};
 use iced::{
     Alignment, Element, Fill, Font,
     widget::{
@@ -7,6 +6,7 @@ use iced::{
         stack, text, text_input,
     },
 };
+use kerframe_design::{fonts, style};
 
 impl App {
     pub(in crate::app) fn palette_view(&self) -> Element<'_, M> {

@@ -1,16 +1,18 @@
 //! Embedded Geist / Geist Mono fonts with Inter / JetBrains Mono fallbacks.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use iced::Font;
 
-pub const GEIST_BYTES: &[u8] = include_bytes!("../../../../assets/fonts/Geist-Regular.ttf");
-pub const GEIST_MONO_BYTES: &[u8] =
-    include_bytes!("../../../../assets/fonts/GeistMono-Regular.ttf");
-pub const INTER_BYTES: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+pub const GEIST_BYTES: &[u8] = include_bytes!("../../../assets/fonts/Geist-Regular.ttf");
+pub const GEIST_MONO_BYTES: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Regular.ttf");
+pub const INTER_BYTES: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 pub const JETBRAINS_MONO_BYTES: &[u8] =
-    include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf");
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
 
 pub const GEIST: Font = Font::with_name("Geist");
 pub const GEIST_MONO: Font = Font::with_name("Geist Mono");
@@ -33,12 +35,69 @@ pub fn load_tasks() -> Vec<iced::Task<Result<(), iced::font::Error>>> {
 type SystemFontScan = Arc<dyn Fn() + Send + Sync>;
 type SystemFontsLoaded = Arc<dyn Fn() -> bool + Send + Sync>;
 
+#[derive(Default)]
+struct NotifyState {
+    done: bool,
+    waker: Option<Waker>,
+}
+
+/// Minimal completion notification for the system-font subscription.
+#[derive(Default)]
+pub struct FontNotify {
+    state: std::sync::Mutex<NotifyState>,
+}
+
+impl FontNotify {
+    #[must_use]
+    pub fn notified(&self) -> FontNotified<'_> {
+        FontNotified { notify: self }
+    }
+
+    fn complete(&self) {
+        let waker = match self.state.lock() {
+            Ok(mut state) => {
+                state.done = true;
+                state.waker.take()
+            }
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                state.done = true;
+                state.waker.take()
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+pub struct FontNotified<'a> {
+    notify: &'a FontNotify,
+}
+
+impl Future for FontNotified<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut state = match self.notify.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.done {
+            state.done = false;
+            return Poll::Ready(());
+        }
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
 /// Starts the background system-font scan once per app and notifies the UI when the
 /// process-wide `cosmic_text::FontSystem` has published the system font database.
 pub struct SystemFontLoader {
     started: AtomicBool,
     done: AtomicBool,
-    notify: Arc<tokio::sync::Notify>,
+    notify: Arc<FontNotify>,
     scan: SystemFontScan,
     loaded: SystemFontsLoaded,
 }
@@ -64,7 +123,7 @@ impl SystemFontLoader {
         Self {
             started: AtomicBool::new(false),
             done: AtomicBool::new(false),
-            notify: Arc::new(tokio::sync::Notify::new()),
+            notify: Arc::new(FontNotify::default()),
             scan: Arc::new(scan),
             loaded: Arc::new(loaded),
         }
@@ -84,29 +143,17 @@ impl SystemFontLoader {
         let spawned = std::thread::Builder::new()
             .name("kerframe-system-fonts".to_owned())
             .spawn(move || {
-                let started = std::time::Instant::now();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (scan)()));
-                if result.is_err() {
-                    tracing::warn!("system font scan failed");
-                } else {
-                    tracing::info!(
-                        background = true,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        since_start_ms = crate::gpu_runtime::since_start_ms(),
-                        "system_fonts_loaded"
-                    );
-                }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (scan)()));
                 loader.complete();
             });
-        if let Err(error) = spawned {
-            tracing::warn!(%error, "failed to spawn system font scan thread");
+        if spawned.is_err() {
             self.complete();
         }
     }
 
     fn complete(&self) {
         self.done.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+        self.notify.complete();
     }
 
     /// Consumes the completion flag once so the subscription emits a single wake.
@@ -114,7 +161,7 @@ impl SystemFontLoader {
         self.done.swap(false, Ordering::AcqRel)
     }
 
-    pub fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
+    pub fn subscribe_notify(&self) -> Arc<FontNotify> {
         Arc::clone(&self.notify)
     }
 }

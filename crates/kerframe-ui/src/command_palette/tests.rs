@@ -1,5 +1,4 @@
 use super::*;
-use crate::theme::ThemeRegistry;
 use iced::advanced::layout;
 use iced::advanced::widget::{Operation, Tree, operation::Focusable};
 use iced::futures::StreamExt;
@@ -9,6 +8,7 @@ use iced::keyboard::{
 };
 use iced::{Element, Point, Rectangle};
 use kerframe_core::AppSettings as Settings;
+use kerframe_design::theme::ThemeRegistry;
 
 struct FocusProbe {
     target: iced::widget::Id,

@@ -1,53 +1,41 @@
 //! Native GPU color picker: canonical HSVA state, hex math, shader primitives and controls.
 
-pub(crate) mod channel;
+pub mod channel;
 mod hsv;
-pub(crate) mod primitive;
-pub(crate) mod program;
+pub mod primitive;
+pub mod program;
 mod view;
 
-pub(crate) use channel::channel_input_id;
-pub(crate) use hsv::{Hsva, format_hex, parse_hex_rgba};
-pub(crate) use view::{color_field_row, color_picker_card, popover_geometry};
+pub use channel::{ChannelField, channel_input_id};
+pub use hsv::{Hsva, format_hex, parse_hex_rgba};
+pub use view::{color_field_row, color_picker_card, color_swatch_trigger, popover_geometry};
 
 use iced::Rectangle;
-use kerframe_core::{ClipId, EffectId, Rgba};
 
-/// Inspector color field that can own the open color picker.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ColorPickerTarget {
-    Border(ClipId),
-    Text(ClipId),
-    EffectKey {
-        clip_id: ClipId,
-        effect_id: EffectId,
-    },
+/// Straight-sRGB color in `[0, 1]` channels used by the standalone color picker.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
 }
 
-impl ColorPickerTarget {
-    #[must_use]
-    pub(crate) fn key(&self) -> String {
-        match self {
-            Self::Border(id) => format!("border-color:{id}"),
-            Self::Text(id) => format!("text-color:{id}"),
-            Self::EffectKey { clip_id, effect_id } => {
-                format!("effect-key-color:{clip_id}:{effect_id}")
-            }
-        }
-    }
+impl Rgba {
+    pub const TRANSPARENT: Self = Self::new(0.0, 0.0, 0.0, 0.0);
+    pub const WHITE: Self = Self::new(1.0, 1.0, 1.0, 1.0);
 
     #[must_use]
-    pub(crate) fn show_alpha(&self) -> bool {
-        !matches!(self, Self::EffectKey { .. })
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
     }
+}
 
-    #[must_use]
-    pub(crate) fn default_color(&self) -> Rgba {
-        match self {
-            Self::EffectKey { .. } => Rgba::new(0.0, 1.0, 0.0, 1.0),
-            Self::Border(_) | Self::Text(_) => Rgba::WHITE,
-        }
-    }
+/// Domain target contract consumed by the generic picker views.
+pub trait PickerTarget: Clone + PartialEq + 'static {
+    fn key(&self) -> String;
+    fn show_alpha(&self) -> bool;
+    fn default_color(&self) -> Rgba;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +46,7 @@ pub enum DragArea {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ChannelMode {
+pub enum ChannelMode {
     #[default]
     Rgb,
     Hsv,
@@ -66,7 +54,7 @@ pub(crate) enum ChannelMode {
 
 impl ChannelMode {
     #[must_use]
-    pub(crate) fn toggle(self) -> Self {
+    pub fn toggle(self) -> Self {
         match self {
             Self::Rgb => Self::Hsv,
             Self::Hsv => Self::Rgb,
@@ -74,7 +62,7 @@ impl ChannelMode {
     }
 
     #[must_use]
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Rgb => "RGB",
             Self::Hsv => "HSV",
@@ -95,7 +83,7 @@ pub enum ChannelId {
 
 impl ChannelId {
     #[must_use]
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::R => "R",
             Self::G => "G",
@@ -108,7 +96,7 @@ impl ChannelId {
     }
 
     #[must_use]
-    pub(crate) fn channels(mode: ChannelMode, show_alpha: bool) -> Vec<Self> {
+    pub fn channels(mode: ChannelMode, show_alpha: bool) -> Vec<Self> {
         let mut channels = match mode {
             ChannelMode::Rgb => vec![Self::R, Self::G, Self::B],
             ChannelMode::Hsv => vec![Self::H, Self::S, Self::V],
@@ -120,7 +108,7 @@ impl ChannelId {
     }
 
     #[must_use]
-    pub(crate) fn display_value(self, hsva: Hsva, mode: ChannelMode) -> f32 {
+    pub fn display_value(self, hsva: Hsva, mode: ChannelMode) -> f32 {
         let rgba = hsva.to_rgba();
         match (mode, self) {
             (ChannelMode::Rgb, Self::R) => (rgba.r * 255.0).round(),
@@ -135,12 +123,12 @@ impl ChannelId {
     }
 
     #[must_use]
-    pub(crate) fn format_value(self, hsva: Hsva, mode: ChannelMode) -> String {
+    pub fn format_value(self, hsva: Hsva, mode: ChannelMode) -> String {
         format!("{:.0}", self.display_value(hsva, mode))
     }
 
     #[must_use]
-    pub(crate) fn step_per_pixel(self, mode: ChannelMode) -> f32 {
+    pub fn step_per_pixel(self, mode: ChannelMode) -> f32 {
         match (mode, self) {
             (ChannelMode::Rgb, Self::R | Self::G | Self::B) => 1.2,
             (ChannelMode::Hsv, Self::H) => 1.6,
@@ -149,7 +137,7 @@ impl ChannelId {
     }
 
     #[must_use]
-    pub(crate) fn apply_display_value(self, base: Hsva, mode: ChannelMode, value: f32) -> Hsva {
+    pub fn apply_display_value(self, base: Hsva, mode: ChannelMode, value: f32) -> Hsva {
         let value = if value.is_finite() { value } else { 0.0 };
         match (mode, self) {
             (ChannelMode::Hsv, Self::H) => Hsva {
@@ -186,14 +174,14 @@ impl ChannelId {
 
 /// Events emitted by color picker controls and mapped to app messages by the caller.
 #[derive(Clone, Debug, PartialEq)]
-pub enum ColorPickerEvent {
+pub enum ColorPickerEvent<Target> {
     Open {
-        target: ColorPickerTarget,
+        target: Target,
         anchor: Rectangle,
     },
     Close,
     Reset {
-        target: ColorPickerTarget,
+        target: Target,
     },
     AreaPreview {
         area: DragArea,
@@ -233,24 +221,24 @@ pub enum ColorPickerEvent {
     HexInput(String),
     HexSubmit,
     HexFieldInput {
-        target: ColorPickerTarget,
+        target: Target,
         text: String,
     },
     HexFieldSubmit {
-        target: ColorPickerTarget,
+        target: Target,
     },
     PickPreset(Rgba),
     RevertOriginal,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct OpenPicker {
-    pub target: ColorPickerTarget,
+pub struct OpenPicker<Target, Token> {
+    pub target: Target,
     pub anchor: Rectangle,
     pub hsva: Hsva,
     pub initial_hsva: Hsva,
     pub drag_start_hsva: Option<Hsva>,
-    pub preview_token: Option<kerframe_session::playback::preview_control::ActiveInteractiveEdit>,
+    pub preview_token: Option<Token>,
     pub channel_mode: ChannelMode,
     pub hex_draft: Option<String>,
     pub editing_channel: Option<ChannelId>,
@@ -258,45 +246,53 @@ pub(crate) struct OpenPicker {
 }
 
 /// Session-only state of the single floating color picker.
-#[derive(Default)]
-pub(crate) struct ColorPickerState {
-    open: Option<OpenPicker>,
+pub struct ColorPickerState<Target, Token> {
+    open: Option<OpenPicker<Target, Token>>,
 }
 
-impl ColorPickerState {
+impl<Target, Token> Default for ColorPickerState<Target, Token> {
+    fn default() -> Self {
+        Self { open: None }
+    }
+}
+
+impl<Target, Token> ColorPickerState<Target, Token> {
     #[must_use]
-    pub(crate) fn open(&self) -> Option<&OpenPicker> {
+    pub fn open(&self) -> Option<&OpenPicker<Target, Token>> {
         self.open.as_ref()
     }
 
     #[must_use]
-    pub(crate) fn open_mut(&mut self) -> Option<&mut OpenPicker> {
+    pub fn open_mut(&mut self) -> Option<&mut OpenPicker<Target, Token>> {
         self.open.as_mut()
     }
 
     #[must_use]
-    pub(crate) fn is_open(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
 
     #[must_use]
-    pub(crate) fn open_target(&self) -> Option<&ColorPickerTarget> {
+    pub fn open_target(&self) -> Option<&Target> {
         self.open.as_ref().map(|picker| &picker.target)
     }
 
     #[must_use]
-    pub(crate) fn is_open_for(&self, target: &ColorPickerTarget) -> bool {
+    pub fn is_open_for(&self, target: &Target) -> bool
+    where
+        Target: PartialEq,
+    {
         self.open_target() == Some(target)
     }
 
     #[must_use]
-    pub(crate) fn is_dragging(&self) -> bool {
+    pub fn is_dragging(&self) -> bool {
         self.open.as_ref().is_some_and(|picker| {
             picker.preview_token.is_some() || picker.drag_start_hsva.is_some()
         })
     }
 
-    pub(crate) fn open_at(&mut self, target: ColorPickerTarget, anchor: Rectangle, rgba: Rgba) {
+    pub fn open_at(&mut self, target: Target, anchor: Rectangle, rgba: Rgba) {
         let hsva = Hsva::from_rgba(rgba);
         self.open = Some(OpenPicker {
             target,
@@ -312,7 +308,7 @@ impl ColorPickerState {
         });
     }
 
-    pub(crate) fn close(&mut self) -> Option<OpenPicker> {
+    pub fn close(&mut self) -> Option<OpenPicker<Target, Token>> {
         self.open.take()
     }
 }
@@ -351,22 +347,27 @@ mod tests {
         assert!((black.h - 210.0).abs() < 1e-5);
     }
 
-    #[test]
-    fn target_alpha_and_defaults_follow_color_fields() {
-        let border = ColorPickerTarget::Border(ClipId::from("c"));
-        assert!(border.show_alpha());
-        let key = ColorPickerTarget::EffectKey {
-            clip_id: ClipId::from("c"),
-            effect_id: EffectId::from("fx"),
-        };
-        assert!(!key.show_alpha());
-        assert_eq!(key.default_color(), Rgba::new(0.0, 1.0, 0.0, 1.0));
+    #[derive(Clone, PartialEq)]
+    struct TestTarget(&'static str);
+
+    impl PickerTarget for TestTarget {
+        fn key(&self) -> String {
+            self.0.to_owned()
+        }
+
+        fn show_alpha(&self) -> bool {
+            true
+        }
+
+        fn default_color(&self) -> Rgba {
+            Rgba::WHITE
+        }
     }
 
     #[test]
     fn state_tracks_target_and_drag_flag() {
-        let mut state = ColorPickerState::default();
-        let target = ColorPickerTarget::Text(ClipId::from("t"));
+        let mut state: ColorPickerState<TestTarget, ()> = ColorPickerState::default();
+        let target = TestTarget("t");
         let anchor = Rectangle::new(iced::Point::new(10.0, 20.0), iced::Size::new(18.0, 18.0));
         state.open_at(target.clone(), anchor, Rgba::WHITE);
         if let Some(picker) = state.open_mut() {

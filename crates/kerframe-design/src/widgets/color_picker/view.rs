@@ -6,13 +6,12 @@ use iced::widget::{
     button, column, container, row, scrollable, shader, space, text, text_input, tooltip,
 };
 use iced::{Alignment, Element, Fill, Length, Point, Rectangle, Size};
-use kerframe_core::Rgba;
 
 use super::channel::{ChannelField, channel_input_id};
 use super::hsv::{format_hex, parse_hex_rgba};
 use super::primitive::PickerTheme;
 use super::program::{AreaProgram, SwatchProgram};
-use super::{ChannelId, ColorPickerEvent, ColorPickerTarget, DragArea, Hsva, OpenPicker};
+use super::{ChannelId, ColorPickerEvent, DragArea, Hsva, OpenPicker, PickerTarget, Rgba};
 use crate::fonts;
 use crate::style;
 use crate::theme::ThemeTokens;
@@ -41,7 +40,7 @@ fn card_desired_height(show_alpha: bool, scale: f32) -> f32 {
 
 /// Computes the clamped popover origin and card size in logical pixels.
 #[must_use]
-pub(crate) fn popover_geometry(
+pub fn popover_geometry(
     viewport: Size,
     anchor: Rectangle,
     show_alpha: bool,
@@ -64,12 +63,12 @@ pub(crate) fn popover_geometry(
 }
 
 #[must_use]
-pub(crate) fn color_swatch_trigger<'a, M: 'a>(
+pub fn color_swatch_trigger<'a, M: 'a, Target: PickerTarget>(
     tokens: &ThemeTokens,
-    target: ColorPickerTarget,
+    target: Target,
     color: Rgba,
     active: bool,
-    on_event: Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+    on_event: Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
 ) -> Element<'a, M> {
     let s = tokens.ui_scale;
     let theme = PickerTheme::from_tokens(tokens);
@@ -81,19 +80,19 @@ pub(crate) fn color_swatch_trigger<'a, M: 'a>(
     .into()
 }
 
-fn hex_field_input_id(target: &ColorPickerTarget) -> iced::widget::Id {
+fn hex_field_input_id<Target: PickerTarget>(target: &Target) -> iced::widget::Id {
     iced::widget::Id::from(format!("color-field-hex:{}", target.key()))
 }
 
 #[must_use]
-pub(crate) fn color_field_row<'a, M: 'a + Clone>(
+pub fn color_field_row<'a, M: 'a + Clone, Target: PickerTarget>(
     tokens: &ThemeTokens,
     label: &'a str,
-    target: ColorPickerTarget,
+    target: Target,
     color: Rgba,
     draft: Option<&str>,
     open: bool,
-    on_event: &Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+    on_event: &Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
 ) -> Element<'a, M> {
     let on_event = Arc::clone(on_event);
     let s = tokens.ui_scale;
@@ -170,12 +169,12 @@ fn rgba_differs(left: Rgba, right: Rgba) -> bool {
         || (left.a - right.a).abs() > 1e-3
 }
 
-fn area_program<M>(
+fn area_program<M, Target: PickerTarget>(
     area: DragArea,
     hsva: Hsva,
     theme: PickerTheme,
-    on_event: &Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
-) -> AreaProgram<M> {
+    on_event: &Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
+) -> AreaProgram<M, Target> {
     AreaProgram::new(area, hsva, theme, Arc::clone(on_event))
 }
 
@@ -194,11 +193,11 @@ fn preset_colors(show_alpha: bool) -> [Rgba; 8] {
 }
 
 #[must_use]
-pub(crate) fn color_picker_card<'a, M: 'a + Clone>(
+pub fn color_picker_card<'a, M: 'a + Clone, Target: PickerTarget, Token>(
     tokens: &ThemeTokens,
-    picker: &OpenPicker,
+    picker: &OpenPicker<Target, Token>,
     card_size: Size,
-    on_event: &Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+    on_event: &Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
 ) -> Element<'a, M> {
     let on_event = Arc::clone(on_event);
     let s = tokens.ui_scale;
@@ -260,10 +259,10 @@ pub(crate) fn color_picker_card<'a, M: 'a + Clone>(
         .style(move |_| style::modal_card(&card_tokens))
         .into()
 }
-fn picker_compare_row<'a, M: 'a + Clone>(
+fn picker_compare_row<'a, M: 'a + Clone, Target: PickerTarget, Token>(
     tokens: &ThemeTokens,
-    picker: &OpenPicker,
-    on_event: &Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+    picker: &OpenPicker<Target, Token>,
+    on_event: &Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
 ) -> Element<'a, M> {
     let on_event = Arc::clone(on_event);
     let s = tokens.ui_scale;
@@ -337,10 +336,10 @@ fn picker_compare_row<'a, M: 'a + Clone>(
         .into()
 }
 
-fn picker_channel_row<'a, M: 'a + Clone>(
+fn picker_channel_row<'a, M: 'a + Clone, Target: PickerTarget, Token>(
     tokens: &ThemeTokens,
-    picker: &OpenPicker,
-    on_event: &Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+    picker: &OpenPicker<Target, Token>,
+    on_event: &Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
 ) -> Element<'a, M> {
     let on_event = Arc::clone(on_event);
     let s = tokens.ui_scale;
@@ -402,10 +401,10 @@ fn picker_channel_row<'a, M: 'a + Clone>(
     channels_row.into()
 }
 
-fn picker_presets_row<'a, M: 'a + Clone>(
+fn picker_presets_row<'a, M: 'a + Clone, Target: PickerTarget, Token>(
     tokens: &ThemeTokens,
-    picker: &OpenPicker,
-    on_event: &Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+    picker: &OpenPicker<Target, Token>,
+    on_event: &Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
 ) -> Element<'a, M> {
     let on_event = Arc::clone(on_event);
     let s = tokens.ui_scale;

@@ -1,10 +1,8 @@
-//! Iced GUI for Kerframe: theme tokens, custom timeline/player primitives, property
-//! inspector, export monitor, command palette and HUD (Phase 3).
+//! Iced GUI for Kerframe: timeline/player primitives, property inspector, export monitor,
+//! command palette and HUD.
 
 pub mod app;
 pub use app::export_modal;
-#[path = "support/fonts.rs"]
-pub mod fonts;
 #[path = "support/format.rs"]
 mod format;
 pub mod gpu_primitives;
@@ -16,17 +14,14 @@ pub mod jobs;
 pub mod macos;
 pub mod player;
 pub mod settings_modal;
-pub mod style;
 #[cfg(test)]
 #[path = "support/test_support.rs"]
 mod test_support;
-pub mod theme;
 pub mod timeline;
 pub(crate) mod timeline_geometry;
 pub mod timeline_media;
 #[path = "support/ui_layout.rs"]
 pub mod ui_layout;
-mod widgets;
 
 pub use player::overlay::{SafeZoneMode, ViewportDisplayOptions};
 pub use ui_layout::{

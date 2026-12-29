@@ -14,7 +14,7 @@ use super::{
     MetersProgram, MetersState, PlayerPrimitive, PlayerProgram, fit_vertices, meters_changed,
     visible_meters,
 };
-use crate::theme::{ThemeOverrides, ThemeRegistry};
+use kerframe_design::theme::{ThemeOverrides, ThemeRegistry};
 
 fn detached_frame(
     gpu: &GpuContext,
@@ -80,7 +80,10 @@ fn player_layout_preserves_aspect_ratio_and_updates_frame() -> Result<(), Box<dy
     let primitive = PlayerPrimitive::new(Some(frame), Color::BLACK);
     let _ = format!("{primitive:?}");
     let registry = ThemeRegistry::builtin();
-    let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+    let tokens = registry.resolve(
+        kerframe_design::theme::DEFAULT_THEME_ID,
+        &ThemeOverrides::default(),
+    )?;
     let meters = Arc::new(|| {
         Some(PlaybackMeters {
             vu_left: 0.5,
@@ -300,8 +303,10 @@ struct MetersHarness {
 impl MetersHarness {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let registry = ThemeRegistry::builtin();
-        let tokens =
-            registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+        let tokens = registry.resolve(
+            kerframe_design::theme::DEFAULT_THEME_ID,
+            &ThemeOverrides::default(),
+        )?;
         let playing = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&playing);
         let values = Arc::new(Mutex::new(Some(PlaybackMeters {
@@ -520,15 +525,17 @@ fn meters_canvas_latches_fresh_peak_after_reset_during_playback()
 fn compact_meter_layout_keeps_tick_divisions_at_small_heights()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::{MetersProgram, MetersState};
-    use crate::theme::{ThemeOverrides, ThemeRegistry};
+    use kerframe_design::theme::{ThemeOverrides, ThemeRegistry};
     let registry = ThemeRegistry::builtin();
     for (height, scale, expect_compact) in [
         (105.0_f32, 1.0_f32, true),
         (147.0, 1.5, true),
         (240.0, 1.0, false),
     ] {
-        let mut tokens =
-            registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+        let mut tokens = registry.resolve(
+            kerframe_design::theme::DEFAULT_THEME_ID,
+            &ThemeOverrides::default(),
+        )?;
         tokens.ui_scale = scale;
         let program = MetersProgram::new(tokens, Arc::new(|| None), Arc::new(|| false));
         let state = MetersState::default();

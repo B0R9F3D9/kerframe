@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::style;
-use crate::theme::config_dir;
 use crate::timeline::{DEFAULT_TRACK_HEIGHT, RULER_HEIGHT};
+use kerframe_design::style;
+use kerframe_design::theme::config_dir;
 
 pub const UI_LAYOUT_SCHEMA_VERSION: u32 = 1;
 

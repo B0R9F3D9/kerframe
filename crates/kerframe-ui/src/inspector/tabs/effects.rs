@@ -8,7 +8,7 @@ use kerframe_core::{ClipId, Effect, EffectId, EffectKind, EffectParam, PropertyC
 use super::super::model::{HexColorTarget, InspectorEffectKind, InspectorField};
 use super::super::{effect_stage, inspector_effect_kind_label};
 use crate::app::Message;
-use crate::{fonts, style};
+use kerframe_design::{fonts, style};
 
 use super::{hex_color_row, inspector_empty_state, scrub_row, section};
 pub(crate) fn inspector_effects_tab<'a>(host: &'a impl InspectorHost) -> Element<'a, Message> {

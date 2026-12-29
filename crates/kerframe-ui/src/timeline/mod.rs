@@ -21,13 +21,11 @@ use kerframe_core::{
     AssetId, ClipId, MarkerId, Project, ProjectSnapshot, TimeUs, TrackId, TrackKind,
 };
 
-use crate::theme::ThemeTokens;
 use crate::timeline_media::TimelineMediaService;
+use kerframe_design::theme::ThemeTokens;
 use kerframe_session::playback::preview_control::{ActiveInteractiveEdit, PreviewController};
 use move_drag::ClipDrag;
 
-#[cfg(test)]
-use crate::fonts;
 pub(crate) use crate::timeline_geometry::display_order;
 pub use crate::timeline_geometry::{
     DEFAULT_TRACK_HEIGHT, MIN_VIEW_SPAN_US, RULER_HEIGHT, SessionTrackHeights, TimelineError,
@@ -39,6 +37,8 @@ use draw::{clip_badge_text, draw_move_overlay, timeline_label};
 pub(crate) use draw::{ruler_step_us, wheel_parameters};
 #[cfg(test)]
 use iced::Size;
+#[cfg(test)]
+use kerframe_design::fonts;
 pub(crate) use markers::snap_marker_time;
 pub use markers::{snap_time_us, snap_time_us_with_context};
 pub use widget::{TimecodeProgram, TimecodeState, TimelineWidget};

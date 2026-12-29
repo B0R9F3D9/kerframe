@@ -14,6 +14,7 @@ use iced::{
 };
 
 use super::{ChannelId, ChannelMode, ColorPickerEvent, Hsva};
+
 use crate::fonts;
 use crate::style;
 use crate::theme::ThemeTokens;
@@ -22,7 +23,7 @@ use crate::widgets::wheel::Wheel;
 const DRAG_THRESHOLD: f32 = 3.0;
 
 #[must_use]
-pub(crate) fn channel_input_id(channel: ChannelId) -> iced::widget::Id {
+pub fn channel_input_id(channel: ChannelId) -> iced::widget::Id {
     iced::widget::Id::from(format!("color-picker-channel:{}", channel.label()))
 }
 
@@ -48,7 +49,7 @@ fn quantize(channel: ChannelId, mode: ChannelMode, value: f32) -> f32 {
     }
 }
 
-pub(crate) struct ChannelField<'a, M> {
+pub struct ChannelField<'a, M, Target> {
     pub tokens: ThemeTokens,
     pub channel: ChannelId,
     pub mode: ChannelMode,
@@ -56,7 +57,7 @@ pub(crate) struct ChannelField<'a, M> {
     pub value: f32,
     pub editing: bool,
     pub input: Element<'a, M>,
-    pub on_event: Arc<dyn Fn(ColorPickerEvent) -> M + Send + Sync>,
+    pub on_event: Arc<dyn Fn(ColorPickerEvent<Target>) -> M + Send + Sync>,
 }
 
 struct ChannelDrag {
@@ -100,7 +101,7 @@ impl State {
             .map_or(fallback, |drag| drag.current_value)
     }
 
-    fn apply_pending<M>(&mut self, field: &ChannelField<'_, M>) -> bool {
+    fn apply_pending<M, Target>(&mut self, field: &ChannelField<'_, M, Target>) -> bool {
         let Some(position) = self.pending_cursor.take() else {
             return false;
         };
@@ -128,7 +129,7 @@ impl State {
     }
 }
 
-impl<M> ChannelField<'_, M> {
+impl<M, Target> ChannelField<'_, M, Target> {
     fn handle_editing_event(
         &mut self,
         event: &iced::Event,
@@ -230,7 +231,7 @@ impl<M> ChannelField<'_, M> {
     }
 }
 
-impl<M> Widget<M, Theme, iced::Renderer> for ChannelField<'_, M> {
+impl<M, Target> Widget<M, Theme, iced::Renderer> for ChannelField<'_, M, Target> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }

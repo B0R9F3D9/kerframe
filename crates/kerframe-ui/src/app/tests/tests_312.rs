@@ -17,8 +17,8 @@ use super::super::{
     Action, App, DestructiveIntent, EditorOptions, Message, SaveState, UnsavedDecision,
 };
 use crate::settings_modal::{SettingsField, SettingsMessage};
-use crate::theme::ThemeRegistry;
 use kerframe_core::AppSettings as Settings;
+use kerframe_design::theme::ThemeRegistry;
 
 fn finish_io(app: &mut App, message: Message) -> Result<(), Box<dyn std::error::Error>> {
     let task = app.update(message);

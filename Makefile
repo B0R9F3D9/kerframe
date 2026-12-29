@@ -121,8 +121,10 @@ check-dag: ## Enforce workspace crate dependency rules
 	check_forbidden kerframe-core '^(wgpu|wgpu-.*|rsmpeg|rusty_ffmpeg|ffmpeg-.*|iced.*|cpal|tokio|rmcp)$$' kerframe-core ""; \
 	check_internal kerframe-mcp '^kerframe-(core|mcp)$$' kerframe-mcp; \
 	check_forbidden kerframe-mcp '^(wgpu|wgpu-.*|rsmpeg|rusty_ffmpeg|ffmpeg-.*|iced.*|cpal)$$' kerframe-mcp ""; \
+	check_internal kerframe-design '^kerframe-design$$' kerframe-design; \
+	check_forbidden kerframe-design '^(rsmpeg|rusty_ffmpeg|ffmpeg-.*|cpal|rmcp|rfd|clap|anyhow)$$' kerframe-design ""; \
 	check_internal kerframe-session '^kerframe-(core|media|audio|render|session)$$' kerframe-session; \
-	check_forbidden kerframe-session '^(iced.*|kerframe-mcp|rmcp|rfd|clap|anyhow)$$' kerframe-session ""; \
+	check_forbidden kerframe-session '^(iced.*|kerframe-design|kerframe-mcp|rmcp|rfd|clap|anyhow)$$' kerframe-session ""; \
 	check_internal kerframe-media '^kerframe-(core|media)$$' kerframe-media; \
 	check_forbidden kerframe-media '^(wgpu|wgpu-.*|iced.*|cpal|rmcp)$$' kerframe-media ""; \
 	check_internal kerframe-audio '^kerframe-(core|audio)$$' kerframe-audio; \

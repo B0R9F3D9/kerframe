@@ -1,19 +1,19 @@
-pub(super) use super::controls::FOOTER_HEIGHT;
 use crate::app::App;
 use crate::app::Message;
-use crate::app::menu;
-use crate::fonts;
-use crate::style;
-use crate::style::button_ghost;
-use crate::style::panel_container;
-use crate::theme::HexColor;
-use crate::theme::ThemeTokens;
 use iced::widget::{button, canvas, container, row, space, text};
 use iced::widget::{column, text_input};
 use iced::{Alignment, Element, Fill, Length, Theme};
 use iced::{Point, Rectangle, Size, mouse};
 use kerframe_core::TrackId;
 use kerframe_core::{PropertyChange as P, TrackColor as C, TrackKind, TrackKind as K};
+use kerframe_design::fonts;
+use kerframe_design::style;
+use kerframe_design::style::button_ghost;
+use kerframe_design::style::panel_container;
+use kerframe_design::theme::HexColor;
+use kerframe_design::theme::ThemeTokens;
+pub(super) use kerframe_design::widgets::controls::FOOTER_HEIGHT;
+use kerframe_design::widgets::menu;
 use kerframe_session::playback::preview_control::ActiveInteractiveEdit;
 use kerframe_session::playback::preview_control::InteractiveEditKind;
 use kerframe_session::playback::preview_control::PreviewController;
@@ -982,8 +982,8 @@ struct TrackHeaderParts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry};
     use kerframe_core::{CanvasSettings, Project, ProjectSnapshot};
+    use kerframe_design::theme::{DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry};
     use kerframe_render::PreviewScale;
     use kerframe_session::playback::transport::Transport;
     use std::sync::atomic::{AtomicBool, Ordering};

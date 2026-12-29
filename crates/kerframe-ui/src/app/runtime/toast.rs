@@ -1,5 +1,17 @@
-use crate::app::{App, Message, model::toast::ToastAction, panels};
-use iced::Task;
+use crate::app::{
+    App, Message,
+    model::toast::{Toast, ToastAction, ToastKind},
+    panels,
+};
+use iced::{
+    Element, Fill, Padding, Task,
+    alignment::{Horizontal, Vertical},
+    widget::{container, stack},
+};
+use kerframe_core::ToastPosition::{
+    BottomCenter, BottomLeft, BottomRight, TopCenter, TopLeft, TopRight,
+};
+use kerframe_design::widgets::toast::{ToastContent, ToastTone, toast_card};
 impl App {
     pub(super) fn run_toast_action(&mut self, id: u64) -> Task<Message> {
         let can_undo = !self.edit_input_blocked();
@@ -36,3 +48,82 @@ impl App {
         }
     }
 }
+
+impl App {
+    fn toast_content<'a>(&self, t: &'a Toast) -> ToastContent<'a> {
+        let tone = match t.kind {
+            ToastKind::Error => ToastTone::Error,
+            ToastKind::Warning => ToastTone::Warning,
+            ToastKind::Success => ToastTone::Success,
+            ToastKind::Info => ToastTone::Info,
+        };
+        ToastContent {
+            id: t.id,
+            message: &t.message,
+            detail: t.detail.as_deref(),
+            tone,
+            repeats: t.repeats.as_deref(),
+            action_label: t
+                .action
+                .as_ref()
+                .map(|action| if t.copied { "Copied" } else { action.label() }),
+            lifetime: t.lifetime,
+            hovered: self.toast_hover_owner.is_some(),
+        }
+    }
+
+    pub(in crate::app) fn toast<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
+        let Some(t) = self.notice.as_ref() else {
+            return base;
+        };
+        if self.toast_hidden() {
+            return base;
+        }
+        let s = self.tokens.ui_scale;
+        let pos = self.settings.appearance.toast_position;
+        let x = match pos {
+            TopLeft | BottomLeft => Horizontal::Left,
+            TopCenter | BottomCenter => Horizontal::Center,
+            _ => Horizontal::Right,
+        };
+        let y = match pos {
+            TopLeft | TopRight | TopCenter => Vertical::Top,
+            _ => Vertical::Bottom,
+        };
+        let meter = if pos == BottomRight && !self.layout.timeline_collapsed {
+            crate::app::editor_layout_metrics(self.viewport_size, s, self.tokens.metrics.panel_gap)
+                .meter_width
+        } else {
+            0.
+        };
+        let available = (self.viewport_size.width - 28. * s - meter).max(0.);
+        let max_width = (self.viewport_size.width * 0.36)
+            .clamp(280. * s, 460. * s)
+            .min(available);
+        let toast = toast_card(
+            &self.tokens,
+            self.toast_content(t),
+            max_width,
+            Message::ToastAction(t.id),
+            Message::ToastHover(t.id, true),
+            Message::ToastHover(t.id, false),
+            Message::DismissToast(t.id),
+        );
+        let layer = container(toast)
+            .width(Fill)
+            .height(Fill)
+            .align_x(x)
+            .align_y(y)
+            .padding(
+                Padding::from(14. * s)
+                    .top(46. * s)
+                    .bottom(36. * s)
+                    .right(meter + 14. * s),
+            );
+        stack![base, layer].width(Fill).height(Fill).into()
+    }
+}
+
+#[cfg(test)]
+#[path = "toast_tests.rs"]
+mod tests;

@@ -1,9 +1,9 @@
 use super::ExportModalMessage as M;
-use crate::{fonts, theme::ThemeTokens as Theme};
 use iced::{
     Alignment, Element, Fill, Font,
     widget::{button, container, text},
 };
+use kerframe_design::{fonts, theme::ThemeTokens as Theme};
 
 pub(super) type View<'a> = Element<'a, M>;
 

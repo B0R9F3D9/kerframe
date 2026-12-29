@@ -123,7 +123,10 @@ fn snapping_and_timecode_and_program_cache_clear() -> Result<(), Box<dyn std::er
     project.timeline.markers = markers;
     assert_eq!(format_timecode_us(3_723_004_000), "01:02:03.004");
     let registry = ThemeRegistry::builtin();
-    let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+    let tokens = registry.resolve(
+        kerframe_design::theme::DEFAULT_THEME_ID,
+        &ThemeOverrides::default(),
+    )?;
     let viewport = TimelineViewport::new(0, 10_000_000, 800.0)?;
     let cache = canvas::Cache::new();
     let mut program = TimelineProgram::new(
@@ -165,7 +168,10 @@ fn timeline_end_uses_latest_clip_end_and_scrub_maps_clamped_x()
 fn timeline_click_drag_release_updates_shared_transport_without_messages()
 -> Result<(), Box<dyn std::error::Error>> {
     let registry = ThemeRegistry::builtin();
-    let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+    let tokens = registry.resolve(
+        kerframe_design::theme::DEFAULT_THEME_ID,
+        &ThemeOverrides::default(),
+    )?;
     let snapshot = Arc::new(ProjectSnapshot::new(
         1,
         Project::new(CanvasSettings::default()),

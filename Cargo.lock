@@ -2013,6 +2013,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerframe-design"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "iced",
+ "iced_wgpu",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "kerframe-mcp"
 version = "0.1.0"
 dependencies = [
@@ -2115,6 +2128,7 @@ dependencies = [
  "iced_wgpu",
  "kerframe-audio",
  "kerframe-core",
+ "kerframe-design",
  "kerframe-media",
  "kerframe-render",
  "kerframe-session",

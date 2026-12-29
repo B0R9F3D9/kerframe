@@ -1,24 +1,8 @@
 use super::*;
-use crate::{
-    jobs::{BackgroundJobsState, JobKind},
-    theme::ThemeRegistry,
-};
+use crate::jobs::{BackgroundJobsState, JobKind};
 use iced::widget::shader::Program;
 use kerframe_core::AppSettings as Settings;
-
-#[test]
-fn validates_sparkline() -> Result<(), Box<dyn std::error::Error>> {
-    use wgpu::naga;
-    let module =
-        naga::front::wgsl::parse_str(include_str!("../../../../shaders/telemetry_sparkline.wgsl"))?;
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    )
-    .validate(&module)?;
-
-    Ok(())
-}
+use kerframe_design::theme::ThemeRegistry;
 
 #[test]
 fn idle_and_exclusive_panels() {
@@ -34,23 +18,23 @@ fn idle_and_exclusive_panels() {
     assert_eq!(a.hud.panel, Some(Panel::Drawer));
     assert!(!a.hud_active());
 
-    let chart = sparkline::Chart {
-        store: Arc::clone(&a.hud.store),
+    let chart = kerframe_design::widgets::sparkline::Chart {
+        source: Arc::new(HudSparklineSource(Arc::clone(&a.hud.store))),
         colors: [iced::Color::TRANSPARENT; 8],
         budget: 1.,
     };
 
     assert!(
-        chart
-            .update(
-                &mut (),
-                &iced::Event::Window(iced::window::Event::RedrawRequested(
-                    iced::time::Instant::now()
-                )),
-                iced::Rectangle::default(),
-                iced::mouse::Cursor::Unavailable
-            )
-            .is_none()
+        <kerframe_design::widgets::sparkline::Chart as Program<Message>>::update(
+            &chart,
+            &mut (),
+            &iced::Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now()
+            )),
+            iced::Rectangle::default(),
+            iced::mouse::Cursor::Unavailable
+        )
+        .is_none()
     );
     a.hud.store.record_frame(Default::default());
 
@@ -255,30 +239,4 @@ fn unknown_limits_and_absent_accesses_have_distinct_labels() {
     assert_eq!(drawer::hit(0, 0), "—");
     assert_eq!(drawer::hit(0, 1), "0%");
     assert_eq!(drawer::hit(3, 1), "75%");
-}
-
-#[test]
-fn cold_spike_does_not_flatten_working_range() {
-    let store = TelemetryStore::default();
-
-    let budget = 1e6 / 240.;
-
-    assert_eq!(
-        sparkline::stats(&store.frame_ring(), budget).2,
-        budget * 2.2
-    );
-
-    for i in 0..120 {
-        store.record_frame(kerframe_core::FrameTimingSample {
-            decode_us: if i == 0 { 426_100. } else { 4000. },
-            ..Default::default()
-        });
-    }
-
-    let (p95, peak, scale) = sparkline::stats(&store.frame_ring(), budget);
-
-    assert_eq!(p95, 4000.);
-    assert_eq!(peak, 426_100.);
-    assert_eq!(scale, budget * 2.2);
-    assert!(peak > scale);
 }

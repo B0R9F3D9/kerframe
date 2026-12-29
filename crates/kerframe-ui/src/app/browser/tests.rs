@@ -6,12 +6,12 @@ use crate::app::browser::directory::list;
 use crate::app::runtime;
 use crate::app::tests::test_app_with_project;
 use crate::app::{App, EditorOptions, MediaMenuTarget, TopMenu, transport_end_us};
-use crate::theme::ThemeRegistry;
 use kerframe_core::AppSettings as Settings;
 use kerframe_core::{
     AssetId, AssetMetadata, ClipId, EditSource, LinkGroupId, Track, TrackId, TrackKind,
     Transaction, Transition, TransitionAlignment, TransitionId, TransitionKind, TransitionParams,
 };
+use kerframe_design::theme::ThemeRegistry;
 
 #[cfg(feature = "bench")]
 #[test]
@@ -941,7 +941,7 @@ fn options_menu_uses_window_height_and_keeps_rows_full_size()
             assert!(bounds.y >= 0. && bounds.y + bounds.height <= size.height + 0.01);
             assert!((bounds.width - 158. * scale).abs() < 0.01);
             let full = *menu_height.get_or_insert(bounds.height);
-            assert!(full >= 8. * crate::style::COMPACT_HEIGHT * scale);
+            assert!(full >= 8. * kerframe_design::style::COMPACT_HEIGHT * scale);
             assert!((bounds.height - full.min(size.height)).abs() < 0.01);
             let content = &popup.children()[0].children()[0];
             assert!((content.size().height + 10. * scale - full).abs() < 0.01);

@@ -1,5 +1,6 @@
 //! Theme token schema, validation, raw-to-resolved defaults and the built-in Shadcn Zinc palette.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -549,7 +550,24 @@ impl ThemeTokens {
     }
 }
 
-pub use kerframe_core::ThemeOverrides;
+/// Partial token overrides stored in `settings.json` as `section.field` strings.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ThemeOverrides {
+    #[serde(flatten)]
+    pub values: BTreeMap<String, String>,
+}
+
+impl ThemeOverrides {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn from_values(values: BTreeMap<String, String>) -> Self {
+        Self { values }
+    }
+}
 
 /// Applies `settings.json` token overrides to resolved theme tokens.
 pub fn apply_theme_overrides(

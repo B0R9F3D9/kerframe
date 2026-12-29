@@ -41,30 +41,28 @@ pub struct ThemeRegistry {
 
 impl ThemeRegistry {
     /// Loads the embedded themes. Invalid built-ins are programming errors and are omitted
-    /// with a warning instead of panicking.
+    /// instead of panicking.
     #[must_use]
     pub fn builtin() -> Self {
         let mut themes = BTreeMap::new();
         for &(id, source) in BUILTIN_THEMES {
-            match ThemeTokens::from_json(source) {
-                Ok(tokens) => {
-                    themes.insert(id.to_owned(), tokens);
-                }
-                Err(error) => tracing::error!(theme = id, %error, "invalid built-in theme"),
+            if let Ok(tokens) = ThemeTokens::from_json(source) {
+                themes.insert(id.to_owned(), tokens);
             }
         }
         Self { themes }
     }
 
-    /// Adds validated user themes from `dir/*.json`. Invalid files are skipped and logged,
-    /// leaving the active registry untouched.
-    pub fn load_user_dir(&mut self, dir: &Path) {
+    /// Adds validated user themes from `dir/*.json`. Invalid files are skipped, leaving the
+    /// active registry untouched, and returned so the caller can report them.
+    pub fn load_user_dir(&mut self, dir: &Path) -> Vec<(PathBuf, ThemeError)> {
+        let mut issues = Vec::new();
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return issues,
             Err(error) => {
-                tracing::warn!(path = %dir.display(), %error, "cannot read user themes");
-                return;
+                issues.push((dir.to_path_buf(), error.into()));
+                return issues;
             }
         };
         for entry in entries.flatten() {
@@ -76,9 +74,10 @@ impl ThemeRegistry {
                 Ok(tokens) => {
                     self.themes.insert(tokens.id.clone(), tokens);
                 }
-                Err(error) => tracing::warn!(path = %path.display(), %error, "skipping user theme"),
+                Err(error) => issues.push((path, error)),
             }
         }
+        issues
     }
 
     #[must_use]
@@ -141,7 +140,7 @@ mod tests {
     #[test]
     fn builtin_registry_loads_all_themes_and_skips_bad_user_files()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::test_support::tempdir()?;
         std::fs::write(dir.path().join("broken.json"), "{")?;
         let mut valid: serde_json::Value =
             serde_json::from_str(include_str!("../../../../assets/themes/shadcn-oled.json"))?;
@@ -196,7 +195,7 @@ mod tests {
 
     #[test]
     fn minimal_user_theme_loads_with_optional_defaults_and_schema() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let minimal = r##"{
             "schema_version": 1,
             "id": "minimal-user",

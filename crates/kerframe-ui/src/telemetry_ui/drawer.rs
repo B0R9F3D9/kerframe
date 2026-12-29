@@ -1,16 +1,21 @@
-use super::{App, Arc, Element, Fill, Message, bytes, container, row, scrollable, sparkline, text};
+use super::{
+    App, Arc, Element, Fill, HudSparklineSource, Message, bytes, container, convert_ring, row,
+    scrollable, text,
+};
 use iced::widget::{column, space};
 use kerframe_core::{ActiveRenderPath, ZeroCopyPolicy};
+use kerframe_design::theme::HexColor;
+use kerframe_design::widgets::sparkline::{self, SparklineSample};
 
 impl App {
     pub(super) fn drawer<'a>(&'a self) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
         let t = &self.hud.snapshot;
-        let r = &t.frame.ring;
+        let r = convert_ring(&t.frame.ring);
 
         let budget = t.frame.budget_us.unwrap_or(1e6 / 60.);
 
-        let (p95, peak, max) = sparkline::stats(r, budget);
+        let (p95, peak, max) = sparkline::stats(&r, budget);
         let last = r.samples[(r.head as usize + 119) % 120];
 
         let heading = row![
@@ -44,7 +49,7 @@ impl App {
                 scrollable(content)
                     .height(Fill)
                     .style(|theme, status| {
-                        crate::style::thin_scrollbar(&self.tokens, theme, status)
+                        kerframe_design::style::thin_scrollbar(&self.tokens, theme, status)
                     })
                     .into()
             };
@@ -52,7 +57,7 @@ impl App {
             container(content)
                 .padding(10. * s)
                 .width(Fill)
-                .style(|_| crate::style::card_surface(&self.tokens))
+                .style(|_| kerframe_design::style::card_surface(&self.tokens))
         };
 
         let chart = card(self.frame_chart(last, budget, max));
@@ -75,7 +80,7 @@ impl App {
 
     fn frame_chart(
         &self,
-        last: kerframe_core::FrameTimingSample,
+        last: SparklineSample,
         budget: f32,
         max: f32,
     ) -> iced::widget::Column<'_, Message> {
@@ -97,7 +102,7 @@ impl App {
             ui.danger,
             ui.border_subtle,
         ]
-        .map(crate::theme::HexColor::to_iced);
+        .map(HexColor::to_iced);
 
         let mut legend = row![].spacing(8. * s);
 
@@ -118,7 +123,7 @@ impl App {
 
         let plot = container(
             iced::widget::shader(sparkline::Chart {
-                store: Arc::clone(&self.hud.store),
+                source: Arc::new(HudSparklineSource(Arc::clone(&self.hud.store))),
                 colors,
                 budget,
             })
@@ -128,7 +133,7 @@ impl App {
         .padding(6. * s)
         .style(|_| container::Style {
             background: Some(ui.bg_base.to_iced().into()),
-            ..crate::style::card_surface(&self.tokens)
+            ..kerframe_design::style::card_surface(&self.tokens)
         });
 
         column![

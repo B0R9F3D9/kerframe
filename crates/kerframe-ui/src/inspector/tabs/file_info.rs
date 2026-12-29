@@ -14,8 +14,8 @@ use super::super::{
     clip_type_label, color_matrix, color_primaries, color_range, transfer_function,
 };
 use crate::app::Message;
-use crate::app::widgets::elided::{ElidedText, TooltipConfig};
-use crate::{fonts, style};
+use kerframe_design::widgets::elided::{ElidedText, TooltipConfig};
+use kerframe_design::{fonts, style};
 
 use super::{hex_color_row, info_row};
 pub(crate) fn inspector_file_info_tab<'a>(host: &'a impl InspectorHost) -> Element<'a, Message> {

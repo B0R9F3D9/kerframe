@@ -16,8 +16,8 @@ use super::{
     REDRAW_INTERVAL, TimeUs, TimelineMessage, TimelineMode, TimelineProgram, TimelineState,
     format_timecode_us,
 };
-use crate::fonts;
-use crate::theme::ThemeTokens;
+use kerframe_design::fonts;
+use kerframe_design::theme::ThemeTokens;
 
 pub(super) fn clipped_bounds(bounds: Rectangle, viewport: &Rectangle) -> Option<Rectangle> {
     if bounds.width < 1.0 || bounds.height < 1.0 {
