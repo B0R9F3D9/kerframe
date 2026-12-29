@@ -13,7 +13,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill, Length, Point, Shadow, Vector};
 use kerframe_core::PropertyChange as P;
-use kerframe_core::{EditCommand, TrackKind};
+use kerframe_core::{ClipId, EditCommand, MarkerId, TimeUs, TrackId, TrackKind};
 
 impl App {
     pub(crate) fn menu_style(&self) -> container::Style {
@@ -171,8 +171,6 @@ impl App {
             && self.marker_menu.is_none()
             && self.export_modal.is_none()
         {
-            // Keep the same root widget so opening or closing a menu never resets
-            // the scrollable tree below it.
             return stack![base].width(Fill).height(Fill).into();
         }
         if let Some(modal) = &self.export_modal {
@@ -191,274 +189,338 @@ impl App {
                 .on_press(close.clone())
                 .on_right_press(close),
         );
-        let layer = responsive(move |size| {
-            let s = self.tokens.ui_scale;
-            let mut choices = column![];
-            let mut items = Vec::new();
-            let mut marker_entries: Vec<(String, Message, Option<bool>)> = Vec::new();
-            let mut widths = MenuWidth::new(s);
-            let mut pos = Point::new(size.width * 0.4, size.height * 0.4);
-            let mut rule_count = 0;
-            if let Some((point, clip, track, time)) = &self.menu {
-                pos = *point;
-                let prop = |p| Message::Property(Box::new(p));
-                if let Some(id) = clip {
-                    items.extend([
-                        (
-                            "Split",
-                            Message::SplitClip {
-                                clip_id: id.clone(),
-                                at_us: *time,
-                            },
-                        ),
-                        ("Cut", Message::Action(Action::Cut)),
-                        ("Copy", Message::Action(Action::Copy)),
-                        ("Paste", Message::Action(Action::Paste)),
-                        ("Copy Attributes", Message::Action(Action::CopyAttributes)),
-                        ("Paste Attributes", Message::Action(Action::PasteAttributes)),
-                        ("Enable / Disable", Message::Action(Action::Toggle)),
-                        ("Delete", Message::Action(Action::Delete)),
-                        ("Ripple Delete", Message::Action(Action::RippleDelete)),
-                        (
-                            "Ripple Delete (Track Only)",
-                            Message::Edit(
-                                self.snapshot.identity(),
-                                self.snapshot.revision(),
-                                Box::new(EditCommand::RippleDelete {
-                                    clip_id: id.clone(),
-                                    ripple_scope: kerframe_core::RippleScope::TrackOnly,
-                                }),
-                            ),
-                        ),
-                    ]);
-                    let linked = self
-                        .snapshot
-                        .project()
-                        .find_clip(id)
-                        .is_some_and(|(_, _, clip)| clip.link_group.is_some());
-                    items.push(if linked {
-                        ("Unlink", Message::Action(Action::Unlink))
-                    } else {
-                        ("Link", Message::Action(Action::Link))
-                    });
-                } else if let Some(track_id) = track
-                    && let Some((_, t)) = self.snapshot.project().find_track(track_id)
-                {
-                    items.push((
-                        if t.locked { "Unlock" } else { "Lock" },
-                        prop(P::TrackLocked {
-                            track_id: t.id.clone(),
-                            locked: !t.locked,
-                        }),
-                    ));
-                    if t.kind == TrackKind::Audio {
-                        items.extend([
-                            (
-                                if t.mute { "Unmute" } else { "Mute" },
-                                prop(P::TrackMute {
-                                    track_id: t.id.clone(),
-                                    mute: !t.mute,
-                                }),
-                            ),
-                            (
-                                if t.solo { "Unsolo" } else { "Solo" },
-                                prop(P::TrackSolo {
-                                    track_id: t.id.clone(),
-                                    solo: !t.solo,
-                                }),
-                            ),
-                        ]);
-                    } else {
-                        items.push((
-                            if t.hidden { "Show" } else { "Hide" },
-                            prop(P::TrackHidden {
-                                track_id: t.id.clone(),
-                                hidden: !t.hidden,
-                            }),
-                        ));
-                    }
-                    items.push(("Rename Track", Message::BeginRename(t.id.clone())));
-                    items.push(("Add Track", Message::AddTrack(t.kind)));
-                    items.push((
-                        "Remove Track",
-                        Message::Edit(
-                            self.snapshot.identity(),
-                            self.snapshot.revision(),
-                            Box::new(EditCommand::RemoveTrack {
-                                track_id: t.id.clone(),
-                            }),
-                        ),
-                    ));
-                } else {
-                    items.extend([
-                        ("Add Marker", Message::AddMarkerAt(*time)),
-                        ("Paste", Message::Action(Action::Paste)),
-                        ("Set In", Message::Action(Action::In)),
-                        ("Set Out", Message::Action(Action::Out)),
-                        ("Clear Work Area", Message::Action(Action::Clear)),
-                        ("+ Video", Message::AddTrack(TrackKind::Video)),
-                        ("+ Audio", Message::AddTrack(TrackKind::Audio)),
-                        ("+ Text Track", Message::AddTrack(TrackKind::OverlayText)),
-                    ]);
-                }
-            } else if let Some((point, track, time)) = &self.gap_menu {
-                pos = *point;
-                let gap_track = track.as_ref().and_then(|track_id| {
-                    let (_, track) = self.snapshot.project().find_track(track_id)?;
-                    if track.locked {
-                        return None;
-                    }
-                    let next_index = track
-                        .clips
-                        .partition_point(|clip| clip.timeline_start < *time);
-                    if next_index
-                        .checked_sub(1)
-                        .and_then(|index| track.clips.get(index))
-                        .is_some_and(|previous| previous.timeline_end() > *time)
-                    {
-                        return None;
-                    }
-                    let next = track.clips.get(next_index)?;
-                    let gap_start = if next_index > 0 {
-                        track.clips[next_index - 1].timeline_end().max(0)
-                    } else {
-                        0
-                    };
-                    let gap_end = next.timeline_start;
-                    (gap_start <= *time && *time < gap_end && gap_end > gap_start)
-                        .then(|| track_id.clone())
-                });
-                if let Some(track_id) = gap_track {
-                    for (label, ripple_scope) in [
-                        (
-                            "Ripple Delete Gap",
-                            kerframe_core::RippleScope::AllUnlockedTracks,
-                        ),
-                        (
-                            "Ripple Delete Gap (Track Only)",
-                            kerframe_core::RippleScope::TrackOnly,
-                        ),
-                    ] {
-                        items.push((
-                            label,
-                            Message::Edit(
-                                self.snapshot.identity(),
-                                self.snapshot.revision(),
-                                Box::new(EditCommand::RippleDeleteGap {
-                                    track_id: track_id.clone(),
-                                    start_us: *time,
-                                    ripple_scope,
-                                }),
-                            ),
-                        ));
-                    }
-                }
-                items.extend([
-                    ("Add Marker", Message::AddMarkerAt(*time)),
-                    ("Paste", Message::Action(Action::Paste)),
-                    ("Set In", Message::Action(Action::In)),
-                    ("Set Out", Message::Action(Action::Out)),
-                    ("Clear Work Area", Message::Action(Action::Clear)),
-                    ("+ Video", Message::AddTrack(TrackKind::Video)),
-                    ("+ Audio", Message::AddTrack(TrackKind::Audio)),
-                    ("+ Text Track", Message::AddTrack(TrackKind::OverlayText)),
-                ]);
-            }
-            let mut item_count = 0usize;
-            if let Some((point, marker_id)) = &self.marker_menu {
-                pos = *point;
-                if let Some((_, marker)) = self.snapshot.project().find_marker(marker_id) {
-                    marker_entries.extend([
-                        (
-                            "Rename Marker…".to_owned(),
-                            Message::BeginRenameMarker(marker_id.clone()),
-                            Some(false),
-                        ),
-                        (
-                            "Move to Playhead".to_owned(),
-                            Message::Edit(
-                                self.snapshot.identity(),
-                                self.snapshot.revision(),
-                                Box::new(EditCommand::MoveMarker {
-                                    marker_id: marker_id.clone(),
-                                    time_us: self.transport.playhead_us(),
-                                }),
-                            ),
-                            Some(false),
-                        ),
-                        (
-                            "Remove Marker".to_owned(),
-                            Message::Edit(
-                                self.snapshot.identity(),
-                                self.snapshot.revision(),
-                                Box::new(EditCommand::RemoveMarker {
-                                    marker_id: marker_id.clone(),
-                                }),
-                            ),
-                            Some(false),
-                        ),
-                    ]);
-                    let colors: [(&str, Option<kerframe_core::MarkerColor>); 9] = [
-                        ("Default", None),
-                        ("Blue", Some(kerframe_core::MarkerColor::Blue)),
-                        ("Teal", Some(kerframe_core::MarkerColor::Teal)),
-                        ("Green", Some(kerframe_core::MarkerColor::Green)),
-                        ("Yellow", Some(kerframe_core::MarkerColor::Yellow)),
-                        ("Orange", Some(kerframe_core::MarkerColor::Orange)),
-                        ("Red", Some(kerframe_core::MarkerColor::Red)),
-                        ("Purple", Some(kerframe_core::MarkerColor::Purple)),
-                        ("Gray", Some(kerframe_core::MarkerColor::Gray)),
-                    ];
-                    for (name, color) in colors {
-                        let label = match name {
-                            "Default" => "Color: Default".to_owned(),
-                            other => format!("Color: {other}"),
-                        };
-                        marker_entries.push((
-                            label,
-                            Message::SetMarkerColor(marker_id.clone(), color),
-                            Some(marker.color == color),
-                        ));
-                    }
-                }
-            }
-            for (label, msg) in items {
-                item_count += 1;
-                if item_count > 1
-                    && matches!(
-                        label,
-                        "Cut"
-                            | "Copy Attributes"
-                            | "Enable / Disable"
-                            | "Delete"
-                            | "Ripple Delete"
-                            | "Add Marker"
-                            | "Set In"
-                            | "+ Video"
-                    )
-                {
-                    choices = choices.push(self.menu_rule());
-                    rule_count += 1;
-                }
-                let hint = Self::menu_hint(label, None);
-                widths.add(label, Some(&hint), false);
-                choices = choices.push(self.menu_entry(label, msg));
-            }
-            for (index, (label, msg, checked)) in marker_entries.into_iter().enumerate() {
-                item_count += 1;
-                if index == 3 || index == 4 {
-                    choices = choices.push(self.menu_rule());
-                    rule_count += 1;
-                }
-                let resolved_hint = Self::menu_hint(&label, None);
-                widths.add(&label, Some(&resolved_hint), true);
-                choices = choices.push(self.menu_entry_stated(label, msg, checked, None));
-            }
-            self.context_menu_panel(choices, widths.width(), item_count, rule_count, size, pos)
-        });
+        let layer = responsive(move |size| self.menu_overlay_layer(size));
         stack![base, backdrop, layer]
             .width(Fill)
             .height(Fill)
             .into()
+    }
+
+    fn menu_overlay_layer<'a>(&'a self, size: iced::Size) -> Element<'a, Message> {
+        let s = self.tokens.ui_scale;
+        let choices = column![];
+        let mut widths = MenuWidth::new(s);
+        let mut pos = Point::new(size.width * 0.4, size.height * 0.4);
+        let items = self.menu_items(&mut pos);
+        let (choices, item_count, rule_count) =
+            self.push_context_items(choices, &mut widths, items);
+        let marker_entries = self
+            .marker_menu
+            .as_ref()
+            .map(|(point, marker_id)| {
+                pos = *point;
+                self.marker_menu_entries(marker_id)
+            })
+            .unwrap_or_default();
+        let (choices, marker_items, marker_rules) =
+            self.push_marker_entries(choices, &mut widths, marker_entries);
+        self.context_menu_panel(
+            choices,
+            widths.width(),
+            item_count + marker_items,
+            rule_count + marker_rules,
+            size,
+            pos,
+        )
+    }
+
+    fn menu_items(&self, pos: &mut Point) -> Vec<(&'static str, Message)> {
+        if let Some((point, clip, track, time)) = &self.menu {
+            *pos = *point;
+            if let Some(id) = clip {
+                return self.clip_menu_items(id, *time);
+            }
+            if let Some(track_id) = track
+                && self.snapshot.project().find_track(track_id).is_some()
+            {
+                return self.track_menu_items(track_id);
+            }
+            return Self::empty_timeline_menu_items(*time);
+        }
+        if let Some((point, track, time)) = &self.gap_menu {
+            *pos = *point;
+            return self.gap_menu_items(track.as_ref(), *time);
+        }
+        Vec::new()
+    }
+
+    fn clip_menu_items(&self, id: &ClipId, time: TimeUs) -> Vec<(&'static str, Message)> {
+        let mut items = vec![
+            (
+                "Split",
+                Message::SplitClip {
+                    clip_id: id.clone(),
+                    at_us: time,
+                },
+            ),
+            ("Cut", Message::Action(Action::Cut)),
+            ("Copy", Message::Action(Action::Copy)),
+            ("Paste", Message::Action(Action::Paste)),
+            ("Copy Attributes", Message::Action(Action::CopyAttributes)),
+            ("Paste Attributes", Message::Action(Action::PasteAttributes)),
+            ("Enable / Disable", Message::Action(Action::Toggle)),
+            ("Delete", Message::Action(Action::Delete)),
+            ("Ripple Delete", Message::Action(Action::RippleDelete)),
+            (
+                "Ripple Delete (Track Only)",
+                Message::Edit(
+                    self.snapshot.identity(),
+                    self.snapshot.revision(),
+                    Box::new(EditCommand::RippleDelete {
+                        clip_id: id.clone(),
+                        ripple_scope: kerframe_core::RippleScope::TrackOnly,
+                    }),
+                ),
+            ),
+        ];
+        let linked = self
+            .snapshot
+            .project()
+            .find_clip(id)
+            .is_some_and(|(_, _, clip)| clip.link_group.is_some());
+        items.push(if linked {
+            ("Unlink", Message::Action(Action::Unlink))
+        } else {
+            ("Link", Message::Action(Action::Link))
+        });
+        items
+    }
+
+    fn track_menu_items(&self, track_id: &TrackId) -> Vec<(&'static str, Message)> {
+        let Some((_, track)) = self.snapshot.project().find_track(track_id) else {
+            return Vec::new();
+        };
+        let prop = |p| Message::Property(Box::new(p));
+        let mut items = vec![(
+            if track.locked { "Unlock" } else { "Lock" },
+            prop(P::TrackLocked {
+                track_id: track.id.clone(),
+                locked: !track.locked,
+            }),
+        )];
+        if track.kind == TrackKind::Audio {
+            items.extend([
+                (
+                    if track.mute { "Unmute" } else { "Mute" },
+                    prop(P::TrackMute {
+                        track_id: track.id.clone(),
+                        mute: !track.mute,
+                    }),
+                ),
+                (
+                    if track.solo { "Unsolo" } else { "Solo" },
+                    prop(P::TrackSolo {
+                        track_id: track.id.clone(),
+                        solo: !track.solo,
+                    }),
+                ),
+            ]);
+        } else {
+            items.push((
+                if track.hidden { "Show" } else { "Hide" },
+                prop(P::TrackHidden {
+                    track_id: track.id.clone(),
+                    hidden: !track.hidden,
+                }),
+            ));
+        }
+        items.push(("Rename Track", Message::BeginRename(track.id.clone())));
+        items.push(("Add Track", Message::AddTrack(track.kind)));
+        items.push((
+            "Remove Track",
+            Message::Edit(
+                self.snapshot.identity(),
+                self.snapshot.revision(),
+                Box::new(EditCommand::RemoveTrack {
+                    track_id: track.id.clone(),
+                }),
+            ),
+        ));
+        items
+    }
+
+    fn empty_timeline_menu_items(time: TimeUs) -> Vec<(&'static str, Message)> {
+        vec![
+            ("Add Marker", Message::AddMarkerAt(time)),
+            ("Paste", Message::Action(Action::Paste)),
+            ("Set In", Message::Action(Action::In)),
+            ("Set Out", Message::Action(Action::Out)),
+            ("Clear Work Area", Message::Action(Action::Clear)),
+            ("+ Video", Message::AddTrack(TrackKind::Video)),
+            ("+ Audio", Message::AddTrack(TrackKind::Audio)),
+            ("+ Text Track", Message::AddTrack(TrackKind::OverlayText)),
+        ]
+    }
+
+    fn gap_menu_items(
+        &self,
+        track: Option<&TrackId>,
+        time: TimeUs,
+    ) -> Vec<(&'static str, Message)> {
+        let gap_track = track.and_then(|track_id| {
+            let (_, track) = self.snapshot.project().find_track(track_id)?;
+            if track.locked {
+                return None;
+            }
+            let next_index = track
+                .clips
+                .partition_point(|clip| clip.timeline_start < time);
+            if next_index
+                .checked_sub(1)
+                .and_then(|index| track.clips.get(index))
+                .is_some_and(|previous| previous.timeline_end() > time)
+            {
+                return None;
+            }
+            let next = track.clips.get(next_index)?;
+            let gap_start = if next_index > 0 {
+                track.clips[next_index - 1].timeline_end().max(0)
+            } else {
+                0
+            };
+            let gap_end = next.timeline_start;
+            (gap_start <= time && time < gap_end && gap_end > gap_start).then(|| track_id.clone())
+        });
+        let mut items = Vec::new();
+        if let Some(track_id) = gap_track {
+            for (label, ripple_scope) in [
+                (
+                    "Ripple Delete Gap",
+                    kerframe_core::RippleScope::AllUnlockedTracks,
+                ),
+                (
+                    "Ripple Delete Gap (Track Only)",
+                    kerframe_core::RippleScope::TrackOnly,
+                ),
+            ] {
+                items.push((
+                    label,
+                    Message::Edit(
+                        self.snapshot.identity(),
+                        self.snapshot.revision(),
+                        Box::new(EditCommand::RippleDeleteGap {
+                            track_id: track_id.clone(),
+                            start_us: time,
+                            ripple_scope,
+                        }),
+                    ),
+                ));
+            }
+        }
+        items.extend(Self::empty_timeline_menu_items(time));
+        items
+    }
+
+    fn marker_menu_entries(&self, marker_id: &MarkerId) -> Vec<(String, Message, Option<bool>)> {
+        let Some((_, marker)) = self.snapshot.project().find_marker(marker_id) else {
+            return Vec::new();
+        };
+        let mut entries = vec![
+            (
+                "Rename Marker…".to_owned(),
+                Message::BeginRenameMarker(marker_id.clone()),
+                Some(false),
+            ),
+            (
+                "Move to Playhead".to_owned(),
+                Message::Edit(
+                    self.snapshot.identity(),
+                    self.snapshot.revision(),
+                    Box::new(EditCommand::MoveMarker {
+                        marker_id: marker_id.clone(),
+                        time_us: self.transport.playhead_us(),
+                    }),
+                ),
+                Some(false),
+            ),
+            (
+                "Remove Marker".to_owned(),
+                Message::Edit(
+                    self.snapshot.identity(),
+                    self.snapshot.revision(),
+                    Box::new(EditCommand::RemoveMarker {
+                        marker_id: marker_id.clone(),
+                    }),
+                ),
+                Some(false),
+            ),
+        ];
+        let colors: [(&str, Option<kerframe_core::MarkerColor>); 9] = [
+            ("Default", None),
+            ("Blue", Some(kerframe_core::MarkerColor::Blue)),
+            ("Teal", Some(kerframe_core::MarkerColor::Teal)),
+            ("Green", Some(kerframe_core::MarkerColor::Green)),
+            ("Yellow", Some(kerframe_core::MarkerColor::Yellow)),
+            ("Orange", Some(kerframe_core::MarkerColor::Orange)),
+            ("Red", Some(kerframe_core::MarkerColor::Red)),
+            ("Purple", Some(kerframe_core::MarkerColor::Purple)),
+            ("Gray", Some(kerframe_core::MarkerColor::Gray)),
+        ];
+        for (name, color) in colors {
+            let label = match name {
+                "Default" => "Color: Default".to_owned(),
+                other => format!("Color: {other}"),
+            };
+            entries.push((
+                label,
+                Message::SetMarkerColor(marker_id.clone(), color),
+                Some(marker.color == color),
+            ));
+        }
+        entries
+    }
+
+    fn push_context_items<'a>(
+        &'a self,
+        mut choices: iced::widget::Column<'a, Message>,
+        widths: &mut MenuWidth,
+        items: Vec<(&'static str, Message)>,
+    ) -> (iced::widget::Column<'a, Message>, usize, usize) {
+        let mut item_count = 0usize;
+        let mut rule_count = 0usize;
+        for (label, msg) in items {
+            item_count += 1;
+            if item_count > 1
+                && matches!(
+                    label,
+                    "Cut"
+                        | "Copy Attributes"
+                        | "Enable / Disable"
+                        | "Delete"
+                        | "Ripple Delete"
+                        | "Add Marker"
+                        | "Set In"
+                        | "+ Video"
+                )
+            {
+                choices = choices.push(self.menu_rule());
+                rule_count += 1;
+            }
+            let hint = Self::menu_hint(label, None);
+            widths.add(label, Some(&hint), false);
+            choices = choices.push(self.menu_entry(label, msg));
+        }
+        (choices, item_count, rule_count)
+    }
+
+    fn push_marker_entries<'a>(
+        &'a self,
+        mut choices: iced::widget::Column<'a, Message>,
+        widths: &mut MenuWidth,
+        entries: Vec<(String, Message, Option<bool>)>,
+    ) -> (iced::widget::Column<'a, Message>, usize, usize) {
+        let mut item_count = 0usize;
+        let mut rule_count = 0usize;
+        for (index, (label, msg, checked)) in entries.into_iter().enumerate() {
+            item_count += 1;
+            if index == 3 || index == 4 {
+                choices = choices.push(self.menu_rule());
+                rule_count += 1;
+            }
+            let resolved_hint = Self::menu_hint(&label, None);
+            widths.add(&label, Some(&resolved_hint), true);
+            choices = choices.push(self.menu_entry_stated(label, msg, checked, None));
+        }
+        (choices, item_count, rule_count)
     }
 }

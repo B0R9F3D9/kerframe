@@ -3,7 +3,7 @@
 use super::super::InspectorHost;
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Fill};
-use kerframe_core::{EffectKind, EffectParam, PropertyChange};
+use kerframe_core::{ClipId, Effect, EffectId, EffectKind, EffectParam, PropertyChange};
 
 use super::super::model::{HexColorTarget, InspectorEffectKind, InspectorField};
 use super::super::{effect_stage, inspector_effect_kind_label};
@@ -55,6 +55,59 @@ pub(crate) fn inspector_effects_tab<'a>(host: &'a impl InspectorHost) -> Element
         .effects
         .iter()
         .any(|effect| matches!(effect.kind, EffectKind::ColorGrade { .. }));
+    sections.push(effects_add_section(host, &clip_id, has_color_grade, s));
+    let mut last_stage = None;
+    for (index, effect) in clip.effects.iter().enumerate() {
+        let stage = effect_stage(&effect.kind);
+        let stage_label = if stage == 0 {
+            "Pre-Transform"
+        } else {
+            "Post-Transform"
+        };
+        if last_stage != Some(stage) {
+            sections.push(
+                text(stage_label)
+                    .size(style::FONT_HUD * s)
+                    .font(fonts::GEIST_MONO)
+                    .color(host.insp_tokens().ui.text_muted.to_iced())
+                    .into(),
+            );
+            last_stage = Some(stage);
+        }
+        let key = format!("fx.{clip_id}.{}", effect.id);
+        let closed = host.insp_inspector().collapsed(&key);
+        let header = EffectHeader {
+            clip_id: &clip_id,
+            effect,
+            key,
+            closed,
+            has_prev: index > 0 && effect_stage(&clip.effects[index - 1].kind) == stage,
+            has_next: clip
+                .effects
+                .get(index + 1)
+                .is_some_and(|next| effect_stage(&next.kind) == stage),
+        };
+        let header_row = effect_header_row(host, header, s);
+        if closed {
+            sections.push(header_row);
+            continue;
+        }
+        let mut block = column![].spacing(3. * s).width(Fill);
+        block = block.push(header_row);
+        for item in effect_body_rows(host, &clip_id, effect) {
+            block = block.push(item);
+        }
+        sections.push(block.into());
+    }
+    column(sections).spacing(6. * s).width(Fill).into()
+}
+
+fn effects_add_section<'a>(
+    host: &'a impl InspectorHost,
+    clip_id: &ClipId,
+    has_color_grade: bool,
+    s: f32,
+) -> Element<'a, Message> {
     let add_button = |kind: InspectorEffectKind| {
         host.insp_owned_compact_button(
             format!("+ {}", inspector_effect_kind_label(kind)),
@@ -85,215 +138,210 @@ pub(crate) fn inspector_effects_tab<'a>(host: &'a impl InspectorHost) -> Element
         .align_y(Alignment::Center)
         .into(),
     );
-    sections.push(section(host, "effects.add", "Add Effect", add_rows));
-    let mut last_stage = None;
-    for (index, effect) in clip.effects.iter().enumerate() {
-        let stage = effect_stage(&effect.kind);
-        let stage_label = if stage == 0 {
-            "Pre-Transform"
-        } else {
-            "Post-Transform"
-        };
-        if last_stage != Some(stage) {
-            sections.push(
-                text(stage_label)
-                    .size(style::FONT_HUD * s)
-                    .font(fonts::GEIST_MONO)
-                    .color(host.insp_tokens().ui.text_muted.to_iced())
-                    .into(),
-            );
-            last_stage = Some(stage);
-        }
-        let id = effect.id.clone();
-        let enabled = effect.enabled;
-        let type_name = match effect.kind {
-            EffectKind::ColorGrade { .. } => "Color Grade",
-            EffectKind::ChromaKey { .. } => "Chroma Key",
-            EffectKind::DualKawaseBlur { .. } => "Dual Kawase Blur",
-            EffectKind::DropShadow { .. } => "Drop Shadow",
-        };
-        let key = format!("fx.{clip_id}.{id}");
-        let closed = host.insp_inspector().collapsed(&key);
-        let has_prev = index > 0 && effect_stage(&clip.effects[index - 1].kind) == stage;
-        let has_next = clip
-            .effects
-            .get(index + 1)
-            .is_some_and(|next| effect_stage(&next.kind) == stage);
-        let mut header_row = row![
-            iced::widget::button(
-                text(format!("{} {type_name}", if closed { "▸" } else { "▾" }))
-                    .size(style::FONT_CONTROL * s)
-                    .font(fonts::GEIST)
-                    .width(Fill)
-                    .color(if enabled {
-                        host.insp_tokens().ui.text_primary.to_iced()
-                    } else {
-                        host.insp_tokens().ui.text_muted.to_iced()
-                    })
-            )
+    section(host, "effects.add", "Add Effect", add_rows)
+}
+
+struct EffectHeader<'a> {
+    clip_id: &'a ClipId,
+    effect: &'a Effect,
+    key: String,
+    closed: bool,
+    has_prev: bool,
+    has_next: bool,
+}
+
+fn effect_header_row<'a>(
+    host: &'a impl InspectorHost,
+    header: EffectHeader<'_>,
+    s: f32,
+) -> Element<'a, Message> {
+    let clip_id = header.clip_id;
+    let effect_id: &EffectId = &header.effect.id;
+    let enabled = header.effect.enabled;
+    let type_name = match header.effect.kind {
+        EffectKind::ColorGrade { .. } => "Color Grade",
+        EffectKind::ChromaKey { .. } => "Chroma Key",
+        EffectKind::DualKawaseBlur { .. } => "Dual Kawase Blur",
+        EffectKind::DropShadow { .. } => "Drop Shadow",
+    };
+    let mut header_row = row![
+        iced::widget::button(
+            text(format!(
+                "{} {type_name}",
+                if header.closed { "▸" } else { "▾" }
+            ))
+            .size(style::FONT_CONTROL * s)
+            .font(fonts::GEIST)
             .width(Fill)
-            .padding([2. * s, 1. * s])
-            .on_press(Message::InspectorToggleSection(key))
-            .style(move |_, status| style::button_ghost(host.insp_tokens(), status)),
-            host.insp_compact_button(
-                if enabled { "On" } else { "Off" },
-                enabled,
-                Message::Property(Box::new(PropertyChange::EffectEnabled {
-                    clip_id: clip_id.clone(),
-                    effect_id: id.clone(),
-                    enabled: !enabled,
-                })),
-            ),
-            host.insp_compact_button(
-                "↺",
-                false,
-                Message::InspectorResetEffect {
-                    clip_id: clip_id.clone(),
-                    effect_id: id.clone(),
-                },
-            ),
-        ]
-        .spacing(2. * s)
-        .align_y(Alignment::Center);
-        if has_prev {
-            header_row = header_row.push(host.insp_compact_button(
-                "↑",
-                false,
-                Message::InspectorReorderEffect {
-                    clip_id: clip_id.clone(),
-                    effect_id: id.clone(),
-                    direction: -1,
-                },
-            ));
-        }
-        if has_next {
-            header_row = header_row.push(host.insp_compact_button(
-                "↓",
-                false,
-                Message::InspectorReorderEffect {
-                    clip_id: clip_id.clone(),
-                    effect_id: id.clone(),
-                    direction: 1,
-                },
-            ));
-        }
-        header_row = header_row.push(host.insp_compact_button(
-            "×",
-            false,
-            Message::InspectorRemoveEffect {
+            .color(if enabled {
+                host.insp_tokens().ui.text_primary.to_iced()
+            } else {
+                host.insp_tokens().ui.text_muted.to_iced()
+            })
+        )
+        .width(Fill)
+        .padding([2. * s, 1. * s])
+        .on_press(Message::InspectorToggleSection(header.key))
+        .style(move |_, status| style::button_ghost(host.insp_tokens(), status)),
+        host.insp_compact_button(
+            if enabled { "On" } else { "Off" },
+            enabled,
+            Message::Property(Box::new(PropertyChange::EffectEnabled {
                 clip_id: clip_id.clone(),
-                effect_id: id.clone(),
+                effect_id: effect_id.clone(),
+                enabled: !enabled,
+            })),
+        ),
+        host.insp_compact_button(
+            "↺",
+            false,
+            Message::InspectorResetEffect {
+                clip_id: clip_id.clone(),
+                effect_id: effect_id.clone(),
+            },
+        ),
+    ]
+    .spacing(2. * s)
+    .align_y(Alignment::Center);
+    if header.has_prev {
+        header_row = header_row.push(host.insp_compact_button(
+            "↑",
+            false,
+            Message::InspectorReorderEffect {
+                clip_id: clip_id.clone(),
+                effect_id: effect_id.clone(),
+                direction: -1,
             },
         ));
-        if closed {
-            sections.push(header_row.into());
-            continue;
+    }
+    if header.has_next {
+        header_row = header_row.push(host.insp_compact_button(
+            "↓",
+            false,
+            Message::InspectorReorderEffect {
+                clip_id: clip_id.clone(),
+                effect_id: effect_id.clone(),
+                direction: 1,
+            },
+        ));
+    }
+    header_row = header_row.push(host.insp_compact_button(
+        "×",
+        false,
+        Message::InspectorRemoveEffect {
+            clip_id: clip_id.clone(),
+            effect_id: effect_id.clone(),
+        },
+    ));
+    header_row.into()
+}
+
+fn effect_param_rows<'a>(
+    host: &'a impl InspectorHost,
+    clip_id: &ClipId,
+    effect_id: &EffectId,
+    params: &[(&str, EffectParam, f32)],
+) -> Vec<Element<'a, Message>> {
+    params
+        .iter()
+        .map(|(label, param, step)| {
+            scrub_row(
+                host,
+                *label,
+                InspectorField::EffectParam {
+                    clip_id: clip_id.clone(),
+                    effect_id: effect_id.clone(),
+                    param: *param,
+                },
+                *step,
+            )
+        })
+        .collect()
+}
+
+fn effect_body_rows<'a>(
+    host: &'a impl InspectorHost,
+    clip_id: &ClipId,
+    effect: &Effect,
+) -> Vec<Element<'a, Message>> {
+    let effect_id = &effect.id;
+    let mut body = Vec::new();
+    match &effect.kind {
+        EffectKind::DualKawaseBlur { .. } => {
+            body.extend(effect_param_rows(
+                host,
+                clip_id,
+                effect_id,
+                &[("Radius", EffectParam::Radius, 0.1)],
+            ));
         }
-        let mut body: Vec<Element<'a, Message>> = vec![header_row.into()];
-        match &effect.kind {
-            EffectKind::DualKawaseBlur { .. } => {
-                body.push(scrub_row(
-                    host,
-                    "Radius",
-                    InspectorField::EffectParam {
-                        clip_id: clip_id.clone(),
-                        effect_id: id,
-                        param: EffectParam::Radius,
-                    },
-                    0.1,
-                ));
-            }
-            EffectKind::DropShadow { .. } => {
-                for (label, param, step) in [
+        EffectKind::DropShadow { .. } => {
+            body.extend(effect_param_rows(
+                host,
+                clip_id,
+                effect_id,
+                &[
                     ("Offset X", EffectParam::OffsetX, 0.2),
                     ("Offset Y", EffectParam::OffsetY, 0.2),
                     ("Blur", EffectParam::Blur, 0.2),
                     ("Opacity", EffectParam::Opacity, 0.01),
-                ] {
-                    body.push(scrub_row(
-                        host,
-                        label,
-                        InspectorField::EffectParam {
-                            clip_id: clip_id.clone(),
-                            effect_id: id.clone(),
-                            param,
-                        },
-                        step,
-                    ));
-                }
-            }
-            EffectKind::ColorGrade { .. } => {
-                for (label, param, step) in [
+                ],
+            ));
+        }
+        EffectKind::ColorGrade { .. } => {
+            body.extend(effect_param_rows(
+                host,
+                clip_id,
+                effect_id,
+                &[
                     ("Exposure", EffectParam::Exposure, 0.02),
                     ("Contrast", EffectParam::Contrast, 0.02),
                     ("Saturation", EffectParam::Saturation, 0.02),
                     ("Temperature", EffectParam::Temperature, 0.01),
                     ("Tint", EffectParam::Tint, 0.01),
-                ] {
+                ],
+            ));
+            for (prefix, param) in [
+                ("Lift", EffectParam::Lift),
+                ("Gamma", EffectParam::Gamma),
+                ("Gain", EffectParam::Gain),
+            ] {
+                for (channel, channel_name) in ["R", "G", "B"].into_iter().enumerate() {
                     body.push(scrub_row(
                         host,
-                        label,
-                        InspectorField::EffectParam {
+                        format!("{prefix} {channel_name}"),
+                        InspectorField::EffectColor {
                             clip_id: clip_id.clone(),
-                            effect_id: id.clone(),
+                            effect_id: effect_id.clone(),
                             param,
+                            channel,
                         },
-                        step,
+                        0.02,
                     ));
                 }
-                for (prefix, param) in [
-                    ("Lift", EffectParam::Lift),
-                    ("Gamma", EffectParam::Gamma),
-                    ("Gain", EffectParam::Gain),
-                ] {
-                    for (channel, channel_name) in ["R", "G", "B"].into_iter().enumerate() {
-                        body.push(scrub_row(
-                            host,
-                            format!("{prefix} {channel_name}"),
-                            InspectorField::EffectColor {
-                                clip_id: clip_id.clone(),
-                                effect_id: id.clone(),
-                                param,
-                                channel,
-                            },
-                            0.02,
-                        ));
-                    }
-                }
             }
-            EffectKind::ChromaKey { key_color, .. } => {
-                body.push(hex_color_row(
-                    host,
-                    "Key Color",
-                    HexColorTarget::EffectKey {
-                        clip_id: clip_id.clone(),
-                        effect_id: id.clone(),
-                    },
-                    *key_color,
-                ));
-                for (label, param, step) in [
+        }
+        EffectKind::ChromaKey { key_color, .. } => {
+            body.push(hex_color_row(
+                host,
+                "Key Color",
+                HexColorTarget::EffectKey {
+                    clip_id: clip_id.clone(),
+                    effect_id: effect_id.clone(),
+                },
+                *key_color,
+            ));
+            body.extend(effect_param_rows(
+                host,
+                clip_id,
+                effect_id,
+                &[
                     ("Similarity", EffectParam::Similarity, 0.01),
                     ("Smoothness", EffectParam::Smoothness, 0.01),
                     ("Spill", EffectParam::Spill, 0.01),
-                ] {
-                    body.push(scrub_row(
-                        host,
-                        label,
-                        InspectorField::EffectParam {
-                            clip_id: clip_id.clone(),
-                            effect_id: id.clone(),
-                            param,
-                        },
-                        step,
-                    ));
-                }
-            }
+                ],
+            ));
         }
-        let mut block = column![].spacing(3. * s).width(Fill);
-        for item in body {
-            block = block.push(item);
-        }
-        sections.push(block.into());
     }
-    column(sections).spacing(6. * s).width(Fill).into()
+    body
 }

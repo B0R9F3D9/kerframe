@@ -147,18 +147,7 @@ impl KeyframeDecoder {
         })
     }
 
-    pub(super) fn decode_iframe(
-        &mut self,
-        expected_pts_us: TimeUs,
-        color: ColorMetadata,
-        rotation_deg: i32,
-        cancel: &AtomicBool,
-    ) -> Result<Vec<u8>, MediaError> {
-        if !self.strict_iframe {
-            return Err(MediaError::Decode(
-                "thumbnail decoder is not configured for I-frame decoding".to_owned(),
-            ));
-        }
+    fn seek_for_iframe(&mut self, expected_pts_us: TimeUs) -> Result<(), MediaError> {
         let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
         let seek_ts = if expected_pts_us <= 0 && self.stream.seek_start_ts < 0 {
             self.stream.seek_start_ts
@@ -181,6 +170,37 @@ impl KeyframeDecoder {
                     MediaError::Decode(format!("thumbnail keyframe seek failed: {error}"))
                 })?;
         }
+        Ok(())
+    }
+
+    fn receive_iframe_frame(&mut self, cancel: &AtomicBool) -> Result<Option<AVFrame>, MediaError> {
+        let Some(frame) = self.receive_frame(cancel)? else {
+            let drain_sent = self.decoder.send_packet(None).is_ok();
+            let drained = if drain_sent {
+                self.receive_frame(cancel)?
+            } else {
+                None
+            };
+            // Never leave the decoder in EOF/drain state before scanning more packets.
+            self.decoder.flush_buffers();
+            return Ok(drained);
+        };
+        Ok(Some(frame))
+    }
+
+    pub(super) fn decode_iframe(
+        &mut self,
+        expected_pts_us: TimeUs,
+        color: ColorMetadata,
+        rotation_deg: i32,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, MediaError> {
+        if !self.strict_iframe {
+            return Err(MediaError::Decode(
+                "thumbnail decoder is not configured for I-frame decoding".to_owned(),
+            ));
+        }
+        self.seek_for_iframe(expected_pts_us)?;
         self.decoder.flush_buffers();
         let tick = tick_us(
             i64::from(self.stream.time_base.num),
@@ -262,22 +282,8 @@ impl KeyframeDecoder {
             if !sent {
                 continue 'packets;
             }
-            let frame = match self.receive_frame(cancel)? {
-                Some(frame) => frame,
-                None => {
-                    let drain_sent = self.decoder.send_packet(None).is_ok();
-                    let drained = if drain_sent {
-                        self.receive_frame(cancel)?
-                    } else {
-                        None
-                    };
-                    // Never leave the decoder in EOF/drain state before scanning more packets.
-                    self.decoder.flush_buffers();
-                    match drained {
-                        Some(frame) => frame,
-                        None => continue 'packets,
-                    }
-                }
+            let Some(frame) = self.receive_iframe_frame(cancel)? else {
+                continue 'packets;
             };
             if let Some(tile) =
                 self.frame_candidate(&frame, expected_pts_us, tolerance, color, rotation_deg)?
@@ -593,6 +599,63 @@ pub fn preview_rgba(
 }
 
 impl KeyframeDecoder {
+    fn seek_preview(&mut self, target: TimeUs) -> Result<(), MediaError> {
+        if target <= 0 {
+            return Ok(());
+        }
+        let seek_ts = seek_target_ts(self.stream.base_us, self.stream.time_base, target);
+        let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
+        self.format
+            .seek(self.stream.index, seek_ts, flags)
+            .map_err(|error| MediaError::Decode(format!("preview seek failed: {error}")))?;
+        self.decoder.flush_buffers();
+        Ok(())
+    }
+
+    fn finish_preview_frame(
+        &mut self,
+        frame: &AVFrame,
+        metadata: &kerframe_core::AssetMetadata,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<(u32, u32, Vec<u8>), MediaError> {
+        let quarters = rotation_quarters(metadata.rotation_deg);
+        let (mut width, mut height) = (frame.width as u32, frame.height as u32);
+        if quarters % 2 == 1 {
+            std::mem::swap(&mut width, &mut height);
+        }
+        let max_width = f64::from(max_width.max(1));
+        let max_height = f64::from(max_height.max(1));
+        let scale = (max_width / f64::from(width))
+            .min(max_height / f64::from(height))
+            .min(1.0);
+        let (width, height) = (
+            ((f64::from(width) * scale).round() as u32).max(1),
+            ((f64::from(height) * scale).round() as u32).max(1),
+        );
+        let (scaled_width, scaled_height) = if quarters % 2 == 1 {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let mut bytes = self
+            .scaler
+            .scale(frame, scaled_width, scaled_height, metadata.color)?;
+        composite_rgba_over_black(&mut bytes);
+        let rotated = rotate_rgba_quarter_turns(bytes, scaled_width, scaled_height, quarters)?;
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| MediaError::Decode("preview dimensions overflow".to_owned()))?;
+        if width == 0 || height == 0 || rotated.len() != expected {
+            return Err(MediaError::Decode(format!(
+                "preview frame buffer has {} bytes, expected {expected}",
+                rotated.len()
+            )));
+        }
+        Ok((width, height, rotated))
+    }
+
     fn preview_rgba(
         &mut self,
         metadata: &kerframe_core::AssetMetadata,
@@ -603,14 +666,7 @@ impl KeyframeDecoder {
         cancel: &AtomicBool,
     ) -> Result<(u32, u32, Vec<u8>), MediaError> {
         self.scaler.set_fast_filter();
-        if target > 0 {
-            let seek_ts = seek_target_ts(self.stream.base_us, self.stream.time_base, target);
-            let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
-            self.format
-                .seek(self.stream.index, seek_ts, flags)
-                .map_err(|error| MediaError::Decode(format!("preview seek failed: {error}")))?;
-            self.decoder.flush_buffers();
-        }
+        self.seek_preview(target)?;
         let mut best: Option<AVFrame> = None;
         let mut consecutive_packet_errors = 0u8;
         'decode: loop {
@@ -700,41 +756,7 @@ impl KeyframeDecoder {
                 ))
             };
         }
-        let quarters = rotation_quarters(metadata.rotation_deg);
-        let (mut width, mut height) = (frame.width as u32, frame.height as u32);
-        if quarters % 2 == 1 {
-            std::mem::swap(&mut width, &mut height);
-        }
-        let max_width = f64::from(max_width.max(1));
-        let max_height = f64::from(max_height.max(1));
-        let scale = (max_width / f64::from(width))
-            .min(max_height / f64::from(height))
-            .min(1.0);
-        let (width, height) = (
-            ((f64::from(width) * scale).round() as u32).max(1),
-            ((f64::from(height) * scale).round() as u32).max(1),
-        );
-        let (scaled_width, scaled_height) = if quarters % 2 == 1 {
-            (height, width)
-        } else {
-            (width, height)
-        };
-        let mut bytes = self
-            .scaler
-            .scale(&frame, scaled_width, scaled_height, metadata.color)?;
-        composite_rgba_over_black(&mut bytes);
-        let rotated = rotate_rgba_quarter_turns(bytes, scaled_width, scaled_height, quarters)?;
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| MediaError::Decode("preview dimensions overflow".to_owned()))?;
-        if width == 0 || height == 0 || rotated.len() != expected {
-            return Err(MediaError::Decode(format!(
-                "preview frame buffer has {} bytes, expected {expected}",
-                rotated.len()
-            )));
-        }
-        Ok((width, height, rotated))
+        self.finish_preview_frame(&frame, metadata, max_width, max_height)
     }
 
     fn drain_preview_frames(

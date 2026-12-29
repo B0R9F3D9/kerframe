@@ -67,11 +67,82 @@ fn set_border_hex(app: &mut App, target: &HexColorTarget, hex: &str) {
     let _ = app.update(Message::InspectorHexSubmit(target.clone()));
 }
 
+fn border_color(app: &App, clip_id: &ClipId) -> Option<Rgba> {
+    app.snapshot
+        .project()
+        .find_clip(clip_id)
+        .map(|(_, _, clip)| clip.layer_params.border_color)
+}
+
+struct PickerHarness {
+    widget: Element<'static, Message>,
+    tree: Tree,
+    node: layout::Node,
+    bounds: Rectangle,
+    renderer: iced::Renderer,
+}
+
+impl PickerHarness {
+    fn new(
+        widget: Element<'static, Message>,
+        size: Size,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        ensure_test_fonts();
+        let renderer = test_renderer()?;
+        let mut widget = widget;
+        let mut tree = Tree::empty();
+        let node = mount_in(&mut widget, &mut tree, &renderer, size);
+        let bounds = Layout::new(&node).bounds();
+        Ok(Self {
+            widget,
+            tree,
+            node,
+            bounds,
+            renderer,
+        })
+    }
+
+    fn send(&mut self, event: &iced::Event, cursor: mouse::Cursor) -> (Vec<Message>, bool) {
+        send_event_in(
+            &mut self.widget,
+            &mut self.tree,
+            &self.node,
+            &self.renderer,
+            event,
+            cursor,
+            self.bounds,
+        )
+    }
+
+    fn press(&mut self, cursor: mouse::Cursor) -> (Vec<Message>, bool) {
+        self.send(
+            &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            cursor,
+        )
+    }
+
+    fn release(&mut self, cursor: mouse::Cursor) -> (Vec<Message>, bool) {
+        self.send(
+            &iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            cursor,
+        )
+    }
+
+    fn move_to(&mut self, position: Point) -> (Vec<Message>, bool) {
+        self.send(
+            &iced::Event::Mouse(mouse::Event::CursorMoved { position }),
+            mouse::Cursor::Unavailable,
+        )
+    }
+
+    fn redraw(&mut self) -> (Vec<Message>, bool) {
+        self.send(&redraw(), mouse::Cursor::Unavailable)
+    }
+}
+
 #[test]
-fn color_picker_sv_drag_previews_commits_and_escape_cancels()
--> Result<(), Box<dyn std::error::Error>> {
-    ensure_test_fonts();
-    let renderer = test_renderer()?;
+fn color_picker_sv_drag_previews_without_touching_engine() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut app = selected_app("clip")?;
     let clip_id = ClipId::from("clip");
     let target = ColorPickerTarget::Border(clip_id.clone());
@@ -82,30 +153,13 @@ fn color_picker_sv_drag_previews_commits_and_escape_cancels()
     assert!(start.h.abs() < 1e-3 && start.s > 0.99 && start.v > 0.99);
 
     let size = Size::new(200.0, 132.0);
-    let mut widget = area_widget(&app, DragArea::Sv, start, size.width, size.height);
-    let mut tree = Tree::empty();
-    let node = mount_in(&mut widget, &mut tree, &renderer, size);
-    let bounds = Layout::new(&node).bounds();
+    let widget = area_widget(&app, DragArea::Sv, start, size.width, size.height);
+    let mut harness = PickerHarness::new(widget, size)?;
+    let bounds = harness.bounds;
     let press = Point::new(bounds.x + bounds.width * 0.5, bounds.y + 1.0);
-    let (messages, captured) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        mouse::Cursor::Available(press),
-        bounds,
-    );
+    let (messages, captured) = harness.press(mouse::Cursor::Available(press));
     assert!(captured && messages.is_empty());
-    let (messages, captured) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
+    let (messages, captured) = harness.redraw();
     assert!(!captured, "RedrawRequested must not be captured");
     let [
         Message::ColorPicker(ColorPickerEvent::AreaPreview {
@@ -117,9 +171,7 @@ fn color_picker_sv_drag_previews_commits_and_escape_cancels()
         return Err("expected SV preview".into());
     };
     assert!((hsva.s - 0.5).abs() < 0.02);
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
+    apply_messages(&mut app, &messages);
     assert_eq!(
         app.active_interactive_edit().map(|edit| edit.kind),
         Some(crate::preview_control::InteractiveEditKind::InspectorDrag)
@@ -145,28 +197,12 @@ fn color_picker_sv_drag_previews_commits_and_escape_cancels()
         bounds.x + bounds.width * 0.2,
         bounds.y + bounds.height * 0.8,
     );
-    let (messages, captured) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::CursorMoved { position: moved }),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
+    let (messages, captured) = harness.move_to(moved);
     assert!(
         captured && messages.is_empty(),
         "CursorMoved must stay local to the widget"
     );
-    let (messages, _) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
+    let (messages, _) = harness.redraw();
     assert!(matches!(
         messages.as_slice(),
         [Message::ColorPicker(ColorPickerEvent::AreaPreview {
@@ -174,36 +210,45 @@ fn color_picker_sv_drag_previews_commits_and_escape_cancels()
             ..
         })]
     ));
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
+    apply_messages(&mut app, &messages);
     assert!(
         picker_hsva(&app)
             .is_some_and(|hsva| (hsva.s - 0.2).abs() < 0.02 && (hsva.v - 0.2).abs() < 0.03)
     );
-
-    let (messages, _) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let (messages, _) = harness.send(
         &iced::Event::Mouse(mouse::Event::CursorLeft),
         mouse::Cursor::Unavailable,
-        bounds,
     );
     assert!(
         messages.is_empty(),
         "leaving the window must not cancel drag"
     );
-    let (messages, captured) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        mouse::Cursor::Unavailable,
-        bounds,
+    Ok(())
+}
+
+#[test]
+fn color_picker_sv_drag_release_commits_once_after_cursor_leaves()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("clip")?;
+    let clip_id = ClipId::from("clip");
+    let target = ColorPickerTarget::Border(clip_id.clone());
+    set_border_hex(&mut app, &target, "#ff0000");
+    open_picker(&mut app, target);
+    let start = picker_hsva(&app).ok_or("open picker")?;
+    let size = Size::new(200.0, 132.0);
+    let widget = area_widget(&app, DragArea::Sv, start, size.width, size.height);
+    let mut harness = PickerHarness::new(widget, size)?;
+    let bounds = harness.bounds;
+    let press = Point::new(bounds.x + bounds.width * 0.5, bounds.y + 1.0);
+    let _ = harness.press(mouse::Cursor::Available(press));
+    let moved = Point::new(
+        bounds.x + bounds.width * 0.2,
+        bounds.y + bounds.height * 0.8,
     );
+    let _ = harness.move_to(moved);
+    let (messages, _) = harness.redraw();
+    apply_messages(&mut app, &messages);
+    let (messages, captured) = harness.release(mouse::Cursor::Unavailable);
     assert!(captured);
     let [
         Message::ColorPicker(ColorPickerEvent::AreaCommit {
@@ -214,9 +259,7 @@ fn color_picker_sv_drag_previews_commits_and_escape_cancels()
         return Err("expected single commit outside window".into());
     };
     let committed_hsva = *committed_hsva;
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
+    apply_messages(&mut app, &messages);
     assert_eq!(app.engine.revision(), 2);
     assert_eq!(
         app.engine.undo_depth(),
@@ -225,66 +268,47 @@ fn color_picker_sv_drag_previews_commits_and_escape_cancels()
     );
     assert!(app.active_interactive_edit().is_none());
     assert!(app.color_picker.is_open());
-    let committed = app
-        .snapshot
-        .project()
-        .find_clip(&clip_id)
-        .map(|(_, _, clip)| clip.layer_params.border_color)
-        .ok_or("committed clip")?;
+    let committed = border_color(&app, &clip_id).ok_or("committed clip")?;
     let expected = committed_hsva.to_rgba();
     assert!((committed.r - expected.r).abs() < 1e-4);
     assert!((committed.g - expected.g).abs() < 1e-4);
+    Ok(())
+}
 
-    let base_hsva = picker_hsva(&app).ok_or("open picker after commit")?;
+#[test]
+fn color_picker_hue_drag_escape_cancels_and_close_dismisses()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("clip")?;
+    let clip_id = ClipId::from("clip");
+    let target = ColorPickerTarget::Border(clip_id);
+    set_border_hex(&mut app, &target, "#ff0000");
+    open_picker(&mut app, target);
+    let base_hsva = picker_hsva(&app).ok_or("open picker")?;
+    let revision = app.engine.revision();
+    let undo_depth = app.engine.undo_depth();
     let size = Size::new(200.0, 12.0);
-    let mut widget = area_widget(&app, DragArea::Hue, base_hsva, size.width, size.height);
-    let mut tree = Tree::empty();
-    let node = mount_in(&mut widget, &mut tree, &renderer, size);
-    let bounds = Layout::new(&node).bounds();
+    let widget = area_widget(&app, DragArea::Hue, base_hsva, size.width, size.height);
+    let mut harness = PickerHarness::new(widget, size)?;
+    let bounds = harness.bounds;
     let press = Point::new(bounds.x + 40.0, bounds.y + bounds.height * 0.5);
-    let _ = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        mouse::Cursor::Available(press),
-        bounds,
-    );
-    let (messages, _) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
+    let _ = harness.press(mouse::Cursor::Available(press));
+    let (messages, _) = harness.redraw();
+    apply_messages(&mut app, &messages);
     assert!(app.active_interactive_edit().is_some());
-    assert_eq!(app.engine.revision(), 2);
-    let (messages, captured) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    assert_eq!(app.engine.revision(), revision);
+    let (messages, captured) = harness.send(
         &key_event(Key::Named(Named::Escape), Modifiers::NONE),
         mouse::Cursor::Unavailable,
-        bounds,
     );
     assert!(captured);
     assert_eq!(
         messages,
         vec![Message::ColorPicker(ColorPickerEvent::AreaCancel)]
     );
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
+    apply_messages(&mut app, &messages);
     assert!(app.active_interactive_edit().is_none());
-    assert_eq!(app.engine.revision(), 2, "escape must not commit");
-    assert_eq!(app.engine.undo_depth(), 2);
+    assert_eq!(app.engine.revision(), revision, "escape must not commit");
+    assert_eq!(app.engine.undo_depth(), undo_depth);
     assert!(app.color_picker.is_open());
     let after_cancel = picker_hsva(&app).ok_or("picker after cancel")?;
     assert!((after_cancel.h - base_hsva.h).abs() < 1e-3);
@@ -304,28 +328,25 @@ fn color_picker_sv_drag_previews_commits_and_escape_cancels()
         "first escape cancels the active drag"
     );
     assert!(app.active_interactive_edit().is_none());
-    assert_eq!(app.engine.revision(), 2);
+    assert_eq!(app.engine.revision(), revision);
     let _ = app.update(Message::Action(Action::Close));
     assert!(!app.color_picker.is_open());
     Ok(())
 }
 
 #[test]
-fn color_picker_hue_and_alpha_wheels_capture_and_coalesce() -> Result<(), Box<dyn std::error::Error>>
-{
-    ensure_test_fonts();
-    let renderer = test_renderer()?;
+fn hue_wheel_captures_and_coalesces_undo() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = selected_app("clip")?;
-    let target = ColorPickerTarget::Border(ClipId::from("clip"));
+    let clip_id = ClipId::from("clip");
+    let target = ColorPickerTarget::Border(clip_id);
     set_border_hex(&mut app, &target, "#ff000080");
     assert_eq!(app.engine.undo_depth(), 1);
-    open_picker(&mut app, target.clone());
+    open_picker(&mut app, target);
     let base = picker_hsva(&app).ok_or("open picker")?;
     let size = Size::new(200.0, 12.0);
-    let mut widget = area_widget(&app, DragArea::Hue, base, size.width, size.height);
-    let mut tree = Tree::empty();
-    let node = mount_in(&mut widget, &mut tree, &renderer, size);
-    let bounds = Layout::new(&node).bounds();
+    let widget = area_widget(&app, DragArea::Hue, base, size.width, size.height);
+    let mut harness = PickerHarness::new(widget, size)?;
+    let bounds = harness.bounds;
     let cursor = Point::new(
         bounds.x + bounds.width * 0.5,
         bounds.y + bounds.height * 0.5,
@@ -333,15 +354,7 @@ fn color_picker_hue_and_alpha_wheels_capture_and_coalesce() -> Result<(), Box<dy
     let wheel = iced::Event::Mouse(mouse::Event::WheelScrolled {
         delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
     });
-    let (messages, captured) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &wheel,
-        mouse::Cursor::Available(cursor),
-        bounds,
-    );
+    let (messages, captured) = harness.send(&wheel, mouse::Cursor::Available(cursor));
     assert!(
         captured,
         "hue wheel must capture scroll instead of scrolling inspector"
@@ -354,24 +367,12 @@ fn color_picker_hue_and_alpha_wheels_capture_and_coalesce() -> Result<(), Box<dy
             shift: false,
         })]
     );
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
+    apply_messages(&mut app, &messages);
     let after_one = picker_hsva(&app).ok_or("after first wheel")?;
     assert!((after_one.h - base.h - 5.0).abs() < 1e-3);
-    let (messages, captured) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &wheel,
-        mouse::Cursor::Available(cursor),
-        bounds,
-    );
+    let (messages, captured) = harness.send(&wheel, mouse::Cursor::Available(cursor));
     assert!(captured && messages.len() == 1);
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
+    apply_messages(&mut app, &messages);
     let after_two = picker_hsva(&app).ok_or("after second wheel")?;
     assert!((after_two.h - base.h - 10.0).abs() < 1e-3);
     assert_eq!(
@@ -379,36 +380,34 @@ fn color_picker_hue_and_alpha_wheels_capture_and_coalesce() -> Result<(), Box<dy
         2,
         "wheel series must coalesce into one Undo step"
     );
+    Ok(())
+}
 
-    let alpha_base = Hsva {
-        a: 0.5,
-        ..after_two
-    };
-    let mut alpha_widget = area_widget(&app, DragArea::Alpha, alpha_base, size.width, size.height);
-    let mut tree = Tree::empty();
-    let node = mount_in(&mut alpha_widget, &mut tree, &renderer, size);
-    let bounds = Layout::new(&node).bounds();
-    let _ = send_event_in(
-        &mut alpha_widget,
-        &mut tree,
-        &node,
-        &renderer,
+#[test]
+fn alpha_wheel_with_shift_adjusts_alpha() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("clip")?;
+    let clip_id = ClipId::from("clip");
+    let target = ColorPickerTarget::Border(clip_id);
+    set_border_hex(&mut app, &target, "#ff000080");
+    open_picker(&mut app, target);
+    let base = picker_hsva(&app).ok_or("open picker")?;
+    let alpha_base = Hsva { a: 0.5, ..base };
+    let size = Size::new(200.0, 12.0);
+    let widget = area_widget(&app, DragArea::Alpha, alpha_base, size.width, size.height);
+    let mut harness = PickerHarness::new(widget, size)?;
+    let bounds = harness.bounds;
+    let _ = harness.send(
         &iced::Event::Keyboard(Keyboard::ModifiersChanged(Modifiers::SHIFT)),
         mouse::Cursor::Unavailable,
-        bounds,
     );
-    let (messages, captured) = send_event_in(
-        &mut alpha_widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &wheel,
-        mouse::Cursor::Available(Point::new(
-            bounds.x + bounds.width * 0.5,
-            bounds.y + bounds.height * 0.5,
-        )),
-        bounds,
+    let wheel = iced::Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+    });
+    let cursor = Point::new(
+        bounds.x + bounds.width * 0.5,
+        bounds.y + bounds.height * 0.5,
     );
+    let (messages, captured) = harness.send(&wheel, mouse::Cursor::Available(cursor));
     assert!(captured);
     assert_eq!(
         messages,
@@ -418,42 +417,29 @@ fn color_picker_hue_and_alpha_wheels_capture_and_coalesce() -> Result<(), Box<dy
             shift: true,
         })]
     );
-    let alpha_before = after_two.a;
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
+    let alpha_before = base.a;
+    apply_messages(&mut app, &messages);
     let alpha_after = picker_hsva(&app).ok_or("after alpha wheel")?.a;
     assert!((alpha_after - alpha_before - 0.01).abs() < 1e-3);
     Ok(())
 }
 
 #[test]
-fn color_picker_split_swatch_reverts_and_key_color_ignores_alpha()
+fn split_swatch_reverts_original_and_right_click_is_ignored()
 -> Result<(), Box<dyn std::error::Error>> {
-    ensure_test_fonts();
-    let renderer = test_renderer()?;
     let mut app = selected_app("clip")?;
     let clip_id = ClipId::from("clip");
     let target = ColorPickerTarget::Border(clip_id.clone());
     set_border_hex(&mut app, &target, "#ff0000");
-    open_picker(&mut app, target.clone());
+    open_picker(&mut app, target);
     let original = Rgba::new(1.0, 0.0, 0.0, 1.0);
     let current = Rgba::new(0.0, 0.0, 1.0, 1.0);
     let size = Size::new(40.0, 22.0);
-    let mut widget = split_widget(&app, original, current, size.width, size.height);
-    let mut tree = Tree::empty();
-    let node = mount_in(&mut widget, &mut tree, &renderer, size);
-    let bounds = Layout::new(&node).bounds();
+    let widget = split_widget(&app, original, current, size.width, size.height);
+    let mut harness = PickerHarness::new(widget, size)?;
+    let bounds = harness.bounds;
     let left = Point::new(bounds.x + 5.0, bounds.y + bounds.height * 0.5);
-    let (messages, captured) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        mouse::Cursor::Available(left),
-        bounds,
-    );
+    let (messages, captured) = harness.press(mouse::Cursor::Available(left));
     assert!(captured);
     assert_eq!(
         messages,
@@ -463,37 +449,26 @@ fn color_picker_split_swatch_reverts_and_key_color_ignores_alpha()
         Rgba::new(0.0, 0.0, 1.0, 1.0),
     )));
     assert_eq!(app.engine.undo_depth(), 2);
-    let border = app
-        .snapshot
-        .project()
-        .find_clip(&clip_id)
-        .map(|(_, _, clip)| clip.layer_params.border_color)
-        .ok_or("border clip")?;
+    let border = border_color(&app, &clip_id).ok_or("border clip")?;
     assert!(border.b > 0.99 && border.r < 0.01);
     let _ = app.update(Message::ColorPicker(ColorPickerEvent::RevertOriginal));
-    let border = app
-        .snapshot
-        .project()
-        .find_clip(&clip_id)
-        .map(|(_, _, clip)| clip.layer_params.border_color)
-        .ok_or("reverted clip")?;
+    let border = border_color(&app, &clip_id).ok_or("reverted clip")?;
     assert!(border.r > 0.99 && border.b < 0.01);
     assert_eq!(app.engine.undo_depth(), 3);
     let right = Point::new(
         bounds.x + bounds.width - 5.0,
         bounds.y + bounds.height * 0.5,
     );
-    let (messages, captured) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        mouse::Cursor::Available(right),
-        bounds,
-    );
+    let (messages, captured) = harness.press(mouse::Cursor::Available(right));
     assert!(captured && messages.is_empty());
+    Ok(())
+}
 
+#[test]
+fn chroma_key_color_ignores_alpha_and_channel_mode_toggles()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("clip")?;
+    let clip_id = ClipId::from("clip");
     let _ = app.update(Message::InspectorAddEffect {
         clip_id: clip_id.clone(),
         kind: InspectorEffectKind::ChromaKey,
@@ -545,6 +520,109 @@ fn color_picker_split_swatch_reverts_and_key_color_ignores_alpha()
     ));
     let _ = app.update(Message::ColorPicker(ColorPickerEvent::Close));
     assert!(!app.color_picker.is_open());
+    Ok(())
+}
+
+#[test]
+fn sv_returning_drag_to_start_commits_without_history() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("clip")?;
+    let clip_id = ClipId::from("clip");
+    let target = ColorPickerTarget::Border(clip_id);
+    set_border_hex(&mut app, &target, "#804020");
+    let revision = app.engine.revision();
+    let undo_depth = app.engine.undo_depth();
+    open_picker(&mut app, target);
+    let start = picker_hsva(&app).ok_or("picker start")?;
+    let size = Size::new(200.0, 132.0);
+    let widget = area_widget(&app, DragArea::Sv, start, size.width, size.height);
+    let mut harness = PickerHarness::new(widget, size)?;
+    let bounds = harness.bounds;
+    let press = Point::new(
+        bounds.x + start.s * bounds.width,
+        bounds.y + (1.0 - start.v) * bounds.height,
+    );
+    let _ = harness.press(mouse::Cursor::Available(press));
+    let (messages, _) = harness.redraw();
+    apply_messages(&mut app, &messages);
+    let moved = Point::new(bounds.x + 30.0, bounds.y + 100.0);
+    let _ = harness.move_to(moved);
+    let (messages, _) = harness.redraw();
+    apply_messages(&mut app, &messages);
+    assert!(app.color_picker.is_dragging());
+    assert!(app.active_interactive_edit().is_some());
+    let _ = harness.move_to(press);
+    let (messages, _) = harness.redraw();
+    apply_messages(&mut app, &messages);
+    let (messages, _) = harness.release(mouse::Cursor::Unavailable);
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ColorPicker(ColorPickerEvent::AreaCommit { .. })]
+        ),
+        "releasing after returning to start must emit a commit"
+    );
+    apply_messages(&mut app, &messages);
+    assert!(!app.color_picker.is_dragging());
+    assert!(app.active_interactive_edit().is_none());
+    assert_eq!(app.engine.revision(), revision);
+    assert_eq!(app.engine.undo_depth(), undo_depth);
+    Ok(())
+}
+
+#[test]
+fn channel_returning_drag_to_start_still_commits() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("clip")?;
+    let clip_id = ClipId::from("clip");
+    let target = ColorPickerTarget::Border(clip_id);
+    set_border_hex(&mut app, &target, "#804020");
+    let revision = app.engine.revision();
+    let undo_depth = app.engine.undo_depth();
+    open_picker(&mut app, target);
+    let start = picker_hsva(&app).ok_or("picker start")?;
+    let channel_size = Size::new(120.0, 24.0);
+    let channel = ChannelId::R;
+    let mode = ChannelMode::Rgb;
+    let input: Element<'static, Message> = iced::widget::space().into();
+    let widget: Element<'static, Message> = Element::new(ChannelField {
+        tokens: app.tokens.clone(),
+        channel,
+        mode,
+        hsva: start,
+        value: channel.display_value(start, mode),
+        editing: false,
+        input,
+        on_event: Arc::new(Message::ColorPicker),
+    });
+    let mut harness = PickerHarness::new(widget, channel_size)?;
+    let bounds = harness.bounds;
+    let press = Point::new(bounds.x + 90.0, bounds.y + 12.0);
+    let _ = harness.press(mouse::Cursor::Available(press));
+    let moved = Point::new(bounds.x + 40.0, bounds.y + 12.0);
+    let _ = harness.move_to(moved);
+    let (messages, captured) = harness.redraw();
+    assert!(!captured, "ChannelField redraw must not be captured");
+    apply_messages(&mut app, &messages);
+    assert!(app.color_picker.is_dragging());
+    assert!(app.active_interactive_edit().is_some());
+    let _ = harness.move_to(press);
+    let (messages, _) = harness.redraw();
+    apply_messages(&mut app, &messages);
+    let (messages, _) = harness.release(mouse::Cursor::Unavailable);
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ColorPicker(ColorPickerEvent::ChannelCommit {
+                gesture: true,
+                ..
+            })]
+        ),
+        "releasing a channel drag at its start values must still commit"
+    );
+    apply_messages(&mut app, &messages);
+    assert!(!app.color_picker.is_dragging());
+    assert!(app.active_interactive_edit().is_none());
+    assert_eq!(app.engine.revision(), revision);
+    assert_eq!(app.engine.undo_depth(), undo_depth);
     Ok(())
 }
 
@@ -660,221 +738,6 @@ fn color_picker_idle_redraw_requests_nothing() -> Result<(), Box<dyn std::error:
         ShaderProgram::update(&program, &mut state, &redraw(), bounds, cursor).is_none(),
         "after commit redraw must return to 0 FPS"
     );
-    Ok(())
-}
-
-#[test]
-fn color_picker_returning_drag_to_start_releases_preview() -> Result<(), Box<dyn std::error::Error>>
-{
-    ensure_test_fonts();
-    let renderer = test_renderer()?;
-    let mut app = selected_app("clip")?;
-    let clip_id = ClipId::from("clip");
-    let target = ColorPickerTarget::Border(clip_id);
-    set_border_hex(&mut app, &target, "#804020");
-    let revision = app.engine.revision();
-    let undo_depth = app.engine.undo_depth();
-    open_picker(&mut app, target);
-    let start = picker_hsva(&app).ok_or("picker start")?;
-
-    let size = Size::new(200.0, 132.0);
-    let mut widget = area_widget(&app, DragArea::Sv, start, size.width, size.height);
-    let mut tree = Tree::empty();
-    let node = mount_in(&mut widget, &mut tree, &renderer, size);
-    let bounds = Layout::new(&node).bounds();
-    let press = Point::new(
-        bounds.x + start.s * bounds.width,
-        bounds.y + (1.0 - start.v) * bounds.height,
-    );
-    let _ = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        mouse::Cursor::Available(press),
-        bounds,
-    );
-    let (messages, _) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
-    let moved = Point::new(bounds.x + 30.0, bounds.y + 100.0);
-    let _ = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::CursorMoved { position: moved }),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    let (messages, _) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
-    assert!(app.color_picker.is_dragging());
-    assert!(app.active_interactive_edit().is_some());
-    let _ = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::CursorMoved { position: press }),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    let (messages, _) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
-    let (messages, _) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    assert!(
-        matches!(
-            messages.as_slice(),
-            [Message::ColorPicker(ColorPickerEvent::AreaCommit { .. })]
-        ),
-        "releasing after returning to start must emit a commit"
-    );
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
-    assert!(!app.color_picker.is_dragging());
-    assert!(app.active_interactive_edit().is_none());
-    assert_eq!(app.engine.revision(), revision);
-    assert_eq!(app.engine.undo_depth(), undo_depth);
-
-    let channel_size = Size::new(120.0, 24.0);
-    let channel = ChannelId::R;
-    let mode = ChannelMode::Rgb;
-    let input: Element<'static, Message> = iced::widget::space().into();
-    let mut widget: Element<'static, Message> = Element::new(ChannelField {
-        tokens: app.tokens.clone(),
-        channel,
-        mode,
-        hsva: start,
-        value: channel.display_value(start, mode),
-        editing: false,
-        input,
-        on_event: Arc::new(Message::ColorPicker),
-    });
-    let mut tree = Tree::empty();
-    let node = mount_in(&mut widget, &mut tree, &renderer, channel_size);
-    let bounds = Layout::new(&node).bounds();
-    let press = Point::new(bounds.x + 90.0, bounds.y + 12.0);
-    let _ = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        mouse::Cursor::Available(press),
-        bounds,
-    );
-    let moved = Point::new(bounds.x + 40.0, bounds.y + 12.0);
-    let _ = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::CursorMoved { position: moved }),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    let (messages, captured) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    assert!(!captured, "ChannelField redraw must not be captured");
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
-    assert!(app.color_picker.is_dragging());
-    assert!(app.active_interactive_edit().is_some());
-    let _ = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::CursorMoved { position: press }),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    let (messages, _) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
-    let (messages, _) = send_event_in(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        mouse::Cursor::Unavailable,
-        bounds,
-    );
-    assert!(
-        matches!(
-            messages.as_slice(),
-            [Message::ColorPicker(ColorPickerEvent::ChannelCommit {
-                gesture: true,
-                ..
-            })]
-        ),
-        "releasing a channel drag at its start values must still commit"
-    );
-    for message in &messages {
-        let _ = app.update(message.clone());
-    }
-    assert!(!app.color_picker.is_dragging());
-    assert!(app.active_interactive_edit().is_none());
-    assert_eq!(app.engine.revision(), revision);
-    assert_eq!(app.engine.undo_depth(), undo_depth);
     Ok(())
 }
 

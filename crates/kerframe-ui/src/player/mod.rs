@@ -108,96 +108,8 @@ impl Pipeline for PlayerPipeline {
                 },
             ],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("kerframe-player-pipeline-layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kerframe-player-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: size_of::<PlayerVertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(fragment_entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // The UNORM entry point already composites over the viewport in linear light.
-                    blend: format.is_srgb().then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let background_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("kerframe-player-background-shader"),
-            source: wgpu::ShaderSource::Wgsl(BACKGROUND_WGSL.into()),
-        });
-        let background_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("kerframe-player-background-layout"),
-            bind_group_layouts: &[],
-            push_constant_ranges: &[],
-        });
-        let background_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kerframe-player-background-pipeline"),
-            layout: Some(&background_layout),
-            vertex: wgpu::VertexState {
-                module: &background_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: size_of::<BackgroundVertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                    ],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &background_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let pipeline = player_render_pipeline(device, format, fragment_entry, &shader, &layout);
+        let background_pipeline = player_background_pipeline(device, format);
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kerframe-player-vertices"),
             size: (6 * size_of::<PlayerVertex>()) as u64,
@@ -237,6 +149,134 @@ impl Pipeline for PlayerPipeline {
             linear_background: [0.0; 4],
             srgb_target: format.is_srgb(),
         }
+    }
+}
+
+fn player_render_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    fragment_entry: &str,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("kerframe-player-pipeline-layout"),
+        bind_group_layouts: &[layout],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kerframe-player-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: size_of::<PlayerVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fragment_entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    // The UNORM entry point already composites over the viewport in linear light.
+                    blend: format.is_srgb().then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        })
+}
+
+fn player_background_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let background_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("kerframe-player-background-shader"),
+        source: wgpu::ShaderSource::Wgsl(BACKGROUND_WGSL.into()),
+    });
+    let background_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("kerframe-player-background-layout"),
+        bind_group_layouts: &[],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("kerframe-player-background-pipeline"),
+        layout: Some(&background_layout),
+        vertex: wgpu::VertexState {
+            module: &background_shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: size_of::<BackgroundVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 8,
+                        shader_location: 1,
+                    },
+                ],
+            }],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &background_shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..wgpu::PrimitiveState::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn sync_player_background(
+    pipeline: &mut PlayerPipeline,
+    queue: &wgpu::Queue,
+    background_color: Color,
+) {
+    if pipeline.last_background != Some(background_color) {
+        let color = background_color;
+        pipeline.linear_background = color.into_linear();
+        pipeline.last_bounds = None;
+        let background = background_square_vertices(if pipeline.srgb_target {
+            pipeline.linear_background
+        } else {
+            [color.r, color.g, color.b, color.a]
+        });
+        queue.write_buffer(
+            &pipeline.background_buffer,
+            0,
+            bytemuck::cast_slice(&background),
+        );
+        pipeline.last_background = Some(background_color);
     }
 }
 
@@ -353,22 +393,7 @@ impl Primitive for PlayerPrimitive {
         bounds: &Rectangle,
         _viewport: &Viewport,
     ) {
-        if pipeline.last_background != Some(self.background) {
-            let color = self.background;
-            pipeline.linear_background = color.into_linear();
-            pipeline.last_bounds = None;
-            let background = background_square_vertices(if pipeline.srgb_target {
-                pipeline.linear_background
-            } else {
-                [color.r, color.g, color.b, color.a]
-            });
-            queue.write_buffer(
-                &pipeline.background_buffer,
-                0,
-                bytemuck::cast_slice(&background),
-            );
-            pipeline.last_background = Some(self.background);
-        }
+        sync_player_background(pipeline, queue, self.background);
         if pipeline.active_session != Some(self.session) {
             pipeline.active_session = Some(self.session);
             pipeline.frame_key = None;
@@ -767,88 +792,130 @@ impl MetersProgram {
         let meters = visible_meters(state.last, playing);
         let layout = self.layout(Rectangle::with_size(bounds), state);
         let s = layout.scale;
+        self.draw_meter_column(
+            frame,
+            &layout,
+            meters.vu_left,
+            state.clipped_left,
+            layout.left_bar_x,
+        );
+        self.draw_meter_column(
+            frame,
+            &layout,
+            meters.vu_right,
+            state.clipped_right,
+            layout.right_bar_x,
+        );
+        self.draw_meter_ticks(
+            frame,
+            &layout,
+            layout.left_bar_x,
+            layout.right_bar_x + layout.bar_width,
+            s,
+        );
+        self.draw_lufs_readings(frame, bounds, &layout, &meters, s);
+    }
 
-        for (index, (level, clipped, bar_x)) in [
-            (meters.vu_left, state.clipped_left, layout.left_bar_x),
-            (meters.vu_right, state.clipped_right, layout.right_bar_x),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let led_color = if clipped {
-                tokens.nle.meter_clip
-            } else {
-                tokens.ui.bg_hover
-            };
-            frame.fill_rectangle(
-                Point::new(bar_x, layout.top),
-                Size::new(layout.bar_width, layout.led_height),
-                led_color.to_iced(),
-            );
-            let _ = index;
-            frame.fill_rectangle(
-                Point::new(bar_x, layout.bars_top),
-                Size::new(layout.bar_width, layout.bar_height),
-                tokens.ui.bg_surface.to_iced(),
-            );
-            let db = if level.is_finite() && level > 0.0 {
-                20.0 * level.log10()
-            } else {
-                -60.0
-            };
-            let top_db = db.clamp(-60.0, 0.0);
-            let y_of = |value: f32| {
-                layout.bars_top + layout.bar_height * ((0.0 - value.clamp(-60.0, 0.0)) / 60.0)
-            };
-            let draw_segment = |frame: &mut Frame, from_db: f32, to_db: f32, color: HexColor| {
-                let low = from_db.max(-60.0);
-                let high = top_db.min(to_db);
-                if high > low {
-                    let y_top = y_of(high);
-                    let y_bottom = y_of(low);
-                    frame.fill_rectangle(
-                        Point::new(bar_x, y_top),
-                        Size::new(layout.bar_width, (y_bottom - y_top).max(0.0)),
-                        color.to_iced(),
-                    );
-                }
-            };
-            draw_segment(frame, -60.0, -6.0, tokens.nle.meter_green);
-            draw_segment(frame, -6.0, -1.0, tokens.nle.meter_yellow);
-            draw_segment(frame, -1.0, 0.0, tokens.nle.meter_red);
-        }
-
-        let bars_left = layout.left_bar_x;
-        let bars_right = layout.right_bar_x + layout.bar_width;
-        if layout.bar_height >= METERS_MIN_TICK_HEIGHT * s {
-            let label_spacing = if layout.compact { 12.0 * s } else { 14.0 * s };
-            let mut last_tick_y: Option<f32> = None;
-            for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
-                let y = layout.bars_top + layout.bar_height * ((-db) / 60.0);
-                if last_tick_y.is_some_and(|previous| y - previous < label_spacing) {
-                    continue;
-                }
-                last_tick_y = Some(y);
+    fn draw_meter_column(
+        &self,
+        frame: &mut Frame,
+        layout: &MetersLayout,
+        level: f32,
+        clipped: bool,
+        bar_x: f32,
+    ) {
+        let tokens = &self.tokens;
+        let led_color = if clipped {
+            tokens.nle.meter_clip
+        } else {
+            tokens.ui.bg_hover
+        };
+        frame.fill_rectangle(
+            Point::new(bar_x, layout.top),
+            Size::new(layout.bar_width, layout.led_height),
+            led_color.to_iced(),
+        );
+        frame.fill_rectangle(
+            Point::new(bar_x, layout.bars_top),
+            Size::new(layout.bar_width, layout.bar_height),
+            tokens.ui.bg_surface.to_iced(),
+        );
+        let db = if level.is_finite() && level > 0.0 {
+            20.0 * level.log10()
+        } else {
+            -60.0
+        };
+        let top_db = db.clamp(-60.0, 0.0);
+        let y_of = |value: f32| {
+            layout.bars_top + layout.bar_height * ((0.0 - value.clamp(-60.0, 0.0)) / 60.0)
+        };
+        let draw_segment = |frame: &mut Frame, from_db: f32, to_db: f32, color: HexColor| {
+            let low = from_db.max(-60.0);
+            let high = top_db.min(to_db);
+            if high > low {
+                let y_top = y_of(high);
+                let y_bottom = y_of(low);
                 frame.fill_rectangle(
-                    Point::new(bars_left, y),
-                    Size::new((bars_right - bars_left).max(0.0), 1.0),
-                    tokens.nle.ruler_tick.to_iced(),
+                    Point::new(bar_x, y_top),
+                    Size::new(layout.bar_width, (y_bottom - y_top).max(0.0)),
+                    color.to_iced(),
                 );
-                let label_text = if db == 0.0 {
-                    "0".to_owned()
-                } else {
-                    format!("{db:.0}")
-                };
-                let mut label = canvas::Text::from(label_text);
-                label.position = Point::new(bars_left - 4. * s, (y - 6.0 * s).max(0.0));
-                label.align_x = iced::alignment::Horizontal::Right.into();
-                label.size = (10. * s).into();
-                label.font = fonts::GEIST_MONO;
-                label.color = tokens.nle.ruler_text.to_iced();
-                frame.fill_text(label);
             }
-        }
+        };
+        draw_segment(frame, -60.0, -6.0, tokens.nle.meter_green);
+        draw_segment(frame, -6.0, -1.0, tokens.nle.meter_yellow);
+        draw_segment(frame, -1.0, 0.0, tokens.nle.meter_red);
+    }
 
+    fn draw_meter_ticks(
+        &self,
+        frame: &mut Frame,
+        layout: &MetersLayout,
+        bars_left: f32,
+        bars_right: f32,
+        s: f32,
+    ) {
+        let tokens = &self.tokens;
+        if layout.bar_height < METERS_MIN_TICK_HEIGHT * s {
+            return;
+        }
+        let label_spacing = if layout.compact { 12.0 * s } else { 14.0 * s };
+        let mut last_tick_y: Option<f32> = None;
+        for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
+            let y = layout.bars_top + layout.bar_height * ((-db) / 60.0);
+            if last_tick_y.is_some_and(|previous| y - previous < label_spacing) {
+                continue;
+            }
+            last_tick_y = Some(y);
+            frame.fill_rectangle(
+                Point::new(bars_left, y),
+                Size::new((bars_right - bars_left).max(0.0), 1.0),
+                tokens.nle.ruler_tick.to_iced(),
+            );
+            let label_text = if db == 0.0 {
+                "0".to_owned()
+            } else {
+                format!("{db:.0}")
+            };
+            let mut label = canvas::Text::from(label_text);
+            label.position = Point::new(bars_left - 4. * s, (y - 6.0 * s).max(0.0));
+            label.align_x = iced::alignment::Horizontal::Right.into();
+            label.size = (10. * s).into();
+            label.font = fonts::GEIST_MONO;
+            label.color = tokens.nle.ruler_text.to_iced();
+            frame.fill_text(label);
+        }
+    }
+
+    fn draw_lufs_readings(
+        &self,
+        frame: &mut Frame,
+        bounds: Size,
+        layout: &MetersLayout,
+        meters: &PlaybackMeters,
+        s: f32,
+    ) {
+        let tokens = &self.tokens;
         frame.fill_rectangle(
             Point::new(0., layout.lufs_top),
             Size::new(bounds.width, tokens.metrics.border_width),

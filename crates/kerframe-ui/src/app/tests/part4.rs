@@ -1,13 +1,40 @@
 //! Test group.
 
 use super::*;
+use iced::advanced::layout;
+use iced::advanced::widget::Tree;
+use iced::futures::StreamExt;
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
+use kerframe_core::{
+    Animated, Asset, AssetId, AssetKind, AssetMetadata, AudioStreamInfo, Keyframe,
+};
+
+struct FocusStateProbe {
+    target: iced::widget::Id,
+    focused: bool,
+}
+
+impl iced::advanced::widget::Operation for FocusStateProbe {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&iced::widget::Id>,
+        _bounds: Rectangle,
+        state: &mut dyn iced::advanced::widget::operation::Focusable,
+    ) {
+        if id == Some(&self.target) {
+            self.focused = state.is_focused();
+        }
+    }
+}
 
 #[test]
 fn right_click_in_focused_track_name_clears_focus_before_menu()
 -> Result<(), Box<dyn std::error::Error>> {
-    use iced::advanced::layout;
-    use iced::advanced::widget::Tree;
-    use iced::futures::StreamExt;
     ensure_test_fonts();
     let renderer = test_renderer()?;
     let size = iced::Size::new(1100.0, 760.0);
@@ -60,29 +87,6 @@ fn right_click_in_focused_track_name_clears_focus_before_menu()
     assert!(app.rename_focus.is_none());
     assert!(app.rename.is_none());
 
-    struct FocusStateProbe {
-        target: iced::widget::Id,
-        focused: bool,
-    }
-    impl iced::advanced::widget::Operation for FocusStateProbe {
-        fn traverse(
-            &mut self,
-            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
-        ) {
-            operate(self);
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&iced::widget::Id>,
-            _bounds: Rectangle,
-            state: &mut dyn iced::advanced::widget::operation::Focusable,
-        ) {
-            if id == Some(&self.target) {
-                self.focused = state.is_focused();
-            }
-        }
-    }
-
     let (mut element, node) = mount_view(&app, &mut tree, &renderer, size);
     for task in tasks {
         let Some(mut stream) = iced_runtime::task::into_stream(task) else {
@@ -116,11 +120,6 @@ fn right_click_in_focused_track_name_clears_focus_before_menu()
 #[test]
 fn enter_commits_rename_unfocuses_input_and_restores_shortcuts()
 -> Result<(), Box<dyn std::error::Error>> {
-    use iced::advanced::layout;
-    use iced::advanced::widget::Tree;
-    use iced::futures::StreamExt;
-    use iced::keyboard::key::{Code, Named, Physical};
-    use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
     ensure_test_fonts();
     let renderer = test_renderer()?;
     let size = iced::Size::new(1100.0, 760.0);
@@ -172,29 +171,6 @@ fn enter_commits_rename_unfocuses_input_and_restores_shortcuts()
         "Renamed"
     );
 
-    struct FocusStateProbe {
-        target: iced::widget::Id,
-        focused: bool,
-    }
-    impl iced::advanced::widget::Operation for FocusStateProbe {
-        fn traverse(
-            &mut self,
-            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
-        ) {
-            operate(self);
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&iced::widget::Id>,
-            _bounds: Rectangle,
-            state: &mut dyn iced::advanced::widget::operation::Focusable,
-        ) {
-            if id == Some(&self.target) {
-                self.focused = state.is_focused();
-            }
-        }
-    }
-
     let (mut element, node) = mount_view(&app, &mut tree, &renderer, size);
     for task in tasks {
         let Some(mut stream) = iced_runtime::task::into_stream(task) else {
@@ -242,7 +218,6 @@ fn enter_commits_rename_unfocuses_input_and_restores_shortcuts()
 #[test]
 fn begin_rename_cursor_move_before_focus_task_keeps_draft() -> Result<(), Box<dyn std::error::Error>>
 {
-    use iced::advanced::widget::Tree;
     ensure_test_fonts();
     let renderer = test_renderer()?;
     let size = iced::Size::new(1100.0, 760.0);
@@ -287,7 +262,6 @@ fn begin_rename_cursor_move_before_focus_task_keeps_draft() -> Result<(), Box<dy
 #[tokio::test]
 async fn ruler_click_after_end_restores_status_and_notifies_stream()
 -> Result<(), Box<dyn std::error::Error>> {
-    use iced::futures::StreamExt;
     let app = App::try_from_editor_options(
         EditorOptions {
             project: video_project_with_work_area(),
@@ -457,9 +431,7 @@ fn scrub_tool_alt_drag_duplicates_clip_like_move() -> Result<(), Box<dyn std::er
     let _ = timeline_mouse_update(
         &program,
         &mut state,
-        &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
-            iced::keyboard::Modifiers::ALT,
-        )),
+        &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::ALT)),
         bounds,
         start,
     );
@@ -596,9 +568,7 @@ fn appearance_toggles_are_wired_to_timeline_media_and_badges()
     assert!(!program.with_clip_badges(false).shows_clip_badges());
     Ok(())
 }
-#[test]
-fn multi_selection_shift_ctrl_marquee_and_group_operations_use_one_transaction()
--> Result<(), Box<dyn std::error::Error>> {
+fn multi_select_app() -> Result<App, Box<dyn std::error::Error>> {
     let project = project_with_clips(
         Rational::new(30, 1),
         &[
@@ -607,7 +577,12 @@ fn multi_selection_shift_ctrl_marquee_and_group_operations_use_one_transaction()
             ("c", 4_000_000, 1_000_000),
         ],
     );
-    let mut app = test_app_with_project(project)?;
+    test_app_with_project(project)
+}
+
+#[test]
+fn multi_selection_clicks_select_range_and_toggle() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = multi_select_app()?;
     let cache = canvas::Cache::new();
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
@@ -616,28 +591,18 @@ fn multi_selection_shift_ctrl_marquee_and_group_operations_use_one_transaction()
     let program = timeline_program(&app, &cache);
     let mut state = TimelineState::default();
     seed_timeline_geometry(&program, &mut state, bounds, point(1_200_000));
-    // Plain click selects one clip and establishes the range anchor.
     let (message, _) =
         timeline_press(&program, &mut state, bounds, point(1_200_000)).ok_or("plain press")?;
     assert!(message.is_none());
-    let (message, _) = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        point(1_200_000),
-    )
-    .ok_or("release")?;
+    let (message, _) =
+        timeline_release(&program, &mut state, bounds, point(1_200_000)).ok_or("release")?;
     assert_eq!(message, Some(Message::Select(Some(ClipId::from("a")))));
     let _ = app.update(message.ok_or("select")?);
     assert_eq!(app.selected_clips, BTreeSet::from([ClipId::from("a")]));
-    // Shift-click selects the contiguous range from the anchor.
     let _ = timeline_mouse_update(
         &program,
         &mut state,
-        &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
-            iced::keyboard::Modifiers::SHIFT,
-        )),
+        &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::SHIFT)),
         bounds,
         point(4_200_000),
     );
@@ -649,13 +614,10 @@ fn multi_selection_shift_ctrl_marquee_and_group_operations_use_one_transaction()
         app.selected_clips,
         BTreeSet::from([ClipId::from("a"), ClipId::from("b"), ClipId::from("c"),])
     );
-    // Ctrl-click toggles a single clip without discarding the rest.
     let _ = timeline_mouse_update(
         &program,
         &mut state,
-        &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
-            iced::keyboard::Modifiers::CTRL,
-        )),
+        &canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::CTRL)),
         bounds,
         point(2_700_000),
     );
@@ -667,8 +629,15 @@ fn multi_selection_shift_ctrl_marquee_and_group_operations_use_one_transaction()
         app.selected_clips,
         BTreeSet::from([ClipId::from("a"), ClipId::from("c")])
     );
+    Ok(())
+}
 
-    // Group toggle and delete are single transactions over the selection.
+#[test]
+fn group_toggle_delete_and_marquee_use_single_transaction() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut app = multi_select_app()?;
+    app.selected_clips = BTreeSet::from([ClipId::from("a"), ClipId::from("c")]);
+    app.selection_anchor = Some(ClipId::from("a"));
     app.action(Action::Toggle);
     assert_eq!(app.engine.undo_depth(), 1);
     let snapshot = app.snapshot();
@@ -686,7 +655,9 @@ fn multi_selection_shift_ctrl_marquee_and_group_operations_use_one_transaction()
     app.undo()?;
     assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 3);
 
-    // Marquee drag on empty track space publishes only on release and selects intersections.
+    let cache = canvas::Cache::new();
+    let bounds = widget_bounds();
+    let viewport = app.timeline_view().viewport(bounds.width);
     app.set_timeline_tool(TimelineTool::Move);
     let program = timeline_program(&app, &cache);
     let mut state = TimelineState::default();
@@ -703,14 +674,8 @@ fn multi_selection_shift_ctrl_marquee_and_group_operations_use_one_transaction()
     assert_eq!(message, None, "motion must not publish App messages");
     assert_eq!(status, iced::event::Status::Captured);
     let _ = timeline_redraw(&program, &mut state, bounds, end);
-    let (message, _) = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        end,
-    )
-    .ok_or("marquee release")?;
+    let (message, _) =
+        timeline_release(&program, &mut state, bounds, end).ok_or("marquee release")?;
     let Some(Message::SelectMany(ids, false)) = message else {
         panic!("expected box selection, got {message:?}");
     };
@@ -860,10 +825,8 @@ fn copy_paste_attributes_preserves_keyframes_and_new_effect_ids_in_one_transacti
 }
 
 #[test]
-fn fade_handles_edit_video_and_audio_fades_without_touching_opacity_keyframes()
+fn fade_handles_edit_video_fades_without_touching_opacity_keyframes()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kerframe_core::{Animated, Keyframe};
-    // Video fade on a visual clip keeps the opacity keyframes intact.
     let mut project = project_with_clips(Rational::new(30, 1), &[("a", 1_000_000, 2_000_000)]);
     {
         let track = Arc::make_mut(&mut project.timeline.tracks[0]);
@@ -911,14 +874,7 @@ fn fade_handles_edit_video_and_audio_fades_without_touching_opacity_keyframes()
         0,
         "live preview must not mutate the project"
     );
-    let (message, _) = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        end,
-    )
-    .ok_or("fade release")?;
+    let (message, _) = timeline_release(&program, &mut state, bounds, end).ok_or("fade release")?;
     assert!(
         app.preview_override().is_none(),
         "MouseUp clears live preview"
@@ -935,7 +891,6 @@ fn fade_handles_edit_video_and_audio_fades_without_touching_opacity_keyframes()
             }
         }
     ));
-    // Message::Edit applies the single transaction on MouseUp.
     let _ = app.update(Message::Edit(
         app.snapshot().identity(),
         app.snapshot().revision(),
@@ -952,9 +907,11 @@ fn fade_handles_edit_video_and_audio_fades_without_touching_opacity_keyframes()
             Keyframe::new(1_000_000, 0.5, Default::default()),
         ])
     );
+    Ok(())
+}
 
-    // Audio fade handle edits AudioParams.fade_* on an Audio track.
-    use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata, AudioStreamInfo};
+#[test]
+fn fade_handles_edit_audio_fades_on_audio_track() -> Result<(), Box<dyn std::error::Error>> {
     let asset_id = AssetId::from("sound");
     let mut audio_project = Project::new(CanvasSettings {
         width: 64,
@@ -992,6 +949,9 @@ fn fade_handles_edit_video_and_audio_fades_without_touching_opacity_keyframes()
     ));
     audio_project.push_track(audio_track);
     let mut audio_app = test_app_with_project(audio_project)?;
+    let cache = canvas::Cache::new();
+    let bounds = widget_bounds();
+    let viewport = audio_app.timeline_view().viewport(bounds.width);
     let program = timeline_program(&audio_app, &cache);
     let mut state = TimelineState::default();
     let start = Point::new(bounds.x + viewport.time_to_x(1_000_000), bounds.y + 28.0);
@@ -1005,14 +965,8 @@ fn fade_handles_edit_video_and_audio_fades_without_touching_opacity_keyframes()
     let _ = timeline_mouse_update(&program, &mut state, &move_drag_event(end), bounds, end)
         .ok_or("audio fade move")?;
     let _ = timeline_redraw(&program, &mut state, bounds, end);
-    let (message, _) = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        end,
-    )
-    .ok_or("audio fade release")?;
+    let (message, _) =
+        timeline_release(&program, &mut state, bounds, end).ok_or("audio fade release")?;
     let Some(Message::Edit(_, _, command)) = message else {
         panic!("expected audio fade edit, got {message:?}");
     };
@@ -1316,7 +1270,7 @@ fn ui_property_series_coalesce_while_gestures_and_discrete_toggles_stay_separate
             .2
             .transform
             .opacity,
-        kerframe_core::Animated::Static(0.7)
+        Animated::Static(0.7)
     );
     // A pointer-style edit breaks the active keyboard series even for the same property.
     let identity = app.snapshot().identity();
@@ -1367,8 +1321,6 @@ fn ui_property_series_coalesce_while_gestures_and_discrete_toggles_stay_separate
 #[test]
 fn context_menus_offer_copy_paste_attributes_and_ripple_delete_gap()
 -> Result<(), Box<dyn std::error::Error>> {
-    use iced::advanced::layout;
-    use iced::advanced::widget::Tree;
     ensure_test_fonts();
     let renderer = test_renderer()?;
     let size = iced::Size::new(1100.0, 760.0);

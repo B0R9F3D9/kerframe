@@ -1,22 +1,23 @@
 use super::support::*;
 
 #[test]
-fn crossfade_speed_curve_head_and_compound_clips() {
+fn crossfade_speed_curve_forward_and_reverse_validate() {
+    let curve = || SpeedCurve {
+        points: vec![
+            SpeedPoint {
+                time_us: 0,
+                speed: 1.0,
+            },
+            SpeedPoint {
+                time_us: 1_000_000,
+                speed: 3.0,
+            },
+        ],
+    };
     let mut forward_left = media_clip("left", "a1", 0, 0, 1_000_000);
     let mut forward_right = media_clip("right", "a1", 1_000_000, 700_000, 1_000_000);
     forward_right.time_remap = TimeRemap::SpeedCurve {
-        curve: SpeedCurve {
-            points: vec![
-                SpeedPoint {
-                    time_us: 0,
-                    speed: 1.0,
-                },
-                SpeedPoint {
-                    time_us: 1_000_000,
-                    speed: 3.0,
-                },
-            ],
-        },
+        curve: curve(),
         reverse: false,
     };
     forward_left.audio.crossfade_out = Some(AudioCrossfade {
@@ -38,18 +39,7 @@ fn crossfade_speed_curve_head_and_compound_clips() {
     let mut reverse_left = media_clip("rleft", "a1", 0, 0, 1_000_000);
     let mut reverse_right = media_clip("rright", "a1", 1_000_000, 7_400_000, 1_000_000);
     reverse_right.time_remap = TimeRemap::SpeedCurve {
-        curve: SpeedCurve {
-            points: vec![
-                SpeedPoint {
-                    time_us: 0,
-                    speed: 1.0,
-                },
-                SpeedPoint {
-                    time_us: 1_000_000,
-                    speed: 3.0,
-                },
-            ],
-        },
+        curve: curve(),
         reverse: true,
     };
     reverse_left.audio.crossfade_out = Some(AudioCrossfade {
@@ -67,8 +57,10 @@ fn crossfade_speed_curve_head_and_compound_clips() {
         [],
     );
     assert!(reverse.validate().is_ok());
+}
 
-    // Compound audio clips keep valid crossfades across TrimClip repairs.
+#[test]
+fn compound_audio_clips_keep_crossfade_across_trim() {
     let inner_timeline = Timeline {
         work_area: None,
         markers: Vec::new(),
@@ -366,6 +358,39 @@ fn timeline_snapshot_diff_and_overwrite_retirement() {
     assert!(changes(engine.apply(area).unwrap().event).work_area_changed);
     assert!(changes(engine.undo().unwrap().event).work_area_changed);
     assert!(changes(engine.redo().unwrap().event).work_area_changed);
+}
+
+#[test]
+fn track_property_edits_report_track_diff_only() {
+    use kerframe_core::ProjectEvent;
+    let project = project_with_tracks(
+        vec![],
+        vec![
+            track_with("t", TrackKind::OverlayText, vec![text_clip("old", 0, 10)]),
+            track_with("audio", TrackKind::Audio, vec![]),
+        ],
+        [],
+    );
+    let mut engine = ProjectEngine::new(project).unwrap();
+    let changes = |event| match event {
+        ProjectEvent::TransactionApplied {
+            changed_entities, ..
+        }
+        | ProjectEvent::Undone {
+            changed_entities, ..
+        }
+        | ProjectEvent::Redone {
+            changed_entities, ..
+        } => changed_entities,
+        _ => panic!("expected edit event"),
+    };
+    let tx = |change| {
+        Transaction::new(
+            "edit",
+            EditSource::Human,
+            vec![EditCommand::SetProperty { change }],
+        )
+    };
     for (id, change) in [
         (
             "audio",
@@ -396,12 +421,7 @@ fn timeline_snapshot_diff_and_overwrite_retirement() {
             },
         ),
     ] {
-        let diff = changes(
-            engine
-                .apply(tx(EditCommand::SetProperty { change }))
-                .unwrap()
-                .event,
-        );
+        let diff = changes(engine.apply(tx(change)).unwrap().event);
         assert_eq!(diff.tracks, [TrackId::from(id)]);
         assert!(!diff.work_area_changed);
     }

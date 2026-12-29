@@ -9,6 +9,7 @@ use crate::preview_control::PreviewController;
 use crate::style;
 use crate::style::button_ghost;
 use crate::style::panel_container;
+use crate::theme::HexColor;
 use crate::theme::ThemeTokens;
 use iced::widget::{button, canvas, container, row, space, text};
 use iced::widget::{column, text_input};
@@ -621,7 +622,6 @@ impl App {
         let layout = crate::timeline::TrackLayout::new(&viewport, self.tokens.ui_scale);
         let s = layout.scale;
         let mut rows = column![];
-        let mut counts = [0; 3];
         let palette = [
             (C::Blue, self.tokens.nle.track_color_blue),
             (C::Teal, self.tokens.nle.track_color_teal),
@@ -634,251 +634,7 @@ impl App {
         ];
         let project = self.snapshot.project();
         for track_index in crate::timeline::display_order(project) {
-            let t = &project.timeline.tracks[track_index];
-            let (prefix, i) = match t.kind {
-                K::Video => ("V", 0),
-                K::Audio => ("A", 1),
-                K::OverlayText => ("T", 2),
-            };
-            counts[i] = project.timeline.tracks[..=track_index]
-                .iter()
-                .filter(|track| track.kind == t.kind)
-                .count();
-            let index = palette
-                .iter()
-                .position(|(c, _)| Some(c) == t.color.as_ref());
-            let marker = index.map_or(self.tokens.ui.text_muted, |i| palette[i].1);
-            let next = palette.get(index.map_or(0, |i| i + 1)).map(|(c, _)| *c);
-            let change = |change| Message::Property(Box::new(change));
-            let id = t.id.clone();
-            let name = self
-                .rename
-                .as_ref()
-                .filter(|(k, _)| k == &id)
-                .map_or(t.name.as_str(), |(_, v)| v);
-            let row_height = layout.track_height_at(track_index);
-            let handle_height = 4. * s;
-            let header_height = (row_height - handle_height).max(0.0);
-            let compact = header_height < 44. * s;
-            let input_id = track_name_input_id(&t.id);
-            let input = text_input("Track", name)
-                .id(input_id.clone())
-                .size(style::FONT_CONTROL * s)
-                .padding([2. * s, 4. * s])
-                .on_input(move |v| Message::Rename(id.clone(), v))
-                .on_submit(change(P::TrackName {
-                    track_id: t.id.clone(),
-                    name: name.into(),
-                }))
-                .style(|_, status| {
-                    let focused = matches!(status, text_input::Status::Focused { .. });
-                    let mut appearance = style::input_text(&self.tokens, focused);
-                    if matches!(status, text_input::Status::Active) {
-                        appearance.background = self.tokens.ui.bg_panel.to_iced().into();
-                        appearance.border = iced::Border::default();
-                    }
-                    appearance
-                });
-            let input = tracked_rename_input(input.into(), input_id, &t.id);
-            let color_marker = container(space())
-                .width(Length::Fixed(3. * s))
-                .height(Length::Fixed(16. * s))
-                .style(move |_| container::Style {
-                    background: Some(marker.to_iced().into()),
-                    ..container::Style::default()
-                });
-            let has_fx = !t.audio_effects.is_empty() || t.ducking.is_some();
-            let fx = container(
-                text(if has_fx { "fx" } else { "" })
-                    .size(style::FONT_HUD * s)
-                    .font(fonts::GEIST_MONO)
-                    .color(self.tokens.ui.warning.to_iced()),
-            )
-            .width(Length::Fixed(14. * s))
-            .align_x(Alignment::Center);
-            let id_button: Element<'_, Message> = button(
-                container(
-                    text(format!("{prefix}{}", counts[i]))
-                        .color(marker.to_iced())
-                        .size(style::FONT_CONTROL * s)
-                        .font(fonts::GEIST_MONO),
-                )
-                .height(Fill)
-                .align_y(Alignment::Center),
-            )
-            .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-            .padding([0., 4. * s])
-            .style(|_, st| button_ghost(&self.tokens, st))
-            .on_press(change(P::TrackColor {
-                track_id: t.id.clone(),
-                color: next,
-            }))
-            .into();
-            let lock = self.compact_button(
-                "L",
-                t.locked,
-                change(P::TrackLocked {
-                    track_id: t.id.clone(),
-                    locked: !t.locked,
-                }),
-            );
-            let mut audio_buttons: Vec<Element<'_, Message>> = Vec::new();
-            let gain: Option<Element<'_, Message>> = if t.kind == K::Audio && !compact {
-                let transport = Arc::clone(&self.transport);
-                let transport_cancel = Arc::clone(&self.transport);
-                audio_buttons.push(self.compact_button(
-                    "M",
-                    t.mute,
-                    change(P::TrackMute {
-                        track_id: t.id.clone(),
-                        mute: !t.mute,
-                    }),
-                ));
-                audio_buttons.push(self.compact_button(
-                    "S",
-                    t.solo,
-                    change(P::TrackSolo {
-                        track_id: t.id.clone(),
-                        solo: !t.solo,
-                    }),
-                ));
-                Some(
-                    canvas(GainSliderProgram {
-                        track_id: t.id.clone(),
-                        value: t.gain_db,
-                        tokens: self.tokens.clone(),
-                        controller: Arc::clone(&self.preview_controller),
-                        identity: self.snapshot.identity(),
-                        revision: self.snapshot.revision(),
-                        on_preview: Arc::new(move |track_id, gain_db| {
-                            transport.preview_track_gain(track_id, gain_db);
-                        }),
-                        on_cancel: Arc::new(move |track_id| {
-                            let _ = track_id;
-                            transport_cancel.clear_track_gain_preview();
-                        }),
-                    })
-                    .width(Length::Fixed(GAIN_SLIDER_WIDTH * s))
-                    .height(Length::Fixed(GAIN_SLIDER_HEIGHT * s))
-                    .into(),
-                )
-            } else {
-                if t.kind == K::Audio {
-                    audio_buttons.push(self.compact_button(
-                        "M",
-                        t.mute,
-                        change(P::TrackMute {
-                            track_id: t.id.clone(),
-                            mute: !t.mute,
-                        }),
-                    ));
-                    audio_buttons.push(self.compact_button(
-                        "S",
-                        t.solo,
-                        change(P::TrackSolo {
-                            track_id: t.id.clone(),
-                            solo: !t.solo,
-                        }),
-                    ));
-                }
-                None
-            };
-            let header = if compact {
-                let mut compact_row = row![color_marker, id_button, container(input).width(Fill)];
-                if t.kind != K::Audio {
-                    compact_row = compact_row.push(fx);
-                }
-                compact_row = compact_row.push(lock);
-                if t.kind == K::Audio {
-                    for button in audio_buttons {
-                        compact_row = compact_row.push(button);
-                    }
-                } else {
-                    compact_row = compact_row.push(self.compact_button(
-                        "H",
-                        t.hidden,
-                        change(P::TrackHidden {
-                            track_id: t.id.clone(),
-                            hidden: !t.hidden,
-                        }),
-                    ));
-                }
-                container(
-                    compact_row
-                        .align_y(Alignment::Center)
-                        .spacing(2. * s)
-                        .width(Fill),
-                )
-                .padding([0., 4. * s])
-                .width(Fill)
-                .height(Length::Fixed(header_height))
-                .center_y(Length::Fixed(header_height))
-            } else {
-                let title = row![color_marker, id_button, container(input).width(Fill), fx,]
-                    .align_y(Alignment::Center)
-                    .spacing(3. * s)
-                    .width(Fill);
-                let mut buttons = row![lock].align_y(Alignment::Center).spacing(3. * s);
-                for button in audio_buttons {
-                    buttons = buttons.push(button);
-                }
-                if let Some(gain) = gain {
-                    buttons = buttons.push(gain);
-                }
-                if t.kind != K::Audio {
-                    buttons = buttons.push(self.compact_button(
-                        "H",
-                        t.hidden,
-                        change(P::TrackHidden {
-                            track_id: t.id.clone(),
-                            hidden: !t.hidden,
-                        }),
-                    ));
-                }
-                container(column![title, buttons].spacing(4. * s))
-                    .padding(iced::Padding {
-                        top: 6. * s,
-                        right: 5. * s,
-                        bottom: 0.,
-                        left: 5. * s,
-                    })
-                    .width(Fill)
-                    .height(Length::Fixed(header_height))
-                    .align_y(Alignment::Start)
-            };
-            let handle: Element<'_, Message> = canvas(HeightHandleProgram {
-                track_id: t.id.clone(),
-                height: self.track_height(&t.id),
-                tokens: self.tokens.clone(),
-            })
-            .width(Fill)
-            .height(Length::Fixed(handle_height))
-            .into();
-            let divider = if layout.track_heights.divider(track_index) {
-                2. * s
-            } else {
-                0.
-            };
-            let rule = container(space())
-                .height(divider)
-                .width(Fill)
-                .style(|_| container::Style {
-                    background: Some(self.tokens.ui.border_strong.to_iced().into()),
-                    ..Default::default()
-                });
-            let row_content = column![
-                rule,
-                container(header).clip(true).height(header_height - divider),
-                handle
-            ]
-            .width(Fill)
-            .height(Length::Fixed(row_height));
-            let menu_id = t.id.clone();
-            rows = rows.push(menu::right_click_area(
-                layout.track_top(track_index),
-                row_content,
-                move |point| Message::Menu(point, None, Some(menu_id.clone()), 0),
-            ));
+            rows = rows.push(self.track_header_row(track_index, &layout, &palette, s));
         }
         container(rows)
             .clip(true)
@@ -890,6 +646,337 @@ impl App {
             })
             .into()
     }
+
+    fn track_header_row<'a>(
+        &'a self,
+        track_index: usize,
+        layout: &crate::timeline::TrackLayout,
+        palette: &[(C, HexColor); 8],
+        s: f32,
+    ) -> Element<'a, Message> {
+        let project = self.snapshot.project();
+        let t = &project.timeline.tracks[track_index];
+        let prefix = match t.kind {
+            K::Video => "V",
+            K::Audio => "A",
+            K::OverlayText => "T",
+        };
+        let count = project.timeline.tracks[..=track_index]
+            .iter()
+            .filter(|track| track.kind == t.kind)
+            .count();
+        let (marker, next) = self.track_header_palette(t, palette);
+        let name = self
+            .rename
+            .as_ref()
+            .filter(|(k, _)| k == &t.id)
+            .map_or(t.name.as_str(), |(_, v)| v);
+        let row_height = layout.track_height_at(track_index);
+        let handle_height = 4. * s;
+        let header_height = (row_height - handle_height).max(0.0);
+        let compact = header_height < 44. * s;
+        let input = self.track_name_editor(t, name, s);
+        let input = tracked_rename_input(input, track_name_input_id(&t.id), &t.id);
+        let color_marker = container(space())
+            .width(Length::Fixed(3. * s))
+            .height(Length::Fixed(16. * s))
+            .style(move |_| container::Style {
+                background: Some(marker.to_iced().into()),
+                ..container::Style::default()
+            })
+            .into();
+        let has_fx = !t.audio_effects.is_empty() || t.ducking.is_some();
+        let fx = container(
+            text(if has_fx { "fx" } else { "" })
+                .size(style::FONT_HUD * s)
+                .font(fonts::GEIST_MONO)
+                .color(self.tokens.ui.warning.to_iced()),
+        )
+        .width(Length::Fixed(14. * s))
+        .align_x(Alignment::Center)
+        .into();
+        let id_button = self.track_id_button(t, format!("{prefix}{count}"), marker, next, s);
+        let lock = self.compact_button(
+            "L",
+            t.locked,
+            Message::Property(Box::new(P::TrackLocked {
+                track_id: t.id.clone(),
+                locked: !t.locked,
+            })),
+        );
+        let (audio_buttons, gain) = self.track_audio_controls(t, compact, s);
+        let header = self.track_header_cell(TrackHeaderParts {
+            track: t,
+            color_marker,
+            id_button,
+            input,
+            fx,
+            lock,
+            audio_buttons,
+            gain,
+            compact,
+            header_height,
+            s,
+        });
+        let handle = self.track_height_handle(t, handle_height);
+        let divider = if layout.track_heights.divider(track_index) {
+            2. * s
+        } else {
+            0.
+        };
+        let rule = container(space())
+            .height(divider)
+            .width(Fill)
+            .style(|_| container::Style {
+                background: Some(self.tokens.ui.border_strong.to_iced().into()),
+                ..Default::default()
+            });
+        let row_content = column![
+            rule,
+            container(header).clip(true).height(header_height - divider),
+            handle
+        ]
+        .width(Fill)
+        .height(Length::Fixed(row_height));
+        let menu_id = t.id.clone();
+        menu::right_click_area(layout.track_top(track_index), row_content, move |point| {
+            Message::Menu(point, None, Some(menu_id.clone()), 0)
+        })
+    }
+
+    fn track_height_handle<'a>(
+        &'a self,
+        track: &kerframe_core::Track,
+        handle_height: f32,
+    ) -> Element<'a, Message> {
+        canvas(HeightHandleProgram {
+            track_id: track.id.clone(),
+            height: self.track_height(&track.id),
+            tokens: self.tokens.clone(),
+        })
+        .width(Fill)
+        .height(Length::Fixed(handle_height))
+        .into()
+    }
+
+    fn track_header_palette(
+        &self,
+        track: &kerframe_core::Track,
+        palette: &[(C, HexColor); 8],
+    ) -> (HexColor, Option<C>) {
+        let index = palette
+            .iter()
+            .position(|(color, _)| Some(color) == track.color.as_ref());
+        let marker = index.map_or(self.tokens.ui.text_muted, |i| palette[i].1);
+        let next = palette.get(index.map_or(0, |i| i + 1)).map(|(c, _)| *c);
+        (marker, next)
+    }
+
+    fn track_name_editor<'a>(
+        &'a self,
+        track: &'a kerframe_core::Track,
+        name: &str,
+        s: f32,
+    ) -> Element<'a, Message> {
+        let track_id = track.id.clone();
+        let track_name = name.to_owned();
+        let submit_track_id = track.id.clone();
+        text_input("Track", name)
+            .id(track_name_input_id(&track.id))
+            .size(style::FONT_CONTROL * s)
+            .padding([2. * s, 4. * s])
+            .on_input(move |v| Message::Rename(track_id.clone(), v))
+            .on_submit(Message::Property(Box::new(P::TrackName {
+                track_id: submit_track_id,
+                name: track_name,
+            })))
+            .style(|_, status| {
+                let focused = matches!(status, text_input::Status::Focused { .. });
+                let mut appearance = style::input_text(&self.tokens, focused);
+                if matches!(status, text_input::Status::Active) {
+                    appearance.background = self.tokens.ui.bg_panel.to_iced().into();
+                    appearance.border = iced::Border::default();
+                }
+                appearance
+            })
+            .into()
+    }
+
+    fn track_id_button<'a>(
+        &'a self,
+        track: &'a kerframe_core::Track,
+        label: String,
+        marker: HexColor,
+        next: Option<C>,
+        s: f32,
+    ) -> Element<'a, Message> {
+        button(
+            container(
+                text(label)
+                    .color(marker.to_iced())
+                    .size(style::FONT_CONTROL * s)
+                    .font(fonts::GEIST_MONO),
+            )
+            .height(Fill)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(style::COMPACT_HEIGHT * s))
+        .padding([0., 4. * s])
+        .style(|_, st| button_ghost(&self.tokens, st))
+        .on_press(Message::Property(Box::new(P::TrackColor {
+            track_id: track.id.clone(),
+            color: next,
+        })))
+        .into()
+    }
+
+    fn track_audio_controls<'a>(
+        &'a self,
+        track: &'a kerframe_core::Track,
+        compact: bool,
+        s: f32,
+    ) -> (Vec<Element<'a, Message>>, Option<Element<'a, Message>>) {
+        let mut buttons = Vec::new();
+        if track.kind != K::Audio {
+            return (buttons, None);
+        }
+        buttons.push(self.compact_button(
+            "M",
+            track.mute,
+            Message::Property(Box::new(P::TrackMute {
+                track_id: track.id.clone(),
+                mute: !track.mute,
+            })),
+        ));
+        buttons.push(self.compact_button(
+            "S",
+            track.solo,
+            Message::Property(Box::new(P::TrackSolo {
+                track_id: track.id.clone(),
+                solo: !track.solo,
+            })),
+        ));
+        if compact {
+            return (buttons, None);
+        }
+        let transport = Arc::clone(&self.transport);
+        let transport_cancel = Arc::clone(&self.transport);
+        let gain = Some(
+            canvas(GainSliderProgram {
+                track_id: track.id.clone(),
+                value: track.gain_db,
+                tokens: self.tokens.clone(),
+                controller: Arc::clone(&self.preview_controller),
+                identity: self.snapshot.identity(),
+                revision: self.snapshot.revision(),
+                on_preview: Arc::new(move |track_id, gain_db| {
+                    transport.preview_track_gain(track_id, gain_db);
+                }),
+                on_cancel: Arc::new(move |track_id| {
+                    let _ = track_id;
+                    transport_cancel.clear_track_gain_preview();
+                }),
+            })
+            .width(Length::Fixed(GAIN_SLIDER_WIDTH * s))
+            .height(Length::Fixed(GAIN_SLIDER_HEIGHT * s))
+            .into(),
+        );
+        (buttons, gain)
+    }
+
+    fn track_header_cell<'a>(&'a self, parts: TrackHeaderParts<'a>) -> Element<'a, Message> {
+        let TrackHeaderParts {
+            track,
+            color_marker,
+            id_button,
+            input,
+            fx,
+            lock,
+            audio_buttons,
+            gain,
+            compact,
+            header_height,
+            s,
+        } = parts;
+        if compact {
+            let mut compact_row = row![color_marker, id_button, container(input).width(Fill)];
+            if track.kind != K::Audio {
+                compact_row = compact_row.push(fx);
+            }
+            compact_row = compact_row.push(lock);
+            if track.kind == K::Audio {
+                for button in audio_buttons {
+                    compact_row = compact_row.push(button);
+                }
+            } else {
+                compact_row = compact_row.push(self.compact_button(
+                    "H",
+                    track.hidden,
+                    Message::Property(Box::new(P::TrackHidden {
+                        track_id: track.id.clone(),
+                        hidden: !track.hidden,
+                    })),
+                ));
+            }
+            return container(
+                compact_row
+                    .align_y(Alignment::Center)
+                    .spacing(2. * s)
+                    .width(Fill),
+            )
+            .padding([0., 4. * s])
+            .width(Fill)
+            .height(Length::Fixed(header_height))
+            .center_y(Length::Fixed(header_height))
+            .into();
+        }
+        let title = row![color_marker, id_button, container(input).width(Fill), fx,]
+            .align_y(Alignment::Center)
+            .spacing(3. * s)
+            .width(Fill);
+        let mut buttons = row![lock].align_y(Alignment::Center).spacing(3. * s);
+        for button in audio_buttons {
+            buttons = buttons.push(button);
+        }
+        if let Some(gain) = gain {
+            buttons = buttons.push(gain);
+        }
+        if track.kind != K::Audio {
+            buttons = buttons.push(self.compact_button(
+                "H",
+                track.hidden,
+                Message::Property(Box::new(P::TrackHidden {
+                    track_id: track.id.clone(),
+                    hidden: !track.hidden,
+                })),
+            ));
+        }
+        container(column![title, buttons].spacing(4. * s))
+            .padding(iced::Padding {
+                top: 6. * s,
+                right: 5. * s,
+                bottom: 0.,
+                left: 5. * s,
+            })
+            .width(Fill)
+            .height(Length::Fixed(header_height))
+            .align_y(Alignment::Start)
+            .into()
+    }
+}
+
+struct TrackHeaderParts<'a> {
+    track: &'a kerframe_core::Track,
+    color_marker: Element<'a, Message>,
+    id_button: Element<'a, Message>,
+    input: Element<'a, Message>,
+    fx: Element<'a, Message>,
+    lock: Element<'a, Message>,
+    audio_buttons: Vec<Element<'a, Message>>,
+    gain: Option<Element<'a, Message>>,
+    compact: bool,
+    header_height: f32,
+    s: f32,
 }
 
 #[cfg(test)]
@@ -902,9 +989,44 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, PoisonError};
 
-    #[test]
-    fn height_handle_ignores_outside_press_keeps_two_handles_independent_and_releases_without_cursor()
-     {
+    fn update_height(
+        program: &HeightHandleProgram,
+        state: &mut HeightHandleState,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        point: Option<(f32, f32)>,
+    ) -> Option<Option<Message>> {
+        let cursor = point.map_or(mouse::Cursor::Unavailable, |(x, y)| {
+            mouse::Cursor::Available(Point::new(x, y))
+        });
+        <HeightHandleProgram as canvas::Program<Message>>::update(
+            program, state, event, bounds, cursor,
+        )
+        .map(|action| action.into_inner().0)
+    }
+
+    fn update_gain(
+        program: &GainSliderProgram,
+        state: &mut GainSliderState,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        x: f32,
+        y: f32,
+    ) -> Option<(Option<Message>, iced::event::Status)> {
+        let cursor = mouse::Cursor::Available(Point::new(x, y));
+        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+            program, state, event, bounds, cursor,
+        )?;
+        let (message, _, status) = action.into_inner();
+        Some((message, status))
+    }
+
+    fn height_fixture() -> (
+        Rectangle,
+        canvas::Event,
+        HeightHandleProgram,
+        HeightHandleProgram,
+    ) {
         let tokens = ThemeRegistry::builtin()
             .resolve(DEFAULT_THEME_ID, &ThemeOverrides::default())
             .expect("theme");
@@ -925,115 +1047,128 @@ mod tests {
             height: 56.0,
             tokens,
         };
+        (bounds, press, program_a, program_b)
+    }
+
+    #[test]
+    fn height_handle_ignores_outside_press_and_drags_independently() {
+        let (bounds, press, program_a, program_b) = height_fixture();
         let mut state_a = HeightHandleState::default();
         let mut state_b = HeightHandleState::default();
-        // A press outside the 4px handle never starts a drag.
         assert!(
-            <HeightHandleProgram as canvas::Program<Message>>::update(
+            update_height(
                 &program_a,
                 &mut state_a,
                 &press,
                 bounds,
-                mouse::Cursor::Available(Point::new(20.0, 130.0)),
+                Some((20.0, 130.0))
             )
             .is_none()
         );
         assert!(state_a.drag.is_none());
-        // Press both handles and move each independently; motion emits no messages.
         for (program, state) in [(&program_a, &mut state_a), (&program_b, &mut state_b)] {
-            let action = <HeightHandleProgram as canvas::Program<Message>>::update(
-                program,
-                state,
-                &press,
-                bounds,
-                mouse::Cursor::Available(Point::new(20.0, 102.0)),
-            )
-            .expect("press inside handle");
-            assert!(action.into_inner().0.is_none());
+            let message =
+                update_height(program, state, &press, bounds, Some((20.0, 102.0))).expect("press");
+            assert!(message.is_none());
         }
         let motion_a = canvas::Event::Mouse(mouse::Event::CursorMoved {
             position: Point::new(20.0, 122.0),
         });
-        let action = <HeightHandleProgram as canvas::Program<Message>>::update(
+        let message = update_height(
             &program_a,
             &mut state_a,
             &motion_a,
             bounds,
-            mouse::Cursor::Available(Point::new(20.0, 122.0)),
+            Some((20.0, 122.0)),
         )
         .expect("motion a");
-        assert!(action.into_inner().0.is_none());
+        assert!(message.is_none());
         assert_eq!(state_a.preview, Some(76.0));
         assert_eq!(state_b.preview, Some(56.0));
         let motion_b = canvas::Event::Mouse(mouse::Event::CursorMoved {
             position: Point::new(20.0, 152.0),
         });
-        let action = <HeightHandleProgram as canvas::Program<Message>>::update(
+        let message = update_height(
             &program_b,
             &mut state_b,
             &motion_b,
             bounds,
-            mouse::Cursor::Available(Point::new(20.0, 152.0)),
+            Some((20.0, 152.0)),
         )
         .expect("motion b");
-        assert!(action.into_inner().0.is_none());
+        assert!(message.is_none());
         assert_eq!(state_b.preview, Some(106.0));
-        // Release without a cursor uses the last previewed height (release outside the window).
+    }
+
+    #[test]
+    fn height_handle_release_commits_preview_or_clamps_available_cursor() {
+        let (bounds, press, program_a, program_b) = height_fixture();
+        let motion_a = canvas::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(20.0, 122.0),
+        });
+        let motion_b = canvas::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(20.0, 152.0),
+        });
         let release = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
-        let action = <HeightHandleProgram as canvas::Program<Message>>::update(
+        let mut state_a = HeightHandleState::default();
+        let mut state_b = HeightHandleState::default();
+        for (program, state) in [(&program_a, &mut state_a), (&program_b, &mut state_b)] {
+            let _ = update_height(program, state, &press, bounds, Some((20.0, 102.0)));
+        }
+        let _ = update_height(
             &program_a,
             &mut state_a,
-            &release,
+            &motion_a,
             bounds,
-            mouse::Cursor::Unavailable,
-        )
-        .expect("release a");
-        let Some(Message::SetTrackHeight { track_id, height }) = action.into_inner().0 else {
+            Some((20.0, 122.0)),
+        );
+        let _ = update_height(
+            &program_b,
+            &mut state_b,
+            &motion_b,
+            bounds,
+            Some((20.0, 152.0)),
+        );
+        let message =
+            update_height(&program_a, &mut state_a, &release, bounds, None).expect("release a");
+        let Some(Message::SetTrackHeight { track_id, height }) = message else {
             panic!("expected SetTrackHeight for track a");
         };
         assert_eq!(track_id, TrackId::from("t1"));
         assert_eq!(height, 76.0);
         assert!(state_a.drag.is_none());
         assert!(state_a.preview.is_none());
-        let action = <HeightHandleProgram as canvas::Program<Message>>::update(
-            &program_b,
-            &mut state_b,
-            &release,
-            bounds,
-            mouse::Cursor::Unavailable,
-        )
-        .expect("release b");
-        let Some(Message::SetTrackHeight { track_id, height }) = action.into_inner().0 else {
+        let message =
+            update_height(&program_b, &mut state_b, &release, bounds, None).expect("release b");
+        let Some(Message::SetTrackHeight { track_id, height }) = message else {
             panic!("expected SetTrackHeight for track b");
         };
         assert_eq!(track_id, TrackId::from("t2"));
         assert_eq!(height, 106.0);
-        // A release outside the window with a late available cursor outside bounds still uses
-        // the last preview only when cursor is unavailable; available cursor is clamped.
         let mut state_c = HeightHandleState::default();
-        let _ = <HeightHandleProgram as canvas::Program<Message>>::update(
+        let _ = update_height(
             &program_a,
             &mut state_c,
             &press,
             bounds,
-            mouse::Cursor::Available(Point::new(20.0, 102.0)),
+            Some((20.0, 102.0)),
         );
-        let _ = <HeightHandleProgram as canvas::Program<Message>>::update(
+        let _ = update_height(
             &program_a,
             &mut state_c,
             &motion_a,
             bounds,
-            mouse::Cursor::Available(Point::new(20.0, 122.0)),
+            Some((20.0, 122.0)),
         );
-        let action = <HeightHandleProgram as canvas::Program<Message>>::update(
+        let message = update_height(
             &program_a,
             &mut state_c,
             &release,
             bounds,
-            mouse::Cursor::Available(Point::new(20.0, 900.0)),
+            Some((20.0, 900.0)),
         )
         .expect("release outside with cursor");
-        let Some(Message::SetTrackHeight { height, .. }) = action.into_inner().0 else {
+        let Some(Message::SetTrackHeight { height, .. }) = message else {
             panic!("expected clamped SetTrackHeight");
         };
         assert_eq!(height, 180.0);
@@ -1110,8 +1245,14 @@ mod tests {
         assert_eq!(gain_db_label(3.4), "+3 dB");
     }
 
-    #[test]
-    fn gain_slider_drag_is_zero_message_until_release_commit() {
+    struct GainFixture {
+        program: GainSliderProgram,
+        bounds: Rectangle,
+        previews: Arc<Mutex<Vec<f32>>>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    fn gain_fixture() -> GainFixture {
         let tokens = ThemeRegistry::builtin()
             .resolve(DEFAULT_THEME_ID, &ThemeOverrides::default())
             .expect("theme");
@@ -1143,31 +1284,55 @@ mod tests {
                 cancelled_for_cb.store(true, Ordering::Release);
             }),
         };
-        let bounds = Rectangle {
-            x: 10.0,
-            y: 10.0,
-            width: GAIN_SLIDER_WIDTH,
-            height: GAIN_SLIDER_HEIGHT,
-        };
-        let cursor = |x: f32, y: f32| mouse::Cursor::Available(Point::new(x, y));
-        let press = canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        let move_event = canvas::Event::Mouse(mouse::Event::CursorMoved {
-            position: Point::new(bounds.x + 50.6, bounds.y + 9.0),
-        });
-        let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
+        GainFixture {
+            program,
+            bounds: Rectangle {
+                x: 10.0,
+                y: 10.0,
+                width: GAIN_SLIDER_WIDTH,
+                height: GAIN_SLIDER_HEIGHT,
+            },
+            previews,
+            cancelled,
+        }
+    }
+
+    fn gain_press() -> canvas::Event {
+        canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+    }
+
+    fn gain_move(x: f32, bounds: Rectangle) -> canvas::Event {
+        canvas::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(x, bounds.y + 9.0),
+        })
+    }
+
+    fn gain_redraw() -> canvas::Event {
+        canvas::Event::Window(iced::window::Event::RedrawRequested(
             crate::app::tests::test_redraw_instant(),
-        ));
-        let release = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        ))
+    }
+
+    fn gain_release() -> canvas::Event {
+        canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+    }
+
+    #[test]
+    fn gain_slider_drag_previews_once_and_commits_on_release() {
+        let fixture = gain_fixture();
+        let program = fixture.program;
+        let bounds = fixture.bounds;
+        let y = bounds.y + 9.0;
         let mut state = GainSliderState::default();
-        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+        let (message, status) = update_gain(
             &program,
             &mut state,
-            &press,
+            &gain_press(),
             bounds,
-            cursor(bounds.x + 45.2, bounds.y + 9.0),
+            bounds.x + 45.2,
+            y,
         )
         .expect("press");
-        let (message, _, status) = action.into_inner();
         assert_eq!(message, None);
         assert_eq!(status, iced::event::Status::Captured);
         assert_eq!(
@@ -1175,47 +1340,50 @@ mod tests {
             Some(InteractiveEditKind::TrackGainDrag),
             "gain drag must register an interactive edit to block shortcuts/MCP"
         );
-        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+        let (message, status) = update_gain(
             &program,
             &mut state,
-            &move_event,
+            &gain_move(bounds.x + 50.6, bounds),
             bounds,
-            cursor(bounds.x + 50.6, bounds.y + 9.0),
+            bounds.x + 50.6,
+            y,
         )
         .expect("move");
-        let (message, _, status) = action.into_inner();
         assert_eq!(message, None, "slider motion must not publish App messages");
         assert_eq!(status, iced::event::Status::Captured);
         assert!(
-            previews
+            fixture
+                .previews
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_empty(),
             "preview updates are coalesced until the redraw pass"
         );
-        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+        let action = update_gain(
             &program,
             &mut state,
-            &redraw,
+            &gain_redraw(),
             bounds,
-            cursor(bounds.x + 50.6, bounds.y + 9.0),
+            bounds.x + 50.6,
+            y,
         );
         assert!(action.is_none());
-        let previews = previews
+        let previews = fixture
+            .previews
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         assert_eq!(previews.len(), 1);
         assert!((previews[0] - 12.0).abs() < 0.2, "{previews:?}");
-        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+        let (message, status) = update_gain(
             &program,
             &mut state,
-            &release,
+            &gain_release(),
             bounds,
-            cursor(bounds.x + 50.6, bounds.y + 9.0),
+            bounds.x + 50.6,
+            y,
         )
         .expect("release");
-        let (message, _, status) = action.into_inner();
         let Some(Message::CommitTrackGain { track_id, gain_db }) = message else {
             panic!("expected CommitTrackGain, got {message:?}");
         };
@@ -1223,59 +1391,70 @@ mod tests {
         assert!((gain_db - 12.0).abs() < 0.2);
         assert_eq!(status, iced::event::Status::Captured);
         assert!(program.controller.active_edit().is_none());
-        assert!(!cancelled.load(Ordering::Acquire));
+        assert!(!fixture.cancelled.load(Ordering::Acquire));
+    }
 
-        // Returning the fader to its origin cancels the transient preview without committing.
-        let action = <GainSliderProgram as canvas::Program<Message>>::update(
-            &program,
-            &mut state,
-            &press,
-            bounds,
-            cursor(bounds.x + 45.2, bounds.y + 9.0),
+    #[test]
+    fn gain_slider_return_to_origin_cancels_preview_without_commit() {
+        let fixture = gain_fixture();
+        let program = fixture.program;
+        let bounds = fixture.bounds;
+        let y = bounds.y + 9.0;
+        let mut state = GainSliderState::default();
+        assert!(
+            update_gain(
+                &program,
+                &mut state,
+                &gain_press(),
+                bounds,
+                bounds.x + 45.2,
+                y
+            )
+            .is_some()
         );
-        assert!(action.is_some());
-        let _ = <GainSliderProgram as canvas::Program<Message>>::update(
+        let _ = update_gain(
             &program,
             &mut state,
-            &move_event,
+            &gain_move(bounds.x + 50.6, bounds),
             bounds,
-            cursor(bounds.x + 50.6, bounds.y + 9.0),
+            bounds.x + 50.6,
+            y,
         );
-        let _ = <GainSliderProgram as canvas::Program<Message>>::update(
+        let _ = update_gain(
             &program,
             &mut state,
-            &redraw,
+            &gain_redraw(),
             bounds,
-            cursor(bounds.x + 50.6, bounds.y + 9.0),
+            bounds.x + 50.6,
+            y,
         );
-        let back_to_origin = canvas::Event::Mouse(mouse::Event::CursorMoved {
-            position: Point::new(bounds.x + 45.2, bounds.y + 9.0),
-        });
-        let _ = <GainSliderProgram as canvas::Program<Message>>::update(
+        let _ = update_gain(
             &program,
             &mut state,
-            &back_to_origin,
+            &gain_move(bounds.x + 45.2, bounds),
             bounds,
-            cursor(bounds.x + 45.2, bounds.y + 9.0),
+            bounds.x + 45.2,
+            y,
         );
-        let _ = <GainSliderProgram as canvas::Program<Message>>::update(
+        let _ = update_gain(
             &program,
             &mut state,
-            &redraw,
+            &gain_redraw(),
             bounds,
-            cursor(bounds.x + 45.2, bounds.y + 9.0),
+            bounds.x + 45.2,
+            y,
         );
-        let action = <GainSliderProgram as canvas::Program<Message>>::update(
+        let (message, _) = update_gain(
             &program,
             &mut state,
-            &release,
+            &gain_release(),
             bounds,
-            cursor(bounds.x + 45.2, bounds.y + 9.0),
+            bounds.x + 45.2,
+            y,
         )
         .expect("release at origin");
-        let (message, _, _) = action.into_inner();
         assert!(message.is_none());
-        assert!(cancelled.load(Ordering::Acquire));
+        assert!(fixture.cancelled.load(Ordering::Acquire));
         assert!(program.controller.active_edit().is_none());
     }
 }

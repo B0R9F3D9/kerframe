@@ -189,6 +189,11 @@ impl App {
                 "No earlier marker",
             ),
         ]);
+        self.palette_context_edits(v);
+    }
+    fn palette_context_edits(&self, v: &mut Vec<C>) {
+        let timeline = &self.snapshot.project().timeline;
+        let now = self.transport.playhead_us();
         let edit = |label, cmd: Option<EditCommand>, reason| {
             C::new(
                 label,
@@ -221,6 +226,7 @@ impl App {
             "No gap here",
         ));
     }
+
     fn palette_transport(&self, v: &mut Vec<C>) {
         let p = self.snapshot.project();
         let area = p.timeline.work_area;

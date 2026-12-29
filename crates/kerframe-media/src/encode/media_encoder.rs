@@ -632,6 +632,22 @@ fn flush_codecs_and_trailer(
     result
 }
 
+fn encode_time_bases(spec: &VideoEncodeSpec) -> Result<(AVRational, AVRational), MediaError> {
+    let fps = AVRational {
+        num: i32::try_from(spec.fps.num).map_err(|_| {
+            MediaError::InvalidData("frame rate numerator is outside FFmpeg range".to_owned())
+        })?,
+        den: i32::try_from(spec.fps.den).map_err(|_| {
+            MediaError::InvalidData("frame rate denominator is outside FFmpeg range".to_owned())
+        })?,
+    };
+    let time_base = AVRational {
+        num: fps.den,
+        den: fps.num,
+    };
+    Ok((fps, time_base))
+}
+
 impl NativeVideo {
     fn open(spec: &VideoEncodeSpec, requires_headers: bool) -> Result<Self, MediaError> {
         let (width, height) = checked_video_dimensions(spec)?;
@@ -640,18 +656,7 @@ impl NativeVideo {
             MediaError::Unsupported(format!("video encoder {} is not linked", spec.encoder))
         })?;
         let software = spec_frame_format(spec);
-        let fps = AVRational {
-            num: i32::try_from(spec.fps.num).map_err(|_| {
-                MediaError::InvalidData("frame rate numerator is outside FFmpeg range".to_owned())
-            })?,
-            den: i32::try_from(spec.fps.den).map_err(|_| {
-                MediaError::InvalidData("frame rate denominator is outside FFmpeg range".to_owned())
-            })?,
-        };
-        let time_base = AVRational {
-            num: fps.den,
-            den: fps.num,
-        };
+        let (fps, time_base) = encode_time_bases(spec)?;
         let make_context = || -> Result<AVCodecContext, MediaError> {
             let mut context = AVCodecContext::new(&codec);
             context.set_width(width);

@@ -373,14 +373,7 @@ fn render_missing_project_exits_nonzero_with_context() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> TestResult {
-    require_tool("ffmpeg")?;
-    require_tool("ffprobe")?;
-    let dir = TempDir::new("render")?;
-    let width = 160_u32;
-    let height = 90_u32;
-
+fn alpha_crop_project(dir: &TempDir, width: u32, height: u32) -> Result<Project, Box<dyn Error>> {
     let bg_path = dir.path().join("bg.mkv");
     let bg_path_string = bg_path.to_string_lossy().into_owned();
     run_checked(
@@ -460,43 +453,11 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
     fg_track.clips.push(Arc::new(fg_clip));
     project.timeline.tracks = vec![Arc::new(bg_track), Arc::new(fg_track)];
 
-    let project_path = dir.path().join("project.kerframe.json");
-    save_project_atomic(&project, &project_path)?;
-    let output_path = dir.path().join("out.mp4");
-    let diag_dir = dir.path().join("diag");
+    Ok(project)
+}
 
-    // No --encoder: exercises auto-selection with VBR (compatible with GPL and LGPL/HW encoders).
-    let render_output = Command::new(env!("CARGO_BIN_EXE_kerframe"))
-        .args(["render"])
-        .arg(&project_path)
-        .arg(&output_path)
-        .args(["--bitrate", "4000"])
-        .env("RUST_LOG", "info")
-        .env("KERFRAME_DIAGNOSTICS_DIR", &diag_dir)
-        .output()?;
-    if !render_output.status.success() {
-        return Err(format!(
-            "kerframe render failed with {}: {}",
-            render_output.status,
-            String::from_utf8_lossy(&render_output.stderr)
-        )
-        .into());
-    }
-    let diagnostics = String::from_utf8_lossy(&render_output.stderr);
-    for field in [
-        "kerframe startup banner",
-        "export_completed",
-        "decode_total_ms",
-        "composite_total_ms",
-        "encode_total_ms",
-        "bottleneck",
-    ] {
-        if !diagnostics.contains(field) {
-            return Err(format!("diagnostic log is missing `{field}`:\n{diagnostics}").into());
-        }
-    }
-
-    let exported = probe_file(&output_path)?;
+fn check_render_metadata(output_path: &Path, width: u32, height: u32) -> TestResult {
+    let exported = probe_file(output_path)?;
     if exported.metadata.width != width
         || exported.metadata.height != height
         || exported.metadata.video_codec.as_deref() != Some("h264")
@@ -520,6 +481,7 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
     if exported.metadata.fps != Some(Rational::new(30, 1)) {
         return Err(format!("expected 30 fps export, got {:?}", exported.metadata.fps).into());
     }
+
     let count_stdout = run_checked(
         ffprobe_command().args([
             "-v",
@@ -543,6 +505,10 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
         return Err(format!("expected 15 frames, ffprobe reported {frames:?}").into());
     }
 
+    Ok(())
+}
+
+fn check_cropped_overlay(output_path: &Path, width: u32, height: u32) -> TestResult {
     let frame = ffmpeg_command()
         .args([
             "-v",
@@ -558,6 +524,7 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
             "-",
         ])
         .output()?;
+
     if !frame.status.success() {
         return Err(format!(
             "failed to decode exported frame: {}",
@@ -574,6 +541,7 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
         )
         .into());
     }
+
     let pixel = |x: usize, y: usize| -> [u8; 3] {
         let offset = (y * width as usize + x) * 3;
         [rgb[offset], rgb[offset + 1], rgb[offset + 2]]
@@ -602,18 +570,23 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
         }
     }
 
+    Ok(())
+}
+
+fn check_render_bundle(dir: &TempDir, project_path: &Path, diag_dir: &Path) -> TestResult {
     // `kerframe doctor`: writes sanitized bundle zip and creates session logs in diag_dir.
     let bundle_path = dir.path().join("bundle.zip");
     let doctor_json = run_checked(
         Command::new(env!("CARGO_BIN_EXE_kerframe"))
             .args(["doctor", "--project"])
-            .arg(&project_path)
+            .arg(project_path)
             .args(["--output"])
             .arg(&bundle_path)
             .args(["--skip-encoder-probe", "--json"])
-            .env("KERFRAME_DIAGNOSTICS_DIR", &diag_dir),
+            .env("KERFRAME_DIAGNOSTICS_DIR", diag_dir),
         "kerframe doctor",
     )?;
+
     let doctor_val: serde_json::Value = serde_json::from_str(&doctor_json)?;
     if !bundle_path.exists() {
         return Err("doctor bundle zip was not created".into());
@@ -661,7 +634,64 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
         }
     }
 
-    // Internal guard mode must isolate single candidates and create no logs or recovery files.
+    Ok(())
+}
+
+#[test]
+fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> TestResult {
+    require_tool("ffmpeg")?;
+    require_tool("ffprobe")?;
+    let dir = TempDir::new("render")?;
+    let width = 160_u32;
+    let height = 90_u32;
+
+    let project = alpha_crop_project(&dir, width, height)?;
+    let project_path = dir.path().join("project.kerframe.json");
+    save_project_atomic(&project, &project_path)?;
+    let output_path = dir.path().join("out.mp4");
+    let diag_dir = dir.path().join("diag");
+
+    // No --encoder: exercises auto-selection with VBR (compatible with GPL and LGPL/HW encoders).
+    let render_output = Command::new(env!("CARGO_BIN_EXE_kerframe"))
+        .args(["render"])
+        .arg(&project_path)
+        .arg(&output_path)
+        .args(["--bitrate", "4000"])
+        .env("RUST_LOG", "info")
+        .env("KERFRAME_DIAGNOSTICS_DIR", &diag_dir)
+        .output()?;
+
+    if !render_output.status.success() {
+        return Err(format!(
+            "kerframe render failed with {}: {}",
+            render_output.status,
+            String::from_utf8_lossy(&render_output.stderr)
+        )
+        .into());
+    }
+
+    let diagnostics = String::from_utf8_lossy(&render_output.stderr);
+    for field in [
+        "kerframe startup banner",
+        "export_completed",
+        "decode_total_ms",
+        "composite_total_ms",
+        "encode_total_ms",
+        "bottleneck",
+    ] {
+        if !diagnostics.contains(field) {
+            return Err(format!("diagnostic log is missing `{field}`:\n{diagnostics}").into());
+        }
+    }
+
+    check_render_metadata(&output_path, width, height)?;
+    check_cropped_overlay(&output_path, width, height)?;
+    check_render_bundle(&dir, &project_path, &diag_dir)
+}
+
+#[test]
+fn internal_probe_workers_isolate_candidates_without_diagnostics() -> TestResult {
+    let dir = TempDir::new("probe-workers")?;
     let internal_diag = dir.path().join("internal_diag");
     let single_candidate_stdout = run_checked(
         Command::new(env!("CARGO_BIN_EXE_kerframe"))

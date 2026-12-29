@@ -1,9 +1,36 @@
 use super::*;
 use crate::{settings::Settings, theme::ThemeRegistry};
+use iced::advanced::layout;
+use iced::advanced::widget::{Operation, Tree, operation::Focusable};
+use iced::futures::StreamExt;
 use iced::keyboard::{
     Event as Keyboard, Key, Location, Modifiers,
     key::{Code, Named, Physical},
 };
+use iced::{Element, Point, Rectangle};
+
+struct FocusProbe {
+    target: iced::widget::Id,
+    bounds: Option<Rectangle>,
+    focused: bool,
+}
+
+impl Operation for FocusProbe {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&iced::widget::Id>,
+        bounds: Rectangle,
+        state: &mut dyn Focusable,
+    ) {
+        if id == Some(&self.target) {
+            self.bounds = Some(bounds);
+            self.focused = state.is_focused();
+        }
+    }
+}
 
 fn editor() -> App {
     let mut a = App::from_settings(Settings::default(), ThemeRegistry::builtin());
@@ -282,33 +309,6 @@ fn gap_requires_valid_ripple_and_split_requires_writable_track()
 
 #[test]
 fn palette_click_keeps_query_focus_and_typing_works() -> Result<(), Box<dyn std::error::Error>> {
-    use iced::advanced::layout;
-    use iced::advanced::widget::{Operation, Tree, operation::Focusable};
-    use iced::futures::StreamExt;
-    use iced::{Element, Point, Rectangle};
-
-    struct FocusProbe {
-        target: iced::widget::Id,
-        bounds: Option<Rectangle>,
-        focused: bool,
-    }
-    impl Operation for FocusProbe {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&iced::widget::Id>,
-            bounds: Rectangle,
-            state: &mut dyn Focusable,
-        ) {
-            if id == Some(&self.target) {
-                self.bounds = Some(bounds);
-                self.focused = state.is_focused();
-            }
-        }
-    }
-
     crate::app::tests::ensure_test_fonts();
     let renderer = crate::app::tests::test_renderer()?;
     let size = iced::Size::new(1000., 800.);

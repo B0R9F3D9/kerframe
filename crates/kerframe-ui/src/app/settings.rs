@@ -31,6 +31,101 @@ impl App {
 
     pub(crate) fn handle_settings_message(&mut self, message: SettingsMessage) -> Task<Message> {
         match message {
+            m @ (SettingsMessage::Open
+            | SettingsMessage::Close
+            | SettingsMessage::Search(_)
+            | SettingsMessage::FocusSearch
+            | SettingsMessage::Selected(_)
+            | SettingsMessage::Dropdown(_)
+            | SettingsMessage::Escape) => self.handle_settings_navigation_message(m),
+            m @ (SettingsMessage::SelectTab(_)
+            | SettingsMessage::ResetTab
+            | SettingsMessage::RevealLogs
+            | SettingsMessage::ExportDiagnosticBundle) => self.handle_settings_tab_message(&m),
+            m @ (SettingsMessage::ToggleShortcutSearch
+            | SettingsMessage::Record(_)
+            | SettingsMessage::SetKeymapLayout(_)
+            | SettingsMessage::EditKeymapAction(_)
+            | SettingsMessage::SaveKeymapOverride
+            | SettingsMessage::RemoveKeymapOverride(_)
+            | SettingsMessage::CancelKeymapEdit) => self.handle_settings_keymap_message(m),
+            m @ (SettingsMessage::RevertGpu
+            | SettingsMessage::Dimensions(_)
+            | SettingsMessage::Fps(_)
+            | SettingsMessage::SetMatchFirstClip(_)
+            | SettingsMessage::SetStartup(_)
+            | SettingsMessage::SetColorSpace(_)
+            | SettingsMessage::SetTheme(_)) => self.handle_settings_general_message(m),
+            m @ (SettingsMessage::ClearFavorites
+            | SettingsMessage::SetLockViewportNeutral(_)
+            | SettingsMessage::SetShowTimelineThumbnails(_)
+            | SettingsMessage::SetShowClipBadges(_)
+            | SettingsMessage::SetToastPosition(_)
+            | SettingsMessage::SetWaveformStyle(_)
+            | SettingsMessage::AddEffectFavorite
+            | SettingsMessage::RemoveEffectFavorite(_)) => {
+                self.handle_settings_appearance_message(m)
+            }
+            m @ (SettingsMessage::CopySummary
+            | SettingsMessage::CopyMcpToken
+            | SettingsMessage::CopyMcpSnippet
+            | SettingsMessage::ClearCopyNotice(_)
+            | SettingsMessage::SystemSummary(_)) => self.handle_settings_clipboard_message(m),
+            m @ (SettingsMessage::HoverEncoder(_)
+            | SettingsMessage::RefreshCache
+            | SettingsMessage::LoadingFrame
+            | SettingsMessage::OpenFile
+            | SettingsMessage::FileOpened(_)
+            | SettingsMessage::FontNames(_)
+            | SettingsMessage::DiagnosticsRefresh) => self.handle_settings_diagnostics_message(m),
+            m @ (SettingsMessage::SetGpuAdapter(_)
+            | SettingsMessage::SetZeroCopyPolicy(_)
+            | SettingsMessage::SetScrubDownscale(_)
+            | SettingsMessage::SetScrubMinScale(_)
+            | SettingsMessage::SetHwDecode(_)
+            | SettingsMessage::SetHwDecodeByCodec { .. }
+            | SettingsMessage::SetHwDecodeSessions(_)
+            | SettingsMessage::SetCpuDecodeThreads(_)
+            | SettingsMessage::SetCpuExportThreads(_)
+            | SettingsMessage::SetAutoProxyPolicy(_)
+            | SettingsMessage::SetProxyCodec(_)
+            | SettingsMessage::SetProxyScale(_)) => self.handle_settings_hardware_message(m),
+            m @ (SettingsMessage::ResetPipelineCache
+            | SettingsMessage::PipelineCacheReset(_)
+            | SettingsMessage::RerunCodecProbes
+            | SettingsMessage::CodecProbesFinished(_)) => self.handle_settings_pipeline_message(m),
+            m @ (SettingsMessage::SetLimitMode { .. }
+            | SettingsMessage::BrowseL3CacheDir
+            | SettingsMessage::BrowseProxyDir
+            | SettingsMessage::BrowseExportOutputDir
+            | SettingsMessage::PathPicked { .. }
+            | SettingsMessage::PurgeCache(_)
+            | SettingsMessage::CachePurgeFinished { .. }
+            | SettingsMessage::CacheUsageLoaded(_)) => self.handle_settings_storage_message(m),
+            m @ (SettingsMessage::SetAudioHost(_)
+            | SettingsMessage::SetAudioDevice(_)
+            | SettingsMessage::ToggleTestTone
+            | SettingsMessage::SetAudioReconnect(_)
+            | SettingsMessage::ApplyAudio
+            | SettingsMessage::AudioOutputsLoaded(_)) => self.handle_settings_audio_message(m),
+            m @ (SettingsMessage::SetDefaultPreset(_)
+            | SettingsMessage::SetExportEncoderSpeed(_)
+            | SettingsMessage::SetProgressiveDownload(_)
+            | SettingsMessage::ReloadExportTemplates
+            | SettingsMessage::ExportTemplatesLoaded(_)
+            | SettingsMessage::DeleteExportTemplate(_)
+            | SettingsMessage::ExportTemplateDeleted { .. }) => {
+                self.handle_settings_export_message(m)
+            }
+            m @ (SettingsMessage::ToggleMcpEnabled(_)
+            | SettingsMessage::SetMcpTransport(_)
+            | SettingsMessage::CommitMcpPort(_)) => self.handle_settings_mcp_message(m),
+            m @ SettingsMessage::TextChanged(..) => self.handle_settings_text_message(m),
+        }
+    }
+
+    fn handle_settings_navigation_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
             SettingsMessage::Search(query) => {
                 if let Some(a) = self.settings_modal.as_mut() {
                     a.keymap_search_recording = false;
@@ -79,29 +174,62 @@ impl App {
                 };
                 self.handle_settings_message(next)
             }
-            SettingsMessage::HoverEncoder(id) => {
-                if let Some(a) = self.settings_modal.as_mut() {
-                    a.hovered_encoder = id;
-                }
+            SettingsMessage::Open => self.open_settings_modal(false),
+            SettingsMessage::Close => {
+                self.close_settings_modal();
                 Task::none()
             }
-            SettingsMessage::RefreshCache => {
-                if let Some(a) = self.settings_modal.as_mut()
-                    && !a.cache_loading
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_tab_message(&mut self, message: &SettingsMessage) -> Task<Message> {
+        match message {
+            SettingsMessage::SelectTab(tab) => {
+                let tab = *tab;
+                let mut tasks = Vec::new();
+                if let Some(state) = self.settings_modal.as_mut() {
+                    state.tab = tab;
+                    state.keymap_search_recording = false;
+                    state.query.clear();
+                    state.keymap_editing = None;
+                    state.dropdown = false;
+                    tasks.push(iced::widget::operation::snap_to(
+                        crate::settings_modal::layout::BODY,
+                        iced::widget::scrollable::RelativeOffset::START,
+                    ));
+                    state.status = None;
+                }
+                if tab == crate::settings_modal::SettingsTab::Audio
+                    && self
+                        .settings_modal
+                        .as_ref()
+                        .is_some_and(|state| state.audio_hosts.is_empty() && !state.audio_loading)
                 {
-                    a.cache_loading = true;
-                    a.cache_status = None;
-                    a.cache_error = None;
-                    return refresh_cache_usage_task(self.hud.jobs.clone(), &a.draft);
+                    if let Some(state) = self.settings_modal.as_mut() {
+                        state.audio_loading = true;
+                    }
+                    tasks.push(refresh_audio_outputs_task());
                 }
-                Task::none()
-            }
-            SettingsMessage::LoadingFrame => {
-                if let Some(a) = self.settings_modal.as_mut() {
-                    a.loading_frame = (a.loading_frame + 1) % 4;
+                if tab == crate::settings_modal::SettingsTab::Export {
+                    tasks.push(refresh_export_templates_task());
                 }
-                Task::none()
+                Task::batch(tasks)
             }
+            SettingsMessage::ResetTab => self.reset_settings_tab(),
+            SettingsMessage::RevealLogs => self.begin_diagnostics(true),
+            SettingsMessage::ExportDiagnosticBundle => {
+                if let Some(state) = self.settings_modal.as_mut() {
+                    state.status = Some("Exporting diagnostic bundle…".to_owned());
+                }
+                self.begin_diagnostics(false)
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_keymap_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
             SettingsMessage::ToggleShortcutSearch => {
                 if let Some(a) = self.settings_modal.as_mut() {
                     a.keymap_editing = None;
@@ -134,15 +262,46 @@ impl App {
                 }
                 task
             }
-            SettingsMessage::RevertGpu => {
-                let h = self.boot_hardware.clone();
-                self.mutate_settings(None, |s| {
-                    s.hardware.gpu_adapter = h.gpu_adapter;
-                    s.hardware.zero_copy_policy = h.zero_copy_policy;
-                })
+            SettingsMessage::SetKeymapLayout(layout) => {
+                self.mutate_settings(None, |s| s.keymap_layout = layout)
             }
-            SettingsMessage::ClearFavorites => {
-                self.mutate_settings(None, |s| s.appearance.effect_favorites.clear())
+            SettingsMessage::EditKeymapAction(action) => {
+                let Some(state) = self.settings_modal.as_mut() else {
+                    return Task::none();
+                };
+                let chord = effective_chord(&state.draft, &action).unwrap_or_default();
+                state.set_text(SettingsField::KeymapAction, action.clone());
+                state.set_text(SettingsField::KeymapChord, chord);
+                state.keymap_search_recording = false;
+                state.keymap_editing = Some(action);
+                state.clear_error(SettingsField::KeymapAction);
+                state.clear_error(SettingsField::KeymapChord);
+                Task::none()
+            }
+            SettingsMessage::SaveKeymapOverride => self.save_keymap_override(),
+            SettingsMessage::RemoveKeymapOverride(action) => self.remove_keymap_override(&action),
+            SettingsMessage::CancelKeymapEdit => {
+                if let Some(state) = self.settings_modal.as_mut() {
+                    state.keymap_editing = None;
+                    state.set_text(SettingsField::KeymapAction, String::new());
+                    state.set_text(SettingsField::KeymapChord, String::new());
+                    state.clear_error(SettingsField::KeymapAction);
+                    state.clear_error(SettingsField::KeymapChord);
+                }
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_general_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
+            SettingsMessage::RevertGpu => {
+                let hardware = self.boot_hardware.clone();
+                self.mutate_settings(None, |s| {
+                    s.hardware.gpu_adapter = hardware.gpu_adapter;
+                    s.hardware.zero_copy_policy = hardware.zero_copy_policy;
+                })
             }
             SettingsMessage::Dimensions(size) => {
                 if let Some(a) = self.settings_modal.as_mut() {
@@ -171,9 +330,62 @@ impl App {
                     |c| c.fps = kerframe_core::Rational::new(n, d),
                 )
             }
-            SettingsMessage::CopySummary
+            SettingsMessage::SetMatchFirstClip(policy) => {
+                self.mutate_settings(None, |s| s.general.match_first_clip = policy)
+            }
+            SettingsMessage::SetStartup(startup) => {
+                self.mutate_settings(None, |s| s.general.startup = startup)
+            }
+            SettingsMessage::SetColorSpace(color_space) => {
+                self.mutate_settings(None, |s| s.general.default_canvas.color_space = color_space)
+            }
+            SettingsMessage::SetTheme(theme_id) => {
+                if !self.theme_registry.ids().any(|known| known == theme_id) {
+                    if let Some(state) = self.settings_modal.as_mut() {
+                        state.status = Some(format!("Unknown theme id: {theme_id}"));
+                    }
+                    return Task::none();
+                }
+                self.mutate_settings(None, |s| s.theme = theme_id)
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_appearance_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
+            SettingsMessage::ClearFavorites => {
+                self.mutate_settings(None, |s| s.appearance.effect_favorites.clear())
+            }
+            SettingsMessage::SetLockViewportNeutral(value) => {
+                self.mutate_settings(None, |s| s.lock_viewport_neutral = value)
+            }
+            SettingsMessage::SetShowTimelineThumbnails(value) => {
+                self.mutate_settings(None, |s| s.appearance.show_timeline_thumbnails = value)
+            }
+            SettingsMessage::SetShowClipBadges(value) => {
+                self.mutate_settings(None, |s| s.appearance.show_clip_badges = value)
+            }
+            SettingsMessage::SetToastPosition(value) => {
+                self.mutate_settings(None, |s| s.appearance.toast_position = value)
+            }
+            SettingsMessage::SetWaveformStyle(style) => {
+                self.mutate_settings(None, |s| s.appearance.waveform_style = style)
+            }
+            SettingsMessage::AddEffectFavorite => self.add_effect_favorite(),
+            SettingsMessage::RemoveEffectFavorite(id) => self
+                .mutate_settings(Some(SettingsField::EffectFavoriteInput), |s| {
+                    s.appearance.effect_favorites.retain(|item| item != &id)
+                }),
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_clipboard_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
+            message @ (SettingsMessage::CopySummary
             | SettingsMessage::CopyMcpToken
-            | SettingsMessage::CopyMcpSnippet => {
+            | SettingsMessage::CopyMcpSnippet) => {
                 let Some(a) = self.settings_modal.as_mut() else {
                     return Task::none();
                 };
@@ -213,6 +425,35 @@ impl App {
                 }
                 Task::none()
             }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_diagnostics_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
+            SettingsMessage::RefreshCache => {
+                if let Some(a) = self.settings_modal.as_mut()
+                    && !a.cache_loading
+                {
+                    a.cache_loading = true;
+                    a.cache_status = None;
+                    a.cache_error = None;
+                    return refresh_cache_usage_task(self.hud.jobs.clone(), &a.draft);
+                }
+                Task::none()
+            }
+            SettingsMessage::LoadingFrame => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.loading_frame = (a.loading_frame + 1) % 4;
+                }
+                Task::none()
+            }
+            SettingsMessage::HoverEncoder(id) => {
+                if let Some(a) = self.settings_modal.as_mut() {
+                    a.hovered_encoder = id;
+                }
+                Task::none()
+            }
             SettingsMessage::OpenFile => open_settings_file(self.settings.clone()),
             SettingsMessage::FileOpened(result) => {
                 if let Some(a) = self.settings_modal.as_mut() {
@@ -226,119 +467,22 @@ impl App {
                 }
                 Task::none()
             }
-            SettingsMessage::Open => self.open_settings_modal(false),
-            SettingsMessage::Close => {
-                self.close_settings_modal();
-                Task::none()
-            }
-            SettingsMessage::SelectTab(tab) => {
-                let mut tasks = Vec::new();
+            SettingsMessage::DiagnosticsRefresh => {
+                let gpu = self.gpu_slot.current().map(|context| context.diagnostics());
+                let summary = self.diagnostics_summary();
                 if let Some(state) = self.settings_modal.as_mut() {
-                    state.tab = tab;
-                    state.keymap_search_recording = false;
-                    state.query.clear();
-                    state.keymap_editing = None;
-                    state.dropdown = false;
-                    tasks.push(iced::widget::operation::snap_to(
-                        crate::settings_modal::layout::BODY,
-                        iced::widget::scrollable::RelativeOffset::START,
-                    ));
-                    state.status = None;
-                }
-                if tab == crate::settings_modal::SettingsTab::Audio
-                    && self
-                        .settings_modal
-                        .as_ref()
-                        .is_some_and(|state| state.audio_hosts.is_empty() && !state.audio_loading)
-                {
-                    if let Some(state) = self.settings_modal.as_mut() {
-                        state.audio_loading = true;
-                    }
-                    tasks.push(refresh_audio_outputs_task());
-                }
-                if tab == crate::settings_modal::SettingsTab::Export {
-                    tasks.push(refresh_export_templates_task());
-                }
-                Task::batch(tasks)
-            }
-            SettingsMessage::ResetTab => self.reset_settings_tab(),
-            SettingsMessage::CommitMcpPort(value) => {
-                if self
-                    .settings_modal
-                    .as_ref()
-                    .is_some_and(|state| state.text(SettingsField::McpLoopbackPort) == value)
-                {
-                    self.commit_mcp_port();
+                    state.gpu_diagnostics = gpu;
+                    state.diagnostics_banner = Some(summary);
+                    state.status = Some("Diagnostics refreshed.".to_owned());
                 }
                 Task::none()
             }
-            SettingsMessage::TextChanged(field, value) => self.settings_text_changed(field, &value),
-            SettingsMessage::SetMatchFirstClip(policy) => {
-                self.mutate_settings(None, |s| s.general.match_first_clip = policy)
-            }
-            SettingsMessage::SetStartup(startup) => {
-                self.mutate_settings(None, |s| s.general.startup = startup)
-            }
-            SettingsMessage::SetColorSpace(color_space) => {
-                self.mutate_settings(None, |s| s.general.default_canvas.color_space = color_space)
-            }
-            SettingsMessage::SetTheme(theme_id) => {
-                if !self.theme_registry.ids().any(|known| known == theme_id) {
-                    if let Some(state) = self.settings_modal.as_mut() {
-                        state.status = Some(format!("Unknown theme id: {theme_id}"));
-                    }
-                    return Task::none();
-                }
-                self.mutate_settings(None, |s| s.theme = theme_id)
-            }
-            SettingsMessage::SetLockViewportNeutral(value) => {
-                self.mutate_settings(None, |s| s.lock_viewport_neutral = value)
-            }
-            SettingsMessage::SetShowTimelineThumbnails(value) => {
-                self.mutate_settings(None, |s| s.appearance.show_timeline_thumbnails = value)
-            }
-            SettingsMessage::SetShowClipBadges(value) => {
-                self.mutate_settings(None, |s| s.appearance.show_clip_badges = value)
-            }
-            SettingsMessage::SetToastPosition(value) => {
-                self.mutate_settings(None, |s| s.appearance.toast_position = value)
-            }
-            SettingsMessage::SetWaveformStyle(style) => {
-                self.mutate_settings(None, |s| s.appearance.waveform_style = style)
-            }
-            SettingsMessage::AddEffectFavorite => self.add_effect_favorite(),
-            SettingsMessage::RemoveEffectFavorite(id) => self
-                .mutate_settings(Some(SettingsField::EffectFavoriteInput), |s| {
-                    s.appearance.effect_favorites.retain(|item| item != &id)
-                }),
-            SettingsMessage::SetKeymapLayout(layout) => {
-                self.mutate_settings(None, |s| s.keymap_layout = layout)
-            }
-            SettingsMessage::EditKeymapAction(action) => {
-                let Some(state) = self.settings_modal.as_mut() else {
-                    return Task::none();
-                };
-                let chord = effective_chord(&state.draft, &action).unwrap_or_default();
-                state.set_text(SettingsField::KeymapAction, action.clone());
-                state.set_text(SettingsField::KeymapChord, chord);
-                state.keymap_search_recording = false;
-                state.keymap_editing = Some(action);
-                state.clear_error(SettingsField::KeymapAction);
-                state.clear_error(SettingsField::KeymapChord);
-                Task::none()
-            }
-            SettingsMessage::SaveKeymapOverride => self.save_keymap_override(),
-            SettingsMessage::RemoveKeymapOverride(action) => self.remove_keymap_override(&action),
-            SettingsMessage::CancelKeymapEdit => {
-                if let Some(state) = self.settings_modal.as_mut() {
-                    state.keymap_editing = None;
-                    state.set_text(SettingsField::KeymapAction, String::new());
-                    state.set_text(SettingsField::KeymapChord, String::new());
-                    state.clear_error(SettingsField::KeymapAction);
-                    state.clear_error(SettingsField::KeymapChord);
-                }
-                Task::none()
-            }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_hardware_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
             SettingsMessage::SetGpuAdapter(policy) => {
                 self.mutate_settings(None, |s| s.hardware.gpu_adapter = policy)
             }
@@ -350,25 +494,6 @@ impl App {
             }
             SettingsMessage::SetScrubMinScale(scale) => {
                 self.mutate_settings(None, |s| s.hardware.scrub_min_scale = scale)
-            }
-            SettingsMessage::ResetPipelineCache => {
-                let result = self.gpu_slot.current().map_or_else(
-                    || Err("GPU context is not initialized".to_owned()),
-                    |gpu| {
-                        gpu.reset_pipeline_cache()
-                            .map_err(|error| error.to_string())
-                    },
-                );
-                self.handle_settings_message(SettingsMessage::PipelineCacheReset(result))
-            }
-            SettingsMessage::PipelineCacheReset(result) => {
-                if let Some(state) = self.settings_modal.as_mut() {
-                    state.pipeline_status = Some(match result {
-                        Ok(()) => "Pipeline cache rebuilt successfully.".to_owned(),
-                        Err(error) => format!("Pipeline reset failed: {error}"),
-                    });
-                }
-                Task::none()
             }
             SettingsMessage::SetHwDecode(policy) => {
                 self.mutate_settings(None, |s| s.hardware.hw_decode = policy)
@@ -391,6 +516,40 @@ impl App {
             }
             SettingsMessage::SetCpuExportThreads(limit) => {
                 self.mutate_settings(None, |s| s.hardware.cpu_export_threads = limit)
+            }
+            SettingsMessage::SetAutoProxyPolicy(policy) => {
+                self.mutate_settings(None, |s| s.hardware.auto_proxy_policy = policy)
+            }
+            SettingsMessage::SetProxyCodec(codec) => {
+                self.mutate_settings(None, |s| s.hardware.proxy_codec = codec)
+            }
+            SettingsMessage::SetProxyScale(scale) => {
+                self.mutate_settings(None, |s| s.hardware.proxy_scale = scale)
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_pipeline_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
+            SettingsMessage::ResetPipelineCache => {
+                let result = self.gpu_slot.current().map_or_else(
+                    || Err("GPU context is not initialized".to_owned()),
+                    |gpu| {
+                        gpu.reset_pipeline_cache()
+                            .map_err(|error| error.to_string())
+                    },
+                );
+                self.handle_settings_message(SettingsMessage::PipelineCacheReset(result))
+            }
+            SettingsMessage::PipelineCacheReset(result) => {
+                if let Some(state) = self.settings_modal.as_mut() {
+                    state.pipeline_status = Some(match result {
+                        Ok(()) => "Pipeline cache rebuilt successfully.".to_owned(),
+                        Err(error) => format!("Pipeline reset failed: {error}"),
+                    });
+                }
+                Task::none()
             }
             SettingsMessage::RerunCodecProbes => self.rerun_codec_probes(),
             SettingsMessage::CodecProbesFinished(result) => {
@@ -417,6 +576,12 @@ impl App {
                 }
                 Task::none()
             }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_storage_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
             SettingsMessage::SetLimitMode { field, manual } => self.set_limit_mode(field, manual),
             SettingsMessage::BrowseL3CacheDir => {
                 pick_directory_task(SettingsField::L3CacheDir, "L3 Cache Directory")
@@ -448,15 +613,12 @@ impl App {
                 }
                 Task::none()
             }
-            SettingsMessage::SetAutoProxyPolicy(policy) => {
-                self.mutate_settings(None, |s| s.hardware.auto_proxy_policy = policy)
-            }
-            SettingsMessage::SetProxyCodec(codec) => {
-                self.mutate_settings(None, |s| s.hardware.proxy_codec = codec)
-            }
-            SettingsMessage::SetProxyScale(scale) => {
-                self.mutate_settings(None, |s| s.hardware.proxy_scale = scale)
-            }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_audio_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
             SettingsMessage::SetAudioHost(host) => {
                 self.mutate_settings(None, |s| s.hardware.audio_host = host)
             }
@@ -486,6 +648,12 @@ impl App {
                 }
                 Task::none()
             }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_export_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
             SettingsMessage::SetDefaultPreset(preset) => {
                 self.mutate_settings(None, |s| s.export_defaults.default_preset = preset)
             }
@@ -527,29 +695,36 @@ impl App {
                 }
                 Task::none()
             }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_mcp_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
             SettingsMessage::ToggleMcpEnabled(enabled) => {
                 self.mutate_settings(None, |s| s.mcp.enabled = enabled)
             }
             SettingsMessage::SetMcpTransport(transport) => {
                 self.mutate_settings(None, |s| s.mcp.transport = transport)
             }
-            SettingsMessage::DiagnosticsRefresh => {
-                let gpu = self.gpu_slot.current().map(|context| context.diagnostics());
-                let summary = self.diagnostics_summary();
-                if let Some(state) = self.settings_modal.as_mut() {
-                    state.gpu_diagnostics = gpu;
-                    state.diagnostics_banner = Some(summary);
-                    state.status = Some("Diagnostics refreshed.".to_owned());
+            SettingsMessage::CommitMcpPort(value) => {
+                if self
+                    .settings_modal
+                    .as_ref()
+                    .is_some_and(|state| state.text(SettingsField::McpLoopbackPort) == value)
+                {
+                    self.commit_mcp_port();
                 }
                 Task::none()
             }
-            SettingsMessage::RevealLogs => self.begin_diagnostics(true),
-            SettingsMessage::ExportDiagnosticBundle => {
-                if let Some(state) = self.settings_modal.as_mut() {
-                    state.status = Some("Exporting diagnostic bundle…".to_owned());
-                }
-                self.begin_diagnostics(false)
-            }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_settings_text_message(&mut self, message: SettingsMessage) -> Task<Message> {
+        match message {
+            SettingsMessage::TextChanged(field, value) => self.settings_text_changed(field, &value),
+            _ => Task::none(),
         }
     }
 

@@ -270,34 +270,76 @@ fn redraw() -> iced::Event {
     iced::Event::Window(iced::window::Event::RedrawRequested(test_redraw_instant()))
 }
 
+fn apply_messages(app: &mut App, messages: &[Message]) {
+    for message in messages {
+        let _ = app.update(message.clone());
+    }
+}
+
+struct ScrubHarness {
+    app: App,
+    renderer: iced::Renderer,
+    widget: Element<'static, Message>,
+    tree: Tree,
+    node: layout::Node,
+}
+
+impl ScrubHarness {
+    fn new(
+        app: App,
+        field: &InspectorField,
+        editing: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        ensure_test_fonts();
+        let renderer = test_renderer()?;
+        let value = field.read(app.snapshot.project()).ok_or("field value")?;
+        let mut widget = scrub_element(&app, field, value, editing);
+        let mut tree = Tree::new(&widget);
+        let node = mount(&mut widget, &mut tree, &renderer);
+        Ok(Self {
+            app,
+            renderer,
+            widget,
+            tree,
+            node,
+        })
+    }
+
+    fn send(&mut self, event: &iced::Event, cursor: mouse::Cursor) -> (Vec<Message>, bool) {
+        send_event(
+            &mut self.widget,
+            &mut self.tree,
+            &self.node,
+            &self.renderer,
+            event,
+            cursor,
+        )
+    }
+
+    fn redraw(&mut self) -> (Vec<Message>, bool) {
+        self.send(&redraw(), mouse::Cursor::Unavailable)
+    }
+
+    fn apply(&mut self, messages: &[Message]) {
+        apply_messages(&mut self.app, messages);
+    }
+}
+
 #[test]
-fn scrub_drag_previews_locally_commits_once_and_escape_cancels()
--> Result<(), Box<dyn std::error::Error>> {
-    ensure_test_fonts();
-    let renderer = test_renderer()?;
-    let mut app = selected_app("clip")?;
+fn scrub_drag_previews_locally_and_commits_once() -> Result<(), Box<dyn std::error::Error>> {
+    let app = selected_app("clip")?;
     let clip_id = ClipId::from("clip");
     let field = InspectorField::Scale(clip_id.clone());
-    let value = field.read(app.snapshot.project()).ok_or("scale")?;
-    let mut widget = scrub_element(&app, &field, value, false);
-    let mut tree = Tree::new(&widget);
-    let node = mount(&mut widget, &mut tree, &renderer);
+    let mut harness = ScrubHarness::new(app, &field, false)?;
     let press = Point::new(30.0, 14.0);
-    let (messages, captured) = send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let (messages, captured) = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(press),
     );
     assert!(captured && messages.is_empty());
+
     let moved = Point::new(280.0, 14.0);
-    let (messages, captured) = send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let (messages, captured) = harness.send(
         &iced::Event::Mouse(mouse::Event::CursorMoved { position: moved }),
         mouse::Cursor::Unavailable,
     );
@@ -305,22 +347,19 @@ fn scrub_drag_previews_locally_commits_once_and_escape_cancels()
         captured && messages.is_empty(),
         "MouseMove must not publish"
     );
-    let (messages, _) = send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Unavailable,
-    );
+    let (messages, _) = harness.redraw();
     assert!(messages.is_empty(), "Redraw must not publish");
     assert_eq!(
-        app.active_interactive_edit().map(|edit| edit.kind),
+        harness.app.active_interactive_edit().map(|edit| edit.kind),
         Some(crate::preview_control::InteractiveEditKind::InspectorDrag)
     );
-    assert_eq!(app.engine.revision(), 0, "drag must not touch the engine");
-    assert_eq!(app.engine.undo_depth(), 0);
-    let request = app.preview_controller.current_request();
+    assert_eq!(
+        harness.app.engine.revision(),
+        0,
+        "drag must not touch the engine"
+    );
+    assert_eq!(harness.app.engine.undo_depth(), 0);
+    let request = harness.app.preview_controller.current_request();
     let preview_scale = request
         .snapshot
         .project()
@@ -334,19 +373,11 @@ fn scrub_drag_previews_locally_commits_once_and_escape_cancels()
         "preview request carries transient scale: {preview_scale:?}"
     );
 
-    let _ = send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(
         &iced::Event::Mouse(mouse::Event::CursorLeft),
         mouse::Cursor::Unavailable,
     );
-    let (messages, captured) = send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let (messages, captured) = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         mouse::Cursor::Unavailable,
     );
@@ -356,203 +387,156 @@ fn scrub_drag_previews_locally_commits_once_and_escape_cancels()
         messages[0],
         Message::InspectorCommit { gesture: true, .. }
     ));
-    for message in messages {
-        let _ = app.update(message);
-    }
-    assert_eq!(app.engine.revision(), 1);
-    assert_eq!(app.engine.undo_depth(), 1);
-    assert!(app.active_interactive_edit().is_none());
+    harness.apply(&messages);
+    assert_eq!(harness.app.engine.revision(), 1);
+    assert_eq!(harness.app.engine.undo_depth(), 1);
+    assert!(harness.app.active_interactive_edit().is_none());
+    Ok(())
+}
 
-    // Escape during a second drag cancels without a transaction.
+#[test]
+fn scrub_escape_cancels_drag_without_transaction() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("clip")?;
+    let clip_id = ClipId::from("clip");
+    let _ = app.update(Message::InspectorCommit {
+        field: InspectorField::Scale(clip_id.clone()),
+        value: 150.0,
+        gesture: true,
+    });
     let opacity = InspectorField::Opacity(clip_id.clone());
-    let value = opacity.read(app.snapshot.project()).ok_or("opacity")?;
-    let mut widget = scrub_element(&app, &opacity, value, false);
-    let mut tree = Tree::new(&widget);
-    let node = mount(&mut widget, &mut tree, &renderer);
+    let mut harness = ScrubHarness::new(app, &opacity, false)?;
     let press = Point::new(80.0, 14.0);
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(press),
     );
     let moved = Point::new(40.0, 14.0);
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(
         &iced::Event::Mouse(mouse::Event::CursorMoved { position: moved }),
         mouse::Cursor::Available(moved),
     );
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Available(moved),
-    );
-    assert!(app.active_interactive_edit().is_some());
-    let (messages, captured) = send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(&redraw(), mouse::Cursor::Available(moved));
+    assert!(harness.app.active_interactive_edit().is_some());
+    let (messages, captured) = harness.send(
         &key_event(Key::Named(Named::Escape), Modifiers::NONE),
         mouse::Cursor::Unavailable,
     );
     assert!(captured && messages.is_empty());
-    assert!(app.active_interactive_edit().is_none());
-    assert_eq!(app.engine.revision(), 1, "escape must not commit");
-    let opacity_value = app
-        .snapshot
-        .project()
-        .find_clip(&clip_id)
-        .and_then(|(_, _, clip)| match clip.transform.opacity {
-            Animated::Static(value) => Some(value),
-            Animated::Keyframed(_) => None,
-        });
+    assert!(harness.app.active_interactive_edit().is_none());
+    assert_eq!(harness.app.engine.revision(), 1, "escape must not commit");
+    let opacity_value =
+        harness
+            .app
+            .snapshot
+            .project()
+            .find_clip(&clip_id)
+            .and_then(|(_, _, clip)| match clip.transform.opacity {
+                Animated::Static(value) => Some(value),
+                Animated::Keyframed(_) => None,
+            });
     assert_eq!(opacity_value, Some(1.0));
-    let request = app.preview_controller.current_request();
+    let request = harness.app.preview_controller.current_request();
     assert_eq!(request.snapshot.revision(), 1);
     Ok(())
 }
 
 #[test]
-fn scrub_live_audio_uses_lock_free_override_and_clears_after_commit()
+fn scrub_live_audio_clip_volume_override_clears_after_commit()
 -> Result<(), Box<dyn std::error::Error>> {
-    ensure_test_fonts();
-    let renderer = test_renderer()?;
-    let mut app = selected_app("audio-clip")?;
+    let app = selected_app("audio-clip")?;
     let clip_id = ClipId::from("audio-clip");
-    let track_id = TrackId::from("a1");
-
     let field = InspectorField::AudioVolume(clip_id.clone());
-    let value = field.read(app.snapshot.project()).ok_or("volume")?;
-    let mut widget = scrub_element(&app, &field, value, false);
-    let mut tree = Tree::new(&widget);
-    let node = mount(&mut widget, &mut tree, &renderer);
+    let mut harness = ScrubHarness::new(app, &field, false)?;
     let press = Point::new(20.0, 14.0);
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(press),
     );
     let moved = Point::new(100.0, 14.0);
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(
         &iced::Event::Mouse(mouse::Event::CursorMoved { position: moved }),
         mouse::Cursor::Available(moved),
     );
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Available(moved),
-    );
-    let revision = app.snapshot.revision();
+    let _ = harness.send(&redraw(), mouse::Cursor::Available(moved));
+    let revision = harness.app.snapshot.revision();
     assert!(
-        app.transport
+        harness
+            .app
+            .transport
             .live_audio_override()
             .clip_volume(&clip_id, revision)
             .is_some_and(|volume| volume > 1.0),
         "live clip volume must be published without a transaction"
     );
-    assert_eq!(app.engine.revision(), 0);
-    let (messages, _) = send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    assert_eq!(harness.app.engine.revision(), 0);
+    let (messages, _) = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         mouse::Cursor::Available(moved),
     );
-    for message in messages {
-        let _ = app.update(message);
-    }
-    assert_eq!(app.engine.revision(), 1);
+    harness.apply(&messages);
+    assert_eq!(harness.app.engine.revision(), 1);
     assert!(
-        app.transport
+        harness
+            .app
+            .transport
             .live_audio_override()
             .clip_volume(&clip_id, revision)
             .is_none(),
         "commit clears the live override"
     );
-    let volume = app
+    let volume = harness
+        .app
         .snapshot
         .project()
         .find_clip(&clip_id)
         .map(|(_, _, clip)| clip.audio.volume.sample(0));
     assert!(volume.is_some_and(|value| value > 1.0));
+    Ok(())
+}
 
+#[test]
+fn scrub_live_audio_track_gain_override_clears_after_commit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let app = selected_app("audio-clip")?;
+    let track_id = TrackId::from("a1");
     let field = InspectorField::TrackGain(track_id.clone());
-    let value = field.read(app.snapshot.project()).ok_or("gain")?;
-    let mut widget = scrub_element(&app, &field, value, false);
-    let mut tree = Tree::new(&widget);
-    let node = mount(&mut widget, &mut tree, &renderer);
+    let mut harness = ScrubHarness::new(app, &field, false)?;
     let press = Point::new(20.0, 14.0);
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(press),
     );
     let moved = Point::new(80.0, 14.0);
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(
         &iced::Event::Mouse(mouse::Event::CursorMoved { position: moved }),
         mouse::Cursor::Available(moved),
     );
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
-        &redraw(),
-        mouse::Cursor::Available(moved),
-    );
-    let revision = app.snapshot.revision();
+    let _ = harness.send(&redraw(), mouse::Cursor::Available(moved));
+    let revision = harness.app.snapshot.revision();
     assert!(
-        app.transport
+        harness
+            .app
+            .transport
             .live_audio_override()
             .track_gain_db(&track_id, revision)
             .is_some_and(|gain| gain > 0.0)
     );
-    let (messages, _) = send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let (messages, _) = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         mouse::Cursor::Available(moved),
     );
-    for message in messages {
-        let _ = app.update(message);
-    }
-    assert_eq!(app.engine.revision(), 2);
+    harness.apply(&messages);
+    assert_eq!(harness.app.engine.revision(), 1);
     assert!(
-        app.transport
+        harness
+            .app
+            .transport
             .live_audio_override()
             .track_gain_db(&track_id, revision)
             .is_none()
     );
-    let gain = app
+    let gain = harness
+        .app
         .snapshot
         .project()
         .find_track(&track_id)
@@ -562,10 +546,7 @@ fn scrub_live_audio_uses_lock_free_override_and_clears_after_commit()
 }
 
 #[test]
-fn scrub_click_opens_text_entry_and_double_click_resets() -> Result<(), Box<dyn std::error::Error>>
-{
-    ensure_test_fonts();
-    let renderer = test_renderer()?;
+fn scrub_click_opens_text_entry_and_submits() -> Result<(), Box<dyn std::error::Error>> {
     let mut project = media_project();
     if let Some(clip) = project.track_mut(0).and_then(|track| track.clip_mut(0)) {
         clip.transform.opacity = Animated::Static(0.8);
@@ -578,23 +559,13 @@ fn scrub_click_opens_text_entry_and_double_click_resets() -> Result<(), Box<dyn 
     let field = InspectorField::Opacity(clip_id.clone());
     let value = field.read(app.snapshot.project()).ok_or("opacity")?;
     assert!((value - 80.0).abs() < 0.01);
-    let mut widget = scrub_element(&app, &field, value, false);
-    let mut tree = Tree::new(&widget);
-    let node = mount(&mut widget, &mut tree, &renderer);
+    let mut harness = ScrubHarness::new(app, &field, false)?;
     let click = Point::new(30.0, 14.0);
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(click),
     );
-    let (messages, _) = send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let (messages, _) = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         mouse::Cursor::Available(click),
     );
@@ -602,19 +573,18 @@ fn scrub_click_opens_text_entry_and_double_click_resets() -> Result<(), Box<dyn 
         messages.as_slice(),
         [Message::InspectorBeginText(InspectorField::Opacity(_))]
     ));
-    for message in messages {
-        let _ = app.update(message);
-    }
+    harness.apply(&messages);
     let key = field.key();
-    assert!(app.inspector.is_editing(&key));
-    let _ = app.update(Message::InspectorText {
+    assert!(harness.app.inspector.is_editing(&key));
+    let _ = harness.app.update(Message::InspectorText {
         field: field.clone(),
         text: "42.5".to_owned(),
     });
-    let _ = app.update(Message::InspectorSubmitText(field.clone()));
-    assert!(!app.inspector.is_editing(&key));
-    assert_eq!(app.engine.revision(), 1);
-    let opacity = app
+    let _ = harness.app.update(Message::InspectorSubmitText(field));
+    assert!(!harness.app.inspector.is_editing(&key));
+    assert_eq!(harness.app.engine.revision(), 1);
+    let opacity = harness
+        .app
         .snapshot
         .project()
         .find_clip(&clip_id)
@@ -623,16 +593,32 @@ fn scrub_click_opens_text_entry_and_double_click_resets() -> Result<(), Box<dyn 
             Animated::Keyframed(_) => None,
         });
     assert_eq!(opacity, Some(0.425));
-    let _ = app.update(Message::Undo);
+    let _ = harness.app.update(Message::Undo);
     assert_eq!(
-        app.snapshot
+        harness
+            .app
+            .snapshot
             .project()
             .find_clip(&clip_id)
             .map(|(_, _, clip)| clip.transform.opacity.sample(0)),
         Some(0.8)
     );
+    Ok(())
+}
 
-    // Invalid text does not mutate the project.
+#[test]
+fn scrub_text_entry_rejects_invalid_and_double_click_resets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut project = media_project();
+    if let Some(clip) = project.track_mut(0).and_then(|track| track.clip_mut(0)) {
+        clip.transform.opacity = Animated::Static(0.8);
+    }
+    let mut app = test_app_with_project(project)?;
+    app.show_welcome = false;
+    app.selected_clips.insert(ClipId::from("clip"));
+    app.selection_anchor = Some(ClipId::from("clip"));
+    let clip_id = ClipId::from("clip");
+    let field = InspectorField::Opacity(clip_id);
     let revision = app.engine.revision();
     let _ = app.update(Message::InspectorBeginText(field.clone()));
     let _ = app.update(Message::InspectorText {
@@ -643,32 +629,17 @@ fn scrub_click_opens_text_entry_and_double_click_resets() -> Result<(), Box<dyn 
     assert!(app.action_error().is_some());
     assert_eq!(app.engine.revision(), revision);
 
-    // Double click on the modified field publishes one reset commit.
-    let mut widget = scrub_element(&app, &field, 80.0, false);
-    let mut tree = Tree::new(&widget);
-    let node = mount(&mut widget, &mut tree, &renderer);
+    let mut harness = ScrubHarness::new(app, &field, false)?;
     let click = Point::new(30.0, 14.0);
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(click),
     );
-    send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let _ = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         mouse::Cursor::Available(click),
     );
-    let (messages, captured) = send_event(
-        &mut widget,
-        &mut tree,
-        &node,
-        &renderer,
+    let (messages, captured) = harness.send(
         &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         mouse::Cursor::Available(click),
     );
@@ -685,7 +656,7 @@ fn scrub_click_opens_text_entry_and_double_click_resets() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn inspector_tabs_apply_edits_coalesce_and_undo() -> Result<(), Box<dyn std::error::Error>> {
+fn inspector_color_grade_edits_coalesce_reset_and_undo() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = selected_app("clip")?;
     let clip_id = ClipId::from("clip");
     let _ = app.update(Message::InspectorAddColorGrade(clip_id.clone()));
@@ -747,7 +718,14 @@ fn inspector_tabs_apply_edits_coalesce_and_undo() -> Result<(), Box<dyn std::err
             .find_clip(&clip_id)
             .is_some_and(|(_, _, clip)| clip.effects.is_empty())
     );
+    Ok(())
+}
 
+#[test]
+fn inspector_scale_gesture_commit_undo_and_multiselect_primary()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("clip")?;
+    let clip_id = ClipId::from("clip");
     let _ = app.update(Message::InspectorCommit {
         field: InspectorField::Scale(clip_id.clone()),
         value: 150.0,
@@ -768,6 +746,30 @@ fn inspector_tabs_apply_edits_coalesce_and_undo() -> Result<(), Box<dyn std::err
         Some(1.0)
     );
 
+    app.selected_clips.insert(ClipId::from("clip2"));
+    let _ = app.update(Message::InspectorCommit {
+        field: InspectorField::Scale(clip_id.clone()),
+        value: 200.0,
+        gesture: true,
+    });
+    let scales = [
+        app.snapshot
+            .project()
+            .find_clip(&clip_id)
+            .map(|(_, _, clip)| clip.transform.scale.sample(0)),
+        app.snapshot
+            .project()
+            .find_clip(&ClipId::from("clip2"))
+            .map(|(_, _, clip)| clip.transform.scale.sample(0)),
+    ];
+    assert_eq!(scales, [Some(2.0), Some(1.0)]);
+    Ok(())
+}
+
+#[test]
+fn inspector_drop_shadow_reset_and_remove_effect() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("clip")?;
+    let clip_id = ClipId::from("clip");
     let _ = app.update(Message::InspectorAddEffect {
         clip_id: clip_id.clone(),
         kind: InspectorEffectKind::DropShadow,
@@ -815,30 +817,12 @@ fn inspector_tabs_apply_edits_coalesce_and_undo() -> Result<(), Box<dyn std::err
             .find_clip(&clip_id)
             .is_some_and(|(_, _, clip)| clip.effects.is_empty())
     );
+    Ok(())
+}
 
-    // Multi-selection explicitly edits the primary clip only.
-    app.selected_clips.insert(ClipId::from("clip2"));
-    let _ = app.update(Message::InspectorCommit {
-        field: InspectorField::Scale(clip_id.clone()),
-        value: 200.0,
-        gesture: true,
-    });
-    let scales = [
-        app.snapshot
-            .project()
-            .find_clip(&clip_id)
-            .map(|(_, _, clip)| clip.transform.scale.sample(0)),
-        app.snapshot
-            .project()
-            .find_clip(&ClipId::from("clip2"))
-            .map(|(_, _, clip)| clip.transform.scale.sample(0)),
-    ];
-    assert_eq!(scales, [Some(2.0), Some(1.0)]);
-
-    // Audio track/clip, FX, ducking and master bus.
-    let audio_id = ClipId::from("audio-clip");
-    app.selected_clips = std::collections::BTreeSet::from([audio_id.clone()]);
-    app.selection_anchor = Some(audio_id);
+#[test]
+fn inspector_audio_effects_ducking_and_master_bus() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("audio-clip")?;
     let a1 = TrackId::from("a1");
     let a2 = TrackId::from("a2");
     let _ = app.update(Message::InspectorAddAudioEffect {
@@ -923,8 +907,13 @@ fn inspector_tabs_apply_edits_coalesce_and_undo() -> Result<(), Box<dyn std::err
         app.snapshot.project().audio_master.true_peak_dbtp,
         Some(-2.0)
     );
+    Ok(())
+}
 
-    // Text properties and hex border color.
+#[test]
+fn inspector_text_and_hex_border_edits() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = selected_app("clip")?;
+    let clip_id = ClipId::from("clip");
     app.selected_clips = std::collections::BTreeSet::from([ClipId::from("text")]);
     app.selection_anchor = Some(ClipId::from("text"));
     let _ = app.update(Message::InspectorTextContentInput {
@@ -952,8 +941,13 @@ fn inspector_tabs_apply_edits_coalesce_and_undo() -> Result<(), Box<dyn std::err
         .find_clip(&clip_id)
         .map(|(_, _, clip)| clip.layer_params.border_color);
     assert!(border.is_some_and(|color| color.r > 0.99 && color.a > 0.49 && color.a < 0.51));
+    Ok(())
+}
 
-    // All five tabs render for selected visual, audio and empty selections.
+#[test]
+fn inspector_tabs_render_for_selected_and_empty_selection() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut app = selected_app("clip")?;
     for tab in [
         InspectorTab::Video,
         InspectorTab::Color,
@@ -981,8 +975,6 @@ fn inspector_tabs_apply_edits_coalesce_and_undo() -> Result<(), Box<dyn std::err
 
 #[test]
 fn inspector_reset_slot_does_not_shift_layout() -> Result<(), Box<dyn std::error::Error>> {
-    ensure_test_fonts();
-    let renderer = test_renderer()?;
     struct LayoutProbe {
         target: iced::widget::Id,
         control: Option<Rectangle>,
@@ -1011,6 +1003,9 @@ fn inspector_reset_slot_does_not_shift_layout() -> Result<(), Box<dyn std::error
             }
         }
     }
+
+    ensure_test_fonts();
+    let renderer = test_renderer()?;
     let measure = |opacity: f32| -> Result<(Rectangle, Rectangle), Box<dyn std::error::Error>> {
         let mut project = media_project();
         if let Some(clip) = project.track_mut(0).and_then(|track| track.clip_mut(0)) {

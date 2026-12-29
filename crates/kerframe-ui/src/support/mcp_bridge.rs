@@ -5,6 +5,7 @@ use iced::{
     futures::{StreamExt, stream},
 };
 use kerframe_core::{ApplyOutcome, CoreError, McpSettings, ProjectSnapshot, Transaction};
+use serde_json::json;
 use std::{collections::VecDeque, hash::Hash, path::PathBuf, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use zeroize::Zeroizing;
@@ -20,6 +21,7 @@ pub enum UiControlError {
 }
 
 type MutationReply = oneshot::Sender<Result<ApplyOutcome, UiControlError>>;
+
 pub enum UiMcpRequest {
     GetSnapshot {
         reply: oneshot::Sender<(Arc<ProjectSnapshot>, Option<PathBuf>)>,
@@ -63,28 +65,39 @@ impl McpBridgeStatus {
             Self::Loopback { endpoint, .. } => format!("Streamable HTTP · http://{endpoint}/mcp"),
         }
     }
+
     pub(crate) fn token(&self) -> Option<&str> {
         match self {
             Self::Loopback { token, .. } => Some(token),
             _ => None,
         }
     }
+
     pub(crate) fn snippet(&self) -> Option<String> {
-        use serde_json::json;
         let config = match self {
             Self::Socket(path) => {
                 let command = std::env::current_exe()
                     .ok()
                     .and_then(|path| path.into_os_string().into_string().ok())
                     .unwrap_or_else(|| "kerframe".to_owned());
-                json!({"command":command,"args":["--mcp-connect",path]})
+                json!({
+                    "command": command,
+                    "args": ["--mcp-connect", path],
+                })
             }
+
             Self::Loopback { endpoint, token } => {
-                json!({"type":"http","url":format!("http://{endpoint}/mcp"),"headers":{"Authorization":format!("Bearer {}",token.as_str())}})
+                json!({
+                    "type": "http",
+                    "url": format!("http://{endpoint}/mcp"),
+                    "headers": { "Authorization": format!("Bearer {}", token.as_str()) },
+                })
             }
+
             _ => return None,
         };
-        serde_json::to_string_pretty(&json!({"mcpServers":{"kerframe":config}})).ok()
+
+        serde_json::to_string_pretty(&json!({ "mcpServers": { "kerframe": config } })).ok()
     }
 }
 
@@ -140,10 +153,12 @@ impl Bridge {
         if self.settings.is_closed() {
             return McpBridgeStatus::Error("MCP supervisor unavailable".into());
         }
+
         self.settings.send_replace(Some(BridgeConfig {
             generation,
             settings: config.clone(),
         }));
+
         if config.enabled {
             McpBridgeStatus::Starting
         } else {
@@ -173,11 +188,13 @@ fn receive<T: Send + 'static>(
 // Iced messages are cloneable, but a reply channel has exactly one consumer.
 #[derive(Clone, Debug)]
 pub struct Delivery(Arc<std::sync::Mutex<Option<UiEvent>>>);
+
 impl PartialEq for Delivery {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
+
 impl std::fmt::Debug for UiEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MCP event")

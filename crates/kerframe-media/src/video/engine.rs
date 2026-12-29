@@ -1208,6 +1208,45 @@ impl MediaEngine {
         false
     }
 
+    fn record_hardware_failure(
+        &mut self,
+        key: &VideoSessionKey,
+        asset: &Asset,
+        hw_name: &'static str,
+        err: &MediaError,
+        excluded: &mut Vec<&'static str>,
+    ) -> bool {
+        tracing::warn!(
+            asset = %asset.id,
+            hw = hw_name,
+            error = %err,
+            "hardware video decode failed; trying next hardware candidate before CPU fallback"
+        );
+        self.sessions.remove(key);
+        if !excluded.contains(&hw_name) {
+            excluded.push(hw_name);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn attach_cached_pts_index(&mut self, key: &VideoSessionKey, asset_id: &AssetId) {
+        let indexed = self
+            .sessions
+            .get(key)
+            .map(|entry| (asset_id.clone(), entry.session.stream_index));
+        if let Some(indexed) = indexed
+            && let Some(index) = self
+                .pts_indexes
+                .get(&indexed)
+                .and_then(|entry| entry.index.clone())
+            && let Some(entry) = self.sessions.get_mut(key)
+        {
+            entry.session.attach_pts_index(index);
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal decoder loop threads exact/scrub mode alongside existing session inputs"
@@ -1240,19 +1279,7 @@ impl MediaEngine {
             let is_primary = self.sessions.get(&key).is_some_and(|entry| {
                 entry.session.stream_index == entry.session.primary_stream_index
             });
-            let indexed = self
-                .sessions
-                .get(&key)
-                .map(|entry| (asset.id.clone(), entry.session.stream_index));
-            if let Some(indexed) = indexed
-                && let Some(index) = self
-                    .pts_indexes
-                    .get(&indexed)
-                    .and_then(|entry| entry.index.clone())
-                && let Some(entry) = self.sessions.get_mut(&key)
-            {
-                entry.session.attach_pts_index(index);
-            }
+            self.attach_cached_pts_index(&key, &asset.id);
             let clock = self.next_clock();
             let mut stats = self.stats.get();
             let buffer_pool = &self.buffer_pool;
@@ -1299,22 +1326,12 @@ impl MediaEngine {
             drop(cpu_permit);
             match attempt {
                 Ok(frame) => {
-                    let decoder = hw_name.unwrap_or("cpu");
-                    let current_decoder = stats.video_decoder;
-                    stats.video_decoder = match current_decoder {
-                        "" | "none" => decoder,
-                        existing if existing == decoder || existing == "mixed" => existing,
-                        _ => "mixed",
-                    };
-                    if hw_name.is_none()
-                        && let Some(candidate) = runtime_failure_reason.or(fallback_reason)
-                    {
-                        stats.decoder_fallback_reason =
-                            Some(crate::video::hwaccel::merge_fallback_reason(
-                                stats.decoder_fallback_reason,
-                                candidate,
-                            ));
-                    }
+                    record_video_decode_success(
+                        &mut stats,
+                        hw_name,
+                        fallback_reason,
+                        runtime_failure_reason,
+                    );
                     self.stats.set(stats);
                     return Ok((frame, is_primary));
                 }
@@ -1335,18 +1352,9 @@ impl MediaEngine {
                         self.stats.set(stats);
                         return Err(err);
                     };
-                    tracing::warn!(
-                        asset = %asset.id,
-                        hw = hw_name,
-                        error = %err,
-                        "hardware video decode failed; trying next hardware candidate before CPU fallback"
-                    );
                     runtime_failure_reason = Some("hardware decode failed; software fallback");
                     self.stats.set(stats);
-                    self.sessions.remove(&key);
-                    if !excluded.contains(&hw_name) {
-                        excluded.push(hw_name);
-                    } else {
+                    if self.record_hardware_failure(&key, asset, hw_name, &err, &mut excluded) {
                         return Err(err);
                     }
                 }
@@ -1494,6 +1502,39 @@ impl MediaEngine {
         self.decode_frames(request, cancel)
     }
 
+    fn prepare_offset_video_context(
+        &mut self,
+        request: &FrameRequest<'_>,
+    ) -> Result<Option<(PathBuf, SourceFingerprint, StreamResolution)>, MediaError> {
+        if request.asset.kind != AssetKind::Video {
+            return Ok(None);
+        }
+        ensure_online(request.asset)?;
+        self.poll_pts_index_jobs();
+        let (path, fingerprint) = self.prepare_video_source(request.asset)?;
+        let resolution = self
+            .resolve_request_resolution(
+                request.asset,
+                &path,
+                &fingerprint,
+                request.stream_index,
+                request.virtual_lane,
+                request.virtual_lane_slot,
+            )
+            .unwrap_or_else(|error| {
+                tracing::debug!(
+                    asset = %request.asset.id,
+                    error = %error,
+                    "video stream metadata unavailable before offset decode"
+                );
+                StreamResolution {
+                    is_primary: request.stream_index.is_none(),
+                    index: None,
+                }
+            });
+        Ok(Some((path, fingerprint, resolution)))
+    }
+
     fn decode_frames(
         &mut self,
         request: &FrameRequest<'_>,
@@ -1521,34 +1562,7 @@ impl MediaEngine {
             )));
         }
         let step_us = frame_period_us(request.asset.metadata.fps);
-        let video_context = if request.asset.kind == AssetKind::Video {
-            ensure_online(request.asset)?;
-            self.poll_pts_index_jobs();
-            let (path, fingerprint) = self.prepare_video_source(request.asset)?;
-            let resolution = self
-                .resolve_request_resolution(
-                    request.asset,
-                    &path,
-                    &fingerprint,
-                    request.stream_index,
-                    request.virtual_lane,
-                    request.virtual_lane_slot,
-                )
-                .unwrap_or_else(|error| {
-                    tracing::debug!(
-                        asset = %request.asset.id,
-                        error = %error,
-                        "video stream metadata unavailable before offset decode"
-                    );
-                    StreamResolution {
-                        is_primary: request.stream_index.is_none(),
-                        index: None,
-                    }
-                });
-            Some((path, fingerprint, resolution))
-        } else {
-            None
-        };
+        let video_context = self.prepare_offset_video_context(request)?;
         let index = video_context
             .as_ref()
             .and_then(|(_, _, resolution)| resolution.index.as_ref());
@@ -1622,6 +1636,29 @@ impl FrameProvider for MediaEngine {
 
     fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
         self.decode_frames(request, None)
+    }
+}
+
+fn record_video_decode_success(
+    stats: &mut DecodeStats,
+    hw_name: Option<&'static str>,
+    fallback_reason: Option<&'static str>,
+    runtime_failure_reason: Option<&'static str>,
+) {
+    let decoder = hw_name.unwrap_or("cpu");
+    let current_decoder = stats.video_decoder;
+    stats.video_decoder = match current_decoder {
+        "" | "none" => decoder,
+        existing if existing == decoder || existing == "mixed" => existing,
+        _ => "mixed",
+    };
+    if hw_name.is_none()
+        && let Some(candidate) = runtime_failure_reason.or(fallback_reason)
+    {
+        stats.decoder_fallback_reason = Some(crate::video::hwaccel::merge_fallback_reason(
+            stats.decoder_fallback_reason,
+            candidate,
+        ));
     }
 }
 

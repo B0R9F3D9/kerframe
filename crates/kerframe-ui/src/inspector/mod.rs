@@ -1331,161 +1331,111 @@ fn effect_stage(kind: &EffectKind) -> u8 {
     }
 }
 
-fn reset_effect_commands(clip: &Clip, effect: &Effect) -> Vec<EditCommand> {
-    let clip_id = clip.id.clone();
-    let effect_id = effect.id.clone();
-    fn push_scalar(
-        commands: &mut Vec<EditCommand>,
-        clip_id: &ClipId,
-        effect_id: &EffectId,
-        param: EffectParam,
-        value: f32,
-    ) {
-        commands.push(EditCommand::SetProperty {
+struct EffectResetBuilder {
+    clip_id: ClipId,
+    effect_id: EffectId,
+    commands: Vec<EditCommand>,
+}
+
+impl EffectResetBuilder {
+    fn new(clip_id: &ClipId, effect_id: &EffectId) -> Self {
+        Self {
+            clip_id: clip_id.clone(),
+            effect_id: effect_id.clone(),
+            commands: Vec::new(),
+        }
+    }
+
+    fn scalar(&mut self, param: EffectParam, value: f32) {
+        self.commands.push(EditCommand::SetProperty {
             change: PropertyChange::EffectParam {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
+                clip_id: self.clip_id.clone(),
+                effect_id: self.effect_id.clone(),
                 param,
                 value,
             },
         });
     }
-    fn push_color(
-        commands: &mut Vec<EditCommand>,
-        clip_id: &ClipId,
-        effect_id: &EffectId,
-        param: EffectParam,
-        value: [f32; 3],
-    ) {
-        commands.push(EditCommand::SetProperty {
+
+    fn color(&mut self, param: EffectParam, value: [f32; 3]) {
+        self.commands.push(EditCommand::SetProperty {
             change: PropertyChange::EffectColorParam {
-                clip_id: clip_id.clone(),
-                effect_id: effect_id.clone(),
+                clip_id: self.clip_id.clone(),
+                effect_id: self.effect_id.clone(),
                 param,
                 value,
             },
         });
     }
-    let mut commands = Vec::new();
+
+    fn key_color(&mut self, value: Rgba) {
+        self.commands.push(EditCommand::SetProperty {
+            change: PropertyChange::EffectKeyColor {
+                clip_id: self.clip_id.clone(),
+                effect_id: self.effect_id.clone(),
+                value,
+            },
+        });
+    }
+
+    fn clear_lut(&mut self) {
+        self.commands.push(EditCommand::SetProperty {
+            change: PropertyChange::EffectLutAssetId {
+                clip_id: self.clip_id.clone(),
+                effect_id: self.effect_id.clone(),
+                asset_id: None,
+            },
+        });
+    }
+}
+
+fn reset_effect_commands(clip: &Clip, effect: &Effect) -> Vec<EditCommand> {
+    let mut builder = EffectResetBuilder::new(&clip.id, &effect.id);
     match &effect.kind {
         EffectKind::DualKawaseBlur { .. } => {
-            push_scalar(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Radius,
-                3.0,
-            );
+            builder.scalar(EffectParam::Radius, 3.0);
         }
         EffectKind::DropShadow { .. } => {
-            push_scalar(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::OffsetX,
-                4.0,
-            );
-            push_scalar(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::OffsetY,
-                4.0,
-            );
-            push_scalar(&mut commands, &clip_id, &effect_id, EffectParam::Blur, 8.0);
-            push_scalar(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Opacity,
-                0.5,
-            );
+            for (param, value) in [
+                (EffectParam::OffsetX, 4.0),
+                (EffectParam::OffsetY, 4.0),
+                (EffectParam::Blur, 8.0),
+                (EffectParam::Opacity, 0.5),
+            ] {
+                builder.scalar(param, value);
+            }
         }
         EffectKind::ColorGrade { .. } => {
-            push_scalar(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Exposure,
-                0.0,
-            );
-            push_scalar(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Contrast,
-                1.0,
-            );
-            push_scalar(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Saturation,
-                1.0,
-            );
-            push_scalar(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Temperature,
-                0.0,
-            );
-            push_scalar(&mut commands, &clip_id, &effect_id, EffectParam::Tint, 0.0);
-            push_color(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Lift,
-                [0.0; 3],
-            );
-            push_color(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Gamma,
-                [1.0; 3],
-            );
-            push_color(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Gain,
-                [1.0; 3],
-            );
-            commands.push(EditCommand::SetProperty {
-                change: PropertyChange::EffectLutAssetId {
-                    clip_id,
-                    effect_id,
-                    asset_id: None,
-                },
-            });
+            for (param, value) in [
+                (EffectParam::Exposure, 0.0),
+                (EffectParam::Contrast, 1.0),
+                (EffectParam::Saturation, 1.0),
+                (EffectParam::Temperature, 0.0),
+                (EffectParam::Tint, 0.0),
+            ] {
+                builder.scalar(param, value);
+            }
+            for (param, value) in [
+                (EffectParam::Lift, [0.0; 3]),
+                (EffectParam::Gamma, [1.0; 3]),
+                (EffectParam::Gain, [1.0; 3]),
+            ] {
+                builder.color(param, value);
+            }
+            builder.clear_lut();
         }
         EffectKind::ChromaKey { .. } => {
-            commands.push(EditCommand::SetProperty {
-                change: PropertyChange::EffectKeyColor {
-                    clip_id: clip_id.clone(),
-                    effect_id: effect_id.clone(),
-                    value: Rgba::new(0.0, 1.0, 0.0, 1.0),
-                },
-            });
-            push_scalar(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Similarity,
-                0.1,
-            );
-            push_scalar(
-                &mut commands,
-                &clip_id,
-                &effect_id,
-                EffectParam::Smoothness,
-                0.1,
-            );
-            push_scalar(&mut commands, &clip_id, &effect_id, EffectParam::Spill, 0.5);
+            builder.key_color(Rgba::new(0.0, 1.0, 0.0, 1.0));
+            for (param, value) in [
+                (EffectParam::Similarity, 0.1),
+                (EffectParam::Smoothness, 0.1),
+                (EffectParam::Spill, 0.5),
+            ] {
+                builder.scalar(param, value);
+            }
         }
     }
-    commands
+    builder.commands
 }
 
 fn hex_color_for(project: &Project, target: &HexColorTarget) -> Option<Rgba> {

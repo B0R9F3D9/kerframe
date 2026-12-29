@@ -5,6 +5,8 @@ allow-panic-in-tests = true
 allow-print-in-tests = true
 
 max-fn-params-bools = 3
+too-many-lines-threshold = 100
+cognitive-complexity-threshold = 25
 
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic serialized maps or rustc_hash::FxHashMap for hot caches" },

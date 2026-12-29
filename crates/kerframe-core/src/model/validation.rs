@@ -633,6 +633,12 @@ impl Project {
     }
 
     fn validate_clip(&self, track_kind: TrackKind, clip: &Clip) -> Result<(), CoreError> {
+        self.validate_clip_bounds(clip)?;
+        self.validate_clip_properties(clip)?;
+        self.validate_clip_content(track_kind, clip)
+    }
+
+    fn validate_clip_bounds(&self, clip: &Clip) -> Result<(), CoreError> {
         if clip.id.as_str().is_empty() {
             return Err(CoreError::validation("clip id must not be empty"));
         }
@@ -686,21 +692,10 @@ impl Project {
                 clip.id
             )));
         }
-        clip.transform.validate(clip.duration)?;
-        clip.crop.validate()?;
-        if clip.video_fade_in_us < 0 || clip.video_fade_out_us < 0 {
-            return Err(CoreError::validation(format!(
-                "clip {} video fades must be non-negative",
-                clip.id
-            )));
-        }
-        clip.layer_params.validate(clip.duration)?;
-        clip.mask
-            .as_ref()
-            .map_or(Ok(()), |mask| mask.validate(clip.duration))?;
-        clip.audio.validate(clip.duration)?;
-        validate_time_stretch(clip)?;
-        self.validate_effects(clip)?;
+        Ok(())
+    }
+
+    fn validate_clip_content(&self, track_kind: TrackKind, clip: &Clip) -> Result<(), CoreError> {
         match &clip.content {
             ClipContent::Media { asset_id } => {
                 self.validate_media_clip(track_kind, clip, asset_id)?;
@@ -752,6 +747,24 @@ impl Project {
             }
         }
         Ok(())
+    }
+
+    fn validate_clip_properties(&self, clip: &Clip) -> Result<(), CoreError> {
+        clip.transform.validate(clip.duration)?;
+        clip.crop.validate()?;
+        if clip.video_fade_in_us < 0 || clip.video_fade_out_us < 0 {
+            return Err(CoreError::validation(format!(
+                "clip {} video fades must be non-negative",
+                clip.id
+            )));
+        }
+        clip.layer_params.validate(clip.duration)?;
+        clip.mask
+            .as_ref()
+            .map_or(Ok(()), |mask| mask.validate(clip.duration))?;
+        clip.audio.validate(clip.duration)?;
+        validate_time_stretch(clip)?;
+        self.validate_effects(clip)
     }
 
     fn validate_media_clip(
@@ -1245,7 +1258,7 @@ mod tests {
     }
 
     #[test]
-    fn effect_limits_clip_lookahead_and_pitch_speed_are_validated() {
+    fn effect_limits_and_track_effect_cap_are_validated() {
         let invalid = [
             AudioEffect::Eq3Band {
                 low_db: f32::NAN,
@@ -1308,7 +1321,11 @@ mod tests {
             .audio_effects
             .truncate(MAX_AUDIO_EFFECTS);
         assert!(project.validate().is_ok());
+    }
 
+    #[test]
+    fn clip_lookahead_and_pitch_speed_are_validated() {
+        let mut project = audio_project(1.0, AudioTimeStretch::Varispeed);
         let limiter = AudioEffect::PeakLimiter {
             ceiling_dbfs: -1.0,
             release_ms: 50.0,

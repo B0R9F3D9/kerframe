@@ -205,6 +205,64 @@ impl<'a> Form<'a> {
         let t = self.t;
         let s = t.ui_scale;
         let c = &self.state.config;
+        let paths = self.output_paths();
+        let formats = segments(
+            t,
+            [
+                ("MP4", ExportContainer::Mp4, None),
+                ("MKV", ExportContainer::Mkv, None),
+                ("MOV", ExportContainer::Mov, None),
+                ("WebM", ExportContainer::Webm, None),
+            ],
+            c.container,
+            M::ContainerChanged,
+        );
+        let reason = self
+            .project
+            .timeline
+            .work_area
+            .is_none()
+            .then(|| "Set work area (I/O) first".to_owned());
+        let range = segments(
+            t,
+            [("Whole Timeline", false, None), ("Work Area", true, reason)],
+            c.range.is_some(),
+            |work| {
+                if work {
+                    M::RangeWorkArea
+                } else {
+                    M::RangeWhole
+                }
+            },
+        );
+        let duration = text(crate::timeline::format_timecode_us(
+            self.state.duration_us(self.project),
+        ))
+        .size(11. * s)
+        .font(fonts::GEIST_MONO)
+        .color(t.ui.text_secondary.to_iced());
+
+        let format = self.line().push(self.unit("Format")).push(formats);
+        let range = self
+            .line()
+            .push(self.unit("Range"))
+            .push(range)
+            .push(duration);
+        let choices: View = if self.compact {
+            column![format, range].spacing(6. * s).into()
+        } else {
+            row![format, iced::widget::space::horizontal(), range].into()
+        };
+
+        column![paths, choices, divider(t, false), self.tabs()]
+            .spacing(9. * s)
+            .padding([10. * s, 20. * s])
+            .width(Fill)
+            .into()
+    }
+    fn output_paths(&self) -> View<'a> {
+        let t = self.t;
+        let s = t.ui_scale;
         let (directory, name) = self.state.output_parts();
         let input = |placeholder: &str, value: &str| {
             text_input(placeholder, value)
@@ -265,59 +323,7 @@ impl<'a> Form<'a> {
             .into()
         };
 
-        let formats = segments(
-            t,
-            [
-                ("MP4", ExportContainer::Mp4, None),
-                ("MKV", ExportContainer::Mkv, None),
-                ("MOV", ExportContainer::Mov, None),
-                ("WebM", ExportContainer::Webm, None),
-            ],
-            c.container,
-            M::ContainerChanged,
-        );
-        let reason = self
-            .project
-            .timeline
-            .work_area
-            .is_none()
-            .then(|| "Set work area (I/O) first".to_owned());
-        let range = segments(
-            t,
-            [("Whole Timeline", false, None), ("Work Area", true, reason)],
-            c.range.is_some(),
-            |work| {
-                if work {
-                    M::RangeWorkArea
-                } else {
-                    M::RangeWhole
-                }
-            },
-        );
-        let duration = text(crate::timeline::format_timecode_us(
-            self.state.duration_us(self.project),
-        ))
-        .size(11. * s)
-        .font(fonts::GEIST_MONO)
-        .color(t.ui.text_secondary.to_iced());
-
-        let format = self.line().push(self.unit("Format")).push(formats);
-        let range = self
-            .line()
-            .push(self.unit("Range"))
-            .push(range)
-            .push(duration);
-        let choices: View = if self.compact {
-            column![format, range].spacing(6. * s).into()
-        } else {
-            row![format, iced::widget::space::horizontal(), range].into()
-        };
-
-        column![paths, choices, divider(t, false), self.tabs()]
-            .spacing(9. * s)
-            .padding([10. * s, 20. * s])
-            .width(Fill)
-            .into()
+        paths
     }
 
     fn tabs(&self) -> View<'a> {
@@ -700,32 +706,12 @@ impl<'a> Form<'a> {
             t,
             [
                 ("Fast", ResampleQuality::Fast, disabled.clone()),
-                (
-                    "High Quality",
-                    ResampleQuality::HighQuality,
-                    disabled.clone(),
-                ),
+                ("High Quality", ResampleQuality::HighQuality, disabled),
             ],
             c.resample_quality,
             M::ResampleQualityChanged,
         );
-        let custom = matches!(c.keyframe_interval, KeyframeInterval::Frames(_));
-        let mut interval = self
-            .line()
-            .push(self.unit(if custom { "Custom" } else { "Auto" }))
-            .push(self.switch(custom, M::KeyframeEnabledToggled, disabled.clone()));
-        if custom {
-            interval = interval
-                .push(self.numeric_input(
-                    "auto",
-                    &a.keyframe_text,
-                    76.,
-                    M::KeyframeChanged,
-                    disabled,
-                ))
-                .push(self.unit("frames"));
-        }
-
+        let interval = self.advanced_interval();
         let mut section = section
             .push(self.field("Profile & level", "", profile))
             .push(self.field("Encoder speed", "", speed))
@@ -757,6 +743,30 @@ impl<'a> Form<'a> {
         }
 
         section.into()
+    }
+
+    fn advanced_interval(&self) -> View<'a> {
+        let a = self.state;
+        let c = &a.config;
+        let disabled = (!c.include_video).then(|| "Video stream is disabled".to_owned());
+        let custom = matches!(c.keyframe_interval, KeyframeInterval::Frames(_));
+        let mut interval = self
+            .line()
+            .push(self.unit(if custom { "Custom" } else { "Auto" }))
+            .push(self.switch(custom, M::KeyframeEnabledToggled, disabled.clone()));
+        if custom {
+            interval = interval
+                .push(self.numeric_input(
+                    "auto",
+                    &a.keyframe_text,
+                    76.,
+                    M::KeyframeChanged,
+                    disabled,
+                ))
+                .push(self.unit("frames"));
+        }
+
+        interval.into()
     }
 
     fn options(&self) -> View<'a> {

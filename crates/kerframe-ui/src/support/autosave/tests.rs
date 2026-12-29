@@ -20,7 +20,6 @@ fn edit() -> JournalOp {
 }
 
 fn rolling_count(root: &Path) -> usize {
-    let autosaves = root.join("autosaves");
     fn walk(dir: &Path) -> usize {
         let Ok(entries) = fs::read_dir(dir) else {
             return 0;
@@ -33,6 +32,8 @@ fn rolling_count(root: &Path) -> usize {
             })
             .sum()
     }
+
+    let autosaves = root.join("autosaves");
     walk(&autosaves)
 }
 

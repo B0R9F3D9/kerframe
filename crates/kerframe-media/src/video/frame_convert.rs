@@ -349,34 +349,16 @@ fn convert_planes(
                 native_color(color, ffi::AV_PIX_FMT_YUV420P10LE),
             ))
         }
-        ffi::AV_PIX_FMT_RGBA => {
-            let row = checked_mul(width, 4, "RGBA row size")?;
+        ffi::AV_PIX_FMT_RGBA
+        | ffi::AV_PIX_FMT_BGRA
+        | ffi::AV_PIX_FMT_ARGB
+        | ffi::AV_PIX_FMT_ABGR => {
+            let Some((pixel_format, row_label)) = packed_rgba_format(format) else {
+                return convert_to_rgba(frame, format, color, pool);
+            };
+            let row = checked_mul(width, 4, row_label)?;
             Ok((
-                PixelFormat::Rgba,
-                native_planes(frame, &[(row, height, 1)], pool)?,
-                native_color(color, format),
-            ))
-        }
-        ffi::AV_PIX_FMT_BGRA => {
-            let row = checked_mul(width, 4, "BGRA row size")?;
-            Ok((
-                PixelFormat::Bgra,
-                native_planes(frame, &[(row, height, 1)], pool)?,
-                native_color(color, format),
-            ))
-        }
-        ffi::AV_PIX_FMT_ARGB => {
-            let row = checked_mul(width, 4, "ARGB row size")?;
-            Ok((
-                PixelFormat::Argb,
-                native_planes(frame, &[(row, height, 1)], pool)?,
-                native_color(color, format),
-            ))
-        }
-        ffi::AV_PIX_FMT_ABGR => {
-            let row = checked_mul(width, 4, "ABGR row size")?;
-            Ok((
-                PixelFormat::Abgr,
+                pixel_format,
                 native_planes(frame, &[(row, height, 1)], pool)?,
                 native_color(color, format),
             ))
@@ -387,6 +369,16 @@ fn convert_planes(
             native_color(color, format),
         )),
         other => convert_to_rgba(frame, other, color, pool),
+    }
+}
+
+fn packed_rgba_format(format: ffi::AVPixelFormat) -> Option<(PixelFormat, &'static str)> {
+    match format {
+        ffi::AV_PIX_FMT_RGBA => Some((PixelFormat::Rgba, "RGBA row size")),
+        ffi::AV_PIX_FMT_BGRA => Some((PixelFormat::Bgra, "BGRA row size")),
+        ffi::AV_PIX_FMT_ARGB => Some((PixelFormat::Argb, "ARGB row size")),
+        ffi::AV_PIX_FMT_ABGR => Some((PixelFormat::Abgr, "ABGR row size")),
+        _ => None,
     }
 }
 
@@ -601,6 +593,64 @@ impl RgbaScaler {
         self.fast_filter = true;
     }
 
+    fn rebuild_scaler(
+        &mut self,
+        source: &AVFrame,
+        key: RgbaScalerKey,
+        dst_width: u32,
+        dst_height: u32,
+    ) -> Result<(), MediaError> {
+        let dst_width_i32 = i32::try_from(dst_width)
+            .map_err(|_| MediaError::Decode("thumbnail width overflow".to_owned()))?;
+        let dst_height_i32 = i32::try_from(dst_height)
+            .map_err(|_| MediaError::Decode("thumbnail height overflow".to_owned()))?;
+        let filter = if self.fast_filter {
+            ffi::SWS_FAST_BILINEAR
+        } else {
+            ffi::SWS_BILINEAR
+        };
+        let mut scaler = SwsContext::get_context(
+            source.width,
+            source.height,
+            key.src_format,
+            dst_width_i32,
+            dst_height_i32,
+            ffi::AV_PIX_FMT_RGBA,
+            filter,
+            None,
+            None,
+            None,
+        )
+        .ok_or_else(|| {
+            MediaError::Decode(format!(
+                "failed to create thumbnail swscale context for pixel format id {}",
+                source.format
+            ))
+        })?;
+        let src_width = usize::try_from(source.width)
+            .map_err(|_| MediaError::Decode("negative frame width".to_owned()))?;
+        let src_height = usize::try_from(source.height)
+            .map_err(|_| MediaError::Decode("negative frame height".to_owned()))?;
+        configure_swscale_colorspace(&mut scaler, source.format, key.color, src_width, src_height)?;
+        let mut destination = AVFrame::new();
+        destination.set_width(dst_width_i32);
+        destination.set_height(dst_height_i32);
+        destination.set_format(ffi::AV_PIX_FMT_RGBA);
+        destination
+            .alloc_buffer()
+            .map_err(|err| MediaError::Decode(format!("failed to allocate RGBA frame: {err}")))?;
+        let width = usize::try_from(dst_width)
+            .map_err(|_| MediaError::Decode("thumbnail width overflow".to_owned()))?;
+        let height = usize::try_from(dst_height)
+            .map_err(|_| MediaError::Decode("thumbnail height overflow".to_owned()))?;
+        self.row_bytes = checked_mul(width, 4, "RGBA row size")?;
+        self.height = height;
+        self.context = Some(scaler);
+        self.destination = Some(destination);
+        self.key = Some(key);
+        Ok(())
+    }
+
     /// Converts and scales one decoded frame to straight RGBA8 at `(dst_width, dst_height)`.
     pub(crate) fn scale(
         &mut self,
@@ -656,54 +706,7 @@ impl RgbaScaler {
             fast_filter: self.fast_filter,
         };
         if self.key != Some(key) {
-            let dst_width_i32 = i32::try_from(dst_width)
-                .map_err(|_| MediaError::Decode("thumbnail width overflow".to_owned()))?;
-            let dst_height_i32 = i32::try_from(dst_height)
-                .map_err(|_| MediaError::Decode("thumbnail height overflow".to_owned()))?;
-            let filter = if self.fast_filter {
-                ffi::SWS_FAST_BILINEAR
-            } else {
-                ffi::SWS_BILINEAR
-            };
-            let mut scaler = SwsContext::get_context(
-                source.width,
-                source.height,
-                sws_source_format,
-                dst_width_i32,
-                dst_height_i32,
-                ffi::AV_PIX_FMT_RGBA,
-                filter,
-                None,
-                None,
-                None,
-            )
-            .ok_or_else(|| {
-                MediaError::Decode(format!(
-                    "failed to create thumbnail swscale context for pixel format id {}",
-                    source.format
-                ))
-            })?;
-            let src_width = usize::try_from(source.width)
-                .map_err(|_| MediaError::Decode("negative frame width".to_owned()))?;
-            let src_height = usize::try_from(source.height)
-                .map_err(|_| MediaError::Decode("negative frame height".to_owned()))?;
-            configure_swscale_colorspace(&mut scaler, source.format, color, src_width, src_height)?;
-            let mut destination = AVFrame::new();
-            destination.set_width(dst_width_i32);
-            destination.set_height(dst_height_i32);
-            destination.set_format(ffi::AV_PIX_FMT_RGBA);
-            destination.alloc_buffer().map_err(|err| {
-                MediaError::Decode(format!("failed to allocate RGBA frame: {err}"))
-            })?;
-            let width = usize::try_from(dst_width)
-                .map_err(|_| MediaError::Decode("thumbnail width overflow".to_owned()))?;
-            let height = usize::try_from(dst_height)
-                .map_err(|_| MediaError::Decode("thumbnail height overflow".to_owned()))?;
-            self.row_bytes = checked_mul(width, 4, "RGBA row size")?;
-            self.height = height;
-            self.context = Some(scaler);
-            self.destination = Some(destination);
-            self.key = Some(key);
+            self.rebuild_scaler(source, key, dst_width, dst_height)?;
         }
         let context = self
             .context

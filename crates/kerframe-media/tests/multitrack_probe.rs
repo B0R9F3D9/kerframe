@@ -8,10 +8,10 @@ use std::path::PathBuf;
 
 use common::{TestDir, path_str, run_ffmpeg, strs};
 use kerframe_core::{
-    AssetId, AssetKind, CanvasSettings, EditSource, MediaLayoutRequest, Project, ProjectEngine,
-    Rational, TrackKind, Transaction,
+    Asset, AssetId, AssetKind, CanvasSettings, EditSource, MediaLayoutRequest, Project,
+    ProjectEngine, Rational, TrackKind, Transaction,
 };
-use kerframe_media::{asset_from_probe, decode_audio_chunk, probe_file};
+use kerframe_media::{ProbeResult, asset_from_probe, decode_audio_chunk, probe_file};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -130,9 +130,7 @@ fn zero_crossings(samples: &[f32]) -> usize {
         .count()
 }
 
-fn assert_multitrack_container(dir: &TestDir, name: &str, specs: &[StreamSpec]) -> TestResult {
-    let path = build_multitrack_container(dir, name, specs)?;
-    let probe = probe_file(&path)?;
+fn assert_multitrack_probe(probe: &ProbeResult, specs: &[StreamSpec]) {
     assert_eq!(probe.kind, AssetKind::Video);
     assert_eq!((probe.metadata.width, probe.metadata.height), (160, 90));
     assert_eq!(probe.metadata.fps, Some(Rational::new(30, 1)));
@@ -151,14 +149,13 @@ fn assert_multitrack_container(dir: &TestDir, name: &str, specs: &[StreamSpec]) 
         assert_eq!(stream.language.as_deref(), Some(spec.language));
         assert!(probe.metadata.has_audio_stream(stream.stream_index));
     }
+}
 
-    let asset = asset_from_probe(AssetId::from("obs"), &path, dir.path(), &probe);
-    asset.validate()?;
-
+fn assert_multitrack_stream_decode(asset: &Asset, specs: &[StreamSpec]) -> TestResult {
     // Every selected stream_index decodes its own distinct tone and channel layout.
     let mut previous_crossings = 0usize;
-    for (stream, spec) in streams.iter().zip(specs) {
-        let chunk = decode_audio_chunk(&asset, stream.stream_index, 0, 500_000)?;
+    for (stream, spec) in asset.metadata.audio_streams.iter().zip(specs) {
+        let chunk = decode_audio_chunk(asset, stream.stream_index, 0, 500_000)?;
         assert_eq!(chunk.sample_rate, spec.sample_rate);
         assert_eq!(chunk.channels, spec.channels as u16);
         assert_eq!(
@@ -205,16 +202,19 @@ fn assert_multitrack_container(dir: &TestDir, name: &str, specs: &[StreamSpec]) 
         );
         previous_crossings = left_crossings;
     }
+    Ok(())
+}
 
+fn assert_multitrack_layout(
+    dir: &TestDir,
+    path: &std::path::Path,
+    probe: &ProbeResult,
+    specs: &[StreamSpec],
+) -> TestResult {
     // Real probe metadata feeds the core layout planner and applies as one transaction.
     let asset_id = AssetId::from("obs");
     let mut project = Project::new(CanvasSettings::default());
-    project.insert_asset(asset_from_probe(
-        asset_id.clone(),
-        &path,
-        dir.path(),
-        &probe,
-    ));
+    project.insert_asset(asset_from_probe(asset_id.clone(), path, dir.path(), probe));
     let mut engine = ProjectEngine::new(project)?;
     let plan = engine.plan_media_layout(MediaLayoutRequest {
         asset_id: &asset_id,
@@ -279,6 +279,17 @@ fn assert_multitrack_container(dir: &TestDir, name: &str, specs: &[StreamSpec]) 
         .ok_or("missing video clip")?;
     assert_eq!(video_clip.audio.stream_index, 1);
     Ok(())
+}
+
+fn assert_multitrack_container(dir: &TestDir, name: &str, specs: &[StreamSpec]) -> TestResult {
+    let path = build_multitrack_container(dir, name, specs)?;
+    let probe = probe_file(&path)?;
+    assert_multitrack_probe(&probe, specs);
+
+    let asset = asset_from_probe(AssetId::from("obs"), &path, dir.path(), &probe);
+    asset.validate()?;
+    assert_multitrack_stream_decode(&asset, specs)?;
+    assert_multitrack_layout(dir, &path, &probe, specs)
 }
 
 #[test]

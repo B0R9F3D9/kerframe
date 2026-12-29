@@ -1,7 +1,258 @@
 //! Test group.
 
 use super::*;
+use kerframe_core::{
+    Animated, Asset, AssetId, AssetKind, AssetMetadata, AudioChannelMode, AudioEffect,
+    AudioStreamInfo, Effect, EffectId, EffectKind, Keyframe, PropertyChange, Vec2,
+};
 
+fn group_move_fixture() -> Result<(App, canvas::Cache, Rectangle), Box<dyn std::error::Error>> {
+    let mut project = Project::new(CanvasSettings {
+        width: 64,
+        height: 36,
+        fps: Rational::new(30, 1),
+        sample_rate: 48_000,
+        color_space: kerframe_core::ColorSpace::Bt709,
+    });
+    push_text_track(
+        &mut project,
+        "t1",
+        &[("z", 1_000_000, 1_000_000), ("a", 2_000_000, 1_000_000)],
+    );
+    push_text_track(&mut project, "t2", &[]);
+    push_text_track(&mut project, "t3", &[]);
+    let mut app = test_app_with_project(project)?;
+    app.selected_clips = BTreeSet::from([ClipId::from("a"), ClipId::from("z")]);
+    app.selection_anchor = Some(ClipId::from("z"));
+    app.set_timeline_tool(TimelineTool::Move);
+    Ok((app, canvas::Cache::new(), widget_bounds()))
+}
+
+fn track_starts(app: &App, track: &str) -> Vec<(String, TimeUs)> {
+    let snapshot = app.snapshot();
+    snapshot
+        .project()
+        .find_track(&TrackId::from(track))
+        .map(|(_, t)| {
+            t.clips
+                .iter()
+                .map(|c| (c.id.as_str().to_owned(), c.timeline_start))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn paste_mixed_project() -> Project {
+    let asset_id = AssetId::from("av");
+    let mut project = Project::new(CanvasSettings {
+        fps: Rational::new(30, 1),
+        ..CanvasSettings::default()
+    });
+    project.insert_asset(Asset::new(
+        asset_id.clone(),
+        AssetKind::Video,
+        "av.mp4",
+        "",
+        AssetMetadata {
+            duration_us: 10_000_000,
+            width: 640,
+            height: 360,
+            audio_streams: vec![AudioStreamInfo {
+                stream_index: 0,
+                codec: "aac".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                language: None,
+            }],
+            ..AssetMetadata::default()
+        },
+    ));
+    let mut source_track = Track::new(TrackId::from("tv1"), TrackKind::Video, "V1");
+    let mut source = Clip::new_media(ClipId::from("src"), asset_id.clone(), 0, 0, 2_000_000);
+    source.transform.opacity = Animated::Static(0.4);
+    source.transform.scale = Animated::Static(1.5);
+    source.video_fade_in_us = 100_000;
+    source.effects.push(Effect::new(
+        EffectId::from("grade"),
+        EffectKind::color_grade(),
+    ));
+    source.audio.volume = Animated::Static(0.5);
+    source.audio.pan = 0.2;
+    source.audio.fade_in_us = 100_000;
+    source.audio.fade_out_us = 200_000;
+    source.audio.channel_mode = AudioChannelMode::MonoMix;
+    source.audio.effects.push(AudioEffect::Eq3Band {
+        low_db: 1.0,
+        mid_db: 2.0,
+        high_db: 3.0,
+    });
+    source_track.push_clip(source);
+    project.push_track(source_track);
+    let mut visual_track = Track::new(TrackId::from("tv2"), TrackKind::Video, "V2");
+    visual_track.push_clip(Clip::new_media(
+        ClipId::from("vtarget"),
+        asset_id.clone(),
+        0,
+        0,
+        2_000_000,
+    ));
+    project.push_track(visual_track);
+    let mut audio_track = Track::new(TrackId::from("ta1"), TrackKind::Audio, "A1");
+    let mut atarget = Clip::new_media(ClipId::from("atarget"), asset_id, 0, 0, 2_000_000);
+    atarget.audio.volume = Animated::Static(0.8);
+    atarget.audio.pan = -0.35;
+    atarget.audio.fade_in_us = 50_000;
+    atarget.audio.fade_out_us = 75_000;
+    atarget.audio.channel_mode = AudioChannelMode::RightOnly;
+    atarget.audio.effects.push(AudioEffect::Eq3Band {
+        low_db: -4.0,
+        mid_db: -1.0,
+        high_db: 2.0,
+    });
+    audio_track.push_clip(atarget);
+    project.push_track(audio_track);
+    project
+}
+
+fn video_animation_asset() -> Asset {
+    Asset::new(
+        AssetId::from("video"),
+        AssetKind::Video,
+        "video.mp4",
+        "",
+        AssetMetadata {
+            duration_us: 10_000_000,
+            width: 640,
+            height: 360,
+            ..AssetMetadata::default()
+        },
+    )
+}
+
+fn audio_animation_asset() -> Asset {
+    Asset::new(
+        AssetId::from("audio"),
+        AssetKind::Audio,
+        "audio.wav",
+        "",
+        AssetMetadata {
+            duration_us: 10_000_000,
+            audio_streams: vec![AudioStreamInfo {
+                stream_index: 0,
+                codec: "pcm".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                language: None,
+            }],
+            ..AssetMetadata::default()
+        },
+    )
+}
+
+fn animation_project() -> Project {
+    let mut project = Project::new(CanvasSettings {
+        fps: Rational::new(30, 1),
+        ..CanvasSettings::default()
+    });
+    project.insert_asset(video_animation_asset());
+    project.insert_asset(audio_animation_asset());
+    let source_effect = Effect::new(
+        EffectId::from("blur"),
+        EffectKind::DualKawaseBlur {
+            radius: Animated::Keyframed(vec![
+                Keyframe::new(0, 10.0, Default::default()),
+                Keyframe::new(2_000_000, 50.0, Default::default()),
+            ]),
+        },
+    );
+    let mut video_track = Track::new(TrackId::from("tv"), TrackKind::Video, "V1");
+    let mut vsource = Clip::new_media(
+        ClipId::from("vsource"),
+        AssetId::from("video"),
+        0,
+        0,
+        4_000_000,
+    );
+    vsource.transform.opacity = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.0, Default::default()),
+        Keyframe::new(2_000_000, 1.0, Default::default()),
+    ]);
+    vsource.transform.position = Animated::Keyframed(vec![
+        Keyframe::new(0, Vec2::ZERO, Default::default()),
+        Keyframe::new(2_000_000, Vec2::new(2.0, -2.0), Default::default()),
+    ]);
+    vsource.layer_params.corner_radius = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.0, Default::default()),
+        Keyframe::new(2_000_000, 0.5, Default::default()),
+    ]);
+    vsource.layer_params.border_width = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.0, Default::default()),
+        Keyframe::new(2_000_000, 0.4, Default::default()),
+    ]);
+    vsource.effects.push(source_effect);
+    video_track.push_clip(vsource);
+    video_track.push_clip(Clip::new_media(
+        ClipId::from("vshort"),
+        AssetId::from("video"),
+        5_000_000,
+        0,
+        1_000_000,
+    ));
+    project.push_track(video_track);
+    let mut audio_track = Track::new(TrackId::from("ta"), TrackKind::Audio, "A1");
+    let mut asource = Clip::new_media(
+        ClipId::from("asource"),
+        AssetId::from("audio"),
+        0,
+        0,
+        4_000_000,
+    );
+    asource.audio.volume = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.0, Default::default()),
+        Keyframe::new(2_000_000, 1.0, Default::default()),
+    ]);
+    asource.audio.effects.push(AudioEffect::Eq3Band {
+        low_db: 1.0,
+        mid_db: 2.0,
+        high_db: 3.0,
+    });
+    audio_track.push_clip(asource);
+    audio_track.push_clip(Clip::new_media(
+        ClipId::from("ashort"),
+        AssetId::from("audio"),
+        5_000_000,
+        0,
+        1_000_000,
+    ));
+    project.push_track(audio_track);
+    project
+}
+
+fn copy_paste_attributes(app: &mut App, source: &str, target: &str) -> bool {
+    app.selected_clips = BTreeSet::from([ClipId::from(source)]);
+    app.selection_anchor = Some(ClipId::from(source));
+    if !app.copy_clip_attributes() {
+        return false;
+    }
+    app.selected_clips = BTreeSet::from([ClipId::from(target)]);
+    app.selection_anchor = Some(ClipId::from(target));
+    app.paste_clip_attributes()
+}
+
+fn fade_boundary_fixture()
+-> Result<(App, canvas::Cache, Rectangle, TimelineViewport), Box<dyn std::error::Error>> {
+    let mut project = project_with_clips(Rational::new(30, 1), &[("a", 1_000_000, 2_000_000)]);
+    {
+        let track = Arc::make_mut(&mut project.timeline.tracks[0]);
+        let clip = Arc::make_mut(&mut track.clips[0]);
+        clip.video_fade_in_us = 500_000;
+        clip.video_fade_out_us = 400_000;
+    }
+    let app = test_app_with_project(project)?;
+    let bounds = widget_bounds();
+    let viewport = app.timeline_view().viewport(bounds.width);
+    Ok((app, canvas::Cache::new(), bounds, viewport))
+}
 #[test]
 fn single_command_paste_attributes_breaks_series_on_both_sides()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -128,46 +379,12 @@ fn compact_36px_header_fits_and_headers_share_geometry_beyond_32_tracks()
     Ok(())
 }
 #[test]
-fn ui_group_move_adjacent_clips_reverse_ids_across_tracks_and_undo()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut project = Project::new(CanvasSettings {
-        width: 64,
-        height: 36,
-        fps: Rational::new(30, 1),
-        sample_rate: 48_000,
-        color_space: kerframe_core::ColorSpace::Bt709,
-    });
-    push_text_track(
-        &mut project,
-        "t1",
-        &[("z", 1_000_000, 1_000_000), ("a", 2_000_000, 1_000_000)],
-    );
-    push_text_track(&mut project, "t2", &[]);
-    push_text_track(&mut project, "t3", &[]);
-    let mut app = test_app_with_project(project)?;
-    app.selected_clips = BTreeSet::from([ClipId::from("a"), ClipId::from("z")]);
-    app.selection_anchor = Some(ClipId::from("z"));
-    app.set_timeline_tool(TimelineTool::Move);
-    let cache = canvas::Cache::new();
-    let bounds = widget_bounds();
+fn ui_group_move_adjacent_clips_moves_and_undo_redo() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, cache, bounds) = group_move_fixture()?;
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
     let geometry = crate::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let y_track = |index: usize| bounds.y + geometry.track_top(index) + 50.;
-    let track_starts = |app: &App, track: &str| -> Vec<(String, TimeUs)> {
-        let snapshot = app.snapshot();
-        snapshot
-            .project()
-            .find_track(&TrackId::from(track))
-            .map(|(_, t)| {
-                t.clips
-                    .iter()
-                    .map(|c| (c.id.as_str().to_owned(), c.timeline_start))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    // Move +0.5s with reverse timeline ID order in the selection (a sorts before z).
     let message = drive_group_drag(
         &mut app,
         &cache,
@@ -184,7 +401,6 @@ fn ui_group_move_adjacent_clips_reverse_ids_across_tracks_and_undo()
         vec![("z".into(), 1_500_000), ("a".into(), 2_500_000),]
     );
     assert_eq!(app.engine.undo_depth(), 1);
-    // Move back left by 0.5s.
     let message = drive_group_drag(
         &mut app,
         &cache,
@@ -211,8 +427,17 @@ fn ui_group_move_adjacent_clips_reverse_ids_across_tracks_and_undo()
         track_starts(&app, "t1"),
         vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
     );
+    Ok(())
+}
 
-    // V1 -> V2.
+#[test]
+fn ui_group_move_moves_selection_across_tracks_and_undo() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (mut app, cache, bounds) = group_move_fixture()?;
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
+    let geometry = crate::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
+    let y_track = |index: usize| bounds.y + geometry.track_top(index) + 50.;
     drive_group_drag(
         &mut app,
         &cache,
@@ -228,7 +453,6 @@ fn ui_group_move_adjacent_clips_reverse_ids_across_tracks_and_undo()
         track_starts(&app, "t2"),
         vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
     );
-    // V2 -> V3.
     drive_group_drag(
         &mut app,
         &cache,
@@ -244,7 +468,6 @@ fn ui_group_move_adjacent_clips_reverse_ids_across_tracks_and_undo()
         track_starts(&app, "t3"),
         vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
     );
-    // V3 -> V2 back.
     drive_group_drag(
         &mut app,
         &cache,
@@ -259,7 +482,6 @@ fn ui_group_move_adjacent_clips_reverse_ids_across_tracks_and_undo()
         track_starts(&app, "t2"),
         vec![("z".into(), 1_000_000), ("a".into(), 2_000_000)]
     );
-    // Undo all three track moves back to V1.
     app.undo()?;
     assert!(track_starts(&app, "t2").is_empty());
     assert_eq!(
@@ -596,86 +818,7 @@ fn paste_attributes_adapts_animated_effects_and_masks_to_short_target()
 #[test]
 fn paste_attributes_mixed_selection_applies_visual_to_visual_and_audio_to_audio_only()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kerframe_core::{
-        Animated, Asset, AssetId, AssetKind, AssetMetadata, AudioChannelMode, AudioStreamInfo,
-        Effect, EffectId, EffectKind,
-    };
-    let asset_id = AssetId::from("av");
-    let mut project = Project::new(CanvasSettings {
-        fps: Rational::new(30, 1),
-        ..CanvasSettings::default()
-    });
-    project.insert_asset(Asset::new(
-        asset_id.clone(),
-        AssetKind::Video,
-        "av.mp4",
-        "",
-        AssetMetadata {
-            duration_us: 10_000_000,
-            width: 640,
-            height: 360,
-            audio_streams: vec![AudioStreamInfo {
-                stream_index: 0,
-                codec: "aac".into(),
-                sample_rate: 48_000,
-                channels: 2,
-                language: None,
-            }],
-            ..AssetMetadata::default()
-        },
-    ));
-    let mut source_track = Track::new(TrackId::from("tv1"), TrackKind::Video, "V1");
-    let mut source = Clip::new_media(ClipId::from("src"), asset_id.clone(), 0, 0, 2_000_000);
-    source.transform.opacity = Animated::Static(0.4);
-    source.transform.scale = Animated::Static(1.5);
-    source.video_fade_in_us = 100_000;
-    source.effects.push(Effect::new(
-        EffectId::from("grade"),
-        EffectKind::color_grade(),
-    ));
-    source.audio.volume = Animated::Static(0.5);
-    source.audio.pan = 0.2;
-    source.audio.fade_in_us = 100_000;
-    source.audio.fade_out_us = 200_000;
-    source.audio.channel_mode = AudioChannelMode::MonoMix;
-    source
-        .audio
-        .effects
-        .push(kerframe_core::AudioEffect::Eq3Band {
-            low_db: 1.0,
-            mid_db: 2.0,
-            high_db: 3.0,
-        });
-    source_track.push_clip(source);
-    project.push_track(source_track);
-    let mut visual_track = Track::new(TrackId::from("tv2"), TrackKind::Video, "V2");
-    visual_track.push_clip(Clip::new_media(
-        ClipId::from("vtarget"),
-        asset_id.clone(),
-        0,
-        0,
-        2_000_000,
-    ));
-    project.push_track(visual_track);
-    let mut audio_track = Track::new(TrackId::from("ta1"), TrackKind::Audio, "A1");
-    let mut atarget = Clip::new_media(ClipId::from("atarget"), asset_id, 0, 0, 2_000_000);
-    atarget.audio.volume = Animated::Static(0.8);
-    atarget.audio.pan = -0.35;
-    atarget.audio.fade_in_us = 50_000;
-    atarget.audio.fade_out_us = 75_000;
-    atarget.audio.channel_mode = AudioChannelMode::RightOnly;
-    atarget
-        .audio
-        .effects
-        .push(kerframe_core::AudioEffect::Eq3Band {
-            low_db: -4.0,
-            mid_db: -1.0,
-            high_db: 2.0,
-        });
-    audio_track.push_clip(atarget);
-    project.push_track(audio_track);
-
-    let mut app = test_app_with_project(project)?;
+    let mut app = test_app_with_project(paste_mixed_project())?;
     app.selected_clips = BTreeSet::from([ClipId::from("src")]);
     app.selection_anchor = Some(ClipId::from("src"));
     assert!(app.copy_clip_attributes());
@@ -706,8 +849,6 @@ fn paste_attributes_mixed_selection_applies_visual_to_visual_and_audio_to_audio_
     assert_eq!(atarget.transform.scale, Animated::Static(1.0));
     assert_eq!(atarget.video_fade_in_us, 0);
     assert!(atarget.effects.is_empty());
-    // A Video-track source must not carry audio attributes onto the selected Audio clip
-    // of the same A/V pair; the target keeps its own audio settings.
     assert_eq!(atarget.audio.volume, Animated::Static(0.8));
     assert_eq!(atarget.audio.pan, -0.35);
     assert_eq!(
@@ -717,7 +858,7 @@ fn paste_attributes_mixed_selection_applies_visual_to_visual_and_audio_to_audio_
     assert_eq!(atarget.audio.channel_mode, AudioChannelMode::RightOnly);
     assert_eq!(
         atarget.audio.effects,
-        vec![kerframe_core::AudioEffect::Eq3Band {
+        vec![AudioEffect::Eq3Band {
             low_db: -4.0,
             mid_db: -1.0,
             high_db: 2.0,
@@ -954,18 +1095,23 @@ fn paste_attributes_audio_source_to_audio_target_copies_audio_only()
     Ok(())
 }
 
-#[test]
-fn fade_handle_regrab_uses_delta_keeps_tooltip_preview_and_cancels_cleanly()
--> Result<(), Box<dyn std::error::Error>> {
+fn fade_regrab_app()
+-> Result<(App, canvas::Cache, Rectangle, TimelineViewport), Box<dyn std::error::Error>> {
     let mut project = project_with_clips(Rational::new(30, 1), &[("a", 1_000_000, 2_000_000)]);
     {
         let track = Arc::make_mut(&mut project.timeline.tracks[0]);
         Arc::make_mut(&mut track.clips[0]).video_fade_in_us = 500_000;
     }
-    let mut app = test_app_with_project(project)?;
-    let cache = canvas::Cache::new();
+    let app = test_app_with_project(project)?;
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
+    Ok((app, canvas::Cache::new(), bounds, viewport))
+}
+
+#[test]
+fn fade_handle_regrab_uses_delta_and_return_to_origin_does_not_commit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (app, cache, bounds, viewport) = fade_regrab_app()?;
     let program = timeline_program(&app, &cache);
     let mut state = TimelineState::default();
     let start = Point::new(bounds.x + viewport.time_to_x(1_500_000), bounds.y + 28.0);
@@ -985,34 +1131,32 @@ fn fade_handle_regrab_uses_delta_keeps_tooltip_preview_and_cancels_cleanly()
         Some((kerframe_core::TrimEdge::Start, 700_000)),
         "re-grab must add drag delta to the existing fade"
     );
-    // Return the pointer to the original position: tooltip/preview stay active, no commit.
     let _ = timeline_mouse_update(&program, &mut state, &move_drag_event(start), bounds, start)
         .ok_or("fade return move")?;
     let _ = timeline_redraw(&program, &mut state, bounds, start);
-    {
-        let snapshot = app.snapshot();
-        assert_eq!(
-            snapshot.project().timeline.tracks[0].clips[0].video_fade_in_us,
-            500_000
-        );
-    }
+    let snapshot = app.snapshot();
+    assert_eq!(
+        snapshot.project().timeline.tracks[0].clips[0].video_fade_in_us,
+        500_000
+    );
     assert_eq!(
         app.preview_override()
             .and_then(|preview| preview.video_fade),
         Some((kerframe_core::TrimEdge::Start, 500_000))
     );
-    let (message, _) = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        start,
-    )
-    .ok_or("fade return release")?;
+    let (message, _) =
+        timeline_release(&program, &mut state, bounds, start).ok_or("fade return release")?;
     assert!(message.is_none(), "returning to original must not commit");
     assert!(app.preview_override().is_none());
     assert_eq!(app.engine.undo_depth(), 0);
-    // A fresh gesture commits once and undo restores the pre-gesture fade.
+    Ok(())
+}
+
+#[test]
+fn fade_fresh_gesture_commits_undoes_and_escape_cancels() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (mut app, cache, bounds, viewport) = fade_regrab_app()?;
+    let start = Point::new(bounds.x + viewport.time_to_x(1_500_000), bounds.y + 28.0);
     let program = timeline_program(&app, &cache);
     let mut state = TimelineState::default();
     let _ = timeline_press(&program, &mut state, bounds, start).ok_or("second press")?;
@@ -1020,14 +1164,8 @@ fn fade_handle_regrab_uses_delta_keeps_tooltip_preview_and_cancels_cleanly()
     let _ = timeline_mouse_update(&program, &mut state, &move_drag_event(moved), bounds, moved)
         .ok_or("second move")?;
     let _ = timeline_redraw(&program, &mut state, bounds, moved);
-    let (message, _) = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        moved,
-    )
-    .ok_or("second release")?;
+    let (message, _) =
+        timeline_release(&program, &mut state, bounds, moved).ok_or("second release")?;
     let Some(Message::Edit(_, _, command)) = message else {
         panic!("expected second fade commit, got {message:?}");
     };
@@ -1037,20 +1175,17 @@ fn fade_handle_regrab_uses_delta_keeps_tooltip_preview_and_cancels_cleanly()
         command,
     ));
     assert_eq!(app.engine.undo_depth(), 1);
-    {
-        let snapshot = app.snapshot();
-        assert_eq!(
-            snapshot.project().timeline.tracks[0].clips[0].video_fade_in_us,
-            800_000
-        );
-    }
+    let snapshot = app.snapshot();
+    assert_eq!(
+        snapshot.project().timeline.tracks[0].clips[0].video_fade_in_us,
+        800_000
+    );
     app.undo()?;
     let snapshot = app.snapshot();
     assert_eq!(
         snapshot.project().timeline.tracks[0].clips[0].video_fade_in_us,
         500_000
     );
-    // Escape cancels a live fade drag without committing or leaving an override.
     let program = timeline_program(&app, &cache);
     let mut state = TimelineState::default();
     let _ = timeline_press(&program, &mut state, bounds, start).ok_or("escape press")?;
@@ -1059,17 +1194,9 @@ fn fade_handle_regrab_uses_delta_keeps_tooltip_preview_and_cancels_cleanly()
         .ok_or("escape move")?;
     let _ = timeline_redraw(&program, &mut state, bounds, moved);
     assert!(app.preview_override().is_some());
-    let escape = canvas::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-        modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-        physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
-        location: iced::keyboard::Location::Standard,
-        modifiers: iced::keyboard::Modifiers::NONE,
-        text: None,
-        repeat: false,
-    });
-    let (message, _) = timeline_mouse_update(&program, &mut state, &escape, bounds, moved)
-        .ok_or("escape cancel")?;
+    let (message, _) =
+        timeline_mouse_update(&program, &mut state, &canvas_escape_event(), bounds, moved)
+            .ok_or("escape cancel")?;
     assert!(message.is_none());
     assert!(app.preview_override().is_none());
     assert_eq!(app.engine.undo_depth(), 0);
@@ -1077,49 +1204,12 @@ fn fade_handle_regrab_uses_delta_keeps_tooltip_preview_and_cancels_cleanly()
 }
 
 #[test]
-fn paste_attributes_adapts_animations_and_repeated_paste_is_noop()
--> Result<(), Box<dyn std::error::Error>> {
-    use kerframe_core::{
-        Animated, Asset, AssetId, AssetKind, AssetMetadata, AudioEffect, AudioStreamInfo, Effect,
-        EffectId, EffectKind, Keyframe, Vec2,
-    };
-    let video_asset = AssetId::from("video");
-    let audio_asset = AssetId::from("audio");
-    let mut project = Project::new(CanvasSettings {
-        fps: Rational::new(30, 1),
-        ..CanvasSettings::default()
-    });
-    project.insert_asset(Asset::new(
-        video_asset.clone(),
-        AssetKind::Video,
-        "video.mp4",
-        "",
-        AssetMetadata {
-            duration_us: 10_000_000,
-            width: 640,
-            height: 360,
-            ..AssetMetadata::default()
-        },
-    ));
-    project.insert_asset(Asset::new(
-        audio_asset.clone(),
-        AssetKind::Audio,
-        "audio.wav",
-        "",
-        AssetMetadata {
-            duration_us: 10_000_000,
-            audio_streams: vec![AudioStreamInfo {
-                stream_index: 0,
-                codec: "pcm".into(),
-                sample_rate: 48_000,
-                channels: 2,
-                language: None,
-            }],
-            ..AssetMetadata::default()
-        },
-    ));
-
-    let source_effect = Effect::new(
+fn paste_attributes_trims_video_animation_keyframes() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(animation_project())?;
+    assert!(copy_paste_attributes(&mut app, "vsource", "vshort"));
+    assert_eq!(app.engine.undo_depth(), 1);
+    assert_eq!(app.engine.undo_label(), Some("Paste attributes"));
+    let expected_effect = Effect::new(
         EffectId::from("blur"),
         EffectKind::DualKawaseBlur {
             radius: Animated::Keyframed(vec![
@@ -1127,81 +1217,52 @@ fn paste_attributes_adapts_animations_and_repeated_paste_is_noop()
                 Keyframe::new(2_000_000, 50.0, Default::default()),
             ]),
         },
-    );
-    let mut video_track = Track::new(TrackId::from("tv"), TrackKind::Video, "V1");
-    let mut vsource = Clip::new_media(
-        ClipId::from("vsource"),
-        video_asset.clone(),
-        0,
-        0,
-        4_000_000,
-    );
-    vsource.transform.opacity = Animated::Keyframed(vec![
-        Keyframe::new(0, 0.0, Default::default()),
-        Keyframe::new(2_000_000, 1.0, Default::default()),
-    ]);
-    vsource.transform.position = Animated::Keyframed(vec![
-        Keyframe::new(0, Vec2::ZERO, Default::default()),
-        Keyframe::new(2_000_000, Vec2::new(2.0, -2.0), Default::default()),
-    ]);
-    vsource.layer_params.corner_radius = Animated::Keyframed(vec![
-        Keyframe::new(0, 0.0, Default::default()),
-        Keyframe::new(2_000_000, 0.5, Default::default()),
-    ]);
-    vsource.layer_params.border_width = Animated::Keyframed(vec![
-        Keyframe::new(0, 0.0, Default::default()),
-        Keyframe::new(2_000_000, 0.4, Default::default()),
-    ]);
-    vsource.effects.push(source_effect.clone());
-    video_track.push_clip(vsource);
-    video_track.push_clip(Clip::new_media(
-        ClipId::from("vshort"),
-        video_asset,
-        5_000_000,
-        0,
-        1_000_000,
-    ));
-    project.push_track(video_track);
+    )
+    .trimmed_to_duration(1_000_000);
+    let snapshot = app.snapshot();
+    let clip = snapshot
+        .project()
+        .find_clip(&ClipId::from("vshort"))
+        .ok_or("vshort")?
+        .2;
+    let Animated::Keyframed(opacity) = &clip.transform.opacity else {
+        panic!("expected trimmed opacity keyframes");
+    };
+    assert_eq!(opacity.len(), 2);
+    assert_eq!(opacity[0].time_us, 0);
+    assert_eq!(opacity[1].time_us, 1_000_000);
+    assert!((opacity[0].value - 0.0).abs() < 1e-6);
+    assert!((opacity[1].value - 0.5).abs() < 1e-6);
+    let Animated::Keyframed(position) = &clip.transform.position else {
+        panic!("expected trimmed position keyframes");
+    };
+    assert_eq!(position.len(), 2);
+    assert_eq!(position[1].time_us, 1_000_000);
+    assert!((position[1].value.x - 1.0).abs() < 1e-6);
+    assert!((position[1].value.y + 1.0).abs() < 1e-6);
+    let Animated::Keyframed(corner) = &clip.layer_params.corner_radius else {
+        panic!("expected trimmed corner radius keyframes");
+    };
+    assert_eq!(corner.len(), 2);
+    assert_eq!(corner[1].time_us, 1_000_000);
+    assert!((corner[1].value - 0.25).abs() < 1e-6);
+    let Animated::Keyframed(border) = &clip.layer_params.border_width else {
+        panic!("expected trimmed border width keyframes");
+    };
+    assert_eq!(border.len(), 2);
+    assert_eq!(border[1].time_us, 1_000_000);
+    assert!((border[1].value - 0.2).abs() < 1e-6);
+    assert_eq!(clip.effects.len(), 1);
+    assert_eq!(clip.effects[0].kind, expected_effect.kind);
+    assert_ne!(clip.effects[0].id, EffectId::from("blur"));
+    Ok(())
+}
 
-    let mut audio_track = Track::new(TrackId::from("ta"), TrackKind::Audio, "A1");
-    let mut asource = Clip::new_media(
-        ClipId::from("asource"),
-        audio_asset.clone(),
-        0,
-        0,
-        4_000_000,
-    );
-    asource.audio.volume = Animated::Keyframed(vec![
-        Keyframe::new(0, 0.0, Default::default()),
-        Keyframe::new(2_000_000, 1.0, Default::default()),
-    ]);
-    asource.audio.effects.push(AudioEffect::Eq3Band {
-        low_db: 1.0,
-        mid_db: 2.0,
-        high_db: 3.0,
-    });
-    audio_track.push_clip(asource);
-    audio_track.push_clip(Clip::new_media(
-        ClipId::from("ashort"),
-        audio_asset,
-        5_000_000,
-        0,
-        1_000_000,
-    ));
-    project.push_track(audio_track);
-
-    let mut app = test_app_with_project(project)?;
-
-    // Scalar, vector and effect animations are trimmed with the core TrimClip end rules.
-    app.selected_clips = BTreeSet::from([ClipId::from("vsource")]);
-    app.selection_anchor = Some(ClipId::from("vsource"));
-    assert!(app.copy_clip_attributes());
-    app.selected_clips = BTreeSet::from([ClipId::from("vshort")]);
-    app.selection_anchor = Some(ClipId::from("vshort"));
-    assert!(app.paste_clip_attributes());
-    assert_eq!(app.engine.undo_depth(), 1);
-    assert_eq!(app.engine.undo_label(), Some("Paste attributes"));
-    let expected_effect = source_effect.trimmed_to_duration(1_000_000);
+#[test]
+fn paste_attributes_repeated_video_paste_is_noop_and_undo_restores()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(animation_project())?;
+    assert!(copy_paste_attributes(&mut app, "vsource", "vshort"));
     let pasted_effect_id = {
         let snapshot = app.snapshot();
         let clip = snapshot
@@ -1209,36 +1270,6 @@ fn paste_attributes_adapts_animations_and_repeated_paste_is_noop()
             .find_clip(&ClipId::from("vshort"))
             .ok_or("vshort")?
             .2;
-        let Animated::Keyframed(opacity) = &clip.transform.opacity else {
-            panic!("expected trimmed opacity keyframes");
-        };
-        assert_eq!(opacity.len(), 2);
-        assert_eq!(opacity[0].time_us, 0);
-        assert_eq!(opacity[1].time_us, 1_000_000);
-        assert!((opacity[0].value - 0.0).abs() < 1e-6);
-        assert!((opacity[1].value - 0.5).abs() < 1e-6);
-        let Animated::Keyframed(position) = &clip.transform.position else {
-            panic!("expected trimmed position keyframes");
-        };
-        assert_eq!(position.len(), 2);
-        assert_eq!(position[1].time_us, 1_000_000);
-        assert!((position[1].value.x - 1.0).abs() < 1e-6);
-        assert!((position[1].value.y + 1.0).abs() < 1e-6);
-        let Animated::Keyframed(corner) = &clip.layer_params.corner_radius else {
-            panic!("expected trimmed corner radius keyframes");
-        };
-        assert_eq!(corner.len(), 2);
-        assert_eq!(corner[1].time_us, 1_000_000);
-        assert!((corner[1].value - 0.25).abs() < 1e-6);
-        let Animated::Keyframed(border) = &clip.layer_params.border_width else {
-            panic!("expected trimmed border width keyframes");
-        };
-        assert_eq!(border.len(), 2);
-        assert_eq!(border[1].time_us, 1_000_000);
-        assert!((border[1].value - 0.2).abs() < 1e-6);
-        assert_eq!(clip.effects.len(), 1);
-        assert_eq!(clip.effects[0].kind, expected_effect.kind);
-        assert_ne!(clip.effects[0].id, source_effect.id);
         clip.effects[0].id.clone()
     };
     let revision = app.snapshot().revision();
@@ -1273,14 +1304,14 @@ fn paste_attributes_adapts_animations_and_repeated_paste_is_noop()
     assert_eq!(clip.layer_params.corner_radius, Animated::Static(0.0));
     assert_eq!(clip.layer_params.border_width, Animated::Static(0.0));
     assert!(clip.effects.is_empty());
+    Ok(())
+}
 
-    // Audio volume uses the same trim-end adaptation and repeated-paste no-op contract.
-    app.selected_clips = BTreeSet::from([ClipId::from("asource")]);
-    app.selection_anchor = Some(ClipId::from("asource"));
-    assert!(app.copy_clip_attributes());
-    app.selected_clips = BTreeSet::from([ClipId::from("ashort")]);
-    app.selection_anchor = Some(ClipId::from("ashort"));
-    assert!(app.paste_clip_attributes());
+#[test]
+fn paste_attributes_trims_audio_animation_and_repeated_paste_is_noop()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(animation_project())?;
+    assert!(copy_paste_attributes(&mut app, "asource", "ashort"));
     assert_eq!(app.engine.undo_depth(), 1);
     {
         let snapshot = app.snapshot();
@@ -1318,21 +1349,8 @@ fn paste_attributes_adapts_animations_and_repeated_paste_is_noop()
 }
 
 #[test]
-fn fade_handles_drag_to_zero_at_both_clip_boundaries_with_grab_offset_and_undo()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut project = project_with_clips(Rational::new(30, 1), &[("a", 1_000_000, 2_000_000)]);
-    {
-        let track = Arc::make_mut(&mut project.timeline.tracks[0]);
-        let clip = Arc::make_mut(&mut track.clips[0]);
-        clip.video_fade_in_us = 500_000;
-        clip.video_fade_out_us = 400_000;
-    }
-    let mut app = test_app_with_project(project)?;
-    let cache = canvas::Cache::new();
-    let bounds = widget_bounds();
-    let viewport = app.timeline_view().viewport(bounds.width);
-
-    // Fade-in handle sits at the envelope end (clip start + 500 ms), not at the clip edge.
+fn fade_handles_drag_to_zero_at_in_boundary_and_undo() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, cache, bounds, viewport) = fade_boundary_fixture()?;
     let in_handle = Point::new(
         bounds.x + viewport.time_to_x(1_500_000) - 3.0,
         bounds.y + 28.0,
@@ -1360,14 +1378,8 @@ fn fade_handles_drag_to_zero_at_both_clip_boundaries_with_grab_offset_and_undo()
             .and_then(|preview| preview.video_fade),
         Some((kerframe_core::TrimEdge::Start, 0))
     );
-    let (message, _) = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        clip_start,
-    )
-    .ok_or("in release")?;
+    let (message, _) =
+        timeline_release(&program, &mut state, bounds, clip_start).ok_or("in release")?;
     let Some(Message::Edit(_, _, command)) = message else {
         panic!("expected fade-in commit, got {message:?}");
     };
@@ -1387,22 +1399,22 @@ fn fade_handles_drag_to_zero_at_both_clip_boundaries_with_grab_offset_and_undo()
         command,
     ));
     assert_eq!(app.engine.undo_depth(), 1);
-    {
-        let snapshot = app.snapshot();
-        let clip = &snapshot.project().timeline.tracks[0].clips[0];
-        assert_eq!(clip.video_fade_in_us, 0);
-        assert_eq!(clip.video_fade_out_us, 400_000);
-    }
+    let snapshot = app.snapshot();
+    let clip = &snapshot.project().timeline.tracks[0].clips[0];
+    assert_eq!(clip.video_fade_in_us, 0);
+    assert_eq!(clip.video_fade_out_us, 400_000);
     app.undo()?;
     assert_eq!(app.engine.undo_depth(), 0);
-    {
-        let snapshot = app.snapshot();
-        let clip = &snapshot.project().timeline.tracks[0].clips[0];
-        assert_eq!(clip.video_fade_in_us, 500_000);
-        assert_eq!(clip.video_fade_out_us, 400_000);
-    }
+    let snapshot = app.snapshot();
+    let clip = &snapshot.project().timeline.tracks[0].clips[0];
+    assert_eq!(clip.video_fade_in_us, 500_000);
+    assert_eq!(clip.video_fade_out_us, 400_000);
+    Ok(())
+}
 
-    // Fade-out handle sits at clip end - 400 ms; dragging to the right boundary clears it.
+#[test]
+fn fade_handles_drag_to_zero_at_out_boundary_and_undo() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, cache, bounds, viewport) = fade_boundary_fixture()?;
     let out_handle = Point::new(
         bounds.x + viewport.time_to_x(2_600_000) + 3.0,
         bounds.y + 28.0,
@@ -1430,14 +1442,8 @@ fn fade_handles_drag_to_zero_at_both_clip_boundaries_with_grab_offset_and_undo()
             .and_then(|preview| preview.video_fade),
         Some((kerframe_core::TrimEdge::End, 0))
     );
-    let (message, _) = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        clip_end,
-    )
-    .ok_or("out release")?;
+    let (message, _) =
+        timeline_release(&program, &mut state, bounds, clip_end).ok_or("out release")?;
     let Some(Message::Edit(_, _, command)) = message else {
         panic!("expected fade-out commit, got {message:?}");
     };
@@ -1447,12 +1453,10 @@ fn fade_handles_drag_to_zero_at_both_clip_boundaries_with_grab_offset_and_undo()
         command,
     ));
     assert_eq!(app.engine.undo_depth(), 1);
-    {
-        let snapshot = app.snapshot();
-        let clip = &snapshot.project().timeline.tracks[0].clips[0];
-        assert_eq!(clip.video_fade_in_us, 500_000);
-        assert_eq!(clip.video_fade_out_us, 0);
-    }
+    let snapshot = app.snapshot();
+    let clip = &snapshot.project().timeline.tracks[0].clips[0];
+    assert_eq!(clip.video_fade_in_us, 500_000);
+    assert_eq!(clip.video_fade_out_us, 0);
     app.undo()?;
     let snapshot = app.snapshot();
     let clip = &snapshot.project().timeline.tracks[0].clips[0];

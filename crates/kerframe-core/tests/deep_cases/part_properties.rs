@@ -2,9 +2,8 @@
 
 use super::support::*;
 
-#[test]
-fn set_property_clip_transform_layer_and_validation() {
-    let mut engine = engine_with(vec![
+fn transform_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -13,8 +12,124 @@ fn set_property_clip_transform_layer_and_validation() {
         },
         add_clip("t1", media_clip("c1", "v1", 0, 0, 4_000_000)),
         add_clip("t1", media_clip("c2", "v1", 5_000_000, 0, 2_000_000)),
-    ]);
+    ])
+}
+
+fn audio_engine() -> ProjectEngine {
+    let mut audio_clip = media_clip("ac", "mv", 0, 0, 3_000_000);
+    audio_clip.audio.stream_index = 1;
+
+    engine_with(vec![
+        EditCommand::AddAsset {
+            asset: multi_stream_video_asset("mv", 5_000_000, &[1, 2]),
+        },
+        EditCommand::AddTrack {
+            track: track("v1", TrackKind::Video),
+        },
+        EditCommand::AddTrack {
+            track: track("a1", TrackKind::Audio),
+        },
+        EditCommand::AddTrack {
+            track: track("txt", TrackKind::OverlayText),
+        },
+        add_clip("a1", audio_clip),
+        add_clip("txt", plain_text_clip("sub", "hi", 0, 1_000_000)),
+    ])
+}
+
+fn effects_engine() -> ProjectEngine {
+    engine_with(vec![
+        EditCommand::AddAsset {
+            asset: video_asset("v1", 10_000_000),
+        },
+        EditCommand::AddTrack {
+            track: track("t1", TrackKind::Video),
+        },
+        EditCommand::AddTrack {
+            track: track("t2", TrackKind::Video),
+        },
+        add_clip("t1", media_clip("c1", "v1", 0, 0, 4_000_000)),
+        add_clip("t2", media_clip("c2", "v1", 0, 0, 4_000_000)),
+        EditCommand::AddEffect {
+            clip_id: ClipId::from("c1"),
+            effect: color_grade_effect("grade"),
+            index: None,
+        },
+        EditCommand::AddEffect {
+            clip_id: ClipId::from("c1"),
+            effect: chroma_key_effect("key"),
+            index: None,
+        },
+        EditCommand::AddEffect {
+            clip_id: ClipId::from("c1"),
+            effect: shadow_effect("shadow"),
+            index: None,
+        },
+        EditCommand::AddEffect {
+            clip_id: ClipId::from("c2"),
+            effect: blur_effect("blur2"),
+            index: None,
+        },
+    ])
+}
+
+fn track_metadata_engine() -> ProjectEngine {
+    engine_with(vec![
+        EditCommand::AddAsset {
+            asset: video_asset("v1", 10_000_000),
+        },
+        EditCommand::AddTrack {
+            track: track("v1", TrackKind::Video),
+        },
+        EditCommand::AddTrack {
+            track: track("a1", TrackKind::Audio),
+        },
+        EditCommand::AddTrack {
+            track: track("txt", TrackKind::OverlayText),
+        },
+        add_clip("v1", media_clip("c1", "v1", 0, 0, 2_000_000)),
+        add_clip(
+            "txt",
+            word_text_clip(
+                "sub",
+                0,
+                2_000_000,
+                &[("hello", 0, 400_000), ("world", 400_000, 1_000_000)],
+            ),
+        ),
+    ])
+}
+
+fn effect_param_cmd(effect_id: &str, param: EffectParam, value: f32) -> EditCommand {
+    set_prop(PropertyChange::EffectParam {
+        clip_id: ClipId::from("c1"),
+        effect_id: EffectId::from(effect_id),
+        param,
+        value,
+    })
+}
+
+fn text_data(text: &str, style: TextStyle, words: Vec<WordTiming>) -> TextClipData {
+    TextClipData {
+        text: text.to_owned(),
+        style,
+        words,
+    }
+}
+
+fn word(text: &str, start_us: i64, end_us: i64) -> WordTiming {
+    WordTiming {
+        text: text.to_owned(),
+        start_us,
+        end_us,
+    }
+}
+
+#[test]
+fn clip_enabled_and_transform_position_validation() {
+    let mut engine = transform_engine();
     let before = clip_ref(&engine, "c1").clone();
+
     apply(
         &mut engine,
         "disable",
@@ -53,6 +168,7 @@ fn set_property_clip_transform_layer_and_validation() {
     );
     engine.undo().unwrap();
     assert_eq!(engine.project(), &before);
+
     for bad in [
         Vec2::new(f32::NAN, 0.0),
         Vec2::new(0.0, f32::INFINITY),
@@ -67,6 +183,12 @@ fn set_property_clip_transform_layer_and_validation() {
         );
         assert!(matches!(error, CoreError::Validation(_)));
     }
+}
+
+#[test]
+fn transform_anchor_validation() {
+    let mut engine = transform_engine();
+
     for (value, ok) in [
         (Vec2::new(0.0, 1.0), true),
         (Vec2::new(1.0, 0.0), true),
@@ -87,6 +209,12 @@ fn set_property_clip_transform_layer_and_validation() {
             assert!(matches!(error, CoreError::Validation(_)));
         }
     }
+}
+
+#[test]
+fn transform_scale_and_rotation_validation() {
+    let mut engine = transform_engine();
+
     apply(
         &mut engine,
         "scale",
@@ -107,6 +235,7 @@ fn set_property_clip_transform_layer_and_validation() {
         );
         assert!(matches!(error, CoreError::Validation(_)));
     }
+
     apply(
         &mut engine,
         "rotation",
@@ -126,6 +255,12 @@ fn set_property_clip_transform_layer_and_validation() {
         );
         assert!(matches!(error, CoreError::Validation(_)));
     }
+}
+
+#[test]
+fn opacity_validation() {
+    let mut engine = transform_engine();
+
     for (value, ok) in [
         (0.0_f32, true),
         (1.0, true),
@@ -147,6 +282,11 @@ fn set_property_clip_transform_layer_and_validation() {
             assert!(matches!(error, CoreError::Validation(_)));
         }
     }
+}
+
+#[test]
+fn crop_and_blend_mode_property_updates() {
+    let mut engine = transform_engine();
     let valid_crop = Crop {
         left: 0.2,
         right: 0.3,
@@ -154,6 +294,7 @@ fn set_property_clip_transform_layer_and_validation() {
         bottom: 0.4,
     };
     let before = engine.project().clone();
+
     apply(
         &mut engine,
         "crop",
@@ -165,6 +306,7 @@ fn set_property_clip_transform_layer_and_validation() {
     assert_eq!(clip_ref(&engine, "c1").crop, valid_crop);
     engine.undo().unwrap();
     assert_eq!(engine.project(), &before);
+
     let bad_crops = [
         Crop {
             left: -0.01,
@@ -219,6 +361,7 @@ fn set_property_clip_transform_layer_and_validation() {
         );
         assert!(matches!(error, CoreError::Validation(_)));
     }
+
     for mode in [
         BlendMode::Add,
         BlendMode::Screen,
@@ -235,6 +378,12 @@ fn set_property_clip_transform_layer_and_validation() {
         );
         assert_eq!(clip_ref(&engine, "c1").transform.blend_mode, mode);
     }
+}
+
+#[test]
+fn layer_params_and_border_color_validation() {
+    let mut engine = transform_engine();
+
     apply(
         &mut engine,
         "layer keyframes",
@@ -305,7 +454,13 @@ fn set_property_clip_transform_layer_and_validation() {
         clip_ref(&engine, "c1").layer_params.border_width,
         Animated::Static(0.5)
     );
+}
+
+#[test]
+fn layer_border_color_validation() {
+    let mut engine = transform_engine();
     let before = engine.project().clone();
+
     apply(
         &mut engine,
         "border color",
@@ -335,7 +490,13 @@ fn set_property_clip_transform_layer_and_validation() {
         );
         assert!(matches!(error, CoreError::Validation(_)));
     }
+}
+
+#[test]
+fn time_remap_speed_bounds_and_unknown_clip() {
+    let mut engine = transform_engine();
     let before = engine.project().clone();
+
     apply(
         &mut engine,
         "speed c2",
@@ -386,6 +547,7 @@ fn set_property_clip_transform_layer_and_validation() {
         })],
     );
     assert!((clip_ref(&engine, "c2").speed() - 5.0).abs() < f64::EPSILON);
+
     let error = apply_err(
         &mut engine,
         vec![set_prop(PropertyChange::Opacity {
@@ -397,26 +559,10 @@ fn set_property_clip_transform_layer_and_validation() {
 }
 
 #[test]
-fn set_property_audio_variants_and_stream_index() {
-    let mut audio_clip = media_clip("ac", "mv", 0, 0, 3_000_000);
-    audio_clip.audio.stream_index = 1;
-    let mut engine = engine_with(vec![
-        EditCommand::AddAsset {
-            asset: multi_stream_video_asset("mv", 5_000_000, &[1, 2]),
-        },
-        EditCommand::AddTrack {
-            track: track("v1", TrackKind::Video),
-        },
-        EditCommand::AddTrack {
-            track: track("a1", TrackKind::Audio),
-        },
-        EditCommand::AddTrack {
-            track: track("txt", TrackKind::OverlayText),
-        },
-        add_clip("a1", audio_clip),
-        add_clip("txt", plain_text_clip("sub", "hi", 0, 1_000_000)),
-    ]);
+fn audio_volume_keyframes_and_bounds() {
+    let mut engine = audio_engine();
     let before_volume = engine.project().clone();
+
     apply(
         &mut engine,
         "volume keyframes",
@@ -439,6 +585,7 @@ fn set_property_audio_variants_and_stream_index() {
     assert_eq!(engine.project(), &keyframed);
     engine.undo().unwrap();
     assert_eq!(engine.project(), &before_volume);
+
     for bad in [-0.01_f32, 16.01, f32::NAN, f32::INFINITY] {
         let error = apply_err(
             &mut engine,
@@ -464,6 +611,12 @@ fn set_property_audio_variants_and_stream_index() {
         );
         engine.undo().unwrap();
     }
+}
+
+#[test]
+fn audio_pan_and_fade_validation() {
+    let mut engine = audio_engine();
+
     for (value, ok) in [
         (-1.0_f32, true),
         (1.0, true),
@@ -485,6 +638,7 @@ fn set_property_audio_variants_and_stream_index() {
             assert!(matches!(error, CoreError::Validation(_)));
         }
     }
+
     apply(
         &mut engine,
         "fades",
@@ -520,6 +674,12 @@ fn set_property_audio_variants_and_stream_index() {
         );
         assert!(matches!(error, CoreError::Validation(_)));
     }
+}
+
+#[test]
+fn audio_stream_index_validation() {
+    let mut engine = audio_engine();
+
     apply(
         &mut engine,
         "stream 2",
@@ -562,40 +722,9 @@ fn set_property_audio_variants_and_stream_index() {
 }
 
 #[test]
-fn set_property_effect_variants_validation_and_undo() {
-    let mut engine = engine_with(vec![
-        EditCommand::AddAsset {
-            asset: video_asset("v1", 10_000_000),
-        },
-        EditCommand::AddTrack {
-            track: track("t1", TrackKind::Video),
-        },
-        EditCommand::AddTrack {
-            track: track("t2", TrackKind::Video),
-        },
-        add_clip("t1", media_clip("c1", "v1", 0, 0, 4_000_000)),
-        add_clip("t2", media_clip("c2", "v1", 0, 0, 4_000_000)),
-        EditCommand::AddEffect {
-            clip_id: ClipId::from("c1"),
-            effect: color_grade_effect("grade"),
-            index: None,
-        },
-        EditCommand::AddEffect {
-            clip_id: ClipId::from("c1"),
-            effect: chroma_key_effect("key"),
-            index: None,
-        },
-        EditCommand::AddEffect {
-            clip_id: ClipId::from("c1"),
-            effect: shadow_effect("shadow"),
-            index: None,
-        },
-        EditCommand::AddEffect {
-            clip_id: ClipId::from("c2"),
-            effect: blur_effect("blur2"),
-            index: None,
-        },
-    ]);
+fn effect_enabled_and_exposure_keyframe_updates() {
+    let mut engine = effects_engine();
+
     apply(
         &mut engine,
         "disable effect",
@@ -646,12 +775,7 @@ fn set_property_effect_variants_validation_and_undo() {
     apply(
         &mut engine,
         "set exposure static",
-        vec![set_prop(PropertyChange::EffectParam {
-            clip_id: ClipId::from("c1"),
-            effect_id: EffectId::from("grade"),
-            param: EffectParam::Exposure,
-            value: 0.5,
-        })],
+        vec![effect_param_cmd("grade", EffectParam::Exposure, 0.5)],
     );
     assert_eq!(
         effect_param(clip_ref(&engine, "c1"), "grade", EffectParam::Exposure),
@@ -659,70 +783,26 @@ fn set_property_effect_variants_validation_and_undo() {
     );
     engine.undo().unwrap();
     assert_eq!(clip_ref(&engine, "c1"), &keyframed);
+}
+
+#[test]
+fn effect_param_bounds_and_wrong_param_validation() {
+    let mut engine = effects_engine();
+
     apply(
         &mut engine,
         "valid effect params",
         vec![
-            set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from("shadow"),
-                param: EffectParam::OffsetX,
-                value: -1024.0,
-            }),
-            set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from("shadow"),
-                param: EffectParam::OffsetY,
-                value: 1024.0,
-            }),
-            set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from("shadow"),
-                param: EffectParam::Blur,
-                value: 256.0,
-            }),
-            set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from("shadow"),
-                param: EffectParam::Opacity,
-                value: 0.25,
-            }),
-            set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from("key"),
-                param: EffectParam::Similarity,
-                value: 1.0,
-            }),
-            set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from("key"),
-                param: EffectParam::Smoothness,
-                value: 0.0,
-            }),
-            set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from("key"),
-                param: EffectParam::Spill,
-                value: 1.0,
-            }),
-            set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from("grade"),
-                param: EffectParam::Contrast,
-                value: 4.0,
-            }),
-            set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from("grade"),
-                param: EffectParam::Saturation,
-                value: 4.0,
-            }),
-            set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from("grade"),
-                param: EffectParam::Temperature,
-                value: -1.0,
-            }),
+            effect_param_cmd("shadow", EffectParam::OffsetX, -1024.0),
+            effect_param_cmd("shadow", EffectParam::OffsetY, 1024.0),
+            effect_param_cmd("shadow", EffectParam::Blur, 256.0),
+            effect_param_cmd("shadow", EffectParam::Opacity, 0.25),
+            effect_param_cmd("key", EffectParam::Similarity, 1.0),
+            effect_param_cmd("key", EffectParam::Smoothness, 0.0),
+            effect_param_cmd("key", EffectParam::Spill, 1.0),
+            effect_param_cmd("grade", EffectParam::Contrast, 4.0),
+            effect_param_cmd("grade", EffectParam::Saturation, 4.0),
+            effect_param_cmd("grade", EffectParam::Temperature, -1.0),
         ],
     );
     assert_eq!(
@@ -733,6 +813,7 @@ fn set_property_effect_variants_validation_and_undo() {
         effect_param(clip_ref(&engine, "c1"), "key", EffectParam::Spill),
         Animated::Static(1.0)
     );
+
     let invalid_effect_params = vec![
         ("shadow", EffectParam::OffsetX, -1024.1_f32, "keeps effect"),
         ("shadow", EffectParam::OffsetY, 1024.1, "keeps effect"),
@@ -752,15 +833,7 @@ fn set_property_effect_variants_validation_and_undo() {
         ("key", EffectParam::Exposure, 0.5, "wrong param"),
     ];
     for (effect_id, param, value, label) in invalid_effect_params {
-        let error = apply_err(
-            &mut engine,
-            vec![set_prop(PropertyChange::EffectParam {
-                clip_id: ClipId::from("c1"),
-                effect_id: EffectId::from(effect_id),
-                param,
-                value,
-            })],
-        );
+        let error = apply_err(&mut engine, vec![effect_param_cmd(effect_id, param, value)]);
         assert!(
             matches!(error, CoreError::Validation(_)),
             "{label}: {effect_id} {param:?} {value}"
@@ -768,14 +841,14 @@ fn set_property_effect_variants_validation_and_undo() {
     }
     let error = apply_err(
         &mut engine,
-        vec![set_prop(PropertyChange::EffectParam {
-            clip_id: ClipId::from("c1"),
-            effect_id: EffectId::from("missing"),
-            param: EffectParam::Radius,
-            value: 1.0,
-        })],
+        vec![effect_param_cmd("missing", EffectParam::Radius, 1.0)],
     );
     assert!(matches!(error, CoreError::UnknownEffect(_)));
+}
+
+#[test]
+fn effect_lut_and_key_color_validation() {
+    let mut engine = effects_engine();
 
     apply(
         &mut engine,
@@ -873,32 +946,10 @@ fn set_property_effect_variants_validation_and_undo() {
 }
 
 #[test]
-fn set_property_track_metadata_and_text_variants() {
-    let mut engine = engine_with(vec![
-        EditCommand::AddAsset {
-            asset: video_asset("v1", 10_000_000),
-        },
-        EditCommand::AddTrack {
-            track: track("v1", TrackKind::Video),
-        },
-        EditCommand::AddTrack {
-            track: track("a1", TrackKind::Audio),
-        },
-        EditCommand::AddTrack {
-            track: track("txt", TrackKind::OverlayText),
-        },
-        add_clip("v1", media_clip("c1", "v1", 0, 0, 2_000_000)),
-        add_clip(
-            "txt",
-            word_text_clip(
-                "sub",
-                0,
-                2_000_000,
-                &[("hello", 0, 400_000), ("world", 400_000, 1_000_000)],
-            ),
-        ),
-    ]);
+fn track_property_and_metadata_updates() {
+    let mut engine = track_metadata_engine();
     let before = engine.project().clone();
+
     apply(
         &mut engine,
         "track props",
@@ -992,152 +1043,10 @@ fn set_property_track_metadata_and_text_variants() {
     assert_eq!(engine.project().metadata, before_meta);
     engine.redo().unwrap();
     assert_eq!(engine.project().metadata, metadata);
+}
 
-    let new_text = TextClipData {
-        text: "new words".to_owned(),
-        style: TextStyle {
-            font_size: 0.1,
-            bold: true,
-            outline_width: 0.05,
-            color: Rgba::new(1.0, 0.9, 0.8, 1.0),
-            ..TextStyle::default()
-        },
-        words: vec![
-            WordTiming {
-                text: "new".to_owned(),
-                start_us: 0,
-                end_us: 500_000,
-            },
-            WordTiming {
-                text: "words".to_owned(),
-                start_us: 500_000,
-                end_us: 1_500_000,
-            },
-        ],
-    };
-    let before_text = clip_ref(&engine, "sub").clone();
-    apply(
-        &mut engine,
-        "text update",
-        vec![set_prop(PropertyChange::TextClip {
-            clip_id: ClipId::from("sub"),
-            value: new_text.clone(),
-        })],
-    );
-    assert_eq!(
-        clip_ref(&engine, "sub").text().cloned(),
-        Some(new_text.clone())
-    );
-    engine.undo().unwrap();
-    assert_eq!(clip_ref(&engine, "sub"), &before_text);
-    engine.redo().unwrap();
-    assert_eq!(
-        clip_ref(&engine, "sub").text().cloned(),
-        Some(new_text.clone())
-    );
-    let error = apply_err(
-        &mut engine,
-        vec![set_prop(PropertyChange::TextClip {
-            clip_id: ClipId::from("c1"),
-            value: new_text.clone(),
-        })],
-    );
-    assert!(matches!(error, CoreError::Validation(_)));
-    let error = apply_err(
-        &mut engine,
-        vec![set_prop(PropertyChange::TextClip {
-            clip_id: ClipId::from("missing"),
-            value: new_text,
-        })],
-    );
-    assert!(matches!(error, CoreError::UnknownClip(_)));
-    let bad_texts = vec![
-        TextClipData {
-            text: "overlap".to_owned(),
-            style: TextStyle::default(),
-            words: vec![
-                WordTiming {
-                    text: "a".to_owned(),
-                    start_us: 0,
-                    end_us: 600_000,
-                },
-                WordTiming {
-                    text: "b".to_owned(),
-                    start_us: 500_000,
-                    end_us: 900_000,
-                },
-            ],
-        },
-        TextClipData {
-            text: "negative".to_owned(),
-            style: TextStyle::default(),
-            words: vec![WordTiming {
-                text: "a".to_owned(),
-                start_us: -1,
-                end_us: 100,
-            }],
-        },
-        TextClipData {
-            text: "backwards".to_owned(),
-            style: TextStyle::default(),
-            words: vec![WordTiming {
-                text: "a".to_owned(),
-                start_us: 500,
-                end_us: 100,
-            }],
-        },
-        TextClipData {
-            text: "too long".to_owned(),
-            style: TextStyle::default(),
-            words: vec![WordTiming {
-                text: "a".to_owned(),
-                start_us: 1_900_000,
-                end_us: 2_100_000,
-            }],
-        },
-        TextClipData {
-            text: "font zero".to_owned(),
-            style: TextStyle {
-                font_size: 0.0,
-                ..TextStyle::default()
-            },
-            words: vec![],
-        },
-        TextClipData {
-            text: "font huge".to_owned(),
-            style: TextStyle {
-                font_size: 2.1,
-                ..TextStyle::default()
-            },
-            words: vec![],
-        },
-        TextClipData {
-            text: "outline".to_owned(),
-            style: TextStyle {
-                outline_width: 0.51,
-                ..TextStyle::default()
-            },
-            words: vec![],
-        },
-        TextClipData {
-            text: "color".to_owned(),
-            style: TextStyle {
-                color: Rgba::new(2.0, 0.0, 0.0, 1.0),
-                ..TextStyle::default()
-            },
-            words: vec![],
-        },
-    ];
-    for bad in bad_texts {
-        let error = apply_err(
-            &mut engine,
-            vec![set_prop(PropertyChange::TextClip {
-                clip_id: ClipId::from("sub"),
-                value: bad,
-            })],
-        );
-        assert!(matches!(error, CoreError::Validation(_)));
-    }
+#[test]
+fn property_change_clip_id_mapping() {
     assert_eq!(
         PropertyChange::TrackMute {
             track_id: TrackId::from("a1"),
@@ -1180,7 +1089,122 @@ fn set_property_track_metadata_and_text_variants() {
 }
 
 #[test]
-fn property_change_animated_property_and_command_json_roundtrip() {
+fn text_clip_update_undo_and_kind_validation() {
+    let mut engine = track_metadata_engine();
+    let new_text = text_data(
+        "new words",
+        TextStyle {
+            font_size: 0.1,
+            bold: true,
+            outline_width: 0.05,
+            color: Rgba::new(1.0, 0.9, 0.8, 1.0),
+            ..TextStyle::default()
+        },
+        vec![word("new", 0, 500_000), word("words", 500_000, 1_500_000)],
+    );
+    let before_text = clip_ref(&engine, "sub").clone();
+
+    apply(
+        &mut engine,
+        "text update",
+        vec![set_prop(PropertyChange::TextClip {
+            clip_id: ClipId::from("sub"),
+            value: new_text.clone(),
+        })],
+    );
+    assert_eq!(
+        clip_ref(&engine, "sub").text().cloned(),
+        Some(new_text.clone())
+    );
+    engine.undo().unwrap();
+    assert_eq!(clip_ref(&engine, "sub"), &before_text);
+    engine.redo().unwrap();
+    assert_eq!(
+        clip_ref(&engine, "sub").text().cloned(),
+        Some(new_text.clone())
+    );
+    let error = apply_err(
+        &mut engine,
+        vec![set_prop(PropertyChange::TextClip {
+            clip_id: ClipId::from("c1"),
+            value: new_text.clone(),
+        })],
+    );
+    assert!(matches!(error, CoreError::Validation(_)));
+    let error = apply_err(
+        &mut engine,
+        vec![set_prop(PropertyChange::TextClip {
+            clip_id: ClipId::from("missing"),
+            value: new_text,
+        })],
+    );
+    assert!(matches!(error, CoreError::UnknownClip(_)));
+}
+
+#[test]
+fn text_clip_rejects_invalid_words_and_styles() {
+    let mut engine = track_metadata_engine();
+    let bad_texts = vec![
+        text_data(
+            "overlap",
+            TextStyle::default(),
+            vec![word("a", 0, 600_000), word("b", 500_000, 900_000)],
+        ),
+        text_data("negative", TextStyle::default(), vec![word("a", -1, 100)]),
+        text_data("backwards", TextStyle::default(), vec![word("a", 500, 100)]),
+        text_data(
+            "too long",
+            TextStyle::default(),
+            vec![word("a", 1_900_000, 2_100_000)],
+        ),
+        text_data(
+            "font zero",
+            TextStyle {
+                font_size: 0.0,
+                ..TextStyle::default()
+            },
+            vec![],
+        ),
+        text_data(
+            "font huge",
+            TextStyle {
+                font_size: 2.1,
+                ..TextStyle::default()
+            },
+            vec![],
+        ),
+        text_data(
+            "outline",
+            TextStyle {
+                outline_width: 0.51,
+                ..TextStyle::default()
+            },
+            vec![],
+        ),
+        text_data(
+            "color",
+            TextStyle {
+                color: Rgba::new(2.0, 0.0, 0.0, 1.0),
+                ..TextStyle::default()
+            },
+            vec![],
+        ),
+    ];
+
+    for bad in bad_texts {
+        let error = apply_err(
+            &mut engine,
+            vec![set_prop(PropertyChange::TextClip {
+                clip_id: ClipId::from("sub"),
+                value: bad,
+            })],
+        );
+        assert!(matches!(error, CoreError::Validation(_)));
+    }
+}
+
+#[test]
+fn property_change_transform_and_layer_json_roundtrip() {
     let changes = vec![
         PropertyChange::ClipEnabled {
             clip_id: ClipId::from("c1"),
@@ -1235,6 +1259,23 @@ fn property_change_animated_property_and_command_json_roundtrip() {
             clip_id: ClipId::from("c1"),
             value: Rgba::new(0.1, 0.2, 0.3, 1.0),
         },
+    ];
+
+    for change in &changes {
+        let json = serde_json::to_string(change).unwrap();
+        let parsed: PropertyChange = serde_json::from_str(&json).unwrap();
+        assert_eq!(&parsed, change, "json: {json}");
+    }
+    assert!(serde_json::from_str::<PropertyChange>(r#"{"property":"unknown_variant"}"#).is_err());
+    assert!(
+        serde_json::from_str::<PropertyChange>(r#"{"property":"opacity","clip_id":"c1"}"#).is_err()
+    );
+    assert!(serde_json::from_str::<PropertyChange>(r#"{"clip_id":"c1","value":0.5}"#).is_err());
+}
+
+#[test]
+fn property_change_effect_json_roundtrip() {
+    let changes = vec![
         PropertyChange::EffectEnabled {
             clip_id: ClipId::from("c1"),
             effect_id: EffectId::from("fx"),
@@ -1261,6 +1302,18 @@ fn property_change_animated_property_and_command_json_roundtrip() {
             effect_id: EffectId::from("fx"),
             value: Rgba::new(0.0, 1.0, 0.0, 1.0),
         },
+    ];
+
+    for change in &changes {
+        let json = serde_json::to_string(change).unwrap();
+        let parsed: PropertyChange = serde_json::from_str(&json).unwrap();
+        assert_eq!(&parsed, change, "json: {json}");
+    }
+}
+
+#[test]
+fn property_change_audio_text_and_track_json_roundtrip() {
+    let changes = vec![
         PropertyChange::AudioVolume {
             clip_id: ClipId::from("c1"),
             value: 1.0,
@@ -1302,17 +1355,16 @@ fn property_change_animated_property_and_command_json_roundtrip() {
             },
         },
     ];
+
     for change in &changes {
         let json = serde_json::to_string(change).unwrap();
         let parsed: PropertyChange = serde_json::from_str(&json).unwrap();
         assert_eq!(&parsed, change, "json: {json}");
     }
-    assert!(serde_json::from_str::<PropertyChange>(r#"{"property":"unknown_variant"}"#).is_err());
-    assert!(
-        serde_json::from_str::<PropertyChange>(r#"{"property":"opacity","clip_id":"c1"}"#).is_err()
-    );
-    assert!(serde_json::from_str::<PropertyChange>(r#"{"clip_id":"c1","value":0.5}"#).is_err());
+}
 
+#[test]
+fn animated_property_json_roundtrip() {
     let animated_properties = vec![
         AnimatedProperty::TransformPosition,
         AnimatedProperty::TransformScale,
@@ -1330,6 +1382,7 @@ fn property_change_animated_property_and_command_json_roundtrip() {
             param: EffectParam::Spill,
         },
     ];
+
     for property in &animated_properties {
         let json = serde_json::to_string(property).unwrap();
         let parsed: AnimatedProperty = serde_json::from_str(&json).unwrap();
@@ -1345,7 +1398,10 @@ fn property_change_animated_property_and_command_json_roundtrip() {
         )
         .is_err()
     );
+}
 
+#[test]
+fn animated_value_json_roundtrip_and_validation() {
     let static_anim = Animated::Static(2.5_f32);
     let keyed_anim: Animated<Vec2> = Animated::Keyframed(vec![
         Keyframe::new(0, Vec2::new(-2.0, 3.0), Interpolation::EaseInOut),
@@ -1360,6 +1416,7 @@ fn property_change_animated_property_and_command_json_roundtrip() {
             },
         ),
     ]);
+
     let parsed_static: Animated<f32> =
         serde_json::from_str(&serde_json::to_string(&static_anim).unwrap()).unwrap();
     assert_eq!(parsed_static, static_anim);
@@ -1369,7 +1426,10 @@ fn property_change_animated_property_and_command_json_roundtrip() {
     assert!(serde_json::from_str::<Animated<f32>>(r#"{"mode":"bogus","value":1.0}"#).is_err());
     let empty: Animated<f32> = serde_json::from_str(r#"{"mode":"keyframed","value":[]}"#).unwrap();
     assert!(empty.validate_with(1_000_000, |_| Ok(())).is_err());
+}
 
+#[test]
+fn asset_track_and_clip_command_json_roundtrip() {
     let commands = vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 5_000_000),
@@ -1412,6 +1472,18 @@ fn property_change_animated_property_and_command_json_roundtrip() {
             clip_id: ClipId::from("c1"),
             value: 0.5,
         }),
+    ];
+
+    for command in &commands {
+        let json = serde_json::to_string(command).unwrap();
+        let parsed: EditCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(&parsed, command, "json: {json}");
+    }
+}
+
+#[test]
+fn effect_keyframe_and_subtitle_command_json_roundtrip() {
+    let commands = vec![
         EditCommand::AddEffect {
             clip_id: ClipId::from("c1"),
             effect: blur_effect("fx1"),
@@ -1448,6 +1520,7 @@ fn property_change_animated_property_and_command_json_roundtrip() {
             clips: vec![plain_text_clip("s1", "hi", 0, 500_000)],
         },
     ];
+
     for command in &commands {
         let json = serde_json::to_string(command).unwrap();
         let parsed: EditCommand = serde_json::from_str(&json).unwrap();
@@ -1455,8 +1528,16 @@ fn property_change_animated_property_and_command_json_roundtrip() {
     }
     assert!(serde_json::from_str::<EditCommand>(r#"{"command":"explode"}"#).is_err());
     assert!(serde_json::from_str::<EditCommand>(r#"{"command":"add_track"}"#).is_err());
-    let transaction = Transaction::new("tx", EditSource::Agent, vec![commands[0].clone()]);
+}
+
+#[test]
+fn transaction_json_roundtrip_defaults_source() {
+    let command = EditCommand::AddAsset {
+        asset: video_asset("v1", 5_000_000),
+    };
+    let transaction = Transaction::new("tx", EditSource::Agent, vec![command]);
     let json = serde_json::to_string(&transaction).unwrap();
+
     assert_eq!(
         serde_json::from_str::<Transaction>(&json).unwrap(),
         transaction

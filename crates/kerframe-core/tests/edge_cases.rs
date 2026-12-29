@@ -331,7 +331,7 @@ fn rounded_frame_boundary_index_steps_in_both_directions_without_gaps() {
 }
 
 #[test]
-fn multi_step_transactions_tolerate_temporarily_invalid_states() {
+fn multi_step_move_swap_tolerates_temporary_overlap() {
     let mut engine = engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
@@ -405,7 +405,10 @@ fn multi_step_transactions_tolerate_temporarily_invalid_states() {
             .timeline_start,
         0
     );
+}
 
+#[test]
+fn speed_and_trim_in_same_transaction_validate_final_state() {
     let mut speed_engine = engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v2", 6_000_000),
@@ -700,13 +703,10 @@ fn static_and_text_clips_stretch_left_without_touching_source_in() {
 }
 
 #[test]
-fn video_trim_clamps_source_range_and_interpolates_boundary_key() {
+fn video_trim_stretch_left_keeps_source_and_keyframes() {
     let mut engine = engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
-        },
-        EditCommand::AddAsset {
-            asset: video_asset("short", 5_000_000),
         },
         EditCommand::AddTrack {
             track: track("t1", TrackKind::Video),
@@ -718,26 +718,6 @@ fn video_trim_clamps_source_range_and_interpolates_boundary_key() {
                 AssetId::from("v1"),
                 4_000_000,
                 1_000_000,
-                2_000_000,
-            )),
-        },
-        EditCommand::AddClip {
-            track_id: TrackId::from("t1"),
-            clip: Box::new(Clip::new_media(
-                ClipId::from("v0"),
-                AssetId::from("v1"),
-                7_000_000,
-                0,
-                1_000_000,
-            )),
-        },
-        EditCommand::AddClip {
-            track_id: TrackId::from("t1"),
-            clip: Box::new(Clip::new_media(
-                ClipId::from("long"),
-                AssetId::from("short"),
-                0,
-                0,
                 2_000_000,
             )),
         },
@@ -774,7 +754,41 @@ fn video_trim_clamps_source_range_and_interpolates_boundary_key() {
         }
         other => panic!("expected keyframed position, got {other:?}"),
     }
+}
 
+#[test]
+fn video_trim_rejects_source_in_zero_and_asset_duration_overflow() {
+    let mut engine = engine_with(vec![
+        EditCommand::AddAsset {
+            asset: video_asset("v1", 10_000_000),
+        },
+        EditCommand::AddAsset {
+            asset: video_asset("short", 5_000_000),
+        },
+        EditCommand::AddTrack {
+            track: track("t1", TrackKind::Video),
+        },
+        EditCommand::AddClip {
+            track_id: TrackId::from("t1"),
+            clip: Box::new(Clip::new_media(
+                ClipId::from("v0"),
+                AssetId::from("v1"),
+                7_000_000,
+                0,
+                1_000_000,
+            )),
+        },
+        EditCommand::AddClip {
+            track_id: TrackId::from("t1"),
+            clip: Box::new(Clip::new_media(
+                ClipId::from("long"),
+                AssetId::from("short"),
+                0,
+                0,
+                2_000_000,
+            )),
+        },
+    ]);
     let error = engine
         .apply(tx(
             "stretch video left at source_in 0",
@@ -798,8 +812,41 @@ fn video_trim_clamps_source_range_and_interpolates_boundary_key() {
         ))
         .unwrap_err();
     assert!(matches!(error, CoreError::Validation(_)));
+}
 
-    // Trim end inside a keyframe segment on v (source range stays valid: 1.5 s of 10 s asset).
+#[test]
+fn video_trim_end_interpolates_boundary_keyframe() {
+    let mut engine = engine_with(vec![
+        EditCommand::AddAsset {
+            asset: video_asset("v1", 10_000_000),
+        },
+        EditCommand::AddTrack {
+            track: track("t1", TrackKind::Video),
+        },
+        EditCommand::AddClip {
+            track_id: TrackId::from("t1"),
+            clip: Box::new(Clip::new_media(
+                ClipId::from("v"),
+                AssetId::from("v1"),
+                3_500_000,
+                500_000,
+                2_500_000,
+            )),
+        },
+        add_keyframe_command(
+            "v",
+            AnimatedProperty::TransformPosition,
+            1_000_000,
+            AnimatedValue::Vec2(Vec2::new(0.0, 0.0)),
+        ),
+        add_keyframe_command(
+            "v",
+            AnimatedProperty::TransformPosition,
+            2_000_000,
+            AnimatedValue::Vec2(Vec2::new(2.0, 0.0)),
+        ),
+    ]);
+    // Trim end inside a keyframe segment after the left stretch (1.5 s of 10 s asset).
     engine
         .apply(tx(
             "trim video end",
@@ -1004,9 +1051,8 @@ fn persistence_atomic_load_priority_unknown_fields_and_errors() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn new_property_changes_apply_and_undo() {
-    let mut engine = engine_with(vec![
+fn new_property_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 5_000_000),
         },
@@ -1050,7 +1096,12 @@ fn new_property_changes_apply_and_undo() {
             ),
             index: None,
         },
-    ]);
+    ])
+}
+
+#[test]
+fn new_property_changes_apply_and_undo() {
+    let mut engine = new_property_engine();
     let metadata = ProjectMetadata {
         name: "Renamed project".to_owned(),
         author: Some("Test Author".to_owned()),

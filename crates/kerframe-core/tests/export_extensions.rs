@@ -47,8 +47,23 @@ fn encoder(codec: &str) -> EncoderInfo {
     }
 }
 
+fn hevc_encoder_config() -> (EncoderInfo, ExportConfig) {
+    let base = encoder("hevc");
+    let config = ExportConfig {
+        codec: "hevc".to_owned(),
+        encoder_id: EncoderSelection::Specific("test_enc".to_owned()),
+        output_width: Some(1280),
+        output_height: Some(720),
+        pixel_format: ExportPixelFormat::Nv12,
+        profile: Some("main10".to_owned()),
+        level: Some("5.1".to_owned()),
+        ..valid_config()
+    };
+    (base, config)
+}
+
 #[test]
-fn export_config_defaults_roundtrip_and_rate_control_modes() {
+fn export_config_defaults_roundtrip() {
     let config = ExportConfig::default();
     assert_eq!(config.container, ExportContainer::Mp4);
     assert_eq!(config.codec, "h264");
@@ -63,6 +78,12 @@ fn export_config_defaults_roundtrip_and_rate_control_modes() {
     assert_eq!(config.output_height, None);
     assert_eq!(config.output_fps, None);
     assert_eq!(config.pixel_format, ExportPixelFormat::Yuv420p);
+    assert!(config.validate().is_ok());
+}
+
+#[test]
+fn export_config_default_audio_and_flags_roundtrip() {
+    let config = ExportConfig::default();
     assert!(config.include_video);
     assert!(!config.include_audio);
     assert!(!config.export_alpha);
@@ -79,11 +100,13 @@ fn export_config_defaults_roundtrip_and_rate_control_modes() {
     assert!(config.smart_cut);
     assert!(!config.use_render_cache);
     assert!(config.encoder_options.is_empty());
-    assert!(config.validate().is_ok());
 
     let empty: ExportConfig = serde_json::from_str("{}").unwrap();
     assert_eq!(empty, config);
+}
 
+#[test]
+fn export_config_custom_roundtrip_and_rate_control_modes() {
     let custom = ExportConfig {
         output_path: "master.mov".to_owned(),
         container: ExportContainer::Mov,
@@ -149,7 +172,7 @@ fn export_config_defaults_roundtrip_and_rate_control_modes() {
 }
 
 #[test]
-fn presets_use_8bit_sdr_by_default_and_master_is_10bit() {
+fn youtube_and_discord_presets_use_8bit_sdr() {
     let yt1080 = ExportPreset::YouTube1080p60
         .build_config("yt1080.mp4", 60_000_000, true)
         .unwrap();
@@ -182,7 +205,10 @@ fn presets_use_8bit_sdr_by_default_and_master_is_10bit() {
         .unwrap();
     assert_eq!(discord_mute.audio_bitrate_kbps, None);
     assert!(discord_mute.validate().is_ok());
+}
 
+#[test]
+fn master_preset_uses_10bit_and_roundtrips() {
     let master = ExportPreset::Master10Bit
         .build_config("master.mp4", 60_000_000, true)
         .unwrap();
@@ -199,7 +225,7 @@ fn presets_use_8bit_sdr_by_default_and_master_is_10bit() {
 }
 
 #[test]
-fn export_config_rejects_invalid_combinations() {
+fn export_config_rejects_invalid_stream_geometry_and_fps() {
     // Stream selection.
     assert!(
         ExportConfig {
@@ -258,8 +284,10 @@ fn export_config_rejects_invalid_combinations() {
             .is_err()
         );
     }
+}
 
-    // Encoder selection and profile/level strings.
+#[test]
+fn export_config_rejects_blank_encoder_profile_and_level() {
     assert!(
         ExportConfig {
             encoder_id: EncoderSelection::Specific("   ".to_owned()),
@@ -284,8 +312,10 @@ fn export_config_rejects_invalid_combinations() {
         .validate()
         .is_err()
     );
+}
 
-    // Container/codec/alpha/chapters/audio-codec compatibility.
+#[test]
+fn export_config_validates_alpha_and_codec_for_containers() {
     assert!(
         ExportConfig {
             export_alpha: true,
@@ -338,6 +368,10 @@ fn export_config_rejects_invalid_combinations() {
         .validate()
         .is_err()
     );
+}
+
+#[test]
+fn export_config_validates_audio_codec_chapters_and_audio_only_alpha() {
     assert!(
         ExportConfig {
             container: ExportContainer::Mp4,
@@ -396,8 +430,10 @@ fn export_config_rejects_invalid_combinations() {
         .validate()
         .is_err()
     );
+}
 
-    // Range, audio, loudness, keyframes, rate control, raw options.
+#[test]
+fn export_config_rejects_invalid_range_audio_loudness_and_keyframes() {
     for range in [Some((-1, 100)), Some((100, 100)), Some((200, 100))] {
         assert!(
             ExportConfig {
@@ -442,7 +478,10 @@ fn export_config_rejects_invalid_combinations() {
         .validate()
         .is_ok()
     );
+}
 
+#[test]
+fn export_config_rejects_invalid_rate_controls() {
     for rate_control in [
         RateControl::Cbr { bitrate_kbps: 0 },
         RateControl::Vbr {
@@ -471,6 +510,10 @@ fn export_config_rejects_invalid_combinations() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn export_config_accepts_valid_rate_controls_and_rejects_blank_option_key() {
     for rate_control in [
         RateControl::Cbr {
             bitrate_kbps: 5_000,
@@ -504,18 +547,8 @@ fn export_config_rejects_invalid_combinations() {
 }
 
 #[test]
-fn export_config_validates_extended_encoder_capabilities() {
-    let base = encoder("hevc");
-    let config = ExportConfig {
-        codec: "hevc".to_owned(),
-        encoder_id: EncoderSelection::Specific("test_enc".to_owned()),
-        output_width: Some(1280),
-        output_height: Some(720),
-        pixel_format: ExportPixelFormat::Nv12,
-        profile: Some("main10".to_owned()),
-        level: Some("5.1".to_owned()),
-        ..valid_config()
-    };
+fn encoder_capabilities_validate_identity_codec_and_pixel_formats() {
+    let (base, config) = hevc_encoder_config();
     assert!(config.validate_against_encoder(&base, 1280, 720).is_ok());
 
     let mut wrong_id = config.clone();
@@ -538,14 +571,18 @@ fn export_config_validates_extended_encoder_capabilities() {
             .is_err()
     );
 
-    let mut restricted = base.clone();
+    let mut restricted = base;
     restricted.capabilities.supported_pixel_formats = vec![ExportPixelFormat::Yuv420p];
     assert!(
         config
             .validate_against_encoder(&restricted, 1280, 720)
             .is_err()
     );
+}
 
+#[test]
+fn encoder_capabilities_validate_rate_controls_profiles_and_levels() {
+    let (base, config) = hevc_encoder_config();
     let mut restricted = base.clone();
     restricted.capabilities.supported_rate_controls = vec![RateControlKind::Cbr];
     assert!(
@@ -597,7 +634,10 @@ fn export_config_validates_extended_encoder_capabilities() {
             .validate_against_encoder(&restricted, 1280, 720)
             .is_ok()
     );
+}
 
+#[test]
+fn encoder_capabilities_validate_alpha_and_advanced_features() {
     let alpha_config = ExportConfig {
         codec: "prores".to_owned(),
         output_path: "out.mov".into(),
@@ -657,7 +697,10 @@ fn export_config_validates_extended_encoder_capabilities() {
             .validate_against_encoder(&no_advanced, 1280, 720)
             .is_err()
     );
+}
 
+#[test]
+fn encoder_capabilities_defaults_and_audio_only_exports() {
     let unspecified = EncoderInfo {
         capabilities: EncoderCapabilities::default(),
         ..encoder("h264")
@@ -676,6 +719,12 @@ fn export_config_validates_extended_encoder_capabilities() {
             .is_ok()
     );
 
+    let advanced = ExportConfig {
+        b_frames: Some(2),
+        lookahead_frames: Some(16),
+        aq_strength: Some(8),
+        ..valid_config()
+    };
     assert!(
         advanced
             .validate_against_encoder(&unspecified, 1280, 720)

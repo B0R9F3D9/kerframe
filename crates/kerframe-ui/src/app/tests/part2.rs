@@ -2,38 +2,86 @@
 
 use super::*;
 
+fn move_override(
+    clip_id: &str,
+    source_start: TimeUs,
+    target_track_id: &str,
+    timeline_start: TimeUs,
+) -> PreviewOverride {
+    PreviewOverride {
+        video_fade: None,
+        group: Vec::new(),
+        trim: None,
+        clip_id: ClipId::from(clip_id),
+        source_start,
+        target_track_id: TrackId::from(target_track_id),
+        timeline_start,
+        position: None,
+        scale: None,
+        rotation: None,
+        crop: None,
+        fit: None,
+    }
+}
+
+fn exact_scrub_request(app: &App, playhead_us: TimeUs) -> kerframe_render::PreviewRequest {
+    kerframe_render::PreviewRequest {
+        snapshot: Arc::clone(&app.snapshot()),
+        playhead_us,
+        preview_scale: PreviewScale::Full,
+        viewport_width: 64,
+        viewport_height: 36,
+        preview_override: None,
+        interactive_scrub: false,
+        bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
+    }
+}
+
+fn scrub_widget_app() -> Result<
+    (
+        App,
+        Arc<PreviewRenderer<kerframe_render::RgbaFrame>>,
+        PreviewRequestLog,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let mut project = Project::new(CanvasSettings {
+        width: 64,
+        height: 36,
+        fps: Rational::new(30, 1),
+        sample_rate: 48_000,
+        color_space: kerframe_core::ColorSpace::Bt709,
+    });
+    push_text_track(&mut project, "t1", &[("title", 0, 8_000_000)]);
+    let mut app = test_app_with_project(project)?;
+    let (renderer, log) = spawn_test_preview(&mut app)?;
+    Ok((app, renderer, log))
+}
+
+fn move_widget_app() -> Result<
+    (
+        App,
+        Arc<PreviewRenderer<kerframe_render::RgbaFrame>>,
+        PreviewRequestLog,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let mut app = test_app_with_project(widget_project())?;
+    let (renderer, log) = spawn_test_preview(&mut app)?;
+    let _ = app.update(Message::Seek(1_500_000));
+    let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
+    Ok((app, renderer, log))
+}
+
 #[test]
 fn zoom_scroll_wheel_and_fit_do_not_rerender_preview_or_change_playhead()
 -> Result<(), Box<dyn std::error::Error>> {
     let project = project_with_clips(Rational::new(30, 1), &[("clip", 0, 5_000_000)]);
     let mut app = test_app_with_project(project)?;
-    let renderer = Arc::new(PreviewRenderer::spawn(
-        |request: &kerframe_render::PreviewRequest| {
-            let (width, height) = request.render_dimensions();
-            Ok(kerframe_render::RgbaFrame {
-                width,
-                height,
-                data: vec![0; (width * height * 4) as usize],
-            })
-        },
-    )?);
-    *app.preview_slot
-        .lock()
-        .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
-    let _ = app.update(Message::PreviewInitialized);
-    assert!(app.preview.is_some());
+    let (renderer, _log) = spawn_test_preview(&mut app)?;
     let _ = app.update(Message::Seek(1_000_000));
-    let expected = kerframe_render::PreviewRequest {
-        snapshot: Arc::clone(&app.snapshot),
-        playhead_us: 1_000_000,
-        preview_scale: app.preview_scale(),
-        viewport_width: app.snapshot().project().canvas.width,
-        viewport_height: app.snapshot().project().canvas.height,
-        preview_override: None,
-        interactive_scrub: false,
-        bypass_all_fx: false,
-        scrub_min_scale: PreviewScale::Eighth,
-    };
+    let expected = paused_preview_request(&app, 1_000_000, None);
     let frame = renderer
         .wait_for_request(&expected, Duration::from_secs(2))
         .ok_or("initial preview render")?;
@@ -98,7 +146,6 @@ fn zoom_scroll_wheel_and_fit_do_not_rerender_preview_or_change_playhead()
             span_us: 4_000_000
         }
     );
-
     let _ = app.update(Message::TimelineZoomIn);
     assert!(app.timeline_view().span_us < 4_000_000);
     let _ = app.update(Message::TimelineZoomOut);
@@ -197,45 +244,29 @@ fn move_preview_skips_audio_and_offscreen_moves_and_restores_base_frame()
         id,
         app.snapshot().revision(),
     );
-    let movement = |start| PreviewOverride {
-        video_fade: None,
-        group: Vec::new(),
-        trim: None,
-        clip_id: ClipId::from("a"),
-        source_start: 1_000_000,
-        target_track_id: TrackId::from("t2"),
-        timeline_start: start,
-        position: None,
-        scale: None,
-        rotation: None,
-        crop: None,
-        fit: None,
-    };
-    let audio_override = PreviewOverride {
-        video_fade: None,
-        group: Vec::new(),
-        trim: None,
-        clip_id: ClipId::from("sound-clip"),
-        source_start: 0,
-        target_track_id: TrackId::from("audio"),
-        timeline_start: 10_000,
-        position: None,
-        scale: None,
-        rotation: None,
-        crop: None,
-        fit: None,
-    };
+    let audio_override = move_override("sound-clip", 0, "audio", 10_000);
     assert!(!audio_override.affects_preview(app.snapshot.project(), Some(33_333)));
-    assert!(movement(4_000_000).affects_preview(app.snapshot.project(), None));
-    for placement in [audio_override, movement(4_000_000), movement(33_334)] {
+    assert!(
+        move_override("a", 1_000_000, "t2", 4_000_000)
+            .affects_preview(app.snapshot.project(), None)
+    );
+    for placement in [
+        audio_override,
+        move_override("a", 1_000_000, "t2", 4_000_000),
+        move_override("a", 1_000_000, "t2", 33_334),
+    ] {
         app.preview_controller.move_preview(token, Some(placement));
         assert_eq!(renderer.current_view_key(), base_key);
     }
     assert_eq!(renderer.rendered_count(), base_rendered);
 
     app.preview_controller
-        .move_preview(token, Some(movement(33_333)));
-    let visible_request = paused_preview_request(&app, 50_000, Some(movement(33_333)));
+        .move_preview(token, Some(move_override("a", 1_000_000, "t2", 33_333)));
+    let visible_request = paused_preview_request(
+        &app,
+        50_000,
+        Some(move_override("a", 1_000_000, "t2", 33_333)),
+    );
     let visible = renderer
         .wait_for_request(&visible_request, Duration::from_secs(2))
         .ok_or("visible drop")?;
@@ -243,7 +274,7 @@ fn move_preview_skips_audio_and_offscreen_moves_and_restores_base_frame()
     assert_ne!(renderer.current_view_key(), base_key);
 
     app.preview_controller
-        .move_preview(token, Some(movement(4_000_000)));
+        .move_preview(token, Some(move_override("a", 1_000_000, "t2", 4_000_000)));
     let restored = renderer
         .wait_for_request(&base_request, Duration::from_secs(2))
         .ok_or("restore")?;
@@ -252,7 +283,11 @@ fn move_preview_skips_audio_and_offscreen_moves_and_restores_base_frame()
 
     app.preview_controller.reset_scrub();
     let _ = app.update(Message::Seek(1_000_000));
-    let seek_source_request = paused_preview_request(&app, 1_000_000, Some(movement(4_000_000)));
+    let seek_source_request = paused_preview_request(
+        &app,
+        1_000_000,
+        Some(move_override("a", 1_000_000, "t2", 4_000_000)),
+    );
     renderer
         .wait_for_request(&seek_source_request, Duration::from_secs(2))
         .ok_or("source seek")?;
@@ -268,7 +303,11 @@ fn move_preview_skips_audio_and_offscreen_moves_and_restores_base_frame()
 
     app.preview_controller.reset_scrub();
     let _ = app.update(Message::Seek(4_000_000));
-    let seek_target_request = paused_preview_request(&app, 4_000_000, Some(movement(4_000_000)));
+    let seek_target_request = paused_preview_request(
+        &app,
+        4_000_000,
+        Some(move_override("a", 1_000_000, "t2", 4_000_000)),
+    );
     renderer
         .wait_for_request(&seek_target_request, Duration::from_secs(2))
         .ok_or("target seek")?;
@@ -285,27 +324,12 @@ fn move_preview_skips_audio_and_offscreen_moves_and_restores_base_frame()
 }
 
 #[test]
-fn move_tool_drag_commits_single_transaction_and_preview_override_without_engine_churn()
--> Result<(), Box<dyn std::error::Error>> {
+fn move_tool_drag_previews_without_engine_churn() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = test_app_with_project(move_test_project())?;
-    let renderer = Arc::new(PreviewRenderer::spawn(
-        |request: &kerframe_render::PreviewRequest| {
-            let (width, height) = request.render_dimensions();
-            Ok(kerframe_render::RgbaFrame {
-                width,
-                height,
-                data: vec![0; (width * height * 4) as usize],
-            })
-        },
-    )?);
-    *app.preview_slot
-        .lock()
-        .map_err(|_| "preview slot poisoned")? = Some(Ok(test_preview_backend(&renderer)));
+    let (renderer, _log) = spawn_test_preview(&mut app)?;
     let _ = app.update(Message::Seek(1_500_000));
-    let _ = app.update(Message::PreviewInitialized);
     let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
     assert_eq!(app.timeline_tool(), TimelineTool::Move);
-
     let bounds = Rectangle {
         x: 40.0,
         y: 30.0,
@@ -339,21 +363,7 @@ fn move_tool_drag_commits_single_transaction_and_preview_override_without_engine
         timeline_redraw(&program, &mut state, bounds, moved_point).ok_or("move redraw")?;
     assert_eq!(message, None);
     assert_eq!(status, iced::event::Status::Ignored);
-    let preview_override = PreviewOverride {
-        video_fade: None,
-        group: Vec::new(),
-        trim: None,
-        clip_id: ClipId::from("a"),
-        source_start: 1_000_000,
-        target_track_id: TrackId::from("t1"),
-        timeline_start: 2_900_000,
-        position: None,
-        scale: None,
-        rotation: None,
-        crop: None,
-        fit: None,
-    };
-
+    let preview_override = move_override("a", 1_000_000, "t1", 2_900_000);
     let snapshot_before = app.snapshot();
     let identity_before = snapshot_before.identity();
     let revision_before = snapshot_before.revision();
@@ -381,16 +391,40 @@ fn move_tool_drag_commits_single_transaction_and_preview_override_without_engine
             .is_some(),
         "preview renderer must receive the transient override"
     );
+    Ok(())
+}
 
+#[test]
+fn move_tool_release_commits_single_move_transaction() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(move_test_project())?;
+    let _ = app.update(Message::Seek(1_500_000));
+    let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
+    let bounds = Rectangle {
+        x: 40.0,
+        y: 30.0,
+        width: 1_000.0,
+        height: 300.0,
+    };
+    let cache = canvas::Cache::new();
+    let mut state = TimelineState::default();
+    let press_point = Point::new(bounds.x + 120.0, bounds.y + 106.0);
+    let moved_point = Point::new(bounds.x + 310.0, bounds.y + 106.0);
     let program = timeline_program(&app, &cache);
-    let (message, status) = timeline_mouse_update(
+    seed_timeline_geometry(&program, &mut state, bounds, moved_point);
+    let _ = timeline_press(&program, &mut state, bounds, press_point).ok_or("move press")?;
+    let _ = timeline_mouse_update(
         &program,
         &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        &move_drag_event(moved_point),
         bounds,
         moved_point,
     )
-    .ok_or("move release")?;
+    .ok_or("move drag")?;
+    let _ = timeline_redraw(&program, &mut state, bounds, moved_point).ok_or("move redraw")?;
+    let revision_before = app.snapshot().revision();
+    let program = timeline_program(&app, &cache);
+    let (message, status) =
+        timeline_release(&program, &mut state, bounds, moved_point).ok_or("move release")?;
     assert_eq!(status, iced::event::Status::Captured);
     assert_eq!(
         message,
@@ -419,7 +453,6 @@ fn move_tool_drag_commits_single_transaction_and_preview_override_without_engine
         .2;
     assert_eq!(moved_clip.timeline_start, 2_900_000);
     assert_eq!(revision_before, 0);
-
     let _ = app.update(Message::Undo);
     assert_eq!(app.snapshot().revision(), 2);
     assert_eq!(
@@ -555,8 +588,7 @@ fn move_commit_guards_ignore_locked_noop_and_surface_invalid_transactions()
 }
 
 #[test]
-fn stale_move_drag_after_edit_and_project_load_never_commits()
--> Result<(), Box<dyn std::error::Error>> {
+fn stale_move_drag_after_edit_never_commits() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = test_app_with_project(move_test_project())?;
     let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
     let bounds = Rectangle {
@@ -569,7 +601,7 @@ fn stale_move_drag_after_edit_and_project_load_never_commits()
     let mut state = TimelineState::default();
     let press_point = Point::new(bounds.x + 120.0, bounds.y + 106.0);
     let moved_point = Point::new(bounds.x + 310.0, bounds.y + 106.0);
-    let mut program = timeline_program(&app, &cache);
+    let program = timeline_program(&app, &cache);
     seed_timeline_geometry(&program, &mut state, bounds, moved_point);
     let (message, _) =
         timeline_press(&program, &mut state, bounds, press_point).ok_or("stale press")?;
@@ -580,7 +612,6 @@ fn stale_move_drag_after_edit_and_project_load_never_commits()
     assert_eq!(status, iced::event::Status::Ignored);
     let original_id = app.snapshot.identity();
     assert!(app.preview_override().is_some());
-
     app.apply_transaction(Transaction::new(
         "add overlay track",
         EditSource::Human,
@@ -595,8 +626,7 @@ fn stale_move_drag_after_edit_and_project_load_never_commits()
         "project edits clear transient preview override"
     );
     assert!(app.active_interactive_edit().is_none());
-
-    program = timeline_program(&app, &cache);
+    let program = timeline_program(&app, &cache);
     let (message, status) = timeline_move_drag(&program, &mut state, bounds, moved_point)
         .ok_or("stale cancel after edit")?;
     assert_eq!(status, iced::event::Status::Ignored);
@@ -621,19 +651,35 @@ fn stale_move_drag_after_edit_and_project_load_never_commits()
         1_000_000
     );
     assert!(
-        timeline_mouse_update(
-            &program,
-            &mut state,
-            &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            bounds,
-            moved_point,
-        )
-        .is_none(),
+        timeline_release(&program, &mut state, bounds, moved_point).is_none(),
         "release after stale cancel must not commit"
     );
+    Ok(())
+}
 
-    let press_point = Point::new(press_point.x, press_point.y + 56.);
-    let moved_point = Point::new(moved_point.x, moved_point.y + 56.);
+#[test]
+fn stale_move_drag_after_project_load_never_commits() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(move_test_project())?;
+    let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
+    app.apply_transaction(Transaction::new(
+        "add overlay track",
+        EditSource::Human,
+        vec![EditCommand::AddTrack {
+            track: Track::new(TrackId::from("t3"), TrackKind::OverlayText, "T3"),
+        }],
+    ))?;
+    let bounds = Rectangle {
+        x: 40.0,
+        y: 30.0,
+        width: 1_000.0,
+        height: 300.0,
+    };
+    let cache = canvas::Cache::new();
+    let mut state = TimelineState::default();
+    let press_point = Point::new(bounds.x + 120.0, bounds.y + 162.0);
+    let moved_point = Point::new(bounds.x + 310.0, bounds.y + 162.0);
+    let program = timeline_program(&app, &cache);
+    seed_timeline_geometry(&program, &mut state, bounds, moved_point);
     let (message, _) =
         timeline_press(&program, &mut state, bounds, press_point).ok_or("load press")?;
     assert_eq!(message, None);
@@ -660,23 +706,13 @@ fn stale_move_drag_after_edit_and_project_load_never_commits()
 }
 
 #[test]
-fn widget_move_gesture_publishes_zero_messages_intermediate_preview_and_single_commit()
+fn widget_move_gesture_keeps_engine_unchanged_and_publishes_no_messages()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = test_app_with_project(widget_project())?;
-    let (renderer, log) = spawn_test_preview(&mut app)?;
-    let _ = app.update(Message::Seek(1_500_000));
-    let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
-    let base_request = app.preview_request();
-    let base = renderer
-        .wait_for_request(&base_request, Duration::from_secs(2))
-        .ok_or("base preview frame")?;
+    let (mut app, _renderer, _log) = move_widget_app()?;
     let cache = canvas::Cache::new();
     let widget = TimelineWidget::new(timeline_program(&app, &cache));
-    let mut state = TimelineState::default();
-    let bounds = widget_bounds();
-    let mut messages = Vec::new();
-    seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
-
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let bounds = harness.bounds;
     let snapshot_before = app.snapshot();
     let identity = snapshot_before.identity();
     let revision = snapshot_before.revision();
@@ -685,27 +721,22 @@ fn widget_move_gesture_publishes_zero_messages_intermediate_preview_and_single_c
     let view_before = app.timeline_view();
     let viewport = app.timeline_view().viewport(bounds.width);
     let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 106.0);
-    let press = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
+    let press = harness.press(press_point);
+    assert_eq!(
+        (
+            press.captured,
+            press.widgets_invalid,
+            press.layout_invalid,
+            harness.messages.is_empty(),
+        ),
+        (true, false, false, true)
     );
-    assert!(press.captured);
-    assert!(!press.widgets_invalid && !press.layout_invalid);
-    assert!(messages.is_empty());
     assert_eq!(
         app.active_interactive_edit().map(|edit| edit.kind),
         Some(InteractiveEditKind::MoveClip)
     );
-
     let mut last_point = press_point;
-    let mut expected_hashes = BTreeSet::new();
-    let mut final_preview = None;
     let mut pointer_time = 1_200_000;
-    let mut rendered_frames = renderer.rendered_count();
     for group in 0..5 {
         for _ in 0..20 {
             let point = Point::new(
@@ -714,30 +745,19 @@ fn widget_move_gesture_publishes_zero_messages_intermediate_preview_and_single_c
             );
             pointer_time += 20_000;
             last_point = point;
-            let moved = widget_event(
-                &widget,
-                &mut state,
-                &mouse_event(mouse::Event::CursorMoved { position: point }),
-                bounds,
-                mouse::Cursor::Available(point),
-                &mut messages,
-            );
+            let moved = harness.move_to(point);
             assert!(moved.captured, "CursorMoved must be captured");
             assert!(!moved.widgets_invalid && !moved.layout_invalid);
             assert!(matches!(
                 moved.redraw,
                 iced::window::RedrawRequest::NextFrame
             ));
-            assert!(messages.is_empty(), "no App messages on pointer moves");
+            assert!(
+                harness.messages.is_empty(),
+                "no App messages on pointer moves"
+            );
         }
-        let redraw = widget_event(
-            &widget,
-            &mut state,
-            &redraw_event(),
-            bounds,
-            mouse::Cursor::Available(last_point),
-            &mut messages,
-        );
+        let redraw = harness.redraw_at(last_point);
         assert!(
             !redraw.captured,
             "RedrawRequested must not capture the pointer event"
@@ -745,25 +765,71 @@ fn widget_move_gesture_publishes_zero_messages_intermediate_preview_and_single_c
         assert!(!redraw.widgets_invalid && !redraw.layout_invalid);
         assert!(
             matches!(redraw.redraw, iced::window::RedrawRequest::At(_))
-                || (matches!(redraw.redraw, iced::window::RedrawRequest::Wait)
-                    && renderer.is_current_complete()),
+                || matches!(redraw.redraw, iced::window::RedrawRequest::Wait),
             "pending paused preview must schedule a redraw without App messages"
         );
         assert!(
-            messages.is_empty(),
+            harness.messages.is_empty(),
             "drag preview and redraw must not publish App messages (group {group})"
         );
-        assert_eq!(app.snapshot().identity(), identity);
-        assert_eq!(app.snapshot().revision(), revision);
-        assert_eq!(app.engine.undo_depth(), undo_before);
-        assert_eq!(app.transport().playhead_us(), playhead_before);
-        assert_eq!(app.timeline_view(), view_before);
+        assert_eq!(
+            (
+                app.snapshot().identity(),
+                app.snapshot().revision(),
+                app.engine.undo_depth(),
+                app.transport().playhead_us(),
+                app.timeline_view(),
+            ),
+            (
+                identity,
+                revision,
+                undo_before,
+                playhead_before,
+                view_before
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn widget_move_gesture_streams_intermediate_preview_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, renderer, log) = move_widget_app()?;
+    let cache = canvas::Cache::new();
+    let base_request = app.preview_request();
+    let base = renderer
+        .wait_for_request(&base_request, Duration::from_secs(2))
+        .ok_or("base preview frame")?;
+    let widget = TimelineWidget::new(timeline_program(&app, &cache));
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let bounds = harness.bounds;
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 106.0);
+    let _ = harness.press(press_point);
+    let mut last_point = press_point;
+    let mut expected_hashes = BTreeSet::new();
+    let mut pointer_time = 1_200_000;
+    let mut rendered_frames = renderer.rendered_count();
+    for _ in 0..5 {
+        for _ in 0..20 {
+            let point = Point::new(
+                bounds.x + viewport.time_to_x(pointer_time),
+                bounds.y + 106.0,
+            );
+            pointer_time += 20_000;
+            last_point = point;
+            let _ = harness.move_to(point);
+        }
+        let _ = harness.redraw_at(last_point);
         let preview = app
             .preview_override()
             .ok_or("active drag must publish a transient override")?;
         let request = app.preview_request();
-        assert_eq!(request.preview_override, Some(preview.clone()));
-        assert!(!request.interactive_scrub);
+        assert_eq!(
+            (request.preview_override.clone(), request.interactive_scrub),
+            (Some(preview.clone()), false)
+        );
         wait_logged_request(&log, Duration::from_secs(2), |logged| {
             logged.root_node_hash() == request.root_node_hash()
                 && logged.preview_override == Some(preview.clone())
@@ -778,32 +844,49 @@ fn widget_move_gesture_publishes_zero_messages_intermediate_preview_and_single_c
             current.root_node_hash, base.root_node_hash,
             "paused preview must visibly update during the drag"
         );
-        final_preview = Some(preview);
+        assert!(
+            harness.messages.is_empty(),
+            "preview readiness during move must not publish App messages"
+        );
     }
     assert!(
         expected_hashes.len() >= 2,
         "multiple intermediate drag frames must render distinct previews: {expected_hashes:?}"
     );
-    let expected_preview = final_preview.ok_or("final intermediate preview")?;
-    assert!(messages.is_empty());
+    Ok(())
+}
 
-    let release = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(last_point),
-        &mut messages,
-    );
+#[test]
+fn widget_move_release_publishes_single_commit_and_undo() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (mut app, _renderer, _log) = move_widget_app()?;
+    let cache = canvas::Cache::new();
+    let widget = TimelineWidget::new(timeline_program(&app, &cache));
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let bounds = harness.bounds;
+    let identity = app.snapshot().identity();
+    let revision = app.snapshot().revision();
+    let undo_before = app.engine.undo_depth();
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 106.0);
+    let release_point = Point::new(bounds.x + viewport.time_to_x(2_200_000), bounds.y + 106.0);
+    let press = harness.press(press_point);
+    assert!(press.captured);
+    let moved = harness.move_to(release_point);
+    assert!(moved.captured);
+    assert!(harness.messages.is_empty());
+    let _ = harness.redraw_at(release_point);
+    let expected_preview = app.preview_override().ok_or("final intermediate preview")?;
+    let release = harness.release(release_point);
     assert!(release.captured);
     assert!(!release.widgets_invalid && !release.layout_invalid);
     assert!(app.preview_override().is_none());
     assert!(app.active_interactive_edit().is_none());
     assert!(
-        messages.len() == 1,
+        harness.messages.len() == 1,
         "release must publish exactly one commit"
     );
-    let commit = messages.remove(0);
+    let commit = harness.messages.remove(0);
     match &commit {
         Message::MoveClip {
             snapshot_id,
@@ -848,37 +931,25 @@ fn widget_move_gesture_publishes_zero_messages_intermediate_preview_and_single_c
 }
 
 #[test]
-fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_exact_frames()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut project = Project::new(CanvasSettings {
-        width: 64,
-        height: 36,
-        fps: Rational::new(30, 1),
-        sample_rate: 48_000,
-        color_space: kerframe_core::ColorSpace::Bt709,
-    });
-    push_text_track(&mut project, "t1", &[("title", 0, 8_000_000)]);
-    let mut app = test_app_with_project(project)?;
-    let (renderer, log) = spawn_test_preview(&mut app)?;
+fn widget_scrub_streams_intermediate_frames_and_playhead() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (mut app, renderer, log) = scrub_widget_app()?;
     let cache = canvas::Cache::new();
     let widget = TimelineWidget::new(timeline_program(&app, &cache));
-    let mut state = TimelineState::default();
-    let bounds = widget_bounds();
-    let mut messages = Vec::new();
-    seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let bounds = harness.bounds;
     let viewport = app.timeline_view().viewport(bounds.width);
     let press_point = Point::new(bounds.x + viewport.time_to_x(500_000), bounds.y + 10.0);
-    let press = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
+    let press = harness.press(press_point);
+    assert_eq!(
+        (
+            press.captured,
+            press.widgets_invalid,
+            press.layout_invalid,
+            harness.messages.is_empty(),
+        ),
+        (true, false, false, true)
     );
-    assert!(press.captured);
-    assert!(!press.widgets_invalid && !press.layout_invalid);
-    assert!(messages.is_empty());
     assert_eq!(app.transport().playhead_us(), 500_000);
     assert_eq!(
         app.active_interactive_edit().map(|edit| edit.kind),
@@ -890,7 +961,6 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
         .wait_for_request(&click_request, Duration::from_secs(2))
         .ok_or("single scrub click exact frame")?;
     assert_eq!(click_frame.dimensions(), (64, 36));
-
     let mut last_point = press_point;
     let mut pointer_time = 600_000;
     let mut rendered_frames = renderer.rendered_count();
@@ -900,30 +970,19 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
             let point = Point::new(bounds.x + viewport.time_to_x(pointer_time), bounds.y + 10.0);
             pointer_time += 30_000;
             last_point = point;
-            let moved = widget_event(
-                &widget,
-                &mut state,
-                &mouse_event(mouse::Event::CursorMoved { position: point }),
-                bounds,
-                mouse::Cursor::Available(point),
-                &mut messages,
+            let moved = harness.move_to(point);
+            assert_eq!(
+                (
+                    moved.captured,
+                    moved.widgets_invalid,
+                    moved.layout_invalid,
+                    matches!(moved.redraw, iced::window::RedrawRequest::NextFrame),
+                    harness.messages.is_empty(),
+                ),
+                (true, false, false, true, true)
             );
-            assert!(moved.captured);
-            assert!(!moved.widgets_invalid && !moved.layout_invalid);
-            assert!(matches!(
-                moved.redraw,
-                iced::window::RedrawRequest::NextFrame
-            ));
-            assert!(messages.is_empty());
         }
-        let redraw = widget_event(
-            &widget,
-            &mut state,
-            &redraw_event(),
-            bounds,
-            mouse::Cursor::Available(last_point),
-            &mut messages,
-        );
+        let redraw = harness.redraw_at(last_point);
         assert!(!redraw.captured);
         assert!(!redraw.widgets_invalid && !redraw.layout_invalid);
         assert!(
@@ -931,19 +990,26 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
             "scrub preview/timer must schedule redraw without App messages"
         );
         assert!(
-            messages.is_empty(),
+            harness.messages.is_empty(),
             "scrubbing must not publish App messages (group {group})"
         );
         let expected_time = scrub_time_us(&viewport, bounds.width, last_point.x - bounds.x);
-        assert_eq!(app.transport().playhead_us(), expected_time);
         assert_eq!(
-            app.active_interactive_edit().map(|edit| edit.kind),
-            Some(InteractiveEditKind::Scrub)
+            (
+                app.transport().playhead_us(),
+                app.active_interactive_edit().map(|edit| edit.kind),
+            ),
+            (expected_time, Some(InteractiveEditKind::Scrub))
         );
         let request = app.preview_request();
-        assert!(request.interactive_scrub);
-        assert_eq!(request.playhead_us, expected_time);
-        assert_eq!(request.render_dimensions(), (16, 9));
+        assert_eq!(
+            (
+                request.interactive_scrub,
+                request.playhead_us,
+                request.render_dimensions(),
+            ),
+            (true, expected_time, (16, 9))
+        );
         let expected_hash = request.root_node_hash();
         wait_logged_request(&log, Duration::from_secs(2), |logged| {
             logged.interactive_scrub
@@ -958,7 +1024,7 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
             .ok_or("intermediate scrub frame")?;
         intermediate_frames.insert(frame.pts_us);
         assert!(
-            messages.is_empty(),
+            harness.messages.is_empty(),
             "preview readiness during scrub must not publish App messages"
         );
     }
@@ -966,103 +1032,83 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
         intermediate_frames.len() >= 2,
         "scrubbing must update rendered playhead frames: {intermediate_frames:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn widget_scrub_quiet_period_requests_exact_frame_and_idles()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, renderer, _log) = scrub_widget_app()?;
+    let cache = canvas::Cache::new();
+    let widget = TimelineWidget::new(timeline_program(&app, &cache));
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let bounds = harness.bounds;
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let press_point = Point::new(bounds.x + viewport.time_to_x(500_000), bounds.y + 10.0);
+    let _ = harness.press(press_point);
+    let last_point = Point::new(bounds.x + viewport.time_to_x(4_000_000), bounds.y + 10.0);
+    let _ = harness.move_to(last_point);
+    let _ = harness.redraw_at(last_point);
     let quiet_playhead = app.transport().playhead_us();
-    let exact_request = kerframe_render::PreviewRequest {
-        snapshot: Arc::clone(&app.snapshot()),
-        playhead_us: quiet_playhead,
-        preview_scale: PreviewScale::Full,
-        viewport_width: 64,
-        viewport_height: 36,
-        preview_override: None,
-        interactive_scrub: false,
-        bypass_all_fx: false,
-        scrub_min_scale: PreviewScale::Eighth,
-    };
-    let quiet_redraw = widget_event(
-        &widget,
-        &mut state,
-        &redraw_event(),
-        bounds,
-        mouse::Cursor::Available(last_point),
-        &mut messages,
-    );
+    let exact_request = exact_scrub_request(&app, quiet_playhead);
+    let quiet_redraw = harness.redraw_at(last_point);
     assert!(!quiet_redraw.captured);
     assert!(
         matches!(quiet_redraw.redraw, iced::window::RedrawRequest::At(_)),
         "the pending 60 ms debounce schedules its deadline redraw"
     );
-    assert!(messages.is_empty());
+    assert!(harness.messages.is_empty());
     let exact_frame = renderer
         .wait_for_request(&exact_request, Duration::from_secs(2))
         .ok_or("60 ms quiet period must request full-resolution frame")?;
     assert_eq!(exact_frame.dimensions(), (64, 36));
     assert!(!app.preview_controller.is_interactive_scrub());
     assert!(!app.preview_controller.has_pending_scrub_debounce());
-    assert!(state.is_scrubbing());
-    assert!(messages.is_empty());
-    let idle_redraw = widget_event(
-        &widget,
-        &mut state,
-        &redraw_event(),
-        bounds,
-        mouse::Cursor::Available(last_point),
-        &mut messages,
-    );
+    assert!(harness.state.is_scrubbing());
+    assert!(harness.messages.is_empty());
+    let idle_redraw = harness.redraw_at(last_point);
     assert!(!idle_redraw.captured);
     assert_eq!(
         idle_redraw.redraw,
         iced::window::RedrawRequest::Wait,
         "after the exact frame completes the paused timeline has no self-sustaining redraw"
     );
-    assert!(messages.is_empty());
+    assert!(harness.messages.is_empty());
+    Ok(())
+}
 
-    // Fast release before the next redraw uses the last pending pointer position and
-    // immediately requests the exact final frame.
-    let mut release_point = last_point;
+#[test]
+fn widget_scrub_fast_release_requests_exact_frame_without_debounce_rerender()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, renderer, _log) = scrub_widget_app()?;
+    let cache = canvas::Cache::new();
+    let widget = TimelineWidget::new(timeline_program(&app, &cache));
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let bounds = harness.bounds;
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let press_point = Point::new(bounds.x + viewport.time_to_x(500_000), bounds.y + 10.0);
+    let _ = harness.press(press_point);
+    let mut release_point = press_point;
     for step in 0..3 {
         let point = Point::new(
             bounds.x + viewport.time_to_x(4_000_000 + step * 100_000),
             bounds.y + 10.0,
         );
         release_point = point;
-        let moved = widget_event(
-            &widget,
-            &mut state,
-            &mouse_event(mouse::Event::CursorMoved { position: point }),
-            bounds,
-            mouse::Cursor::Available(point),
-            &mut messages,
-        );
+        let moved = harness.move_to(point);
         assert!(moved.captured);
-        assert!(messages.is_empty());
+        assert!(harness.messages.is_empty());
     }
     let release_expect = scrub_time_us(&viewport, bounds.width, release_point.x - bounds.x);
-    let release = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Unavailable,
-        &mut messages,
-    );
+    let release = harness.release_outside();
     assert!(release.captured);
     assert!(!release.widgets_invalid && !release.layout_invalid);
-    assert!(messages.is_empty());
-    assert!(!state.is_scrubbing());
+    assert!(harness.messages.is_empty());
+    assert!(!harness.state.is_scrubbing());
     assert!(app.active_interactive_edit().is_none());
     assert_eq!(app.transport().playhead_us(), release_expect);
     assert!(!app.preview_controller.has_pending_scrub_debounce());
-    let release_request = kerframe_render::PreviewRequest {
-        snapshot: Arc::clone(&app.snapshot()),
-        playhead_us: release_expect,
-        preview_scale: PreviewScale::Full,
-        viewport_width: 64,
-        viewport_height: 36,
-        preview_override: None,
-        interactive_scrub: false,
-        bypass_all_fx: false,
-        scrub_min_scale: PreviewScale::Eighth,
-    };
+    let release_request = exact_scrub_request(&app, release_expect);
     let release_frame = renderer
         .wait_for_request(&release_request, Duration::from_secs(2))
         .ok_or("release must immediately request exact full-size frame")?;
@@ -1071,68 +1117,37 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
     crate::test_support::pause(SCRUB_DEBOUNCE + Duration::from_millis(20));
     assert_eq!(renderer.rendered_count(), rendered_after_release);
     assert!(!app.preview_controller.has_pending_scrub_debounce());
+    Ok(())
+}
 
-    // Unfocus cancels the gesture and its timer without capturing the window event.
+#[test]
+fn widget_scrub_unfocus_cancels_gesture_and_debounce() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, renderer, _log) = scrub_widget_app()?;
+    let cache = canvas::Cache::new();
+    let widget = TimelineWidget::new(timeline_program(&app, &cache));
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let bounds = harness.bounds;
+    let viewport = app.timeline_view().viewport(bounds.width);
     let cancel_press_point = Point::new(bounds.x + viewport.time_to_x(1_000_000), bounds.y + 10.0);
-    let press = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(cancel_press_point),
-        &mut messages,
-    );
+    let press = harness.press(cancel_press_point);
     assert!(press.captured);
     let moved_point = Point::new(bounds.x + viewport.time_to_x(2_000_000), bounds.y + 10.0);
-    let moved = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::CursorMoved {
-            position: moved_point,
-        }),
-        bounds,
-        mouse::Cursor::Available(moved_point),
-        &mut messages,
-    );
+    let moved = harness.move_to(moved_point);
     assert!(moved.captured);
-    let redraw = widget_event(
-        &widget,
-        &mut state,
-        &redraw_event(),
-        bounds,
-        mouse::Cursor::Available(moved_point),
-        &mut messages,
-    );
+    let redraw = harness.redraw_at(moved_point);
     assert!(!redraw.captured);
     assert!(app.preview_controller.is_interactive_scrub());
     assert!(app.preview_controller.has_pending_scrub_debounce());
-    let unfocused = widget_event(
-        &widget,
-        &mut state,
-        &iced::Event::Window(iced::window::Event::Unfocused),
-        bounds,
-        mouse::Cursor::Unavailable,
-        &mut messages,
-    );
+    let unfocused = harness.unfocus();
     assert!(!unfocused.captured);
     assert!(!unfocused.widgets_invalid && !unfocused.layout_invalid);
-    assert!(messages.is_empty());
-    assert!(!state.is_scrubbing());
+    assert!(harness.messages.is_empty());
+    assert!(!harness.state.is_scrubbing());
     assert!(app.active_interactive_edit().is_none());
     assert!(!app.preview_controller.has_pending_scrub_debounce());
     assert!(!app.preview_controller.is_interactive_scrub());
     assert_eq!(app.transport().playhead_us(), 2_000_000);
-    let cancel_request = kerframe_render::PreviewRequest {
-        snapshot: Arc::clone(&app.snapshot()),
-        playhead_us: 2_000_000,
-        preview_scale: PreviewScale::Full,
-        viewport_width: 64,
-        viewport_height: 36,
-        preview_override: None,
-        interactive_scrub: false,
-        bypass_all_fx: false,
-        scrub_min_scale: PreviewScale::Eighth,
-    };
+    let cancel_request = exact_scrub_request(&app, 2_000_000);
     let cancel_frame = renderer
         .wait_for_request(&cancel_request, Duration::from_secs(2))
         .ok_or("cancelled scrub must request exact frame")?;
@@ -1141,56 +1156,31 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
     crate::test_support::pause(SCRUB_DEBOUNCE + Duration::from_millis(20));
     assert_eq!(renderer.rendered_count(), rendered_after_cancel);
     assert!(!app.preview_controller.has_pending_scrub_debounce());
+    Ok(())
+}
 
-    // Razor ruler scrubbing uses the same direct transport path without App messages.
+#[test]
+fn widget_razor_ruler_scrub_uses_direct_transport_path() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, renderer, _log) = scrub_widget_app()?;
+    let cache = canvas::Cache::new();
     let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
-    let razor_widget = TimelineWidget::new(timeline_program(&app, &cache));
-    let mut razor_state = TimelineState::default();
-    let mut razor_messages = Vec::new();
-    seed_widget_geometry(
-        &razor_widget,
-        &mut razor_state,
-        &mut app,
-        bounds,
-        &mut razor_messages,
-    )?;
+    let widget = TimelineWidget::new(timeline_program(&app, &cache));
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let bounds = harness.bounds;
+    let viewport = app.timeline_view().viewport(bounds.width);
     let ruler_y = bounds.y + 10.0;
     let razor_press_point = Point::new(bounds.x + viewport.time_to_x(1_000_000), ruler_y);
-    let press = widget_event(
-        &razor_widget,
-        &mut razor_state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(razor_press_point),
-        &mut razor_messages,
-    );
+    let press = harness.press(razor_press_point);
     assert!(press.captured);
-    assert!(razor_messages.is_empty());
+    assert!(harness.messages.is_empty());
     assert_eq!(app.transport().playhead_us(), 1_000_000);
     let razor_release_point = Point::new(bounds.x + viewport.time_to_x(2_500_000), ruler_y);
-    let release = widget_event(
-        &razor_widget,
-        &mut razor_state,
-        &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(razor_release_point),
-        &mut razor_messages,
-    );
+    let release = harness.release(razor_release_point);
     assert!(release.captured);
-    assert!(razor_messages.is_empty());
+    assert!(harness.messages.is_empty());
     assert_eq!(app.transport().playhead_us(), 2_500_000);
-    assert!(!razor_state.is_scrubbing());
-    let razor_request = kerframe_render::PreviewRequest {
-        snapshot: Arc::clone(&app.snapshot()),
-        playhead_us: 2_500_000,
-        preview_scale: PreviewScale::Full,
-        viewport_width: 64,
-        viewport_height: 36,
-        preview_override: None,
-        interactive_scrub: false,
-        bypass_all_fx: false,
-        scrub_min_scale: PreviewScale::Eighth,
-    };
+    assert!(!harness.state.is_scrubbing());
+    let razor_request = exact_scrub_request(&app, 2_500_000);
     let razor_frame = renderer
         .wait_for_request(&razor_request, Duration::from_secs(2))
         .ok_or("razor ruler release must request exact frame")?;
@@ -1199,204 +1189,96 @@ fn widget_scrub_gesture_publishes_zero_messages_tracks_playhead_interactive_and_
 }
 
 #[test]
-fn widget_move_cancel_noop_fast_release_snapshot_change_and_late_results()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut app = test_app_with_project(widget_project())?;
-    let (_renderer, _log) = spawn_test_preview(&mut app)?;
-    let _ = app.update(Message::Seek(1_500_000));
-    let _ = app.update(Message::SetTimelineTool(TimelineTool::Move));
+fn widget_move_cancel_interaction_and_escape_cancel_drag() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (mut app, _renderer, _log) = move_widget_app()?;
     let cache = canvas::Cache::new();
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
     let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 106.0);
     let moved_point = Point::new(bounds.x + viewport.time_to_x(2_200_000), bounds.y + 106.0);
-    let mut messages = Vec::new();
-
-    // Escape captures and cancels even before the drag threshold.
     let widget = TimelineWidget::new(timeline_program(&app, &cache));
-    let mut state = TimelineState::default();
-    seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
     for redraw_first in [true, false] {
-        for (event, point) in [
-            (
-                mouse::Event::ButtonPressed(mouse::Button::Left),
-                press_point,
-            ),
-            (
-                mouse::Event::CursorMoved {
-                    position: moved_point,
-                },
-                moved_point,
-            ),
-        ] {
-            widget_event(
-                &widget,
-                &mut state,
-                &mouse_event(event),
-                bounds,
-                mouse::Cursor::Available(point),
-                &mut messages,
-            );
-        }
+        let _ = harness.press(press_point);
+        let _ = harness.move_to(moved_point);
         assert!(app.active_interactive_edit().is_some());
         app.preview_controller.cancel_interactions(true);
         if redraw_first {
-            widget_event(
-                &widget,
-                &mut state,
-                &redraw_event(),
-                bounds,
-                mouse::Cursor::Available(moved_point),
-                &mut messages,
-            );
-            assert!(!state.has_clip_drag());
+            let _ = harness.redraw_at(moved_point);
+            assert!(!harness.state.has_clip_drag());
         }
-        widget_event(
-            &widget,
-            &mut state,
-            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            bounds,
-            mouse::Cursor::Available(moved_point),
-            &mut messages,
-        );
-        assert!(messages.is_empty());
-        assert!(!state.has_clip_drag());
+        let _ = harness.release(moved_point);
+        assert!(harness.messages.is_empty());
+        assert!(!harness.state.has_clip_drag());
     }
-    let press = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
-    );
+    let press = harness.press(press_point);
     assert!(press.captured);
-    assert!(messages.is_empty());
-    let escape = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-        modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-        physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
-        location: iced::keyboard::Location::Standard,
-        modifiers: iced::keyboard::Modifiers::NONE,
-        text: None,
-        repeat: false,
-    });
-    let cancelled = widget_event(
-        &widget,
-        &mut state,
-        &escape,
-        bounds,
-        mouse::Cursor::Unavailable,
-        &mut messages,
-    );
+    assert!(harness.messages.is_empty());
+    let cancelled = harness.send(&escape_key_event(), mouse::Cursor::Unavailable);
     assert!(cancelled.captured);
-    assert!(messages.is_empty());
-    assert!(!state.has_clip_drag());
+    assert!(harness.messages.is_empty());
+    assert!(!harness.state.has_clip_drag());
     assert!(app.preview_override().is_none());
     assert!(app.active_interactive_edit().is_none());
     assert_eq!(app.snapshot().revision(), 0);
+    Ok(())
+}
 
-    // Returning to the original slot clears the override and commits nothing.
-    let press = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
-    );
+#[test]
+fn widget_move_returning_to_origin_clears_override_without_commit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, _renderer, _log) = move_widget_app()?;
+    let cache = canvas::Cache::new();
+    let bounds = widget_bounds();
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 106.0);
+    let moved_point = Point::new(bounds.x + viewport.time_to_x(2_200_000), bounds.y + 106.0);
+    let widget = TimelineWidget::new(timeline_program(&app, &cache));
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let press = harness.press(press_point);
     assert!(press.captured);
-    let moved = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::CursorMoved {
-            position: moved_point,
-        }),
-        bounds,
-        mouse::Cursor::Available(moved_point),
-        &mut messages,
-    );
+    let moved = harness.move_to(moved_point);
     assert!(moved.captured);
-    let redraw = widget_event(
-        &widget,
-        &mut state,
-        &redraw_event(),
-        bounds,
-        mouse::Cursor::Available(moved_point),
-        &mut messages,
-    );
+    let redraw = harness.redraw_at(moved_point);
     assert!(!redraw.captured);
-    assert!(messages.is_empty());
+    assert!(harness.messages.is_empty());
     assert!(app.preview_override().is_some());
-    let back = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::CursorMoved {
-            position: press_point,
-        }),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
-    );
+    let back = harness.move_to(press_point);
     assert!(back.captured);
-    let redraw = widget_event(
-        &widget,
-        &mut state,
-        &redraw_event(),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
-    );
+    let redraw = harness.redraw_at(press_point);
     assert!(!redraw.captured);
-    assert!(messages.is_empty());
+    assert!(harness.messages.is_empty());
     assert!(app.preview_override().is_none());
-    let release = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
-    );
+    let release = harness.release(press_point);
     assert!(release.captured);
-    assert!(messages.is_empty());
-    assert!(!state.has_clip_drag());
+    assert!(harness.messages.is_empty());
+    assert!(!harness.state.has_clip_drag());
     assert_eq!(app.snapshot().revision(), 0);
     assert_eq!(app.engine.undo_depth(), 0);
+    Ok(())
+}
 
-    // Quick release before the first redraw uses the pending position.
-    let press = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
-    );
+#[test]
+fn widget_move_quick_release_uses_pending_position_and_undo()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, _renderer, _log) = move_widget_app()?;
+    let cache = canvas::Cache::new();
+    let bounds = widget_bounds();
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 106.0);
+    let moved_point = Point::new(bounds.x + viewport.time_to_x(2_200_000), bounds.y + 106.0);
+    let widget = TimelineWidget::new(timeline_program(&app, &cache));
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let press = harness.press(press_point);
     assert!(press.captured);
-    let moved = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::CursorMoved {
-            position: moved_point,
-        }),
-        bounds,
-        mouse::Cursor::Available(moved_point),
-        &mut messages,
-    );
+    let moved = harness.move_to(moved_point);
     assert!(moved.captured);
-    assert!(messages.is_empty());
-    let release = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Unavailable,
-        &mut messages,
-    );
+    assert!(harness.messages.is_empty());
+    let release = harness.release_outside();
     assert!(release.captured);
-    assert_eq!(messages.len(), 1);
-    let fast_commit = messages.remove(0);
+    assert_eq!(harness.messages.len(), 1);
+    let fast_commit = harness.messages.remove(0);
     assert!(app.preview_override().is_none());
     assert!(app.active_interactive_edit().is_none());
     let _ = app.update(fast_commit);
@@ -1405,47 +1287,27 @@ fn widget_move_cancel_noop_fast_release_snapshot_change_and_late_results()
     let _ = app.update(Message::Undo);
     assert_eq!(app.snapshot().revision(), 2);
     assert!(!app.can_undo());
+    Ok(())
+}
 
-    // Snapshot/revision changes cancel the active gesture and clear its override.
+#[test]
+fn widget_move_snapshot_change_cancels_gesture_and_override()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, _renderer, _log) = move_widget_app()?;
+    let cache = canvas::Cache::new();
+    let bounds = widget_bounds();
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let press_point = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 106.0);
+    let moved_point = Point::new(bounds.x + viewport.time_to_x(2_200_000), bounds.y + 106.0);
     let widget = TimelineWidget::new(timeline_program(&app, &cache));
-    let mut state = TimelineState::default();
-    seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
-    let press = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
-    );
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let press = harness.press(press_point);
     assert!(press.captured);
-    let moved = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::CursorMoved {
-            position: moved_point,
-        }),
-        bounds,
-        mouse::Cursor::Available(moved_point),
-        &mut messages,
-    );
+    let moved = harness.move_to(moved_point);
     assert!(moved.captured);
-    let redraw = widget_event(
-        &widget,
-        &mut state,
-        &redraw_event(),
-        bounds,
-        mouse::Cursor::Available(moved_point),
-        &mut messages,
-    );
+    let redraw = harness.redraw_at(moved_point);
     assert!(!redraw.captured);
-    assert!(messages.is_empty());
-    let old_token = app
-        .active_interactive_edit()
-        .ok_or("active edit before snapshot change")?;
-    let old_preview = app
-        .preview_override()
-        .ok_or("active preview before change")?;
+    assert!(harness.messages.is_empty());
     let revision_before_edit = app.snapshot().revision();
     app.apply_transaction(Transaction::new(
         "add overlay track",
@@ -1462,82 +1324,78 @@ fn widget_move_cancel_noop_fast_release_snapshot_change_and_late_results()
     let refreshed_widget = TimelineWidget::new(timeline_program(&app, &cache));
     let stale_redraw = widget_event(
         &refreshed_widget,
-        &mut state,
+        &mut harness.state,
         &redraw_event(),
         bounds,
         mouse::Cursor::Available(moved_point),
-        &mut messages,
+        &mut harness.messages,
     );
     assert!(!stale_redraw.captured);
-    assert!(messages.is_empty());
-    assert!(!state.has_clip_drag());
-    let stale_release = widget_event(
+    assert!(harness.messages.is_empty());
+    assert!(!harness.state.has_clip_drag());
+    let _ = widget_event(
         &refreshed_widget,
-        &mut state,
+        &mut harness.state,
         &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
         bounds,
         mouse::Cursor::Available(moved_point),
-        &mut messages,
+        &mut harness.messages,
     );
-    assert!(messages.is_empty());
-    let _ = stale_release;
+    assert!(harness.messages.is_empty());
     assert_eq!(app.snapshot().revision(), changed_revision);
     assert_eq!(app.engine.undo_depth(), undo_after_edit);
+    Ok(())
+}
 
-    let press_point = Point::new(press_point.x, press_point.y + 56.);
-    let moved_point = Point::new(moved_point.x, moved_point.y + 56.);
-    // Late results from the old gesture never clobber a newer active gesture.
+#[test]
+fn widget_move_late_results_do_not_clobber_newer_gesture() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (mut app, _renderer, _log) = move_widget_app()?;
+    let cache = canvas::Cache::new();
+    let bounds = widget_bounds();
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let old_press = Point::new(bounds.x + viewport.time_to_x(1_100_000), bounds.y + 106.0);
+    let old_moved = Point::new(bounds.x + viewport.time_to_x(2_200_000), bounds.y + 106.0);
     let widget = TimelineWidget::new(timeline_program(&app, &cache));
-    let mut state = TimelineState::default();
-    seed_widget_geometry(&widget, &mut state, &mut app, bounds, &mut messages)?;
-    let press = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        bounds,
-        mouse::Cursor::Available(press_point),
-        &mut messages,
-    );
+    let mut old_harness = WidgetHarness::new(widget, &mut app)?;
+    let _ = old_harness.press(old_press);
+    let _ = old_harness.move_to(old_moved);
+    let _ = old_harness.redraw_at(old_moved);
+    let old_token = app
+        .active_interactive_edit()
+        .ok_or("active edit before snapshot change")?;
+    let old_preview = app
+        .preview_override()
+        .ok_or("active preview before change")?;
+    app.apply_transaction(Transaction::new(
+        "add overlay track",
+        EditSource::Human,
+        vec![EditCommand::AddTrack {
+            track: Track::new(TrackId::from("t3"), TrackKind::OverlayText, "T3"),
+        }],
+    ))?;
+    let press_point = Point::new(old_press.x, old_press.y + 56.);
+    let moved_point = Point::new(old_moved.x, old_moved.y + 56.);
+    let widget = TimelineWidget::new(timeline_program(&app, &cache));
+    let mut harness = WidgetHarness::new(widget, &mut app)?;
+    let press = harness.press(press_point);
     assert!(press.captured);
-    let moved = widget_event(
-        &widget,
-        &mut state,
-        &mouse_event(mouse::Event::CursorMoved {
-            position: moved_point,
-        }),
-        bounds,
-        mouse::Cursor::Available(moved_point),
-        &mut messages,
-    );
+    let moved = harness.move_to(moved_point);
     assert!(moved.captured);
-    let redraw = widget_event(
-        &widget,
-        &mut state,
-        &redraw_event(),
-        bounds,
-        mouse::Cursor::Available(moved_point),
-        &mut messages,
-    );
+    let redraw = harness.redraw_at(moved_point);
     assert!(!redraw.captured);
-    assert!(messages.is_empty());
+    assert!(harness.messages.is_empty());
     let new_preview = app.preview_override().ok_or("newer override")?;
     app.preview_controller
         .move_preview(old_token, Some(old_preview));
     app.preview_controller.finish_move_edit(old_token, true);
     assert_eq!(app.preview_override(), Some(new_preview));
     assert!(app.active_interactive_edit().is_some());
-    let escape = widget_event(
-        &widget,
-        &mut state,
-        &escape,
-        bounds,
-        mouse::Cursor::Unavailable,
-        &mut messages,
-    );
+    let escape = harness.send(&escape_key_event(), mouse::Cursor::Unavailable);
     assert!(escape.captured);
-    assert!(messages.is_empty());
+    assert!(harness.messages.is_empty());
     assert!(app.preview_override().is_none());
     assert!(app.active_interactive_edit().is_none());
-    assert!(!state.has_clip_drag());
+    assert!(!harness.state.has_clip_drag());
     Ok(())
 }

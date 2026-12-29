@@ -28,6 +28,137 @@ pub(crate) struct RippleTrimPlan {
     pub(crate) affected: Vec<usize>,
 }
 
+fn trim_constant_end(
+    original: &Clip,
+    trimmed: &mut Clip,
+    new_duration: TimeUs,
+    speed: f64,
+    time_dependent: bool,
+) -> Result<TimeUs, CoreError> {
+    let TimeRemap::Constant { reverse, .. } = &original.time_remap else {
+        return Ok(new_duration);
+    };
+    let mut final_duration = new_duration;
+    if !time_dependent {
+        trimmed.source_in = 0;
+    } else if *reverse {
+        let original_total = scale_time_us(original.duration, speed)
+            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+        let old_source_end = original
+            .source_in
+            .checked_add(original_total)
+            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+        let wanted_total = scale_time_us(new_duration, speed)
+            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+        if wanted_total > old_source_end {
+            let max_duration = if speed > 0.0 {
+                ((old_source_end as f64) / speed).floor() as TimeUs
+            } else {
+                0
+            };
+            final_duration = new_duration.min(max_duration);
+            if final_duration <= 0 {
+                return Err(CoreError::validation(
+                    "trimmed clip duration must be positive",
+                ));
+            }
+        }
+        let total = scale_time_us(final_duration, speed)
+            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+        trimmed.source_in = old_source_end
+            .checked_sub(total)
+            .ok_or_else(|| CoreError::validation("trim source range overflows"))?
+            .max(0);
+    }
+    Ok(final_duration)
+}
+
+fn trim_clip_start(
+    original: &Clip,
+    trimmed: &mut Clip,
+    new_boundary: TimeUs,
+    time_dependent: bool,
+) -> Result<(), CoreError> {
+    let delta = new_boundary
+        .checked_sub(original.timeline_start)
+        .ok_or_else(|| CoreError::validation("trim range overflows"))?;
+    let new_duration = original
+        .duration
+        .checked_sub(delta)
+        .ok_or_else(|| CoreError::validation("trim duration overflows"))?;
+    if new_boundary < 0 {
+        return Err(CoreError::validation(
+            "trimmed timeline_start must be non-negative",
+        ));
+    }
+    if new_duration <= 0 {
+        return Err(CoreError::validation(
+            "trimmed clip duration must be positive",
+        ));
+    }
+    trimmed.timeline_start = new_boundary;
+    trimmed.duration = new_duration;
+    match &original.time_remap {
+        TimeRemap::FreezeFrame { .. } => {}
+        TimeRemap::Constant { speed, reverse } => {
+            if time_dependent {
+                if *reverse {
+                    trimmed.source_in = original.source_in;
+                } else {
+                    let consumed = scale_time_us(delta, *speed)
+                        .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+                    let shifted = original
+                        .source_in
+                        .checked_add(consumed)
+                        .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+                    if shifted < 0 {
+                        return Err(CoreError::validation(
+                            "trim would move source_in below zero",
+                        ));
+                    }
+                    trimmed.source_in = shifted;
+                }
+            } else {
+                trimmed.source_in = 0;
+            }
+        }
+        TimeRemap::SpeedCurve { curve, reverse } => {
+            let consumed = curve
+                .integral_us(delta)
+                .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+            trimmed.time_remap = TimeRemap::SpeedCurve {
+                curve: rebase_speed_curve(curve, delta),
+                reverse: *reverse,
+            };
+            if time_dependent {
+                if *reverse {
+                    trimmed.source_in = original.source_in;
+                } else {
+                    let shifted = original
+                        .source_in
+                        .checked_add(consumed)
+                        .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+                    if shifted < 0 {
+                        return Err(CoreError::validation(
+                            "trim would move source_in below zero",
+                        ));
+                    }
+                    trimmed.source_in = shifted;
+                }
+            } else {
+                trimmed.source_in = 0;
+            }
+        }
+    }
+    trim_clip_animations_start(trimmed, delta);
+    if let Some(text) = trimmed.text_mut() {
+        let had_words = !text.words.is_empty();
+        text.words = split_words_right(&text.words, delta)?;
+        rebuild_text_from_words(text, had_words);
+    }
+    Ok(())
+}
+
 impl Project {
     /// Finds a clip and rejects edits on locked tracks.
     pub(crate) fn locate_clip(&self, clip_id: &ClipId) -> Result<(usize, usize), CoreError> {
@@ -90,219 +221,135 @@ impl Project {
         let mut trimmed = original.clone();
         match edge {
             TrimEdge::Start => {
-                let delta = new_boundary
-                    .checked_sub(original.timeline_start)
-                    .ok_or_else(|| CoreError::validation("trim range overflows"))?;
-                let new_duration = original
-                    .duration
-                    .checked_sub(delta)
-                    .ok_or_else(|| CoreError::validation("trim duration overflows"))?;
-                if new_boundary < 0 {
-                    return Err(CoreError::validation(
-                        "trimmed timeline_start must be non-negative",
-                    ));
-                }
-                if new_duration <= 0 {
-                    return Err(CoreError::validation(
-                        "trimmed clip duration must be positive",
-                    ));
-                }
-                trimmed.timeline_start = new_boundary;
-                trimmed.duration = new_duration;
-                match &original.time_remap {
-                    TimeRemap::FreezeFrame { .. } => {}
-                    TimeRemap::Constant { speed, reverse } => {
-                        if time_dependent {
-                            if *reverse {
-                                trimmed.source_in = original.source_in;
-                            } else {
-                                let consumed = scale_time_us(delta, *speed).ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?;
-                                let shifted =
-                                    original.source_in.checked_add(consumed).ok_or_else(|| {
-                                        CoreError::validation("trim source range overflows")
-                                    })?;
-                                if shifted < 0 {
-                                    return Err(CoreError::validation(
-                                        "trim would move source_in below zero",
-                                    ));
-                                }
-                                trimmed.source_in = shifted;
-                            }
-                        } else {
-                            trimmed.source_in = 0;
-                        }
-                    }
-                    TimeRemap::SpeedCurve { curve, reverse } => {
-                        let consumed = curve
-                            .integral_us(delta)
-                            .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
-                        trimmed.time_remap = TimeRemap::SpeedCurve {
-                            curve: rebase_speed_curve(curve, delta),
-                            reverse: *reverse,
-                        };
-                        if time_dependent {
-                            if *reverse {
-                                trimmed.source_in = original.source_in;
-                            } else {
-                                let shifted =
-                                    original.source_in.checked_add(consumed).ok_or_else(|| {
-                                        CoreError::validation("trim source range overflows")
-                                    })?;
-                                if shifted < 0 {
-                                    return Err(CoreError::validation(
-                                        "trim would move source_in below zero",
-                                    ));
-                                }
-                                trimmed.source_in = shifted;
-                            }
-                        } else {
-                            trimmed.source_in = 0;
-                        }
-                    }
-                }
-                trim_clip_animations_start(&mut trimmed, delta);
-                if let Some(text) = trimmed.text_mut() {
-                    let had_words = !text.words.is_empty();
-                    text.words = split_words_right(&text.words, delta)?;
-                    rebuild_text_from_words(text, had_words);
-                }
+                trim_clip_start(original, &mut trimmed, new_boundary, time_dependent)?;
             }
             TrimEdge::End => {
-                let new_duration = new_boundary
-                    .checked_sub(original.timeline_start)
-                    .ok_or_else(|| CoreError::validation("trim range overflows"))?;
-                if new_duration <= 0 {
-                    return Err(CoreError::validation(
-                        "trimmed clip duration must be positive",
-                    ));
-                }
-                let mut final_duration = new_duration;
-                match &original.time_remap {
-                    TimeRemap::FreezeFrame { .. } => {}
-                    TimeRemap::Constant { speed, reverse } => {
-                        if !time_dependent {
-                            trimmed.source_in = 0;
-                        } else if *reverse {
-                            let original_total = scale_time_us(original.duration, *speed)
-                                .ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?;
-                            let old_source_end =
-                                original.source_in.checked_add(original_total).ok_or_else(
-                                    || CoreError::validation("trim source range overflows"),
-                                )?;
-                            let wanted_total =
-                                scale_time_us(new_duration, *speed).ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?;
-                            if wanted_total > old_source_end {
-                                let max_duration = if *speed > 0.0 {
-                                    ((old_source_end as f64) / *speed).floor() as TimeUs
-                                } else {
-                                    0
-                                };
-                                final_duration = new_duration.min(max_duration);
-                                if final_duration <= 0 {
-                                    return Err(CoreError::validation(
-                                        "trimmed clip duration must be positive",
-                                    ));
-                                }
-                            }
-                            let total = scale_time_us(final_duration, *speed).ok_or_else(|| {
-                                CoreError::validation("trim source range overflows")
-                            })?;
-                            trimmed.source_in = old_source_end
-                                .checked_sub(total)
-                                .ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?
-                                .max(0);
-                        }
-                    }
-                    TimeRemap::SpeedCurve { curve, reverse } => {
-                        if !time_dependent {
-                            trimmed.source_in = 0;
-                            trimmed.time_remap = TimeRemap::SpeedCurve {
-                                curve: truncate_speed_curve(curve, new_duration),
-                                reverse: *reverse,
-                            };
-                        } else if *reverse {
-                            let original_total =
-                                curve.integral_us(original.duration).ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?;
-                            let old_source_end =
-                                original.source_in.checked_add(original_total).ok_or_else(
-                                    || CoreError::validation("trim source range overflows"),
-                                )?;
-                            let wanted_total =
-                                curve.integral_us(new_duration).ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?;
-                            if wanted_total > old_source_end {
-                                let max_duration =
-                                    curve.inverse_integral_us(old_source_end).ok_or_else(|| {
-                                        CoreError::validation("trim source range overflows")
-                                    })?;
-                                final_duration = new_duration.min(max_duration);
-                                if final_duration <= 0 {
-                                    return Err(CoreError::validation(
-                                        "trimmed clip duration must be positive",
-                                    ));
-                                }
-                            }
-                            let total = curve.integral_us(final_duration).ok_or_else(|| {
-                                CoreError::validation("trim source range overflows")
-                            })?;
-                            trimmed.source_in = old_source_end
-                                .checked_sub(total)
-                                .ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?
-                                .max(0);
-                            trimmed.time_remap = TimeRemap::SpeedCurve {
-                                curve: truncate_speed_curve(curve, final_duration),
-                                reverse: *reverse,
-                            };
-                        } else {
-                            if let Some(available) = self.media_source_duration(original)
-                                && let Some(max_source) = available.checked_sub(original.source_in)
-                            {
-                                let wanted = curve.integral_us(new_duration).ok_or_else(|| {
-                                    CoreError::validation("trim source range overflows")
-                                })?;
-                                if wanted > max_source {
-                                    let max_duration =
-                                        curve.inverse_integral_us(max_source).ok_or_else(|| {
-                                            CoreError::validation("trim source range overflows")
-                                        })?;
-                                    final_duration = new_duration.min(max_duration);
-                                    if final_duration <= 0 {
-                                        return Err(CoreError::validation(
-                                            "trimmed clip duration must be positive",
-                                        ));
-                                    }
-                                }
-                            }
-                            trimmed.time_remap = TimeRemap::SpeedCurve {
-                                curve: truncate_speed_curve(curve, final_duration),
-                                reverse: *reverse,
-                            };
-                        }
-                    }
-                }
-                trimmed.duration = final_duration;
-                trim_clip_animations_end(&mut trimmed, final_duration);
-                if let Some(text) = trimmed.text_mut() {
-                    let had_words = !text.words.is_empty();
-                    text.words = split_words_left(&text.words, final_duration);
-                    rebuild_text_from_words(text, had_words);
-                }
+                self.trim_clip_end(original, &mut trimmed, new_boundary, time_dependent)?;
             }
         }
         Ok(trimmed)
+    }
+
+    fn trim_clip_end(
+        &self,
+        original: &Clip,
+        trimmed: &mut Clip,
+        new_boundary: TimeUs,
+        time_dependent: bool,
+    ) -> Result<(), CoreError> {
+        let new_duration = new_boundary
+            .checked_sub(original.timeline_start)
+            .ok_or_else(|| CoreError::validation("trim range overflows"))?;
+        if new_duration <= 0 {
+            return Err(CoreError::validation(
+                "trimmed clip duration must be positive",
+            ));
+        }
+        let final_duration =
+            self.trim_clip_end_remap(original, trimmed, new_duration, time_dependent)?;
+        trimmed.duration = final_duration;
+        trim_clip_animations_end(trimmed, final_duration);
+        if let Some(text) = trimmed.text_mut() {
+            let had_words = !text.words.is_empty();
+            text.words = split_words_left(&text.words, final_duration);
+            rebuild_text_from_words(text, had_words);
+        }
+        Ok(())
+    }
+
+    fn trim_clip_end_remap(
+        &self,
+        original: &Clip,
+        trimmed: &mut Clip,
+        new_duration: TimeUs,
+        time_dependent: bool,
+    ) -> Result<TimeUs, CoreError> {
+        match &original.time_remap {
+            TimeRemap::FreezeFrame { .. } => Ok(new_duration),
+            TimeRemap::Constant { speed, .. } => {
+                trim_constant_end(original, trimmed, new_duration, *speed, time_dependent)
+            }
+            TimeRemap::SpeedCurve { .. } => {
+                self.trim_speed_curve_end(original, trimmed, new_duration, time_dependent)
+            }
+        }
+    }
+
+    fn trim_speed_curve_end(
+        &self,
+        original: &Clip,
+        trimmed: &mut Clip,
+        new_duration: TimeUs,
+        time_dependent: bool,
+    ) -> Result<TimeUs, CoreError> {
+        let TimeRemap::SpeedCurve { curve, reverse } = &original.time_remap else {
+            return Ok(new_duration);
+        };
+        let mut final_duration = new_duration;
+        if !time_dependent {
+            trimmed.source_in = 0;
+            trimmed.time_remap = TimeRemap::SpeedCurve {
+                curve: truncate_speed_curve(curve, new_duration),
+                reverse: *reverse,
+            };
+        } else if *reverse {
+            let original_total = curve
+                .integral_us(original.duration)
+                .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+            let old_source_end = original
+                .source_in
+                .checked_add(original_total)
+                .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+            let wanted_total = curve
+                .integral_us(new_duration)
+                .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+            if wanted_total > old_source_end {
+                let max_duration = curve
+                    .inverse_integral_us(old_source_end)
+                    .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+                final_duration = new_duration.min(max_duration);
+                if final_duration <= 0 {
+                    return Err(CoreError::validation(
+                        "trimmed clip duration must be positive",
+                    ));
+                }
+            }
+            let total = curve
+                .integral_us(final_duration)
+                .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+            trimmed.source_in = old_source_end
+                .checked_sub(total)
+                .ok_or_else(|| CoreError::validation("trim source range overflows"))?
+                .max(0);
+            trimmed.time_remap = TimeRemap::SpeedCurve {
+                curve: truncate_speed_curve(curve, final_duration),
+                reverse: *reverse,
+            };
+        } else {
+            if let Some(available) = self.media_source_duration(original)
+                && let Some(max_source) = available.checked_sub(original.source_in)
+            {
+                let wanted = curve
+                    .integral_us(new_duration)
+                    .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+                if wanted > max_source {
+                    let max_duration = curve
+                        .inverse_integral_us(max_source)
+                        .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
+                    final_duration = new_duration.min(max_duration);
+                    if final_duration <= 0 {
+                        return Err(CoreError::validation(
+                            "trimmed clip duration must be positive",
+                        ));
+                    }
+                }
+            }
+            trimmed.time_remap = TimeRemap::SpeedCurve {
+                curve: truncate_speed_curve(curve, final_duration),
+                reverse: *reverse,
+            };
+        }
+        Ok(final_duration)
     }
 
     pub fn preview_trim(

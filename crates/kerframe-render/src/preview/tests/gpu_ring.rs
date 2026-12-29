@@ -328,13 +328,7 @@ fn gpu_preview_progresses_during_playback_while_ui_holds_one_slot_and_present_ep
     Ok(())
 }
 
-#[test]
-fn gpu_preview_texture_matches_reference_render_colors_on_metal()
--> Result<(), Box<dyn std::error::Error>> {
-    let Ok(gpu) = GpuContext::new() else {
-        return Ok(());
-    };
-    let gpu = Arc::new(gpu);
+fn text_preview_project() -> Project {
     let mut project = project_with_canvas(64, 36);
     let mut track = Track::new(TrackId::from("text"), TrackKind::OverlayText, "Text");
     track.clips.push(Arc::new(Clip::new_text(
@@ -344,7 +338,17 @@ fn gpu_preview_texture_matches_reference_render_colors_on_metal()
         1_000_000,
     )));
     project.timeline.tracks.push(Arc::new(track));
-    let snapshot = snapshot(project);
+    project
+}
+
+#[test]
+fn gpu_preview_texture_matches_reference_render_colors_on_metal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Ok(gpu) = GpuContext::new() else {
+        return Ok(());
+    };
+    let gpu = Arc::new(gpu);
+    let snapshot = snapshot(text_preview_project());
     let renderer = PreviewRenderer::spawn_gpu(
         &gpu,
         None,
@@ -403,8 +407,36 @@ fn gpu_preview_texture_matches_reference_render_colors_on_metal()
         max_diff <= 1,
         "GPU preview texture must match reference RGBA8 render within 1 LSB, max diff {max_diff}"
     );
+    Ok(())
+}
 
-    // Also compare a transparent override view against the reference override render.
+#[test]
+fn gpu_preview_texture_matches_reference_override_render_colors_on_metal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Ok(gpu) = GpuContext::new() else {
+        return Ok(());
+    };
+    let gpu = Arc::new(gpu);
+    let snapshot = snapshot(text_preview_project());
+    let renderer = PreviewRenderer::spawn_gpu(
+        &gpu,
+        None,
+        PreviewRendererConfig {
+            clock: None,
+            vsync_interval: Duration::from_millis(16),
+        },
+    )?;
+    let base = PreviewRequest {
+        snapshot: Arc::clone(&snapshot),
+        playhead_us: 0,
+        preview_scale: PreviewScale::Full,
+        viewport_width: 64,
+        viewport_height: 36,
+        preview_override: None,
+        interactive_scrub: false,
+        bypass_all_fx: false,
+        scrub_min_scale: PreviewScale::Eighth,
+    };
     let moved = PreviewRequest {
         snapshot: Arc::clone(&snapshot),
         preview_override: Some(PreviewOverride {
@@ -428,6 +460,7 @@ fn gpu_preview_texture_matches_reference_render_colors_on_metal()
         .wait_for_request(&moved, Duration::from_secs(5))
         .ok_or("overridden GPU preview frame for color comparison")?;
     let moved_preview = readback_view(&gpu, &moved_frame.image.texture_view)?;
+    let mut engine = kerframe_media::MediaEngine::new();
     let moved_reference = gpu.render_rgba8_with_override(
         snapshot.project(),
         moved.render_playhead_us(),

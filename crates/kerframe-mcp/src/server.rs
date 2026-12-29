@@ -55,6 +55,7 @@ impl ServerHandler for Server {
                 .unwrap_or_default()
                 .as_secs(),
         });
+
         result.map_err(Into::into)
     }
 }

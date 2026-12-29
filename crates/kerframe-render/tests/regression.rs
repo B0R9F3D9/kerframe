@@ -91,8 +91,15 @@ fn render_multiply_frame(
     }
 }
 
+const QUADRANTS: [[u8; 4]; 4] = [
+    [230, 40, 40, 255],
+    [40, 220, 60, 255],
+    [50, 70, 230, 255],
+    [240, 220, 50, 255],
+];
+
 #[test]
-fn multiply_blend_matches_w3c_premultiplied_formula_for_all_alpha_combinations() {
+fn multiply_over_transparent_backdrop_preserves_source() {
     let (gpu, compositor) = setup();
     let size = 24_u32;
 
@@ -122,9 +129,15 @@ fn multiply_blend_matches_w3c_premultiplied_formula_for_all_alpha_combinations()
             );
         }
     }
+}
 
-    // Over a 50%-alpha backdrop and a full alpha grid, the result must match the analytic W3C
-    // premultiplied Multiply formula with arbitrary backdrop alpha.
+#[test]
+fn multiply_over_semi_transparent_backdrop_matches_w3c() {
+    let (gpu, compositor) = setup();
+    let size = 24_u32;
+
+    // Over a 50%-alpha backdrop, the result must match the analytic W3C premultiplied Multiply
+    // formula with arbitrary backdrop alpha.
     let backdrop_50 = [64_u8, 128, 192, 128];
     let fg_opaque = [200_u8, 100, 50, 255];
     let fifty = render_multiply_frame(&gpu, &compositor, size, Some(backdrop_50), fg_opaque, 1.0);
@@ -136,69 +149,76 @@ fn multiply_blend_matches_w3c_premultiplied_formula_for_all_alpha_combinations()
             "50%-alpha backdrop channel {channel}: actual {fifty_actual:?}, expected {fifty_expected:?}"
         );
     }
+}
+
+#[test]
+fn two_consecutive_multiply_layers_match_w3c_composition() {
+    let (gpu, compositor) = setup();
+    let size = 24_u32;
+    let bg = [64_u8, 128, 192, 128];
+    let mid = [200_u8, 100, 50, 160];
+    let top = [120_u8, 220, 90, 200];
 
     // Two consecutive Multiply layers over a non-opaque backdrop exercise the AABB backdrop
     // scratch path (no ping-pong work targets exist anymore).
-    {
-        let size = 24_u32;
-        let bg = [64_u8, 128, 192, 128];
-        let mid = [200_u8, 100, 50, 160];
-        let top = [120_u8, 220, 90, 200];
-        let mut project = Project::new(canvas(size, size));
-        let mut provider = MockProvider::new();
-        for (id, color) in [("bg", bg), ("mid", mid), ("top", top)] {
-            project.assets.insert(
-                AssetId::from(id),
-                media_asset(id, AssetKind::Image, size, size, 0),
-            );
-            project.timeline.tracks.push(track(
-                id,
-                TrackKind::Video,
-                vec![media_clip(id, id, 0, 1_000_000)],
-            ));
-            provider = provider.with(id, solid_rgba(size, size, color));
-        }
-        clip_mut(&mut project, 1, 0).transform.blend_mode = BlendMode::Multiply;
-        clip_mut(&mut project, 2, 0).transform.blend_mode = BlendMode::Multiply;
-        let frame = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            0,
-            &mut provider,
-            size,
-            size,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("two multiply layers render failed: {error}"),
-        };
-        let d0 = linear_premul(bg);
-        let s1 = linear_premul(mid);
-        let mut c1 = [0.0_f64; 4];
-        for channel in 0..3 {
-            c1[channel] = s1[channel] * (1.0 - d0[3])
-                + s1[channel] * d0[channel]
-                + d0[channel] * (1.0 - s1[3]);
-        }
-        c1[3] = s1[3] + d0[3] * (1.0 - s1[3]);
-        let s2 = linear_premul(top);
-        let mut c2 = [0.0_f64; 4];
-        for channel in 0..3 {
-            c2[channel] = s2[channel] * (1.0 - c1[3])
-                + s2[channel] * c1[channel]
-                + c1[channel] * (1.0 - s2[3]);
-        }
-        c2[3] = s2[3] + c1[3] * (1.0 - s2[3]);
-        let expected = linear_to_straight_srgb8(c2);
-        let actual = pixel_rgba(&frame, size, 12, 12);
-        for channel in 0..4 {
-            assert!(
-                actual[channel].abs_diff(expected[channel]) <= 2,
-                "two Multiply layers channel {channel}: actual {actual:?}, expected {expected:?}"
-            );
-        }
+    let mut project = Project::new(canvas(size, size));
+    let mut provider = MockProvider::new();
+    for (id, color) in [("bg", bg), ("mid", mid), ("top", top)] {
+        project.assets.insert(
+            AssetId::from(id),
+            media_asset(id, AssetKind::Image, size, size, 0),
+        );
+        project.timeline.tracks.push(track(
+            id,
+            TrackKind::Video,
+            vec![media_clip(id, id, 0, 1_000_000)],
+        ));
+        provider = provider.with(id, solid_rgba(size, size, color));
     }
+    clip_mut(&mut project, 1, 0).transform.blend_mode = BlendMode::Multiply;
+    clip_mut(&mut project, 2, 0).transform.blend_mode = BlendMode::Multiply;
+    let frame = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        0,
+        &mut provider,
+        size,
+        size,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("two multiply layers render failed: {error}"),
+    };
 
+    let d0 = linear_premul(bg);
+    let s1 = linear_premul(mid);
+    let mut c1 = [0.0_f64; 4];
+    for channel in 0..3 {
+        c1[channel] =
+            s1[channel] * (1.0 - d0[3]) + s1[channel] * d0[channel] + d0[channel] * (1.0 - s1[3]);
+    }
+    c1[3] = s1[3] + d0[3] * (1.0 - s1[3]);
+    let s2 = linear_premul(top);
+    let mut c2 = [0.0_f64; 4];
+    for channel in 0..3 {
+        c2[channel] =
+            s2[channel] * (1.0 - c1[3]) + s2[channel] * c1[channel] + c1[channel] * (1.0 - s2[3]);
+    }
+    c2[3] = s2[3] + c1[3] * (1.0 - s2[3]);
+    let expected = linear_to_straight_srgb8(c2);
+    let actual = pixel_rgba(&frame, size, 12, 12);
+    for channel in 0..4 {
+        assert!(
+            actual[channel].abs_diff(expected[channel]) <= 2,
+            "two Multiply layers channel {channel}: actual {actual:?}, expected {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn multiply_matches_w3c_for_all_alpha_combinations() {
+    let (gpu, compositor) = setup();
+    let size = 24_u32;
     let bg_cases = [
         [64_u8, 128, 192, 0],
         [64, 128, 192, 64],
@@ -213,6 +233,7 @@ fn multiply_blend_matches_w3c_premultiplied_formula_for_all_alpha_combinations()
         [50, 200, 100, 64],
         [255, 255, 255, 0],
     ];
+
     for bg in bg_cases {
         for fg in fg_cases {
             for opacity in [1.0_f32, 0.6] {
@@ -231,7 +252,7 @@ fn multiply_blend_matches_w3c_premultiplied_formula_for_all_alpha_combinations()
 }
 
 #[test]
-fn oversized_dimensions_project_canvas_and_frames_are_handled_without_panicking() {
+fn oversized_output_dimensions_return_typed_errors() {
     let (gpu, compositor) = setup();
     let max_dim = gpu.device.limits().max_texture_dimension_2d;
     let width = 16_u32;
@@ -269,6 +290,7 @@ fn oversized_dimensions_project_canvas_and_frames_are_handled_without_panicking(
         ),
         "oversized RGBA8 width must return a typed error, got {rgba:?}"
     );
+
     let mut oversized_even = max_dim.saturating_add(2);
     if !oversized_even.is_multiple_of(2) {
         oversized_even = oversized_even.saturating_add(1);
@@ -305,6 +327,11 @@ fn oversized_dimensions_project_canvas_and_frames_are_handled_without_panicking(
         ),
         "oversized 10-bit width must return a typed error, got {yuv10:?}"
     );
+}
+
+#[test]
+fn oversized_project_canvas_fails_before_decoding() {
+    let (gpu, compositor) = setup();
 
     // Project canvas 100000x2 is over the GPU limit even when max_width would downscale output.
     let mut huge_project = project_with_tracks(
@@ -318,7 +345,7 @@ fn oversized_dimensions_project_canvas_and_frames_are_handled_without_panicking(
     );
     huge_project.assets.insert(
         AssetId::from("src"),
-        media_asset("src", AssetKind::Image, width, height, 0),
+        media_asset("src", AssetKind::Image, 16, 16, 0),
     );
     let mut empty = MockProvider::new();
     let full = compositor.render_frame_rgba8(&gpu, &huge_project, 0, &mut empty, None);
@@ -341,6 +368,12 @@ fn oversized_dimensions_project_canvas_and_frames_are_handled_without_panicking(
         empty.calls.is_empty(),
         "invalid project must fail before decoding"
     );
+}
+
+#[test]
+fn oversized_source_frame_degrades_to_deterministic_placeholder() {
+    let (gpu, compositor) = setup();
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
 
     // A valid-layout frame wider than device.limits().max_texture_dimension_2d degrades to the
     // deterministic placeholder instead of triggering an uncaptured wgpu validation panic.
@@ -349,18 +382,20 @@ fn oversized_dimensions_project_canvas_and_frames_are_handled_without_panicking(
     let frame_bytes = usize::try_from(frame_width)
         .unwrap_or(usize::MAX)
         .saturating_mul(4);
-    let oversized_frame = VideoFrame::rgba8(
-        frame_width,
-        1,
-        vec![255_u8; frame_bytes],
-        ColorMetadata::default(),
-        0,
-    );
+    let oversized_frame = || {
+        VideoFrame::rgba8(
+            frame_width,
+            1,
+            vec![255_u8; frame_bytes],
+            ColorMetadata::default(),
+            0,
+        )
+    };
     assert!(
-        oversized_frame.validate_layout().is_ok(),
+        oversized_frame().validate_layout().is_ok(),
         "test fixture must be a valid RGBA layout"
     );
-    let placeholder_project = project_with_tracks(
+    let mut placeholder_project = project_with_tracks(
         320,
         180,
         vec![track(
@@ -369,12 +404,11 @@ fn oversized_dimensions_project_canvas_and_frames_are_handled_without_panicking(
             vec![media_clip("c", "src", 0, 1_000_000)],
         )],
     );
-    let mut placeholder_project = placeholder_project;
     placeholder_project.assets.insert(
         AssetId::from("src"),
         media_asset("src", AssetKind::Image, 320, 180, 0),
     );
-    let mut oversized_provider = MockProvider::new().with("src", oversized_frame);
+    let mut oversized_provider = MockProvider::new().with("src", oversized_frame());
     let actual = match compositor.render_rgba8(
         &gpu.device,
         &gpu.queue,
@@ -387,16 +421,7 @@ fn oversized_dimensions_project_canvas_and_frames_are_handled_without_panicking(
         Ok(frame) => frame,
         Err(error) => panic!("oversized frame must degrade to placeholder, got {error}"),
     };
-    let mut repeat_provider = MockProvider::new().with(
-        "src",
-        VideoFrame::rgba8(
-            frame_width,
-            1,
-            vec![255_u8; frame_bytes],
-            ColorMetadata::default(),
-            0,
-        ),
-    );
+    let mut repeat_provider = MockProvider::new().with("src", oversized_frame());
     let repeat = match compositor.render_rgba8(
         &gpu.device,
         &gpu.queue,
@@ -629,179 +654,184 @@ fn gpu_clip_rotation_90_maps_quadrants_clockwise() {
 }
 
 #[test]
-fn gpu_anchor_non_center_offscreen_and_contain_fit_portrait_work() {
+fn gpu_anchor_non_center_places_layer_at_expected_corner() {
     let (gpu, compositor) = setup();
-    let quadrants = [
-        [230_u8, 40, 40, 255],
-        [40, 220, 60, 255],
-        [50, 70, 230, 255],
-        [240, 220, 50, 255],
-    ];
 
     // --- anchor (0.2, 0.7) with position (-0.5, 0.5): layer top-left at canvas (10, 5) ---
-    {
-        let mut project = Project::new(canvas(200, 100));
-        project.assets.insert(
-            AssetId::from("src"),
-            media_asset("src", AssetKind::Image, 100, 50, 0),
-        );
-        let mut clip = media_clip("clip", "src", 0, 1_000_000);
-        clip.transform.position = Animated::Static(Vec2::new(-0.5, 0.5));
-        clip.transform.anchor = Vec2::new(0.2, 0.7);
-        project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
-        let mut provider = MockProvider::new().with("src", quadrant_rgba(100, 50, quadrants));
-        let frame = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            0,
-            &mut provider,
-            200,
-            100,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("anchor render failed: {error}"),
-        };
-        assert_pixel_close(
-            &frame,
-            200,
-            2,
-            50,
-            [0, 0, 0, 0],
-            0,
-            "left transparent margin",
-        );
-        assert_pixel_close(
-            &frame,
-            200,
-            60,
-            1,
-            [0, 0, 0, 0],
-            0,
-            "top transparent margin",
-        );
-        assert_pixel_close(&frame, 200, 60, 30, quadrants[0], 2, "anchor TL");
-        assert_pixel_close(&frame, 200, 160, 30, quadrants[1], 2, "anchor TR");
-        assert_pixel_close(&frame, 200, 60, 80, quadrants[2], 2, "anchor BL");
-        assert_pixel_close(&frame, 200, 160, 80, quadrants[3], 2, "anchor BR");
-    }
+    let mut project = Project::new(canvas(200, 100));
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset("src", AssetKind::Image, 100, 50, 0),
+    );
+    let mut clip = media_clip("clip", "src", 0, 1_000_000);
+    clip.transform.position = Animated::Static(Vec2::new(-0.5, 0.5));
+    clip.transform.anchor = Vec2::new(0.2, 0.7);
+    project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
+    let mut provider = MockProvider::new().with("src", quadrant_rgba(100, 50, QUADRANTS));
+    let frame = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        0,
+        &mut provider,
+        200,
+        100,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("anchor render failed: {error}"),
+    };
+
+    assert_pixel_close(
+        &frame,
+        200,
+        2,
+        50,
+        [0, 0, 0, 0],
+        0,
+        "left transparent margin",
+    );
+    assert_pixel_close(
+        &frame,
+        200,
+        60,
+        1,
+        [0, 0, 0, 0],
+        0,
+        "top transparent margin",
+    );
+    assert_pixel_close(&frame, 200, 60, 30, QUADRANTS[0], 2, "anchor TL");
+    assert_pixel_close(&frame, 200, 160, 30, QUADRANTS[1], 2, "anchor TR");
+    assert_pixel_close(&frame, 200, 60, 80, QUADRANTS[2], 2, "anchor BL");
+    assert_pixel_close(&frame, 200, 160, 80, QUADRANTS[3], 2, "anchor BR");
+}
+
+#[test]
+fn gpu_anchor_top_left_at_center_clips_overflow() {
+    let (gpu, compositor) = setup();
 
     // --- anchor (0,0) at position (0,0): top-left corner at canvas center (100,50) ---
-    {
-        let mut project = Project::new(canvas(200, 100));
-        project.assets.insert(
-            AssetId::from("src"),
-            media_asset("src", AssetKind::Image, 100, 50, 0),
-        );
-        let mut clip = media_clip("clip", "src", 0, 1_000_000);
-        clip.transform.anchor = Vec2::new(0.0, 0.0);
-        clip.transform.position = Animated::Static(Vec2::new(-0.5, -0.5));
-        project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
-        let mut provider = MockProvider::new().with("src", quadrant_rgba(100, 50, quadrants));
-        let frame = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            0,
-            &mut provider,
-            200,
-            100,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("anchor 0,0 render failed: {error}"),
-        };
-        // Anchor (0,0) at position (-0.5,-0.5): top-left at canvas (50, 25), clipped right/bottom.
-        assert_pixel_close(
-            &frame,
-            200,
-            20,
-            10,
-            [0, 0, 0, 0],
-            0,
-            "outside before anchor",
-        );
-        assert_pixel_close(&frame, 200, 70, 40, quadrants[0], 2, "anchor00 TL");
-        assert_pixel_close(&frame, 200, 180, 40, quadrants[1], 2, "anchor00 TR");
-        assert_pixel_close(&frame, 200, 70, 90, quadrants[2], 2, "anchor00 BL");
-        assert_pixel_close(&frame, 200, 180, 90, quadrants[3], 2, "anchor00 BR");
-    }
+    let mut project = Project::new(canvas(200, 100));
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset("src", AssetKind::Image, 100, 50, 0),
+    );
+    let mut clip = media_clip("clip", "src", 0, 1_000_000);
+    clip.transform.anchor = Vec2::new(0.0, 0.0);
+    clip.transform.position = Animated::Static(Vec2::new(-0.5, -0.5));
+    project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
+    let mut provider = MockProvider::new().with("src", quadrant_rgba(100, 50, QUADRANTS));
+    let frame = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        0,
+        &mut provider,
+        200,
+        100,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("anchor 0,0 render failed: {error}"),
+    };
+
+    // Anchor (0,0) at position (-0.5,-0.5): top-left at canvas (50, 25), clipped right/bottom.
+    assert_pixel_close(
+        &frame,
+        200,
+        20,
+        10,
+        [0, 0, 0, 0],
+        0,
+        "outside before anchor",
+    );
+    assert_pixel_close(&frame, 200, 70, 40, QUADRANTS[0], 2, "anchor00 TL");
+    assert_pixel_close(&frame, 200, 180, 40, QUADRANTS[1], 2, "anchor00 TR");
+    assert_pixel_close(&frame, 200, 70, 90, QUADRANTS[2], 2, "anchor00 BL");
+    assert_pixel_close(&frame, 200, 180, 90, QUADRANTS[3], 2, "anchor00 BR");
+}
+
+#[test]
+fn gpu_offscreen_position_clips_without_stretching() {
+    let (gpu, compositor) = setup();
 
     // --- position partly offscreen: transparent outside, no edge smear/clamp ---
-    {
-        let mut project = Project::new(canvas(200, 100));
-        project.assets.insert(
-            AssetId::from("src"),
-            media_asset("src", AssetKind::Image, 100, 50, 0),
-        );
-        let mut clip = media_clip("clip", "src", 0, 1_000_000);
-        clip.transform.position = Animated::Static(Vec2::new(0.8, 0.0));
-        project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
-        let mut provider = MockProvider::new().with("src", quadrant_rgba(100, 50, quadrants));
-        let frame = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            0,
-            &mut provider,
-            200,
-            100,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("offscreen render failed: {error}"),
-        };
-        assert_pixel_close(
-            &frame,
-            200,
-            40,
-            50,
-            [0, 0, 0, 0],
-            0,
-            "offscreen left transparent",
-        );
-        assert_pixel_close(&frame, 200, 100, 70, quadrants[2], 2, "visible left-bottom");
-        assert_pixel_close(
-            &frame,
-            200,
-            190,
-            70,
-            quadrants[3],
-            2,
-            "visible right-bottom",
-        );
-        // Right side is clipped by the canvas, not stretched to fill it.
-        assert_pixel_close(&frame, 200, 195, 20, quadrants[1], 2, "visible top-right");
-    }
+    let mut project = Project::new(canvas(200, 100));
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset("src", AssetKind::Image, 100, 50, 0),
+    );
+    let mut clip = media_clip("clip", "src", 0, 1_000_000);
+    clip.transform.position = Animated::Static(Vec2::new(0.8, 0.0));
+    project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
+    let mut provider = MockProvider::new().with("src", quadrant_rgba(100, 50, QUADRANTS));
+    let frame = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        0,
+        &mut provider,
+        200,
+        100,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("offscreen render failed: {error}"),
+    };
+
+    assert_pixel_close(
+        &frame,
+        200,
+        40,
+        50,
+        [0, 0, 0, 0],
+        0,
+        "offscreen left transparent",
+    );
+    assert_pixel_close(&frame, 200, 100, 70, QUADRANTS[2], 2, "visible left-bottom");
+    assert_pixel_close(
+        &frame,
+        200,
+        190,
+        70,
+        QUADRANTS[3],
+        2,
+        "visible right-bottom",
+    );
+    // Right side is clipped by the canvas, not stretched to fill it.
+    assert_pixel_close(&frame, 200, 195, 20, QUADRANTS[1], 2, "visible top-right");
+}
+
+#[test]
+fn gpu_contain_fit_portrait_adds_pillarbox_margins() {
+    let (gpu, compositor) = setup();
 
     // --- contain-fit 9:16 source into 16:9 canvas: pillarbox transparent margins, no stretch ---
-    {
-        let mut project = Project::new(canvas(320, 180));
-        project.assets.insert(
-            AssetId::from("src"),
-            media_asset("src", AssetKind::Image, 90, 160, 0),
-        );
-        let clip = media_clip("clip", "src", 0, 1_000_000);
-        project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
-        let mut provider = MockProvider::new().with("src", quadrant_rgba(90, 160, quadrants));
-        let frame = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            0,
-            &mut provider,
-            320,
-            180,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("contain-fit render failed: {error}"),
-        };
-        // Displayed layer 101.25x180 centered -> x 109.375..210.625.
-        assert_pixel_close(&frame, 320, 50, 90, [0, 0, 0, 0], 0, "left pillarbox");
-        assert_pixel_close(&frame, 320, 270, 90, [0, 0, 0, 0], 0, "right pillarbox");
-        assert_pixel_close(&frame, 320, 112, 45, quadrants[0], 2, "9:16 TL");
-        assert_pixel_close(&frame, 320, 205, 45, quadrants[1], 2, "9:16 TR");
-        assert_pixel_close(&frame, 320, 112, 135, quadrants[2], 2, "9:16 BL");
-        assert_pixel_close(&frame, 320, 205, 135, quadrants[3], 2, "9:16 BR");
-    }
+    let mut project = Project::new(canvas(320, 180));
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset("src", AssetKind::Image, 90, 160, 0),
+    );
+    let clip = media_clip("clip", "src", 0, 1_000_000);
+    project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
+    let mut provider = MockProvider::new().with("src", quadrant_rgba(90, 160, QUADRANTS));
+    let frame = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        0,
+        &mut provider,
+        320,
+        180,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("contain-fit render failed: {error}"),
+    };
+
+    // Displayed layer 101.25x180 centered -> x 109.375..210.625.
+    assert_pixel_close(&frame, 320, 50, 90, [0, 0, 0, 0], 0, "left pillarbox");
+    assert_pixel_close(&frame, 320, 270, 90, [0, 0, 0, 0], 0, "right pillarbox");
+    assert_pixel_close(&frame, 320, 112, 45, QUADRANTS[0], 2, "9:16 TL");
+    assert_pixel_close(&frame, 320, 205, 45, QUADRANTS[1], 2, "9:16 TR");
+    assert_pixel_close(&frame, 320, 112, 135, QUADRANTS[2], 2, "9:16 BL");
+    assert_pixel_close(&frame, 320, 205, 135, QUADRANTS[3], 2, "9:16 BR");
 }
 
 #[test]
@@ -880,195 +910,232 @@ fn gpu_display_rotation_metadata_swaps_dimensions_and_rotates_pixels() {
     }
 }
 
-#[test]
-fn gpu_animated_transform_opacity_disabled_clip_and_source_time_color() {
-    let (gpu, compositor) = setup();
-    let size = 200_u32;
+struct TimeColorProvider {
+    width: u32,
+    height: u32,
+    calls: Vec<i64>,
+}
 
-    // --- keyframed position + opacity use clip-local time ---
-    {
-        let mut project = Project::new(canvas(size, size));
-        project.assets.insert(
-            AssetId::from("src"),
-            media_asset("src", AssetKind::Image, 100, 100, 0),
-        );
-        let mut clip = media_clip("clip", "src", 1_000_000, 1_000_000);
-        clip.transform.scale = Animated::Static(0.4);
-        clip.transform.position = Animated::Keyframed(vec![
-            Keyframe::new(0, Vec2::new(-0.5, 0.0), Interpolation::Linear),
-            Keyframe::new(500_000, Vec2::new(0.5, 0.0), Interpolation::Linear),
-        ]);
-        clip.transform.opacity = Animated::Keyframed(vec![
-            Keyframe::new(0, 1.0, Interpolation::Linear),
-            Keyframe::new(500_000, 0.0, Interpolation::Linear),
-        ]);
-        project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
-        let color = [200_u8, 50, 50, 255];
-        let mut provider_zero = MockProvider::new().with("src", solid_rgba(100, 100, color));
-        let at_start = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            1_000_000,
-            &mut provider_zero,
-            size,
-            size,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("t=0 render failed: {error}"),
-        };
-        // Layer 80x80 centered at x=50 spans 10..90; pixel 30,100 is inside opaque.
-        assert_pixel_close(&at_start, size, 30, 100, color, 2, "keyframe start");
-        assert_pixel_close(
-            &at_start,
-            size,
-            130,
-            100,
-            [0, 0, 0, 0],
-            0,
-            "keyframe start outside",
-        );
-        let mut provider_mid = MockProvider::new().with("src", solid_rgba(100, 100, color));
-        let at_mid = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            1_250_000,
-            &mut provider_mid,
-            size,
-            size,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("mid render failed: {error}"),
-        };
-        // Midpoint local 250ms: x center=100 spans 60..140, opacity=0.5.
-        assert_pixel_close(&at_mid, size, 30, 100, [0, 0, 0, 0], 0, "mid moved away");
-        assert_pixel_close(
-            &at_mid,
-            size,
-            130,
-            100,
-            [200, 50, 50, 128],
-            2,
-            "mid inside half alpha",
-        );
-        assert_pixel_close(
-            &at_mid,
-            size,
-            80,
-            100,
-            [200, 50, 50, 128],
-            2,
-            "mid left inside",
-        );
-    }
-
-    // --- disabled clip renders a fully transparent RGBA8 / black NV12 frame ---
-    {
-        let mut project = Project::new(canvas(80, 45));
-        project.assets.insert(
-            AssetId::from("src"),
-            media_asset("src", AssetKind::Image, 80, 45, 0),
-        );
-        let mut clip = media_clip("clip", "src", 0, 1_000_000);
-        clip.enabled = false;
-        project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
-        let mut provider =
-            MockProvider::new().with("src", solid_rgba(80, 45, [255, 255, 255, 255]));
-        let rgba = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            0,
-            &mut provider,
-            80,
-            45,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("disabled RGBA render failed: {error}"),
-        };
-        assert!(
-            rgba.iter().all(|&byte| byte == 0),
-            "disabled clip must produce fully zero RGBA8 bytes"
-        );
-        let nv12 = match compositor.render_nv12(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            0,
-            &mut provider,
-            80,
-            46,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("disabled NV12 render failed: {error}"),
-        };
-        assert!(nv12.y.iter().all(|&value| value == 16));
-        assert!(nv12.uv.iter().all(|&value| value == 128));
-        assert!(provider.calls.is_empty());
-    }
-
-    // --- speed/source_in selects the provider timestamp rendered into pixels ---
-    {
-        struct TimeColorProvider {
-            width: u32,
-            height: u32,
-            calls: Vec<i64>,
-        }
-        impl FrameProvider for TimeColorProvider {
-            fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
-                self.calls.push(request.target_pts_us);
-                let ms = request.target_pts_us.max(0) / 1000;
-                let color = [
-                    (ms & 0xFF) as u8,
-                    ((ms >> 8) & 0xFF) as u8,
-                    ((ms % 7) * 30) as u8,
-                    255,
-                ];
-                Ok(FrameSet::single(solid_rgba(self.width, self.height, color)))
-            }
-        }
-        let width = 32_u32;
-        let height = 32_u32;
-        let mut project = Project::new(canvas(width, height));
-        project.assets.insert(
-            AssetId::from("vid"),
-            media_asset("vid", AssetKind::Video, width, height, 10_000_000),
-        );
-        let mut clip = media_clip("clip", "vid", 1_000_000, 1_000_000);
-        clip.source_in = 100_000;
-        clip.time_remap = TimeRemap::Constant {
-            speed: 2.0,
-            reverse: false,
-        };
-        project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
-        let mut provider = TimeColorProvider {
-            width,
-            height,
-            calls: Vec::new(),
-        };
-        let frame = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            1_250_000,
-            &mut provider,
-            width,
-            height,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("speed/source_in render failed: {error}"),
-        };
-        // source_time = 100_000 + round(250_000 * 2.0) = 600_000.
-        assert_eq!(provider.calls, vec![600_000]);
-        let ms = 600_i64;
-        let expected = [
+impl FrameProvider for TimeColorProvider {
+    fn frames(&mut self, request: &FrameRequest<'_>) -> Result<FrameSet, MediaError> {
+        self.calls.push(request.target_pts_us);
+        let ms = request.target_pts_us.max(0) / 1000;
+        let color = [
             (ms & 0xFF) as u8,
             ((ms >> 8) & 0xFF) as u8,
             ((ms % 7) * 30) as u8,
             255,
         ];
-        assert_pixel_close(&frame, width, 16, 16, expected, 1, "speed/source_in color");
+
+        Ok(FrameSet::single(solid_rgba(self.width, self.height, color)))
+    }
+}
+
+#[test]
+fn gpu_keyframed_position_and_opacity_use_clip_local_time() {
+    let (gpu, compositor) = setup();
+    let size = 200_u32;
+
+    // --- keyframed position + opacity use clip-local time ---
+    let mut project = Project::new(canvas(size, size));
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset("src", AssetKind::Image, 100, 100, 0),
+    );
+    let mut clip = media_clip("clip", "src", 1_000_000, 1_000_000);
+    clip.transform.scale = Animated::Static(0.4);
+    clip.transform.position = Animated::Keyframed(vec![
+        Keyframe::new(0, Vec2::new(-0.5, 0.0), Interpolation::Linear),
+        Keyframe::new(500_000, Vec2::new(0.5, 0.0), Interpolation::Linear),
+    ]);
+    clip.transform.opacity = Animated::Keyframed(vec![
+        Keyframe::new(0, 1.0, Interpolation::Linear),
+        Keyframe::new(500_000, 0.0, Interpolation::Linear),
+    ]);
+    project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
+    let color = [200_u8, 50, 50, 255];
+
+    let mut provider_zero = MockProvider::new().with("src", solid_rgba(100, 100, color));
+    let at_start = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        1_000_000,
+        &mut provider_zero,
+        size,
+        size,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("t=0 render failed: {error}"),
+    };
+    // Layer 80x80 centered at x=50 spans 10..90; pixel 30,100 is inside opaque.
+    assert_pixel_close(&at_start, size, 30, 100, color, 2, "keyframe start");
+    assert_pixel_close(
+        &at_start,
+        size,
+        130,
+        100,
+        [0, 0, 0, 0],
+        0,
+        "keyframe start outside",
+    );
+
+    let mut provider_mid = MockProvider::new().with("src", solid_rgba(100, 100, color));
+    let at_mid = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        1_250_000,
+        &mut provider_mid,
+        size,
+        size,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("mid render failed: {error}"),
+    };
+    // Midpoint local 250ms: x center=100 spans 60..140, opacity=0.5.
+    assert_pixel_close(&at_mid, size, 30, 100, [0, 0, 0, 0], 0, "mid moved away");
+    assert_pixel_close(
+        &at_mid,
+        size,
+        130,
+        100,
+        [200, 50, 50, 128],
+        2,
+        "mid inside half alpha",
+    );
+    assert_pixel_close(
+        &at_mid,
+        size,
+        80,
+        100,
+        [200, 50, 50, 128],
+        2,
+        "mid left inside",
+    );
+}
+
+#[test]
+fn gpu_disabled_clip_renders_empty_rgba_and_black_nv12() {
+    let (gpu, compositor) = setup();
+
+    // --- disabled clip renders a fully transparent RGBA8 / black NV12 frame ---
+    let mut project = Project::new(canvas(80, 45));
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset("src", AssetKind::Image, 80, 45, 0),
+    );
+    let mut clip = media_clip("clip", "src", 0, 1_000_000);
+    clip.enabled = false;
+    project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
+    let mut provider = MockProvider::new().with("src", solid_rgba(80, 45, [255, 255, 255, 255]));
+    let rgba = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        0,
+        &mut provider,
+        80,
+        45,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("disabled RGBA render failed: {error}"),
+    };
+    assert!(
+        rgba.iter().all(|&byte| byte == 0),
+        "disabled clip must produce fully zero RGBA8 bytes"
+    );
+
+    let nv12 =
+        match compositor.render_nv12(&gpu.device, &gpu.queue, &project, 0, &mut provider, 80, 46) {
+            Ok(frame) => frame,
+            Err(error) => panic!("disabled NV12 render failed: {error}"),
+        };
+    assert!(nv12.y.iter().all(|&value| value == 16));
+    assert!(nv12.uv.iter().all(|&value| value == 128));
+    assert!(provider.calls.is_empty());
+}
+
+#[test]
+fn gpu_video_source_time_speed_and_source_in_select_provider_timestamp() {
+    let (gpu, compositor) = setup();
+
+    // --- speed/source_in selects the provider timestamp rendered into pixels ---
+    let width = 32_u32;
+    let height = 32_u32;
+    let mut project = Project::new(canvas(width, height));
+    project.assets.insert(
+        AssetId::from("vid"),
+        media_asset("vid", AssetKind::Video, width, height, 10_000_000),
+    );
+    let mut clip = media_clip("clip", "vid", 1_000_000, 1_000_000);
+    clip.source_in = 100_000;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
+    project.timeline.tracks = vec![track("v", TrackKind::Video, vec![clip])];
+    let mut provider = TimeColorProvider {
+        width,
+        height,
+        calls: Vec::new(),
+    };
+    let frame = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        1_250_000,
+        &mut provider,
+        width,
+        height,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("speed/source_in render failed: {error}"),
+    };
+
+    // source_time = 100_000 + round(250_000 * 2.0) = 600_000.
+    assert_eq!(provider.calls, vec![600_000]);
+    let ms = 600_i64;
+    let expected = [
+        (ms & 0xFF) as u8,
+        ((ms >> 8) & 0xFF) as u8,
+        ((ms % 7) * 30) as u8,
+        255,
+    ];
+    assert_pixel_close(&frame, width, 16, 16, expected, 1, "speed/source_in color");
+}
+
+fn yuv_format_frame(
+    format: &str,
+    size: u32,
+    codes: (u32, u32, u32),
+    meta: ColorMetadata,
+) -> VideoFrame {
+    match format {
+        "nv12" => solid_nv12(
+            size,
+            size,
+            codes.0 as u8,
+            codes.1 as u8,
+            codes.2 as u8,
+            meta,
+        ),
+        "yuv420p" => solid_yuv420p(
+            size,
+            size,
+            codes.0 as u8,
+            codes.1 as u8,
+            codes.2 as u8,
+            meta,
+        ),
+        _ => solid_p010(
+            size,
+            size,
+            codes.0 as u16,
+            codes.1 as u16,
+            codes.2 as u16,
+            meta,
+        ),
     }
 }
 
@@ -1087,6 +1154,7 @@ fn gpu_yuv_conversion_table_matches_f64_reference_for_matrices_ranges_and_format
     let matrices = [(ColorMatrix::Bt709, true), (ColorMatrix::Bt601, false)];
     let ranges = [(ColorRange::Limited, true), (ColorRange::Full, false)];
     let formats = ["nv12", "yuv420p", "p010"];
+
     for (matrix, matrix_bt709) in matrices {
         for (range, limited) in ranges {
             for format in formats {
@@ -1109,6 +1177,7 @@ fn gpu_yuv_conversion_table_matches_f64_reference_for_matrices_ranges_and_format
                     (0.299_f64, 0.114_f64)
                 };
                 let kg = 1.0 - kr - kb;
+
                 for rgb in colors {
                     let linear = [
                         srgb8_to_linear(rgb[0]),
@@ -1125,32 +1194,12 @@ fn gpu_yuv_conversion_table_matches_f64_reference_for_matrices_ranges_and_format
                     let y_code = (y_off + y_scale * y).round().clamp(0.0, scale) as u32;
                     let u_code = (uv_center + uv_scale * cb).round().clamp(0.0, scale) as u32;
                     let v_code = (uv_center + uv_scale * cr).round().clamp(0.0, scale) as u32;
-                    let frame = match format {
-                        "nv12" => solid_nv12(
-                            size,
-                            size,
-                            y_code as u8,
-                            u_code as u8,
-                            v_code as u8,
-                            color_meta(matrix, range),
-                        ),
-                        "yuv420p" => solid_yuv420p(
-                            size,
-                            size,
-                            y_code as u8,
-                            u_code as u8,
-                            v_code as u8,
-                            color_meta(matrix, range),
-                        ),
-                        _ => solid_p010(
-                            size,
-                            size,
-                            y_code as u16,
-                            u_code as u16,
-                            v_code as u16,
-                            color_meta(matrix, range),
-                        ),
-                    };
+                    let frame = yuv_format_frame(
+                        format,
+                        size,
+                        (y_code, u_code, v_code),
+                        color_meta(matrix, range),
+                    );
                     let rendered = render_single_frame(&gpu, &compositor, size, size, frame);
                     let expected = expected_yuv_display(
                         f64::from(y_code),
@@ -1172,6 +1221,12 @@ fn gpu_yuv_conversion_table_matches_f64_reference_for_matrices_ranges_and_format
             }
         }
     }
+}
+
+#[test]
+fn gpu_yuv_black_white_codes_are_exact_for_all_formats_matrices_and_ranges() {
+    let (gpu, compositor) = setup();
+    let size = 8_u32;
 
     // Exact black/white codes for every format, matrix, and range.
     // P010 fixtures use the raw MSB-aligned u16 LE hand-off contract (`code << 6`); the
@@ -1180,48 +1235,23 @@ fn gpu_yuv_conversion_table_matches_f64_reference_for_matrices_ranges_and_format
         for (range, limited) in [(ColorRange::Limited, true), (ColorRange::Full, false)] {
             for format in ["nv12", "yuv420p", "p010"] {
                 let is_10 = format == "p010";
-                let (black_codes, white_codes, scale) = if is_10 {
+                let (black_codes, white_codes) = if is_10 {
                     if limited {
-                        ((64_u32, 512, 512), (940_u32, 512, 512), 1023.0)
+                        ((64_u32, 512, 512), (940_u32, 512, 512))
                     } else {
-                        ((0_u32, 512, 512), (1023_u32, 512, 512), 1023.0)
+                        ((0_u32, 512, 512), (1023_u32, 512, 512))
                     }
                 } else if limited {
-                    ((16_u32, 128, 128), (235_u32, 128, 128), 255.0)
+                    ((16_u32, 128, 128), (235_u32, 128, 128))
                 } else {
-                    ((0_u32, 128, 128), (255_u32, 128, 128), 255.0)
+                    ((0_u32, 128, 128), (255_u32, 128, 128))
                 };
-                let _ = scale;
+
                 for (codes, expected_rgba, label) in [
                     (black_codes, [0_u8, 0, 0, 255], "black"),
                     (white_codes, [255_u8, 255, 255, 255], "white"),
                 ] {
-                    let frame = match format {
-                        "nv12" => solid_nv12(
-                            size,
-                            size,
-                            codes.0 as u8,
-                            codes.1 as u8,
-                            codes.2 as u8,
-                            color_meta(matrix, range),
-                        ),
-                        "yuv420p" => solid_yuv420p(
-                            size,
-                            size,
-                            codes.0 as u8,
-                            codes.1 as u8,
-                            codes.2 as u8,
-                            color_meta(matrix, range),
-                        ),
-                        _ => solid_p010(
-                            size,
-                            size,
-                            codes.0 as u16,
-                            codes.1 as u16,
-                            codes.2 as u16,
-                            color_meta(matrix, range),
-                        ),
-                    };
+                    let frame = yuv_format_frame(format, size, codes, color_meta(matrix, range));
                     let rendered = render_single_frame(&gpu, &compositor, size, size, frame);
                     let actual = pixel_rgba(&rendered, size, 4, 4);
                     assert_eq!(
@@ -1235,7 +1265,7 @@ fn gpu_yuv_conversion_table_matches_f64_reference_for_matrices_ranges_and_format
 }
 
 #[test]
-fn gpu_unknown_hd_matrix_and_gray_srgb_transfer() {
+fn gpu_unknown_hd_matrix_selects_bt709() {
     let (gpu, compositor) = setup();
 
     // Unknown matrix on an HD frame (1280x720) selects BT.709, not BT.601.
@@ -1275,6 +1305,7 @@ fn gpu_unknown_hd_matrix_and_gray_srgb_transfer() {
         Ok(frame) => frame,
         Err(error) => panic!("unknown HD render failed: {error}"),
     };
+
     let actual = pixel_rgba(&rendered, width, 640, 360);
     let expected_709 = expected_yuv_display(126.0, 150.0, 195.0, true, true, 8);
     let expected_601 = expected_yuv_display(126.0, 150.0, 195.0, false, true, 8);
@@ -1291,10 +1322,15 @@ fn gpu_unknown_hd_matrix_and_gray_srgb_transfer() {
             .any(|(a, b)| a.abs_diff(*b) > 4),
         "BT.601 fallback would be visibly different from BT.709 here"
     );
+}
+
+#[test]
+fn gpu_gray8_export_uses_srgb_transfer() {
+    let (gpu, compositor) = setup();
 
     // Gray8 is treated as sRGB-encoded: export NV12 Y follows the display-referred sRGB
     // decode -> sRGB OETF path, distinguishing it from the removed BT.709 camera OETF branch.
-    let gray_project = project_with_tracks(
+    let mut gray_project = project_with_tracks(
         16,
         16,
         vec![track(
@@ -1303,7 +1339,6 @@ fn gpu_unknown_hd_matrix_and_gray_srgb_transfer() {
             vec![media_clip("c", "src", 0, 1_000_000)],
         )],
     );
-    let mut gray_project = gray_project;
     gray_project.assets.insert(
         AssetId::from("src"),
         media_asset("src", AssetKind::Image, 16, 16, 0),
@@ -1322,6 +1357,7 @@ fn gpu_unknown_hd_matrix_and_gray_srgb_transfer() {
         Err(error) => panic!("gray RGBA render failed: {error}"),
     };
     assert_pixel_close(&rgba, 16, 8, 8, [77, 77, 77, 255], 1, "gray sRGB roundtrip");
+
     let mut gray_provider_nv12 = MockProvider::new().with("src", solid_gray(16, 16, 77));
     let nv12 = match compositor.render_nv12(
         &gpu.device,
@@ -1444,111 +1480,115 @@ fn placeholder_exact_stripe_pattern_and_colors() {
 }
 
 #[test]
-fn gpu_alpha_over_alpha_premultiplied_overlap_has_no_dark_halo() {
+fn gpu_alpha_over_alpha_overlap_matches_w3c_source_over() {
     let (gpu, compositor) = setup();
     let size = 64_u32;
 
     // Two semi-transparent layers overlapping over a transparent canvas (W3C source-over).
-    {
-        let bg = [40_u8, 80, 160, 128];
-        let fg = [220_u8, 180, 60, 128];
-        let mut project = Project::new(canvas(size, size));
-        project.assets.insert(
-            AssetId::from("bg"),
-            media_asset("bg", AssetKind::Image, size, size, 0),
-        );
-        project.assets.insert(
-            AssetId::from("fg"),
-            media_asset("fg", AssetKind::Image, size, size, 0),
-        );
-        project.timeline.tracks = vec![
-            track(
-                "bg",
-                TrackKind::Video,
-                vec![media_clip("bg-clip", "bg", 0, 1_000_000)],
-            ),
-            track(
-                "fg",
-                TrackKind::Video,
-                vec![media_clip("fg-clip", "fg", 0, 1_000_000)],
-            ),
-        ];
-        let mut provider = MockProvider::new()
-            .with("bg", solid_rgba(size, size, bg))
-            .with("fg", solid_rgba(size, size, fg));
-        let frame = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            0,
-            &mut provider,
-            size,
-            size,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("alpha overlap render failed: {error}"),
-        };
-        let d = linear_premul(bg);
-        let s = linear_premul(fg);
-        let mut expected = [0.0_f64; 4];
-        let sa = s[3];
-        let da = d[3];
-        for channel in 0..3 {
-            expected[channel] = s[channel] + d[channel] * (1.0 - sa);
-        }
-        expected[3] = sa + da * (1.0 - sa);
-        let expected_rgba = linear_to_straight_srgb8(expected);
-        assert_pixel_close(&frame, size, 32, 32, expected_rgba, 2, "alpha-over-alpha");
+    let bg = [40_u8, 80, 160, 128];
+    let fg = [220_u8, 180, 60, 128];
+    let mut project = Project::new(canvas(size, size));
+    project.assets.insert(
+        AssetId::from("bg"),
+        media_asset("bg", AssetKind::Image, size, size, 0),
+    );
+    project.assets.insert(
+        AssetId::from("fg"),
+        media_asset("fg", AssetKind::Image, size, size, 0),
+    );
+    project.timeline.tracks = vec![
+        track(
+            "bg",
+            TrackKind::Video,
+            vec![media_clip("bg-clip", "bg", 0, 1_000_000)],
+        ),
+        track(
+            "fg",
+            TrackKind::Video,
+            vec![media_clip("fg-clip", "fg", 0, 1_000_000)],
+        ),
+    ];
+    let mut provider = MockProvider::new()
+        .with("bg", solid_rgba(size, size, bg))
+        .with("fg", solid_rgba(size, size, fg));
+    let frame = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        0,
+        &mut provider,
+        size,
+        size,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("alpha overlap render failed: {error}"),
+    };
+
+    let d = linear_premul(bg);
+    let s = linear_premul(fg);
+    let mut expected = [0.0_f64; 4];
+    let sa = s[3];
+    let da = d[3];
+    for channel in 0..3 {
+        expected[channel] = s[channel] + d[channel] * (1.0 - sa);
     }
+    expected[3] = sa + da * (1.0 - sa);
+    let expected_rgba = linear_to_straight_srgb8(expected);
+    assert_pixel_close(&frame, size, 32, 32, expected_rgba, 2, "alpha-over-alpha");
+}
+
+#[test]
+fn gpu_rounded_translucent_edge_keeps_straight_white_without_dark_fringe() {
+    let (gpu, compositor) = setup();
+    let size = 64_u32;
 
     // Semi-transparent white layer with rounded corners: partial SDF coverage must keep straight
     // RGB white (unpremultiplied output) with no dark fringe at the anti-aliased edge.
-    {
-        let mut project = single_layer_project(size);
-        clip_mut(&mut project, 0, 0).layer_params.corner_radius = Animated::Static(0.25);
-        let mut provider =
-            MockProvider::new().with("src", solid_rgba(size, size, [255, 255, 255, 128]));
-        let frame = match compositor.render_rgba8(
-            &gpu.device,
-            &gpu.queue,
-            &project,
-            0,
-            &mut provider,
-            size,
-            size,
-        ) {
-            Ok(frame) => frame,
-            Err(error) => panic!("rounded translucent render failed: {error}"),
-        };
-        let mut partial_edge = 0_usize;
-        for y in 0..size {
-            for x in 0..size {
-                let pixel = pixel_rgba(&frame, size, x, y);
-                if pixel[3] > 0 {
-                    for channel in 0..3 {
-                        assert!(
-                            pixel[channel] >= 250,
-                            "translucent white pixel ({x},{y}) has dark fringe RGB: {pixel:?}"
-                        );
-                    }
-                    if pixel[3] < 120 {
-                        partial_edge += 1;
-                    }
+    let mut project = single_layer_project(size);
+    clip_mut(&mut project, 0, 0).layer_params.corner_radius = Animated::Static(0.25);
+    let mut provider =
+        MockProvider::new().with("src", solid_rgba(size, size, [255, 255, 255, 128]));
+    let frame = match compositor.render_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &project,
+        0,
+        &mut provider,
+        size,
+        size,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => panic!("rounded translucent render failed: {error}"),
+    };
+
+    let mut partial_edge = 0_usize;
+    for y in 0..size {
+        for x in 0..size {
+            let pixel = pixel_rgba(&frame, size, x, y);
+            if pixel[3] > 0 {
+                for channel in 0..3 {
+                    assert!(
+                        pixel[channel] >= 250,
+                        "translucent white pixel ({x},{y}) has dark fringe RGB: {pixel:?}"
+                    );
+                }
+                if pixel[3] < 120 {
+                    partial_edge += 1;
                 }
             }
         }
-        assert!(
-            partial_edge > 0,
-            "rounded translucent layer must have partial-coverage edge pixels"
-        );
-        assert_pixel_close(
-            &frame,
-            size,
-            32,
-            32,
-            [255, 255, 255, 128],
-            2,
-            "translucent interior",
-        );
     }
+    assert!(
+        partial_edge > 0,
+        "rounded translucent layer must have partial-coverage edge pixels"
+    );
+    assert_pixel_close(
+        &frame,
+        size,
+        32,
+        32,
+        [255, 255, 255, 128],
+        2,
+        "translucent interior",
+    );
 }

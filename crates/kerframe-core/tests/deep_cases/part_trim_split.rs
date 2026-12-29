@@ -2,9 +2,15 @@
 
 use super::support::*;
 
-#[test]
-fn trim_video_start_end_source_range_and_keyframes() {
-    let mut engine = engine_with(vec![
+fn position_key_times(clip: &Clip) -> Vec<i64> {
+    match &clip.transform.position {
+        Animated::Keyframed(keys) => keys.iter().map(|key| key.time_us).collect(),
+        Animated::Static(_) => Vec::new(),
+    }
+}
+
+fn video_trim_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -49,7 +55,12 @@ fn trim_video_start_end_source_range_and_keyframes() {
             4_000_000,
             9.0,
         ),
-    ]);
+    ])
+}
+
+#[test]
+fn trim_video_start_moves_source_and_keyframes() {
+    let mut engine = video_trim_engine();
     let original = engine.project().clone();
 
     apply(
@@ -114,6 +125,12 @@ fn trim_video_start_end_source_range_and_keyframes() {
     assert_eq!(clip.transform.position.sample(0), Vec2::new(0.0, 0.0));
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+}
+
+#[test]
+fn trim_video_start_rejects_invalid_bounds() {
+    let mut engine = video_trim_engine();
+    let original = engine.project().clone();
 
     let error = apply_err(&mut engine, vec![trim("v", TrimEdge::Start, 999_999)]);
     assert!(matches!(error, CoreError::Validation(_)));
@@ -125,6 +142,12 @@ fn trim_video_start_end_source_range_and_keyframes() {
         );
     }
     assert_eq!(engine.project(), &original);
+}
+
+#[test]
+fn trim_video_end_contracts_and_stretches_keyframes() {
+    let mut engine = video_trim_engine();
+    let original = engine.project().clone();
 
     let error = apply_err(&mut engine, vec![trim("v", TrimEdge::End, 7_500_000)]);
     assert!(matches!(error, CoreError::Overlap { .. }));
@@ -177,6 +200,12 @@ fn trim_video_start_end_source_range_and_keyframes() {
     );
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+}
+
+#[test]
+fn trim_video_end_rejects_bounds_and_asset_limit() {
+    let mut engine = video_trim_engine();
+    let original = engine.project().clone();
     for boundary in [0, 1_000_000, 1_999_999, 2_000_000] {
         let error = apply_err(&mut engine, vec![trim("v", TrimEdge::End, boundary)]);
         assert!(
@@ -186,8 +215,6 @@ fn trim_video_start_end_source_range_and_keyframes() {
     }
     assert_eq!(engine.project(), &original);
 
-    // Asset-duration boundary without neighbouring clips: clip [2s, 6s) reads source [1s, 5s)
-    // from a 10s asset, so the exact maximum end is 11s.
     let mut limit_engine = engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
@@ -220,11 +247,11 @@ fn trim_video_start_end_source_range_and_keyframes() {
     }
 }
 
-#[test]
-fn trim_audio_and_image_sequence_source_and_animation() {
+fn audio_sequence_trim_engine() -> ProjectEngine {
     let mut audio_clip = media_clip("ac", "a1", 5_000_000, 1_000_000, 2_000_000);
     audio_clip.audio.stream_index = 1;
-    let mut engine = engine_with(vec![
+
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: audio_asset("a1", 10_000_000, 1),
         },
@@ -241,7 +268,12 @@ fn trim_audio_and_image_sequence_source_and_animation() {
         add_clip("v1", media_clip("sc", "seq", 2_000_000, 0, 2_000_000)),
         float_kf("ac", AnimatedProperty::AudioVolume, 0, 0.5),
         float_kf("ac", AnimatedProperty::AudioVolume, 2_000_000, 1.5),
-    ]);
+    ])
+}
+
+#[test]
+fn trim_audio_start_end_source_and_animation() {
+    let mut engine = audio_sequence_trim_engine();
     let original = engine.project().clone();
 
     apply(
@@ -280,6 +312,12 @@ fn trim_audio_and_image_sequence_source_and_animation() {
     assert!(matches!(error, CoreError::Validation(_)));
     let error = apply_err(&mut engine, vec![trim("ac", TrimEdge::End, i64::MIN)]);
     assert!(matches!(error, CoreError::Validation(_)));
+}
+
+#[test]
+fn trim_image_sequence_source_and_bounds() {
+    let mut engine = audio_sequence_trim_engine();
+    let original = engine.project().clone();
 
     apply(
         &mut engine,
@@ -307,9 +345,8 @@ fn trim_audio_and_image_sequence_source_and_animation() {
     assert_eq!(engine.project(), &original);
 }
 
-#[test]
-fn trim_static_image_and_text_source_in_and_bounds() {
-    let mut engine = engine_with(vec![
+fn static_text_trim_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: image_asset("img"),
         },
@@ -327,7 +364,12 @@ fn trim_static_image_and_text_source_in_and_bounds() {
             "txt",
             plain_text_clip("plain", "plain subtitle", 2_000_000, 2_000_000),
         ),
-    ]);
+    ])
+}
+
+#[test]
+fn trim_static_image_validation_and_start_bounds() {
+    let mut engine = static_text_trim_engine();
     let original = engine.project().clone();
     let error = apply_err(
         &mut engine,
@@ -343,7 +385,6 @@ fn trim_static_image_and_text_source_in_and_bounds() {
     assert!(matches!(error, CoreError::Validation(_)));
     assert_eq!(engine.project(), &original);
 
-    // Static Image keeps source_in == 0 when stretched left.
     apply(
         &mut engine,
         "stretch still left",
@@ -353,14 +394,28 @@ fn trim_static_image_and_text_source_in_and_bounds() {
     assert_eq!(clip.timeline_start, 1_000_000);
     assert_eq!(clip.duration, 3_000_000);
     assert_eq!(clip.source_in, 0);
-    // Trimming start backwards into the previous clip is rejected.
     let error = apply_err(&mut engine, vec![trim("still", TrimEdge::Start, 500_000)]);
     assert!(matches!(error, CoreError::Overlap { .. }));
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
 
-    // End trim touching the next clip is allowed; overlapping it is rejected; static clips can
-    // stretch beyond their zero metadata duration.
+    let error = apply_err(&mut engine, vec![trim("still", TrimEdge::Start, 0)]);
+    assert!(matches!(error, CoreError::Overlap { .. }));
+    for boundary in [-1, 4_000_000, 4_000_001, i64::MIN, i64::MAX] {
+        let error = apply_err(&mut engine, vec![trim("still", TrimEdge::Start, boundary)]);
+        assert!(
+            matches!(error, CoreError::Validation(_)),
+            "still start boundary {boundary} must be rejected"
+        );
+    }
+    assert_eq!(engine.project(), &original);
+}
+
+#[test]
+fn trim_static_image_end_stretch_and_bounds() {
+    let mut engine = static_text_trim_engine();
+    let original = engine.project().clone();
+
     apply(
         &mut engine,
         "stretch still to next",
@@ -373,6 +428,7 @@ fn trim_static_image_and_text_source_in_and_bounds() {
     assert!(matches!(error, CoreError::Overlap { .. }));
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+
     apply(
         &mut engine,
         "stretch solo image far",
@@ -393,15 +449,6 @@ fn trim_static_image_and_text_source_in_and_bounds() {
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
 
-    let error = apply_err(&mut engine, vec![trim("still", TrimEdge::Start, 0)]);
-    assert!(matches!(error, CoreError::Overlap { .. }));
-    for boundary in [-1, 4_000_000, 4_000_001, i64::MIN, i64::MAX] {
-        let error = apply_err(&mut engine, vec![trim("still", TrimEdge::Start, boundary)]);
-        assert!(
-            matches!(error, CoreError::Validation(_)),
-            "still start boundary {boundary} must be rejected"
-        );
-    }
     for boundary in [0, 1_000_000, 2_000_000, i64::MIN] {
         let error = apply_err(&mut engine, vec![trim("still", TrimEdge::End, boundary)]);
         assert!(
@@ -410,8 +457,13 @@ fn trim_static_image_and_text_source_in_and_bounds() {
         );
     }
     assert_eq!(engine.project(), &original);
+}
 
-    // Plain text clip keeps source_in == 0 and its plain text untouched on both edges.
+#[test]
+fn trim_plain_text_preserves_source_in_and_text() {
+    let mut engine = static_text_trim_engine();
+    let original = engine.project().clone();
+
     apply(
         &mut engine,
         "stretch plain left",
@@ -424,6 +476,7 @@ fn trim_static_image_and_text_source_in_and_bounds() {
     assert_eq!(clip.text().unwrap().text, "plain subtitle");
     assert!(clip.text().unwrap().words.is_empty());
     engine.undo().unwrap();
+
     apply(
         &mut engine,
         "trim plain start",
@@ -435,6 +488,7 @@ fn trim_static_image_and_text_source_in_and_bounds() {
     assert_eq!(clip.source_in, 0);
     assert_eq!(clip.text().unwrap().text, "plain subtitle");
     engine.undo().unwrap();
+
     apply(
         &mut engine,
         "trim plain end stretch",
@@ -448,9 +502,8 @@ fn trim_static_image_and_text_source_in_and_bounds() {
     assert_eq!(engine.project(), &original);
 }
 
-#[test]
-fn trim_text_words_rebuild_and_overflow_inputs() {
-    let mut engine = engine_with(vec![
+fn text_words_trim_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddTrack {
             track: track("txt", TrackKind::OverlayText),
         },
@@ -475,7 +528,12 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
             "txt",
             word_text_clip("late", 7_000_000, 1_000_000, &[("late", 400_000, 900_000)]),
         ),
-    ]);
+    ])
+}
+
+#[test]
+fn trim_text_words_start_and_end_crossing() {
+    let mut engine = text_words_trim_engine();
     let original = engine.project().clone();
 
     apply(
@@ -533,8 +591,13 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
     );
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+}
 
-    // All words cut on Start -> empty text for a word-timed clip.
+#[test]
+fn trim_text_words_empty_and_plain_edges() {
+    let mut engine = text_words_trim_engine();
+    let original = engine.project().clone();
+
     apply(
         &mut engine,
         "trim sub start past words",
@@ -547,7 +610,6 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
     assert_eq!(text.text, "");
     engine.undo().unwrap();
 
-    // All words cut on End -> empty text; plain text clip stays untouched.
     apply(
         &mut engine,
         "trim late end before words",
@@ -574,8 +636,13 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
     assert!(text.words.is_empty());
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+}
 
-    // Checked arithmetic on extreme boundaries must return errors, never panic.
+#[test]
+fn trim_text_words_extreme_boundaries_are_checked() {
+    let mut engine = text_words_trim_engine();
+    let original = engine.project().clone();
+
     for boundary in [i64::MAX, i64::MIN] {
         for clip_id in ["sub", "plain"] {
             let error = apply_err(&mut engine, vec![trim(clip_id, TrimEdge::Start, boundary)]);
@@ -586,15 +653,12 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
         let error = apply_err(&mut engine, vec![trim(clip_id, TrimEdge::End, i64::MIN)]);
         assert!(matches!(error, CoreError::Validation(_)));
     }
-    // Trimming End to i64::MAX overflows into the following clips on the track.
     let error = apply_err(&mut engine, vec![trim("sub", TrimEdge::End, i64::MAX)]);
     assert!(matches!(error, CoreError::Overlap { .. }));
     assert_eq!(engine.project(), &original);
-    // Trimming End to i64::MAX into the next clip overlaps.
     let error = apply_err(&mut engine, vec![trim("plain", TrimEdge::End, i64::MAX)]);
     assert!(matches!(error, CoreError::Overlap { .. }));
-    // Trim End at i64::MAX on the last static text clip is valid: timeline_start + duration
-    // stays exactly at i64::MAX (no checked_add overflow) and no other clip overlaps.
+
     let outcome = apply(
         &mut engine,
         "max end on text",
@@ -612,9 +676,8 @@ fn trim_text_words_rebuild_and_overflow_inputs() {
     assert_eq!(engine.project(), &original);
 }
 
-#[test]
-fn trim_keyframe_drop_clamp_and_boundary_cases() {
-    let mut engine = engine_with(vec![
+fn trim_keyframe_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -634,10 +697,13 @@ fn trim_keyframe_drop_clamp_and_boundary_cases() {
             3_000_000,
             Vec2::new(3.0, 0.0),
         ),
-    ]);
-    let original = engine.project().clone();
+    ])
+}
 
-    // Start trim exactly on an existing key: key shifts to 0 without a duplicate boundary key.
+#[test]
+fn trim_start_keyframes_shift_insert_and_drop() {
+    let mut engine = trim_keyframe_engine();
+
     apply(
         &mut engine,
         "start exact key",
@@ -652,7 +718,6 @@ fn trim_keyframe_drop_clamp_and_boundary_cases() {
     assert_eq!((keys[0].time_us, keys[0].value), (0, Vec2::new(3.0, 0.0)));
     engine.undo().unwrap();
 
-    // Start trim inside a segment inserts an interpolated boundary key at 0.
     apply(
         &mut engine,
         "start inside segment",
@@ -671,7 +736,6 @@ fn trim_keyframe_drop_clamp_and_boundary_cases() {
     );
     engine.undo().unwrap();
 
-    // Start trim past the last key drops all keys and collapses to the clamped last value.
     apply(
         &mut engine,
         "start past last key",
@@ -684,8 +748,12 @@ fn trim_keyframe_drop_clamp_and_boundary_cases() {
         Animated::Static(Vec2::new(3.0, 0.0))
     );
     engine.undo().unwrap();
+}
 
-    // End trim exactly on the first key keeps a single key and adds no duplicate.
+#[test]
+fn trim_end_keyframes_keep_or_clamp_first_key() {
+    let mut engine = trim_keyframe_engine();
+
     apply(
         &mut engine,
         "end exact key",
@@ -703,7 +771,6 @@ fn trim_keyframe_drop_clamp_and_boundary_cases() {
     );
     engine.undo().unwrap();
 
-    // End trim before the first key collapses to the clamped first value.
     apply(
         &mut engine,
         "end before first key",
@@ -716,8 +783,13 @@ fn trim_keyframe_drop_clamp_and_boundary_cases() {
         Animated::Static(Vec2::new(1.0, 0.0))
     );
     engine.undo().unwrap();
+}
 
-    // End trim inside a segment inserts a boundary key at the new end.
+#[test]
+fn trim_end_keyframes_insert_boundary_stretch_and_noop() {
+    let mut engine = trim_keyframe_engine();
+    let original = engine.project().clone();
+
     apply(
         &mut engine,
         "end inside segment",
@@ -735,7 +807,6 @@ fn trim_keyframe_drop_clamp_and_boundary_cases() {
     );
     engine.undo().unwrap();
 
-    // Stretching past the last key adds no boundary key and clamps outside the key range.
     apply(
         &mut engine,
         "end stretch",
@@ -743,18 +814,13 @@ fn trim_keyframe_drop_clamp_and_boundary_cases() {
     );
     let clip = clip_ref(&engine, "c1").clone();
     assert_eq!(clip.duration, 6_000_000);
-    let keys = match &clip.transform.position {
-        Animated::Keyframed(keys) => keys.clone(),
-        other => panic!("expected keyframed, got {other:?}"),
-    };
-    assert_eq!(keys.len(), 2);
+    assert_eq!(position_key_times(&clip), vec![1_000_000, 3_000_000]);
     assert_eq!(
         clip.transform.position.sample(6_000_000),
         Vec2::new(3.0, 0.0)
     );
     engine.undo().unwrap();
 
-    // No-op trims keep animations untouched.
     apply(
         &mut engine,
         "noop trims",
@@ -766,8 +832,7 @@ fn trim_keyframe_drop_clamp_and_boundary_cases() {
     assert_eq!(engine.project(), &original);
 }
 
-#[test]
-fn split_clip_strict_interior_continuity_properties_and_effects() {
+fn split_properties_engine() -> ProjectEngine {
     let mut clip = media_clip("c1", "v1", 1_000_000, 1_000_000, 4_000_000);
     clip.time_remap = TimeRemap::Constant {
         speed: 2.0,
@@ -790,7 +855,8 @@ fn split_clip_strict_interior_continuity_properties_and_effects() {
     clip.audio.stream_index = 1;
     clip.effects.push(blur_effect("fx1"));
     clip.effects.push(shadow_effect("fx2"));
-    let mut engine = engine_with(vec![
+
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: multi_stream_video_asset("v1", 20_000_000, &[1]),
         },
@@ -798,8 +864,36 @@ fn split_clip_strict_interior_continuity_properties_and_effects() {
             track: track("t1", TrackKind::Video),
         },
         add_clip("t1", clip),
-    ]);
+    ])
+}
+
+fn assert_split_half_properties(half: &Clip) {
+    assert!(!half.enabled);
+    assert_eq!(half.transform.anchor, Vec2::new(0.25, 0.75));
+    assert_eq!(half.transform.blend_mode, BlendMode::Screen);
+    assert_eq!(half.transform.rotation, Animated::Static(15.0));
+    assert_eq!(half.transform.opacity, Animated::Static(0.6));
+    assert_eq!(
+        half.crop,
+        Crop {
+            left: 0.1,
+            right: 0.2,
+            top: 0.05,
+            bottom: 0.1,
+        }
+    );
+    assert_eq!(half.audio.pan, -0.25);
+    assert_eq!(half.audio.fade_in_us, 10_000);
+    assert_eq!(half.audio.fade_out_us, 20_000);
+    assert_eq!(half.audio.stream_index, 1);
+    assert_eq!(half.effects.len(), 2);
+}
+
+#[test]
+fn split_rejects_invalid_positions_and_unknown_clip() {
+    let mut engine = split_properties_engine();
     let original = engine.project().clone();
+
     for bad_at in [-1, 0, 1_000_000, 5_000_000, 5_000_001, i64::MIN, i64::MAX] {
         let error = apply_err(
             &mut engine,
@@ -822,6 +916,12 @@ fn split_clip_strict_interior_continuity_properties_and_effects() {
     );
     assert!(matches!(error, CoreError::UnknownClip(_)));
     assert_eq!(engine.project(), &original);
+}
+
+#[test]
+fn split_preserves_properties_effects_and_source_continuity() {
+    let mut engine = split_properties_engine();
+    let original = engine.project().clone();
 
     apply(
         &mut engine,
@@ -842,7 +942,6 @@ fn split_clip_strict_interior_continuity_properties_and_effects() {
     assert_eq!(right.source_in, 5_000_000);
     assert!((right.speed() - 2.0).abs() < f64::EPSILON);
     assert_eq!(left.timeline_end(), right.timeline_start);
-    // Source range is continuous: left consumes 4s from 1s -> 5s; right consumes 4s from 5s -> 9s.
     assert_eq!(
         left.source_in + (left.duration as f64 * left.speed()) as i64,
         5_000_000
@@ -853,25 +952,7 @@ fn split_clip_strict_interior_continuity_properties_and_effects() {
         9_000_000
     );
     for half in [&left, &right] {
-        assert!(!half.enabled);
-        assert_eq!(half.transform.anchor, Vec2::new(0.25, 0.75));
-        assert_eq!(half.transform.blend_mode, BlendMode::Screen);
-        assert_eq!(half.transform.rotation, Animated::Static(15.0));
-        assert_eq!(half.transform.opacity, Animated::Static(0.6));
-        assert_eq!(
-            half.crop,
-            Crop {
-                left: 0.1,
-                right: 0.2,
-                top: 0.05,
-                bottom: 0.1,
-            }
-        );
-        assert_eq!(half.audio.pan, -0.25);
-        assert_eq!(half.audio.fade_in_us, 10_000);
-        assert_eq!(half.audio.fade_out_us, 20_000);
-        assert_eq!(half.audio.stream_index, 1);
-        assert_eq!(half.effects.len(), 2);
+        assert_split_half_properties(half);
     }
     assert_eq!(left.effects[0].id, EffectId::from("fx1"));
     assert_eq!(left.effects[1].id, EffectId::from("fx2"));
@@ -888,9 +969,8 @@ fn split_clip_strict_interior_continuity_properties_and_effects() {
     );
 }
 
-#[test]
-fn split_repeated_ids_retired_and_effect_uniqueness() {
-    let mut engine = engine_with(vec![
+fn split_ids_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -904,14 +984,19 @@ fn split_repeated_ids_retired_and_effect_uniqueness() {
             effect: blur_effect("fx1"),
             index: None,
         },
-        // A pre-existing effect whose ID collides with the would-be split effect ID.
         EditCommand::AddEffect {
             clip_id: ClipId::from("c2"),
             effect: shadow_effect("fx1__c1_split_1000000"),
             index: None,
         },
-    ]);
+    ])
+}
+
+#[test]
+fn split_repeated_ids_and_effect_uniqueness() {
+    let mut engine = split_ids_engine();
     let original = engine.project().clone();
+
     apply(
         &mut engine,
         "split 1",
@@ -921,7 +1006,6 @@ fn split_repeated_ids_retired_and_effect_uniqueness() {
         }],
     );
     let right = clip_ref(&engine, "c1_split_1000000").clone();
-    // Colliding pre-existing effect forces the suffix fallback.
     assert_eq!(
         right.effects[0].id,
         EffectId::from("fx1__c1_split_1000000__2")
@@ -939,7 +1023,6 @@ fn split_repeated_ids_retired_and_effect_uniqueness() {
     );
     assert_eq!(engine.project(), &after_split);
 
-    // Repeated splits produce unique clip and effect IDs.
     apply(
         &mut engine,
         "split right half",
@@ -976,12 +1059,12 @@ fn split_repeated_ids_retired_and_effect_uniqueness() {
     assert_eq!(clip_ids.len(), 5);
     assert_eq!(effect_ids_seen.len(), effect_count);
     assert_eq!(effect_count, 5);
+}
 
-    // Split -> remove right -> trim left back -> split must avoid retired clip/effect IDs.
-    engine.undo().unwrap();
-    engine.undo().unwrap();
-    engine.undo().unwrap();
-    assert_eq!(engine.project(), &original);
+#[test]
+fn split_after_retire_avoids_reused_clip_and_effect_ids() {
+    let mut engine = split_ids_engine();
+
     apply(
         &mut engine,
         "split before retire",
@@ -1038,9 +1121,8 @@ fn split_repeated_ids_retired_and_effect_uniqueness() {
     assert_eq!(clip_ref(&engine, "c1_split_1000000_3").source_in, 1_000_000);
 }
 
-#[test]
-fn split_keyframe_edge_cases_text_words_and_plain_text() {
-    let mut engine = engine_with(vec![
+fn split_keyframe_engine() -> ProjectEngine {
+    engine_with(vec![
         EditCommand::AddAsset {
             asset: video_asset("v1", 10_000_000),
         },
@@ -1093,10 +1175,14 @@ fn split_keyframe_edge_cases_text_words_and_plain_text() {
                 &[("w", 1_000_000, 1_500_000)],
             ),
         ),
-    ]);
+    ])
+}
+
+#[test]
+fn split_before_and_after_keyframe_edges() {
+    let mut engine = split_keyframe_engine();
     let original = engine.project().clone();
 
-    // Cut before the first keyframe: left collapses to Static(first value), right keeps shifted keys.
     apply(
         &mut engine,
         "split before first key",
@@ -1114,18 +1200,10 @@ fn split_keyframe_edge_cases_text_words_and_plain_text() {
     );
     assert_eq!(right.timeline_start, 500_000);
     assert_eq!(right.source_in, 2_500_000);
-    let keys = match &right.transform.position {
-        Animated::Keyframed(keys) => keys.clone(),
-        other => panic!("expected keyframed, got {other:?}"),
-    };
-    assert_eq!(
-        keys.iter().map(|key| key.time_us).collect::<Vec<_>>(),
-        vec![500_000, 2_500_000]
-    );
+    assert_eq!(position_key_times(&right), vec![500_000, 2_500_000]);
     assert_eq!(right.transform.position.sample(0), Vec2::new(1.0, 0.0));
     engine.undo().unwrap();
 
-    // Cut after the last keyframe: left keeps its keys, right collapses to Static(last value).
     apply(
         &mut engine,
         "split after last key",
@@ -1136,11 +1214,7 @@ fn split_keyframe_edge_cases_text_words_and_plain_text() {
     );
     let left = clip_ref(&engine, "c1").clone();
     let right = clip_ref(&engine, "c1_split_3500000").clone();
-    let keys = match &left.transform.position {
-        Animated::Keyframed(keys) => keys.clone(),
-        other => panic!("expected keyframed, got {other:?}"),
-    };
-    assert_eq!(keys.len(), 2);
+    assert_eq!(position_key_times(&left).len(), 2);
     assert_eq!(
         right.transform.position,
         Animated::Static(Vec2::new(3.0, 0.0))
@@ -1148,8 +1222,14 @@ fn split_keyframe_edge_cases_text_words_and_plain_text() {
     assert_eq!(right.duration, 500_000);
     assert_eq!(right.source_in, 5_500_000);
     engine.undo().unwrap();
+    assert_eq!(engine.project(), &original);
+}
 
-    // Cut exactly on a keyframe keeps boundary keys without duplicates on either half.
+#[test]
+fn split_exact_keyframe_boundary_keys() {
+    let mut engine = split_keyframe_engine();
+    let original = engine.project().clone();
+
     apply(
         &mut engine,
         "split on key",
@@ -1177,8 +1257,13 @@ fn split_keyframe_edge_cases_text_words_and_plain_text() {
     );
     engine.undo().unwrap();
     assert_eq!(engine.project(), &original);
+}
 
-    // Text word splitting: crossing word belongs to both halves, right timings shift by -cut.
+#[test]
+fn split_text_words_crossing_and_plain_text() {
+    let mut engine = split_keyframe_engine();
+    let original = engine.project().clone();
+
     apply(
         &mut engine,
         "split text crossing word",
@@ -1224,7 +1309,6 @@ fn split_keyframe_edge_cases_text_words_and_plain_text() {
     assert_eq!(left_sub.timeline_end(), right_sub.timeline_start);
     engine.undo().unwrap();
 
-    // Plain text has no words: text is inherited unchanged by both halves.
     apply(
         &mut engine,
         "split plain text",
@@ -1242,8 +1326,14 @@ fn split_keyframe_edge_cases_text_words_and_plain_text() {
     assert_eq!(plain_left.source_in, 0);
     assert_eq!(plain_right.source_in, 0);
     engine.undo().unwrap();
+    assert_eq!(engine.project(), &original);
+}
 
-    // Word-timed clips cut before/after all words become empty on the side without words.
+#[test]
+fn split_word_text_before_and_after_words() {
+    let mut engine = split_keyframe_engine();
+    let original = engine.project().clone();
+
     apply(
         &mut engine,
         "split text before and after words",

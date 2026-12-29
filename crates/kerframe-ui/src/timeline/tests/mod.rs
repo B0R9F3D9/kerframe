@@ -275,6 +275,72 @@ fn test_update(
     Some((message, status))
 }
 
+fn program_update(
+    program: &TimelineProgram<'_>,
+    state: &mut TimelineState,
+    event: &canvas::Event,
+    bounds: Rectangle,
+    cursor: iced::mouse::Cursor,
+) -> Option<(
+    Option<TestAction>,
+    iced::window::RedrawRequest,
+    iced::event::Status,
+)> {
+    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+        program, state, event, bounds, cursor,
+    )?;
+    Some(action.into_inner())
+}
+
+fn program_interaction(
+    program: &TimelineProgram<'_>,
+    state: &TimelineState,
+    bounds: Rectangle,
+    cursor: iced::mouse::Cursor,
+) -> iced::mouse::Interaction {
+    <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
+        program, state, bounds, cursor,
+    )
+}
+
+fn left_press_event() -> canvas::Event {
+    canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
+}
+
+fn left_release_event() -> canvas::Event {
+    canvas::Event::Mouse(iced::mouse::Event::ButtonReleased(
+        iced::mouse::Button::Left,
+    ))
+}
+
+fn cursor_moved_event(x: f32, y: f32) -> canvas::Event {
+    canvas::Event::Mouse(iced::mouse::Event::CursorMoved {
+        position: Point::new(x, y),
+    })
+}
+
+fn redraw_now_event() -> canvas::Event {
+    canvas::Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now(),
+    ))
+}
+
+fn cursor_at(x: f32, y: f32) -> iced::mouse::Cursor {
+    iced::mouse::Cursor::Available(Point::new(x, y))
+}
+
+fn escape_key_event() -> canvas::Event {
+    canvas::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+        location: iced::keyboard::Location::Standard,
+        modifiers: iced::keyboard::Modifiers::NONE,
+        text: None,
+        repeat: false,
+    })
+}
+
 fn move_mouse(
     program: &TimelineProgram<'_>,
     state: &mut TimelineState,

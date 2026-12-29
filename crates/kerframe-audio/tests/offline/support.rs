@@ -221,57 +221,28 @@ impl AudioSourceProvider for GeneratedSources {
     }
 }
 
-pub(crate) fn seek_parity_project(pitch_preserved: bool) -> TestResult<(Project, MemorySources)> {
-    let mut project = project_at(48_000);
-    let mut sources = MemorySources::default();
-    let voice = register(
-        &mut project,
-        &mut sources,
-        "seek-voice",
-        AssetKind::Audio,
-        48_000,
-        300_000,
-        1,
-        |_, frame| {
-            let t = frame as f64 / 48_000.0;
-            let tone = (std::f64::consts::TAU * 180.0 * t).sin() * 0.22
-                + (std::f64::consts::TAU * 720.0 * t).sin() * 0.08;
-            let envelope = if ((frame / 7_000) % 3) == 0 {
-                0.35
-            } else {
-                1.0
-            };
-            (tone * envelope) as f32
-        },
-    )?;
-    let music = register(
-        &mut project,
-        &mut sources,
-        "seek-music",
-        AssetKind::Audio,
-        48_000,
-        300_000,
-        2,
-        |channel, frame| {
-            let t = frame as f64 / 48_000.0;
-            let hz = if channel == 0 { 330.0 } else { 440.0 };
-            let tone = (std::f64::consts::TAU * hz * t).sin() * 0.20;
-            let pulse = 0.08 * ((std::f64::consts::TAU * 2.5 * t).sin() > 0.0) as u8 as f64;
-            (tone + pulse) as f32
-        },
-    )?;
-    let mut voice_clip = new_clip("seek-voice-clip", &voice, 100_000, 150_000, 3_000_000);
-    voice_clip.audio.time_stretch = if pitch_preserved {
-        AudioTimeStretch::PitchPreserved
+fn seek_voice_sample(_channel: u16, frame: usize) -> f32 {
+    let t = frame as f64 / 48_000.0;
+    let tone = (std::f64::consts::TAU * 180.0 * t).sin() * 0.22
+        + (std::f64::consts::TAU * 720.0 * t).sin() * 0.08;
+    let envelope = if (frame / 7_000).is_multiple_of(3) {
+        0.35
     } else {
-        AudioTimeStretch::Varispeed
+        1.0
     };
-    voice_clip.time_remap = TimeRemap::Constant {
-        speed: 1.25,
-        reverse: false,
-    };
-    let mut voice_track = track("seek-voice-track", [voice_clip]);
-    voice_track.audio_effects = vec![
+    (tone * envelope) as f32
+}
+
+fn seek_music_sample(channel: u16, frame: usize) -> f32 {
+    let t = frame as f64 / 48_000.0;
+    let hz = if channel == 0 { 330.0 } else { 440.0 };
+    let tone = (std::f64::consts::TAU * hz * t).sin() * 0.20;
+    let pulse = 0.08 * ((std::f64::consts::TAU * 2.5 * t).sin() > 0.0) as u8 as f64;
+    (tone + pulse) as f32
+}
+
+fn seek_voice_effects() -> Vec<AudioEffect> {
+    vec![
         AudioEffect::Eq3Band {
             low_db: 2.5,
             mid_db: -1.5,
@@ -294,15 +265,11 @@ pub(crate) fn seek_parity_project(pitch_preserved: bool) -> TestResult<(Project,
             release_ms: 100.0,
             lookahead_ms: 5,
         },
-    ];
-    let mut music_clip = new_clip("seek-music-clip", &music, 0, 50_000, 3_200_000);
-    music_clip.audio.volume = Animated::Keyframed(vec![
-        Keyframe::new(0, 0.35, Interpolation::Linear),
-        Keyframe::new(1_200_000, 0.85, Interpolation::EaseInOut),
-        Keyframe::new(3_200_000, 0.55, Interpolation::Linear),
-    ]);
-    let mut music_track = track("seek-music-track", [music_clip]);
-    music_track.audio_effects = vec![
+    ]
+}
+
+fn seek_music_effects() -> Vec<AudioEffect> {
+    vec![
         AudioEffect::Eq3Band {
             low_db: -1.0,
             mid_db: 1.5,
@@ -314,7 +281,53 @@ pub(crate) fn seek_parity_project(pitch_preserved: bool) -> TestResult<(Project,
             attack_ms: 8.0,
             release_ms: 90.0,
         },
-    ];
+    ]
+}
+
+pub(crate) fn seek_parity_project(pitch_preserved: bool) -> TestResult<(Project, MemorySources)> {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let voice = register(
+        &mut project,
+        &mut sources,
+        "seek-voice",
+        AssetKind::Audio,
+        48_000,
+        300_000,
+        1,
+        seek_voice_sample,
+    )?;
+    let music = register(
+        &mut project,
+        &mut sources,
+        "seek-music",
+        AssetKind::Audio,
+        48_000,
+        300_000,
+        2,
+        seek_music_sample,
+    )?;
+    let mut voice_clip = new_clip("seek-voice-clip", &voice, 100_000, 150_000, 3_000_000);
+    voice_clip.audio.time_stretch = if pitch_preserved {
+        AudioTimeStretch::PitchPreserved
+    } else {
+        AudioTimeStretch::Varispeed
+    };
+    voice_clip.time_remap = TimeRemap::Constant {
+        speed: 1.25,
+        reverse: false,
+    };
+    let mut voice_track = track("seek-voice-track", [voice_clip]);
+    voice_track.audio_effects = seek_voice_effects();
+
+    let mut music_clip = new_clip("seek-music-clip", &music, 0, 50_000, 3_200_000);
+    music_clip.audio.volume = Animated::Keyframed(vec![
+        Keyframe::new(0, 0.35, Interpolation::Linear),
+        Keyframe::new(1_200_000, 0.85, Interpolation::EaseInOut),
+        Keyframe::new(3_200_000, 0.55, Interpolation::Linear),
+    ]);
+    let mut music_track = track("seek-music-track", [music_clip]);
+    music_track.audio_effects = seek_music_effects();
     music_track.ducking = Some(Ducking {
         source_track_id: TrackId::from("seek-voice-track"),
         threshold_db: -26.0,

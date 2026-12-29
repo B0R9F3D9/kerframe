@@ -642,70 +642,13 @@ pub fn scan_recovery_candidates(
     let target_key = target_project_path.map(|path| project_key_for_path(Some(path)));
     let mut candidates = Vec::new();
     for entry in entries.flatten() {
-        let session_dir = entry.path();
-        if !session_dir.is_dir() {
-            continue;
+        if let Some(candidate) = recovery_entry(
+            entry.path(),
+            target_normalized.as_deref(),
+            target_key.as_deref(),
+        ) {
+            candidates.push(candidate);
         }
-        let _lock = match SessionLock::try_acquire(&session_dir) {
-            Ok(Some(lock)) => lock,
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!(dir = %session_dir.display(), %error, "failed to probe recovery session lock");
-                continue;
-            }
-        };
-        let meta = match read_session_meta(&session_dir) {
-            Ok(meta) => meta,
-            Err(error) => {
-                tracing::warn!(dir = %session_dir.display(), %error, "ignoring recovery session without valid metadata");
-                continue;
-            }
-        };
-        if meta.state == SessionState::CleanExit {
-            continue;
-        }
-        if let Some(target_normalized) = target_normalized.as_deref() {
-            let path_matches = meta
-                .original_project_path
-                .as_deref()
-                .is_some_and(|path| normalize_project_path(path) == target_normalized);
-            let key_matches = target_key
-                .as_deref()
-                .is_some_and(|key| meta.project_key == key);
-            if !path_matches && !key_matches {
-                continue;
-            }
-        }
-
-        let journal = journal_path(&session_dir);
-        let dirty = meta.has_unsaved_changes
-            || matches!(meta.state, SessionState::Panic | SessionState::DeviceLost)
-            || fs::metadata(&journal).is_ok_and(|stat| stat.len() > 0)
-            || emergency_path(&session_dir).is_file();
-        if !dirty {
-            continue;
-        }
-        let Some(resolved) = resolve_recovery(&session_dir, &meta) else {
-            tracing::warn!(dir = %session_dir.display(), "ignoring recovery session without valid files");
-            continue;
-        };
-        let source = resolved.source;
-        let effective_revision = resolved.revision;
-        let updated_at_unix_s = fs::metadata(&journal)
-            .and_then(|stat| stat.modified())
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(meta.updated_at_unix_s, |elapsed| {
-                elapsed.as_secs().max(meta.updated_at_unix_s)
-            });
-        candidates.push(RecoveryCandidate {
-            session_dir,
-            original_modified_externally: original_modified_externally(&meta),
-            meta,
-            source,
-            effective_revision,
-            updated_at_unix_s,
-        });
     }
     candidates.sort_by(|left, right| {
         right
@@ -715,6 +658,81 @@ pub fn scan_recovery_candidates(
             .then_with(|| left.session_dir.cmp(&right.session_dir))
     });
     candidates
+}
+
+fn session_matches_target(
+    meta: &RecoveryMeta,
+    target_normalized: Option<&Path>,
+    target_key: Option<&str>,
+) -> bool {
+    let Some(target_normalized) = target_normalized else {
+        return true;
+    };
+    let path_matches = meta
+        .original_project_path
+        .as_deref()
+        .is_some_and(|path| normalize_project_path(path) == target_normalized);
+    let key_matches = target_key.is_some_and(|key| meta.project_key == key);
+    path_matches || key_matches
+}
+
+fn session_is_dirty(session_dir: &Path, meta: &RecoveryMeta) -> bool {
+    let journal = journal_path(session_dir);
+    meta.has_unsaved_changes
+        || matches!(meta.state, SessionState::Panic | SessionState::DeviceLost)
+        || fs::metadata(&journal).is_ok_and(|stat| stat.len() > 0)
+        || emergency_path(session_dir).is_file()
+}
+
+fn recovery_entry(
+    session_dir: PathBuf,
+    target_normalized: Option<&Path>,
+    target_key: Option<&str>,
+) -> Option<RecoveryCandidate> {
+    if !session_dir.is_dir() {
+        return None;
+    }
+    let _lock = match SessionLock::try_acquire(&session_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(dir = %session_dir.display(), %error, "failed to probe recovery session lock");
+            return None;
+        }
+    };
+    let meta = match read_session_meta(&session_dir) {
+        Ok(meta) => meta,
+        Err(error) => {
+            tracing::warn!(dir = %session_dir.display(), %error, "ignoring recovery session without valid metadata");
+            return None;
+        }
+    };
+    if meta.state == SessionState::CleanExit
+        || !session_matches_target(&meta, target_normalized, target_key)
+        || !session_is_dirty(&session_dir, &meta)
+    {
+        return None;
+    }
+    let Some(resolved) = resolve_recovery(&session_dir, &meta) else {
+        tracing::warn!(dir = %session_dir.display(), "ignoring recovery session without valid files");
+        return None;
+    };
+    let journal = journal_path(&session_dir);
+    let updated_at_unix_s = fs::metadata(&journal)
+        .and_then(|stat| stat.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(meta.updated_at_unix_s, |elapsed| {
+            elapsed.as_secs().max(meta.updated_at_unix_s)
+        });
+    Some(RecoveryCandidate {
+        original_modified_externally: original_modified_externally(&meta),
+        meta,
+        source: resolved.source,
+        effective_revision: resolved.revision,
+        updated_at_unix_s,
+        session_dir,
+    })
 }
 
 fn recovered_autosaves_root(session_dir: &Path) -> PathBuf {
@@ -740,8 +758,18 @@ struct ResolvedRecovery {
     warnings: Vec<String>,
 }
 
-fn load_checkpoint_with_journal(dir: &Path, meta: &RecoveryMeta) -> Option<ResolvedRecovery> {
-    let mut warnings = Vec::new();
+#[derive(Deserialize)]
+struct CheckpointBoundary {
+    checkpoint_revision: Option<u64>,
+}
+
+struct JournalReplay {
+    revision: u64,
+    replayed_ops: usize,
+    truncated_tail: bool,
+}
+
+fn load_checkpoint_base(dir: &Path, meta: &RecoveryMeta) -> Option<(Project, u64)> {
     let checkpoint = checkpoint_path(dir);
     if !checkpoint.is_file() {
         return None;
@@ -760,15 +788,107 @@ fn load_checkpoint_with_journal(dir: &Path, meta: &RecoveryMeta) -> Option<Resol
             return None;
         }
     };
-    #[derive(Deserialize)]
-    struct Boundary {
-        checkpoint_revision: Option<u64>,
-    }
-    let boundary = serde_json::from_str::<Boundary>(&checkpoint_text)
+    let boundary = serde_json::from_str::<CheckpointBoundary>(&checkpoint_text)
         .ok()?
         .checkpoint_revision
         .unwrap_or(meta.checkpoint_revision);
-    let mut revision = boundary;
+    Some((project, boundary))
+}
+
+enum JournalLine {
+    Blank,
+    Frame(JournalFrame),
+    Invalid,
+}
+
+fn parse_journal_line(raw_line: &[u8]) -> JournalLine {
+    if raw_line.iter().all(u8::is_ascii_whitespace) {
+        return JournalLine::Blank;
+    }
+    let Ok(line) = std::str::from_utf8(raw_line) else {
+        tracing::warn!("truncated non-UTF-8 recovery journal tail");
+        return JournalLine::Invalid;
+    };
+    match serde_json::from_str::<JournalFrame>(line) {
+        Ok(frame) => JournalLine::Frame(frame),
+        Err(error) => {
+            tracing::warn!(%error, "corrupt recovery journal tail");
+            JournalLine::Invalid
+        }
+    }
+}
+
+fn verified_journal_frame(frame: JournalFrame) -> Option<JournalFrame> {
+    match verify_journal_frame(&frame) {
+        Ok(true) => Some(frame),
+        Ok(false) | Err(_) => {
+            tracing::warn!(seq = frame.seq, "recovery journal CRC mismatch");
+            None
+        }
+    }
+}
+
+fn apply_journal_frame(engine: &mut ProjectEngine, frame: JournalFrame) -> Result<(), CoreError> {
+    match frame.payload {
+        JournalOp::Apply { transaction } => engine.apply(transaction).map(|_| ()),
+        JournalOp::Undo => engine.undo().map(|_| ()),
+        JournalOp::Redo => engine.redo().map(|_| ()),
+        JournalOp::JumpToHistory { index } => engine.jump_to_history(index).map(|_| ()),
+    }
+}
+
+fn replay_recovery_journal(
+    engine: &mut ProjectEngine,
+    journal: &Path,
+    boundary: u64,
+) -> JournalReplay {
+    let bytes = match fs::read(journal) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(path = %journal.display(), %error, "failed to read recovery journal");
+            Vec::new()
+        }
+    };
+    let mut replay = JournalReplay {
+        revision: boundary,
+        replayed_ops: 0,
+        truncated_tail: false,
+    };
+    for raw_line in bytes.split(|byte| *byte == b'\n') {
+        let frame = match parse_journal_line(raw_line) {
+            JournalLine::Blank => continue,
+            JournalLine::Frame(frame) => frame,
+            JournalLine::Invalid => {
+                replay.truncated_tail = true;
+                break;
+            }
+        };
+        let Some(frame) = verified_journal_frame(frame) else {
+            replay.truncated_tail = true;
+            break;
+        };
+        if frame.revision <= boundary {
+            continue;
+        }
+        let seq = frame.seq;
+        let revision = frame.revision;
+        match apply_journal_frame(engine, frame) {
+            Ok(()) => {
+                replay.replayed_ops += 1;
+                replay.revision = revision;
+            }
+            Err(error) => {
+                tracing::warn!(%error, seq, "stopping recovery journal replay at last valid state");
+                replay.truncated_tail = true;
+                break;
+            }
+        }
+    }
+    replay
+}
+
+fn load_checkpoint_with_journal(dir: &Path, meta: &RecoveryMeta) -> Option<ResolvedRecovery> {
+    let (project, boundary) = load_checkpoint_base(dir, meta)?;
     let mut engine = match ProjectEngine::new(project) {
         Ok(engine) => engine,
         Err(error) => {
@@ -779,71 +899,24 @@ fn load_checkpoint_with_journal(dir: &Path, meta: &RecoveryMeta) -> Option<Resol
     let journal = journal_path(dir);
     let journal_exists = journal.is_file();
     let journal_len = fs::metadata(&journal).map_or(0, |metadata| metadata.len());
-    let mut replayed_ops = 0_usize;
-    let mut truncated_tail = false;
-    if journal_exists && journal_len > 0 {
-        let bytes = match fs::read(&journal) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::warn!(path = %journal.display(), %error, "failed to read recovery journal");
-                Vec::new()
-            }
-        };
-        for raw_line in bytes.split(|byte| *byte == b'\n') {
-            if raw_line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let Ok(line) = std::str::from_utf8(raw_line) else {
-                tracing::warn!("truncated non-UTF-8 recovery journal tail");
-                truncated_tail = true;
-                break;
-            };
-            let frame = match serde_json::from_str::<JournalFrame>(line) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    tracing::warn!(%error, "corrupt recovery journal tail");
-                    truncated_tail = true;
-                    break;
-                }
-            };
-            match verify_journal_frame(&frame) {
-                Ok(true) => {}
-                Ok(false) | Err(_) => {
-                    tracing::warn!(seq = frame.seq, "recovery journal CRC mismatch");
-                    truncated_tail = true;
-                    break;
-                }
-            }
-            if frame.revision <= boundary {
-                continue;
-            }
-            let result = match frame.payload {
-                JournalOp::Apply { transaction } => engine.apply(transaction).map(|_| ()),
-                JournalOp::Undo => engine.undo().map(|_| ()),
-                JournalOp::Redo => engine.redo().map(|_| ()),
-                JournalOp::JumpToHistory { index } => engine.jump_to_history(index).map(|_| ()),
-            };
-            match result {
-                Ok(()) => {
-                    replayed_ops += 1;
-                    revision = frame.revision;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, seq = frame.seq, "stopping recovery journal replay at last valid state");
-                    truncated_tail = true;
-                    break;
-                }
-            }
+    let replay = if journal_exists && journal_len > 0 {
+        replay_recovery_journal(&mut engine, &journal, boundary)
+    } else {
+        JournalReplay {
+            revision: boundary,
+            replayed_ops: 0,
+            truncated_tail: false,
         }
-    }
-    if truncated_tail {
-        warnings.push("Corrupted journal tail was truncated".to_owned());
-    }
-
+    };
+    let warnings = if replay.truncated_tail {
+        vec!["Corrupted journal tail was truncated".to_owned()]
+    } else {
+        Vec::new()
+    };
     let source = if journal_exists && journal_len > 0 {
         RecoverySource::CheckpointWithJournal {
-            replayed_ops,
-            truncated_tail,
+            replayed_ops: replay.replayed_ops,
+            truncated_tail: replay.truncated_tail,
         }
     } else {
         RecoverySource::CheckpointOnly
@@ -851,7 +924,7 @@ fn load_checkpoint_with_journal(dir: &Path, meta: &RecoveryMeta) -> Option<Resol
     Some(ResolvedRecovery {
         project: engine.project().clone(),
         source,
-        revision,
+        revision: replay.revision,
         warnings,
     })
 }

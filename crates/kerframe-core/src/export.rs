@@ -589,6 +589,12 @@ impl ExportConfig {
 
     /// Validates self-consistent configuration values prior to encoder matching.
     pub fn validate(&self) -> Result<(), CoreError> {
+        self.validate_output_fields()?;
+        self.validate_codec_compatibility()?;
+        self.validate_parameters()
+    }
+
+    fn validate_output_fields(&self) -> Result<(), CoreError> {
         if !self.include_video && !self.include_audio {
             return Err(CoreError::validation(
                 "at least one of include_video or include_audio must be true",
@@ -650,6 +656,10 @@ impl ExportConfig {
         if self.export_alpha && !self.include_video {
             return Err(CoreError::validation("export_alpha requires include_video"));
         }
+        Ok(())
+    }
+
+    fn validate_codec_compatibility(&self) -> Result<(), CoreError> {
         if self.include_video {
             let codec = canonical_video_codec(&self.codec).ok_or_else(|| {
                 CoreError::validation(format!("unsupported video codec '{}'", self.codec))
@@ -683,6 +693,10 @@ impl ExportConfig {
                 self.container
             )));
         }
+        Ok(())
+    }
+
+    fn validate_parameters(&self) -> Result<(), CoreError> {
         self.rate_control.validate()?;
         self.keyframe_interval.validate()?;
         if let Some((start_us, end_us)) = self.range

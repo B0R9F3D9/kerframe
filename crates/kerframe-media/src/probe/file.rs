@@ -16,6 +16,7 @@
 
 use std::ffi::{CStr, CString, OsStr};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kerframe_core::{
@@ -249,9 +250,7 @@ fn normalize_lexically(path: &Path) -> PathBuf {
                 );
                 if pop_normal {
                     normalized.pop();
-                } else if normalized.has_root() {
-                    continue;
-                } else {
+                } else if !normalized.has_root() {
                     normalized.push(component.as_os_str());
                 }
             }
@@ -550,88 +549,10 @@ fn parse_probe_json(
         }
     }
     let metadata = match kind {
-        AssetKind::Image => {
-            let stream = require_visual_stream(path, visual_stream)?;
-            let fields = parse_visual(stream);
-            AssetMetadata {
-                duration_us: 0,
-                width: fields.width,
-                height: fields.height,
-                fps: None,
-                has_alpha: fields.pix.has_alpha,
-                video_codec: fields.video_codec,
-                pixel_format: fields.pix.pixel_format,
-                color: fields.color,
-                is_vfr: false,
-                audio_streams: Vec::new(),
-                rotation_deg: fields.rotation_deg,
-                sar: fields.sar,
-            }
-        }
-        AssetKind::ImageSequence => {
-            let stream = require_visual_stream(path, visual_stream)?;
-            let fields = parse_visual(stream);
-            let frame_count = match hint {
-                KindHint::Sequence { frame_count } => *frame_count,
-                _ => 1,
-            };
-            let frames = i64::try_from(frame_count).unwrap_or(i64::MAX);
-            AssetMetadata {
-                duration_us: sequence_fps.frame_to_us_round(frames).max(1),
-                width: fields.width,
-                height: fields.height,
-                fps: Some(sequence_fps),
-                has_alpha: fields.pix.has_alpha,
-                video_codec: fields.video_codec,
-                pixel_format: fields.pix.pixel_format,
-                color: fields.color,
-                is_vfr: false,
-                audio_streams: Vec::new(),
-                rotation_deg: 0,
-                sar: fields.sar,
-            }
-        }
-        AssetKind::Video => {
-            let stream = require_visual_stream(path, visual_stream)?;
-            let fields = parse_visual(stream);
-            let mut duration_us = format_duration_us(format, Some(stream));
-            if duration_us <= 0 {
-                duration_us = nb_frames_duration_us(stream, fields.fps).unwrap_or(0);
-            }
-            AssetMetadata {
-                duration_us,
-                width: fields.width,
-                height: fields.height,
-                fps: fields.fps,
-                has_alpha: fields.pix.has_alpha,
-                video_codec: fields.video_codec,
-                pixel_format: fields.pix.pixel_format,
-                color: fields.color,
-                is_vfr: fields.is_vfr,
-                audio_streams,
-                rotation_deg: fields.rotation_deg,
-                sar: fields.sar,
-            }
-        }
-        AssetKind::Audio => {
-            let duration_us = format_duration_us(format, None)
-                .max(audio_duration_us(streams))
-                .max(0);
-            AssetMetadata {
-                duration_us,
-                width: 0,
-                height: 0,
-                fps: None,
-                has_alpha: false,
-                video_codec: None,
-                pixel_format: PixelFormat::Unknown,
-                color: ColorMetadata::default(),
-                is_vfr: false,
-                audio_streams,
-                rotation_deg: 0,
-                sar: Rational::new(1, 1),
-            }
-        }
+        AssetKind::Image => image_metadata(path, visual_stream)?,
+        AssetKind::ImageSequence => sequence_metadata(path, visual_stream, hint, sequence_fps)?,
+        AssetKind::Video => video_metadata(path, visual_stream, format, audio_streams)?,
+        AssetKind::Audio => audio_metadata(format, streams, audio_streams),
         AssetKind::Lut => {
             return Err(MediaError::Unsupported(format!(
                 "{} is a LUT asset and cannot be probed as audio/video media",
@@ -643,6 +564,106 @@ fn parse_probe_json(
         tracing::info!(path = %path.display(), "variable frame cadence; exact source timestamps will be used");
     }
     Ok(ProbeResult { kind, metadata })
+}
+
+fn image_metadata(path: &Path, visual_stream: Option<&Value>) -> Result<AssetMetadata, MediaError> {
+    let stream = require_visual_stream(path, visual_stream)?;
+    let fields = parse_visual(stream);
+    Ok(AssetMetadata {
+        duration_us: 0,
+        width: fields.width,
+        height: fields.height,
+        fps: None,
+        has_alpha: fields.pix.has_alpha,
+        video_codec: fields.video_codec,
+        pixel_format: fields.pix.pixel_format,
+        color: fields.color,
+        is_vfr: false,
+        audio_streams: Vec::new(),
+        rotation_deg: fields.rotation_deg,
+        sar: fields.sar,
+    })
+}
+
+fn sequence_metadata(
+    path: &Path,
+    visual_stream: Option<&Value>,
+    hint: &KindHint,
+    sequence_fps: Rational,
+) -> Result<AssetMetadata, MediaError> {
+    let stream = require_visual_stream(path, visual_stream)?;
+    let fields = parse_visual(stream);
+    let frame_count = match hint {
+        KindHint::Sequence { frame_count } => *frame_count,
+        _ => 1,
+    };
+    let frames = i64::try_from(frame_count).unwrap_or(i64::MAX);
+    Ok(AssetMetadata {
+        duration_us: sequence_fps.frame_to_us_round(frames).max(1),
+        width: fields.width,
+        height: fields.height,
+        fps: Some(sequence_fps),
+        has_alpha: fields.pix.has_alpha,
+        video_codec: fields.video_codec,
+        pixel_format: fields.pix.pixel_format,
+        color: fields.color,
+        is_vfr: false,
+        audio_streams: Vec::new(),
+        rotation_deg: 0,
+        sar: fields.sar,
+    })
+}
+
+fn video_metadata(
+    path: &Path,
+    visual_stream: Option<&Value>,
+    format: Option<&Value>,
+    audio_streams: Vec<AudioStreamInfo>,
+) -> Result<AssetMetadata, MediaError> {
+    let stream = require_visual_stream(path, visual_stream)?;
+    let fields = parse_visual(stream);
+    let mut duration_us = format_duration_us(format, Some(stream));
+    if duration_us <= 0 {
+        duration_us = nb_frames_duration_us(stream, fields.fps).unwrap_or(0);
+    }
+    Ok(AssetMetadata {
+        duration_us,
+        width: fields.width,
+        height: fields.height,
+        fps: fields.fps,
+        has_alpha: fields.pix.has_alpha,
+        video_codec: fields.video_codec,
+        pixel_format: fields.pix.pixel_format,
+        color: fields.color,
+        is_vfr: fields.is_vfr,
+        audio_streams,
+        rotation_deg: fields.rotation_deg,
+        sar: fields.sar,
+    })
+}
+
+fn audio_metadata(
+    format: Option<&Value>,
+    streams: &[Value],
+    audio_streams: Vec<AudioStreamInfo>,
+) -> AssetMetadata {
+    let duration_us = format_duration_us(format, None)
+        .max(audio_duration_us(streams))
+        .max(0);
+    AssetMetadata {
+        duration_us,
+        width: 0,
+        height: 0,
+        fps: None,
+        has_alpha: false,
+        video_codec: None,
+        pixel_format: PixelFormat::Unknown,
+        color: ColorMetadata::default(),
+        is_vfr: false,
+        audio_streams,
+        rotation_deg: 0,
+        sar: Rational::new(1, 1),
+    }
 }
 
 fn require_visual_stream<'a>(
@@ -1098,11 +1119,36 @@ pub fn probe_summary_by_path(path: &Path) -> Result<ProbeResult, MediaError> {
 /// Cancellable variant used by background Explorer workers. Cache reads/writes are atomic,
 /// sharded, schema-versioned, bounded by an LRU quota, and concurrent requests for the same
 /// path share one in-flight probe.
+fn wait_for_in_flight_summary(
+    shared: &std::sync::Arc<InFlightSummary>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Result<ProbeResult, MediaError>> {
+    let mut guard = shared
+        .outcome
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if let Some(outcome) = guard.result.as_ref() {
+            return Some(outcome.clone().map_err(MediaError::Other));
+        }
+        if guard.abandoned {
+            return None;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Some(Err(summary_cancelled()));
+        }
+        let (next, _) = shared
+            .ready
+            .wait_timeout(guard, Duration::from_millis(25))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next;
+    }
+}
+
 pub fn probe_summary_by_path_cancellable(
     path: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ProbeResult, MediaError> {
-    use std::sync::atomic::Ordering;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(summary_cancelled());
@@ -1133,30 +1179,9 @@ pub fn probe_summary_by_path_cancellable(
         let shared = match shared {
             Ok(shared) => shared,
             Err(shared) => {
-                let mut guard = shared
-                    .outcome
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                loop {
-                    if let Some(outcome) = guard.result.as_ref() {
-                        return outcome.clone().map_err(MediaError::Other);
-                    }
-                    if guard.abandoned {
-                        break;
-                    }
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err(summary_cancelled());
-                    }
-                    let (next, timeout) = shared
-                        .ready
-                        .wait_timeout(guard, Duration::from_millis(25))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard = next;
-                    if timeout.timed_out() {
-                        continue;
-                    }
+                if let Some(result) = wait_for_in_flight_summary(&shared, cancel) {
+                    return result;
                 }
-                drop(guard);
                 continue;
             }
         };
@@ -1214,6 +1239,8 @@ pub fn probe_summary_by_path_cancellable(
 }
 
 fn write_summary_cache_atomic(file: &Path, bytes: &[u8]) {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
@@ -1243,7 +1270,6 @@ fn write_summary_cache_atomic(file: &Path, bytes: &[u8]) {
             return;
         }
     }
-    static WRITES: AtomicU64 = AtomicU64::new(0);
     if WRITES
         .fetch_add(1, Ordering::Relaxed)
         .is_multiple_of(SUMMARY_CACHE_PRUNE_INTERVAL)

@@ -1,7 +1,27 @@
 use super::support::*;
 
+use kerframe_render::{Nv12Frame, Yuv420p10Frame};
+
+fn single_source_project(size: u32) -> Project {
+    let mut project = project_with_tracks(
+        size,
+        size,
+        vec![track(
+            "v",
+            TrackKind::Video,
+            vec![media_clip("c", "src", 0, 1_000_000)],
+        )],
+    );
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset("src", AssetKind::Image, size, size, 0),
+    );
+
+    project
+}
+
 #[test]
-fn yuv_input_conversion_covers_formats_matrices_ranges_and_p010() {
+fn nv12_and_yuv420p_input_conversion_covers_matrices_and_ranges() {
     let (gpu, compositor) = setup();
     let size = 8_u32;
 
@@ -75,8 +95,14 @@ fn yuv_input_conversion_covers_formats_matrices_ranges_and_p010() {
         3,
         "YUV420P unknown fallback",
     );
+}
 
-    // 4) P010, BT.709 limited (10-bit code values / 1023).
+#[test]
+fn p010_input_conversion_distinguishes_limited_and_full_range() {
+    let (gpu, compositor) = setup();
+    let size = 8_u32;
+
+    // P010, BT.709 limited (10-bit code values / 1023).
     let frame = render_single_frame(
         &gpu,
         &compositor,
@@ -126,8 +152,14 @@ fn yuv_input_conversion_covers_formats_matrices_ranges_and_p010() {
         3,
         "P010 709 full",
     );
+}
 
-    // 5) YUVA420P straight alpha -> premultiplied linear -> straight sRGB output.
+#[test]
+fn yuva420p_and_gray8_input_conversion_preserve_alpha_and_transfer() {
+    let (gpu, compositor) = setup();
+    let size = 8_u32;
+
+    // YUVA420P straight alpha -> premultiplied linear -> straight sRGB output.
     let frame = render_single_frame(
         &gpu,
         &compositor,
@@ -154,11 +186,16 @@ fn yuv_input_conversion_covers_formats_matrices_ranges_and_p010() {
         "YUVA420P alpha",
     );
 
-    // 6) Gray8 is linearized with the sRGB EOTF and re-encoded on RGBA8 output.
+    // Gray8 is linearized with the sRGB EOTF and re-encoded on RGBA8 output.
     let frame = render_single_frame(&gpu, &compositor, 4, 4, solid_gray(4, 4, 77));
     assert_pixel_close(&frame, 4, 2, 2, [77, 77, 77, 255], 1, "Gray8");
+}
 
-    // 7) Padded source strides are repacked before upload.
+#[test]
+fn padded_nv12_strides_match_tight_frame() {
+    let (gpu, compositor) = setup();
+    let size = 8_u32;
+
     let mut y_padded = Vec::new();
     let mut uv_padded = Vec::new();
     for _ in 0..8 {
@@ -200,6 +237,101 @@ fn yuv_input_conversion_covers_formats_matrices_ranges_and_p010() {
     );
 }
 
+fn assert_nv12_output_matches_color(nv12: &Nv12Frame, color: [u8; 4], linear: [f64; 3]) {
+    let size = 16_u32;
+    assert_eq!(nv12.y.len(), (size * size) as usize);
+    assert_eq!(nv12.uv.len(), (size * size / 2) as usize);
+    assert_eq!(nv12.byte_len(), (size * size * 3 / 2) as usize);
+
+    // Display-referred sRGB OETF + BT.709 luma matrix; +-0.5 LSB dithering adds at most 1.
+    let (ey, eu, ev) = linear_rgb_to_nv12_codes(linear);
+    let expected_y = ey.round().clamp(0.0, 255.0) as u8;
+    let expected_u = eu.round().clamp(0.0, 255.0) as u8;
+    let expected_v = ev.round().clamp(0.0, 255.0) as u8;
+    for &value in &nv12.y {
+        assert!(
+            value.abs_diff(expected_y) <= 2,
+            "color {color:?}: Y {value} != expected {expected_y}"
+        );
+    }
+    let (uv_pairs, _remainder) = nv12.uv.as_chunks::<2>();
+    for pair in uv_pairs {
+        assert!(
+            pair[0].abs_diff(expected_u) <= 2 && pair[1].abs_diff(expected_v) <= 2,
+            "color {color:?}: UV {:?} != expected ({expected_u}, {expected_v})",
+            pair
+        );
+    }
+    if color == [0, 0, 0, 255] {
+        assert!(
+            nv12.y.iter().all(|&value| value == 16),
+            "black Y must be 16"
+        );
+        assert!(
+            uv_pairs.iter().all(|pair| *pair == [128, 128]),
+            "black UV must be 128"
+        );
+    }
+    if color == [255, 255, 255, 255] {
+        assert!(
+            nv12.y.iter().all(|&value| value == 235),
+            "white Y must be 235"
+        );
+        assert!(
+            uv_pairs.iter().all(|pair| *pair == [128, 128]),
+            "white UV must be 128"
+        );
+    }
+}
+
+fn assert_yuv420p10_output_matches_color(
+    frame10: &Yuv420p10Frame,
+    color: [u8; 4],
+    linear: [f64; 3],
+) {
+    let size = 16_u32;
+    assert_eq!(frame10.y.len(), (size * size) as usize);
+    assert_eq!(frame10.u.len(), (size * size / 4) as usize);
+    assert_eq!(frame10.v.len(), (size * size / 4) as usize);
+    assert_eq!(
+        frame10.to_le_bytes().len(),
+        (size * size * 3 / 2) as usize * 2
+    );
+
+    // 10-bit planar output (limited range codes 64..940 / 64..960).
+    let r = srgb_encode(linear[0]);
+    let g = srgb_encode(linear[1]);
+    let b = srgb_encode(linear[2]);
+    let y_prime = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let cb = (b - y_prime) / 1.8556;
+    let cr = (r - y_prime) / 1.5748;
+    let ey10 = (64.0 + 876.0 * y_prime).round() as i32;
+    let eu10 = (512.0 + 896.0 * cb).round() as i32;
+    let ev10 = (512.0 + 896.0 * cr).round() as i32;
+    for &value in &frame10.y {
+        assert!(
+            (i32::from(value) - ey10).abs() <= 2,
+            "color {color:?}: Y10 {value} != expected {ey10}"
+        );
+    }
+    for (&u, &v) in frame10.u.iter().zip(frame10.v.iter()) {
+        assert!(
+            (i32::from(u) - eu10).abs() <= 2 && (i32::from(v) - ev10).abs() <= 2,
+            "color {color:?}: UV10 ({u}, {v}) != expected ({eu10}, {ev10})"
+        );
+    }
+    if color == [0, 0, 0, 255] {
+        assert!(frame10.y.iter().all(|&value| value == 64));
+        assert!(frame10.u.iter().all(|&value| value == 512));
+        assert!(frame10.v.iter().all(|&value| value == 512));
+    }
+    if color == [255, 255, 255, 255] {
+        assert!(frame10.y.iter().all(|&value| value == 940));
+        assert!(frame10.u.iter().all(|&value| value == 512));
+        assert!(frame10.v.iter().all(|&value| value == 512));
+    }
+}
+
 #[test]
 fn nv12_and_yuv420p10_output_conversion_reports_limited_range_codes() {
     let (gpu, compositor) = setup();
@@ -213,19 +345,13 @@ fn nv12_and_yuv420p10_output_conversion_reports_limited_range_codes() {
         [128, 64, 32, 255],
     ];
     for color in colors {
-        let mut project = project_with_tracks(
-            size,
-            size,
-            vec![track(
-                "v",
-                TrackKind::Video,
-                vec![media_clip("c", "src", 0, 1_000_000)],
-            )],
-        );
-        project.assets.insert(
-            AssetId::from("src"),
-            media_asset("src", AssetKind::Image, size, size, 0),
-        );
+        let project = single_source_project(size);
+        let linear = [
+            srgb8_to_linear(color[0]),
+            srgb8_to_linear(color[1]),
+            srgb8_to_linear(color[2]),
+        ];
+
         let mut provider = MockProvider::new().with("src", solid_rgba(size, size, color));
         let nv12 = match compositor.render_nv12(
             &gpu.device,
@@ -239,55 +365,8 @@ fn nv12_and_yuv420p10_output_conversion_reports_limited_range_codes() {
             Ok(frame) => frame,
             Err(error) => panic!("render_nv12 failed: {error}"),
         };
-        assert_eq!(nv12.y.len(), (size * size) as usize);
-        assert_eq!(nv12.uv.len(), (size * size / 2) as usize);
-        assert_eq!(nv12.byte_len(), (size * size * 3 / 2) as usize);
-        let linear = [
-            srgb8_to_linear(color[0]),
-            srgb8_to_linear(color[1]),
-            srgb8_to_linear(color[2]),
-        ];
-        // Display-referred sRGB OETF + BT.709 luma matrix; +-0.5 LSB dithering adds at most 1.
-        let (ey, eu, ev) = linear_rgb_to_nv12_codes(linear);
-        let expected_y = ey.round().clamp(0.0, 255.0) as u8;
-        let expected_u = eu.round().clamp(0.0, 255.0) as u8;
-        let expected_v = ev.round().clamp(0.0, 255.0) as u8;
-        for &value in &nv12.y {
-            assert!(
-                value.abs_diff(expected_y) <= 2,
-                "color {color:?}: Y {value} != expected {expected_y}"
-            );
-        }
-        let (uv_pairs, _remainder) = nv12.uv.as_chunks::<2>();
-        for pair in uv_pairs {
-            assert!(
-                pair[0].abs_diff(expected_u) <= 2 && pair[1].abs_diff(expected_v) <= 2,
-                "color {color:?}: UV {:?} != expected ({expected_u}, {expected_v})",
-                pair
-            );
-        }
-        if color == [0, 0, 0, 255] {
-            assert!(
-                nv12.y.iter().all(|&value| value == 16),
-                "black Y must be 16"
-            );
-            assert!(
-                uv_pairs.iter().all(|pair| *pair == [128, 128]),
-                "black UV must be 128"
-            );
-        }
-        if color == [255, 255, 255, 255] {
-            assert!(
-                nv12.y.iter().all(|&value| value == 235),
-                "white Y must be 235"
-            );
-            assert!(
-                uv_pairs.iter().all(|pair| *pair == [128, 128]),
-                "white UV must be 128"
-            );
-        }
+        assert_nv12_output_matches_color(&nv12, color, linear);
 
-        // 10-bit planar output (limited range codes 64..940 / 64..960).
         let mut provider = MockProvider::new().with("src", solid_rgba(size, size, color));
         let frame10 = match compositor.render_yuv420p10(
             &gpu.device,
@@ -301,57 +380,16 @@ fn nv12_and_yuv420p10_output_conversion_reports_limited_range_codes() {
             Ok(frame) => frame,
             Err(error) => panic!("render_yuv420p10 failed: {error}"),
         };
-        assert_eq!(frame10.y.len(), (size * size) as usize);
-        assert_eq!(frame10.u.len(), (size * size / 4) as usize);
-        assert_eq!(frame10.v.len(), (size * size / 4) as usize);
-        assert_eq!(
-            frame10.to_le_bytes().len(),
-            (size * size * 3 / 2) as usize * 2
-        );
-        let r = srgb_encode(linear[0]);
-        let g = srgb_encode(linear[1]);
-        let b = srgb_encode(linear[2]);
-        let y_prime = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let cb = (b - y_prime) / 1.8556;
-        let cr = (r - y_prime) / 1.5748;
-        let ey10 = (64.0 + 876.0 * y_prime).round() as i32;
-        let eu10 = (512.0 + 896.0 * cb).round() as i32;
-        let ev10 = (512.0 + 896.0 * cr).round() as i32;
-        for &value in &frame10.y {
-            assert!(
-                (i32::from(value) - ey10).abs() <= 2,
-                "color {color:?}: Y10 {value} != expected {ey10}"
-            );
-        }
-        for (&u, &v) in frame10.u.iter().zip(frame10.v.iter()) {
-            assert!(
-                (i32::from(u) - eu10).abs() <= 2 && (i32::from(v) - ev10).abs() <= 2,
-                "color {color:?}: UV10 ({u}, {v}) != expected ({eu10}, {ev10})"
-            );
-        }
-        if color == [0, 0, 0, 255] {
-            assert!(frame10.y.iter().all(|&value| value == 64));
-            assert!(frame10.u.iter().all(|&value| value == 512));
-            assert!(frame10.v.iter().all(|&value| value == 512));
-        }
-        if color == [255, 255, 255, 255] {
-            assert!(frame10.y.iter().all(|&value| value == 940));
-            assert!(frame10.u.iter().all(|&value| value == 512));
-            assert!(frame10.v.iter().all(|&value| value == 512));
-        }
+        assert_yuv420p10_output_matches_color(&frame10, color, linear);
     }
+}
 
-    // Odd dimensions must be rejected for YUV420 output; zero dimensions for every output.
-    let project = project_with_tracks(
-        16,
-        16,
-        vec![track(
-            "v",
-            TrackKind::Video,
-            vec![media_clip("c", "src", 0, 1_000_000)],
-        )],
-    );
+#[test]
+fn yuv_output_conversion_rejects_odd_and_zero_dimensions() {
+    let (gpu, compositor) = setup();
+    let project = single_source_project(16);
     let mut provider = MockProvider::new().with("src", solid_rgba(16, 16, [10, 20, 30, 255]));
+
     let odd = compositor.render_nv12(&gpu.device, &gpu.queue, &project, 0, &mut provider, 15, 16);
     assert!(matches!(
         odd,
@@ -360,6 +398,7 @@ fn nv12_and_yuv420p10_output_conversion_reports_limited_range_codes() {
             height: 16
         })
     ));
+
     let odd10 =
         compositor.render_yuv420p10(&gpu.device, &gpu.queue, &project, 0, &mut provider, 16, 15);
     assert!(matches!(
@@ -369,6 +408,7 @@ fn nv12_and_yuv420p10_output_conversion_reports_limited_range_codes() {
             height: 15
         })
     ));
+
     let zero = compositor.render_rgba8(&gpu.device, &gpu.queue, &project, 0, &mut provider, 0, 16);
     assert!(matches!(zero, Err(RenderError::InvalidConfig(_))));
 }

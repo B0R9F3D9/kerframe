@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use kerframe_core::{
     Animated, Asset, AssetStatus, AudioTimeStretch, Clip, Keyframe, Project, ProjectSnapshot,
-    TimeRemap, TimeUs, TrackId, TrackKind, audio_dsp_levels, us_to_sample,
+    TimeRemap, TimeUs, Track, TrackId, TrackKind, audio_dsp_levels, us_to_sample,
 };
 
 use crate::fade::{Envelope, Transition, is_contiguous_source};
@@ -104,6 +104,120 @@ struct BuiltMixer {
     master_gain: f32,
     master: Option<TruePeakLimiter>,
     parallel: bool,
+}
+
+struct MixerPlan {
+    sample_rate: u32,
+    position: i64,
+    end_frame: i64,
+    total_frames: i64,
+    mapping: Vec<Vec<usize>>,
+    order: Vec<(usize, usize, usize)>,
+    chains: Vec<Option<EffectChain>>,
+    max_track_latency: usize,
+    has_solo: bool,
+    discard: i64,
+    master_gain: f32,
+    master: Option<TruePeakLimiter>,
+}
+
+struct VoicePlanner<'a> {
+    project: &'a Project,
+    sample_rate: u32,
+    analysis_start: i64,
+    analysis_end: i64,
+}
+
+impl VoicePlanner<'_> {
+    fn online(&self, clip: &Clip) -> bool {
+        clip.enabled
+            && !matches!(clip.time_remap, TimeRemap::FreezeFrame { .. })
+            && clip
+                .asset_id()
+                .and_then(|asset_id| self.project.find_asset(asset_id))
+                .is_some_and(|asset| asset.status != AssetStatus::MissingMedia)
+    }
+
+    fn build_voices(&self, track: &Track) -> Result<Vec<ClipVoice>, AudioError> {
+        let mut voices = Vec::new();
+        for (index, clip) in track.clips.iter().enumerate() {
+            if !self.online(clip) {
+                continue;
+            }
+            let previous = index
+                .checked_sub(1)
+                .and_then(|i| track.clips.get(i))
+                .map(AsRef::as_ref)
+                .filter(|other| other.timeline_end() == clip.timeline_start);
+            let next = track
+                .clips
+                .get(index + 1)
+                .map(AsRef::as_ref)
+                .filter(|other| clip.timeline_end() == other.timeline_start);
+            if let Some(voice) = self.build_voice(clip, previous, next)? {
+                voices.push(voice);
+            }
+        }
+        Ok(voices)
+    }
+
+    fn build_voice(
+        &self,
+        clip: &Arc<Clip>,
+        previous: Option<&Clip>,
+        next: Option<&Clip>,
+    ) -> Result<Option<ClipVoice>, AudioError> {
+        let online_previous = previous.filter(|other| self.online(other));
+        let online_next = next.filter(|other| self.online(other));
+        let cross_in = online_previous
+            .and_then(|left| left.audio.crossfade_out.as_ref())
+            .map(|fade| Transition::new(clip.timeline_start, fade, self.sample_rate));
+        let cross_out = online_next
+            .and(clip.audio.crossfade_out.as_ref())
+            .map(|fade| Transition::new(clip.timeline_end(), fade, self.sample_rate));
+        let asset_id = clip
+            .asset_id()
+            .ok_or(AudioError::InvalidPcm("audio clip has no source asset"))?;
+        let asset = self
+            .project
+            .assets
+            .get(asset_id)
+            .ok_or_else(|| kerframe_core::CoreError::UnknownAsset(asset_id.clone()))?;
+        let contiguous_in = online_previous.is_some_and(|prior| is_contiguous_source(prior, clip));
+        let contiguous_out = online_next.is_some_and(|next| is_contiguous_source(clip, next));
+        let source_end = clip.source_end();
+        let auto_in = !contiguous_in && (previous.is_some() || clip.source_in > 0);
+        let auto_out = !contiguous_out
+            && (next.is_some() || source_end.is_none_or(|end| end < asset.metadata.duration_us));
+        let envelope = Envelope::new(
+            clip,
+            self.sample_rate,
+            auto_in,
+            auto_out,
+            cross_in,
+            cross_out,
+        );
+        if envelope.start == envelope.end
+            || envelope.end <= self.analysis_start
+            || envelope.start >= self.analysis_end
+        {
+            return Ok(None);
+        }
+        validate_clip_speed(clip, asset, self.sample_rate)?;
+        let initial_gain = match &clip.audio.volume {
+            Animated::Static(value) => clamp_gain(*value),
+            Animated::Keyframed(_) => 1.0,
+        };
+        Ok(Some(ClipVoice {
+            clip: Arc::clone(clip),
+            asset: Arc::clone(asset),
+            envelope,
+            chain: EffectChain::new(&clip.audio.effects, self.sample_rate)?,
+            gain_smoother: GainSmoother::new(initial_gain),
+            unavailable: false,
+            gain: None,
+        }))
+    }
 }
 
 struct AudioLane {
@@ -334,13 +448,12 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
         Ok(())
     }
 
-    fn build_parts(
+    fn plan(
         project: &Project,
         position: i64,
         end_frame: i64,
         apply_master: bool,
-        parallel: bool,
-    ) -> Result<BuiltMixer, AudioError> {
+    ) -> Result<MixerPlan, AudioError> {
         if position < 0 || end_frame < position {
             return Err(AudioError::InvalidRange);
         }
@@ -382,14 +495,6 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
             })
             .collect::<Vec<_>>();
         order.sort_unstable_by_key(|&(index, _, _)| index);
-        let lookup = |id| {
-            project.find_track(id).and_then(|(i, _)| {
-                let at = order
-                    .binary_search_by_key(&i, |&(order, _, _)| order)
-                    .ok()?;
-                Some((order[at].1, order[at].2))
-            })
-        };
         let mut chains = (0..project.timeline.tracks.len())
             .map(|_| None)
             .collect::<Vec<_>>();
@@ -423,100 +528,77 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
             .tracks
             .iter()
             .any(|t| t.kind == TrackKind::Audio && t.solo);
+        Ok(MixerPlan {
+            sample_rate,
+            position: analysis_start,
+            end_frame: analysis_end,
+            total_frames,
+            mapping,
+            order,
+            chains,
+            max_track_latency,
+            has_solo,
+            discard,
+            master_gain,
+            master,
+        })
+    }
+
+    fn build_parts(
+        project: &Project,
+        position: i64,
+        end_frame: i64,
+        apply_master: bool,
+        parallel: bool,
+    ) -> Result<BuiltMixer, AudioError> {
+        let plan = Self::plan(project, position, end_frame, apply_master)?;
+        Self::build_from_plan(project, plan, parallel)
+    }
+
+    fn build_from_plan(
+        project: &Project,
+        mut plan: MixerPlan,
+        parallel: bool,
+    ) -> Result<BuiltMixer, AudioError> {
+        let lookup = |id| {
+            project.find_track(id).and_then(|(i, _)| {
+                let at = plan
+                    .order
+                    .binary_search_by_key(&i, |&(order, _, _)| order)
+                    .ok()?;
+                Some((plan.order[at].1, plan.order[at].2))
+            })
+        };
+        let planner = VoicePlanner {
+            project,
+            sample_rate: plan.sample_rate,
+            analysis_start: plan.position,
+            analysis_end: plan.end_frame,
+        };
         let mut levels = Vec::new();
         let mut timelines = Vec::new();
-        for group in mapping {
+        for group in &plan.mapping {
             let mut level = Vec::new();
             let mut timeline_level = Vec::new();
-            for index in group {
+            for &index in group {
                 let track = &project.timeline.tracks[index];
-                let mut voices = Vec::new();
-                if !track.mute && (!has_solo || track.solo) && total_frames > 0 {
-                    let online = |clip: &Clip| {
-                        clip.enabled
-                            && !matches!(clip.time_remap, TimeRemap::FreezeFrame { .. })
-                            && clip
-                                .asset_id()
-                                .and_then(|asset_id| project.find_asset(asset_id))
-                                .is_some_and(|asset| asset.status != AssetStatus::MissingMedia)
+                let voices =
+                    if !track.mute && (!plan.has_solo || track.solo) && plan.total_frames > 0 {
+                        planner.build_voices(track)?
+                    } else {
+                        Vec::new()
                     };
-                    for (index, clip) in track.clips.iter().enumerate() {
-                        if !online(clip) {
-                            continue;
-                        }
-                        let previous = index
-                            .checked_sub(1)
-                            .and_then(|i| track.clips.get(i))
-                            .map(AsRef::as_ref)
-                            .filter(|other| other.timeline_end() == clip.timeline_start);
-                        let next = track
-                            .clips
-                            .get(index + 1)
-                            .map(AsRef::as_ref)
-                            .filter(|other| clip.timeline_end() == other.timeline_start);
-                        let online_previous = previous.filter(|other| online(other));
-                        let online_next = next.filter(|other| online(other));
-                        let cross_in = online_previous
-                            .and_then(|left| left.audio.crossfade_out.as_ref())
-                            .map(|fade| Transition::new(clip.timeline_start, fade, sample_rate));
-                        let cross_out = online_next
-                            .and(clip.audio.crossfade_out.as_ref())
-                            .map(|fade| Transition::new(clip.timeline_end(), fade, sample_rate));
-                        let asset_id = clip
-                            .asset_id()
-                            .ok_or(AudioError::InvalidPcm("audio clip has no source asset"))?;
-                        let asset = project.assets.get(asset_id).ok_or_else(|| {
-                            kerframe_core::CoreError::UnknownAsset(asset_id.clone())
-                        })?;
-                        let contiguous_in =
-                            online_previous.is_some_and(|prior| is_contiguous_source(prior, clip));
-                        let contiguous_out =
-                            online_next.is_some_and(|next| is_contiguous_source(clip, next));
-                        let source_end = clip.source_end();
-                        let auto_in = !contiguous_in && (previous.is_some() || clip.source_in > 0);
-                        let auto_out = !contiguous_out
-                            && (next.is_some()
-                                || source_end.is_none_or(|end| end < asset.metadata.duration_us));
-                        let envelope = Envelope::new(
-                            clip,
-                            sample_rate,
-                            auto_in,
-                            auto_out,
-                            cross_in,
-                            cross_out,
-                        );
-                        if envelope.start == envelope.end
-                            || envelope.end <= analysis_start
-                            || envelope.start >= analysis_end
-                        {
-                            continue;
-                        }
-                        validate_clip_speed(clip, asset, sample_rate)?;
-                        let initial_gain = match &clip.audio.volume {
-                            Animated::Static(value) => clamp_gain(*value),
-                            Animated::Keyframed(_) => 1.0,
-                        };
-                        voices.push(ClipVoice {
-                            clip: Arc::clone(clip),
-                            asset: Arc::clone(asset),
-                            envelope,
-                            chain: EffectChain::new(&clip.audio.effects, sample_rate)?,
-                            gain_smoother: GainSmoother::new(initial_gain),
-                            unavailable: false,
-                            gain: None,
-                        });
-                    }
-                }
-                let chain = chains[index]
+                let chain = plan.chains[index]
                     .take()
                     .ok_or(AudioError::InvalidPcm("missing track FX chain"))?;
-                let compensation = DelayLine::new(max_track_latency - chain.latency_samples())?;
+                let compensation =
+                    DelayLine::new(plan.max_track_latency - chain.latency_samples())?;
                 let sidechain = track.ducking.as_ref().and_then(|duck| {
                     let (input_level, input_slot) = lookup(&duck.source_track_id)?;
                     Some((
                         input_level,
                         input_slot,
-                        Dynamics::ducking(sample_rate, duck),
+                        Dynamics::ducking(plan.sample_rate, duck),
                     ))
                 });
                 let scratch = DSP_BLOCK;
@@ -543,25 +625,27 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
             levels.push(level);
             timelines.push(timeline_level);
         }
-        let track_ids = order
+        let track_ids = plan
+            .order
             .iter()
             .map(|&(index, _, _)| project.timeline.tracks[index].id.clone())
             .collect();
         Ok(BuiltMixer {
-            sample_rate,
-            position: analysis_start,
-            end_frame: analysis_end,
-            total_frames,
+            sample_rate: plan.sample_rate,
+            position: plan.position,
+            end_frame: plan.end_frame,
+            total_frames: plan.total_frames,
             levels,
             timelines,
-            order: order
+            order: plan
+                .order
                 .into_iter()
                 .map(|(_, level, slot)| (level, slot))
                 .collect(),
             track_ids,
-            discard,
-            master_gain,
-            master,
+            discard: plan.discard,
+            master_gain: plan.master_gain,
+            master: plan.master,
             parallel,
         })
     }
@@ -817,16 +901,16 @@ impl LaneTimeline {
                     usize::try_from(start - position).map_err(|_| AudioError::SizeOverflow)?;
                 let limit =
                     usize::try_from(stop - position).map_err(|_| AudioError::SizeOverflow)?;
-                let result = voice.mix(
+                let result = voice.mix(VoiceRender {
                     pcm,
-                    provider,
+                    provider: &mut *provider,
                     sample_rate,
-                    start,
-                    &mut left[offset..limit],
-                    &mut right[offset..limit],
+                    start_sample: start,
+                    left: &mut left[offset..limit],
+                    right: &mut right[offset..limit],
                     live,
                     revision,
-                );
+                });
                 if let Err(AudioError::AssetOffline(_)) = result {
                     voice.unavailable = true;
                     pcm.finish();
@@ -851,147 +935,232 @@ impl LaneTimeline {
     }
 }
 
+struct VoiceRender<'a, P> {
+    pcm: &'a mut LanePcm,
+    provider: &'a mut P,
+    sample_rate: u32,
+    start_sample: i64,
+    left: &'a mut [f32],
+    right: &'a mut [f32],
+    live: &'a LiveAudioState,
+    revision: u64,
+}
+
 impl ClipVoice {
-    fn mix(
+    fn mix<P: AudioSourceProvider>(
         &mut self,
-        pcm: &mut LanePcm,
-        provider: &mut impl AudioSourceProvider,
-        sample_rate: u32,
-        start_sample: i64,
-        left: &mut [f32],
-        right: &mut [f32],
-        live: &LiveAudioState,
-        revision: u64,
+        render: VoiceRender<'_, P>,
     ) -> Result<(), AudioError> {
-        if !pcm.is_started() {
-            pcm.start(provider, &self.asset, &self.clip, sample_rate, start_sample)?;
+        if !render.pcm.is_started() {
+            render.pcm.start(
+                render.provider,
+                &self.asset,
+                &self.clip,
+                render.sample_rate,
+                render.start_sample,
+            )?;
         }
+        let committed = match &self.clip.audio.volume {
+            Animated::Static(value) => Some(*value),
+            Animated::Keyframed(_) => None,
+        };
+        match committed {
+            Some(committed) => self.mix_static_volume(render, committed)?,
+            None => self.mix_keyframed(render)?,
+        }
+        Ok(())
+    }
+
+    fn mix_static_volume<P: AudioSourceProvider>(
+        &mut self,
+        render: VoiceRender<'_, P>,
+        committed: f32,
+    ) -> Result<(), AudioError> {
+        let committed_gain = clamp_gain(committed);
+        let target = render
+            .live
+            .clip_volume(&self.clip.id, render.revision)
+            .map(clamp_gain)
+            .unwrap_or(committed_gain);
+        self.gain_smoother.set_target(target, render.sample_rate);
+        let [pan_left, pan_right] = pan_gains(self.clip.audio.pan);
+        let changes_gain = self.envelope.changes_gain();
+        if self.gain_smoother.is_ramping() {
+            self.mix_static_ramping(render, pan_left, pan_right, changes_gain)
+        } else {
+            self.mix_static_steady(render, pan_left, pan_right, changes_gain)
+        }
+    }
+
+    fn mix_static_ramping<P: AudioSourceProvider>(
+        &mut self,
+        render: VoiceRender<'_, P>,
+        pan_left: f32,
+        pan_right: f32,
+        changes_gain: bool,
+    ) -> Result<(), AudioError> {
+        let Self {
+            envelope,
+            chain,
+            gain_smoother,
+            ..
+        } = self;
+        let VoiceRender {
+            pcm,
+            provider,
+            start_sample,
+            left,
+            right,
+            ..
+        } = render;
+        let mut pos = 0;
+        while pos < left.len() {
+            let (src_left, src_right) = pcm.read_planar(provider, left.len() - pos)?;
+            let end = pos + src_left.len();
+            for offset in 0..end - pos {
+                let sample = start_sample + (pos + offset) as i64;
+                let fade = if changes_gain {
+                    envelope.gain(sample)
+                } else {
+                    1.0
+                };
+                let volume = gain_smoother.next() * fade;
+                let left_gain = volume * pan_left;
+                let right_gain = volume * pan_right;
+                if chain.is_empty() {
+                    add_sample(&mut left[pos + offset], src_left[offset], left_gain);
+                    add_sample(&mut right[pos + offset], src_right[offset], right_gain);
+                } else {
+                    Self::add_processed(
+                        chain,
+                        &mut left[pos + offset],
+                        &mut right[pos + offset],
+                        [src_left[offset], src_right[offset]],
+                        [left_gain, right_gain],
+                    );
+                }
+            }
+            pos = end;
+        }
+        Ok(())
+    }
+
+    fn mix_static_steady<P: AudioSourceProvider>(
+        &mut self,
+        render: VoiceRender<'_, P>,
+        pan_left: f32,
+        pan_right: f32,
+        changes_gain: bool,
+    ) -> Result<(), AudioError> {
+        let Self {
+            envelope, chain, ..
+        } = self;
+        let gain = self.gain_smoother.current();
+        let (left_gain, right_gain) = (gain * pan_left, gain * pan_right);
+        let VoiceRender {
+            pcm,
+            provider,
+            start_sample,
+            left,
+            right,
+            ..
+        } = render;
+        let mut pos = 0;
+        while pos < left.len() {
+            let (src_left, src_right) = pcm.read_planar(provider, left.len() - pos)?;
+            let end = pos + src_left.len();
+            if !chain.is_empty() {
+                for (offset, ((dst_l, dst_r), (&src_l, &src_r))) in left[pos..end]
+                    .iter_mut()
+                    .zip(&mut right[pos..end])
+                    .zip(src_left.iter().zip(src_right))
+                    .enumerate()
+                {
+                    let fade = if changes_gain {
+                        envelope.gain(start_sample + (pos + offset) as i64)
+                    } else {
+                        1.0
+                    };
+                    Self::add_processed(
+                        chain,
+                        dst_l,
+                        dst_r,
+                        [src_l, src_r],
+                        [left_gain * fade, right_gain * fade],
+                    );
+                }
+            } else if changes_gain {
+                mix_faded_static(
+                    envelope,
+                    start_sample + pos as i64,
+                    &mut left[pos..end],
+                    &mut right[pos..end],
+                    src_left,
+                    src_right,
+                    left_gain,
+                    right_gain,
+                );
+            } else {
+                mix_static(&mut left[pos..end], src_left, left_gain);
+                mix_static(&mut right[pos..end], src_right, right_gain);
+            }
+            pos = end;
+        }
+        Ok(())
+    }
+
+    fn mix_keyframed<P: AudioSourceProvider>(
+        &mut self,
+        render: VoiceRender<'_, P>,
+    ) -> Result<(), AudioError> {
         let Self {
             clip,
             envelope,
             chain,
-            gain_smoother,
             gain,
             ..
         } = self;
-        let audio = &clip.audio;
-        let [pan_left, pan_right] = pan_gains(audio.pan);
+        let Animated::Keyframed(keys) = &clip.audio.volume else {
+            return Ok(());
+        };
+        let [pan_left, pan_right] = pan_gains(clip.audio.pan);
         let changes_gain = envelope.changes_gain();
-        match &audio.volume {
-            Animated::Static(committed) => {
-                let committed_gain = clamp_gain(*committed);
-                let target = live
-                    .clip_volume(&clip.id, revision)
-                    .map(clamp_gain)
-                    .unwrap_or(committed_gain);
-                gain_smoother.set_target(target, sample_rate);
-                if gain_smoother.is_ramping() {
-                    let mut pos = 0;
-                    while pos < left.len() {
-                        let (src_left, src_right) = pcm.read_planar(provider, left.len() - pos)?;
-                        let end = pos + src_left.len();
-                        for offset in 0..end - pos {
-                            let sample = start_sample + (pos + offset) as i64;
-                            let fade = if changes_gain {
-                                envelope.gain(sample)
-                            } else {
-                                1.0
-                            };
-                            let volume = gain_smoother.next() * fade;
-                            let left_gain = volume * pan_left;
-                            let right_gain = volume * pan_right;
-                            if chain.is_empty() {
-                                add_sample(&mut left[pos + offset], src_left[offset], left_gain);
-                                add_sample(&mut right[pos + offset], src_right[offset], right_gain);
-                            } else {
-                                Self::add_processed(
-                                    chain,
-                                    &mut left[pos + offset],
-                                    &mut right[pos + offset],
-                                    [src_left[offset], src_right[offset]],
-                                    [left_gain, right_gain],
-                                );
-                            }
-                        }
-                        pos = end;
-                    }
+        let sample_rate = render.sample_rate;
+        let start_sample = render.start_sample;
+        let gain = gain
+            .get_or_insert_with(|| GainCursor::new(keys, start_sample, sample_rate, clip.as_ref()));
+        let VoiceRender {
+            pcm,
+            provider,
+            left,
+            right,
+            ..
+        } = render;
+        let mut pos = 0;
+        while pos < left.len() {
+            let (src_left, src_right) = pcm.read_planar(provider, left.len() - pos)?;
+            let end = pos + src_left.len();
+            for (offset, ((dst_l, dst_r), (&src_l, &src_r))) in left[pos..end]
+                .iter_mut()
+                .zip(&mut right[pos..end])
+                .zip(src_left.iter().zip(src_right))
+                .enumerate()
+            {
+                let fade = if changes_gain {
+                    envelope.gain(start_sample + (pos + offset) as i64)
                 } else {
-                    let gain = gain_smoother.current();
-                    let (left_gain, right_gain) = (gain * pan_left, gain * pan_right);
-                    let mut pos = 0;
-                    while pos < left.len() {
-                        let (src_left, src_right) = pcm.read_planar(provider, left.len() - pos)?;
-                        let end = pos + src_left.len();
-                        if !chain.is_empty() {
-                            for (offset, ((dst_l, dst_r), (&src_l, &src_r))) in left[pos..end]
-                                .iter_mut()
-                                .zip(&mut right[pos..end])
-                                .zip(src_left.iter().zip(src_right))
-                                .enumerate()
-                            {
-                                let fade = if changes_gain {
-                                    envelope.gain(start_sample + (pos + offset) as i64)
-                                } else {
-                                    1.0
-                                };
-                                Self::add_processed(
-                                    chain,
-                                    dst_l,
-                                    dst_r,
-                                    [src_l, src_r],
-                                    [left_gain * fade, right_gain * fade],
-                                );
-                            }
-                        } else if changes_gain {
-                            mix_faded_static(
-                                envelope,
-                                start_sample + pos as i64,
-                                &mut left[pos..end],
-                                &mut right[pos..end],
-                                src_left,
-                                src_right,
-                                left_gain,
-                                right_gain,
-                            );
-                        } else {
-                            mix_static(&mut left[pos..end], src_left, left_gain);
-                            mix_static(&mut right[pos..end], src_right, right_gain);
-                        }
-                        pos = end;
-                    }
-                }
+                    1.0
+                };
+                let volume = gain.next(keys) * fade;
+                Self::add_processed(
+                    chain,
+                    dst_l,
+                    dst_r,
+                    [src_l, src_r],
+                    [volume * pan_left, volume * pan_right],
+                );
             }
-            Animated::Keyframed(keys) => {
-                let gain = gain.get_or_insert_with(|| {
-                    GainCursor::new(keys, start_sample, sample_rate, clip.as_ref())
-                });
-                let mut pos = 0;
-                while pos < left.len() {
-                    let (src_left, src_right) = pcm.read_planar(provider, left.len() - pos)?;
-                    let end = pos + src_left.len();
-                    for (offset, ((dst_l, dst_r), (&src_l, &src_r))) in left[pos..end]
-                        .iter_mut()
-                        .zip(&mut right[pos..end])
-                        .zip(src_left.iter().zip(src_right))
-                        .enumerate()
-                    {
-                        let fade = if changes_gain {
-                            envelope.gain(start_sample + (pos + offset) as i64)
-                        } else {
-                            1.0
-                        };
-                        let volume = gain.next(keys) * fade;
-                        Self::add_processed(
-                            chain,
-                            dst_l,
-                            dst_r,
-                            [src_l, src_r],
-                            [volume * pan_left, volume * pan_right],
-                        );
-                    }
-                    pos = end;
-                }
-            }
+            pos = end;
         }
         Ok(())
     }

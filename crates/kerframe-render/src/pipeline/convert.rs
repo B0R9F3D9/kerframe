@@ -300,6 +300,12 @@ pub(crate) fn frame_alpha_is_opaque(frame: &VideoFrame) -> bool {
 }
 
 fn rgba_plane_alpha_is_opaque(plane: PlaneRef<'_>, width: u32, height: u32) -> bool {
+    // Alpha is byte 3 of every RGBA/BGRA pixel. Scan four pixels per 16-byte chunk with a
+    // u128 mask (SIMD-friendly, early exit on the first non-opaque pixel) instead of visiting
+    // every byte individually on streaming 4K RGBA frames.
+    const ALPHA_MASK: u128 =
+        u128::from_le_bytes([0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF]);
+
     let Some(row_bytes) = u32_len(width).checked_mul(4) else {
         return false;
     };
@@ -313,11 +319,6 @@ fn rgba_plane_alpha_is_opaque(plane: PlaneRef<'_>, width: u32, height: u32) -> b
     if plane.data.len() < required {
         return false;
     }
-    // Alpha is byte 3 of every RGBA/BGRA pixel. Scan four pixels per 16-byte chunk with a
-    // u128 mask (SIMD-friendly, early exit on the first non-opaque pixel) instead of visiting
-    // every byte individually on streaming 4K RGBA frames.
-    const ALPHA_MASK: u128 =
-        u128::from_le_bytes([0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF]);
     for row in 0..rows {
         let Some(start) = row.checked_mul(plane.stride) else {
             return false;
@@ -459,6 +460,29 @@ pub(crate) struct InputConvertPipelines {
     input_rgba_pipelines: [Lazy<wgpu::RenderPipeline>; 4],
     linear_sampler: wgpu::Sampler,
     dummy_r8_view: wgpu::TextureView,
+}
+
+struct Yuv8Planes {
+    y_view: wgpu::TextureView,
+    u_view: Option<wgpu::TextureView>,
+    v_view: Option<wgpu::TextureView>,
+    a_view: Option<wgpu::TextureView>,
+    upload_bytes: u64,
+    format_kind: usize,
+}
+
+struct Yuv8Chroma {
+    u_view: Option<wgpu::TextureView>,
+    v_view: Option<wgpu::TextureView>,
+    a_view: Option<wgpu::TextureView>,
+    upload_bytes: u64,
+}
+
+struct P010Planes {
+    y_view: wgpu::TextureView,
+    uv_view: wgpu::TextureView,
+    upload_bytes: u64,
+    use_unorm: bool,
 }
 
 impl InputConvertPipelines {
@@ -742,18 +766,14 @@ impl InputConvertPipelines {
         Ok((target_view, upload_bytes))
     }
 
-    fn convert_yuv8<'a>(
-        &'a self,
+    fn upload_yuv8_planes(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: &VideoFrame,
         keep: &mut KeepAlive,
-    ) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str, u64), RenderError> {
+    ) -> Result<Yuv8Planes, RenderError> {
         let width = frame.meta.width;
         let height = frame.meta.height;
-        let chroma_w = width.div_ceil(2);
-        let mut upload_bytes = 0_u64;
-        let chroma_h = height.div_ceil(2);
         let width_usize = u32_len(width);
 
         let y_plane = plane_at(frame, 0)?;
@@ -769,7 +789,6 @@ impl InputConvertPipelines {
                 plane: y_plane,
             },
         )?;
-        upload_bytes = upload_bytes.saturating_add(y_bytes);
         let y_view = keep.store_texture(y_tex);
 
         let format_kind = match &frame.meta.format {
@@ -785,12 +804,35 @@ impl InputConvertPipelines {
             }
         };
 
+        let chroma = Self::upload_yuv8_chroma(device, queue, frame, keep)?;
+        Ok(Yuv8Planes {
+            y_view,
+            u_view: chroma.u_view,
+            v_view: chroma.v_view,
+            a_view: chroma.a_view,
+            upload_bytes: y_bytes.saturating_add(chroma.upload_bytes),
+            format_kind,
+        })
+    }
+
+    fn upload_yuv8_chroma(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &VideoFrame,
+        keep: &mut KeepAlive,
+    ) -> Result<Yuv8Chroma, RenderError> {
+        let width = frame.meta.width;
+        let height = frame.meta.height;
+        let chroma_w = width.div_ceil(2);
+        let chroma_h = height.div_ceil(2);
+        let width_usize = u32_len(width);
+        let mut upload_bytes = 0_u64;
+        let mut u_view = None;
+        let mut v_view = None;
+        let mut a_view = None;
+
         // Chroma/alpha textures are created only for the formats that need them; missing planes
         // bind the compositor's 1x1 dummy view (ignored by the shader for that format kind).
-        let mut u_owned: Option<wgpu::Texture> = None;
-        let mut v_owned: Option<wgpu::Texture> = None;
-        let mut a_owned: Option<wgpu::Texture> = None;
-
         if frame.meta.format == PixelFormat::Nv12 {
             let uv_plane = plane_at(frame, 1)?;
             let uv_row_bytes = u32_len(chroma_w) * 2;
@@ -807,7 +849,7 @@ impl InputConvertPipelines {
                 },
             )?;
             upload_bytes = upload_bytes.saturating_add(uv_bytes);
-            u_owned = Some(uv_tex);
+            u_view = Some(keep.store_texture(uv_tex));
         } else if frame.meta.format != PixelFormat::Gray {
             let u_plane = plane_at(frame, 1)?;
             let v_plane = plane_at(frame, 2)?;
@@ -825,7 +867,7 @@ impl InputConvertPipelines {
                 },
             )?;
             upload_bytes = upload_bytes.saturating_add(u_bytes);
-            u_owned = Some(u_tex);
+            u_view = Some(keep.store_texture(u_tex));
             let (v_tex, v_bytes) = upload_plane(
                 device,
                 queue,
@@ -839,7 +881,7 @@ impl InputConvertPipelines {
                 },
             )?;
             upload_bytes = upload_bytes.saturating_add(v_bytes);
-            v_owned = Some(v_tex);
+            v_view = Some(keep.store_texture(v_tex));
             if frame.meta.format == PixelFormat::Yuva420p {
                 let a_plane = plane_at(frame, 3)?;
                 let (a_tex, a_bytes) = upload_plane(
@@ -855,22 +897,34 @@ impl InputConvertPipelines {
                     },
                 )?;
                 upload_bytes = upload_bytes.saturating_add(a_bytes);
-                a_owned = Some(a_tex);
+                a_view = Some(keep.store_texture(a_tex));
             }
         }
+        Ok(Yuv8Chroma {
+            u_view,
+            v_view,
+            a_view,
+            upload_bytes,
+        })
+    }
 
-        let u_owned_view = u_owned.map(|texture| keep.store_texture(texture));
-        let v_owned_view = v_owned.map(|texture| keep.store_texture(texture));
-        let a_owned_view = a_owned.map(|texture| keep.store_texture(texture));
-        let u_view = u_owned_view.as_ref().unwrap_or(&self.dummy_r8_view);
-        let v_view = v_owned_view.as_ref().unwrap_or(&self.dummy_r8_view);
-        let a_view = a_owned_view.as_ref().unwrap_or(&self.dummy_r8_view);
+    fn convert_yuv8<'a>(
+        &'a self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &VideoFrame,
+        keep: &mut KeepAlive,
+    ) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str, u64), RenderError> {
+        let planes = Self::upload_yuv8_planes(device, queue, frame, keep)?;
+        let u_view = planes.u_view.as_ref().unwrap_or(&self.dummy_r8_view);
+        let v_view = planes.v_view.as_ref().unwrap_or(&self.dummy_r8_view);
+        let a_view = planes.a_view.as_ref().unwrap_or(&self.dummy_r8_view);
 
         let conversion = yuv8_conversion(
             frame.meta.color.matrix,
             frame.meta.color.range,
-            width,
-            height,
+            frame.meta.width,
+            frame.meta.height,
         );
         let transfer = select_transfer_function(frame.meta.color.transfer);
         let params = yuv_params(conversion, transfer);
@@ -881,7 +935,7 @@ impl InputConvertPipelines {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&y_view),
+                    resource: wgpu::BindingResource::TextureView(&planes.y_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -907,20 +961,19 @@ impl InputConvertPipelines {
         });
         keep.store_buffer(uniform);
         Ok((
-            self.pipeline_yuv8(format_kind)?,
+            self.pipeline_yuv8(planes.format_kind)?,
             bind_group,
             "kerframe-convert-yuv8",
-            upload_bytes,
+            planes.upload_bytes,
         ))
     }
 
-    fn convert_p010<'a>(
-        &'a self,
+    fn upload_p010_planes(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: &VideoFrame,
         keep: &mut KeepAlive,
-    ) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str, u64), RenderError> {
+    ) -> Result<P010Planes, RenderError> {
         let width = frame.meta.width;
         let height = frame.meta.height;
         let chroma_w = width.div_ceil(2);
@@ -972,72 +1025,109 @@ impl InputConvertPipelines {
         let upload_bytes = y_bytes.saturating_add(uv_bytes);
         let y_view = keep.store_texture(y_tex);
         let uv_view = keep.store_texture(uv_tex);
+        Ok(P010Planes {
+            y_view,
+            uv_view,
+            upload_bytes,
+            use_unorm,
+        })
+    }
 
+    fn p010_unorm_bind_group(
+        &self,
+        device: &wgpu::Device,
+        planes: &P010Planes,
+        uniform: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("convert-p010-unorm-bind-group"),
+            layout: &self.input_p010_unorm_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&planes.y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&planes.uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        })
+    }
+
+    fn p010_u32_bind_group(
+        &self,
+        device: &wgpu::Device,
+        planes: &P010Planes,
+        uniform: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("convert-p010-u32-bind-group"),
+            layout: &self.input_p010_u32_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&planes.y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&planes.uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn convert_p010<'a>(
+        &'a self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &VideoFrame,
+        keep: &mut KeepAlive,
+    ) -> Result<(&'a wgpu::RenderPipeline, wgpu::BindGroup, &'static str, u64), RenderError> {
+        let planes = Self::upload_p010_planes(device, queue, frame, keep)?;
         let conversion = yuv10_conversion(
             frame.meta.color.matrix,
             frame.meta.color.range,
-            width,
-            height,
+            frame.meta.width,
+            frame.meta.height,
         );
         let transfer = select_transfer_function(frame.meta.color.transfer);
-        let raw_scale = if use_unorm { P010_UNORM_RAW_SCALE } else { 1.0 };
+        let raw_scale = if planes.use_unorm {
+            P010_UNORM_RAW_SCALE
+        } else {
+            1.0
+        };
         let params = p010_params(conversion, raw_scale, transfer);
         let uniform = uniform_buffer(device, queue, "convert-p010-params", &params);
-        if use_unorm {
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("convert-p010-unorm-bind-group"),
-                layout: &self.input_p010_unorm_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&y_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&uv_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                ],
-            });
+        if planes.use_unorm {
+            let bind_group = self.p010_unorm_bind_group(device, &planes, &uniform);
             keep.store_buffer(uniform);
             Ok((
                 self.pipeline_p010_unorm()?,
                 bind_group,
                 "kerframe-convert-p010-unorm",
-                upload_bytes,
+                planes.upload_bytes,
             ))
         } else {
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("convert-p010-u32-bind-group"),
-                layout: &self.input_p010_u32_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&y_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&uv_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: uniform.as_entire_binding(),
-                    },
-                ],
-            });
+            let bind_group = self.p010_u32_bind_group(device, &planes, &uniform);
             keep.store_buffer(uniform);
             Ok((
                 self.pipeline_p010_u32()?,
                 bind_group,
                 "kerframe-convert-p010-u32",
-                upload_bytes,
+                planes.upload_bytes,
             ))
         }
     }

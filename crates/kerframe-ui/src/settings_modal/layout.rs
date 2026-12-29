@@ -30,7 +30,7 @@ fn scroll<'a>(t: &'a Theme, body: impl Into<View<'a>>) -> iced::widget::Scrollab
         ))
         .style(move |theme, status| style::thin_scrollbar(t, theme, status))
 }
-fn sidebar<'a>(a: &'a State, t: &'a Theme, counts: [usize; 11]) -> View<'a> {
+fn sidebar_search<'a>(a: &'a State, t: &'a Theme) -> View<'a> {
     let s = t.ui_scale;
     let search = text_input("Search settings…", &a.query)
         .id(SEARCH)
@@ -53,6 +53,11 @@ fn sidebar<'a>(a: &'a State, t: &'a Theme, counts: [usize; 11]) -> View<'a> {
     if !a.query.is_empty() {
         tools = tools.push(action(t, "×", Some(M::Search(String::new())), true));
     }
+    container(tools).padding(12. * t.ui_scale).into()
+}
+
+fn sidebar<'a>(a: &'a State, t: &'a Theme, counts: [usize; 11]) -> View<'a> {
+    let s = t.ui_scale;
     let mut list = column![].spacing(2. * s);
     let mut group = None;
     let searching = !a.query.trim().is_empty();
@@ -122,7 +127,7 @@ fn sidebar<'a>(a: &'a State, t: &'a Theme, counts: [usize; 11]) -> View<'a> {
         );
     }
     column![
-        container(tools).padding(12. * s),
+        sidebar_search(a, t),
         scroll(t, container(list).padding([0., 10. * s])),
         divider(t, false),
         container(

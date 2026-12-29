@@ -1,11 +1,13 @@
 use super::{Alignment, F, M, Page, choices, input, rates, reset, row, segments, text, unit};
 use kerframe_core::{ColorSpace, MatchFirstClipPolicy as Match, StartupBehavior as Startup};
 pub(super) fn view(p: &mut Page<'_>) {
+    autosave_section(p);
+    default_project_section(p);
+    behavior_section(p);
+}
+
+fn autosave_section(p: &mut Page<'_>) {
     let (a, t) = (p.a, p.t);
-    let g = &a.draft.general;
-    let d = p.defaults.general.clone();
-    let c = &g.default_canvas;
-    let dc = &d.default_canvas;
     p.group("Autosave");
     p.field(
         "Autosave interval",
@@ -21,6 +23,14 @@ pub(super) fn view(p: &mut Page<'_>) {
         F::AutosaveDepth,
         unit(a, t, F::AutosaveDepth, "files"),
     );
+}
+
+fn default_project_section(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
+    let g = &a.draft.general;
+    let d = p.defaults.general.clone();
+    let c = &g.default_canvas;
+    let dc = &d.default_canvas;
     p.group("Default New Project");
     let sizes = vec![
         ("1920 × 1080 (1080p 16:9)", Some((1920, 1080))),
@@ -109,6 +119,12 @@ pub(super) fn view(p: &mut Page<'_>) {
             M::SetColorSpace,
         ),
     );
+}
+
+fn behavior_section(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
+    let g = &a.draft.general;
+    let d = p.defaults.general.clone();
     p.group("Behavior");
     p.row(
         "Match first clip",

@@ -73,9 +73,7 @@ fn crash_report_writes_lock_free_recovery_snapshot_and_trace() {
     assert_eq!(loaded.canvas, CanvasSettings::default());
 }
 
-#[test]
-fn diagnostic_bundle_sanitizes_user_paths_and_omits_media() {
-    let dir = TempDir::new("bundle");
+fn bundle_fixture(dir: &TempDir) -> DiagnosticPaths {
     let mut paths = DiagnosticPaths::from_base_dir(dir.path());
     let layout_path = dir.path().join("layout.json");
     let mut layout = kerframe_ui::UiLayout::default();
@@ -99,6 +97,10 @@ fn diagnostic_bundle_sanitizes_user_paths_and_omits_media() {
     )
     .unwrap();
 
+    paths
+}
+
+fn private_project() -> Project {
     let mut project = Project::new(CanvasSettings::default());
     project.metadata.name = "Secret Client Shoot".to_owned();
     project.metadata.author = Some("alice_secret".to_owned());
@@ -118,6 +120,12 @@ fn diagnostic_bundle_sanitizes_user_paths_and_omits_media() {
     project.assets.insert(asset.id.clone(), Arc::new(asset));
     assert!(project.validate().is_ok());
 
+    project
+}
+
+#[test]
+fn sanitized_project_preserves_valid_asset_references() {
+    let project = private_project();
     let sanitized = sanitize_project_for_bundle(&project);
     assert!(sanitized.validate().is_ok());
     assert_eq!(sanitized.metadata.name, "<redacted>");
@@ -125,7 +133,23 @@ fn diagnostic_bundle_sanitizes_user_paths_and_omits_media() {
     let safe_asset = sanitized.assets.get(&AssetId::from("v1")).unwrap();
     assert_eq!(safe_asset.relative_path, "redacted://v1.mp4");
     assert!(safe_asset.fallback_absolute_path.is_empty());
+}
 
+fn bundle_entry(archive: &mut ZipArchive<File>, name: &str) -> String {
+    let mut text = String::new();
+    archive
+        .by_name(name)
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+#[test]
+fn diagnostic_bundle_sanitizes_user_paths_and_omits_media() {
+    let dir = TempDir::new("bundle");
+    let paths = bundle_fixture(&dir);
+    let project = private_project();
     let export_config = ExportConfig {
         output_path: "/Users/alice_secret/Desktop/final_export.mp4".to_owned(),
         ..ExportConfig::default()
@@ -163,24 +187,14 @@ fn diagnostic_bundle_sanitizes_user_paths_and_omits_media() {
     let reader = File::open(&bundle_zip).unwrap();
     let mut archive = ZipArchive::new(reader).unwrap();
 
-    let mut banner_json = String::new();
-    archive
-        .by_name("banner.json")
-        .unwrap()
-        .read_to_string(&mut banner_json)
-        .unwrap();
+    let banner_json = bundle_entry(&mut archive, "banner.json");
     let banner_val: serde_json::Value = serde_json::from_str(&banner_json).unwrap();
     assert_eq!(
         banner_val["kerframe_version"].as_str(),
         Some(env!("CARGO_PKG_VERSION"))
     );
 
-    let mut summary_txt = String::new();
-    archive
-        .by_name("doctor_summary.txt")
-        .unwrap()
-        .read_to_string(&mut summary_txt)
-        .unwrap();
+    let summary_txt = bundle_entry(&mut archive, "doctor_summary.txt");
     assert!(summary_txt.contains("Kerframe "));
     assert!(summary_txt.contains("FFmpeg ("));
 
@@ -199,44 +213,27 @@ fn diagnostic_bundle_sanitizes_user_paths_and_omits_media() {
         assert!(!log_content.contains("clip.mp4"));
     }
 
-    let mut crash_content = String::new();
-    archive
-        .by_name("crash/crash-0001-1.txt")
-        .unwrap()
-        .read_to_string(&mut crash_content)
-        .unwrap();
+    let crash_content = bundle_entry(&mut archive, "crash/crash-0001-1.txt");
     assert!(!crash_content.to_ascii_lowercase().contains("alice_secret"));
     assert!(crash_content.contains("<HOME>/Desktop/file"));
     assert!(crash_content.contains("/rustc/abc/panicking.rs:218"));
-    let mut layout = String::new();
-    archive
-        .by_name("ui_layout.json")
-        .unwrap()
-        .read_to_string(&mut layout)
-        .unwrap();
+    let layout = bundle_entry(&mut archive, "ui_layout.json");
     assert!(!layout.contains("SecretClient"));
     assert!(archive.by_name("settings.sanitized.json").is_err());
     assert!(archive.by_name("encoder_cache.json").is_err());
 
-    let mut proj_json = String::new();
-    archive
-        .by_name("project.sanitized.kerframe.json")
-        .unwrap()
-        .read_to_string(&mut proj_json)
-        .unwrap();
+    let proj_json = bundle_entry(&mut archive, "project.sanitized.kerframe.json");
     assert!(!proj_json.contains("alice_secret"));
     assert!(proj_json.contains("redacted://v1.mp4"));
     assert!(!proj_json.contains(".mp4\"") || proj_json.contains("redacted://v1.mp4"));
 
-    let mut cfg_json = String::new();
-    archive
-        .by_name("export_config.json")
-        .unwrap()
-        .read_to_string(&mut cfg_json)
-        .unwrap();
+    let cfg_json = bundle_entry(&mut archive, "export_config.json");
     assert!(!cfg_json.contains("alice_secret"));
     assert!(cfg_json.contains("redacted://export.mp4"));
+}
 
+#[test]
+fn sanitization_matches_home_case_insensitively() {
     assert_eq!(
         sanitize_text(
             "err in /HOME/DevUser/proj",

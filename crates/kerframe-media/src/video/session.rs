@@ -41,6 +41,13 @@ enum DrainOutcome {
     Flushed,
 }
 
+struct DecodePass<'a> {
+    target: TimeUs,
+    fps_fallback_us: i64,
+    stats: &'a mut DecodeStats,
+    cancel: Option<&'a AtomicBool>,
+}
+
 /// Per-engine decode policy needed while opening one session.
 pub(super) struct VideoOpenConfig<'a> {
     pub(super) allow_hw: bool,
@@ -93,6 +100,17 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), MediaError> {
     Ok(())
 }
 
+fn candidate_is_within_tolerance(
+    candidate: Option<&(AVFrame, TimeUs)>,
+    target: TimeUs,
+    fps_fallback_us: i64,
+) -> bool {
+    candidate.is_some_and(|(_, pts_us)| {
+        let tolerance = fps_fallback_us.max(1).saturating_add(1_000);
+        *pts_us >= target.saturating_sub(tolerance)
+    })
+}
+
 fn scrub_frame_to_video(
     frame: &AVFrame,
     metadata: &AssetMetadata,
@@ -113,6 +131,70 @@ fn scrub_frame_to_video(
     let mut fallback = 0;
     let pts_us = frame_pts_us(frame, time_base, base_us, &mut fallback, fps_fallback_us);
     video_frame_from_av_frame(frame, metadata.color, pts_us.max(0), pool)
+}
+
+struct SessionStreamInfo {
+    stream_index: i32,
+    primary_stream_index: i32,
+    track_id: i32,
+    video_delay: i32,
+    time_base: AVRational,
+    codec_id: ffi::AVCodecID,
+    codecpar: AVCodecParameters,
+    base_us: TimeUs,
+    base_ts: i64,
+    seek_start_ts: i64,
+}
+
+fn resolve_session_streams(
+    format: &AVFormatContextInput,
+    path: &Path,
+    requested_stream: Option<u32>,
+) -> Result<SessionStreamInfo, MediaError> {
+    let format_start_time = format.start_time;
+    let streams = format.streams();
+    let primary_stream_index = select_video_stream(streams)
+        .map(|stream| stream.index)
+        .unwrap_or(-1);
+    let picked = match requested_stream {
+        Some(index) => streams.iter().find(|stream| {
+            u32::try_from(stream.index).ok() == Some(index)
+                && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO
+        }),
+        None => select_video_stream(streams),
+    };
+    let Some(stream) = picked else {
+        return Err(MediaError::Decode(format!(
+            "{} has no video stream",
+            path.display()
+        )));
+    };
+    let time_base = sane_time_base(stream.time_base);
+    let starts_us: Vec<Option<TimeUs>> = streams
+        .iter()
+        .map(|candidate| stream_start_us(candidate.start_time, sane_time_base(candidate.time_base)))
+        .collect();
+    let base_us = container_base_us(format_start_time, starts_us);
+    let base_ts = base_stream_ts(base_us, time_base);
+    let stream_start_ts = if stream.start_time != ffi::AV_NOPTS_VALUE {
+        stream.start_time
+    } else {
+        base_ts
+    };
+    let seek_start_ts = base_ts.min(stream_start_ts).min(0);
+    let codecpar: AVCodecParameters = (*stream.codecpar()).clone();
+    Ok(SessionStreamInfo {
+        stream_index: stream.index,
+        primary_stream_index,
+        track_id: stream.id,
+        video_delay: codecpar.video_delay,
+        time_base,
+        codec_id: codecpar.codec_id,
+        codecpar,
+        base_us,
+        base_ts,
+        seek_start_ts,
+    })
 }
 
 impl VideoSession {
@@ -155,67 +237,9 @@ impl VideoSession {
         let hw_limiter = open_config.hw_limiter;
         let packet_rings = open_config.packet_rings;
         let format = open_media_input(path)?;
-        let format_start_time = format.start_time;
-        let (
-            stream_index,
-            primary_stream_index,
-            track_id,
-            video_delay,
-            time_base,
-            codec_id,
-            codecpar,
-            base_us,
-            base_ts,
-            seek_start_ts,
-        ) = {
-            let streams = format.streams();
-            let primary_stream_index = select_video_stream(streams)
-                .map(|stream| stream.index)
-                .unwrap_or(-1);
-            let picked = match requested_stream {
-                Some(index) => streams.iter().find(|stream| {
-                    u32::try_from(stream.index).ok() == Some(index)
-                        && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO
-                }),
-                None => select_video_stream(streams),
-            };
-            let Some(stream) = picked else {
-                return Err(MediaError::Decode(format!(
-                    "{} has no video stream",
-                    path.display()
-                )));
-            };
-            let time_base = sane_time_base(stream.time_base);
-            let starts_us: Vec<Option<TimeUs>> = streams
-                .iter()
-                .map(|candidate| {
-                    stream_start_us(candidate.start_time, sane_time_base(candidate.time_base))
-                })
-                .collect();
-            let base_us = container_base_us(format_start_time, starts_us);
-            let base_ts = base_stream_ts(base_us, time_base);
-            let stream_start_ts = if stream.start_time != ffi::AV_NOPTS_VALUE {
-                stream.start_time
-            } else {
-                base_ts
-            };
-            let seek_start_ts = base_ts.min(stream_start_ts).min(0);
-            let codecpar: AVCodecParameters = (*stream.codecpar()).clone();
-            (
-                stream.index,
-                primary_stream_index,
-                stream.id,
-                codecpar.video_delay,
-                time_base,
-                codecpar.codec_id,
-                codecpar,
-                base_us,
-                base_ts,
-                seek_start_ts,
-            )
-        };
-        let codec = select_decoder(codec_id, has_alpha, path)?;
-        let policy = resolve_hw_policy(hardware, codec_id, allow_hw, has_alpha);
+        let stream = resolve_session_streams(&format, path, requested_stream)?;
+        let codec = select_decoder(stream.codec_id, has_alpha, path)?;
+        let policy = resolve_hw_policy(hardware, stream.codec_id, allow_hw, has_alpha);
         let (mut effective_hw, backend) = match policy {
             HwDecodePolicy::Auto => (true, None),
             HwDecodePolicy::Backend(backend) => (true, Some(backend)),
@@ -238,8 +262,8 @@ impl VideoSession {
         });
         let opened = open_video_decoder(
             &codec,
-            &codecpar,
-            time_base,
+            &stream.codecpar,
+            stream.time_base,
             effective_hw,
             backend,
             cpu_threads,
@@ -265,15 +289,15 @@ impl VideoSession {
                 None
             },
             decoder: opened.context,
-            stream_index,
-            primary_stream_index,
-            track_id,
-            video_delay,
+            stream_index: stream.stream_index,
+            primary_stream_index: stream.primary_stream_index,
+            track_id: stream.track_id,
+            video_delay: stream.video_delay,
             pts_index: None,
-            time_base,
-            base_us,
-            base_stream_ts: base_ts,
-            seek_start_ts,
+            time_base: stream.time_base,
+            base_us: stream.base_us,
+            base_stream_ts: stream.base_ts,
+            seek_start_ts: stream.seek_start_ts,
             hw_name: opened.hw_name,
             fallback_reason,
             _hw_lease: hw_lease,
@@ -558,6 +582,168 @@ impl VideoSession {
         }
     }
 
+    fn seek_for_target(
+        &mut self,
+        target: TimeUs,
+        from_start: bool,
+        stats: &mut DecodeStats,
+    ) -> bool {
+        if from_start {
+            self.seek_to_start(stats);
+            return true;
+        }
+        let keyframe = self.pts_index.as_ref().map(|index| {
+            index
+                .index_at(target)
+                .and_then(|ordinal| index.previous_keyframe(ordinal))
+                .and_then(|key| index.frame_pts(key))
+        });
+        match keyframe {
+            Some(Some(keyframe_us)) if keyframe_us <= target => {
+                self.seek_to_timestamp(keyframe_us, target, stats)
+            }
+            Some(_) => {
+                // No displayed sync sample before the target (for example an elst cut
+                // before the first indexed I-frame): let AVSEEK_FLAG_BACKWARD find the
+                // preceding container keyframe at the exact request timestamp.
+                self.seek_to_timestamp(target, target, stats)
+            }
+            None => self.seek_to(target, stats),
+        }
+    }
+
+    fn retry_stale_ring(
+        &mut self,
+        stream_error: Option<&MediaError>,
+        ring_stale_retries: &mut u8,
+    ) -> bool {
+        if !stream_error.is_some_and(|error| matches!(error, MediaError::PacketRingStale(_))) {
+            return false;
+        }
+        if *ring_stale_retries == 0 {
+            *ring_stale_retries = 1;
+            self.clear_cursor();
+            self.decoder.flush_buffers();
+            return true;
+        }
+        self.fallback_to_owned_demuxer_transient();
+        self.clear_cursor();
+        self.decoder.flush_buffers();
+        if *ring_stale_retries < 2 {
+            *ring_stale_retries = 2;
+            return true;
+        }
+        false
+    }
+
+    fn collect_candidate(
+        &mut self,
+        pass: &mut DecodePass<'_>,
+        candidate: &mut Option<(AVFrame, TimeUs)>,
+    ) -> Result<Option<MediaError>, MediaError> {
+        let mut stopped_early = false;
+        let mut stream_error = None;
+        if !self.flush_sent {
+            (stopped_early, stream_error) = self.read_packets_until_stopped(pass, candidate)?;
+        }
+        if !stopped_early && stream_error.is_none() && !self.eof {
+            self.flush_and_drain_candidate(pass, candidate, &mut stream_error);
+        }
+        Ok(stream_error)
+    }
+
+    fn read_packets_until_stopped(
+        &mut self,
+        pass: &mut DecodePass<'_>,
+        candidate: &mut Option<(AVFrame, TimeUs)>,
+    ) -> Result<(bool, Option<MediaError>), MediaError> {
+        let mut stopped_early = false;
+        let mut stream_error = None;
+        while !stopped_early {
+            check_cancel(pass.cancel)?;
+            let packet = match self.read_packet(pass.stats) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(err) => {
+                    if !matches!(err, MediaError::PacketRingStale(_)) {
+                        tracing::warn!(error = %err, "failed to read video packet");
+                    }
+                    stream_error = Some(err);
+                    break;
+                }
+            };
+            match self.consume_video_packet(pass, candidate, &packet) {
+                Ok(DrainOutcome::Stopped) => stopped_early = true,
+                Ok(DrainOutcome::Flushed) => {
+                    self.eof = true;
+                    stopped_early = true;
+                }
+                Ok(DrainOutcome::NeedInput) => {}
+                Err(err) => {
+                    stream_error = Some(err);
+                    break;
+                }
+            }
+        }
+        Ok((stopped_early, stream_error))
+    }
+
+    fn consume_video_packet(
+        &mut self,
+        pass: &mut DecodePass<'_>,
+        candidate: &mut Option<(AVFrame, TimeUs)>,
+        packet: &AVPacket,
+    ) -> Result<DrainOutcome, MediaError> {
+        if packet.stream_index != self.stream_index {
+            return Ok(DrainOutcome::NeedInput);
+        }
+        if let Err(err) = self.decoder.send_packet(Some(packet)) {
+            if !self.warned_corrupt_packet {
+                self.warned_corrupt_packet = true;
+                tracing::warn!(error = %err, "corrupt video packet skipped");
+            }
+            return Ok(DrainOutcome::NeedInput);
+        }
+        self.drain_frames(
+            pass.target,
+            pass.fps_fallback_us,
+            candidate,
+            pass.stats,
+            pass.cancel,
+        )
+    }
+
+    fn flush_and_drain_candidate(
+        &mut self,
+        pass: &mut DecodePass<'_>,
+        candidate: &mut Option<(AVFrame, TimeUs)>,
+        stream_error: &mut Option<MediaError>,
+    ) {
+        if !self.flush_sent {
+            match self.decoder.send_packet(None) {
+                Ok(()) => self.flush_sent = true,
+                Err(err) => {
+                    *stream_error = Some(MediaError::Decode(format!(
+                        "failed to flush video decoder: {err}"
+                    )));
+                }
+            }
+        }
+        if self.flush_sent && stream_error.is_none() {
+            match self.drain_frames(
+                pass.target,
+                pass.fps_fallback_us,
+                candidate,
+                pass.stats,
+                pass.cancel,
+            ) {
+                Ok(DrainOutcome::Stopped) | Ok(DrainOutcome::NeedInput) => {}
+                Ok(DrainOutcome::Flushed) => self.eof = true,
+                Err(err) => *stream_error = Some(err),
+            }
+        }
+    }
+
     fn seek_and_decode(
         &mut self,
         target: TimeUs,
@@ -570,112 +756,21 @@ impl VideoSession {
         self.restore_shared_if_requested();
         let mut from_start = false;
         let mut ring_stale_retries = 0u8;
+        let mut pass = DecodePass {
+            target,
+            fps_fallback_us,
+            stats,
+            cancel,
+        };
         loop {
             check_cancel(cancel)?;
             self.clear_cursor();
-            let sought_start = if from_start {
-                self.seek_to_start(stats);
-                true
-            } else {
-                let keyframe = self.pts_index.as_ref().map(|index| {
-                    index
-                        .index_at(target)
-                        .and_then(|ordinal| index.previous_keyframe(ordinal))
-                        .and_then(|key| index.frame_pts(key))
-                });
-                match keyframe {
-                    Some(Some(keyframe_us)) if keyframe_us <= target => {
-                        self.seek_to_timestamp(keyframe_us, target, stats)
-                    }
-                    Some(_) => {
-                        // No displayed sync sample before the target (for example an elst cut
-                        // before the first indexed I-frame): let AVSEEK_FLAG_BACKWARD find the
-                        // preceding container keyframe at the exact request timestamp.
-                        self.seek_to_timestamp(target, target, stats)
-                    }
-                    None => self.seek_to(target, stats),
-                }
-            };
+            let sought_start = self.seek_for_target(target, from_start, pass.stats);
             self.decoder.flush_buffers();
             let mut candidate: Option<(AVFrame, TimeUs)> = None;
-            let mut stopped_early = false;
-            let mut stream_error: Option<MediaError> = None;
-            if !self.flush_sent {
-                while !stopped_early {
-                    check_cancel(cancel)?;
-                    let packet = match self.read_packet(stats) {
-                        Ok(Some(packet)) => packet,
-                        Ok(None) => break,
-                        Err(err) => {
-                            if !matches!(err, MediaError::PacketRingStale(_)) {
-                                tracing::warn!(error = %err, "failed to read video packet");
-                            }
-                            stream_error = Some(err);
-                            break;
-                        }
-                    };
-                    if packet.stream_index != self.stream_index {
-                        continue;
-                    }
-                    if let Err(err) = self.decoder.send_packet(Some(&packet)) {
-                        if !self.warned_corrupt_packet {
-                            self.warned_corrupt_packet = true;
-                            tracing::warn!(error = %err, "corrupt video packet skipped");
-                        }
-                        continue;
-                    }
-                    match self.drain_frames(target, fps_fallback_us, &mut candidate, stats, cancel)
-                    {
-                        Ok(DrainOutcome::Stopped) => stopped_early = true,
-                        Ok(DrainOutcome::Flushed) => {
-                            self.eof = true;
-                            stopped_early = true;
-                        }
-                        Ok(DrainOutcome::NeedInput) => {}
-                        Err(err) => {
-                            stream_error = Some(err);
-                            break;
-                        }
-                    }
-                }
-            }
-            if !stopped_early && stream_error.is_none() && !self.eof {
-                if !self.flush_sent {
-                    match self.decoder.send_packet(None) {
-                        Ok(()) => self.flush_sent = true,
-                        Err(err) => {
-                            stream_error = Some(MediaError::Decode(format!(
-                                "failed to flush video decoder: {err}"
-                            )));
-                        }
-                    }
-                }
-                if self.flush_sent && stream_error.is_none() {
-                    match self.drain_frames(target, fps_fallback_us, &mut candidate, stats, cancel)
-                    {
-                        Ok(DrainOutcome::Stopped) | Ok(DrainOutcome::NeedInput) => {}
-                        Ok(DrainOutcome::Flushed) => self.eof = true,
-                        Err(err) => stream_error = Some(err),
-                    }
-                }
-            }
-            if stream_error
-                .as_ref()
-                .is_some_and(|error| matches!(error, MediaError::PacketRingStale(_)))
-            {
-                if ring_stale_retries == 0 {
-                    ring_stale_retries = 1;
-                    self.clear_cursor();
-                    self.decoder.flush_buffers();
-                    continue;
-                }
-                self.fallback_to_owned_demuxer_transient();
-                self.clear_cursor();
-                self.decoder.flush_buffers();
-                if ring_stale_retries < 2 {
-                    ring_stale_retries = 2;
-                    continue;
-                }
+            let stream_error = self.collect_candidate(&mut pass, &mut candidate)?;
+            if self.retry_stale_ring(stream_error.as_ref(), &mut ring_stale_retries) {
+                continue;
             }
             let seek_missed_target = !from_start
                 && !sought_start
@@ -687,14 +782,10 @@ impl VideoSession {
                 from_start = true;
                 continue;
             }
-            if let Some(err) = stream_error {
-                let candidate_is_valid = candidate.as_ref().is_some_and(|(_, pts_us)| {
-                    let tolerance = fps_fallback_us.max(1).saturating_add(1_000);
-                    *pts_us >= target.saturating_sub(tolerance)
-                });
-                if !candidate_is_valid {
-                    return Err(err);
-                }
+            if let Some(err) = stream_error
+                && !candidate_is_within_tolerance(candidate.as_ref(), target, fps_fallback_us)
+            {
+                return Err(err);
             }
             let Some((frame, pts_us)) = candidate else {
                 return Err(MediaError::Decode(format!(
@@ -727,74 +818,18 @@ impl VideoSession {
         if candidate.is_none() && self.eof {
             return self.reuse_last_frame(target, metadata, pool);
         }
-        let mut stopped_early = false;
-        let mut stream_error: Option<MediaError> = None;
-        if !self.flush_sent {
-            while !stopped_early {
-                check_cancel(cancel)?;
-                let packet = match self.read_packet(stats) {
-                    Ok(Some(packet)) => packet,
-                    Ok(None) => break,
-                    Err(err) => {
-                        if !matches!(err, MediaError::PacketRingStale(_)) {
-                            tracing::warn!(error = %err, "failed to read video packet");
-                        }
-                        stream_error = Some(err);
-                        break;
-                    }
-                };
-                if packet.stream_index != self.stream_index {
-                    continue;
-                }
-                if let Err(err) = self.decoder.send_packet(Some(&packet)) {
-                    if !self.warned_corrupt_packet {
-                        self.warned_corrupt_packet = true;
-                        tracing::warn!(error = %err, "corrupt video packet skipped");
-                    }
-                    continue;
-                }
-                match self.drain_frames(target, fps_fallback_us, &mut candidate, stats, cancel) {
-                    Ok(DrainOutcome::Stopped) => stopped_early = true,
-                    Ok(DrainOutcome::Flushed) => {
-                        self.eof = true;
-                        stopped_early = true;
-                    }
-                    Ok(DrainOutcome::NeedInput) => {}
-                    Err(err) => {
-                        stream_error = Some(err);
-                        break;
-                    }
-                }
-            }
-        }
-        if !stopped_early && stream_error.is_none() && !self.eof {
-            if !self.flush_sent {
-                match self.decoder.send_packet(None) {
-                    Ok(()) => self.flush_sent = true,
-                    Err(err) => {
-                        stream_error = Some(MediaError::Decode(format!(
-                            "failed to flush video decoder: {err}"
-                        )));
-                    }
-                }
-            }
-            if self.flush_sent && stream_error.is_none() {
-                match self.drain_frames(target, fps_fallback_us, &mut candidate, stats, cancel) {
-                    Ok(DrainOutcome::Stopped) | Ok(DrainOutcome::NeedInput) => {}
-                    Ok(DrainOutcome::Flushed) => self.eof = true,
-                    Err(err) => stream_error = Some(err),
-                }
-            }
-        }
+        let mut pass = DecodePass {
+            target,
+            fps_fallback_us,
+            stats,
+            cancel,
+        };
+        let stream_error = self.collect_candidate(&mut pass, &mut candidate)?;
         if let Some(err) = stream_error {
             if matches!(err, MediaError::PacketRingStale(_)) {
                 return Err(err);
             }
-            let candidate_is_valid = candidate.as_ref().is_some_and(|(_, pts_us)| {
-                let tolerance = fps_fallback_us.max(1).saturating_add(1_000);
-                *pts_us >= target.saturating_sub(tolerance)
-            });
-            if !candidate_is_valid {
+            if !candidate_is_within_tolerance(candidate.as_ref(), target, fps_fallback_us) {
                 return Err(err);
             }
         }
@@ -936,6 +971,59 @@ impl VideoSession {
         }
     }
 
+    fn scrub_keyframe_packets(
+        &mut self,
+        target: TimeUs,
+        stats: &mut DecodeStats,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<AVPacket>, MediaError> {
+        let keyframe_anchor = self
+            .pts_index
+            .as_ref()
+            .and_then(|index| index.nearest_keyframe_pts_le(target))
+            .unwrap_or(target);
+        let use_ring = self.try_load_shared_window(target, PACKET_RING_WINDOW_US, true, stats)?;
+        if use_ring {
+            let packet = self.packet_queue.pop_front().ok_or_else(|| {
+                MediaError::Decode("scrub ring returned no keyframe packet".to_owned())
+            })?;
+            return Ok(vec![packet]);
+        }
+        let keyframe_us = keyframe_anchor;
+        let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
+        let seek_ts = seek_target_ts(self.base_us, self.time_base, keyframe_us.saturating_add(1));
+        stats.seeks = stats.seeks.saturating_add(1);
+        let stream_index = self.stream_index;
+        let seek_failed = self
+            .owned_format()
+            .map(|format| format.seek(stream_index, seek_ts, flags).is_err())
+            .unwrap_or(true);
+        if seek_failed {
+            let fallback = self.seek_start_ts;
+            if let Ok(format) = self.owned_format() {
+                let _ = format.seek(stream_index, fallback, flags);
+            }
+            stats.seeks = stats.seeks.saturating_add(1);
+        }
+        let mut found = None;
+        for _ in 0..4096 {
+            check_cancel(cancel)?;
+            let Ok(Some(packet)) = self.owned_format()?.read_packet() else {
+                break;
+            };
+            if packet.stream_index == self.stream_index {
+                let key = i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) != 0;
+                if key {
+                    found = Some(packet);
+                    break;
+                }
+            }
+        }
+        Ok(vec![found.ok_or_else(|| {
+            MediaError::Decode("scrub seek found no keyframe packet".to_owned())
+        })?])
+    }
+
     /// Latest-wins scrub path: seeks to the nearest keyframe from `FramePtsIndex`, flushes the
     /// decoder, sets `AVDISCARD_NONKEY` and decodes exactly one keyframe packet. The next exact
     /// request starts from a clean cursor and decodes from the same keyframe with the full DPB.
@@ -955,53 +1043,7 @@ impl VideoSession {
         let target = target_us.max(0);
         self.restore_shared_if_requested();
         self.clear_cursor();
-        let keyframe_anchor = self
-            .pts_index
-            .as_ref()
-            .and_then(|index| index.nearest_keyframe_pts_le(target))
-            .unwrap_or(target);
-        let use_ring = self.try_load_shared_window(target, PACKET_RING_WINDOW_US, true, stats)?;
-        let packets = if use_ring {
-            let packet = self.packet_queue.pop_front().ok_or_else(|| {
-                MediaError::Decode("scrub ring returned no keyframe packet".to_owned())
-            })?;
-            vec![packet]
-        } else {
-            let keyframe_us = keyframe_anchor;
-            let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
-            let seek_ts =
-                seek_target_ts(self.base_us, self.time_base, keyframe_us.saturating_add(1));
-            stats.seeks = stats.seeks.saturating_add(1);
-            let stream_index = self.stream_index;
-            let seek_failed = self
-                .owned_format()
-                .map(|format| format.seek(stream_index, seek_ts, flags).is_err())
-                .unwrap_or(true);
-            if seek_failed {
-                let fallback = self.seek_start_ts;
-                if let Ok(format) = self.owned_format() {
-                    let _ = format.seek(stream_index, fallback, flags);
-                }
-                stats.seeks = stats.seeks.saturating_add(1);
-            }
-            let mut found = None;
-            for _ in 0..4096 {
-                check_cancel(cancel)?;
-                let Ok(Some(packet)) = self.owned_format()?.read_packet() else {
-                    break;
-                };
-                if packet.stream_index == self.stream_index {
-                    let key = i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) != 0;
-                    if key {
-                        found = Some(packet);
-                        break;
-                    }
-                }
-            }
-            vec![found.ok_or_else(|| {
-                MediaError::Decode("scrub seek found no keyframe packet".to_owned())
-            })?]
-        };
+        let packets = self.scrub_keyframe_packets(target, stats, cancel)?;
         self.decoder.flush_buffers();
         // SAFETY: decoder is an owned, opened AVCodecContext used only by this session thread.
         unsafe {
@@ -1233,7 +1275,7 @@ pub(super) fn decode_first_frame(
         }
         match decoder.receive_frame() {
             Ok(frame) => return video_frame_from_av_frame(&frame, fallback_color, 0, pool),
-            Err(RsmpegError::DecoderDrainError) => continue,
+            Err(RsmpegError::DecoderDrainError) => {}
             Err(err) => {
                 tracing::warn!(path = %path.display(), error = %err, "failed to decode image frame");
                 return Err(MediaError::Decode(format!(

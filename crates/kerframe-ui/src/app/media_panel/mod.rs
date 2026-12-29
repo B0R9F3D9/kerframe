@@ -356,6 +356,330 @@ impl MediaListModel<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MediaCellBox {
+    row: usize,
+    col: usize,
+    x: f32,
+    y: f32,
+    width: f32,
+    row_width: f32,
+    height: f32,
+    grid: bool,
+    selected: bool,
+    hovered: bool,
+    hover_zone: u8,
+}
+
+impl MediaListModel<'_> {
+    fn draw_bin_row(
+        &self,
+        frame: &mut iced::widget::canvas::Frame,
+        row: &super::media_model::MediaRow,
+        row_index: usize,
+        row_top: f32,
+        width: f32,
+        id: &MediaBinId,
+        name: &str,
+    ) {
+        let s = self.tokens.ui_scale;
+        let height = self.row_height(row_index, width);
+        let selected = self.selected_bin.as_ref() == Some(id);
+        if selected {
+            frame.fill_rectangle(
+                Point::new(0.0, row_top),
+                iced::Size::new(width, height),
+                self.tokens.ui.bg_hover.to_iced(),
+            );
+        }
+        if self.renaming_bin == Some(id) {
+            return;
+        }
+        let indent = row.depth as f32 * 10.0 * s;
+        let label = if row.cells.is_empty() {
+            format!("  {name}")
+        } else {
+            format!("▸ {name}")
+        };
+        super::browser::list::draw_text_line(
+            frame,
+            &label,
+            Point::new(6.0 * s + indent, row_top + 5.0 * s),
+            width - indent - 12.0 * s,
+            style::FONT_HUD * s,
+            fonts::GEIST,
+            if selected {
+                self.tokens.ui.accent.to_iced()
+            } else {
+                self.tokens.ui.text_primary.to_iced()
+            },
+        );
+    }
+
+    fn draw_media_cell(
+        &self,
+        frame: &mut iced::widget::canvas::Frame,
+        cell: MediaCellBox,
+        asset: &Asset,
+    ) {
+        self.draw_media_selection(frame, cell);
+        self.draw_media_thumbnail(frame, cell, asset);
+        match self.rows.view {
+            ViewMode::Grid => self.draw_media_grid_caption(frame, cell, asset),
+            ViewMode::List => self.draw_media_list_caption(frame, cell, asset),
+            ViewMode::Table => self.draw_media_table_caption(frame, cell, asset),
+        }
+    }
+
+    fn draw_media_selection(&self, frame: &mut iced::widget::canvas::Frame, cell: MediaCellBox) {
+        let s = self.tokens.ui_scale;
+        if cell.selected || cell.hovered {
+            frame.fill_rectangle(
+                Point::new(cell.x, cell.y),
+                iced::Size::new(cell.width, cell.height),
+                if cell.selected {
+                    self.tokens.ui.bg_hover
+                } else {
+                    self.tokens.ui.bg_surface
+                }
+                .to_iced(),
+            );
+        }
+        if cell.selected && cell.grid {
+            super::browser::list::grid_border(
+                frame,
+                Rectangle {
+                    x: cell.x,
+                    y: cell.y,
+                    width: cell.width,
+                    height: cell.height,
+                },
+                self.tokens,
+            );
+        } else if cell.selected {
+            frame.fill_rectangle(
+                Point::new(cell.x, cell.y),
+                iced::Size::new(2.0 * s, cell.height),
+                self.tokens.ui.accent.to_iced(),
+            );
+        }
+    }
+
+    fn draw_media_thumbnail(
+        &self,
+        frame: &mut iced::widget::canvas::Frame,
+        cell: MediaCellBox,
+        asset: &Asset,
+    ) {
+        let s = self.tokens.ui_scale;
+        let Some(box_rect) = self.asset_box(cell.row, cell.col, cell.row_width) else {
+            return;
+        };
+        super::browser::list::thumbnail_box(frame, box_rect, cell.y, self.tokens);
+        let show_icon = if asset.kind.is_visual() {
+            !self
+                .cell_ref(cell.row, cell.col)
+                .is_some_and(|card| self.cards.has_tile(&card, cell.hover_zone))
+        } else {
+            true
+        };
+        if !show_icon {
+            return;
+        }
+        let icon_size = if self.rows.view == ViewMode::Table {
+            12.0 * s
+        } else {
+            16.0 * s
+        };
+        let scale = icon_size / 16.0;
+        super::browser::list::asset_icon(
+            frame,
+            asset.kind,
+            Point::new(
+                box_rect.x + (box_rect.width - icon_size) * 0.5,
+                cell.y + box_rect.y + (box_rect.height - icon_size) * 0.5,
+            ),
+            scale,
+            self.tokens,
+        );
+    }
+
+    fn media_caption_parts(
+        &self,
+        asset: &Asset,
+    ) -> (String, u32, &'static str, &'static str, bool) {
+        let name = asset_display_name(asset);
+        let count = self.rows.usage.get(&asset.id).copied().unwrap_or(0);
+        let proxy = if self.proxy_assets.contains(&asset.id) {
+            " Proxy"
+        } else {
+            ""
+        };
+        let vfr = if asset.metadata.is_vfr { " VFR" } else { "" };
+        let missing = asset.status == kerframe_core::AssetStatus::MissingMedia;
+        (name, count, proxy, vfr, missing)
+    }
+
+    fn media_caption_color(&self, cell: MediaCellBox, missing: bool) -> iced::Color {
+        if missing {
+            self.tokens.ui.danger.to_iced()
+        } else if cell.selected {
+            self.tokens.ui.accent.to_iced()
+        } else {
+            self.tokens.ui.text_secondary.to_iced()
+        }
+    }
+
+    fn media_caption_text(&self, asset: &Asset) -> String {
+        let (name, count, proxy, vfr, missing) = self.media_caption_parts(asset);
+        format!(
+            "{name} ×{count}{proxy}{vfr}{}",
+            if missing { " (missing)" } else { "" }
+        )
+    }
+
+    fn draw_media_grid_caption(
+        &self,
+        frame: &mut iced::widget::canvas::Frame,
+        cell: MediaCellBox,
+        asset: &Asset,
+    ) {
+        let s = self.tokens.ui_scale;
+        let label = self.media_caption_text(asset);
+        let missing = asset.status == kerframe_core::AssetStatus::MissingMedia;
+        super::browser::list::draw_text_line(
+            frame,
+            &label,
+            Point::new(cell.x + 4.0 * s, cell.y + cell.height - 21.0 * s),
+            cell.width - 8.0 * s,
+            style::FONT_HUD * s,
+            fonts::GEIST,
+            self.media_caption_color(cell, missing),
+        );
+    }
+
+    fn draw_media_list_caption(
+        &self,
+        frame: &mut iced::widget::canvas::Frame,
+        cell: MediaCellBox,
+        asset: &Asset,
+    ) {
+        let s = self.tokens.ui_scale;
+        let missing = asset.status == kerframe_core::AssetStatus::MissingMedia;
+        let color = self.media_caption_color(cell, missing);
+        let label = self.media_caption_text(asset);
+        super::browser::list::draw_text_line(
+            frame,
+            &label,
+            Point::new(cell.x + 66.0 * s, cell.y + 4.0 * s),
+            cell.width - 70.0 * s,
+            style::FONT_HUD * s,
+            fonts::GEIST,
+            color,
+        );
+        let stats = self.asset_stats(asset);
+        let name = asset_display_name(asset);
+        let ext = Path::new(&name)
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_uppercase();
+        let mut parts = Vec::new();
+        if !missing && stats.0 > 0 {
+            parts.push(super::browser::list::file_size(stats.0));
+        }
+        if !ext.is_empty() {
+            parts.push(ext);
+        }
+        if asset.kind == AssetKind::Video
+            && let Some(fps) = asset.metadata.fps
+        {
+            parts.push(format!("{:.2} fps", fps.as_f64()));
+        }
+        match asset.kind {
+            AssetKind::Image => {
+                if asset.metadata.width > 0 && asset.metadata.height > 0 {
+                    parts.push(format!(
+                        "{}×{}",
+                        asset.metadata.width, asset.metadata.height
+                    ));
+                }
+            }
+            AssetKind::Video | AssetKind::Audio | AssetKind::ImageSequence => {
+                parts.push(format!("{:.2}s", asset.metadata.duration_us as f64 / 1e6));
+            }
+            AssetKind::Lut => {}
+        }
+        super::browser::list::draw_text_line(
+            frame,
+            &parts.join(" · "),
+            Point::new(cell.x + 66.0 * s, cell.y + 18.0 * s),
+            cell.width - 70.0 * s,
+            style::FONT_HUD * s,
+            fonts::GEIST_MONO,
+            color,
+        );
+    }
+
+    fn draw_media_table_caption(
+        &self,
+        frame: &mut iced::widget::canvas::Frame,
+        cell: MediaCellBox,
+        asset: &Asset,
+    ) {
+        let s = self.tokens.ui_scale;
+        let (name, count, proxy, vfr, missing) = self.media_caption_parts(asset);
+        let color = self.media_caption_color(cell, missing);
+        let name_width = (MEDIA_TABLE_COLUMNS[0].0 * cell.row_width - 38.0 * s).max(0.0);
+        super::browser::list::draw_text_line(
+            frame,
+            &format!("{name}{proxy}{vfr}"),
+            Point::new(cell.x + 36.0 * s, cell.y + 4.0 * s),
+            name_width,
+            style::FONT_HUD * s,
+            fonts::GEIST,
+            color,
+        );
+        let stats = self.asset_stats(asset);
+        let size = if missing || stats.0 == 0 {
+            "—".to_owned()
+        } else {
+            super::browser::list::file_size(stats.0)
+        };
+        let info = match asset.kind {
+            AssetKind::Image => {
+                if asset.metadata.width > 0 && asset.metadata.height > 0 {
+                    format!("{}×{}", asset.metadata.width, asset.metadata.height)
+                } else {
+                    "—".to_owned()
+                }
+            }
+            AssetKind::Lut => "—".to_owned(),
+            _ => format!("{:.2}s", asset.metadata.duration_us as f64 / 1e6),
+        };
+        let cells = [
+            size,
+            asset_kind_label(asset.kind).to_owned(),
+            info,
+            format!("×{count}"),
+        ];
+        let mut offset = MEDIA_TABLE_COLUMNS[0].0;
+        for (index, label) in cells.into_iter().enumerate() {
+            let span = MEDIA_TABLE_COLUMNS[index + 1].0;
+            super::browser::list::draw_text_line(
+                frame,
+                &label,
+                Point::new(offset * cell.row_width + 4.0 * s, cell.y + 5.0 * s),
+                (span * cell.row_width - 8.0 * s).max(0.0),
+                10.0 * s,
+                fonts::GEIST_MONO,
+                self.tokens.ui.text_secondary.to_iced(),
+            );
+            offset += span;
+        }
+    }
+}
+
 impl MediaListModel<'_> {
     fn asset_stats(&self, asset: &Asset) -> (u64, i64) {
         self.rows
@@ -586,36 +910,7 @@ impl CardListModel for MediaListModel<'_> {
         let height = self.row_height(row_index, width);
         match &row.kind {
             MediaRowKind::Bin { id, name } => {
-                let selected = self.selected_bin.as_ref() == Some(id);
-                if selected {
-                    frame.fill_rectangle(
-                        Point::new(0.0, row_top),
-                        iced::Size::new(width, height),
-                        self.tokens.ui.bg_hover.to_iced(),
-                    );
-                }
-                let renaming = self.renaming_bin == Some(id);
-                if !renaming {
-                    let indent = row.depth as f32 * 10.0 * s;
-                    let label = if row.cells.is_empty() {
-                        format!("  {name}")
-                    } else {
-                        format!("▸ {name}")
-                    };
-                    super::browser::list::draw_text_line(
-                        frame,
-                        &label,
-                        Point::new(6.0 * s + indent, row_top + 5.0 * s),
-                        width - indent - 12.0 * s,
-                        style::FONT_HUD * s,
-                        fonts::GEIST,
-                        if selected {
-                            self.tokens.ui.accent.to_iced()
-                        } else {
-                            self.tokens.ui.text_primary.to_iced()
-                        },
-                    );
-                }
+                self.draw_bin_row(frame, row, row_index, row_top, width, id, name);
             }
             MediaRowKind::Assets => {
                 let view = self.rows.view;
@@ -632,213 +927,22 @@ impl CardListModel for MediaListModel<'_> {
                     let gap = 4.0 * s;
                     let x = col as f32 * (cell_width + gap);
                     if let Some(asset) = self.project.project().find_asset(id) {
-                        let selected = self.selected_asset == Some(id);
-                        let hovered = hover.is_some_and(|(hover_col, _)| hover_col == col);
-                        if selected {
-                            frame.fill_rectangle(
-                                Point::new(x, row_top),
-                                iced::Size::new(cell_width, height),
-                                self.tokens.ui.bg_hover.to_iced(),
-                            );
-                        } else if hovered {
-                            frame.fill_rectangle(
-                                Point::new(x, row_top),
-                                iced::Size::new(cell_width, height),
-                                self.tokens.ui.bg_surface.to_iced(),
-                            );
-                        }
-                        if selected && grid {
-                            super::browser::list::grid_border(
-                                frame,
-                                Rectangle {
-                                    x,
-                                    y: row_top,
-                                    width: cell_width,
-                                    height,
-                                },
-                                self.tokens,
-                            );
-                        } else if selected {
-                            frame.fill_rectangle(
-                                Point::new(x, row_top),
-                                iced::Size::new(2.0 * s, height),
-                                self.tokens.ui.accent.to_iced(),
-                            );
-                        }
-                        let missing = asset.status == kerframe_core::AssetStatus::MissingMedia;
-                        let color = if missing {
-                            self.tokens.ui.danger.to_iced()
-                        } else if selected {
-                            self.tokens.ui.accent.to_iced()
-                        } else {
-                            self.tokens.ui.text_secondary.to_iced()
+                        let cell = MediaCellBox {
+                            row: row_index,
+                            col,
+                            x,
+                            y: row_top,
+                            width: cell_width,
+                            row_width: width,
+                            height,
+                            grid,
+                            selected: self.selected_asset == Some(id),
+                            hovered: hover.is_some_and(|(hover_col, _)| hover_col == col),
+                            hover_zone: hover
+                                .filter(|(c, _)| *c == col)
+                                .map_or(0, |(_, zone)| zone),
                         };
-                        let name = asset_display_name(asset);
-                        let count = self.rows.usage.get(id).copied().unwrap_or(0);
-                        let proxy = if self.proxy_assets.contains(id) {
-                            " Proxy"
-                        } else {
-                            ""
-                        };
-                        let vfr = if asset.metadata.is_vfr { " VFR" } else { "" };
-                        let box_rect = self.asset_box(row_index, col, width);
-                        if let Some(box_rect) = box_rect {
-                            super::browser::list::thumbnail_box(
-                                frame,
-                                box_rect,
-                                row_top,
-                                self.tokens,
-                            );
-                            let show_icon = if asset.kind.is_visual() {
-                                let zone =
-                                    hover.filter(|(c, _)| *c == col).map_or(0, |(_, zone)| zone);
-                                !self
-                                    .cell_ref(row_index, col)
-                                    .is_some_and(|card| self.cards.has_tile(&card, zone))
-                            } else {
-                                true
-                            };
-                            if show_icon {
-                                let icon_size = if view == ViewMode::Table {
-                                    12.0 * s
-                                } else {
-                                    16.0 * s
-                                };
-                                let scale = icon_size / 16.0;
-                                super::browser::list::asset_icon(
-                                    frame,
-                                    asset.kind,
-                                    Point::new(
-                                        box_rect.x + (box_rect.width - icon_size) * 0.5,
-                                        row_top + box_rect.y + (box_rect.height - icon_size) * 0.5,
-                                    ),
-                                    scale,
-                                    self.tokens,
-                                );
-                            }
-                        }
-                        if view == ViewMode::Grid {
-                            super::browser::list::draw_text_line(
-                                frame,
-                                &format!(
-                                    "{name} ×{count}{proxy}{vfr}{}",
-                                    if missing { " (missing)" } else { "" }
-                                ),
-                                Point::new(x + 4.0 * s, row_top + height - 21.0 * s),
-                                cell_width - 8.0 * s,
-                                style::FONT_HUD * s,
-                                fonts::GEIST,
-                                color,
-                            );
-                        } else if view == ViewMode::List {
-                            super::browser::list::draw_text_line(
-                                frame,
-                                &format!(
-                                    "{name} ×{count}{proxy}{vfr}{}",
-                                    if missing { " (missing)" } else { "" }
-                                ),
-                                Point::new(x + 66.0 * s, row_top + 4.0 * s),
-                                cell_width - 70.0 * s,
-                                style::FONT_HUD * s,
-                                fonts::GEIST,
-                                color,
-                            );
-                            let stats = self.asset_stats(asset);
-                            let ext = Path::new(&name)
-                                .extension()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_uppercase();
-                            let mut parts = Vec::new();
-                            if !missing && stats.0 > 0 {
-                                parts.push(super::browser::list::file_size(stats.0));
-                            }
-                            if !ext.is_empty() {
-                                parts.push(ext);
-                            }
-                            if asset.kind == AssetKind::Video
-                                && let Some(fps) = asset.metadata.fps
-                            {
-                                parts.push(format!("{:.2} fps", fps.as_f64()));
-                            }
-                            match asset.kind {
-                                AssetKind::Image => {
-                                    if asset.metadata.width > 0 && asset.metadata.height > 0 {
-                                        parts.push(format!(
-                                            "{}×{}",
-                                            asset.metadata.width, asset.metadata.height
-                                        ));
-                                    }
-                                }
-                                AssetKind::Video | AssetKind::Audio | AssetKind::ImageSequence => {
-                                    parts.push(format!(
-                                        "{:.2}s",
-                                        asset.metadata.duration_us as f64 / 1e6
-                                    ));
-                                }
-                                AssetKind::Lut => {}
-                            }
-                            super::browser::list::draw_text_line(
-                                frame,
-                                &parts.join(" · "),
-                                Point::new(x + 66.0 * s, row_top + 18.0 * s),
-                                cell_width - 70.0 * s,
-                                style::FONT_HUD * s,
-                                fonts::GEIST_MONO,
-                                color,
-                            );
-                        } else {
-                            let name_width = (MEDIA_TABLE_COLUMNS[0].0 * width - 38.0 * s).max(0.0);
-                            super::browser::list::draw_text_line(
-                                frame,
-                                &format!("{name}{proxy}{vfr}"),
-                                Point::new(x + 36.0 * s, row_top + 4.0 * s),
-                                name_width,
-                                style::FONT_HUD * s,
-                                fonts::GEIST,
-                                color,
-                            );
-                            let stats = self.asset_stats(asset);
-                            let size = if missing || stats.0 == 0 {
-                                "—".to_owned()
-                            } else {
-                                super::browser::list::file_size(stats.0)
-                            };
-                            let info = match asset.kind {
-                                AssetKind::Image => {
-                                    if asset.metadata.width > 0 && asset.metadata.height > 0 {
-                                        format!(
-                                            "{}×{}",
-                                            asset.metadata.width, asset.metadata.height
-                                        )
-                                    } else {
-                                        "—".to_owned()
-                                    }
-                                }
-                                AssetKind::Lut => "—".to_owned(),
-                                _ => format!("{:.2}s", asset.metadata.duration_us as f64 / 1e6),
-                            };
-                            let cells = [
-                                size,
-                                asset_kind_label(asset.kind).to_owned(),
-                                info,
-                                format!("×{count}"),
-                            ];
-                            let mut offset = MEDIA_TABLE_COLUMNS[0].0;
-                            for (index, label) in cells.into_iter().enumerate() {
-                                let span = MEDIA_TABLE_COLUMNS[index + 1].0;
-                                super::browser::list::draw_text_line(
-                                    frame,
-                                    &label,
-                                    Point::new(offset * width + 4.0 * s, row_top + 5.0 * s),
-                                    (span * width - 8.0 * s).max(0.0),
-                                    10.0 * s,
-                                    fonts::GEIST_MONO,
-                                    self.tokens.ui.text_secondary.to_iced(),
-                                );
-                                offset += span;
-                            }
-                        }
+                        self.draw_media_cell(frame, cell, asset);
                     }
                 }
             }
@@ -1091,22 +1195,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn table_mode_sorts_assets_by_size_and_keeps_columns_hit_testable()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use iced::advanced::layout;
-        use iced::advanced::widget::Tree;
-        let temp = tempfile::tempdir()?;
-        let small = temp.path().join("small.mp4");
-        let medium = temp.path().join("medium.wav");
-        let large = temp.path().join("large.mp4");
+    fn seed_table_assets(app: &mut App, temp: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let small = temp.join("small.mp4");
+        let medium = temp.join("medium.wav");
+        let large = temp.join("large.mp4");
         std::fs::write(&small, vec![0u8; 10])?;
         std::fs::write(&medium, vec![0u8; 20])?;
         std::fs::write(&large, vec![0u8; 30])?;
-        let mut app =
-            test_app_with_project(Project::new(kerframe_core::CanvasSettings::default()))?;
         add_asset(
-            &mut app,
+            app,
             "small",
             AssetKind::Video,
             &small,
@@ -1118,7 +1215,7 @@ mod tests {
             },
         )?;
         add_asset(
-            &mut app,
+            app,
             "medium",
             AssetKind::Audio,
             &medium,
@@ -1135,7 +1232,7 @@ mod tests {
             },
         )?;
         add_asset(
-            &mut app,
+            app,
             "large",
             AssetKind::Video,
             &large,
@@ -1146,6 +1243,18 @@ mod tests {
                 ..Default::default()
             },
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn table_mode_sorts_assets_by_size_and_keeps_columns_hit_testable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iced::advanced::layout;
+        use iced::advanced::widget::Tree;
+        let temp = tempfile::tempdir()?;
+        let mut app =
+            test_app_with_project(Project::new(kerframe_core::CanvasSettings::default()))?;
+        seed_table_assets(&mut app, temp.path())?;
         let _ = app
             .browser
             .handle_event(crate::app::browser::Event::MediaView(ViewMode::Table));

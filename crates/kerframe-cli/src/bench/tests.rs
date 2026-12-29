@@ -1,6 +1,17 @@
 //! Tests for synthetic benchmark rendering.
 
-use super::*;
+use kerframe_core::{
+    EncoderInfo, EncoderSpeed, ExportPixelFormat, RateControl, RateControlKind, Rational,
+};
+use kerframe_render::{BenchOutputFormat, Compositor, RenderDevice};
+
+use super::Scene;
+use super::encoder::{
+    bench_format, export_pixel_format, input_rate_control, select_bench_encoder,
+    source_pixel_candidates,
+};
+use super::report::{compute_percentiles, format_bench_report};
+use super::synthetic::{build_synthetic_scene, execute_bench_on_gpu, motion_phase};
 
 #[test]
 fn phase_reverses_without_jumps() {

@@ -128,6 +128,108 @@ impl State {
     }
 }
 
+impl<M> ChannelField<'_, M> {
+    fn handle_editing_event(
+        &mut self,
+        event: &iced::Event,
+        inside: bool,
+        shell: &mut Shell<'_, M>,
+    ) -> bool {
+        if let iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) = event
+        {
+            shell.publish((self.on_event)(ColorPickerEvent::ChannelTextCancel));
+            shell.capture_event();
+            return true;
+        }
+        if let iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
+            && !inside
+        {
+            shell.publish((self.on_event)(ColorPickerEvent::ChannelTextSubmit {
+                channel: self.channel,
+            }));
+            shell.request_redraw();
+            return true;
+        }
+        false
+    }
+
+    fn handle_press(&mut self, state: &mut State, cursor: mouse::Cursor, shell: &mut Shell<'_, M>) {
+        let Some(position) = cursor.position() else {
+            return;
+        };
+        state.drag = Some(ChannelDrag {
+            start: position,
+            start_value: self.value,
+            start_hsva: self.hsva,
+            current_value: self.value,
+            current_hsva: self.hsva,
+            moved: false,
+        });
+        state.pending_cursor = None;
+        state.wheel = Wheel::default();
+        shell.request_redraw();
+        shell.capture_event();
+    }
+
+    fn handle_wheel(&self, state: &mut State, delta: mouse::ScrollDelta, shell: &mut Shell<'_, M>) {
+        if let Some(forward) = state.wheel.direction(delta) {
+            let direction = if forward { -1.0 } else { 1.0 };
+            let next_value = quantize(self.channel, self.mode, self.value + direction);
+            let next_hsva = self
+                .channel
+                .apply_display_value(self.hsva, self.mode, next_value);
+            if !same_hsva(next_hsva, self.hsva) {
+                shell.publish((self.on_event)(ColorPickerEvent::ChannelCommit {
+                    channel: self.channel,
+                    hsva: next_hsva,
+                    gesture: false,
+                }));
+            }
+        }
+    }
+
+    fn handle_redraw(&mut self, state: &mut State, shell: &mut Shell<'_, M>) {
+        if state.apply_pending(self)
+            && let Some(drag) = state.drag.as_ref()
+        {
+            shell.publish((self.on_event)(ColorPickerEvent::ChannelPreview {
+                channel: self.channel,
+                hsva: drag.current_hsva,
+            }));
+        }
+    }
+
+    fn handle_release(
+        &mut self,
+        state: &mut State,
+        event: &iced::Event,
+        inside: bool,
+        shell: &mut Shell<'_, M>,
+    ) {
+        state.apply_pending(self);
+        let Some(drag) = state.drag.take() else {
+            return;
+        };
+        state.pending_cursor = None;
+        if drag.moved {
+            shell.publish((self.on_event)(ColorPickerEvent::ChannelCommit {
+                channel: self.channel,
+                hsva: drag.current_hsva,
+                gesture: true,
+            }));
+        } else if inside && matches!(event, iced::Event::Mouse(_)) {
+            shell.publish((self.on_event)(ColorPickerEvent::ChannelBeginText {
+                channel: self.channel,
+            }));
+        }
+        shell.request_redraw();
+        shell.capture_event();
+    }
+}
+
 impl<M> Widget<M, Theme, iced::Renderer> for ChannelField<'_, M> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -206,73 +308,30 @@ impl<M> Widget<M, Theme, iced::Renderer> for ChannelField<'_, M> {
             .is_some_and(|position| bounds.contains(position) && viewport.contains(position));
 
         if self.editing {
-            if let iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                ..
-            }) = event
-            {
-                shell.publish((self.on_event)(ColorPickerEvent::ChannelTextCancel));
-                shell.capture_event();
-                return;
+            if !self.handle_editing_event(event, inside, shell) {
+                self.input.as_widget_mut().update(
+                    &mut tree.children[0],
+                    event,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
             }
-            if let iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
-                && !inside
-            {
-                shell.publish((self.on_event)(ColorPickerEvent::ChannelTextSubmit {
-                    channel: self.channel,
-                }));
-                shell.request_redraw();
-                return;
-            }
-            self.input.as_widget_mut().update(
-                &mut tree.children[0],
-                event,
-                layout,
-                cursor,
-                renderer,
-                clipboard,
-                shell,
-                viewport,
-            );
             return;
         }
 
         match event {
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if inside => {
-                let Some(position) = cursor.position() else {
-                    return;
-                };
-                state.drag = Some(ChannelDrag {
-                    start: position,
-                    start_value: self.value,
-                    start_hsva: self.hsva,
-                    current_value: self.value,
-                    current_hsva: self.hsva,
-                    moved: false,
-                });
-                state.pending_cursor = None;
-                state.wheel = Wheel::default();
-                shell.request_redraw();
-                shell.capture_event();
+                self.handle_press(state, cursor, shell);
             }
             iced::Event::Mouse(mouse::Event::WheelScrolled { delta })
                 if inside && state.drag.is_none() =>
             {
                 shell.capture_event();
-                if let Some(forward) = state.wheel.direction(*delta) {
-                    let direction = if forward { -1.0 } else { 1.0 };
-                    let next_value = quantize(self.channel, self.mode, self.value + direction);
-                    let next_hsva = self
-                        .channel
-                        .apply_display_value(self.hsva, self.mode, next_value);
-                    if !same_hsva(next_hsva, self.hsva) {
-                        shell.publish((self.on_event)(ColorPickerEvent::ChannelCommit {
-                            channel: self.channel,
-                            hsva: next_hsva,
-                            gesture: false,
-                        }));
-                    }
-                }
+                self.handle_wheel(state, *delta, shell);
             }
             iced::Event::Mouse(mouse::Event::CursorMoved { position }) if state.drag.is_some() => {
                 state.pending_cursor = Some(*position);
@@ -282,37 +341,13 @@ impl<M> Widget<M, Theme, iced::Renderer> for ChannelField<'_, M> {
             iced::Event::Window(iced::window::Event::RedrawRequested(_))
                 if state.drag.is_some() =>
             {
-                if state.apply_pending(self)
-                    && let Some(drag) = state.drag.as_ref()
-                {
-                    shell.publish((self.on_event)(ColorPickerEvent::ChannelPreview {
-                        channel: self.channel,
-                        hsva: drag.current_hsva,
-                    }));
-                }
+                self.handle_redraw(state, shell);
             }
             iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | iced::Event::Window(iced::window::Event::Unfocused)
                 if state.drag.is_some() =>
             {
-                state.apply_pending(self);
-                let Some(drag) = state.drag.take() else {
-                    return;
-                };
-                state.pending_cursor = None;
-                if drag.moved {
-                    shell.publish((self.on_event)(ColorPickerEvent::ChannelCommit {
-                        channel: self.channel,
-                        hsva: drag.current_hsva,
-                        gesture: true,
-                    }));
-                } else if inside && matches!(event, iced::Event::Mouse(_)) {
-                    shell.publish((self.on_event)(ColorPickerEvent::ChannelBeginText {
-                        channel: self.channel,
-                    }));
-                }
-                shell.request_redraw();
-                shell.capture_event();
+                self.handle_release(state, event, inside, shell);
             }
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),

@@ -359,14 +359,32 @@ fn load_restart_session(
     Ok((recovered, candidate.session_dir))
 }
 
-fn run_editor(
-    args: &EditorArgs,
-    recovery_snapshot: &Arc<ArcSwapOption<ProjectSnapshot>>,
-    recovery_target: &Arc<ArcSwapOption<ActiveRecoveryTarget>>,
-    diag_paths: &diagnostics::DiagnosticPaths,
-    current_log: &Path,
-) -> Result<()> {
+fn load_editor_project(path: &Path) -> Result<kerframe_core::Project> {
+    let error = match kerframe_core::load_project_file(path) {
+        Ok(project) => return Ok(project),
+        Err(error) => error,
+    };
+
+    let root = kerframe_core::default_recovery_root();
+    let candidates = kerframe_core::scan_recovery_candidates(&root, Some(path));
+    if candidates.is_empty() {
+        return Err(error).with_context(|| format!("failed to load project {}", path.display()));
+    }
+
+    tracing::warn!(
+        %error,
+        recovery_candidates = candidates.len(),
+        "project could not be loaded; showing recovery choices"
+    );
+
+    Ok(kerframe_core::Project::new(
+        kerframe_core::CanvasSettings::default(),
+    ))
+}
+
+fn editor_options(args: &EditorArgs) -> Result<(kerframe_ui::app::EditorOptions, Option<PathBuf>)> {
     let started = std::time::Instant::now();
+
     let restart = std::env::var_os("KERFRAME_RECOVERY_SESSION").filter(|value| !value.is_empty());
     let (project, project_dir, option_project_path, restart_session) = if let Some(id) = restart {
         let (recovered, session) =
@@ -377,25 +395,7 @@ fn run_editor(
     } else {
         let (project, dir) = match &args.project {
             Some(path) => {
-                let loaded = match kerframe_core::load_project_file(path) {
-                    Ok(project) => project,
-                    Err(error) => {
-                        let recovery_root = kerframe_core::default_recovery_root();
-                        let candidates =
-                            kerframe_core::scan_recovery_candidates(&recovery_root, Some(path));
-                        if candidates.is_empty() {
-                            return Err(error).with_context(|| {
-                                format!("failed to load project {}", path.display())
-                            });
-                        }
-                        tracing::warn!(
-                            %error,
-                            recovery_candidates = candidates.len(),
-                            "project could not be loaded; showing recovery choices"
-                        );
-                        kerframe_core::Project::new(kerframe_core::CanvasSettings::default())
-                    }
-                };
+                let loaded = load_editor_project(path)?;
                 (
                     loaded,
                     Some(
@@ -412,6 +412,7 @@ fn run_editor(
         };
         (project, dir, args.project.clone(), None)
     };
+
     if option_project_path.is_some() {
         tracing::info!(
             background = false,
@@ -422,26 +423,6 @@ fn run_editor(
             "project_loaded"
         );
     }
-    let recovery_project_dir = project_dir.clone();
-    let audio_project = project.clone();
-    let audio_dir = project_dir.clone();
-    let playback_factory: kerframe_ui::app::PlaybackFactory =
-        Box::new(move |shared_packet_rings| {
-            #[cfg(feature = "playback")]
-            {
-                kerframe_cli::project_playback_with_shared_packet_rings(
-                    Arc::new(audio_project),
-                    audio_dir,
-                    shared_packet_rings,
-                )
-                .map_err(|error| error.to_string())
-            }
-            #[cfg(not(feature = "playback"))]
-            {
-                let _ = (audio_project, audio_dir, shared_packet_rings);
-                Err("audio playback feature is disabled".to_owned())
-            }
-        });
 
     let options = kerframe_ui::app::EditorOptions {
         project,
@@ -450,33 +431,18 @@ fn run_editor(
         playback: None,
         playback_error: None,
     };
-    let device_lost_outcome: Arc<Mutex<Option<EditorDeviceLostOutcome>>> =
-        Arc::new(Mutex::new(None));
-    let can_restart = std::env::var_os("KERFRAME_UI_RESTARTED").is_none();
-    let handler_paths = diag_paths.clone();
-    let handler_snapshot = Arc::clone(recovery_snapshot);
-    let handler_target = Arc::clone(recovery_target);
-    let handler_outcome = Arc::clone(&device_lost_outcome);
-    let handler_once = Arc::new(AtomicBool::new(false));
-    let device_lost_handler: kerframe_ui::gpu_runtime::DeviceLostHandler = Arc::new(move |info| {
-        if handler_once.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let recorded = record_ui_device_lost(
-            &handler_paths,
-            &handler_snapshot,
-            &handler_target,
-            info,
-            can_restart,
-        );
-        let outcome = editor_device_lost_outcome(recorded, info, recovery_project_dir.clone());
-        *handler_outcome
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
-    });
+
+    Ok((options, restart_session))
+}
+
+fn editor_diagnostics(
+    diag_paths: &diagnostics::DiagnosticPaths,
+    current_log: &Path,
+) -> kerframe_ui::app::EditorDiagnostics {
     let bundle_paths = diag_paths.clone();
     let session_path = current_log.to_owned();
-    let service = kerframe_ui::app::EditorDiagnostics {
+
+    kerframe_ui::app::EditorDiagnostics {
         system_summary: || {
             let ram = diagnostics::query_total_ram_bytes().map_or_else(
                 || "Unavailable".into(),
@@ -505,10 +471,72 @@ fn run_editor(
             .map(|_| ())
             .map_err(|error| error.to_string())
         }),
-    };
+    }
+}
+
+fn run_editor(
+    args: &EditorArgs,
+    recovery_snapshot: &Arc<ArcSwapOption<ProjectSnapshot>>,
+    recovery_target: &Arc<ArcSwapOption<ActiveRecoveryTarget>>,
+    diag_paths: &diagnostics::DiagnosticPaths,
+    current_log: &Path,
+) -> Result<()> {
+    let (options, restart_session) = editor_options(args)?;
+    let recovery_project_dir = options.project_dir.clone();
+
+    let audio_project = options.project.clone();
+    let audio_dir = options.project_dir.clone();
+
+    let playback_factory: kerframe_ui::app::PlaybackFactory =
+        Box::new(move |shared_packet_rings| {
+            #[cfg(feature = "playback")]
+            {
+                kerframe_cli::project_playback_with_shared_packet_rings(
+                    Arc::new(audio_project),
+                    audio_dir,
+                    shared_packet_rings,
+                )
+                .map_err(|error| error.to_string())
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                let _ = (audio_project, audio_dir, shared_packet_rings);
+                Err("audio playback feature is disabled".to_owned())
+            }
+        });
+
+    let device_lost_outcome: Arc<Mutex<Option<EditorDeviceLostOutcome>>> =
+        Arc::new(Mutex::new(None));
+    let can_restart = std::env::var_os("KERFRAME_UI_RESTARTED").is_none();
+    let handler_paths = diag_paths.clone();
+    let handler_snapshot = Arc::clone(recovery_snapshot);
+    let handler_target = Arc::clone(recovery_target);
+    let handler_outcome = Arc::clone(&device_lost_outcome);
+    let handler_once = Arc::new(AtomicBool::new(false));
+
+    let device_lost_handler: kerframe_ui::gpu_runtime::DeviceLostHandler = Arc::new(move |info| {
+        if handler_once.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let recorded = record_ui_device_lost(
+            &handler_paths,
+            &handler_snapshot,
+            &handler_target,
+            info,
+            can_restart,
+        );
+        let outcome = editor_device_lost_outcome(recorded, info, recovery_project_dir.clone());
+        *handler_outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+    });
+
+    let service = editor_diagnostics(diag_paths, current_log);
     let export_service = kerframe_cli::ExportService::new();
     let export_bridge = export_service.bridge();
     tracing::info!("export_service_ready");
+
     let (supervisor, bridge) = mcp::spawn_mcp_supervisor();
     let result = kerframe_ui::app::run_editor_with_diagnostics_and_export(
         options,
@@ -520,10 +548,12 @@ fn run_editor(
         restart_session,
         Some(bridge),
     );
+
     if let Some(supervisor) = supervisor {
         supervisor.shutdown();
     }
     drop(export_service);
+
     let outcome = device_lost_outcome
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -769,31 +799,11 @@ fn parse_encoder_options(
     Ok(parsed)
 }
 
-fn run_render(
+fn render_config(
     args: RenderArgs,
-    recovery_snapshot: &Arc<ArcSwapOption<ProjectSnapshot>>,
-) -> Result<()> {
-    let encoder_options = parse_encoder_options(&args.extra_ffmpeg_args, &args.encoder_options)?;
-    let output_path = args
-        .output
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("output path must be valid UTF-8"))?
-        .to_owned();
-    let engine = kerframe_core::ProjectEngine::new_with_recovery_snapshot(
-        kerframe_core::load_project_file(&args.project)
-            .with_context(|| format!("failed to load project {}", args.project.display()))?,
-        Arc::clone(recovery_snapshot),
-    )
-    .with_context(|| format!("failed to open project {}", args.project.display()))?;
-    let project = engine.project();
-    let project_dir = project_dir_for(&args.project);
-    let gpu = RenderDevice::new_headless().context("failed to create headless wgpu device")?;
-    diagnostics::log_startup_banner(&diagnostics::collect_startup_banner(false, Some(&gpu)));
-    let (mut codec_probe, cache_warm) = match begin_codec_probe(&gpu) {
-        Ok((task, warm)) => (Some(task), warm),
-        Err(_) => (None, false),
-    };
-
+    output_path: String,
+    encoder_options: BTreeMap<String, String>,
+) -> Result<ExportConfig> {
     let codec = resolve_codec(args.codec, args.encoder.as_deref());
     let container = ExportContainer::from_output_path(&output_path);
     let encoder_id = match args.encoder {
@@ -814,11 +824,13 @@ fn run_render(
         encoder_options,
         ..ExportConfig::default()
     };
+
     if args.no_normalization {
         config.target_lufs = None;
     } else if let Some(target) = args.target_lufs {
         config.target_lufs = Some(target);
     }
+
     if let Some(crf) = args.crf {
         config.rate_control = RateControl::Crf { crf };
     } else if let Some(target_kbps) = args.bitrate {
@@ -830,7 +842,40 @@ fn run_render(
     if let Some(preset) = args.preset {
         config.preset = Some(preset);
     }
+
     config.validate().context("invalid export options")?;
+    Ok(config)
+}
+
+fn run_render(
+    args: RenderArgs,
+    recovery_snapshot: &Arc<ArcSwapOption<ProjectSnapshot>>,
+) -> Result<()> {
+    let encoder_options = parse_encoder_options(&args.extra_ffmpeg_args, &args.encoder_options)?;
+    let output_path = args
+        .output
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("output path must be valid UTF-8"))?
+        .to_owned();
+
+    let engine = kerframe_core::ProjectEngine::new_with_recovery_snapshot(
+        kerframe_core::load_project_file(&args.project)
+            .with_context(|| format!("failed to load project {}", args.project.display()))?,
+        Arc::clone(recovery_snapshot),
+    )
+    .with_context(|| format!("failed to open project {}", args.project.display()))?;
+    let project = engine.project();
+    let project_dir = project_dir_for(&args.project);
+
+    let gpu = RenderDevice::new_headless().context("failed to create headless wgpu device")?;
+    diagnostics::log_startup_banner(&diagnostics::collect_startup_banner(false, Some(&gpu)));
+    let (mut codec_probe, cache_warm) = match begin_codec_probe(&gpu) {
+        Ok((task, warm)) => (Some(task), warm),
+        Err(_) => (None, false),
+    };
+
+    let allow_hw = !args.no_hardware_decode;
+    let config = render_config(args, output_path, encoder_options)?;
     let export_options = ExportOptions::default();
     let audio = kerframe_cli::start_export_audio(
         project,
@@ -838,6 +883,7 @@ fn run_render(
         &config,
         export_options.cancel.clone(),
     )?;
+
     if config.encoder_id.is_auto_hw()
         && !cache_warm
         && let Some(probe) = codec_probe.take()
@@ -856,7 +902,6 @@ fn run_render(
         "initialized headless GPU device"
     );
     let compositor = Compositor::new(&gpu.device).context("failed to initialize GPU compositor")?;
-    let allow_hw = !args.no_hardware_decode;
     let provider = move || {
         MediaEngine::new()
             .with_project_dir(project_dir)

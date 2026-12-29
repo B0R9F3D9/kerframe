@@ -1052,6 +1052,38 @@ mod tests {
         assert!(c.scrub_deadline_remaining().is_none());
     }
 
+    fn scrub_fixture() -> (
+        Arc<PreviewController>,
+        Arc<Mutex<Vec<(TimeUs, bool)>>>,
+        u64,
+        u64,
+    ) {
+        let transport = Arc::new(Transport::new(None, None, 5_000_000));
+        let snapshot = snapshot();
+        let identity = snapshot.identity();
+        let revision = snapshot.revision();
+        let controller = PreviewController::new(snapshot, PreviewScale::Full, transport);
+        let renders = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&renders);
+        let renderer = Arc::new(
+            PreviewRenderer::spawn(move |request: &PreviewRequest| {
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((request.playhead_us, request.interactive_scrub));
+                Ok(RgbaFrame {
+                    width: 1,
+                    height: 1,
+                    data: vec![0; 4],
+                })
+            })
+            .expect("preview worker"),
+        );
+        controller.set_backend(Some(Arc::new(TestBackend {
+            renderer: Arc::clone(&renderer),
+        })));
+        (controller, renders, identity, revision)
+    }
+
     #[test]
     fn stale_move_results_never_clear_a_newer_gesture() {
         let transport = Arc::new(Transport::new(None, None, 1_000_000));
@@ -1091,30 +1123,8 @@ mod tests {
     }
 
     #[test]
-    fn scrub_debounce_fires_latest_generation_and_cancels_on_reset() {
-        let transport = Arc::new(Transport::new(None, None, 5_000_000));
-        let snapshot = snapshot();
-        let identity = snapshot.identity();
-        let revision = snapshot.revision();
-        let controller = PreviewController::new(snapshot, PreviewScale::Full, transport);
-        let renders = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&renders);
-        let renderer = Arc::new(
-            PreviewRenderer::spawn(move |request: &PreviewRequest| {
-                log.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((request.playhead_us, request.interactive_scrub));
-                Ok(RgbaFrame {
-                    width: 1,
-                    height: 1,
-                    data: vec![0; 4],
-                })
-            })
-            .expect("preview worker"),
-        );
-        controller.set_backend(Some(Arc::new(TestBackend {
-            renderer: Arc::clone(&renderer),
-        })));
+    fn scrub_debounce_fires_latest_generation_and_renders_exact() {
+        let (controller, renders, identity, revision) = scrub_fixture();
         let token =
             controller.begin_interactive_edit(InteractiveEditKind::Scrub, identity, revision);
         controller.scrub_begin(token, 100_000);
@@ -1155,7 +1165,14 @@ mod tests {
             Some(&(300_000, false)),
             "the last rendered frame must be the exact debounced frame"
         );
+    }
 
+    #[test]
+    fn scrub_cancel_submits_one_exact_frame_and_cancels_timer() {
+        let (controller, renders, identity, revision) = scrub_fixture();
+        let token =
+            controller.begin_interactive_edit(InteractiveEditKind::Scrub, identity, revision);
+        controller.scrub_begin(token, 100_000);
         controller.scrub_update(token, 400_000);
         assert!(controller.has_pending_scrub_debounce());
         controller.scrub_cancel(token);

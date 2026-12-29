@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use iced::Task;
 use kerframe_core::{
-    Asset, AssetKind, AssetMetadata, CanvasSettings, Clip, EditCommand, EditSource,
-    MatchFirstClipPolicy, MediaLayoutRequest, Project, TextClipData, TimeUs, Track, TrackKind,
-    Transaction,
+    Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, Clip, EditCommand, EditSource,
+    MatchFirstClipPolicy, MediaLayoutRequest, Project, TextClipData, TimeUs, Track, TrackId,
+    TrackKind, Transaction,
 };
 use kerframe_media::{ProbeResult, probe_file};
 
@@ -23,6 +23,14 @@ pub(super) use super::import_contract::{
 struct ImportOutcome {
     pub message: String,
     pub match_canvas: Option<CanvasSettings>,
+}
+
+struct MediaImport {
+    path: PathBuf,
+    kind: AssetKind,
+    metadata: AssetMetadata,
+    relative_path: String,
+    fallback_absolute_path: String,
 }
 
 fn extension_lower(path: &Path) -> Option<String> {
@@ -345,7 +353,7 @@ impl App {
 
     pub(super) fn drop_existing_asset(
         &mut self,
-        asset_id: kerframe_core::AssetId,
+        asset_id: AssetId,
         at: Destination,
     ) -> Task<Message> {
         let destination = match at {
@@ -459,105 +467,18 @@ impl App {
         prepared: PreparedImport,
         destination: &Destination,
     ) -> Result<ImportOutcome, kerframe_core::CoreError> {
-        let project = self.snapshot.project();
-
         let (playhead, target) = match destination {
             Destination::Timeline(at, track) => (*at, track.as_ref()),
             Destination::Pool => (0, None),
         };
-        let mut commands: Vec<EditCommand> = Vec::new();
         match prepared {
             PreparedImport::Lut {
                 path: lut_path,
                 relative_path,
                 fallback_absolute_path,
-            } => {
-                let existing = project
-                    .assets
-                    .values()
-                    .find(|asset| {
-                        asset.kind == AssetKind::Lut
-                            && (asset.fallback_absolute_path == fallback_absolute_path
-                                || (asset.relative_path == relative_path
-                                    && !relative_path.is_empty()))
-                    })
-                    .map(|asset| asset.id.clone());
-                let asset_id = if let Some(id) = existing {
-                    id
-                } else {
-                    let base = asset_base_name(&lut_path);
-                    let id = self.engine.fresh_asset_id(&format!("lut_{base}"));
-                    commands.push(EditCommand::AddAsset {
-                        asset: Asset::new(
-                            id.clone(),
-                            AssetKind::Lut,
-                            relative_path,
-                            fallback_absolute_path,
-                            AssetMetadata::default(),
-                        ),
-                    });
-                    id
-                };
-                if !commands.is_empty() {
-                    self.apply_transaction(Transaction::new(
-                        "Import LUT",
-                        EditSource::Human,
-                        commands,
-                    ))?;
-                }
-                Ok(ImportOutcome {
-                    message: format!("Imported LUT {}", asset_id),
-                    match_canvas: None,
-                })
-            }
+            } => self.apply_lut_import(&lut_path, relative_path, fallback_absolute_path),
             PreparedImport::Subtitles { cues, .. } => {
-                if matches!(destination, Destination::Pool) {
-                    return Err(kerframe_core::CoreError::validation(
-                        "drop subtitles on the timeline to import cues",
-                    ));
-                }
-                let existing_empty_track = project
-                    .timeline
-                    .tracks
-                    .iter()
-                    .find(|track| {
-                        track.kind == TrackKind::OverlayText
-                            && !track.locked
-                            && track.clips.is_empty()
-                    })
-                    .map(|track| track.id.clone());
-                let track_id = if let Some(id) = existing_empty_track {
-                    id
-                } else {
-                    let id = self.engine.fresh_track_id("track_subtitles");
-                    commands.push(EditCommand::AddTrack {
-                        track: Track::new(id.clone(), TrackKind::OverlayText, "Subtitles"),
-                    });
-                    id
-                };
-                let mut clips = Vec::with_capacity(cues.len());
-                for (index, cue) in cues.into_iter().enumerate() {
-                    let duration = cue.end_us.saturating_sub(cue.start_us).max(1);
-                    let id = self
-                        .engine
-                        .fresh_clip_id(&format!("subtitle_{}", index + 1));
-                    clips.push(Clip::new_text(
-                        id,
-                        TextClipData::plain(cue.text),
-                        cue.start_us,
-                        duration,
-                    ));
-                }
-                commands.push(EditCommand::ImportSubtitles { track_id, clips });
-                self.apply_transaction(Transaction::new(
-                    "Import subtitles",
-                    EditSource::Human,
-                    commands,
-                ))?;
-                Ok(ImportOutcome {
-                    message: format!("Imported subtitles from {}", path.display()),
-                    match_canvas: None,
-                })
+                self.apply_subtitles_import(path, cues, destination)
             }
             PreparedImport::Media {
                 path: media_path,
@@ -565,117 +486,249 @@ impl App {
                 metadata,
                 relative_path,
                 fallback_absolute_path,
-            } => {
-                let asset_base = asset_base_name(&media_path);
-                let existing_asset = project
-                    .assets
-                    .values()
-                    .find(|asset| {
-                        asset.kind == kind
-                            && (asset.fallback_absolute_path == fallback_absolute_path
-                                || (!relative_path.is_empty()
-                                    && asset.relative_path == relative_path))
-                    })
-                    .cloned();
-                let asset_id = if let Some(existing) = existing_asset {
-                    let (relative_path, fallback_absolute_path) = merge_existing_asset_paths(
-                        &existing.relative_path,
-                        &existing.fallback_absolute_path,
-                        &relative_path,
-                        &fallback_absolute_path,
-                    );
-                    if existing.metadata != metadata
-                        || existing.relative_path != relative_path
-                        || existing.fallback_absolute_path != fallback_absolute_path
-                        || existing.status != kerframe_core::AssetStatus::Online
-                    {
-                        commands.push(EditCommand::RelinkAsset {
-                            asset_id: existing.id.clone(),
-                            relative_path,
-                            fallback_absolute_path,
-                            metadata: metadata.clone(),
-                        });
-                    }
-                    existing.id.clone()
-                } else {
-                    let id = self.engine.fresh_asset_id(&format!("media_{asset_base}"));
-                    commands.push(EditCommand::AddAsset {
-                        asset: Asset {
-                            id: id.clone(),
-                            kind,
-                            relative_path,
-                            fallback_absolute_path,
-                            status: kerframe_core::AssetStatus::Online,
-                            metadata: metadata.clone(),
-                        },
-                    });
-                    id
-                };
-                if *destination == Destination::Pool {
-                    if !commands.is_empty() {
-                        self.apply_transaction(Transaction::new(
-                            "Import to Media",
-                            EditSource::Human,
-                            commands,
-                        ))?;
-                    }
-                    self.asset_selection = Some(asset_id);
-                    return Ok(ImportOutcome {
-                        message: "Media imported".to_owned(),
-                        match_canvas: None,
-                    });
-                }
-                let duration = match kind {
-                    AssetKind::Image => STILL_IMPORT_DURATION_US,
-                    _ => metadata.duration_us,
-                }
-                .max(1);
-                let start = playhead.max(0);
-                let has_visual = kind.is_visual();
-                let plan = self.engine.plan_media_layout(MediaLayoutRequest {
-                    asset_id: &asset_id,
+            } => self.apply_media_import(
+                &MediaImport {
+                    path: media_path,
                     kind,
-                    metadata: &metadata,
-                    start_us: start,
-                    duration_us: duration,
-                    target_track: target,
-                    asset_base: &asset_base,
-                    link_base: &format!("import_{asset_base}"),
-                    audio_default_micro_fade_us: self.settings.hardware.audio_default_micro_fade_us,
-                });
-                if plan.clip_count == 0 {
-                    return Err(kerframe_core::CoreError::validation(
-                        "imported asset has no compatible video or audio stream",
-                    ));
-                }
-                commands.extend(plan.commands);
-                let first_visual_in_empty = has_visual && !project_has_visual_clip(project);
-                let candidate_canvas = matched_canvas(&project.canvas, &metadata);
-                let mut banner_canvas = None;
-                if first_visual_in_empty && let Some(canvas) = candidate_canvas {
-                    match self.settings.general.match_first_clip {
-                        MatchFirstClipPolicy::Always => {
-                            commands.insert(0, EditCommand::SetCanvasSettings { canvas });
-                        }
-                        MatchFirstClipPolicy::Ask => banner_canvas = Some(canvas),
-                        MatchFirstClipPolicy::Never => {}
-                    }
-                }
+                    metadata,
+                    relative_path,
+                    fallback_absolute_path,
+                },
+                playhead,
+                target,
+                destination,
+            ),
+        }
+    }
+
+    fn apply_lut_import(
+        &mut self,
+        lut_path: &Path,
+        relative_path: String,
+        fallback_absolute_path: String,
+    ) -> Result<ImportOutcome, kerframe_core::CoreError> {
+        let project = self.snapshot.project();
+        let existing = project
+            .assets
+            .values()
+            .find(|asset| {
+                asset.kind == AssetKind::Lut
+                    && (asset.fallback_absolute_path == fallback_absolute_path
+                        || (asset.relative_path == relative_path && !relative_path.is_empty()))
+            })
+            .map(|asset| asset.id.clone());
+        let mut commands = Vec::new();
+        let asset_id = if let Some(id) = existing {
+            id
+        } else {
+            let base = asset_base_name(lut_path);
+            let id = self.engine.fresh_asset_id(&format!("lut_{base}"));
+            commands.push(EditCommand::AddAsset {
+                asset: Asset::new(
+                    id.clone(),
+                    AssetKind::Lut,
+                    relative_path,
+                    fallback_absolute_path,
+                    AssetMetadata::default(),
+                ),
+            });
+            id
+        };
+        if !commands.is_empty() {
+            self.apply_transaction(Transaction::new("Import LUT", EditSource::Human, commands))?;
+        }
+        Ok(ImportOutcome {
+            message: format!("Imported LUT {}", asset_id),
+            match_canvas: None,
+        })
+    }
+
+    fn apply_subtitles_import(
+        &mut self,
+        path: &Path,
+        cues: Vec<SubtitleCue>,
+        destination: &Destination,
+    ) -> Result<ImportOutcome, kerframe_core::CoreError> {
+        if matches!(destination, Destination::Pool) {
+            return Err(kerframe_core::CoreError::validation(
+                "drop subtitles on the timeline to import cues",
+            ));
+        }
+        let project = self.snapshot.project();
+        let existing_empty_track = project
+            .timeline
+            .tracks
+            .iter()
+            .find(|track| {
+                track.kind == TrackKind::OverlayText && !track.locked && track.clips.is_empty()
+            })
+            .map(|track| track.id.clone());
+        let mut commands = Vec::new();
+        let track_id = if let Some(id) = existing_empty_track {
+            id
+        } else {
+            let id = self.engine.fresh_track_id("track_subtitles");
+            commands.push(EditCommand::AddTrack {
+                track: Track::new(id.clone(), TrackKind::OverlayText, "Subtitles"),
+            });
+            id
+        };
+        let mut clips = Vec::with_capacity(cues.len());
+        for (index, cue) in cues.into_iter().enumerate() {
+            let duration = cue.end_us.saturating_sub(cue.start_us).max(1);
+            let id = self
+                .engine
+                .fresh_clip_id(&format!("subtitle_{}", index + 1));
+            clips.push(Clip::new_text(
+                id,
+                TextClipData::plain(cue.text),
+                cue.start_us,
+                duration,
+            ));
+        }
+        commands.push(EditCommand::ImportSubtitles { track_id, clips });
+        self.apply_transaction(Transaction::new(
+            "Import subtitles",
+            EditSource::Human,
+            commands,
+        ))?;
+        Ok(ImportOutcome {
+            message: format!("Imported subtitles from {}", path.display()),
+            match_canvas: None,
+        })
+    }
+
+    fn apply_media_import(
+        &mut self,
+        request: &MediaImport,
+        playhead: TimeUs,
+        target: Option<&TrackId>,
+        destination: &Destination,
+    ) -> Result<ImportOutcome, kerframe_core::CoreError> {
+        let asset_base = asset_base_name(&request.path);
+        let mut commands = Vec::new();
+        let snapshot = std::sync::Arc::clone(&self.snapshot);
+        let asset_id = {
+            let project = snapshot.project();
+            self.resolve_import_media_asset(project, request, &asset_base, &mut commands)
+        };
+        if *destination == Destination::Pool {
+            if !commands.is_empty() {
                 self.apply_transaction(Transaction::new(
-                    "Import media",
+                    "Import to Media",
                     EditSource::Human,
                     commands,
                 ))?;
-                let label = media_path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("media");
-                Ok(ImportOutcome {
-                    message: format!("Imported {label}"),
-                    match_canvas: banner_canvas,
-                })
+            }
+            self.asset_selection = Some(asset_id);
+            return Ok(ImportOutcome {
+                message: "Media imported".to_owned(),
+                match_canvas: None,
+            });
+        }
+        let duration = match request.kind {
+            AssetKind::Image => STILL_IMPORT_DURATION_US,
+            _ => request.metadata.duration_us,
+        }
+        .max(1);
+        let start = playhead.max(0);
+        let has_visual = request.kind.is_visual();
+        let plan = self.engine.plan_media_layout(MediaLayoutRequest {
+            asset_id: &asset_id,
+            kind: request.kind,
+            metadata: &request.metadata,
+            start_us: start,
+            duration_us: duration,
+            target_track: target,
+            asset_base: &asset_base,
+            link_base: &format!("import_{asset_base}"),
+            audio_default_micro_fade_us: self.settings.hardware.audio_default_micro_fade_us,
+        });
+        if plan.clip_count == 0 {
+            return Err(kerframe_core::CoreError::validation(
+                "imported asset has no compatible video or audio stream",
+            ));
+        }
+        commands.extend(plan.commands);
+        let project = self.snapshot.project();
+        let first_visual_in_empty = has_visual && !project_has_visual_clip(project);
+        let candidate_canvas = matched_canvas(&project.canvas, &request.metadata);
+        let mut banner_canvas = None;
+        if first_visual_in_empty && let Some(canvas) = candidate_canvas {
+            match self.settings.general.match_first_clip {
+                MatchFirstClipPolicy::Always => {
+                    commands.insert(0, EditCommand::SetCanvasSettings { canvas });
+                }
+                MatchFirstClipPolicy::Ask => banner_canvas = Some(canvas),
+                MatchFirstClipPolicy::Never => {}
             }
         }
+        self.apply_transaction(Transaction::new(
+            "Import media",
+            EditSource::Human,
+            commands,
+        ))?;
+        let label = request
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("media");
+        Ok(ImportOutcome {
+            message: format!("Imported {label}"),
+            match_canvas: banner_canvas,
+        })
+    }
+
+    fn resolve_import_media_asset(
+        &mut self,
+        project: &Project,
+        request: &MediaImport,
+        asset_base: &str,
+        commands: &mut Vec<EditCommand>,
+    ) -> AssetId {
+        let existing_asset = project
+            .assets
+            .values()
+            .find(|asset| {
+                asset.kind == request.kind
+                    && (asset.fallback_absolute_path == request.fallback_absolute_path
+                        || (!request.relative_path.is_empty()
+                            && asset.relative_path == request.relative_path))
+            })
+            .cloned();
+        if let Some(existing) = existing_asset {
+            let (relative_path, fallback_absolute_path) = merge_existing_asset_paths(
+                &existing.relative_path,
+                &existing.fallback_absolute_path,
+                &request.relative_path,
+                &request.fallback_absolute_path,
+            );
+            if existing.metadata != request.metadata
+                || existing.relative_path != relative_path
+                || existing.fallback_absolute_path != fallback_absolute_path
+                || existing.status != kerframe_core::AssetStatus::Online
+            {
+                commands.push(EditCommand::RelinkAsset {
+                    asset_id: existing.id.clone(),
+                    relative_path,
+                    fallback_absolute_path,
+                    metadata: request.metadata.clone(),
+                });
+            }
+            return existing.id.clone();
+        }
+        let id = self.engine.fresh_asset_id(&format!("media_{asset_base}"));
+        commands.push(EditCommand::AddAsset {
+            asset: Asset {
+                id: id.clone(),
+                kind: request.kind,
+                relative_path: request.relative_path.clone(),
+                fallback_absolute_path: request.fallback_absolute_path.clone(),
+                status: kerframe_core::AssetStatus::Online,
+                metadata: request.metadata.clone(),
+            },
+        });
+        id
     }
 
     pub(super) fn accept_match_first_clip(&mut self) -> Task<Message> {

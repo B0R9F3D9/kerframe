@@ -2,8 +2,197 @@
 
 use super::support::*;
 
+fn keyframe_engine() -> ProjectEngine {
+    engine_with(vec![
+        EditCommand::AddAsset {
+            asset: video_asset("v1", 10_000_000),
+        },
+        EditCommand::AddTrack {
+            track: track("t1", TrackKind::Video),
+        },
+        add_clip("t1", media_clip("c1", "v1", 0, 0, 2_000_000)),
+        set_prop(PropertyChange::Opacity {
+            clip_id: ClipId::from("c1"),
+            value: 0.4,
+        }),
+    ])
+}
+
+fn keyframed_opacity_engine() -> ProjectEngine {
+    let mut engine = keyframe_engine();
+    for (label, time, value) in [
+        ("add kf", 500_000, 0.5),
+        ("add later kf", 1_500_000, 0.9),
+        ("add earlier kf", 0, 0.1),
+    ] {
+        apply(
+            &mut engine,
+            label,
+            vec![add_kf(
+                "c1",
+                AnimatedProperty::Opacity,
+                time,
+                AnimatedValue::Float(value),
+            )],
+        );
+    }
+
+    engine
+}
+
+fn float_key_times(animated: &Animated<f32>) -> Vec<i64> {
+    match animated {
+        Animated::Keyframed(keys) => keys.iter().map(|key| key.time_us).collect(),
+        Animated::Static(_) => Vec::new(),
+    }
+}
+
+fn effect_keyframe_engine() -> ProjectEngine {
+    let mut audio_clip = media_clip("ac", "a1", 0, 0, 4_000_000);
+    audio_clip.audio.stream_index = 1;
+
+    engine_with(vec![
+        EditCommand::AddAsset {
+            asset: audio_asset("a1", 10_000_000, 1),
+        },
+        EditCommand::AddAsset {
+            asset: video_asset("v1", 10_000_000),
+        },
+        EditCommand::AddTrack {
+            track: track("v1", TrackKind::Video),
+        },
+        EditCommand::AddTrack {
+            track: track("a1", TrackKind::Audio),
+        },
+        add_clip("v1", media_clip("c1", "v1", 0, 0, 4_000_000)),
+        add_clip("a1", audio_clip),
+        EditCommand::AddEffect {
+            clip_id: ClipId::from("c1"),
+            effect: shadow_effect("shadow"),
+            index: None,
+        },
+        EditCommand::AddEffect {
+            clip_id: ClipId::from("c1"),
+            effect: blur_effect("blur"),
+            index: None,
+        },
+    ])
+}
+
+fn layer_audio_keyframe_engine() -> ProjectEngine {
+    let mut engine = effect_keyframe_engine();
+    apply(
+        &mut engine,
+        "layer and audio keys",
+        vec![
+            float_kf(
+                "c1",
+                AnimatedProperty::LayerParam {
+                    param: LayerParam::CornerRadius,
+                },
+                0,
+                0.0,
+            ),
+            float_kf(
+                "c1",
+                AnimatedProperty::LayerParam {
+                    param: LayerParam::CornerRadius,
+                },
+                4_000_000,
+                0.4,
+            ),
+            float_kf(
+                "c1",
+                AnimatedProperty::LayerParam {
+                    param: LayerParam::BorderWidth,
+                },
+                0,
+                0.1,
+            ),
+            float_kf("ac", AnimatedProperty::AudioVolume, 0, 0.0),
+            float_kf("ac", AnimatedProperty::AudioVolume, 4_000_000, 2.0),
+            float_kf("c1", AnimatedProperty::TransformScale, 0, 0.5),
+            float_kf("c1", AnimatedProperty::TransformScale, 4_000_000, 2.0),
+            float_kf("c1", AnimatedProperty::TransformRotation, 0, 0.0),
+            float_kf("c1", AnimatedProperty::TransformRotation, 4_000_000, 90.0),
+        ],
+    );
+
+    engine
+}
+
+fn continuity_engine() -> ProjectEngine {
+    engine_with(vec![
+        EditCommand::AddAsset {
+            asset: video_asset("v1", 20_000_000),
+        },
+        EditCommand::AddTrack {
+            track: track("t1", TrackKind::Video),
+        },
+        EditCommand::AddTrack {
+            track: track("t2", TrackKind::Video),
+        },
+        EditCommand::AddTrack {
+            track: track("txt", TrackKind::OverlayText),
+        },
+        add_clip("t1", media_clip("c1", "v1", 1_000_000, 0, 4_000_000)),
+        add_vec2_kf(
+            "c1",
+            AnimatedProperty::TransformPosition,
+            0,
+            Vec2::new(0.0, 0.0),
+        ),
+        add_vec2_kf(
+            "c1",
+            AnimatedProperty::TransformPosition,
+            4_000_000,
+            Vec2::new(16.0, 8.0),
+        ),
+        add_clip(
+            "txt",
+            word_text_clip(
+                "sub",
+                0,
+                2_000_000,
+                &[
+                    ("aa", 0, 400_000),
+                    ("bb", 400_000, 1_200_000),
+                    ("cc", 1_200_000, 2_000_000),
+                ],
+            ),
+        ),
+        add_vec2_kf(
+            "sub",
+            AnimatedProperty::TransformPosition,
+            0,
+            Vec2::new(-1.0, 0.0),
+        ),
+        add_vec2_kf(
+            "sub",
+            AnimatedProperty::TransformPosition,
+            2_000_000,
+            Vec2::new(1.0, 0.0),
+        ),
+    ])
+}
+
+fn moved_continuity_engine() -> ProjectEngine {
+    let mut engine = continuity_engine();
+    apply(
+        &mut engine,
+        "move c1",
+        vec![EditCommand::MoveClip {
+            clip_id: ClipId::from("c1"),
+            target_track_id: TrackId::from("t2"),
+            timeline_start: 5_000_000,
+        }],
+    );
+
+    engine
+}
+
 #[test]
-fn keyframe_interpolation_modes_and_boundary_clamping() {
+fn keyframe_interpolation_modes_sample_expected_values() {
     let linear = Animated::Keyframed(vec![
         Keyframe::new(0, 0.0_f32, Interpolation::Linear),
         Keyframe::new(1_000_000, 10.0, Interpolation::Linear),
@@ -34,7 +223,10 @@ fn keyframe_interpolation_modes_and_boundary_clamping() {
     assert_close(ease_in_out.sample(250_000), 1.25, 1e-6);
     assert_close(ease_in_out.sample(500_000), 5.0, 1e-6);
     assert_close(ease_in_out.sample(750_000), 8.75, 1e-6);
+}
 
+#[test]
+fn cubic_bezier_interpolation_validation_and_overshoot() {
     let identity = Interpolation::CubicBezier {
         x1: 0.0,
         y1: 0.0,
@@ -105,7 +297,10 @@ fn keyframe_interpolation_modes_and_boundary_clamping() {
     ] {
         assert!(invalid.validate().is_err());
     }
+}
 
+#[test]
+fn keyframe_boundary_clamping_single_and_vec2() {
     let tail = Animated::Keyframed(vec![
         Keyframe::new(0, 0.0_f32, Interpolation::Linear),
         Keyframe::new(1_000_000, 10.0, Interpolation::EaseIn),
@@ -150,20 +345,9 @@ fn keyframe_interpolation_modes_and_boundary_clamping() {
 }
 
 #[test]
-fn keyframe_add_remove_validation_undo_and_static_roundtrip() {
-    let mut engine = engine_with(vec![
-        EditCommand::AddAsset {
-            asset: video_asset("v1", 10_000_000),
-        },
-        EditCommand::AddTrack {
-            track: track("t1", TrackKind::Video),
-        },
-        add_clip("t1", media_clip("c1", "v1", 0, 0, 2_000_000)),
-        set_prop(PropertyChange::Opacity {
-            clip_id: ClipId::from("c1"),
-            value: 0.4,
-        }),
-    ]);
+fn keyframe_add_static_roundtrip_and_sorted_insert() {
+    let mut engine = keyframe_engine();
+
     apply(
         &mut engine,
         "add kf",
@@ -206,16 +390,18 @@ fn keyframe_add_remove_validation_undo_and_static_roundtrip() {
             AnimatedValue::Float(0.1),
         )],
     );
-    let keys = match &clip_ref(&engine, "c1").transform.opacity {
-        Animated::Keyframed(keys) => keys.clone(),
-        other => panic!("expected keyframed, got {other:?}"),
-    };
     assert_eq!(
-        keys.iter().map(|key| key.time_us).collect::<Vec<_>>(),
+        float_key_times(&clip_ref(&engine, "c1").transform.opacity),
         vec![0, 500_000, 1_500_000]
     );
+}
+
+#[test]
+fn keyframe_add_rejects_invalid_times_values_and_targets() {
+    let mut engine = keyframed_opacity_engine();
     let before_bad = engine.project().clone();
     let revision = engine.revision();
+
     let error = apply_err(
         &mut engine,
         vec![add_kf(
@@ -298,6 +484,11 @@ fn keyframe_add_remove_validation_undo_and_static_roundtrip() {
     assert!(matches!(error, CoreError::UnknownClip(_)));
     assert_eq!(engine.project(), &before_bad);
     assert_eq!(engine.revision(), revision);
+}
+
+#[test]
+fn keyframe_remove_and_static_fallback() {
+    let mut engine = keyframed_opacity_engine();
 
     let error = apply_err(
         &mut engine,
@@ -327,16 +518,13 @@ fn keyframe_add_remove_validation_undo_and_static_roundtrip() {
             time_us: 500_000,
         }],
     );
-    let keys = match &clip_ref(&engine, "c1").transform.opacity {
-        Animated::Keyframed(keys) => keys.clone(),
-        other => panic!("expected keyframed, got {other:?}"),
-    };
     assert_eq!(
-        keys.iter().map(|key| key.time_us).collect::<Vec<_>>(),
+        float_key_times(&clip_ref(&engine, "c1").transform.opacity),
         vec![0, 1_500_000]
     );
     engine.undo().unwrap();
     assert_eq!(engine.project(), &before_remove);
+
     apply(
         &mut engine,
         "remove 0",
@@ -375,6 +563,11 @@ fn keyframe_add_remove_validation_undo_and_static_roundtrip() {
         clip_ref(&engine, "c1").transform.opacity,
         Animated::Static(0.9)
     );
+}
+
+#[test]
+fn keyframe_vec2_remove_falls_back_to_static() {
+    let mut engine = keyframe_engine();
 
     apply(
         &mut engine,
@@ -402,35 +595,9 @@ fn keyframe_add_remove_validation_undo_and_static_roundtrip() {
 }
 
 #[test]
-fn keyframe_effect_layer_audio_and_other_properties() {
-    let mut audio_clip = media_clip("ac", "a1", 0, 0, 4_000_000);
-    audio_clip.audio.stream_index = 1;
-    let mut engine = engine_with(vec![
-        EditCommand::AddAsset {
-            asset: audio_asset("a1", 10_000_000, 1),
-        },
-        EditCommand::AddAsset {
-            asset: video_asset("v1", 10_000_000),
-        },
-        EditCommand::AddTrack {
-            track: track("v1", TrackKind::Video),
-        },
-        EditCommand::AddTrack {
-            track: track("a1", TrackKind::Audio),
-        },
-        add_clip("v1", media_clip("c1", "v1", 0, 0, 4_000_000)),
-        add_clip("a1", audio_clip),
-        EditCommand::AddEffect {
-            clip_id: ClipId::from("c1"),
-            effect: shadow_effect("shadow"),
-            index: None,
-        },
-        EditCommand::AddEffect {
-            clip_id: ClipId::from("c1"),
-            effect: blur_effect("blur"),
-            index: None,
-        },
-    ]);
+fn effect_param_keyframes_sample_and_remove_static() {
+    let mut engine = effect_keyframe_engine();
+
     apply(
         &mut engine,
         "effect keyframes",
@@ -477,6 +644,43 @@ fn keyframe_effect_layer_audio_and_other_properties() {
     assert_close(offset.sample(1_000_000), 5.0, 1e-5);
     let radius = effect_param(clip_ref(&engine, "c1"), "blur", EffectParam::Radius);
     assert_close(radius.sample(1_000_000), 2.0, 1e-5);
+
+    let remove_radius_keys = vec![
+        EditCommand::RemoveKeyframe {
+            clip_id: ClipId::from("c1"),
+            property: AnimatedProperty::EffectParam {
+                effect_id: EffectId::from("blur"),
+                param: EffectParam::Radius,
+            },
+            time_us: 0,
+        },
+        EditCommand::RemoveKeyframe {
+            clip_id: ClipId::from("c1"),
+            property: AnimatedProperty::EffectParam {
+                effect_id: EffectId::from("blur"),
+                param: EffectParam::Radius,
+            },
+            time_us: 4_000_000,
+        },
+    ];
+    apply(&mut engine, "remove radius keys", remove_radius_keys);
+    assert_eq!(
+        effect_param(clip_ref(&engine, "c1"), "blur", EffectParam::Radius),
+        Animated::Static(5.0)
+    );
+    engine.undo().unwrap();
+    assert!(effect_param(clip_ref(&engine, "c1"), "blur", EffectParam::Radius).is_keyframed());
+    engine.redo().unwrap();
+    assert_eq!(
+        effect_param(clip_ref(&engine, "c1"), "blur", EffectParam::Radius),
+        Animated::Static(5.0)
+    );
+}
+
+#[test]
+fn effect_param_keyframes_reject_invalid_bounds_and_targets() {
+    let mut engine = effect_keyframe_engine();
+
     let error = apply_err(
         &mut engine,
         vec![add_kf(
@@ -529,72 +733,12 @@ fn keyframe_effect_layer_audio_and_other_properties() {
         )],
     );
     assert!(matches!(error, CoreError::Validation(_)));
+}
 
-    let remove_radius_keys = vec![
-        EditCommand::RemoveKeyframe {
-            clip_id: ClipId::from("c1"),
-            property: AnimatedProperty::EffectParam {
-                effect_id: EffectId::from("blur"),
-                param: EffectParam::Radius,
-            },
-            time_us: 0,
-        },
-        EditCommand::RemoveKeyframe {
-            clip_id: ClipId::from("c1"),
-            property: AnimatedProperty::EffectParam {
-                effect_id: EffectId::from("blur"),
-                param: EffectParam::Radius,
-            },
-            time_us: 4_000_000,
-        },
-    ];
-    apply(&mut engine, "remove radius keys", remove_radius_keys);
-    let radius = effect_param(clip_ref(&engine, "c1"), "blur", EffectParam::Radius);
-    assert_eq!(radius, Animated::Static(5.0));
-    engine.undo().unwrap();
-    assert!(effect_param(clip_ref(&engine, "c1"), "blur", EffectParam::Radius).is_keyframed());
-    engine.redo().unwrap();
-    assert_eq!(
-        effect_param(clip_ref(&engine, "c1"), "blur", EffectParam::Radius),
-        Animated::Static(5.0)
-    );
+#[test]
+fn layer_audio_scale_rotation_keyframes_sample() {
+    let engine = layer_audio_keyframe_engine();
 
-    apply(
-        &mut engine,
-        "layer and audio keys",
-        vec![
-            float_kf(
-                "c1",
-                AnimatedProperty::LayerParam {
-                    param: LayerParam::CornerRadius,
-                },
-                0,
-                0.0,
-            ),
-            float_kf(
-                "c1",
-                AnimatedProperty::LayerParam {
-                    param: LayerParam::CornerRadius,
-                },
-                4_000_000,
-                0.4,
-            ),
-            float_kf(
-                "c1",
-                AnimatedProperty::LayerParam {
-                    param: LayerParam::BorderWidth,
-                },
-                0,
-                0.1,
-            ),
-            float_kf("ac", AnimatedProperty::AudioVolume, 0, 0.0),
-            float_kf("ac", AnimatedProperty::AudioVolume, 4_000_000, 2.0),
-            float_kf("c1", AnimatedProperty::TransformScale, 0, 0.5),
-            float_kf("c1", AnimatedProperty::TransformScale, 4_000_000, 2.0),
-            float_kf("c1", AnimatedProperty::TransformRotation, 0, 0.0),
-            float_kf("c1", AnimatedProperty::TransformRotation, 4_000_000, 90.0),
-        ],
-    );
     assert_close(
         clip_ref(&engine, "c1")
             .layer_params
@@ -618,6 +762,11 @@ fn keyframe_effect_layer_audio_and_other_properties() {
         45.0,
         1e-5,
     );
+}
+
+#[test]
+fn layer_audio_scale_rotation_reject_invalid_keyframes() {
+    let mut engine = layer_audio_keyframe_engine();
     for bad in [
         add_kf(
             "c1",
@@ -646,68 +795,8 @@ fn keyframe_effect_layer_audio_and_other_properties() {
 }
 
 #[test]
-fn keyframes_follow_clip_on_move_and_split_with_continuity() {
-    let mut engine = engine_with(vec![
-        EditCommand::AddAsset {
-            asset: video_asset("v1", 20_000_000),
-        },
-        EditCommand::AddTrack {
-            track: track("t1", TrackKind::Video),
-        },
-        EditCommand::AddTrack {
-            track: track("t2", TrackKind::Video),
-        },
-        EditCommand::AddTrack {
-            track: track("txt", TrackKind::OverlayText),
-        },
-        add_clip("t1", media_clip("c1", "v1", 1_000_000, 0, 4_000_000)),
-        add_vec2_kf(
-            "c1",
-            AnimatedProperty::TransformPosition,
-            0,
-            Vec2::new(0.0, 0.0),
-        ),
-        add_vec2_kf(
-            "c1",
-            AnimatedProperty::TransformPosition,
-            4_000_000,
-            Vec2::new(16.0, 8.0),
-        ),
-        add_clip(
-            "txt",
-            word_text_clip(
-                "sub",
-                0,
-                2_000_000,
-                &[
-                    ("aa", 0, 400_000),
-                    ("bb", 400_000, 1_200_000),
-                    ("cc", 1_200_000, 2_000_000),
-                ],
-            ),
-        ),
-        add_vec2_kf(
-            "sub",
-            AnimatedProperty::TransformPosition,
-            0,
-            Vec2::new(-1.0, 0.0),
-        ),
-        add_vec2_kf(
-            "sub",
-            AnimatedProperty::TransformPosition,
-            2_000_000,
-            Vec2::new(1.0, 0.0),
-        ),
-    ]);
-    apply(
-        &mut engine,
-        "move c1",
-        vec![EditCommand::MoveClip {
-            clip_id: ClipId::from("c1"),
-            target_track_id: TrackId::from("t2"),
-            timeline_start: 5_000_000,
-        }],
-    );
+fn keyframes_follow_moved_clip_and_split_continuity() {
+    let mut engine = moved_continuity_engine();
     let moved = clip_ref(&engine, "c1").clone();
     assert_eq!(moved.timeline_start, 5_000_000);
     assert_eq!(
@@ -774,6 +863,11 @@ fn keyframes_follow_clip_on_move_and_split_with_continuity() {
         }],
     );
     assert_eq!(clip_ref(&engine, "c1_split_7000000").source_in, 2_000_000);
+}
+
+#[test]
+fn split_text_clip_word_timings_and_position_continuity() {
+    let mut engine = continuity_engine();
 
     apply(
         &mut engine,

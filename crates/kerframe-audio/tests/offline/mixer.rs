@@ -986,112 +986,138 @@ fn trimming_clip_end_creates_an_automatic_micro_fade() -> TestResult {
     Ok(())
 }
 
+struct CrossfadeCase {
+    curve: CrossfadeCurve,
+    in_q1: f32,
+    out_q1: f32,
+    in_mid: f32,
+    out_mid: f32,
+    in_q3: f32,
+    out_q3: f32,
+}
+
+fn assert_crossfade_case(case: &CrossfadeCase) -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let ramp = |_, frame: usize| frame as f32 * 0.0005;
+    let a = register(
+        &mut project,
+        &mut sources,
+        "a",
+        AssetKind::Audio,
+        48_000,
+        4800,
+        1,
+        ramp,
+    )?;
+    let b = register(
+        &mut project,
+        &mut sources,
+        "b",
+        AssetKind::Audio,
+        48_000,
+        4800,
+        1,
+        ramp,
+    )?;
+    project.timeline.tracks.push(Arc::new(track(
+        "audio",
+        [
+            new_clip("left", &a, 0, 5_000, 20_000),
+            new_clip("right", &b, 20_000, 10_000, 20_000),
+        ],
+    )));
+    let mut engine = ProjectEngine::new(project)?;
+    engine.apply(Transaction::new(
+        "Crossfade",
+        EditSource::Human,
+        vec![EditCommand::SetProperty {
+            change: PropertyChange::AudioCrossfade {
+                clip_id: ClipId::from("left"),
+                value: Some(AudioCrossfade {
+                    next_clip_id: ClipId::from("right"),
+                    duration_us: 10_000,
+                    curve: case.curve,
+                }),
+            },
+        }],
+    ))?;
+    let pcm = assert_block_invariant(engine.project(), &sources)?;
+    let sample = |media_frame: i64| media_frame as f32 * 0.0005;
+    // Left reads media frame 240 + timeline_frame; right reads
+    // timeline_frame - 480 (head handle 0..480 before its source_in).
+    assert!(
+        (pcm[0][720] - sample(960)).abs() < 1e-5,
+        "{:?} start",
+        case.curve
+    );
+    let expected_q1 = sample(1_080) * case.out_q1 + sample(360) * case.in_q1;
+    assert!(
+        (pcm[0][840] - expected_q1).abs() < 1e-5,
+        "{:?} q1: {} vs {expected_q1}",
+        case.curve,
+        pcm[0][840]
+    );
+    let expected_mid = sample(1_200) * case.out_mid + sample(480) * case.in_mid;
+    assert!(
+        (pcm[0][960] - expected_mid).abs() < 1e-5,
+        "{:?} mid: {} vs {expected_mid}",
+        case.curve,
+        pcm[0][960]
+    );
+    let expected_q3 = sample(1_320) * case.out_q3 + sample(600) * case.in_q3;
+    assert!(
+        (pcm[0][1_080] - expected_q3).abs() < 1e-5,
+        "{:?} q3: {} vs {expected_q3}",
+        case.curve,
+        pcm[0][1_080]
+    );
+    assert!(
+        (pcm[0][1_200] - sample(720)).abs() < 1e-5,
+        "{:?} end",
+        case.curve
+    );
+    engine.undo()?;
+    let undone = assert_block_invariant(engine.project(), &sources)?;
+    assert_eq!(undone[0][960], 0.0);
+    engine.redo()?;
+    assert_eq!(read_pcm(engine.project(), &sources, BLOCKS)?, pcm);
+    Ok(())
+}
+
 #[test]
 fn explicit_crossfade_renders_both_handles_and_undoes_cleanly() -> TestResult {
     let cases = [
-        (
-            CrossfadeCurve::Linear,
-            0.25_f32,
-            0.75_f32,
-            0.5_f32,
-            0.5_f32,
-            0.75_f32,
-            0.25_f32,
-        ),
-        (
-            CrossfadeCurve::EqualPower,
-            0.382_683_43,
-            0.923_879_5,
-            std::f32::consts::FRAC_1_SQRT_2,
-            std::f32::consts::FRAC_1_SQRT_2,
-            0.923_879_5,
-            0.382_683_43,
-        ),
-        (
-            CrossfadeCurve::Exponential,
-            8.0 / 15.0,
-            7.0 / 15.0,
-            0.8,
-            0.2,
-            14.0 / 15.0,
-            1.0 / 15.0,
-        ),
+        CrossfadeCase {
+            curve: CrossfadeCurve::Linear,
+            in_q1: 0.25,
+            out_q1: 0.75,
+            in_mid: 0.5,
+            out_mid: 0.5,
+            in_q3: 0.75,
+            out_q3: 0.25,
+        },
+        CrossfadeCase {
+            curve: CrossfadeCurve::EqualPower,
+            in_q1: 0.382_683_43,
+            out_q1: 0.923_879_5,
+            in_mid: std::f32::consts::FRAC_1_SQRT_2,
+            out_mid: std::f32::consts::FRAC_1_SQRT_2,
+            in_q3: 0.923_879_5,
+            out_q3: 0.382_683_43,
+        },
+        CrossfadeCase {
+            curve: CrossfadeCurve::Exponential,
+            in_q1: 8.0 / 15.0,
+            out_q1: 7.0 / 15.0,
+            in_mid: 0.8,
+            out_mid: 0.2,
+            in_q3: 14.0 / 15.0,
+            out_q3: 1.0 / 15.0,
+        },
     ];
-    for (curve, in_q1, out_q1, in_mid, out_mid, in_q3, out_q3) in cases {
-        let mut project = project_at(48_000);
-        let mut sources = MemorySources::default();
-        let ramp = |_, frame: usize| frame as f32 * 0.0005;
-        let a = register(
-            &mut project,
-            &mut sources,
-            "a",
-            AssetKind::Audio,
-            48_000,
-            4800,
-            1,
-            ramp,
-        )?;
-        let b = register(
-            &mut project,
-            &mut sources,
-            "b",
-            AssetKind::Audio,
-            48_000,
-            4800,
-            1,
-            ramp,
-        )?;
-        project.timeline.tracks.push(Arc::new(track(
-            "audio",
-            [
-                new_clip("left", &a, 0, 5_000, 20_000),
-                new_clip("right", &b, 20_000, 10_000, 20_000),
-            ],
-        )));
-        let mut engine = ProjectEngine::new(project)?;
-        engine.apply(Transaction::new(
-            "Crossfade",
-            EditSource::Human,
-            vec![EditCommand::SetProperty {
-                change: PropertyChange::AudioCrossfade {
-                    clip_id: ClipId::from("left"),
-                    value: Some(AudioCrossfade {
-                        next_clip_id: ClipId::from("right"),
-                        duration_us: 10_000,
-                        curve,
-                    }),
-                },
-            }],
-        ))?;
-        let pcm = assert_block_invariant(engine.project(), &sources)?;
-        let sample = |media_frame: i64| media_frame as f32 * 0.0005;
-        // Left reads media frame 240 + timeline_frame; right reads
-        // timeline_frame - 480 (head handle 0..480 before its source_in).
-        assert!((pcm[0][720] - sample(960)).abs() < 1e-5, "{curve:?} start");
-        let expected_q1 = sample(1_080) * out_q1 + sample(360) * in_q1;
-        assert!(
-            (pcm[0][840] - expected_q1).abs() < 1e-5,
-            "{curve:?} q1: {} vs {expected_q1}",
-            pcm[0][840]
-        );
-        let expected_mid = sample(1_200) * out_mid + sample(480) * in_mid;
-        assert!(
-            (pcm[0][960] - expected_mid).abs() < 1e-5,
-            "{curve:?} mid: {} vs {expected_mid}",
-            pcm[0][960]
-        );
-        let expected_q3 = sample(1_320) * out_q3 + sample(600) * in_q3;
-        assert!(
-            (pcm[0][1_080] - expected_q3).abs() < 1e-5,
-            "{curve:?} q3: {} vs {expected_q3}",
-            pcm[0][1_080]
-        );
-        assert!((pcm[0][1_200] - sample(720)).abs() < 1e-5, "{curve:?} end");
-        engine.undo()?;
-        let undone = assert_block_invariant(engine.project(), &sources)?;
-        assert_eq!(undone[0][960], 0.0);
-        engine.redo()?;
-        assert_eq!(read_pcm(engine.project(), &sources, BLOCKS)?, pcm);
+    for case in &cases {
+        assert_crossfade_case(case)?;
     }
     Ok(())
 }

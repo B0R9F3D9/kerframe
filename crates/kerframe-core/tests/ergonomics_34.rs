@@ -71,7 +71,7 @@ fn opacity(clip: &str, value: f32) -> EditCommand {
 }
 
 #[test]
-fn video_fades_default_validate_serialize_and_preserve_without_touching_opacity_keyframes() {
+fn video_fades_default_validate_serialize_and_reject_negative() {
     let project = fx_project();
     let clip = project.find_clip(&ClipId::from("a")).unwrap().2;
     assert_eq!(clip.video_fade_in_us, 0);
@@ -93,8 +93,14 @@ fn video_fades_default_validate_serialize_and_preserve_without_touching_opacity_
         ..(*invalid.timeline.tracks[0].clips[0]).clone()
     });
     assert!(invalid.validate().is_err());
+}
 
-    let mut engine = ProjectEngine::new(project.clone()).unwrap();
+#[expect(
+    clippy::unwrap_used,
+    reason = "test setup helper is only called from #[test] functions"
+)]
+fn faded_fx_engine() -> ProjectEngine {
+    let mut engine = ProjectEngine::new(fx_project()).unwrap();
     engine
         .apply(tx(
             "fade in",
@@ -117,6 +123,13 @@ fn video_fades_default_validate_serialize_and_preserve_without_touching_opacity_
             })],
         ))
         .unwrap();
+    engine
+}
+
+#[test]
+fn video_fades_apply_without_touching_opacity_keyframes() {
+    let project = fx_project();
+    let mut engine = faded_fx_engine();
     assert!(
         engine
             .apply(tx(
@@ -149,6 +162,11 @@ fn video_fades_default_validate_serialize_and_preserve_without_touching_opacity_
             Keyframe::new(1_000_000, 0.5, Default::default()),
         ])
     );
+}
+
+#[test]
+fn video_fades_survive_trim_and_split() {
+    let mut engine = faded_fx_engine();
 
     // Trim and split preserve both fade fields and the opacity keyframes.
     engine
@@ -217,7 +235,7 @@ fn ripple_project() -> Project {
 }
 
 #[test]
-fn ripple_delete_gap_scopes_locked_atomicity_and_errors() {
+fn ripple_delete_gap_track_only_scopes_and_undoes() {
     let mut engine = ProjectEngine::new(ripple_project()).unwrap();
     // TrackOnly shifts only the target track.
     let outcome = engine
@@ -265,7 +283,10 @@ fn ripple_delete_gap_scopes_locked_atomicity_and_errors() {
             .collect::<Vec<_>>(),
         vec![0, 3_000_000, 5_000_000]
     );
+}
 
+#[test]
+fn ripple_delete_gap_all_unlocked_and_linked_scopes() {
     // AllUnlockedTracks shifts aligned unlocked tracks and excludes locked tracks.
     let mut locked_project = ripple_project();
     Arc::make_mut(&mut locked_project.timeline.tracks[2]).locked = true;
@@ -335,8 +356,10 @@ fn ripple_delete_gap_scopes_locked_atomicity_and_errors() {
     assert_eq!(starts("t1"), vec![0, 1_000_000, 3_000_000]);
     assert_eq!(starts("t2"), vec![0, 1_000_000]);
     assert_eq!(starts("t3"), vec![3_000_000]);
+}
 
-    // Errors leave state and history untouched.
+#[test]
+fn ripple_delete_gap_errors_leave_state_and_history_untouched() {
     let mut engine = ProjectEngine::new(ripple_project()).unwrap();
     let before = engine.project().clone();
     for command in [
@@ -375,7 +398,10 @@ fn ripple_delete_gap_scopes_locked_atomicity_and_errors() {
         assert_eq!(engine.revision(), 0);
         assert_eq!(engine.undo_depth(), 0);
     }
-    // Locked target rejects.
+}
+
+#[test]
+fn ripple_delete_gap_rejects_locked_target() {
     let mut locked = ripple_project();
     Arc::make_mut(&mut locked.timeline.tracks[0]).locked = true;
     let mut engine = ProjectEngine::new(locked).unwrap();
@@ -488,12 +514,16 @@ fn coalescing_key_boundaries_timeout_and_source_changes() {
         )
         .unwrap();
     assert_eq!(engine.undo_depth(), 4);
-    // Entity change starts a new step.
+}
+
+#[test]
+fn coalescing_key_breaks_on_entity_change() {
     let mut multi = fx_project();
     let mut t2 = Track::new(TrackId::from("t2"), TrackKind::OverlayText, "T2");
     t2.push_clip(text_clip("b", 0, 1_000_000));
     multi.push_track(t2);
     let mut engine = ProjectEngine::new(multi).unwrap();
+    let t0 = Duration::ZERO;
     engine
         .apply_at_elapsed(tx("a", EditSource::Human, vec![opacity("a", 0.5)]), t0)
         .unwrap();
@@ -504,8 +534,13 @@ fn coalescing_key_boundaries_timeout_and_source_changes() {
         )
         .unwrap();
     assert_eq!(engine.undo_depth(), 2);
-    // Operation change: video fade edges do not merge with each other.
+}
+
+#[test]
+fn coalescing_key_breaks_on_video_fade_operation_change() {
     let mut engine = ProjectEngine::new(fx_project()).unwrap();
+    let t0 = Duration::ZERO;
+    // Operation change: video fade edges do not merge with each other.
     for (index, edge) in [TrimEdge::Start, TrimEdge::End, TrimEdge::Start]
         .into_iter()
         .enumerate()
@@ -526,8 +561,13 @@ fn coalescing_key_boundaries_timeout_and_source_changes() {
             .unwrap();
     }
     assert_eq!(engine.undo_depth(), 3);
-    // Audio fade in/out edits are distinct operations too.
+}
+
+#[test]
+fn coalescing_key_breaks_on_audio_fade_operation_change() {
     let mut engine = ProjectEngine::new(fx_project()).unwrap();
+    let t0 = Duration::ZERO;
+    // Audio fade in/out edits are distinct operations too.
     engine
         .apply_at_elapsed(
             tx(
@@ -1100,21 +1140,22 @@ fn group_move_migrates_internal_transition_to_another_track_and_undoes() {
     );
 }
 
+fn gap_collision_project(other_clips: Vec<Clip>) -> Project {
+    let mut project = Project::new(canvas());
+    let mut target = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
+    target.push_clip(text_clip("a", 0, 1_000_000));
+    target.push_clip(text_clip("b", 3_000_000, 1_000_000));
+    project.push_track(target);
+    let mut other = Track::new(TrackId::from("t2"), TrackKind::OverlayText, "T2");
+    for clip in other_clips {
+        other.push_clip(clip);
+    }
+    project.push_track(other);
+    project
+}
+
 #[test]
 fn ripple_delete_gap_prechecks_all_unlocked_track_collisions_atomically() {
-    let build = |other_clips: Vec<Clip>| {
-        let mut project = Project::new(canvas());
-        let mut target = Track::new(TrackId::from("t1"), TrackKind::OverlayText, "T1");
-        target.push_clip(text_clip("a", 0, 1_000_000));
-        target.push_clip(text_clip("b", 3_000_000, 1_000_000));
-        project.push_track(target);
-        let mut other = Track::new(TrackId::from("t2"), TrackKind::OverlayText, "T2");
-        for clip in other_clips {
-            other.push_clip(clip);
-        }
-        project.push_track(other);
-        project
-    };
     let cases = vec![
         // Different gap on another track: previous clip extends past the shifted start.
         vec![
@@ -1135,7 +1176,7 @@ fn ripple_delete_gap_prechecks_all_unlocked_track_collisions_atomically() {
         ],
     ];
     for clips in cases {
-        let project = build(clips.clone());
+        let project = gap_collision_project(clips.clone());
         let mut engine = ProjectEngine::new(project).unwrap();
         let before = engine.project().clone();
         let result = engine.apply(tx(
@@ -1152,8 +1193,12 @@ fn ripple_delete_gap_prechecks_all_unlocked_track_collisions_atomically() {
         assert_eq!(engine.undo_depth(), 0);
         assert_eq!(engine.project(), &before);
     }
+}
+
+#[test]
+fn ripple_delete_gap_allows_non_uniform_gaps_and_track_only_ignores_other_tracks() {
     // A non-uniform but non-overlapping gap on another track succeeds atomically.
-    let project = build(vec![
+    let project = gap_collision_project(vec![
         text_clip("x", 0, 500_000),
         text_clip("y", 5_000_000, 1_000_000),
     ]);
@@ -1184,8 +1229,9 @@ fn ripple_delete_gap_prechecks_all_unlocked_track_collisions_atomically() {
     };
     assert_eq!(starts("t1"), vec![("a".into(), 0), ("b".into(), 1_000_000)]);
     assert_eq!(starts("t2"), vec![("x".into(), 0), ("y".into(), 3_000_000)]);
+
     // TrackOnly leaves the other track alone even when its gaps differ.
-    let project = build(vec![
+    let project = gap_collision_project(vec![
         text_clip("x", 0, 2_000_000),
         text_clip("y", 3_000_000, 1_000_000),
     ]);

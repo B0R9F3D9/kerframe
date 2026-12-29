@@ -36,7 +36,7 @@ use kerframe_media::{
 };
 
 use crate::audio::AudioSampleSource;
-use crate::compositor::{Compositor, PendingFrame};
+use crate::compositor::{Compositor, FrameTimings, PendingFrame};
 use crate::device::RenderDevice;
 use crate::error::RenderError;
 use crate::pipeline::output_pass::OutputFormat;
@@ -549,6 +549,198 @@ fn export_with_source(
     }
 }
 
+struct PreparedAudio {
+    feed: Option<AudioFeed>,
+    step: Option<AudioEncodeSpec>,
+    pass: Option<u8>,
+    normalizing: bool,
+}
+
+fn prepare_export_audio(
+    config: &ExportConfig,
+    audio: Option<Box<dyn AudioSampleSource>>,
+    plan: &ExportPlan,
+) -> Result<PreparedAudio, RenderError> {
+    let feed = audio
+        .map(|source| AudioFeed::new(source, plan))
+        .transpose()?;
+    let normalizing = feed.is_some() && config.target_lufs.is_some();
+    let step = feed.as_ref().map(|feed| AudioEncodeSpec {
+        codec: config.resolved_audio_codec(),
+        bitrate_kbps: config.resolved_audio_bitrate_kbps(),
+        sample_rate: feed.rate,
+        channels: feed.channels,
+        expected_frames: feed.total,
+    });
+    Ok(PreparedAudio {
+        feed,
+        step,
+        pass: normalizing.then_some(1),
+        normalizing,
+    })
+}
+
+impl PreparedAudio {
+    fn start_encoder(
+        self,
+        config: &ExportConfig,
+        video: Option<&VideoEncodeSpec>,
+        chapters: Vec<ChapterSpec>,
+        options: &ExportOptions,
+    ) -> Result<EncodeWorker, RenderError> {
+        EncodeWorker::start(
+            config,
+            video.cloned(),
+            self.feed,
+            self.step,
+            self.normalizing,
+            chapters,
+            options.clone(),
+        )
+    }
+}
+
+struct ExportVideoInputs<'a, 's> {
+    gpu: Option<(&'a wgpu::Device, &'a wgpu::Queue)>,
+    source: Option<DecodeInput<'s>>,
+}
+
+impl<'s> ExportVideoInputs<'_, 's> {
+    fn start(
+        self,
+        project: &Project,
+        config: &ExportConfig,
+        plan: &ExportPlan,
+        options: &ExportOptions,
+    ) -> Result<Option<(VideoEncodeSpec, SceneDecode<'s>)>, RenderError> {
+        if !config.include_video {
+            return Ok(None);
+        }
+        let spec = native_video_spec(plan, config)?;
+        let gpu = self.gpu.ok_or_else(|| {
+            RenderError::ExportConfig("video export requires a GPU device".to_owned())
+        })?;
+        let source = self.source.ok_or_else(|| {
+            RenderError::ExportConfig("video export requires a frame provider".to_owned())
+        })?;
+        let decode = source.start(
+            project,
+            plan,
+            gpu.0.limits().max_texture_dimension_2d,
+            options,
+        )?;
+        Ok(Some((spec, decode)))
+    }
+}
+
+fn merge_encode_samples(
+    options: &ExportOptions,
+    mut frame_samples: Vec<ExportFrameSample>,
+    encode_samples: Vec<Duration>,
+) -> Vec<ExportFrameSample> {
+    if !options.collect_frame_samples {
+        return Vec::new();
+    }
+    if frame_samples.len() != encode_samples.len() {
+        tracing::warn!(
+            rendered = frame_samples.len(),
+            encoded = encode_samples.len(),
+            "export_sample_count_mismatch"
+        );
+    }
+    for (sample, encode) in frame_samples.iter_mut().zip(encode_samples) {
+        sample.encode = encode;
+    }
+    frame_samples
+}
+
+struct FinalizeProgress<'a> {
+    encoder: &'a mut EncodeWorker,
+    timings: &'a mut ExportTimings,
+    rendered: u64,
+    total_frames: u64,
+    output_path: &'a str,
+    options: &'a ExportOptions,
+}
+
+impl FinalizeProgress<'_> {
+    fn complete(self, on_status: &mut dyn FnMut(ExportStatus)) -> Result<(), RenderError> {
+        let initial = (self.encoder.audio_pass(), self.encoder.waiting_for_audio());
+        let initial_bottleneck = if initial.1 {
+            ExportBottleneck::AudioMix
+        } else {
+            self.timings.bottleneck()
+        };
+        on_status(ExportStatus {
+            stage: ExportStage::Finalizing,
+            progress: 1.0,
+            frames_rendered: self.rendered,
+            total_frames: self.total_frames,
+            audio_pass: initial.0,
+            bottleneck: Some(self.timings.bottleneck()),
+            output_path: Some(self.output_path.to_owned()),
+            ..ExportStatus::default()
+        });
+        if cancellation_requested(self.options) {
+            return Err(RenderError::ExportCancelled);
+        }
+        self.encoder.end_input();
+        let mut previous_state = (initial.0, initial.1, initial_bottleneck);
+        loop {
+            if cancellation_requested(self.options) {
+                return Err(RenderError::ExportCancelled);
+            }
+            self.timings.encode_total = self.encoder.encode_elapsed();
+            self.timings.audio_total = self.encoder.audio_elapsed();
+            let current = (self.encoder.audio_pass(), self.encoder.waiting_for_audio());
+            let bottleneck = if current.1 {
+                ExportBottleneck::AudioMix
+            } else {
+                self.timings.bottleneck()
+            };
+            let current_state = (current.0, current.1, bottleneck);
+            if previous_state != current_state {
+                previous_state = current_state;
+                on_status(ExportStatus {
+                    stage: ExportStage::Finalizing,
+                    progress: 1.0,
+                    frames_rendered: self.rendered,
+                    total_frames: self.total_frames,
+                    audio_pass: current.0,
+                    bottleneck: Some(bottleneck),
+                    output_path: Some(self.output_path.to_owned()),
+                    ..ExportStatus::default()
+                });
+            }
+            if self.encoder.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        Ok(())
+    }
+}
+
+fn validate_export_sources(
+    config: &ExportConfig,
+    gpu: Option<(&wgpu::Device, &wgpu::Queue)>,
+    compositor: Option<&Compositor>,
+    source: Option<&DecodeInput<'_>>,
+    audio_present: bool,
+) -> Result<(), RenderError> {
+    if config.include_audio != audio_present {
+        return Err(RenderError::AudioUnsupported(
+            "include_audio requires a matching PCM source".to_owned(),
+        ));
+    }
+    if config.include_video && (gpu.is_none() || compositor.is_none() || source.is_none()) {
+        return Err(RenderError::ExportConfig(
+            "video export requires a GPU device, compositor and frame provider".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn run_export(
     gpu: Option<(&wgpu::Device, &wgpu::Queue)>,
     compositor: Option<&Compositor>,
@@ -559,72 +751,32 @@ fn run_export(
     options: &ExportOptions,
     on_status: &mut dyn FnMut(ExportStatus),
 ) -> Result<ExportReport, RenderError> {
-    if config.include_audio != audio.is_some() {
-        return Err(RenderError::AudioUnsupported(
-            "include_audio requires a matching PCM source".to_owned(),
-        ));
-    }
-    if config.include_video && (gpu.is_none() || compositor.is_none() || source.is_none()) {
-        return Err(RenderError::ExportConfig(
-            "video export requires a GPU device, compositor and frame provider".to_owned(),
-        ));
-    }
+    validate_export_sources(config, gpu, compositor, source.as_ref(), audio.is_some())?;
     let plan = plan_export(project, config)?;
     let total_frames = plan.total_frames;
     tracing::info!(encoder=%plan.encoder,width=plan.width,height=plan.height,total_frames,audio=config.include_audio,"export_started");
     let output_path = plan.output_path.clone();
     let started = Instant::now();
-    let audio = audio
-        .map(|source| AudioFeed::new(source, &plan))
-        .transpose()?;
-    let normalizing = audio.is_some() && config.target_lufs.is_some();
-    let audio_step = audio.as_ref().map(|feed| AudioEncodeSpec {
-        codec: config.resolved_audio_codec(),
-        bitrate_kbps: config.resolved_audio_bitrate_kbps(),
-        sample_rate: feed.rate,
-        channels: feed.channels,
-        expected_frames: feed.total,
-    });
-    let audio_pass = normalizing.then_some(1);
+    let audio = prepare_export_audio(config, audio, &plan)?;
     on_status(ExportStatus {
         stage: ExportStage::Preparing,
         total_frames,
-        audio_pass,
+        audio_pass: audio.pass,
         output_path: Some(output_path.clone()),
         ..ExportStatus::default()
     });
     if cancellation_requested(options) {
         return Err(RenderError::ExportCancelled);
     }
-    let video = if config.include_video {
-        let spec = native_video_spec(&plan, config)?;
-        let gpu = gpu.ok_or_else(|| {
-            RenderError::ExportConfig("video export requires a GPU device".to_owned())
-        })?;
-        let source = source.ok_or_else(|| {
-            RenderError::ExportConfig("video export requires a frame provider".to_owned())
-        })?;
-        let decode = source.start(
-            project,
-            &plan,
-            gpu.0.limits().max_texture_dimension_2d,
-            options,
-        )?;
-        Some((spec, decode))
-    } else {
-        None
-    };
+    let video = ExportVideoInputs { gpu, source }.start(project, config, &plan, options)?;
     let chapters = collect_chapters(project, &plan, config.chapters_from_markers);
     #[cfg(test)]
     ENCODER_OPEN_CALLS.fetch_add(1, Ordering::Relaxed);
-    let mut encoder = EncodeWorker::start(
+    let mut encoder = audio.start_encoder(
         config,
-        video.as_ref().map(|(spec, _)| spec.clone()),
-        audio,
-        audio_step,
-        normalizing,
+        video.as_ref().map(|(spec, _)| spec),
         chapters,
-        options.clone(),
+        options,
     )?;
     let mut timings = ExportTimings::default();
     let (source_stats, frame_intervals, mut frame_samples) = if let Some((spec, decode)) = video {
@@ -654,58 +806,15 @@ fn run_export(
     let rendered = timings.frames;
     timings.encode_total = encoder.encode_elapsed();
     timings.audio_total = encoder.audio_elapsed();
-    let initial = (encoder.audio_pass(), encoder.waiting_for_audio());
-    on_status(ExportStatus {
-        stage: ExportStage::Finalizing,
-        progress: 1.0,
-        frames_rendered: rendered,
+    FinalizeProgress {
+        encoder: &mut encoder,
+        timings: &mut timings,
+        rendered,
         total_frames,
-        audio_pass: initial.0,
-        bottleneck: Some(timings.bottleneck()),
-        output_path: Some(output_path.clone()),
-        ..ExportStatus::default()
-    });
-    if cancellation_requested(options) {
-        return Err(RenderError::ExportCancelled);
+        output_path: &output_path,
+        options,
     }
-    encoder.end_input();
-    let initial_bottleneck = if initial.1 {
-        ExportBottleneck::AudioMix
-    } else {
-        timings.bottleneck()
-    };
-    let mut previous_state = (initial.0, initial.1, initial_bottleneck);
-    loop {
-        if cancellation_requested(options) {
-            return Err(RenderError::ExportCancelled);
-        }
-        timings.encode_total = encoder.encode_elapsed();
-        timings.audio_total = encoder.audio_elapsed();
-        let current = (encoder.audio_pass(), encoder.waiting_for_audio());
-        let bottleneck = if current.1 {
-            ExportBottleneck::AudioMix
-        } else {
-            timings.bottleneck()
-        };
-        let current_state = (current.0, current.1, bottleneck);
-        if previous_state != current_state {
-            previous_state = current_state;
-            on_status(ExportStatus {
-                stage: ExportStage::Finalizing,
-                progress: 1.0,
-                frames_rendered: rendered,
-                total_frames,
-                audio_pass: current.0,
-                bottleneck: Some(bottleneck),
-                output_path: Some(output_path.clone()),
-                ..ExportStatus::default()
-            });
-        }
-        if encoder.is_finished() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(6));
-    }
+    .complete(on_status)?;
     let EncodeOutput {
         timings: encoded,
         encode_samples,
@@ -723,20 +832,7 @@ fn run_export(
         &encode_samples,
         source_stats.as_ref(),
     );
-    if options.collect_frame_samples {
-        if frame_samples.len() != encode_samples.len() {
-            tracing::warn!(
-                rendered = frame_samples.len(),
-                encoded = encode_samples.len(),
-                "export_sample_count_mismatch"
-            );
-        }
-        for (sample, encode) in frame_samples.iter_mut().zip(encode_samples) {
-            sample.encode = encode;
-        }
-    } else {
-        frame_samples = Vec::new();
-    }
+    frame_samples = merge_encode_samples(options, frame_samples, encode_samples);
 
     Ok(ExportReport {
         paths: crate::FramePaths::default(),
@@ -756,35 +852,8 @@ fn run_export(
     })
 }
 
-fn render_frames(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    compositor: &Compositor,
-    project: &Project,
-    plan: &ExportPlan,
-    video: &VideoEncodeSpec,
-    mut decode: SceneDecode<'_>,
-    started: Instant,
-    encoder: &mut EncodeWorker,
-    timings: &mut ExportTimings,
-    options: &ExportOptions,
-    on_status: &mut dyn FnMut(ExportStatus),
-) -> Result<(Option<SourceStats>, Vec<Duration>, Vec<ExportFrameSample>), RenderError> {
-    let total_frames = plan.total_frames;
-    let mut frame_intervals = Vec::with_capacity(usize::try_from(total_frames).unwrap_or(0));
-    let sample_stride = diagnostics::stride(total_frames, options.collect_frame_samples);
-    let mut frame_samples = if options.collect_frame_samples {
-        Vec::with_capacity(usize::try_from(total_frames).unwrap_or(0))
-    } else {
-        Vec::new()
-    };
-    let mut slots = (0..EXPORT_PIPELINE_DEPTH)
-        .map(|_| EncodeInputFrame::new(video))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut rate_window = RateWindow::default();
-    let mut last_frame_mark = started;
-    let project_fps = plan.fps.as_f64();
-    let output_format = if video.requires_rgba_input() {
+fn output_format_for(video: &VideoEncodeSpec) -> OutputFormat {
+    if video.requires_rgba_input() {
         OutputFormat::Rgba8
     } else {
         match video.pixel_format {
@@ -793,75 +862,154 @@ fn render_frames(
             ExportPixelFormat::Yuv420p => OutputFormat::Yuv420p,
             ExportPixelFormat::Yuv420p10le => OutputFormat::Planar10,
         }
-    };
+    }
+}
 
-    let mut in_flight: VecDeque<PendingFrame> = VecDeque::new();
-    let mut next_submit = 0u64;
-    while timings.frames < total_frames {
-        if cancellation_requested(options) {
-            return Err(RenderError::ExportCancelled);
-        }
-        while next_submit < total_frames && in_flight.len() < EXPORT_PIPELINE_DEPTH {
-            if cancellation_requested(options) {
+struct RenderPipeline<'a, 'b> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    compositor: &'a Compositor,
+    project: &'a Project,
+    plan: &'a ExportPlan,
+    encoder: &'a mut EncodeWorker,
+    timings: &'a mut ExportTimings,
+    options: &'a ExportOptions,
+    on_status: &'a mut dyn FnMut(ExportStatus),
+    decode: SceneDecode<'b>,
+    total_frames: u64,
+    sample_stride: u64,
+    project_fps: f64,
+    output_format: OutputFormat,
+    slots: Vec<EncodeInputFrame>,
+    frame_intervals: Vec<Duration>,
+    frame_samples: Vec<ExportFrameSample>,
+    rate_window: RateWindow,
+    last_frame_mark: Instant,
+    in_flight: VecDeque<PendingFrame>,
+    next_submit: u64,
+}
+
+impl RenderPipeline<'_, '_> {
+    fn run(
+        mut self,
+    ) -> Result<(Option<SourceStats>, Vec<Duration>, Vec<ExportFrameSample>), RenderError> {
+        while self.timings.frames < self.total_frames {
+            if cancellation_requested(self.options) {
                 return Err(RenderError::ExportCancelled);
             }
+            self.fill_in_flight()?;
+            let Some(pending) = self.in_flight.pop_front() else {
+                break;
+            };
+            self.complete_frame(pending)?;
+        }
+        let decode = self.decode;
+        let stats = decode.finish()?;
+        Ok((stats, self.frame_intervals, self.frame_samples))
+    }
 
-            let pending = match &mut decode {
-                SceneDecode::Inline(provider) => compositor.submit_output_timed_export(
-                    device,
-                    queue,
-                    project,
-                    frame_time(plan, next_submit),
+    fn fill_in_flight(&mut self) -> Result<(), RenderError> {
+        while self.next_submit < self.total_frames && self.in_flight.len() < EXPORT_PIPELINE_DEPTH {
+            if cancellation_requested(self.options) {
+                return Err(RenderError::ExportCancelled);
+            }
+            let pending = match &mut self.decode {
+                SceneDecode::Inline(provider) => self.compositor.submit_output_timed_export(
+                    self.device,
+                    self.queue,
+                    self.project,
+                    frame_time(self.plan, self.next_submit),
                     *provider,
-                    plan.width,
-                    plan.height,
-                    output_format,
-                    options.gpu_timestamps,
+                    self.plan.width,
+                    self.plan.height,
+                    self.output_format,
+                    self.options.gpu_timestamps,
                 )?,
-                SceneDecode::Worker(worker) => compositor.submit_prepared_timed_export(
-                    device,
-                    queue,
-                    project,
-                    worker.next(next_submit).map_err(|error| {
-                        if cancellation_requested(options) {
+                SceneDecode::Worker(worker) => {
+                    let scene = worker.next(self.next_submit).map_err(|error| {
+                        if cancellation_requested(self.options) {
                             RenderError::ExportCancelled
                         } else {
                             error
                         }
-                    })?,
-                    plan.width,
-                    plan.height,
-                    output_format,
-                    options.gpu_timestamps,
-                )?,
+                    })?;
+                    self.compositor.submit_prepared_timed_export(
+                        self.device,
+                        self.queue,
+                        self.project,
+                        scene,
+                        self.plan.width,
+                        self.plan.height,
+                        self.output_format,
+                        self.options.gpu_timestamps,
+                    )?
+                }
             };
-            in_flight.push_back(pending);
-            next_submit += 1;
+            self.in_flight.push_back(pending);
+            self.next_submit += 1;
         }
-        let Some(pending) = in_flight.pop_front() else {
-            break;
-        };
+        Ok(())
+    }
 
-        let mut slot = match slots.pop() {
+    fn complete_frame(&mut self, pending: PendingFrame) -> Result<(), RenderError> {
+        let mut slot = match self.slots.pop() {
             Some(slot) => slot,
-            None => encoder.acquire_recycled()?,
+            None => self.encoder.acquire_recycled()?,
         };
-        let ((), stage) = compositor.finish_pending_with(device, pending, |bytes| {
-            slot.copy_from(bytes).map_err(RenderError::from)
-        })?;
-        encoder.submit(slot)?;
-        timings.decode_total = timings.decode_total.saturating_add(stage.decode);
-        timings.composite_total = timings.composite_total.saturating_add(stage.composite);
-        timings.upload_copies = timings
+        let ((), stage) = self
+            .compositor
+            .finish_pending_with(self.device, pending, |bytes| {
+                slot.copy_from(bytes).map_err(RenderError::from)
+            })?;
+        self.encoder.submit(slot)?;
+        self.accumulate(&stage);
+        self.timings.encode_total = self.encoder.encode_elapsed();
+        self.timings.audio_total = self.encoder.audio_elapsed();
+        self.timings.frames += 1;
+        let audio_pass = self.encoder.audio_pass();
+        let now = Instant::now();
+        let delta = now.saturating_duration_since(self.last_frame_mark);
+        self.frame_intervals.push(delta);
+        self.rate_window.record(delta);
+        self.last_frame_mark = now;
+        let sample = self.rate_window.sample(
+            self.total_frames.saturating_sub(self.timings.frames),
+            self.project_fps,
+        );
+        (self.on_status)(ExportStatus {
+            stage: ExportStage::Rendering,
+            progress: (self.timings.frames as f32 / self.total_frames as f32).clamp(0.0, 1.0),
+            current_fps: sample.current_fps as f32,
+            speed: sample.speed as f32,
+            eta_us: sample.eta_us,
+            bottleneck: Some(self.timings.bottleneck()),
+            frames_rendered: self.timings.frames,
+            total_frames: self.total_frames,
+            audio_pass,
+            output_path: Some(self.plan.output_path.clone()),
+            ..ExportStatus::default()
+        });
+        Ok(())
+    }
+
+    fn accumulate(&mut self, stage: &FrameTimings) {
+        self.timings.decode_total = self.timings.decode_total.saturating_add(stage.decode);
+        self.timings.composite_total = self.timings.composite_total.saturating_add(stage.composite);
+        self.timings.upload_copies = self
+            .timings
             .upload_copies
             .saturating_add(u64::from(stage.upload_copies));
-        timings.readback_copies = timings
+        self.timings.readback_copies = self
+            .timings
             .readback_copies
             .saturating_add(u64::from(stage.readback_copies));
-        timings.upload_bytes = timings.upload_bytes.saturating_add(stage.upload_bytes);
-        timings.readback_bytes = timings.readback_bytes.saturating_add(stage.readback_bytes);
-        if timings.frames.is_multiple_of(sample_stride) {
-            frame_samples.push(ExportFrameSample {
+        self.timings.upload_bytes = self.timings.upload_bytes.saturating_add(stage.upload_bytes);
+        self.timings.readback_bytes = self
+            .timings
+            .readback_bytes
+            .saturating_add(stage.readback_bytes);
+        if self.timings.frames.is_multiple_of(self.sample_stride) {
+            self.frame_samples.push(ExportFrameSample {
                 decode: stage.decode,
                 composite: stage.composite,
                 readback: stage.readback,
@@ -875,35 +1023,58 @@ fn render_frames(
                 readback_bytes: stage.readback_bytes,
             });
         }
-        timings.encode_total = encoder.encode_elapsed();
-        timings.audio_total = encoder.audio_elapsed();
-        timings.frames += 1;
-        let audio_pass = encoder.audio_pass();
-
-        let now = Instant::now();
-        let delta = now.saturating_duration_since(last_frame_mark);
-        frame_intervals.push(delta);
-        rate_window.record(delta);
-        last_frame_mark = now;
-        let sample = rate_window.sample(total_frames.saturating_sub(timings.frames), project_fps);
-        on_status(ExportStatus {
-            stage: ExportStage::Rendering,
-            progress: (timings.frames as f32 / total_frames as f32).clamp(0.0, 1.0),
-            current_fps: sample.current_fps as f32,
-            speed: sample.speed as f32,
-            eta_us: sample.eta_us,
-            bottleneck: Some(timings.bottleneck()),
-            frames_rendered: timings.frames,
-            total_frames,
-            audio_pass,
-            output_path: Some(plan.output_path.clone()),
-            ..ExportStatus::default()
-        });
     }
-
-    Ok((decode.finish()?, frame_intervals, frame_samples))
 }
 
+fn render_frames(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    compositor: &Compositor,
+    project: &Project,
+    plan: &ExportPlan,
+    video: &VideoEncodeSpec,
+    decode: SceneDecode<'_>,
+    started: Instant,
+    encoder: &mut EncodeWorker,
+    timings: &mut ExportTimings,
+    options: &ExportOptions,
+    on_status: &mut dyn FnMut(ExportStatus),
+) -> Result<(Option<SourceStats>, Vec<Duration>, Vec<ExportFrameSample>), RenderError> {
+    let total_frames = plan.total_frames;
+    let sample_stride = diagnostics::stride(total_frames, options.collect_frame_samples);
+    let frame_samples = if options.collect_frame_samples {
+        Vec::with_capacity(usize::try_from(total_frames).unwrap_or(0))
+    } else {
+        Vec::new()
+    };
+    let slots = (0..EXPORT_PIPELINE_DEPTH)
+        .map(|_| EncodeInputFrame::new(video))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pipeline = RenderPipeline {
+        device,
+        queue,
+        compositor,
+        project,
+        plan,
+        encoder,
+        timings,
+        options,
+        on_status,
+        decode,
+        total_frames,
+        sample_stride,
+        project_fps: plan.fps.as_f64(),
+        output_format: output_format_for(video),
+        slots,
+        frame_intervals: Vec::with_capacity(usize::try_from(total_frames).unwrap_or(0)),
+        frame_samples,
+        rate_window: RateWindow::default(),
+        last_frame_mark: started,
+        in_flight: VecDeque::new(),
+        next_submit: 0,
+    };
+    pipeline.run()
+}
 type ProviderFactory = Box<dyn FnOnce() -> Box<dyn FrameProvider> + Send>;
 type SourceStats = (CacheStats, DecodeStats);
 
@@ -1230,22 +1401,167 @@ fn cancel_encode(options: &ExportOptions, stop: &AtomicBool) -> bool {
     stop.load(Ordering::Acquire) || cancellation_requested(options)
 }
 
+struct VideoEncodeRun<'a> {
+    encoder: MediaEncoder,
+    frames: &'a Receiver<EncodeInputFrame>,
+    reused: &'a SyncSender<EncodeInputFrame>,
+    audio: Option<AudioFeed>,
+    video: Option<VideoEncodeSpec>,
+    normalize: bool,
+    options: &'a ExportOptions,
+    state: &'a EncodeProgress,
+    timings: ExportTimings,
+    encode_samples: Vec<Duration>,
+    sample_stride: u64,
+    audio_started: bool,
+    deferred_flushed: bool,
+}
+
+impl VideoEncodeRun<'_> {
+    fn run(mut self) -> Result<EncodeOutput, RenderError> {
+        while self.video.is_some() {
+            let Ok(frame) = self.frames.recv() else {
+                break;
+            };
+            self.encode_frame(frame)?;
+        }
+        if cancel_encode(self.options, &self.state.stop) {
+            return Err(RenderError::ExportCancelled);
+        }
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|spec| self.timings.frames != spec.expected_frames)
+        {
+            return Err(worker_disappeared());
+        }
+        self.drain_audio()?;
+        if cancel_encode(self.options, &self.state.stop) {
+            return Err(RenderError::ExportCancelled);
+        }
+        tracing::debug!("mux_finalize");
+        let finalize_started = Instant::now();
+        self.encoder.finish()?;
+        self.timings.finalize_total = self
+            .timings
+            .finalize_total
+            .saturating_add(finalize_started.elapsed());
+        Ok(EncodeOutput {
+            timings: self.timings,
+            encode_samples: self.encode_samples,
+        })
+    }
+
+    fn encode_frame(&mut self, mut frame: EncodeInputFrame) -> Result<(), RenderError> {
+        if cancel_encode(self.options, &self.state.stop) {
+            return Err(RenderError::ExportCancelled);
+        }
+        let begin = Instant::now();
+        self.encoder.write_prepared_video(&mut frame)?;
+        let encode_elapsed = begin.elapsed();
+        self.timings.encode_total += encode_elapsed;
+        add_progress_ns(&self.state.encode_ns, encode_elapsed);
+        if self.timings.frames.is_multiple_of(self.sample_stride) {
+            self.encode_samples.push(encode_elapsed);
+        }
+        self.timings.frames += 1;
+        self.reused
+            .send(frame)
+            .map_err(|_| RenderError::ExportCancelled)?;
+        self.feed_audio_for_frame()
+    }
+
+    fn feed_audio_for_frame(&mut self) -> Result<(), RenderError> {
+        let Some(video) = self.video.as_ref() else {
+            return Ok(());
+        };
+        let fps = video.fps;
+        let Some(feed) = self.audio.as_mut() else {
+            return Ok(());
+        };
+        if !self.audio_started && feed.is_ready()? {
+            self.audio_started = true;
+            if self.normalize {
+                self.state.audio_pass.store(2, Ordering::Release);
+            }
+            self.encoder.begin_muxing_audio()?;
+        }
+        if self.audio_started {
+            let time =
+                fps.frame_to_us_round(i64::try_from(self.timings.frames).unwrap_or(i64::MAX));
+            let goal = u64::try_from(us_to_sample(time, feed.rate))
+                .unwrap_or(u64::MAX)
+                .min(feed.total);
+            feed.feed_until(
+                &mut self.encoder,
+                goal,
+                false,
+                self.options,
+                &self.state.stop,
+                &mut self.timings,
+                self.state,
+            )?;
+            if !self.deferred_flushed {
+                self.encoder.finish_deferred_video()?;
+                self.deferred_flushed = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_audio(&mut self) -> Result<(), RenderError> {
+        let Some(feed) = self.audio.as_mut() else {
+            return Ok(());
+        };
+        if !self.audio_started {
+            let began = Instant::now();
+            while !feed.is_ready()? {
+                if cancel_encode(self.options, &self.state.stop) {
+                    return Err(RenderError::ExportCancelled);
+                }
+                self.state.waiting.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            self.state.waiting.store(false, Ordering::Release);
+            let waited = began.elapsed();
+            self.timings.audio_total += waited;
+            add_progress_ns(&self.state.audio_ns, waited);
+            if self.normalize {
+                self.state.audio_pass.store(2, Ordering::Release);
+            }
+            self.encoder.begin_muxing_audio()?;
+        }
+        feed.feed_until(
+            &mut self.encoder,
+            feed.total,
+            true,
+            self.options,
+            &self.state.stop,
+            &mut self.timings,
+            self.state,
+        )?;
+        if !self.deferred_flushed {
+            self.encoder.finish_deferred_video()?;
+        }
+        Ok(())
+    }
+}
+
 fn encode_loop(
-    mut encoder: MediaEncoder,
+    encoder: MediaEncoder,
     frames: &Receiver<EncodeInputFrame>,
     reused: &SyncSender<EncodeInputFrame>,
-    mut audio: Option<AudioFeed>,
+    audio: Option<AudioFeed>,
     video: Option<VideoEncodeSpec>,
     normalize: bool,
     options: &ExportOptions,
     state: &EncodeProgress,
 ) -> Result<EncodeOutput, RenderError> {
-    let mut timings = ExportTimings::default();
     let sample_stride = diagnostics::stride(
         video.as_ref().map_or(0, |v| v.expected_frames),
         options.collect_frame_samples,
     );
-    let mut encode_samples = if options.collect_frame_samples {
+    let encode_samples = if options.collect_frame_samples {
         Vec::with_capacity(
             video
                 .as_ref()
@@ -1255,111 +1571,23 @@ fn encode_loop(
     } else {
         Vec::new()
     };
-    let mut audio_started = false;
-    let mut deferred_flushed = false;
-    while let Some(video) = &video
-        && let Ok(mut frame) = frames.recv()
-    {
-        if cancel_encode(options, &state.stop) {
-            return Err(RenderError::ExportCancelled);
-        }
-        let begin = Instant::now();
-        encoder.write_prepared_video(&mut frame)?;
-        let encode_elapsed = begin.elapsed();
-        timings.encode_total += encode_elapsed;
-        add_progress_ns(&state.encode_ns, encode_elapsed);
-        if timings.frames.is_multiple_of(sample_stride) {
-            encode_samples.push(encode_elapsed);
-        }
-        timings.frames += 1;
-        reused
-            .send(frame)
-            .map_err(|_| RenderError::ExportCancelled)?;
-
-        if let Some(feed) = &mut audio {
-            if !audio_started && feed.is_ready()? {
-                audio_started = true;
-                if normalize {
-                    state.audio_pass.store(2, Ordering::Release);
-                }
-                encoder.begin_muxing_audio()?;
-            }
-            if audio_started {
-                let time = video
-                    .fps
-                    .frame_to_us_round(i64::try_from(timings.frames).unwrap_or(i64::MAX));
-                let goal = u64::try_from(us_to_sample(time, feed.rate))
-                    .unwrap_or(u64::MAX)
-                    .min(feed.total);
-                feed.feed_until(
-                    &mut encoder,
-                    goal,
-                    false,
-                    options,
-                    &state.stop,
-                    &mut timings,
-                    state,
-                )?;
-                if !deferred_flushed {
-                    encoder.finish_deferred_video()?;
-                    deferred_flushed = true;
-                }
-            }
-        }
-    }
-    if cancel_encode(options, &state.stop) {
-        return Err(RenderError::ExportCancelled);
-    }
-    if video.is_some_and(|spec| timings.frames != spec.expected_frames) {
-        return Err(worker_disappeared());
-    }
-    if let Some(feed) = &mut audio {
-        if !audio_started {
-            let began = Instant::now();
-            while !feed.is_ready()? {
-                if cancel_encode(options, &state.stop) {
-                    return Err(RenderError::ExportCancelled);
-                }
-                state.waiting.store(true, Ordering::Release);
-                std::thread::sleep(Duration::from_millis(3));
-            }
-            state.waiting.store(false, Ordering::Release);
-            let waited = began.elapsed();
-            timings.audio_total += waited;
-            add_progress_ns(&state.audio_ns, waited);
-            if normalize {
-                state.audio_pass.store(2, Ordering::Release);
-            }
-            encoder.begin_muxing_audio()?;
-        }
-        feed.feed_until(
-            &mut encoder,
-            feed.total,
-            true,
-            options,
-            &state.stop,
-            &mut timings,
-            state,
-        )?;
-        if !deferred_flushed {
-            encoder.finish_deferred_video()?;
-        }
-    }
-    if cancel_encode(options, &state.stop) {
-        return Err(RenderError::ExportCancelled);
-    }
-    tracing::debug!("mux_finalize");
-    let finalize_started = Instant::now();
-    encoder.finish()?;
-    timings.finalize_total = timings
-        .finalize_total
-        .saturating_add(finalize_started.elapsed());
-    Ok(EncodeOutput {
-        timings,
+    VideoEncodeRun {
+        encoder,
+        frames,
+        reused,
+        audio,
+        video,
+        normalize,
+        options,
+        state,
+        timings: ExportTimings::default(),
         encode_samples,
-    })
+        sample_stride,
+        audio_started: false,
+        deferred_flushed: false,
+    }
+    .run()
 }
-
 struct AudioFeed {
     source: Box<dyn AudioSampleSource>,
     rate: u32,

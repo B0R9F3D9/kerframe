@@ -399,42 +399,12 @@ pub(crate) fn handle_color_picker_message(
     event: ColorPickerEvent,
 ) -> Task<Message> {
     match event {
-        ColorPickerEvent::Open { target, anchor } => {
-            let Some(color) = hex_color_for(host.insp_snapshot().project(), &target) else {
-                return Task::none();
-            };
-            let anchor = host.insp_pointer_position().map_or(anchor, |position| {
-                iced::Rectangle::new(position, iced::Size::ZERO)
-            });
-            cancel_color_picker_drag(host);
-            let color = normalize_target_color(&target, color);
-            host.insp_inspector_mut().clear_editing();
-            host.insp_end_undo_coalescing_series();
-            host.insp_color_picker_mut().open_at(target, anchor, color);
-            Task::none()
-        }
+        ColorPickerEvent::Open { target, anchor } => picker_open(host, target, anchor),
         ColorPickerEvent::Close => {
             close_color_picker(host);
             Task::none()
         }
-        ColorPickerEvent::Reset { target } => {
-            let color = normalize_target_color(&target, target.default_color());
-            let current = hex_color_for(host.insp_snapshot().project(), &target)
-                .map(|value| normalize_target_color(&target, value));
-            if !current.is_some_and(|existing| same_rgba(existing, color))
-                && let Some(command) = color_command(host.insp_snapshot().project(), &target, color)
-            {
-                let _ = host.insp_apply_gesture_transaction(Transaction::new(
-                    "Reset color",
-                    EditSource::Human,
-                    vec![command],
-                ));
-            }
-            if host.insp_color_picker().is_open_for(&target) {
-                update_picker_from_project(host);
-            }
-            Task::none()
-        }
+        ColorPickerEvent::Reset { target } => picker_reset(host, &target),
         ColorPickerEvent::AreaPreview { area: _, hsva } => {
             preview_picker_color(host, hsva);
             Task::none()
@@ -451,41 +421,7 @@ pub(crate) fn handle_color_picker_message(
             area,
             forward,
             shift,
-        } => {
-            if host.insp_color_picker().is_dragging() {
-                return Task::none();
-            }
-            let Some((base, show_alpha)) = host
-                .insp_color_picker()
-                .open()
-                .map(|open| (open.hsva, open.target.show_alpha()))
-            else {
-                return Task::none();
-            };
-            let sign = if forward { -1.0 } else { 1.0 };
-            let next = match area {
-                DragArea::Hue => {
-                    let step = if shift { 1.0 } else { 5.0 } * sign;
-                    Hsva {
-                        h: (base.h + step).rem_euclid(360.0),
-                        ..base
-                    }
-                }
-                DragArea::Alpha => {
-                    let step = if shift { 0.01 } else { 0.05 } * sign;
-                    Hsva {
-                        a: (base.a + step).clamp(0.0, 1.0),
-                        ..base
-                    }
-                }
-                DragArea::Sv => base,
-            };
-            let next = sanitize_hsva(next, show_alpha);
-            if !same_hsva(next, base) {
-                let _ = apply_picker_color(host, next, false);
-            }
-            Task::none()
-        }
+        } => picker_wheel(host, area, forward, shift),
         ColorPickerEvent::ChannelPreview { channel: _, hsva } => {
             preview_picker_color(host, hsva);
             Task::none()
@@ -557,36 +493,119 @@ pub(crate) fn handle_color_picker_message(
             Task::none()
         }
         ColorPickerEvent::HexFieldSubmit { target } => handle_inspector_hex_submit(host, &target),
-        ColorPickerEvent::PickPreset(color) => {
-            let Some((show_alpha, hue)) = host
-                .insp_color_picker()
-                .open()
-                .map(|open| (open.target.show_alpha(), open.hsva.h))
-            else {
-                return Task::none();
-            };
-            let color = if show_alpha {
-                color
-            } else {
-                Rgba::new(color.r, color.g, color.b, 1.0)
-            };
-            let hsva = Hsva::from_rgba_preserving_hue(color, Some(hue));
-            let _ = apply_picker_color(host, hsva, true);
-            Task::none()
-        }
-        ColorPickerEvent::RevertOriginal => {
-            let Some((show_alpha, initial)) = host
-                .insp_color_picker()
-                .open()
-                .map(|open| (open.target.show_alpha(), open.initial_hsva))
-            else {
-                return Task::none();
-            };
-            let initial = sanitize_hsva(initial, show_alpha);
-            let _ = apply_picker_color(host, initial, true);
-            Task::none()
-        }
+        ColorPickerEvent::PickPreset(color) => picker_pick_preset(host, color),
+        ColorPickerEvent::RevertOriginal => picker_revert(host),
     }
+}
+
+fn picker_open(
+    host: &mut impl InspectorHost,
+    target: HexColorTarget,
+    anchor: iced::Rectangle,
+) -> Task<Message> {
+    let Some(color) = hex_color_for(host.insp_snapshot().project(), &target) else {
+        return Task::none();
+    };
+    let anchor = host.insp_pointer_position().map_or(anchor, |position| {
+        iced::Rectangle::new(position, iced::Size::ZERO)
+    });
+    cancel_color_picker_drag(host);
+    let color = normalize_target_color(&target, color);
+    host.insp_inspector_mut().clear_editing();
+    host.insp_end_undo_coalescing_series();
+    host.insp_color_picker_mut().open_at(target, anchor, color);
+    Task::none()
+}
+
+fn picker_reset(host: &mut impl InspectorHost, target: &HexColorTarget) -> Task<Message> {
+    let color = normalize_target_color(target, target.default_color());
+    let current = hex_color_for(host.insp_snapshot().project(), target)
+        .map(|value| normalize_target_color(target, value));
+    if !current.is_some_and(|existing| same_rgba(existing, color))
+        && let Some(command) = color_command(host.insp_snapshot().project(), target, color)
+    {
+        let _ = host.insp_apply_gesture_transaction(Transaction::new(
+            "Reset color",
+            EditSource::Human,
+            vec![command],
+        ));
+    }
+    if host.insp_color_picker().is_open_for(target) {
+        update_picker_from_project(host);
+    }
+    Task::none()
+}
+
+fn picker_wheel(
+    host: &mut impl InspectorHost,
+    area: DragArea,
+    forward: bool,
+    shift: bool,
+) -> Task<Message> {
+    if host.insp_color_picker().is_dragging() {
+        return Task::none();
+    }
+    let Some((base, show_alpha)) = host
+        .insp_color_picker()
+        .open()
+        .map(|open| (open.hsva, open.target.show_alpha()))
+    else {
+        return Task::none();
+    };
+    let sign = if forward { -1.0 } else { 1.0 };
+    let next = match area {
+        DragArea::Hue => {
+            let step = if shift { 1.0 } else { 5.0 } * sign;
+            Hsva {
+                h: (base.h + step).rem_euclid(360.0),
+                ..base
+            }
+        }
+        DragArea::Alpha => {
+            let step = if shift { 0.01 } else { 0.05 } * sign;
+            Hsva {
+                a: (base.a + step).clamp(0.0, 1.0),
+                ..base
+            }
+        }
+        DragArea::Sv => base,
+    };
+    let next = sanitize_hsva(next, show_alpha);
+    if !same_hsva(next, base) {
+        let _ = apply_picker_color(host, next, false);
+    }
+    Task::none()
+}
+
+fn picker_pick_preset(host: &mut impl InspectorHost, color: Rgba) -> Task<Message> {
+    let Some((show_alpha, hue)) = host
+        .insp_color_picker()
+        .open()
+        .map(|open| (open.target.show_alpha(), open.hsva.h))
+    else {
+        return Task::none();
+    };
+    let color = if show_alpha {
+        color
+    } else {
+        Rgba::new(color.r, color.g, color.b, 1.0)
+    };
+    let hsva = Hsva::from_rgba_preserving_hue(color, Some(hue));
+    let _ = apply_picker_color(host, hsva, true);
+    Task::none()
+}
+
+fn picker_revert(host: &mut impl InspectorHost) -> Task<Message> {
+    let Some((show_alpha, initial)) = host
+        .insp_color_picker()
+        .open()
+        .map(|open| (open.target.show_alpha(), open.initial_hsva))
+    else {
+        return Task::none();
+    };
+    let initial = sanitize_hsva(initial, show_alpha);
+    let _ = apply_picker_color(host, initial, true);
+    Task::none()
 }
 
 pub(crate) fn color_picker_overlay<'a>(

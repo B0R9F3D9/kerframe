@@ -449,7 +449,7 @@ fn vaapi_is_never_auto_selected_and_explicit_args_upload_hardware_frames() {
 }
 
 #[test]
-fn profile_preset_and_rate_control_validation_table() {
+fn hevc_encoders_reject_h264_high_profile_and_accept_main() {
     let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
 
     // HEVC encoders must reject H.264's `high` profile.
@@ -473,6 +473,11 @@ fn profile_preset_and_rate_control_validation_table() {
         config.profile = Some("main".to_owned());
         assert!(plan_export(&project, &config).is_ok(), "{encoder} main");
     }
+}
+
+#[test]
+fn h264_profiles_are_canonical_and_incompatible_pixel_formats_are_rejected() {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
 
     // libx264 valid profiles are accepted and emitted canonically.
     for profile in ["baseline", "main", "high"] {
@@ -527,6 +532,11 @@ fn profile_preset_and_rate_control_validation_table() {
     ten_bit_x264.profile = Some("high10".to_owned());
     ten_bit_x264.pixel_format = ExportPixelFormat::Yuv420p10le;
     assert!(plan_export(&project, &ten_bit_x264).is_ok());
+}
+
+#[test]
+fn preset_validation_rejects_invalid_per_family() {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
 
     // Invalid presets are rejected per family.
     for (codec, encoder, preset) in [
@@ -548,6 +558,11 @@ fn profile_preset_and_rate_control_validation_table() {
             "{encoder} must reject preset {preset}"
         );
     }
+}
+
+#[test]
+fn cqp_rate_control_bounds_are_enforced_per_family() {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
 
     // QP upper bounds are per encoder family.
     for (codec, encoder, ok_qp, bad_qp) in [
@@ -571,6 +586,11 @@ fn profile_preset_and_rate_control_validation_table() {
             "{encoder} must reject qp {bad_qp}"
         );
     }
+}
+
+#[test]
+fn crf_rate_control_bounds_and_finiteness_are_enforced_per_family() {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
 
     // CRF ranges: x264/x265 0..=51, SVT-AV1 0..=63, finite/non-negative.
     for (codec, encoder, ok_crf, bad_crf) in [
@@ -785,6 +805,11 @@ fn encoder_capabilities_options_range_and_speed_are_enforced() {
             .count(),
         1
     );
+}
+
+#[test]
+fn export_presets_plan_for_standard_encoders() {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
 
     // ExportPreset::*.build_config keeps ExportConfig::preset valid for FFmpeg encoders.
     for (preset, encoder_id, out_name) in [
@@ -887,6 +912,11 @@ fn ultrafast_and_medium_presets_map_across_lgpl_and_hardware_encoders() {
             }
         }
     }
+}
+
+#[test]
+fn export_presets_plan_for_lgpl_and_hardware_encoders() {
+    let project = sample_project(320, 180, Rational::new(30, 1), 1_000_000);
 
     // ExportPreset::build_config works end-to-end with LGPL and hardware encoders too.
     for (preset, codec, encoder_id, out_name) in [

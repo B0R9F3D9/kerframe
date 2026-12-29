@@ -11,16 +11,19 @@ pub(super) fn bind(server: Server) -> io::Result<(McpServerHandle, McpServerStat
     let acl = widestring::U16CString::from_str(format!("D:P(D;;GA;;;NU)(A;;GRGW;;;{sid})"))
         .map_err(io::Error::other)?;
     let name = format!("kerframe-mcp-{}", std::process::id());
+
     let listener = Arc::new(
         ListenerOptions::new()
             .name(name.as_str().to_ns_name::<GenericNamespaced>()?)
             .security_descriptor(SecurityDescriptor::deserialize(&acl)?)
             .create_tokio()?,
     );
+
     let status = McpServerStatus {
         endpoint: format!(r"\\.\pipe\{name}"),
         bearer_token: None,
     };
+
     Ok(listen(
         status,
         Default::default(),

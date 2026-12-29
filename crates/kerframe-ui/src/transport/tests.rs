@@ -598,7 +598,7 @@ fn silent_end_cancels_pending_audio_and_rejects_late_device_notice()
 }
 
 #[test]
-fn seek_back_after_end_restores_device_status_and_keeps_errors() {
+fn seek_back_after_end_restores_device_status() {
     let transport = Transport::new(None, None, 2_000_000);
     assert_eq!(transport.status_text(), "Audio: no playback device");
     assert!(!transport.apply_playback_event(PlaybackEvent::Device {
@@ -624,7 +624,10 @@ fn seek_back_after_end_restores_device_status_and_keeps_errors() {
     assert_eq!(silent.status_text(), "End of input");
     silent.seek(100_000);
     assert_eq!(silent.status_text(), "Audio: no playback device");
+}
 
+#[test]
+fn seek_keeps_fault_and_unavailable_device_status() {
     let faulty = Transport::new(None, None, 2_000_000);
     assert!(faulty.apply_playback_event(PlaybackEvent::Fault("boom".to_owned())));
     assert!(faulty.status_text().contains("Audio fault: boom"));
@@ -634,6 +637,7 @@ fn seek_back_after_end_restores_device_status_and_keeps_errors() {
         "seek must not overwrite error status: {}",
         faulty.status_text()
     );
+
     let unavailable = Transport::new(None, Some("no device".to_owned()), 2_000_000);
     unavailable.seek(100_000);
     assert!(unavailable.status_text().contains("no device"));
@@ -641,7 +645,10 @@ fn seek_back_after_end_restores_device_status_and_keeps_errors() {
     assert_eq!(unavailable.status_text(), "End of input");
     unavailable.seek(100_000);
     assert_eq!(unavailable.status_text(), "Audio unavailable: no device");
+}
 
+#[test]
+fn dropped_device_and_seek_bump_status_generation() {
     let dropped = Transport::new(None, None, 2_000_000);
     assert!(!dropped.apply_playback_event(PlaybackEvent::Device {
         name: "Old DAC".to_owned(),
@@ -654,6 +661,12 @@ fn seek_back_after_end_restores_device_status_and_keeps_errors() {
     dropped.seek(100_000);
     assert_eq!(dropped.status_text(), "Audio: no playback device");
 
+    let transport = Transport::new(None, None, 2_000_000);
+    assert!(!transport.apply_playback_event(PlaybackEvent::Device {
+        name: "Test DAC".to_owned(),
+        sample_rate: 48_000,
+        channels: 2,
+    }));
     let generation = transport.status_generation();
     assert!(transport.apply_playback_event(PlaybackEvent::EndOfInput));
     assert_eq!(

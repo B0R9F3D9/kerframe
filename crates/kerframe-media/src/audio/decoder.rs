@@ -329,6 +329,140 @@ impl AudioOutput {
     }
 }
 
+struct AudioChunkAccumulator {
+    requested_start: TimeUs,
+    requested_end: TimeUs,
+    sample_rate: u32,
+    channels: u16,
+    planes: Vec<Vec<f32>>,
+    target_start: i64,
+    target_end: i64,
+    covered_until: i64,
+}
+
+impl AudioChunkAccumulator {
+    fn new(requested_start: TimeUs, requested_end: TimeUs) -> Self {
+        Self {
+            requested_start,
+            requested_end,
+            sample_rate: 0,
+            channels: 0,
+            planes: Vec::new(),
+            target_start: 0,
+            target_end: 0,
+            covered_until: 0,
+        }
+    }
+
+    fn push(&mut self, frame: &PcmFrame) -> Result<bool, MediaError> {
+        if frame.channels == 0 || frame.sample_rate == 0 {
+            return Ok(true);
+        }
+        if self.channels == 0 {
+            self.sample_rate = frame.sample_rate;
+            self.channels = frame.channels;
+            self.planes
+                .resize_with(usize::from(self.channels), Vec::new);
+            self.target_start = us_to_sample(self.requested_start, self.sample_rate);
+            self.target_end = us_to_sample(self.requested_end, self.sample_rate);
+            self.covered_until = self.target_start;
+        } else if frame.channels != self.channels || frame.sample_rate != self.sample_rate {
+            return Err(audio_format_changed_error(
+                self.sample_rate,
+                self.channels,
+                frame.sample_rate,
+                frame.channels,
+            ));
+        }
+        let frame_start = i128::from(frame.start_sample);
+        let frame_end = frame_start + frame.frame_count() as i128;
+
+        self.fill_gap(frame_start)?;
+        if self.covered_until >= self.target_end {
+            return Ok(false);
+        }
+        self.append_overlap(frame, frame_start, frame_end)?;
+        Ok(self.covered_until < self.target_end)
+    }
+
+    // Fill any leading gap (coarse seek or delayed stream start) with silence so the
+    // returned chunk remains aligned to the requested start timestamp.
+    fn fill_gap(&mut self, frame_start: i128) -> Result<(), MediaError> {
+        if frame_start <= i128::from(self.covered_until) {
+            return Ok(());
+        }
+        let gap_end = frame_start.min(i128::from(self.target_end));
+        if gap_end <= i128::from(self.covered_until) {
+            return Ok(());
+        }
+        let gap_frames = sample_count(gap_end - i128::from(self.covered_until))?;
+        for plane in &mut self.planes {
+            plane
+                .try_reserve(gap_frames)
+                .map_err(|err| MediaError::Decode(format!("cannot buffer audio silence: {err}")))?;
+            plane.resize(plane.len() + gap_frames, 0.0);
+        }
+        self.covered_until = i64::try_from(gap_end).unwrap_or(self.target_end);
+        Ok(())
+    }
+
+    fn append_overlap(
+        &mut self,
+        frame: &PcmFrame,
+        frame_start: i128,
+        frame_end: i128,
+    ) -> Result<(), MediaError> {
+        let overlap_start = frame_start
+            .max(i128::from(self.covered_until))
+            .max(i128::from(self.target_start));
+        let overlap_end = frame_end.min(i128::from(self.target_end));
+        if overlap_end <= overlap_start {
+            return Ok(());
+        }
+        let offset_frames = sample_count(overlap_start - frame_start)?;
+        let overlap_frames = sample_count(overlap_end - overlap_start)?;
+        let slice_end = offset_frames
+            .checked_add(overlap_frames)
+            .ok_or_else(|| MediaError::Decode("audio slice overflow".to_owned()))?;
+        let frame_planes = frame.planes();
+        if frame_planes.len() != self.planes.len() {
+            return Err(MediaError::Decode(
+                "decoded audio plane count mismatch".to_owned(),
+            ));
+        }
+        for (plane, incoming) in self.planes.iter_mut().zip(frame_planes) {
+            let slice = incoming.get(offset_frames..slice_end).ok_or_else(|| {
+                MediaError::Decode("decoded audio plane has inconsistent sample count".to_owned())
+            })?;
+            plane
+                .try_reserve(slice.len())
+                .map_err(|err| MediaError::Decode(format!("cannot buffer decoded audio: {err}")))?;
+            plane.extend_from_slice(slice);
+        }
+        self.covered_until = i64::try_from(overlap_end).unwrap_or(self.target_end);
+        Ok(())
+    }
+
+    fn finish(self, params: &AudioStreamParams) -> Result<AudioChunk, MediaError> {
+        let (sample_rate, channels) = if self.channels == 0 {
+            (
+                params.sample_rate,
+                u16::try_from(params.channels).unwrap_or(0),
+            )
+        } else {
+            (self.sample_rate, self.channels)
+        };
+        let (samples, channel_stride) = pack_audio_planes(self.planes)?;
+        Ok(AudioChunk {
+            sample_rate,
+            channels,
+            samples,
+            channel_stride,
+            start_us: self.requested_start,
+        })
+    }
+}
+
 fn decode_audio_chunk_with_input(
     asset: &Asset,
     input: &mut AudioFile,
@@ -359,100 +493,14 @@ fn decode_audio_chunk_with_input(
             });
         }
     }
-    let mut sample_rate = 0;
-    let mut channels = 0;
-    let mut planes: Vec<Vec<f32>> = Vec::new();
-    let mut target_start = 0i64;
-    let mut target_end = 0i64;
-    let mut covered_until = 0i64;
+    let mut accumulator = AudioChunkAccumulator::new(requested_start, requested_end);
     let params = input.visit(
         requested_start,
         Some(requested_end),
-        &mut |frame| {
-            if frame.channels == 0 || frame.sample_rate == 0 {
-                return Ok(true);
-            }
-            if channels == 0 {
-                sample_rate = frame.sample_rate;
-                channels = frame.channels;
-                planes.resize_with(usize::from(channels), Vec::new);
-                target_start = us_to_sample(requested_start, sample_rate);
-                target_end = us_to_sample(requested_end, sample_rate);
-                covered_until = target_start;
-            } else if frame.channels != channels || frame.sample_rate != sample_rate {
-                return Err(audio_format_changed_error(
-                    sample_rate,
-                    channels,
-                    frame.sample_rate,
-                    frame.channels,
-                ));
-            }
-            let frame_start = i128::from(frame.start_sample);
-            let frame_end = frame_start + frame.frame_count() as i128;
-
-            // Fill any leading gap (coarse seek or delayed stream start) with silence so the
-            // returned chunk remains aligned to the requested start timestamp.
-            if frame_start > i128::from(covered_until) {
-                let gap_end = frame_start.min(i128::from(target_end));
-                if gap_end > i128::from(covered_until) {
-                    let gap_frames = sample_count(gap_end - i128::from(covered_until))?;
-                    for plane in &mut planes {
-                        plane.try_reserve(gap_frames).map_err(|err| {
-                            MediaError::Decode(format!("cannot buffer audio silence: {err}"))
-                        })?;
-                        plane.resize(plane.len() + gap_frames, 0.0);
-                    }
-                    covered_until = i64::try_from(gap_end).unwrap_or(target_end);
-                }
-            }
-            if covered_until >= target_end {
-                return Ok(false);
-            }
-            let overlap_start = frame_start
-                .max(i128::from(covered_until))
-                .max(i128::from(target_start));
-            let overlap_end = frame_end.min(i128::from(target_end));
-            if overlap_end > overlap_start {
-                let offset_frames = sample_count(overlap_start - frame_start)?;
-                let overlap_frames = sample_count(overlap_end - overlap_start)?;
-                let slice_end = offset_frames
-                    .checked_add(overlap_frames)
-                    .ok_or_else(|| MediaError::Decode("audio slice overflow".to_owned()))?;
-                let frame_planes = frame.planes();
-                if frame_planes.len() != planes.len() {
-                    return Err(MediaError::Decode(
-                        "decoded audio plane count mismatch".to_owned(),
-                    ));
-                }
-                for (plane, incoming) in planes.iter_mut().zip(frame_planes) {
-                    let slice = incoming.get(offset_frames..slice_end).ok_or_else(|| {
-                        MediaError::Decode(
-                            "decoded audio plane has inconsistent sample count".to_owned(),
-                        )
-                    })?;
-                    plane.try_reserve(slice.len()).map_err(|err| {
-                        MediaError::Decode(format!("cannot buffer decoded audio: {err}"))
-                    })?;
-                    plane.extend_from_slice(slice);
-                }
-                covered_until = i64::try_from(overlap_end).unwrap_or(target_end);
-            }
-            Ok(covered_until < target_end)
-        },
+        &mut |frame| accumulator.push(frame),
         stats,
     )?;
-    if channels == 0 {
-        sample_rate = params.sample_rate;
-        channels = u16::try_from(params.channels).unwrap_or(0);
-    }
-    let (samples, channel_stride) = pack_audio_planes(planes)?;
-    Ok(AudioChunk {
-        sample_rate,
-        channels,
-        samples,
-        channel_stride,
-        start_us: requested_start,
-    })
+    accumulator.finish(&params)
 }
 
 fn known_empty_sample_range(start_us: TimeUs, end_us: TimeUs, rate: u32) -> bool {
@@ -544,6 +592,27 @@ struct AudioFile {
     resume_at: Option<TimeUs>,
     buffer_packets: bool,
     shared_ring: Option<(kerframe_core::AssetId, Arc<SharedPacketRingCache>)>,
+}
+
+enum SharedWindowOutcome {
+    Packet(AVPacket),
+    Eof,
+    NoProgress,
+    Progress,
+    Fallback(TimeUs),
+}
+
+impl SharedWindowOutcome {
+    fn from_count(count: usize, eof: bool) -> Self {
+        if eof {
+            return Self::Eof;
+        }
+        if count == 0 {
+            Self::NoProgress
+        } else {
+            Self::Progress
+        }
+    }
 }
 
 impl AudioFile {
@@ -997,6 +1066,79 @@ impl OpenedAudio {
         Ok(packet_count)
     }
 
+    fn try_shared_attempt(
+        &mut self,
+        start_us: TimeUs,
+        use_seek: bool,
+        stats: &mut DecodeStats,
+        seek_ts: &mut i64,
+        seek_used: &mut bool,
+    ) -> bool {
+        if self.using_owned_demuxer || self.shared_ring.is_none() {
+            return false;
+        }
+        let ring_target = if use_seek && start_us > 0 {
+            start_us.saturating_sub(100_000).max(0)
+        } else {
+            0
+        };
+        self.shared_queue.clear();
+        self.shared_cursor = None;
+        self.shared_eof = false;
+        match self.fetch_shared_window(ring_target, None, stats) {
+            Ok(_) => {
+                *seek_ts = seek_target_ts(self.base_us, self.time_base, ring_target);
+                *seek_used = use_seek && start_us > 0;
+                true
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    stream_idx = self.stream_idx,
+                    "shared audio packet ring unavailable; falling back to owned demuxer"
+                );
+                self.fallback_to_owned_demuxer();
+                false
+            }
+        }
+    }
+
+    fn seek_owned_attempt(
+        &mut self,
+        start_us: TimeUs,
+        stats: &mut DecodeStats,
+        seek_ts: &mut i64,
+        seek_used: &mut bool,
+    ) -> bool {
+        let stream_idx = self.stream_idx;
+        let seek_us = start_us.saturating_sub(100_000).max(0);
+        *seek_ts = seek_target_ts(self.base_us, self.time_base, seek_us);
+        let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
+        stats.seeks = stats.seeks.saturating_add(1);
+        let first_seek = self.owned_format().and_then(|format| {
+            format
+                .seek(stream_idx, *seek_ts, flags)
+                .map_err(|error| MediaError::Decode(error.to_string()))
+        });
+        if let Err(err) = first_seek {
+            tracing::debug!(
+                stream_idx,
+                error = %err,
+                "audio seek failed; rewinding to stream start"
+            );
+            *seek_ts = self.seek_start_ts;
+            stats.seeks = stats.seeks.saturating_add(1);
+            let fallback_seek = self.owned_format().and_then(|format| {
+                format
+                    .seek(stream_idx, *seek_ts, flags)
+                    .map_err(|error| MediaError::Decode(error.to_string()))
+            });
+            return fallback_seek.is_ok();
+        }
+        *seek_used = true;
+        true
+    }
+
     fn attempt(
         &mut self,
         start_us: TimeUs,
@@ -1005,80 +1147,29 @@ impl OpenedAudio {
         output: AudioOutput,
         stats: &mut DecodeStats,
     ) -> Result<(AudioStreamParams, AttemptOutcome), MediaError> {
-        let stream_idx = self.stream_idx;
-        let time_base = self.time_base;
-        let base_us = self.base_us;
-        let base_ts = self.base_ts;
-        let seek_start_ts = self.seek_start_ts;
         let sample_rate = self.sample_rate;
         let channels = self.channels;
+        let base_ts = self.base_ts;
         let mut seek_used = false;
         let mut seek_ts = base_ts;
-        let mut loaded_shared = false;
         if self.using_owned_demuxer && self.retry_shared_on_seek && self.shared_ring.is_some() {
             self.using_owned_demuxer = false;
             self.retry_shared_on_seek = false;
         }
-        if !self.using_owned_demuxer && self.shared_ring.is_some() {
-            let ring_target = if use_seek && start_us > 0 {
-                start_us.saturating_sub(100_000).max(0)
-            } else {
-                0
-            };
-            self.shared_queue.clear();
-            self.shared_cursor = None;
-            self.shared_eof = false;
-            match self.fetch_shared_window(ring_target, None, stats) {
-                Ok(_) => {
-                    seek_ts = seek_target_ts(base_us, time_base, ring_target);
-                    seek_used = use_seek && start_us > 0;
-                    loaded_shared = true;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        stream_idx,
-                        "shared audio packet ring unavailable; falling back to owned demuxer"
-                    );
-                    self.fallback_to_owned_demuxer();
-                }
-            }
-        }
-        if !loaded_shared && use_seek && start_us > 0 {
-            let seek_us = start_us.saturating_sub(100_000).max(0);
-            seek_ts = seek_target_ts(base_us, time_base, seek_us);
-            let flags = i32::try_from(ffi::AVSEEK_FLAG_BACKWARD).unwrap_or(1);
-            stats.seeks = stats.seeks.saturating_add(1);
-            let first_seek = self.owned_format().and_then(|format| {
-                format
-                    .seek(stream_idx, seek_ts, flags)
-                    .map_err(|error| MediaError::Decode(error.to_string()))
-            });
-            if let Err(err) = first_seek {
-                tracing::debug!(
-                    stream_idx,
-                    error = %err,
-                    "audio seek failed; rewinding to stream start"
-                );
-                seek_ts = seek_start_ts;
-                stats.seeks = stats.seeks.saturating_add(1);
-                let fallback_seek = self.owned_format().and_then(|format| {
-                    format
-                        .seek(stream_idx, seek_ts, flags)
-                        .map_err(|error| MediaError::Decode(error.to_string()))
-                });
-                if fallback_seek.is_err() {
-                    return Ok((
-                        AudioStreamParams {
-                            sample_rate,
-                            channels,
-                        },
-                        AttemptOutcome::Overshot,
-                    ));
-                }
-            } else {
-                seek_used = true;
-            }
+        let loaded_shared =
+            self.try_shared_attempt(start_us, use_seek, stats, &mut seek_ts, &mut seek_used);
+        if !loaded_shared
+            && use_seek
+            && start_us > 0
+            && !self.seek_owned_attempt(start_us, stats, &mut seek_ts, &mut seek_used)
+        {
+            return Ok((
+                AudioStreamParams {
+                    sample_rate,
+                    channels,
+                },
+                AttemptOutcome::Overshot,
+            ));
         }
         self.decoder.flush_buffers();
         if let Some(packets) = &mut self.packets {
@@ -1096,7 +1187,7 @@ impl OpenedAudio {
         self.state = Some(DrainState {
             clock: AudioSampleCursor {
                 next_sample: if seek_used {
-                    pts_to_samples(normalized_seek_ts, time_base, sample_rate, None)
+                    pts_to_samples(normalized_seek_ts, self.time_base, sample_rate, None)
                 } else {
                     0
                 },
@@ -1142,82 +1233,102 @@ impl OpenedAudio {
         stats: &mut DecodeStats,
     ) -> Result<Option<AVPacket>, MediaError> {
         if !self.using_owned_demuxer && self.shared_ring.is_some() {
-            if let Some(packet) = self.shared_queue.pop_front() {
-                return Ok(Some(packet));
-            }
-            if self.shared_eof {
+            return self.next_shared_audio_packet(stats);
+        }
+        self.next_owned_audio_packet()
+    }
+
+    fn next_shared_audio_packet(
+        &mut self,
+        stats: &mut DecodeStats,
+    ) -> Result<Option<AVPacket>, MediaError> {
+        if let Some(packet) = self.shared_queue.pop_front() {
+            return Ok(Some(packet));
+        }
+        if self.shared_eof {
+            return Ok(None);
+        }
+        let mut fallback_target = self.shared_fetch_target_us.max(0);
+        for _ in 0..4 {
+            let Some(cursor) = self.shared_cursor else {
                 return Ok(None);
+            };
+            let target = self.shared_fetch_target_us.max(0);
+            fallback_target = target;
+            match self.fetch_shared_audio_window(target, cursor, stats) {
+                SharedWindowOutcome::Packet(packet) => return Ok(Some(packet)),
+                SharedWindowOutcome::Eof => return Ok(None),
+                SharedWindowOutcome::NoProgress => break,
+                SharedWindowOutcome::Progress => {}
+                SharedWindowOutcome::Fallback(target) => {
+                    return self.fallback_and_read_owned_audio(target, stats);
+                }
             }
-            let mut fallback_target = self.shared_fetch_target_us.max(0);
-            for _ in 0..4 {
-                let Some(cursor) = self.shared_cursor else {
-                    return Ok(None);
-                };
-                let target = self.shared_fetch_target_us.max(0);
-                fallback_target = target;
-                match self.fetch_shared_window(target, Some(cursor), stats) {
+        }
+        if self.shared_eof {
+            return Ok(None);
+        }
+        tracing::warn!("shared audio packet ring made no progress; falling back to owned demuxer");
+        self.fallback_and_read_owned_audio(fallback_target, stats)
+    }
+
+    fn fetch_shared_audio_window(
+        &mut self,
+        target: TimeUs,
+        cursor: PacketRingCursor,
+        stats: &mut DecodeStats,
+    ) -> SharedWindowOutcome {
+        match self.fetch_shared_window(target, Some(cursor), stats) {
+            Ok(count) => self.shared_window_outcome(count),
+            Err(MediaError::PacketRingStale(reason)) => {
+                tracing::debug!(
+                    %reason,
+                    "shared audio packet ring cursor stale; rebinding window"
+                );
+                self.shared_queue.clear();
+                self.shared_cursor = None;
+                self.shared_eof = false;
+                let rebind_target = target.saturating_sub(AUDIO_PRIMING_US);
+                match self.fetch_shared_window(rebind_target, None, stats) {
                     Ok(count) => {
                         if let Some(packet) = self.shared_queue.pop_front() {
-                            return Ok(Some(packet));
+                            self.begin_audio_discontinuity(target);
+                            return SharedWindowOutcome::Packet(packet);
                         }
-                        if self.shared_eof {
-                            return Ok(None);
-                        }
-                        if count == 0 {
-                            break;
-                        }
-                    }
-                    Err(MediaError::PacketRingStale(reason)) => {
-                        tracing::debug!(
-                            %reason,
-                            "shared audio packet ring cursor stale; rebinding window"
-                        );
-                        self.shared_queue.clear();
-                        self.shared_cursor = None;
-                        self.shared_eof = false;
-                        let rebind_target = target.saturating_sub(AUDIO_PRIMING_US);
-                        match self.fetch_shared_window(rebind_target, None, stats) {
-                            Ok(count) => {
-                                if let Some(packet) = self.shared_queue.pop_front() {
-                                    self.begin_audio_discontinuity(target);
-                                    return Ok(Some(packet));
-                                }
-                                if self.shared_eof {
-                                    return Ok(None);
-                                }
-                                if count == 0 {
-                                    break;
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    %error,
-                                    "shared audio packet ring rebind failed; falling back to owned demuxer"
-                                );
-                                self.fallback_to_owned_demuxer_at(target, stats)?;
-                                return self.next_owned_audio_packet();
-                            }
-                        }
+                        SharedWindowOutcome::from_count(count, self.shared_eof)
                     }
                     Err(error) => {
                         tracing::warn!(
                             %error,
-                            "shared audio packet ring continuation failed; falling back to owned demuxer"
+                            "shared audio packet ring rebind failed; falling back to owned demuxer"
                         );
-                        self.fallback_to_owned_demuxer_at(target, stats)?;
-                        return self.next_owned_audio_packet();
+                        SharedWindowOutcome::Fallback(target)
                     }
                 }
             }
-            if self.shared_eof {
-                return Ok(None);
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "shared audio packet ring continuation failed; falling back to owned demuxer"
+                );
+                SharedWindowOutcome::Fallback(target)
             }
-            tracing::warn!(
-                "shared audio packet ring made no progress; falling back to owned demuxer"
-            );
-            self.fallback_to_owned_demuxer_at(fallback_target, stats)?;
-            return self.next_owned_audio_packet();
         }
+    }
+
+    fn shared_window_outcome(&mut self, count: usize) -> SharedWindowOutcome {
+        if let Some(packet) = self.shared_queue.pop_front() {
+            return SharedWindowOutcome::Packet(packet);
+        }
+        SharedWindowOutcome::from_count(count, self.shared_eof)
+    }
+
+    fn fallback_and_read_owned_audio(
+        &mut self,
+        target: TimeUs,
+        stats: &mut DecodeStats,
+    ) -> Result<Option<AVPacket>, MediaError> {
+        self.fallback_to_owned_demuxer_at(target, stats)?;
         self.next_owned_audio_packet()
     }
 
@@ -1573,11 +1684,7 @@ fn convert_audio_frame(
         .get()
         .checked_mul(channel_count)
         .ok_or_else(|| MediaError::Decode("audio buffer size overflow".to_owned()))?;
-    let mut converted = Vec::new();
-    converted.try_reserve_exact(sample_count).map_err(|err| {
-        MediaError::Decode(format!("cannot allocate audio conversion buffer: {err}"))
-    })?;
-    converted.resize(sample_count, 0.0f32);
+    let mut converted = allocate_audio_buffer(sample_count)?;
 
     let mut inline = [ptr::null_mut(); 8];
     let mut extended = Vec::new();
@@ -1615,11 +1722,7 @@ fn convert_audio_frame(
         .ok()
         .filter(|&count| count <= stride.get())
         .ok_or_else(|| MediaError::Decode("invalid resample output length".to_owned()))?;
-    let raw_pts = if frame.best_effort_timestamp != ffi::AV_NOPTS_VALUE {
-        frame.best_effort_timestamp
-    } else {
-        frame.pts
-    };
+    let raw_pts = frame_raw_pts(frame);
     let start_sample = clock.place(raw_pts, time_base, sample_rate, written);
     Ok(Some(PcmFrame {
         samples: converted,
@@ -1629,6 +1732,23 @@ fn convert_audio_frame(
         channels,
         start_sample,
     }))
+}
+
+fn allocate_audio_buffer(sample_count: usize) -> Result<Vec<f32>, MediaError> {
+    let mut converted = Vec::new();
+    converted.try_reserve_exact(sample_count).map_err(|err| {
+        MediaError::Decode(format!("cannot allocate audio conversion buffer: {err}"))
+    })?;
+    converted.resize(sample_count, 0.0f32);
+    Ok(converted)
+}
+
+fn frame_raw_pts(frame: &AVFrame) -> i64 {
+    if frame.best_effort_timestamp != ffi::AV_NOPTS_VALUE {
+        frame.best_effort_timestamp
+    } else {
+        frame.pts
+    }
 }
 
 fn pts_to_samples(pts: i64, time_base: AVRational, sample_rate: u32, expected: Option<i64>) -> i64 {

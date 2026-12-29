@@ -33,7 +33,7 @@ fn apply(
 }
 
 #[test]
-fn coalescing_covers_audio_master_effects_and_ducking() -> Result<(), Box<dyn std::error::Error>> {
+fn coalescing_covers_audio_master_and_track_gain() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = ProjectEngine::new(project())?;
     let t0 = Duration::ZERO;
     let step = Duration::from_millis(10);
@@ -98,7 +98,14 @@ fn coalescing_covers_audio_master_effects_and_ducking() -> Result<(), Box<dyn st
         },
     )?;
     assert_eq!(engine.undo_depth(), 4, "track gain series coalesces");
+    Ok(())
+}
 
+#[test]
+fn coalescing_covers_audio_effects() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = ProjectEngine::new(project())?;
+    let t0 = Duration::ZERO;
+    let step = Duration::from_millis(10);
     let effects = |low_db| PropertyChange::TrackAudioEffects {
         track_id: TrackId::from("a1"),
         value: vec![AudioEffect::Eq3Band {
@@ -107,23 +114,30 @@ fn coalescing_covers_audio_master_effects_and_ducking() -> Result<(), Box<dyn st
             high_db: 0.0,
         }],
     };
-    apply(&mut engine, t0 + step * 7, effects(1.0))?;
+    apply(&mut engine, t0, effects(1.0))?;
     assert_eq!(
         engine.undo_depth(),
-        5,
+        1,
         "adding an audio effect is its own step"
     );
-    apply(&mut engine, t0 + step * 8, effects(2.0))?;
-    apply(&mut engine, t0 + step * 9, effects(3.0))?;
+    apply(&mut engine, t0 + step, effects(2.0))?;
+    apply(&mut engine, t0 + step * 2, effects(3.0))?;
     assert_eq!(
         engine.undo_depth(),
-        6,
+        2,
         "audio effect parameter series coalesces"
     );
+    Ok(())
+}
 
+#[test]
+fn coalescing_covers_ducking() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = ProjectEngine::new(project())?;
+    let t0 = Duration::ZERO;
+    let step = Duration::from_millis(10);
     apply(
         &mut engine,
-        t0 + step * 10,
+        t0,
         PropertyChange::TrackDucking {
             track_id: TrackId::from("a1"),
             value: Some(Ducking {
@@ -135,11 +149,11 @@ fn coalescing_covers_audio_master_effects_and_ducking() -> Result<(), Box<dyn st
             }),
         },
     )?;
-    assert_eq!(engine.undo_depth(), 7, "enabling ducking starts a new step");
+    assert_eq!(engine.undo_depth(), 1, "enabling ducking starts a new step");
     for threshold in [-25.0, -30.0] {
         apply(
             &mut engine,
-            t0 + step * 11,
+            t0 + step,
             PropertyChange::TrackDucking {
                 track_id: TrackId::from("a1"),
                 value: Some(Ducking {
@@ -152,10 +166,10 @@ fn coalescing_covers_audio_master_effects_and_ducking() -> Result<(), Box<dyn st
             },
         )?;
     }
-    assert_eq!(engine.undo_depth(), 8, "ducking threshold series coalesces");
+    assert_eq!(engine.undo_depth(), 2, "ducking threshold series coalesces");
     apply(
         &mut engine,
-        t0 + step * 12,
+        t0 + step * 2,
         PropertyChange::TrackDucking {
             track_id: TrackId::from("a1"),
             value: Some(Ducking {
@@ -169,7 +183,7 @@ fn coalescing_covers_audio_master_effects_and_ducking() -> Result<(), Box<dyn st
     )?;
     assert_eq!(
         engine.undo_depth(),
-        9,
+        3,
         "changing ducking field starts a new step"
     );
     Ok(())

@@ -12,6 +12,7 @@ use directories::ProjectDirs;
 use kerframe_core::{
     APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, Asset, AssetId, AssetKind, TimeUs,
 };
+use rsmpeg::avformat::AVFormatContextInput;
 
 use super::preview::KeyframeDecoder;
 use super::{
@@ -570,17 +571,220 @@ pub fn load_or_decode_batch(
     load_or_decode_batch_paced(request, cancel, || ())
 }
 
-/// Acquires the caller's decode permit only after a tile misses the disk cache.
-pub fn load_or_decode_batch_paced<G>(
-    request: &ThumbnailBatchRequest,
-    cancel: &AtomicBool,
-    acquire: impl FnOnce() -> G,
-) -> Result<ThumbnailBatchResult, MediaError> {
-    let mut acquire = Some(acquire);
-    let permit = std::cell::OnceCell::new();
-    if cancel.load(Ordering::Relaxed) {
-        return Err(cancelled_error());
+struct BatchSourceInfo {
+    path: PathBuf,
+    fingerprint: SourceFingerprint,
+    asset_fingerprint: AssetFingerprint,
+    unique_targets: Vec<TimeUs>,
+}
+
+struct BatchDecodePlan {
+    source_format: Option<AVFormatContextInput>,
+    stream_index: u32,
+    is_video: bool,
+    source_keyframes: Vec<TimeUs>,
+    target_keyframe: BTreeMap<TimeUs, TimeUs>,
+    unique_keyframes: Vec<TimeUs>,
+}
+
+struct BatchDecodeContext<'a> {
+    request: &'a ThumbnailBatchRequest,
+    source_path: &'a Path,
+    source_fingerprint: &'a SourceFingerprint,
+    asset_fingerprint: AssetFingerprint,
+    stream_index: u32,
+    is_video: bool,
+}
+
+#[derive(Default)]
+struct BatchTileStore {
+    tiles: BTreeMap<TimeUs, Arc<ThumbnailTile>>,
+    failed_keyframes: BTreeMap<TimeUs, String>,
+    decoded_keyframes: usize,
+    cached_keyframes: usize,
+    cache_hit_keyframes: BTreeSet<TimeUs>,
+    decoder: Option<KeyframeDecoder>,
+    last_stored: Option<PathBuf>,
+}
+
+impl BatchTileStore {
+    fn try_load_cached(&mut self, ctx: &BatchDecodeContext<'_>, keyframe_pts: TimeUs) -> bool {
+        let Some(cache) = ctx.request.cache.as_ref() else {
+            return false;
+        };
+        match cache.load_tile(
+            ctx.source_path,
+            ctx.asset_fingerprint,
+            ctx.stream_index,
+            keyframe_pts,
+        ) {
+            Ok(Some(rgba)) => {
+                self.cached_keyframes = self.cached_keyframes.saturating_add(1);
+                self.cache_hit_keyframes.insert(keyframe_pts);
+                self.tiles.insert(
+                    keyframe_pts,
+                    Arc::new(ThumbnailTile {
+                        asset_fingerprint: ctx.asset_fingerprint,
+                        stream_index: ctx.stream_index,
+                        pts_us: keyframe_pts,
+                        rgba,
+                    }),
+                );
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::debug!(%error, "thumbnail cache read failed; decoding");
+                false
+            }
+        }
     }
+
+    fn ensure_decoder(
+        &mut self,
+        ctx: &BatchDecodeContext<'_>,
+        source_format: &mut Option<AVFormatContextInput>,
+        keyframe_pts: TimeUs,
+    ) -> bool {
+        if self.decoder.is_some() {
+            return true;
+        }
+        let opened = match source_format.take() {
+            Some(format) => KeyframeDecoder::from_format(
+                ctx.source_path,
+                format,
+                ctx.request.stream_index,
+                ctx.is_video,
+            ),
+            None => KeyframeDecoder::open(ctx.source_path, ctx.request.stream_index, ctx.is_video),
+        };
+        match opened {
+            Ok(opened) => {
+                self.decoder = Some(opened);
+                true
+            }
+            Err(error) => {
+                self.failed_keyframes
+                    .insert(keyframe_pts, error.to_string());
+                false
+            }
+        }
+    }
+
+    fn decode_keyframe(
+        &mut self,
+        ctx: &BatchDecodeContext<'_>,
+        keyframe_pts: TimeUs,
+        cancel: &AtomicBool,
+    ) -> Result<(), MediaError> {
+        let Some(session) = self.decoder.as_mut() else {
+            return Ok(());
+        };
+        let decoded = if ctx.is_video {
+            session.decode_iframe(
+                keyframe_pts,
+                ctx.request.asset.metadata.color,
+                ctx.request.asset.metadata.rotation_deg,
+                cancel,
+            )
+        } else {
+            session.decode_still(
+                ctx.request.asset.metadata.color,
+                ctx.request.asset.metadata.rotation_deg,
+                cancel,
+            )
+        };
+        match decoded {
+            Ok(rgba) => {
+                if fingerprint_file(ctx.source_path)
+                    .as_ref()
+                    .map(|current| current.same_content_identity(ctx.source_fingerprint))
+                    != Some(true)
+                {
+                    return Err(MediaError::InvalidData(
+                        "source changed during thumbnail decode".to_owned(),
+                    ));
+                }
+                let tile_rgba: Arc<[u8]> = Arc::from(rgba.into_boxed_slice());
+                if let Some(cache) = ctx.request.cache.as_ref() {
+                    match cache.store_tile(
+                        ctx.source_path,
+                        ctx.asset_fingerprint,
+                        ctx.stream_index,
+                        keyframe_pts,
+                        &tile_rgba,
+                    ) {
+                        Ok(()) => {
+                            self.last_stored = Some(cache.tile_path(
+                                ctx.asset_fingerprint,
+                                ctx.stream_index,
+                                keyframe_pts,
+                            ));
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "could not write thumbnail .tpack");
+                        }
+                    }
+                }
+                self.decoded_keyframes = self.decoded_keyframes.saturating_add(1);
+                self.tiles.insert(
+                    keyframe_pts,
+                    Arc::new(ThumbnailTile {
+                        asset_fingerprint: ctx.asset_fingerprint,
+                        stream_index: ctx.stream_index,
+                        pts_us: keyframe_pts,
+                        rgba: tile_rgba,
+                    }),
+                );
+                Ok(())
+            }
+            Err(error)
+                if matches!(error, MediaError::Other(_)) && cancel.load(Ordering::Relaxed) =>
+            {
+                Err(cancelled_error())
+            }
+            Err(error) => {
+                tracing::warn!(pts_us = keyframe_pts, %error, "thumbnail keyframe decode failed");
+                self.failed_keyframes
+                    .insert(keyframe_pts, error.to_string());
+                Ok(())
+            }
+        }
+    }
+
+    fn build_entries(
+        &self,
+        target_keyframe: &BTreeMap<TimeUs, TimeUs>,
+        unique_targets: &[TimeUs],
+    ) -> (Vec<ThumbnailEntry>, Vec<ThumbnailFailure>) {
+        let mut entries = Vec::new();
+        let mut failures = Vec::new();
+        for &target in unique_targets {
+            let keyframe_pts = target_keyframe.get(&target).copied().unwrap_or(target);
+            if let Some(tile) = self.tiles.get(&keyframe_pts) {
+                entries.push(ThumbnailEntry {
+                    requested_pts_us: target,
+                    keyframe_pts_us: keyframe_pts,
+                    tile: Arc::clone(tile),
+                    from_cache: self.cache_hit_keyframes.contains(&keyframe_pts),
+                });
+            } else {
+                let message = self
+                    .failed_keyframes
+                    .get(&keyframe_pts)
+                    .cloned()
+                    .unwrap_or_else(|| "thumbnail keyframe unavailable".to_owned());
+                failures.push(ThumbnailFailure {
+                    requested_pts_us: target,
+                    message,
+                });
+            }
+        }
+        (entries, failures)
+    }
+}
+
+fn validate_batch_request(request: &ThumbnailBatchRequest) -> Result<BatchSourceInfo, MediaError> {
     ensure_online(&request.asset)?;
     if !matches!(request.asset.kind, AssetKind::Video | AssetKind::Image) {
         return Err(MediaError::Unsupported(format!(
@@ -594,12 +798,11 @@ pub fn load_or_decode_batch_paced<G>(
             request.target_pts_us.len()
         )));
     }
-    let source_path = resolve_asset_file_in(&request.asset, request.project_dir.as_deref())
+    let path = resolve_asset_file_in(&request.asset, request.project_dir.as_deref())
         .ok_or_else(|| MediaError::AssetOffline(request.asset.id.clone()))?;
-    let source_fingerprint = fingerprint_file(&source_path)
+    let fingerprint = fingerprint_file(&path)
         .ok_or_else(|| MediaError::AssetOffline(request.asset.id.clone()))?;
-    let asset_fingerprint = source_fingerprint_id(&source_fingerprint);
-
+    let asset_fingerprint = source_fingerprint_id(&fingerprint);
     let mut unique_targets: Vec<TimeUs> = request
         .target_pts_us
         .iter()
@@ -607,32 +810,64 @@ pub fn load_or_decode_batch_paced<G>(
         .collect();
     unique_targets.sort_unstable();
     unique_targets.dedup();
-    if unique_targets.is_empty() {
-        return Ok(ThumbnailBatchResult {
-            asset_id: request.asset.id.clone(),
-            asset_fingerprint,
-            stream_index: request.stream_index.unwrap_or(0),
-            entries: Vec::new(),
-            failures: Vec::new(),
-            keyframe_pts: Vec::new(),
-            decoded_keyframes: 0,
-            cached_keyframes: 0,
-        });
-    }
+    Ok(BatchSourceInfo {
+        path,
+        fingerprint,
+        asset_fingerprint,
+        unique_targets,
+    })
+}
 
+fn batch_stream_keyframes(points_index: Option<&FramePtsIndex>) -> Vec<TimeUs> {
+    match points_index {
+        Some(index) => {
+            let mut keyframes: Vec<TimeUs> = (0..index.keyframe_indices().len())
+                .filter_map(|ordinal| index.keyframe_pts(ordinal))
+                .collect();
+            keyframes.sort_unstable();
+            keyframes.dedup();
+            keyframes
+        }
+        None => vec![0],
+    }
+}
+
+fn batch_target_keyframes(
+    unique_targets: &[TimeUs],
+    points_index: Option<&FramePtsIndex>,
+) -> BTreeMap<TimeUs, TimeUs> {
+    let mut target_keyframe = BTreeMap::<TimeUs, TimeUs>::new();
+    for &target in unique_targets {
+        let keyframe_pts = match points_index {
+            Some(index) => index
+                .nearest_keyframe_pts_le(target)
+                .or_else(|| index.frame_pts(0))
+                .unwrap_or(target),
+            None => 0,
+        };
+        target_keyframe.insert(target, keyframe_pts);
+    }
+    target_keyframe
+}
+
+fn plan_batch_decode(
+    request: &ThumbnailBatchRequest,
+    source: &BatchSourceInfo,
+    cancel: &AtomicBool,
+) -> Result<BatchDecodePlan, MediaError> {
     let index_dir = request
         .cache
         .as_ref()
         .map(|cache| cache.root().join("ptsidx"));
     let is_video = request.asset.kind == AssetKind::Video;
-    let (mut source_format, stream_index, points_index) = if is_video {
-        let format = open_media_input(&source_path)?;
+    let (source_format, stream_index, points_index) = if is_video {
+        let format = open_media_input(&source.path)?;
         let (_, resolved_stream) = resolve_stream_in_format(&format, request.stream_index)?;
         let stream_index = u32::try_from(resolved_stream.index)
             .map_err(|_| MediaError::Unsupported("video stream index is negative".to_owned()))?;
         let index = FramePtsIndex::for_stream(
-            &source_path,
-            &source_fingerprint,
+            &source.path,
+            &source.fingerprint,
             resolved_stream,
             index_dir.as_deref(),
             Some(cancel),
@@ -646,67 +881,61 @@ pub fn load_or_decode_batch_paced<G>(
     } else {
         (None, request.stream_index.unwrap_or(0), None)
     };
-    let stream_keyframes: Vec<TimeUs> = match &points_index {
-        Some(index) => {
-            let mut keyframes: Vec<TimeUs> = (0..index.keyframe_indices().len())
-                .filter_map(|ordinal| index.keyframe_pts(ordinal))
-                .collect();
-            keyframes.sort_unstable();
-            keyframes.dedup();
-            keyframes
-        }
-        None => vec![0],
-    };
-
-    let mut target_keyframe = BTreeMap::<TimeUs, TimeUs>::new();
-    for &target in &unique_targets {
-        let keyframe_pts = match &points_index {
-            Some(index) => index
-                .nearest_keyframe_pts_le(target)
-                .or_else(|| index.frame_pts(0))
-                .unwrap_or(target),
-            None => 0,
-        };
-        target_keyframe.insert(target, keyframe_pts);
-    }
-
+    let source_keyframes = batch_stream_keyframes(points_index.as_ref());
+    let target_keyframe = batch_target_keyframes(&source.unique_targets, points_index.as_ref());
     let mut unique_keyframes: Vec<TimeUs> = target_keyframe.values().copied().collect();
     unique_keyframes.sort_unstable();
     unique_keyframes.dedup();
+    Ok(BatchDecodePlan {
+        source_format,
+        stream_index,
+        is_video,
+        source_keyframes,
+        target_keyframe,
+        unique_keyframes,
+    })
+}
 
-    let mut tiles = BTreeMap::<TimeUs, Arc<ThumbnailTile>>::new();
-    let mut failed_keyframes = BTreeMap::<TimeUs, String>::new();
-    let mut decoded_keyframes = 0usize;
-    let mut cached_keyframes = 0usize;
-    let mut cache_hit_keyframes = BTreeSet::new();
-    let mut decoder: Option<KeyframeDecoder> = None;
-    let mut last_stored: Option<PathBuf> = None;
-
-    for keyframe_pts in unique_keyframes {
+/// Acquires the caller's decode permit only after a tile misses the disk cache.
+pub fn load_or_decode_batch_paced<G>(
+    request: &ThumbnailBatchRequest,
+    cancel: &AtomicBool,
+    acquire: impl FnOnce() -> G,
+) -> Result<ThumbnailBatchResult, MediaError> {
+    let mut acquire = Some(acquire);
+    let permit = std::cell::OnceCell::new();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled_error());
+    }
+    let source = validate_batch_request(request)?;
+    if source.unique_targets.is_empty() {
+        return Ok(ThumbnailBatchResult {
+            asset_id: request.asset.id.clone(),
+            asset_fingerprint: source.asset_fingerprint,
+            stream_index: request.stream_index.unwrap_or(0),
+            entries: Vec::new(),
+            failures: Vec::new(),
+            keyframe_pts: Vec::new(),
+            decoded_keyframes: 0,
+            cached_keyframes: 0,
+        });
+    }
+    let mut plan = plan_batch_decode(request, &source, cancel)?;
+    let ctx = BatchDecodeContext {
+        request,
+        source_path: &source.path,
+        source_fingerprint: &source.fingerprint,
+        asset_fingerprint: source.asset_fingerprint,
+        stream_index: plan.stream_index,
+        is_video: plan.is_video,
+    };
+    let mut store = BatchTileStore::default();
+    for &keyframe_pts in &plan.unique_keyframes {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled_error());
         }
-        if let Some(cache) = request.cache.as_ref() {
-            match cache.load_tile(&source_path, asset_fingerprint, stream_index, keyframe_pts) {
-                Ok(Some(rgba)) => {
-                    cached_keyframes = cached_keyframes.saturating_add(1);
-                    cache_hit_keyframes.insert(keyframe_pts);
-                    tiles.insert(
-                        keyframe_pts,
-                        Arc::new(ThumbnailTile {
-                            asset_fingerprint,
-                            stream_index,
-                            pts_us: keyframe_pts,
-                            rgba,
-                        }),
-                    );
-                    continue;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(%error, "thumbnail cache read failed; decoding");
-                }
-            }
+        if store.try_load_cached(&ctx, keyframe_pts) {
+            continue;
         }
         if let Some(acquire) = acquire.take() {
             permit.get_or_init(acquire);
@@ -714,133 +943,27 @@ pub fn load_or_decode_batch_paced<G>(
                 return Err(cancelled_error());
             }
         }
-        if decoder.is_none() {
-            let opened = match source_format.take() {
-                Some(format) => KeyframeDecoder::from_format(
-                    &source_path,
-                    format,
-                    request.stream_index,
-                    is_video,
-                ),
-                None => KeyframeDecoder::open(&source_path, request.stream_index, is_video),
-            };
-            match opened {
-                Ok(opened) => decoder = Some(opened),
-                Err(error) => {
-                    failed_keyframes.insert(keyframe_pts, error.to_string());
-                    continue;
-                }
-            }
-        }
-        let Some(session) = decoder.as_mut() else {
+        if !store.ensure_decoder(&ctx, &mut plan.source_format, keyframe_pts) {
             continue;
-        };
-        let decoded = if is_video {
-            session.decode_iframe(
-                keyframe_pts,
-                request.asset.metadata.color,
-                request.asset.metadata.rotation_deg,
-                cancel,
-            )
-        } else {
-            session.decode_still(
-                request.asset.metadata.color,
-                request.asset.metadata.rotation_deg,
-                cancel,
-            )
-        };
-        match decoded {
-            Ok(rgba) => {
-                if fingerprint_file(&source_path)
-                    .as_ref()
-                    .map(|current| current.same_content_identity(&source_fingerprint))
-                    != Some(true)
-                {
-                    return Err(MediaError::InvalidData(
-                        "source changed during thumbnail decode".to_owned(),
-                    ));
-                }
-                let tile_rgba: Arc<[u8]> = Arc::from(rgba.into_boxed_slice());
-                if let Some(cache) = request.cache.as_ref() {
-                    match cache.store_tile(
-                        &source_path,
-                        asset_fingerprint,
-                        stream_index,
-                        keyframe_pts,
-                        &tile_rgba,
-                    ) {
-                        Ok(()) => {
-                            last_stored = Some(cache.tile_path(
-                                asset_fingerprint,
-                                stream_index,
-                                keyframe_pts,
-                            ));
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "could not write thumbnail .tpack");
-                        }
-                    }
-                }
-                decoded_keyframes = decoded_keyframes.saturating_add(1);
-                tiles.insert(
-                    keyframe_pts,
-                    Arc::new(ThumbnailTile {
-                        asset_fingerprint,
-                        stream_index,
-                        pts_us: keyframe_pts,
-                        rgba: tile_rgba,
-                    }),
-                );
-            }
-            Err(error)
-                if matches!(error, MediaError::Other(_)) && cancel.load(Ordering::Relaxed) =>
-            {
-                return Err(cancelled_error());
-            }
-            Err(error) => {
-                tracing::warn!(pts_us = keyframe_pts, %error, "thumbnail keyframe decode failed");
-                failed_keyframes.insert(keyframe_pts, error.to_string());
-            }
         }
+        store.decode_keyframe(&ctx, keyframe_pts, cancel)?;
     }
-    if decoded_keyframes > 0
+    if store.decoded_keyframes > 0
         && let Some(cache) = request.cache.as_ref()
-        && let Err(error) = cache.enforce_quota(last_stored.as_deref())
+        && let Err(error) = cache.enforce_quota(store.last_stored.as_deref())
     {
         tracing::warn!(%error, "could not enforce thumbnail .tpack quota");
     }
-
-    let mut entries = Vec::new();
-    let mut failures = Vec::new();
-    for target in unique_targets {
-        let keyframe_pts = target_keyframe.get(&target).copied().unwrap_or(target);
-        if let Some(tile) = tiles.get(&keyframe_pts) {
-            entries.push(ThumbnailEntry {
-                requested_pts_us: target,
-                keyframe_pts_us: keyframe_pts,
-                tile: Arc::clone(tile),
-                from_cache: cache_hit_keyframes.contains(&keyframe_pts),
-            });
-        } else {
-            let message = failed_keyframes
-                .get(&keyframe_pts)
-                .cloned()
-                .unwrap_or_else(|| "thumbnail keyframe unavailable".to_owned());
-            failures.push(ThumbnailFailure {
-                requested_pts_us: target,
-                message,
-            });
-        }
-    }
+    let (entries, failures) = store.build_entries(&plan.target_keyframe, &source.unique_targets);
     Ok(ThumbnailBatchResult {
         asset_id: request.asset.id.clone(),
-        asset_fingerprint,
-        stream_index,
+        asset_fingerprint: source.asset_fingerprint,
+        stream_index: plan.stream_index,
         entries,
         failures,
-        keyframe_pts: stream_keyframes,
-        decoded_keyframes,
-        cached_keyframes,
+        keyframe_pts: plan.source_keyframes,
+        decoded_keyframes: store.decoded_keyframes,
+        cached_keyframes: store.cached_keyframes,
     })
 }
 

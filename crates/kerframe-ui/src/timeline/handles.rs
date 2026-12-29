@@ -25,6 +25,7 @@ pub(super) enum FadeKind {
     AudioOut,
 }
 
+#[derive(Clone)]
 pub(super) enum Handle {
     Range(bool),
     Marker(MarkerId),
@@ -168,6 +169,33 @@ fn fade_envelope(
         out_x: clip_end_x - out_span,
     }
 }
+
+fn draw_fade_wedge(
+    frame: &mut canvas::Frame,
+    color: iced::Color,
+    tip_x: f32,
+    top: f32,
+    base_x: f32,
+    bottom: f32,
+    stroke_width: f32,
+) {
+    let path = canvas::Path::new(|builder| {
+        builder.move_to(Point::new(base_x, bottom));
+        builder.line_to(Point::new(tip_x, top));
+        builder.line_to(Point::new(base_x, top));
+        builder.close();
+    });
+    frame.fill(&path, color.scale_alpha(0.16));
+    let line = canvas::Path::line(Point::new(base_x, bottom), Point::new(tip_x, top));
+    frame.stroke(
+        &line,
+        canvas::Stroke::default()
+            .with_color(color.scale_alpha(0.8))
+            .with_width(stroke_width),
+    );
+}
+
+const BOUNDARY_EPSILON_PX: f32 = 0.5;
 
 impl TimelineProgram<'_> {
     pub(super) fn handle_at(&self, bounds: Rectangle, p: Point) -> Option<Handle> {
@@ -441,334 +469,443 @@ impl TimelineProgram<'_> {
             || matches!(d.handle, Handle::Fade(..))
         {
             d.activated = true;
-            d.command = match &d.handle {
-                Handle::Marker(id) => {
-                    let raw = v.x_to_time(p.x).max(0);
-                    let target = if v.track_heights.snap_enabled() {
-                        snap_marker_time(project, id, Some(playhead), raw, threshold)
-                    } else {
-                        raw
-                    };
-                    d.marker_origin_us.and_then(|origin| {
-                        (target != origin).then_some(Cmd::MoveMarker {
-                            marker_id: id.clone(),
-                            time_us: target,
-                        })
-                    })
-                }
-                Handle::Range(left) => project.timeline.work_area.and_then(|(a, b)| {
-                    let boundary = time(None);
-                    let range = if *left {
-                        (boundary.min(b.saturating_sub(1)), b)
-                    } else {
-                        (a, boundary.max(a.saturating_add(1)))
-                    };
-                    (range != (a, b)).then_some(Cmd::SetWorkArea { range: Some(range) })
-                }),
+            let handle = d.handle.clone();
+            d.command = match &handle {
+                Handle::Marker(id) => self.marker_motion(d, id, project, &v, p),
+                Handle::Range(left) => Self::range_motion(project, *left, time(None)),
                 Handle::Trim(id, edge) => {
                     let boundary = time(Some(id));
-                    if d.ripple {
-                        let targets = if d.independent || !self.link_selection {
-                            vec![id.clone()]
-                        } else {
-                            self.ripple_trim_ids(project, id, *edge)
-                        };
-                        let ripple_scope = if d.independent {
-                            RippleScope::TrackOnly
-                        } else {
-                            RippleScope::AllUnlockedTracks
-                        };
-                        project
-                            .clamp_ripple_trim_boundary(&targets, *edge, boundary, ripple_scope)
-                            .ok()
-                            .and_then(|(clamped, _trimmed, _delta)| {
-                                let (t, _, c) = project.find_clip(id)?;
-                                let original_boundary = if *edge == TrimEdge::Start {
-                                    c.timeline_start
-                                } else {
-                                    c.timeline_end()
-                                };
-                                if clamped == original_boundary {
-                                    return None;
-                                }
-                                let (trimmed_clips, delta) = project
-                                    .ripple_trim_clips_preview_in_scope(
-                                        &targets,
-                                        *edge,
-                                        clamped,
-                                        ripple_scope,
-                                    )
-                                    .ok()?;
-                                let mut group = Vec::new();
-                                for target in &targets {
-                                    if target == id {
-                                        continue;
-                                    }
-                                    let (target_track, _, target_clip) =
-                                        project.find_clip(target)?;
-                                    group.push(PreviewOverride {
-                                        video_fade: None,
-                                        group: Vec::new(),
-                                        trim: Some((*edge, clamped)),
-                                        clip_id: target.clone(),
-                                        source_start: target_clip.timeline_start,
-                                        target_track_id: target_track.id.clone(),
-                                        timeline_start: target_clip.timeline_start,
-                                        position: None,
-                                        scale: None,
-                                        rotation: None,
-                                        crop: None,
-                                        fit: None,
-                                    });
-                                }
-                                if delta != 0 {
-                                    let cutoff = c.timeline_end();
-                                    for track in &project.timeline.tracks {
-                                        if track.locked
-                                            || self.locked_tracks.contains(&track.id)
-                                            || (ripple_scope == RippleScope::TrackOnly
-                                                && track.id != t.id)
-                                        {
-                                            continue;
-                                        }
-                                        for other in &track.clips {
-                                            if targets.contains(&other.id)
-                                                || other.timeline_start < cutoff
-                                            {
-                                                continue;
-                                            }
-                                            let Some(new_start) =
-                                                other.timeline_start.checked_add(delta)
-                                            else {
-                                                continue;
-                                            };
-                                            if new_start < 0 {
-                                                continue;
-                                            }
-                                            group.push(PreviewOverride {
-                                                video_fade: None,
-                                                group: Vec::new(),
-                                                trim: None,
-                                                clip_id: other.id.clone(),
-                                                source_start: other.timeline_start,
-                                                target_track_id: track.id.clone(),
-                                                timeline_start: new_start,
-                                                position: None,
-                                                scale: None,
-                                                rotation: None,
-                                                crop: None,
-                                                fit: None,
-                                            });
-                                        }
-                                    }
-                                }
-                                let _ = trimmed_clips;
-                                preview = Some(PreviewOverride {
-                                    video_fade: None,
-                                    group,
-                                    clip_id: id.clone(),
-                                    source_start: c.timeline_start,
-                                    target_track_id: t.id.clone(),
-                                    timeline_start: c.timeline_start,
-                                    trim: Some((*edge, clamped)),
-                                    position: None,
-                                    scale: None,
-                                    rotation: None,
-                                    crop: None,
-                                    fit: None,
-                                });
-                                Some(if targets.len() == 1 {
-                                    Cmd::RippleTrimClip {
-                                        clip_id: id.clone(),
-                                        edge: *edge,
-                                        new_boundary: clamped,
-                                        ripple_scope,
-                                    }
-                                } else {
-                                    Cmd::RippleTrimClips {
-                                        clip_ids: targets,
-                                        edge: *edge,
-                                        new_boundary: clamped,
-                                        ripple_scope,
-                                    }
-                                })
-                            })
-                    } else {
-                        let targets = if d.independent || !self.link_selection {
-                            vec![id.clone()]
-                        } else {
-                            self.linked_trim_ids(project, id, *edge)
-                        };
-                        Self::clamp_trim_targets(project, &targets, *edge, boundary).and_then(
-                            |clamped| {
-                                let (t, _, c) = project.find_clip(id)?;
-                                let original_boundary = if *edge == TrimEdge::Start {
-                                    c.timeline_start
-                                } else {
-                                    c.timeline_end()
-                                };
-                                if clamped == original_boundary {
-                                    return None;
-                                }
-                                let trimmed = project.preview_trim(id, *edge, clamped).ok()?;
-                                let mut group = Vec::new();
-                                let mut commands = Vec::with_capacity(targets.len());
-                                commands.push(Cmd::TrimClip {
-                                    clip_id: id.clone(),
-                                    edge: *edge,
-                                    new_boundary: clamped,
-                                });
-                                for target in &targets {
-                                    if target == id {
-                                        continue;
-                                    }
-                                    let (partner_track, _, partner_clip) =
-                                        project.find_clip(target)?;
-                                    let partner_trimmed =
-                                        project.preview_trim(target, *edge, clamped).ok()?;
-                                    group.push(PreviewOverride {
-                                        video_fade: None,
-                                        group: Vec::new(),
-                                        trim: Some((*edge, clamped)),
-                                        clip_id: target.clone(),
-                                        source_start: partner_clip.timeline_start,
-                                        target_track_id: partner_track.id.clone(),
-                                        timeline_start: partner_trimmed.timeline_start,
-                                        position: None,
-                                        scale: None,
-                                        rotation: None,
-                                        crop: None,
-                                        fit: None,
-                                    });
-                                    commands.push(Cmd::TrimClip {
-                                        clip_id: target.clone(),
-                                        edge: *edge,
-                                        new_boundary: clamped,
-                                    });
-                                }
-                                preview = Some(PreviewOverride {
-                                    video_fade: None,
-                                    group,
-                                    clip_id: id.clone(),
-                                    source_start: c.timeline_start,
-                                    target_track_id: t.id.clone(),
-                                    timeline_start: trimmed.timeline_start,
-                                    trim: Some((*edge, clamped)),
-                                    position: None,
-                                    scale: None,
-                                    rotation: None,
-                                    crop: None,
-                                    fit: None,
-                                });
-                                d.extra_commands = commands.into_iter().skip(1).collect();
-                                Some(Cmd::TrimClip {
-                                    clip_id: id.clone(),
-                                    edge: *edge,
-                                    new_boundary: clamped,
-                                })
-                            },
-                        )
+                    let (command, trim_preview, extras) =
+                        self.trim_motion(project, id, *edge, boundary, d.independent, d.ripple);
+                    if trim_preview.is_some() {
+                        preview = trim_preview;
                     }
+                    d.extra_commands = extras;
+                    command
                 }
                 Handle::Volume(id, top, bottom) => {
-                    let db = 24. - 84. * ((p.y - top) / (bottom - top).max(1e-3)).clamp(0., 1.);
-                    let value = if db <= -60. {
-                        0.
-                    } else {
-                        10_f32.powf(db / 20.)
-                    };
-                    controller.preview_clip_volume(id, value);
-                    project.find_clip(id).and_then(|(_, _, c)| {
-                        let current = static_volume(c)?;
-                        ((current - value).abs() > f32::EPSILON).then_some(Cmd::SetProperty {
-                            change: PropertyChange::AudioVolume {
-                                clip_id: id.clone(),
-                                value,
-                            },
-                        })
-                    })
+                    Self::volume_motion(controller, project, id, *top, *bottom, p)
                 }
                 Handle::Fade(id, kind) => {
-                    let origin_value = d.fade_origin_us.unwrap_or(0);
-                    let origin_time = v.x_to_time(d.origin.x);
-                    let pointer_time = v.x_to_time(p.x);
-                    let delta = pointer_time.saturating_sub(origin_time);
-                    project.find_clip(id).and_then(|(track, _, c)| {
-                        let max_duration = c.duration.max(0);
-                        let clip_start_x = v.time_to_x(c.timeline_start);
-                        let clip_end_x = v.time_to_x(c.timeline_end());
-                        // Pointer coordinates cross a bounds-relative round trip; a sub-pixel
-                        // tolerance keeps reaching the clip boundary exact even with a grab
-                        // offset inside the handle hit box.
-                        const BOUNDARY_EPSILON_PX: f32 = 0.5;
-                        let duration = match kind {
-                            FadeKind::VideoIn | FadeKind::AudioIn => {
-                                if p.x <= clip_start_x + BOUNDARY_EPSILON_PX
-                                    || pointer_time <= c.timeline_start
-                                {
-                                    0
-                                } else {
-                                    origin_value.saturating_add(delta)
-                                }
-                            }
-                            FadeKind::VideoOut | FadeKind::AudioOut => {
-                                if p.x >= clip_end_x - BOUNDARY_EPSILON_PX
-                                    || pointer_time >= c.timeline_end()
-                                {
-                                    0
-                                } else {
-                                    origin_value.saturating_sub(delta)
-                                }
-                            }
-                        }
-                        .clamp(0, max_duration);
-                        d.fade_value_us = Some(duration);
-                        let edge = fade_edge(*kind);
-                        if matches!(kind, FadeKind::VideoIn | FadeKind::VideoOut) {
-                            preview = Some(PreviewOverride {
-                                video_fade: Some((edge, duration)),
-                                group: Vec::new(),
-                                trim: None,
-                                clip_id: id.clone(),
-                                source_start: c.timeline_start,
-                                target_track_id: track.id.clone(),
-                                timeline_start: c.timeline_start,
-                                position: None,
-                                scale: None,
-                                rotation: None,
-                                crop: None,
-                                fit: None,
-                            });
-                        }
-                        let current = fade_duration(c, *kind);
-                        (duration != current).then_some(Cmd::SetProperty {
-                            change: match kind {
-                                FadeKind::VideoIn | FadeKind::VideoOut => {
-                                    PropertyChange::VideoFade {
-                                        clip_id: id.clone(),
-                                        edge,
-                                        duration_us: duration,
-                                    }
-                                }
-                                FadeKind::AudioIn => PropertyChange::AudioFade {
-                                    clip_id: id.clone(),
-                                    fade_in_us: duration,
-                                    fade_out_us: c.audio.fade_out_us,
-                                },
-                                FadeKind::AudioOut => PropertyChange::AudioFade {
-                                    clip_id: id.clone(),
-                                    fade_in_us: c.audio.fade_in_us,
-                                    fade_out_us: duration,
-                                },
-                            },
-                        })
-                    })
+                    let (command, fade_preview, duration) =
+                        Self::fade_motion(d, id, *kind, &v, p, project);
+                    if duration.is_some() {
+                        d.fade_value_us = duration;
+                    }
+                    if fade_preview.is_some() {
+                        preview = fade_preview;
+                    }
+                    command
                 }
             };
         }
         if matches!(d.handle, Handle::Trim(..) | Handle::Fade(..)) {
             controller.move_preview(d.token, preview);
         }
+    }
+
+    fn marker_motion(
+        &self,
+        d: &Drag,
+        id: &MarkerId,
+        project: &Project,
+        v: &TimelineViewport,
+        p: Point,
+    ) -> Option<Cmd> {
+        let threshold = ((v.span_us() as f64) * 6. / f64::from(v.width.max(1.0))) as i64;
+        let playhead = (self.playhead)();
+        let raw = v.x_to_time(p.x).max(0);
+        let target = if v.track_heights.snap_enabled() {
+            snap_marker_time(project, id, Some(playhead), raw, threshold)
+        } else {
+            raw
+        };
+        d.marker_origin_us.and_then(|origin| {
+            (target != origin).then_some(Cmd::MoveMarker {
+                marker_id: id.clone(),
+                time_us: target,
+            })
+        })
+    }
+
+    fn range_motion(project: &Project, left: bool, boundary: TimeUs) -> Option<Cmd> {
+        project.timeline.work_area.and_then(|(a, b)| {
+            let range = if left {
+                (boundary.min(b.saturating_sub(1)), b)
+            } else {
+                (a, boundary.max(a.saturating_add(1)))
+            };
+            (range != (a, b)).then_some(Cmd::SetWorkArea { range: Some(range) })
+        })
+    }
+
+    fn trim_motion(
+        &self,
+        project: &Project,
+        id: &ClipId,
+        edge: TrimEdge,
+        boundary: TimeUs,
+        independent: bool,
+        ripple: bool,
+    ) -> (Option<Cmd>, Option<PreviewOverride>, Vec<Cmd>) {
+        if ripple {
+            self.ripple_trim_motion(project, id, edge, boundary, independent)
+        } else {
+            self.direct_trim_motion(project, id, edge, boundary, independent)
+        }
+    }
+
+    fn ripple_trim_motion(
+        &self,
+        project: &Project,
+        id: &ClipId,
+        edge: TrimEdge,
+        boundary: TimeUs,
+        independent: bool,
+    ) -> (Option<Cmd>, Option<PreviewOverride>, Vec<Cmd>) {
+        let targets = if independent || !self.link_selection {
+            vec![id.clone()]
+        } else {
+            self.ripple_trim_ids(project, id, edge)
+        };
+        let ripple_scope = if independent {
+            RippleScope::TrackOnly
+        } else {
+            RippleScope::AllUnlockedTracks
+        };
+        let Ok((clamped, _trimmed, _delta)) =
+            project.clamp_ripple_trim_boundary(&targets, edge, boundary, ripple_scope)
+        else {
+            return (None, None, Vec::new());
+        };
+        let Some((t, _, c)) = project.find_clip(id) else {
+            return (None, None, Vec::new());
+        };
+        let original_boundary = if edge == TrimEdge::Start {
+            c.timeline_start
+        } else {
+            c.timeline_end()
+        };
+        if clamped == original_boundary {
+            return (None, None, Vec::new());
+        }
+        let Ok((_trimmed_clips, delta)) =
+            project.ripple_trim_clips_preview_in_scope(&targets, edge, clamped, ripple_scope)
+        else {
+            return (None, None, Vec::new());
+        };
+        let Some(mut group) =
+            Self::ripple_trim_linked_overrides(project, id, edge, clamped, &targets)
+        else {
+            return (None, None, Vec::new());
+        };
+        if delta != 0 {
+            group.extend(self.ripple_trim_shifted_overrides(
+                project,
+                &targets,
+                c.timeline_end(),
+                delta,
+                ripple_scope,
+                &t.id,
+            ));
+        }
+        let preview = Some(PreviewOverride {
+            video_fade: None,
+            group,
+            clip_id: id.clone(),
+            source_start: c.timeline_start,
+            target_track_id: t.id.clone(),
+            timeline_start: c.timeline_start,
+            trim: Some((edge, clamped)),
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
+        });
+        let command = Some(if targets.len() == 1 {
+            Cmd::RippleTrimClip {
+                clip_id: id.clone(),
+                edge,
+                new_boundary: clamped,
+                ripple_scope,
+            }
+        } else {
+            Cmd::RippleTrimClips {
+                clip_ids: targets,
+                edge,
+                new_boundary: clamped,
+                ripple_scope,
+            }
+        });
+        (command, preview, Vec::new())
+    }
+
+    fn ripple_trim_linked_overrides(
+        project: &Project,
+        id: &ClipId,
+        edge: TrimEdge,
+        clamped: TimeUs,
+        targets: &[ClipId],
+    ) -> Option<Vec<PreviewOverride>> {
+        let mut group = Vec::new();
+        for target in targets {
+            if target == id {
+                continue;
+            }
+            let (target_track, _, target_clip) = project.find_clip(target)?;
+            group.push(PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
+                trim: Some((edge, clamped)),
+                clip_id: target.clone(),
+                source_start: target_clip.timeline_start,
+                target_track_id: target_track.id.clone(),
+                timeline_start: target_clip.timeline_start,
+                position: None,
+                scale: None,
+                rotation: None,
+                crop: None,
+                fit: None,
+            });
+        }
+        Some(group)
+    }
+
+    fn ripple_trim_shifted_overrides(
+        &self,
+        project: &Project,
+        targets: &[ClipId],
+        cutoff: TimeUs,
+        delta: TimeUs,
+        ripple_scope: RippleScope,
+        primary_track: &kerframe_core::TrackId,
+    ) -> Vec<PreviewOverride> {
+        let mut group = Vec::new();
+        for track in &project.timeline.tracks {
+            if track.locked
+                || self.locked_tracks.contains(&track.id)
+                || (ripple_scope == RippleScope::TrackOnly && &track.id != primary_track)
+            {
+                continue;
+            }
+            for other in &track.clips {
+                if targets.contains(&other.id) || other.timeline_start < cutoff {
+                    continue;
+                }
+                let Some(new_start) = other.timeline_start.checked_add(delta) else {
+                    continue;
+                };
+                if new_start < 0 {
+                    continue;
+                }
+                group.push(PreviewOverride {
+                    video_fade: None,
+                    group: Vec::new(),
+                    trim: None,
+                    clip_id: other.id.clone(),
+                    source_start: other.timeline_start,
+                    target_track_id: track.id.clone(),
+                    timeline_start: new_start,
+                    position: None,
+                    scale: None,
+                    rotation: None,
+                    crop: None,
+                    fit: None,
+                });
+            }
+        }
+        group
+    }
+
+    fn direct_trim_motion(
+        &self,
+        project: &Project,
+        id: &ClipId,
+        edge: TrimEdge,
+        boundary: TimeUs,
+        independent: bool,
+    ) -> (Option<Cmd>, Option<PreviewOverride>, Vec<Cmd>) {
+        let targets = if independent || !self.link_selection {
+            vec![id.clone()]
+        } else {
+            self.linked_trim_ids(project, id, edge)
+        };
+        let Some(clamped) = Self::clamp_trim_targets(project, &targets, edge, boundary) else {
+            return (None, None, Vec::new());
+        };
+        let Some((t, _, c)) = project.find_clip(id) else {
+            return (None, None, Vec::new());
+        };
+        let original_boundary = if edge == TrimEdge::Start {
+            c.timeline_start
+        } else {
+            c.timeline_end()
+        };
+        if clamped == original_boundary {
+            return (None, None, Vec::new());
+        }
+        let Ok(trimmed) = project.preview_trim(id, edge, clamped) else {
+            return (None, None, Vec::new());
+        };
+        let mut group = Vec::new();
+        let mut commands = Vec::with_capacity(targets.len());
+        commands.push(Cmd::TrimClip {
+            clip_id: id.clone(),
+            edge,
+            new_boundary: clamped,
+        });
+        for target in &targets {
+            if target == id {
+                continue;
+            }
+            let Some((partner_track, _, partner_clip)) = project.find_clip(target) else {
+                return (None, None, Vec::new());
+            };
+            let Ok(partner_trimmed) = project.preview_trim(target, edge, clamped) else {
+                return (None, None, Vec::new());
+            };
+            group.push(PreviewOverride {
+                video_fade: None,
+                group: Vec::new(),
+                trim: Some((edge, clamped)),
+                clip_id: target.clone(),
+                source_start: partner_clip.timeline_start,
+                target_track_id: partner_track.id.clone(),
+                timeline_start: partner_trimmed.timeline_start,
+                position: None,
+                scale: None,
+                rotation: None,
+                crop: None,
+                fit: None,
+            });
+            commands.push(Cmd::TrimClip {
+                clip_id: target.clone(),
+                edge,
+                new_boundary: clamped,
+            });
+        }
+        let preview = Some(PreviewOverride {
+            video_fade: None,
+            group,
+            clip_id: id.clone(),
+            source_start: c.timeline_start,
+            target_track_id: t.id.clone(),
+            timeline_start: trimmed.timeline_start,
+            trim: Some((edge, clamped)),
+            position: None,
+            scale: None,
+            rotation: None,
+            crop: None,
+            fit: None,
+        });
+        let command = Some(Cmd::TrimClip {
+            clip_id: id.clone(),
+            edge,
+            new_boundary: clamped,
+        });
+        let extra_commands = commands.into_iter().skip(1).collect();
+        (command, preview, extra_commands)
+    }
+
+    fn volume_motion(
+        controller: &crate::preview_control::PreviewController,
+        project: &Project,
+        id: &ClipId,
+        top: f32,
+        bottom: f32,
+        p: Point,
+    ) -> Option<Cmd> {
+        let db = 24. - 84. * ((p.y - top) / (bottom - top).max(1e-3)).clamp(0., 1.);
+        let value = if db <= -60. {
+            0.
+        } else {
+            10_f32.powf(db / 20.)
+        };
+        controller.preview_clip_volume(id, value);
+        project.find_clip(id).and_then(|(_, _, c)| {
+            let current = static_volume(c)?;
+            ((current - value).abs() > f32::EPSILON).then_some(Cmd::SetProperty {
+                change: PropertyChange::AudioVolume {
+                    clip_id: id.clone(),
+                    value,
+                },
+            })
+        })
+    }
+
+    fn fade_motion(
+        d: &Drag,
+        id: &ClipId,
+        kind: FadeKind,
+        v: &TimelineViewport,
+        p: Point,
+        project: &Project,
+    ) -> (Option<Cmd>, Option<PreviewOverride>, Option<TimeUs>) {
+        let origin_value = d.fade_origin_us.unwrap_or(0);
+        let origin_time = v.x_to_time(d.origin.x);
+        let pointer_time = v.x_to_time(p.x);
+        let delta = pointer_time.saturating_sub(origin_time);
+        let Some((track, _, c)) = project.find_clip(id) else {
+            return (None, None, None);
+        };
+        let max_duration = c.duration.max(0);
+        let clip_start_x = v.time_to_x(c.timeline_start);
+        let clip_end_x = v.time_to_x(c.timeline_end());
+        let duration = match kind {
+            FadeKind::VideoIn | FadeKind::AudioIn => {
+                if p.x <= clip_start_x + BOUNDARY_EPSILON_PX || pointer_time <= c.timeline_start {
+                    0
+                } else {
+                    origin_value.saturating_add(delta)
+                }
+            }
+            FadeKind::VideoOut | FadeKind::AudioOut => {
+                if p.x >= clip_end_x - BOUNDARY_EPSILON_PX || pointer_time >= c.timeline_end() {
+                    0
+                } else {
+                    origin_value.saturating_sub(delta)
+                }
+            }
+        }
+        .clamp(0, max_duration);
+        let edge = fade_edge(kind);
+        let preview =
+            matches!(kind, FadeKind::VideoIn | FadeKind::VideoOut).then(|| PreviewOverride {
+                video_fade: Some((edge, duration)),
+                group: Vec::new(),
+                trim: None,
+                clip_id: id.clone(),
+                source_start: c.timeline_start,
+                target_track_id: track.id.clone(),
+                timeline_start: c.timeline_start,
+                position: None,
+                scale: None,
+                rotation: None,
+                crop: None,
+                fit: None,
+            });
+        let current = fade_duration(c, kind);
+        let command = (duration != current).then_some(Cmd::SetProperty {
+            change: match kind {
+                FadeKind::VideoIn | FadeKind::VideoOut => PropertyChange::VideoFade {
+                    clip_id: id.clone(),
+                    edge,
+                    duration_us: duration,
+                },
+                FadeKind::AudioIn => PropertyChange::AudioFade {
+                    clip_id: id.clone(),
+                    fade_in_us: duration,
+                    fade_out_us: c.audio.fade_out_us,
+                },
+                FadeKind::AudioOut => PropertyChange::AudioFade {
+                    clip_id: id.clone(),
+                    fade_in_us: c.audio.fade_in_us,
+                    fade_out_us: duration,
+                },
+            },
+        });
+        (command, preview, Some(duration))
     }
 
     fn draw_fade_handles(
@@ -816,42 +953,27 @@ impl TimelineProgram<'_> {
                 let clip_end_x = envelope.clip_end_x.clamp(0.0, frame.width());
                 let in_x = envelope.in_x.clamp(0.0, frame.width());
                 let out_x = envelope.out_x.clamp(0.0, frame.width());
+                let stroke_width = self.tokens.metrics.border_width * g.scale;
                 if fade_in > 0 && clip_width > 0.0 {
-                    let path = canvas::Path::new(|builder| {
-                        builder.move_to(Point::new(clip_start_x, clip_bottom));
-                        builder.line_to(Point::new(in_x, top));
-                        builder.line_to(Point::new(clip_start_x, top));
-                        builder.close();
-                    });
-                    frame.fill(&path, fade_color.scale_alpha(0.16));
-                    let line = canvas::Path::line(
-                        Point::new(clip_start_x, clip_bottom),
-                        Point::new(in_x, top),
-                    );
-                    frame.stroke(
-                        &line,
-                        canvas::Stroke::default()
-                            .with_color(fade_color.scale_alpha(0.8))
-                            .with_width(self.tokens.metrics.border_width * g.scale),
+                    draw_fade_wedge(
+                        frame,
+                        fade_color,
+                        in_x,
+                        top,
+                        clip_start_x,
+                        clip_bottom,
+                        stroke_width,
                     );
                 }
                 if fade_out > 0 && clip_width > 0.0 {
-                    let path = canvas::Path::new(|builder| {
-                        builder.move_to(Point::new(out_x, top));
-                        builder.line_to(Point::new(clip_end_x, clip_bottom));
-                        builder.line_to(Point::new(clip_end_x, top));
-                        builder.close();
-                    });
-                    frame.fill(&path, fade_color.scale_alpha(0.16));
-                    let line = canvas::Path::line(
-                        Point::new(out_x, top),
-                        Point::new(clip_end_x, clip_bottom),
-                    );
-                    frame.stroke(
-                        &line,
-                        canvas::Stroke::default()
-                            .with_color(fade_color.scale_alpha(0.8))
-                            .with_width(self.tokens.metrics.border_width * g.scale),
+                    draw_fade_wedge(
+                        frame,
+                        fade_color,
+                        out_x,
+                        top,
+                        clip_end_x,
+                        clip_bottom,
+                        stroke_width,
                     );
                 }
                 let color = if self.selected.contains(&clip.id)
@@ -875,33 +997,41 @@ impl TimelineProgram<'_> {
                 }
             }
         }
-        if let Some(drag) = state.handle.as_ref() {
-            let fade_label = match (&drag.handle, drag.command.as_ref(), drag.fade_value_us) {
-                (Handle::Fade(_, _), _, Some(value)) => {
-                    Some(format!("fade {:.0} ms", value as f64 / 1000.0))
-                }
-                _ => match drag.command.as_ref() {
-                    Some(Cmd::SetProperty {
-                        change: PropertyChange::VideoFade { duration_us, .. },
-                    }) => Some(format!("fade {:.0} ms", *duration_us as f64 / 1000.0)),
-                    _ => None,
-                },
-            };
-            if let Some(text_value) = fade_label {
-                let box_size = Size::new(92. * scale, 18. * scale);
-                let x = (drag.point.x + 6. * scale)
-                    .clamp(0.0, (frame.width() - box_size.width).max(0.0));
-                let y = (drag.point.y - box_size.height - 4. * scale)
-                    .clamp(0.0, (frame.height() - box_size.height).max(0.0));
-                frame.fill_rectangle(Point::new(x, y), box_size, n.badge_bg.to_iced());
-                let mut label = canvas::Text::from(text_value);
-                label.position = Point::new(x + 4. * scale, y + 2. * scale);
-                label.size = (11. * scale).into();
-                label.font = fonts::GEIST_MONO;
-                label.color = fade_color;
-                frame.fill_text(label);
+        self.draw_fade_badge(frame, state);
+    }
+
+    fn draw_fade_badge(&self, frame: &mut canvas::Frame, state: &TimelineState) {
+        let scale = self.tokens.ui_scale;
+        let n = &self.tokens.nle;
+        let fade_color = n.keyframe_diamond.to_iced();
+        let Some(drag) = state.handle.as_ref() else {
+            return;
+        };
+        let fade_label = match (&drag.handle, drag.command.as_ref(), drag.fade_value_us) {
+            (Handle::Fade(_, _), _, Some(value)) => {
+                Some(format!("fade {:.0} ms", value as f64 / 1000.0))
             }
-        }
+            _ => match drag.command.as_ref() {
+                Some(Cmd::SetProperty {
+                    change: PropertyChange::VideoFade { duration_us, .. },
+                }) => Some(format!("fade {:.0} ms", *duration_us as f64 / 1000.0)),
+                _ => None,
+            },
+        };
+        let Some(text_value) = fade_label else {
+            return;
+        };
+        let box_size = Size::new(92. * scale, 18. * scale);
+        let x = (drag.point.x + 6. * scale).clamp(0.0, (frame.width() - box_size.width).max(0.0));
+        let y = (drag.point.y - box_size.height - 4. * scale)
+            .clamp(0.0, (frame.height() - box_size.height).max(0.0));
+        frame.fill_rectangle(Point::new(x, y), box_size, n.badge_bg.to_iced());
+        let mut label = canvas::Text::from(text_value);
+        label.position = Point::new(x + 4. * scale, y + 2. * scale);
+        label.size = (11. * scale).into();
+        label.font = fonts::GEIST_MONO;
+        label.color = fade_color;
+        frame.fill_text(label);
     }
 
     #[expect(
@@ -985,68 +1115,80 @@ impl TimelineProgram<'_> {
         }
         if let Some((_, delta)) = &ripple_preview
             && *delta != 0
-            && let Some(first) = clip_ids
-                .first()
-                .and_then(|id| project.find_clip(id))
-                .map(|(_, _, clip)| clip)
         {
-            let cutoff = first.timeline_end();
-            let target_tracks: std::collections::BTreeSet<_> = clip_ids
-                .iter()
-                .filter_map(|id| project.find_clip(id).map(|(track, _, _)| track.id.clone()))
-                .collect();
-            for (other_index, track) in project.timeline.tracks.iter().enumerate() {
-                if track.locked
-                    || self.locked_tracks.contains(&track.id)
-                    || (ripple_scope == RippleScope::TrackOnly
-                        && !target_tracks.contains(&track.id))
-                {
-                    continue;
-                }
-                let (top, bottom) = g.clip_vertical_range(other_index);
-                for other in &track.clips {
-                    if clip_ids.contains(&other.id) || other.timeline_start < cutoff {
-                        continue;
-                    }
-                    let Some(new_start) = other.timeline_start.checked_add(*delta) else {
-                        continue;
-                    };
-                    if new_start < 0 {
-                        continue;
-                    }
-                    let x0 = v.time_to_x(new_start).max(0.0);
-                    let x1 = v
-                        .time_to_x(new_start.saturating_add(other.duration))
-                        .min(frame.width());
-                    if x1 <= x0 {
-                        continue;
-                    }
-                    let ghost = Rectangle {
-                        x: x0,
-                        y: top.clamp(0.0, frame.height()),
-                        width: x1 - x0,
-                        height: (bottom - top).max(0.0),
-                    };
-                    frame.fill_rectangle(
-                        ghost.position(),
-                        ghost.size(),
-                        n.work_area_fill.to_iced(),
-                    );
-                    frame.stroke_rectangle(
-                        ghost.position(),
-                        ghost.size(),
-                        canvas::Stroke::default()
-                            .with_color(n.linked_ring.to_iced())
-                            .with_width(self.tokens.metrics.border_width),
-                    );
-                }
-            }
+            self.draw_ripple_shifted_ghosts(frame, v, g, project, clip_ids, *delta, ripple_scope);
         }
         frame.fill_rectangle(
             Point::new(v.time_to_x(new_boundary), 0.),
             Size::new(2. * g.scale, frame.height()),
             n.snap_guide.to_iced(),
         );
+    }
+
+    fn draw_ripple_shifted_ghosts(
+        &self,
+        frame: &mut canvas::Frame,
+        v: &TimelineViewport,
+        g: &TrackLayout,
+        project: &Project,
+        clip_ids: &[ClipId],
+        delta: TimeUs,
+        ripple_scope: RippleScope,
+    ) {
+        let n = &self.tokens.nle;
+        let Some(first) = clip_ids
+            .first()
+            .and_then(|id| project.find_clip(id))
+            .map(|(_, _, clip)| clip)
+        else {
+            return;
+        };
+        let cutoff = first.timeline_end();
+        let target_tracks: std::collections::BTreeSet<_> = clip_ids
+            .iter()
+            .filter_map(|id| project.find_clip(id).map(|(track, _, _)| track.id.clone()))
+            .collect();
+        for (other_index, track) in project.timeline.tracks.iter().enumerate() {
+            if track.locked
+                || self.locked_tracks.contains(&track.id)
+                || (ripple_scope == RippleScope::TrackOnly && !target_tracks.contains(&track.id))
+            {
+                continue;
+            }
+            let (top, bottom) = g.clip_vertical_range(other_index);
+            for other in &track.clips {
+                if clip_ids.contains(&other.id) || other.timeline_start < cutoff {
+                    continue;
+                }
+                let Some(new_start) = other.timeline_start.checked_add(delta) else {
+                    continue;
+                };
+                if new_start < 0 {
+                    continue;
+                }
+                let x0 = v.time_to_x(new_start).max(0.0);
+                let x1 = v
+                    .time_to_x(new_start.saturating_add(other.duration))
+                    .min(frame.width());
+                if x1 <= x0 {
+                    continue;
+                }
+                let ghost = Rectangle {
+                    x: x0,
+                    y: top.clamp(0.0, frame.height()),
+                    width: x1 - x0,
+                    height: (bottom - top).max(0.0),
+                };
+                frame.fill_rectangle(ghost.position(), ghost.size(), n.work_area_fill.to_iced());
+                frame.stroke_rectangle(
+                    ghost.position(),
+                    ghost.size(),
+                    canvas::Stroke::default()
+                        .with_color(n.linked_ring.to_iced())
+                        .with_width(self.tokens.metrics.border_width),
+                );
+            }
+        }
     }
 
     pub(super) fn draw_handles(
@@ -1066,21 +1208,7 @@ impl TimelineProgram<'_> {
         if g.ruler_height > 0.0
             && let Some((a, b)) = range
         {
-            // Keep the work-area strip in its own top band so it never paints over ruler
-            // labels or competes with the tick marks at the bottom edge.
-            let (x, y) = (v.time_to_x(a), v.time_to_x(b));
-            frame.fill_rectangle(
-                Point::new(x, 0.0),
-                Size::new((y - x).max(0.0), 4. * g.scale),
-                n.work_area_fill.to_iced(),
-            );
-            for p in [x, y] {
-                frame.fill_rectangle(
-                    Point::new(p - 2. * g.scale, 0.0),
-                    Size::new(4. * g.scale, 4. * g.scale),
-                    n.snap_guide.to_iced(),
-                );
-            }
+            self.draw_work_area_strip(frame, v, &g, (a, b));
         }
         let extra_trim_ids: Vec<ClipId> = state
             .handle
@@ -1152,24 +1280,59 @@ impl TimelineProgram<'_> {
             Some(Cmd::SetProperty {
                 change: PropertyChange::AudioVolume { value, .. },
             }) => {
-                if let Some(d) = &state.handle {
-                    let text = volume_db_label(*value);
-                    let box_size = Size::new(64. * g.scale, 18. * g.scale);
-                    let x = (d.point.x + 6. * g.scale)
-                        .clamp(0.0, (frame.width() - box_size.width).max(0.0));
-                    let y = (d.point.y - box_size.height - 4. * g.scale)
-                        .clamp(0.0, (frame.height() - box_size.height).max(0.0));
-                    frame.fill_rectangle(Point::new(x, y), box_size, n.badge_bg.to_iced());
-                    let mut label = canvas::Text::from(text);
-                    label.position = Point::new(x + 4. * g.scale, y + 2. * g.scale);
-                    label.size = (11. * g.scale).into();
-                    label.font = fonts::GEIST_MONO;
-                    label.color = n.clip_volume_line.to_iced();
-                    frame.fill_text(label);
-                }
+                self.draw_volume_badge(frame, &g, state, *value);
             }
             _ => {}
         }
+    }
+
+    fn draw_work_area_strip(
+        &self,
+        frame: &mut canvas::Frame,
+        v: &TimelineViewport,
+        g: &TrackLayout,
+        range: (TimeUs, TimeUs),
+    ) {
+        let n = &self.tokens.nle;
+        let (a, b) = range;
+        let (x, y) = (v.time_to_x(a), v.time_to_x(b));
+        frame.fill_rectangle(
+            Point::new(x, 0.0),
+            Size::new((y - x).max(0.0), 4. * g.scale),
+            n.work_area_fill.to_iced(),
+        );
+        for p in [x, y] {
+            frame.fill_rectangle(
+                Point::new(p - 2. * g.scale, 0.0),
+                Size::new(4. * g.scale, 4. * g.scale),
+                n.snap_guide.to_iced(),
+            );
+        }
+    }
+
+    fn draw_volume_badge(
+        &self,
+        frame: &mut canvas::Frame,
+        g: &TrackLayout,
+        state: &TimelineState,
+        value: f32,
+    ) {
+        let n = &self.tokens.nle;
+        let Some(d) = &state.handle else {
+            return;
+        };
+        let text = volume_db_label(value);
+        let box_size = Size::new(64. * g.scale, 18. * g.scale);
+        let x = (d.point.x + 6. * g.scale).clamp(0.0, (frame.width() - box_size.width).max(0.0));
+        let y = (d.point.y - box_size.height - 4. * g.scale)
+            .clamp(0.0, (frame.height() - box_size.height).max(0.0));
+        frame.fill_rectangle(Point::new(x, y), box_size, n.badge_bg.to_iced());
+        let mut label = canvas::Text::from(text);
+        label.position = Point::new(x + 4. * g.scale, y + 2. * g.scale);
+        label.size = (11. * g.scale).into();
+        label.font = fonts::GEIST_MONO;
+        label.color = n.clip_volume_line.to_iced();
+        frame.fill_text(label);
     }
 
     pub(super) fn draw_volume_lines(

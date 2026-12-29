@@ -149,8 +149,24 @@ fn vertical_splitter_checks_press_bounds_and_release_outside_window() {
         mouse::Cursor::Available(Point::new(500.0, 20.0)),
     );
     assert_eq!(commits.borrow().as_slice(), &[368.0]);
+}
 
-    // Release far outside the bounds clamps to the maximum.
+#[test]
+fn vertical_splitter_clamps_release_outside_bounds_to_maximum() {
+    let commits = Rc::new(RefCell::new(Vec::new()));
+    let mut element = make_splitter(
+        SplitterKind::LeftWidth,
+        SplitterOrientation::Vertical,
+        300.0,
+        Rc::clone(&commits),
+    );
+    let renderer = renderer();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(5.0, 400.0)),
+    );
     let _ = send(
         &mut element,
         &mut tree,

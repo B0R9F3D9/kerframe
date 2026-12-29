@@ -1,29 +1,38 @@
 use super::support::*;
 
+fn dissolve_transition(id: &str, duration_us: i64) -> Transition {
+    transition(
+        id,
+        "a",
+        "b",
+        TransitionKind::CrossDissolve,
+        TransitionParams::CrossDissolve,
+        duration_us,
+        TransitionAlignment::Center,
+    )
+}
+
+fn video_clips() -> Vec<Clip> {
+    vec![
+        media_clip("a", "v1", 0, 0, 2_000_000),
+        media_clip("b", "v1", 2_000_000, 5_000_000, 2_000_000),
+    ]
+}
+
+fn video_assets() -> Vec<Asset> {
+    vec![video_asset("v1", 10_000_000)]
+}
+
 #[test]
-fn transitions_validate_params_handles_order_and_overlap() {
-    let assets = || vec![video_asset("v1", 10_000_000)];
-    let clips = || {
-        vec![
-            media_clip("a", "v1", 0, 0, 2_000_000),
-            media_clip("b", "v1", 2_000_000, 5_000_000, 2_000_000),
-        ]
-    };
-    let dissolve = |duration_us| {
-        transition(
-            "t1",
-            "a",
-            "b",
-            TransitionKind::CrossDissolve,
-            TransitionParams::CrossDissolve,
-            duration_us,
-            TransitionAlignment::Center,
-        )
-    };
+fn transitions_validate_overlaps_and_alignments() {
     assert!(
-        transition_project(clips(), vec![dissolve(1_000_000)], assets())
-            .validate()
-            .is_ok()
+        transition_project(
+            video_clips(),
+            vec![dissolve_transition("t1", 1_000_000)],
+            video_assets()
+        )
+        .validate()
+        .is_ok()
     );
 
     let center = transition(
@@ -59,8 +68,12 @@ fn transitions_validate_params_handles_order_and_overlap() {
     );
     assert_eq!(end.overlap_after_end(), 0);
     assert_eq!(end.overlap_before_start(), 1_000_001);
+}
 
-    // Kind/params matching and ranges.
+#[test]
+fn transitions_validate_kind_params_and_ranges() {
+    let clips = video_clips;
+    let assets = video_assets;
     let mismatched = transition(
         "bad",
         "a",
@@ -141,9 +154,13 @@ fn transitions_validate_params_handles_order_and_overlap() {
             .validate()
             .is_ok()
     );
+}
 
-    // Unknown clips, non-adjacent clips, gaps, duplicate IDs/pairs and ordering.
-    let mut unknown = dissolve(500_000);
+#[test]
+fn transitions_reject_bad_topology_order_pairs_and_ids() {
+    let clips = video_clips;
+    let assets = video_assets;
+    let mut unknown = dissolve_transition("t1", 500_000);
     unknown.right_clip_id = ClipId::from("missing");
     assert!(
         transition_project(clips(), vec![unknown], assets())
@@ -155,35 +172,39 @@ fn transitions_validate_params_handles_order_and_overlap() {
         media_clip("b", "v1", 2_100_000, 5_000_000, 1_900_000),
     ];
     assert!(
-        transition_project(not_touching, vec![dissolve(500_000)], assets())
-            .validate()
-            .is_err()
+        transition_project(
+            not_touching,
+            vec![dissolve_transition("t1", 500_000)],
+            assets()
+        )
+        .validate()
+        .is_err()
     );
-    let duplicate_pair = vec![dissolve(500_000), {
-        let mut second = dissolve(400_000);
-        second.id = kerframe_core::TransitionId::from("t2");
-        second
-    }];
+    let duplicate_pair = vec![
+        dissolve_transition("t1", 500_000),
+        dissolve_transition("t2", 400_000),
+    ];
     assert!(
         transition_project(clips(), duplicate_pair, assets())
             .validate()
             .is_err()
     );
-    let duplicate_id = vec![dissolve(500_000), {
-        let mut second = dissolve(400_000);
-        second.left_clip_id = ClipId::from("b");
-        second.right_clip_id = ClipId::from("c");
-        second
-    }];
+    let mut second = dissolve_transition("t1", 400_000);
+    second.left_clip_id = ClipId::from("b");
+    second.right_clip_id = ClipId::from("c");
     let three = vec![
         media_clip("a", "v1", 0, 0, 2_000_000),
         media_clip("b", "v1", 2_000_000, 5_000_000, 2_000_000),
         media_clip("c", "v1", 4_000_000, 5_000_000, 2_000_000),
     ];
     assert!(
-        transition_project(three, duplicate_id, assets())
-            .validate()
-            .is_err()
+        transition_project(
+            three.clone(),
+            vec![dissolve_transition("t1", 500_000), second],
+            assets()
+        )
+        .validate()
+        .is_err()
     );
     let reversed_order = vec![
         transition(
@@ -195,37 +216,43 @@ fn transitions_validate_params_handles_order_and_overlap() {
             500_000,
             TransitionAlignment::Center,
         ),
-        dissolve(500_000),
-    ];
-    let three = vec![
-        media_clip("a", "v1", 0, 0, 2_000_000),
-        media_clip("b", "v1", 2_000_000, 5_000_000, 2_000_000),
-        media_clip("c", "v1", 4_000_000, 5_000_000, 2_000_000),
+        dissolve_transition("t1", 500_000),
     ];
     assert!(
         transition_project(three, reversed_order, assets())
             .validate()
             .is_err()
     );
+}
 
-    // Handle checks: right head handle, left tail handle and reverse clip handle swaps.
+#[test]
+fn transitions_validate_source_handles_and_reverse_clips() {
+    let assets = video_assets;
     let short_head = vec![
         media_clip("a", "v1", 0, 0, 2_000_000),
         media_clip("b", "v1", 2_000_000, 400_000, 2_000_000),
     ];
     assert!(
-        transition_project(short_head, vec![dissolve(1_000_000)], assets())
-            .validate()
-            .is_err()
+        transition_project(
+            short_head,
+            vec![dissolve_transition("t1", 1_000_000)],
+            assets()
+        )
+        .validate()
+        .is_err()
     );
     let no_tail = vec![
         media_clip("a", "v1", 0, 8_000_000, 2_000_000),
         media_clip("b", "v1", 2_000_000, 5_000_000, 2_000_000),
     ];
     assert!(
-        transition_project(no_tail.clone(), vec![dissolve(1_000_000)], assets())
-            .validate()
-            .is_err()
+        transition_project(
+            no_tail.clone(),
+            vec![dissolve_transition("t1", 1_000_000)],
+            assets()
+        )
+        .validate()
+        .is_err()
     );
     let end_at_cut = transition(
         "end",
@@ -252,9 +279,13 @@ fn transitions_validate_params_handles_order_and_overlap() {
         media_clip("b", "v1", 2_000_000, 5_000_000, 2_000_000),
     ];
     assert!(
-        transition_project(reversed_clips, vec![dissolve(1_000_000)], assets())
-            .validate()
-            .is_err()
+        transition_project(
+            reversed_clips,
+            vec![dissolve_transition("t1", 1_000_000)],
+            assets()
+        )
+        .validate()
+        .is_err()
     );
     let mut reversed_with_head = media_clip("a", "v1", 0, 1_000_000, 2_000_000);
     reversed_with_head.time_remap = TimeRemap::Constant {
@@ -266,12 +297,18 @@ fn transitions_validate_params_handles_order_and_overlap() {
         media_clip("b", "v1", 2_000_000, 5_000_000, 2_000_000),
     ];
     assert!(
-        transition_project(reversed_clips, vec![dissolve(1_000_000)], assets())
-            .validate()
-            .is_ok()
+        transition_project(
+            reversed_clips,
+            vec![dissolve_transition("t1", 1_000_000)],
+            assets()
+        )
+        .validate()
+        .is_ok()
     );
+}
 
-    // Static clips hold their frame without source handles, but overlap still cannot exceed duration.
+#[test]
+fn transitions_validate_static_clips_and_middle_overlap_limits() {
     let stills = vec![
         media_clip("a", "img", 0, 0, 500_000),
         media_clip("b", "img", 500_000, 0, 500_000),
@@ -279,19 +316,22 @@ fn transitions_validate_params_handles_order_and_overlap() {
     assert!(
         transition_project(
             stills.clone(),
-            vec![dissolve(1_000_000)],
+            vec![dissolve_transition("t1", 1_000_000)],
             vec![image_asset("img")]
         )
         .validate()
         .is_ok()
     );
     assert!(
-        transition_project(stills, vec![dissolve(1_000_001)], vec![image_asset("img")])
-            .validate()
-            .is_err()
+        transition_project(
+            stills,
+            vec![dissolve_transition("t1", 1_000_001)],
+            vec![image_asset("img")]
+        )
+        .validate()
+        .is_err()
     );
 
-    // Two transitions on one clip must not overlap beyond its duration.
     let make_middle = |duration_us| {
         vec![
             media_clip("a", "v1", 0, 0, 1_000_000),
@@ -322,31 +362,36 @@ fn transitions_validate_params_handles_order_and_overlap() {
         ]
     };
     assert!(
-        transition_project(make_middle(800_000), transitions(700_000), assets())
+        transition_project(make_middle(800_000), transitions(700_000), video_assets())
             .validate()
             .is_ok()
     );
     assert!(
-        transition_project(make_middle(800_000), transitions(900_000), assets())
+        transition_project(make_middle(800_000), transitions(900_000), video_assets())
             .validate()
             .is_err()
     );
+}
 
-    // Non-positive duration and empty IDs are rejected.
+#[test]
+fn transitions_reject_invalid_ids_audio_tracks_and_duplicate_global_ids() {
     assert!(
-        transition_project(clips(), vec![dissolve(0)], assets())
-            .validate()
-            .is_err()
+        transition_project(
+            video_clips(),
+            vec![dissolve_transition("t1", 0)],
+            video_assets()
+        )
+        .validate()
+        .is_err()
     );
-    let mut empty_id = dissolve(500_000);
+    let mut empty_id = dissolve_transition("t1", 500_000);
     empty_id.id = kerframe_core::TransitionId::from("");
     assert!(
-        transition_project(clips(), vec![empty_id], assets())
+        transition_project(video_clips(), vec![empty_id], video_assets())
             .validate()
             .is_err()
     );
 
-    // Audio tracks use AudioParams.crossfade_out instead of visual transitions.
     let audio_clips = vec![
         media_clip("aa", "a1", 0, 0, 1_000_000),
         media_clip("ab", "a1", 1_000_000, 5_000_000, 1_000_000),
@@ -371,7 +416,6 @@ fn transitions_validate_params_handles_order_and_overlap() {
     );
     assert!(audio_project.validate().is_err());
 
-    // Transition IDs are globally unique across all tracks and compounds.
     let mut first_track = track_with(
         "v1",
         TrackKind::Video,
@@ -406,11 +450,8 @@ fn transitions_validate_params_handles_order_and_overlap() {
         500_000,
         TransitionAlignment::Center,
     )];
-    let duplicate_transition_project = project_with_tracks(
-        vec![video_asset("v1", 10_000_000)],
-        vec![first_track, second_track],
-        [],
-    );
+    let duplicate_transition_project =
+        project_with_tracks(video_assets(), vec![first_track, second_track], []);
     assert!(matches!(
         duplicate_transition_project.validate().unwrap_err(),
         CoreError::DuplicateId {
@@ -484,8 +525,11 @@ fn masks_validate_serde_and_attach_to_clips_and_effects() {
     late_key.rotation_deg =
         Animated::Keyframed(vec![Keyframe::new(1_000_001, 45.0, Interpolation::Linear)]);
     assert!(mask_project(late_key).validate().is_err());
+}
 
-    // Effect masks share the same contract.
+#[test]
+fn effect_masks_serialize_and_validate_size() {
+    let assets = || vec![video_asset("v1", 10_000_000)];
     let mut effect = Effect::new(EffectId::from("fx"), EffectKind::color_grade());
     assert!(effect.mask.is_none());
     effect.mask = Some(Mask::default());
@@ -510,8 +554,10 @@ fn masks_validate_serde_and_attach_to_clips_and_effects() {
             .validate()
             .is_err()
     );
+}
 
-    // Trimming preserves valid sub-epsilon mask values and only clamps synthesized boundary keys.
+#[test]
+fn trimming_preserves_sub_epsilon_mask_size() {
     let mut tiny_clip = media_clip("tiny", "v1", 0, 0, 2_000_000);
     tiny_clip.mask = Some(Mask {
         size: Animated::Static(Vec2::new(1.0e-8, 5.0e-8)),

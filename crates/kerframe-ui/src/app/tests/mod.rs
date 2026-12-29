@@ -193,6 +193,35 @@ fn timeline_press(
     )
 }
 
+fn timeline_release(
+    program: &TimelineProgram<'_>,
+    state: &mut TimelineState,
+    bounds: Rectangle,
+    point: Point,
+) -> Option<(Option<Message>, iced::event::Status)> {
+    timeline_mouse_update(
+        program,
+        state,
+        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        bounds,
+        point,
+    )
+}
+
+fn timeline_interaction(
+    program: &TimelineProgram<'_>,
+    state: &TimelineState,
+    bounds: Rectangle,
+    point: Point,
+) -> mouse::Interaction {
+    <TimelineProgram<'_> as canvas::Program<Message>>::mouse_interaction(
+        program,
+        state,
+        bounds,
+        mouse::Cursor::Available(point),
+    )
+}
+
 fn timeline_wheel(
     program: &TimelineProgram<'_>,
     state: &mut TimelineState,
@@ -303,6 +332,30 @@ fn redraw_event() -> iced::Event {
 
 fn mouse_event(event: mouse::Event) -> iced::Event {
     iced::Event::Mouse(event)
+}
+
+fn canvas_escape_event() -> canvas::Event {
+    canvas::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+        location: iced::keyboard::Location::Standard,
+        modifiers: iced::keyboard::Modifiers::NONE,
+        text: None,
+        repeat: false,
+    })
+}
+
+fn escape_key_event() -> iced::Event {
+    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+        location: iced::keyboard::Location::Standard,
+        modifiers: iced::keyboard::Modifiers::NONE,
+        text: None,
+        repeat: false,
+    })
 }
 
 type PreviewRequestLog = Arc<Mutex<Vec<kerframe_render::PreviewRequest>>>;
@@ -625,6 +678,85 @@ fn dispatch_view_event(
         shell.is_event_captured()
     };
     (messages, captured)
+}
+
+struct WidgetHarness<'a> {
+    widget: TimelineWidget<'a, Message>,
+    state: TimelineState,
+    bounds: Rectangle,
+    messages: Vec<Message>,
+}
+
+impl<'a> WidgetHarness<'a> {
+    fn new(
+        widget: TimelineWidget<'a, Message>,
+        app: &mut App,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut this = Self {
+            widget,
+            state: TimelineState::default(),
+            bounds: widget_bounds(),
+            messages: Vec::new(),
+        };
+        seed_widget_geometry(
+            &this.widget,
+            &mut this.state,
+            app,
+            this.bounds,
+            &mut this.messages,
+        )?;
+        Ok(this)
+    }
+
+    fn send(&mut self, event: &iced::Event, cursor: mouse::Cursor) -> WidgetEventResult {
+        widget_event(
+            &self.widget,
+            &mut self.state,
+            event,
+            self.bounds,
+            cursor,
+            &mut self.messages,
+        )
+    }
+
+    fn press(&mut self, point: Point) -> WidgetEventResult {
+        self.send(
+            &mouse_event(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(point),
+        )
+    }
+
+    fn release(&mut self, point: Point) -> WidgetEventResult {
+        self.send(
+            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Available(point),
+        )
+    }
+
+    fn release_outside(&mut self) -> WidgetEventResult {
+        self.send(
+            &mouse_event(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Unavailable,
+        )
+    }
+
+    fn move_to(&mut self, point: Point) -> WidgetEventResult {
+        self.send(
+            &mouse_event(mouse::Event::CursorMoved { position: point }),
+            mouse::Cursor::Available(point),
+        )
+    }
+
+    fn redraw_at(&mut self, point: Point) -> WidgetEventResult {
+        self.send(&redraw_event(), mouse::Cursor::Available(point))
+    }
+
+    fn unfocus(&mut self) -> WidgetEventResult {
+        self.send(
+            &iced::Event::Window(iced::window::Event::Unfocused),
+            mouse::Cursor::Unavailable,
+        )
+    }
 }
 
 fn apply_messages(app: &mut App, messages: Vec<Message>) {

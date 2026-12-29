@@ -148,6 +148,132 @@ fn validate_audio_stream(
 }
 
 fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<(), CoreError> {
+    if let Some(result) = apply_audio_property(clip, change) {
+        return result;
+    }
+    if let Some(result) = apply_effect_property(clip, change) {
+        return result;
+    }
+    apply_visual_property(clip, change)
+}
+
+fn effect_mut<'a>(
+    clip: &'a mut Clip,
+    effect_id: &crate::ids::EffectId,
+) -> Result<&'a mut crate::effects::Effect, CoreError> {
+    clip.effects
+        .iter_mut()
+        .find(|effect| &effect.id == effect_id)
+        .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))
+}
+
+fn apply_effect_property(
+    clip: &mut Clip,
+    change: &PropertyChange,
+) -> Option<Result<(), CoreError>> {
+    Some(match change {
+        PropertyChange::EffectEnabled {
+            effect_id, enabled, ..
+        } => effect_mut(clip, effect_id).map(|effect| effect.enabled = *enabled),
+        PropertyChange::EffectParam {
+            effect_id,
+            param,
+            value,
+            ..
+        } => effect_mut(clip, effect_id).and_then(|effect| {
+            *effect.kind.param_mut(*param)? = Animated::Static(*value);
+            Ok(())
+        }),
+        PropertyChange::EffectColorParam {
+            effect_id,
+            param,
+            value,
+            ..
+        } => effect_mut(clip, effect_id).and_then(|effect| {
+            *effect.kind.color_param_mut(*param)? = Animated::Static(*value);
+            Ok(())
+        }),
+        PropertyChange::EffectLutAssetId {
+            effect_id,
+            asset_id,
+            ..
+        } => effect_mut(clip, effect_id).and_then(|effect| match &mut effect.kind {
+            EffectKind::ColorGrade { lut_asset_id, .. } => {
+                *lut_asset_id = asset_id.clone();
+                Ok(())
+            }
+            _ => Err(CoreError::validation(
+                "effect_lut_asset_id only applies to color_grade effects",
+            )),
+        }),
+        PropertyChange::EffectKeyColor {
+            effect_id, value, ..
+        } => effect_mut(clip, effect_id).and_then(|effect| match &mut effect.kind {
+            EffectKind::ChromaKey { key_color, .. } => {
+                *key_color = *value;
+                Ok(())
+            }
+            _ => Err(CoreError::validation(
+                "effect_key_color only applies to chroma_key effects",
+            )),
+        }),
+        _ => return None,
+    })
+}
+
+fn apply_audio_property(clip: &mut Clip, change: &PropertyChange) -> Option<Result<(), CoreError>> {
+    Some(match change {
+        PropertyChange::AudioVolume { value, .. } => {
+            clip.audio.volume = Animated::Static(*value);
+            Ok(())
+        }
+        PropertyChange::AudioPan { value, .. } => {
+            clip.audio.pan = *value;
+            Ok(())
+        }
+        PropertyChange::AudioFade {
+            fade_in_us,
+            fade_out_us,
+            ..
+        } => {
+            if *fade_in_us < 0 || *fade_out_us < 0 {
+                return Some(Err(CoreError::validation(
+                    "audio fades must be non-negative",
+                )));
+            }
+            clip.audio.fade_in_us = *fade_in_us;
+            clip.audio.fade_out_us = *fade_out_us;
+            Ok(())
+        }
+        PropertyChange::AudioStreamIndex { stream_index, .. } => {
+            clip.audio.stream_index = *stream_index;
+            Ok(())
+        }
+        PropertyChange::AudioChannelMode { value, .. } => {
+            clip.audio.channel_mode = *value;
+            Ok(())
+        }
+        PropertyChange::AudioMicroFade { duration_us, .. } => {
+            clip.audio.micro_fade_us = *duration_us;
+            Ok(())
+        }
+        PropertyChange::AudioCrossfade { value, .. } => {
+            clip.audio.crossfade_out.clone_from(value);
+            Ok(())
+        }
+        PropertyChange::ClipAudioEffects { value, .. } => {
+            clip.audio.effects.clone_from(value);
+            Ok(())
+        }
+        PropertyChange::AudioTimeStretch { value, .. } => {
+            clip.audio.time_stretch = *value;
+            Ok(())
+        }
+        _ => return None,
+    })
+}
+
+fn apply_visual_property(clip: &mut Clip, change: &PropertyChange) -> Result<(), CoreError> {
     match change {
         PropertyChange::ClipEnabled { enabled, .. } => clip.enabled = *enabled,
         PropertyChange::TimeRemap { value, .. } => {
@@ -196,107 +322,6 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
         PropertyChange::LayerBorderColor { value, .. } => {
             clip.layer_params.border_color = *value;
         }
-        PropertyChange::EffectEnabled {
-            effect_id, enabled, ..
-        } => {
-            let effect = clip
-                .effects
-                .iter_mut()
-                .find(|effect| &effect.id == effect_id)
-                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
-            effect.enabled = *enabled;
-        }
-        PropertyChange::EffectParam {
-            effect_id,
-            param,
-            value,
-            ..
-        } => {
-            let effect = clip
-                .effects
-                .iter_mut()
-                .find(|effect| &effect.id == effect_id)
-                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
-            *effect.kind.param_mut(*param)? = Animated::Static(*value);
-        }
-        PropertyChange::EffectColorParam {
-            effect_id,
-            param,
-            value,
-            ..
-        } => {
-            let effect = clip
-                .effects
-                .iter_mut()
-                .find(|effect| &effect.id == effect_id)
-                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
-            *effect.kind.color_param_mut(*param)? = Animated::Static(*value);
-        }
-        PropertyChange::EffectLutAssetId {
-            effect_id,
-            asset_id,
-            ..
-        } => {
-            let effect = clip
-                .effects
-                .iter_mut()
-                .find(|effect| &effect.id == effect_id)
-                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
-            match &mut effect.kind {
-                EffectKind::ColorGrade { lut_asset_id, .. } => *lut_asset_id = asset_id.clone(),
-                _ => {
-                    return Err(CoreError::validation(
-                        "effect_lut_asset_id only applies to color_grade effects",
-                    ));
-                }
-            }
-        }
-        PropertyChange::EffectKeyColor {
-            effect_id, value, ..
-        } => {
-            let effect = clip
-                .effects
-                .iter_mut()
-                .find(|effect| &effect.id == effect_id)
-                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
-            match &mut effect.kind {
-                EffectKind::ChromaKey { key_color, .. } => *key_color = *value,
-                _ => {
-                    return Err(CoreError::validation(
-                        "effect_key_color only applies to chroma_key effects",
-                    ));
-                }
-            }
-        }
-        PropertyChange::AudioVolume { value, .. } => {
-            clip.audio.volume = Animated::Static(*value);
-        }
-        PropertyChange::AudioPan { value, .. } => clip.audio.pan = *value,
-        PropertyChange::AudioFade {
-            fade_in_us,
-            fade_out_us,
-            ..
-        } => {
-            if *fade_in_us < 0 || *fade_out_us < 0 {
-                return Err(CoreError::validation("audio fades must be non-negative"));
-            }
-            clip.audio.fade_in_us = *fade_in_us;
-            clip.audio.fade_out_us = *fade_out_us;
-        }
-        PropertyChange::AudioStreamIndex { stream_index, .. } => {
-            clip.audio.stream_index = *stream_index;
-        }
-        PropertyChange::AudioChannelMode { value, .. } => {
-            clip.audio.channel_mode = *value;
-        }
-        PropertyChange::AudioMicroFade { duration_us, .. } => {
-            clip.audio.micro_fade_us = *duration_us;
-        }
-        PropertyChange::AudioCrossfade { value, .. } => {
-            clip.audio.crossfade_out.clone_from(value);
-        }
-        PropertyChange::ClipAudioEffects { value, .. } => clip.audio.effects.clone_from(value),
-        PropertyChange::AudioTimeStretch { value, .. } => clip.audio.time_stretch = *value,
         PropertyChange::TextClip { value, .. } => {
             let Some(text) = clip.text_mut() else {
                 return Err(CoreError::validation(
@@ -305,17 +330,7 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
             };
             *text = value.clone();
         }
-        PropertyChange::TrackLocked { .. }
-        | PropertyChange::TrackHidden { .. }
-        | PropertyChange::TrackColor { .. }
-        | PropertyChange::TrackGain { .. }
-        | PropertyChange::TrackMute { .. }
-        | PropertyChange::TrackDucking { .. }
-        | PropertyChange::TrackAudioEffects { .. }
-        | PropertyChange::AudioMaster { .. }
-        | PropertyChange::TrackSolo { .. }
-        | PropertyChange::TrackName { .. }
-        | PropertyChange::ProjectMetadata { .. } => {
+        _ => {
             return Err(CoreError::validation(
                 "non-clip property cannot be applied to a clip",
             ));

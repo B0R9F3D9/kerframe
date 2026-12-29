@@ -421,6 +421,49 @@ fn webm_switch_preserves_audio_range_and_selects_compatible_video() {
     assert_eq!(state.validation_error, None);
 }
 
+#[derive(Default)]
+struct Positions {
+    pipeline: Option<f32>,
+    footer: Option<f32>,
+    shortcut_center: Option<f32>,
+    close_center: Option<f32>,
+    advanced: Option<f32>,
+    overflow: Option<f32>,
+}
+
+impl iced::advanced::widget::Operation for Positions {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        visit(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        _: Option<&iced::widget::Id>,
+        bounds: iced::Rectangle,
+        content: iced::Rectangle,
+        _: iced::Vector,
+        _: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if bounds.width > 500. {
+            self.overflow = Some(content.height - bounds.height);
+        }
+    }
+
+    fn text(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle, value: &str) {
+        if value == "Esc  Close" {
+            self.shortcut_center = Some(bounds.center_y());
+        } else if value == "Close" {
+            self.close_center = Some(bounds.center_y());
+        } else if value == "Rendering" {
+            self.pipeline = Some(bounds.y);
+        } else if value.starts_with('~') {
+            self.footer = Some(bounds.y);
+        } else if value == "AQ strength" {
+            self.advanced = Some(bounds.y);
+        }
+    }
+}
+
 #[test]
 fn advanced_form_scrolls_with_fixed_pipeline_and_footer() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -436,49 +479,6 @@ fn advanced_form_scrolls_with_fixed_pipeline_and_footer() -> Result<(), Box<dyn 
     let mut state = open(&project, None, &ExportDefaults::default(), &encoders);
     state.config.include_audio = true;
     state.config.target_lufs = Some(-14.0);
-
-    #[derive(Default)]
-    struct Positions {
-        pipeline: Option<f32>,
-        footer: Option<f32>,
-        shortcut_center: Option<f32>,
-        close_center: Option<f32>,
-        advanced: Option<f32>,
-        overflow: Option<f32>,
-    }
-
-    impl iced::advanced::widget::Operation for Positions {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
-            visit(self);
-        }
-
-        fn scrollable(
-            &mut self,
-            _: Option<&iced::widget::Id>,
-            bounds: iced::Rectangle,
-            content: iced::Rectangle,
-            _: iced::Vector,
-            _: &mut dyn iced::advanced::widget::operation::Scrollable,
-        ) {
-            if bounds.width > 500. {
-                self.overflow = Some(content.height - bounds.height);
-            }
-        }
-
-        fn text(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle, value: &str) {
-            if value == "Esc  Close" {
-                self.shortcut_center = Some(bounds.center_y());
-            } else if value == "Close" {
-                self.close_center = Some(bounds.center_y());
-            } else if value == "Rendering" {
-                self.pipeline = Some(bounds.y);
-            } else if value.starts_with('~') {
-                self.footer = Some(bounds.y);
-            } else if value == "AQ strength" {
-                self.advanced = Some(bounds.y);
-            }
-        }
-    }
 
     let size = Size::new(1920., 1080.);
     state.active_status = Some(kerframe_core::ExportStatus {

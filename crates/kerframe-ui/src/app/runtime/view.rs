@@ -1,7 +1,12 @@
 //! View composition and toolbar rendering.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use crate::UiLayout;
 use crate::app::Action;
 use crate::app::App;
+use crate::app::EditorLayoutMetrics;
 use crate::app::ElidedText;
 use crate::app::Message;
 use crate::app::PREVIEW_SCALES;
@@ -34,12 +39,23 @@ use crate::timeline::TimelineMode;
 use crate::timeline::TimelineProgram;
 use crate::timeline::TimelineTool;
 use crate::timeline::TimelineWidget;
+use crate::timeline_geometry::TimelineViewport;
 use iced::widget::column;
 use iced::widget::{button, canvas, container, row, shader, space, text};
 use iced::{Alignment, Element, Fill, Length, Theme};
 use kerframe_core::TimeUs;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+
+struct EditorScene {
+    size: iced::Size,
+    scale: f32,
+    viewport: TimelineViewport,
+    layout: UiLayout,
+    metrics: EditorLayoutMetrics,
+    transport_playhead: Arc<dyn Fn() -> TimeUs + Send + Sync>,
+    timeline_playhead: Arc<dyn Fn() -> TimeUs + Send + Sync>,
+    is_playing: Arc<dyn Fn() -> bool + Send + Sync>,
+    needs_redraw: Arc<dyn Fn() -> bool + Send + Sync>,
+}
 
 impl App {
     pub(crate) fn view<'a>(&'a self) -> Element<'a, Message> {
@@ -93,19 +109,90 @@ impl App {
 
     pub(crate) fn editor_view<'a>(&'a self, size: iced::Size) -> Element<'a, Message> {
         let started = std::time::Instant::now();
+        let scene = self.editor_scene(size);
+        let center_column = self.center_panel(&scene);
+        let mid_row = self.workspace_row(&scene, center_column);
+        let editor = self.editor_frame(&scene, mid_row);
+        let explorer = (!scene.layout.left_collapsed
+            && scene.layout.active_left_tab == crate::LeftTab::Explorer)
+            .then(|| {
+                iced::Point::new(
+                    scene.layout.left_width_px * scene.scale,
+                    (crate::app::top_menu::TOP_MENU_BAR_HEIGHT + panels::PANEL_HEADER_HEIGHT)
+                        * scene.scale
+                        + self.tokens.metrics.border_width,
+                )
+            });
+        let view = self.hud_layer(self.explorer_options_layer(editor, size, explorer));
+        self.hud
+            .store
+            .record_ui(started.elapsed().as_secs_f32() * 1e6);
+        view
+    }
+
+    fn editor_scene(&self, size: iced::Size) -> EditorScene {
         let viewport =
             self.with_track_heights(&self.timeline_view.viewport(self.timeline_bounds.0.max(1.0)));
         let scale = self.tokens.ui_scale;
         let metrics = editor_layout_metrics(size, scale, self.tokens.metrics.panel_gap);
         let layout = self.effective_layout(size);
-        let transport_playhead = Arc::clone(&self.transport);
-        let playhead: Arc<dyn Fn() -> TimeUs + Send + Sync> =
-            Arc::new(move || transport_playhead.playhead_us());
-        let transport_playing = Arc::clone(&self.transport);
-        let is_playing: Arc<dyn Fn() -> bool + Send + Sync> =
-            Arc::new(move || transport_playing.is_playing());
-
+        let transport_playhead: Arc<dyn Fn() -> TimeUs + Send + Sync> = {
+            let transport = Arc::clone(&self.transport);
+            Arc::new(move || transport.playhead_us())
+        };
+        let is_playing: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let transport = Arc::clone(&self.transport);
+            Arc::new(move || transport.is_playing())
+        };
         let needs_redraw = self.preview_needs_redraw();
+        let timeline_playhead: Arc<dyn Fn() -> TimeUs + Send + Sync> = if self.browser.is_active() {
+            let saved = self.browser.program_playhead();
+            Arc::new(move || saved)
+        } else {
+            Arc::clone(&transport_playhead)
+        };
+        EditorScene {
+            size,
+            scale,
+            viewport,
+            layout,
+            metrics,
+            transport_playhead,
+            timeline_playhead,
+            is_playing,
+            needs_redraw,
+        }
+    }
+
+    fn center_panel<'a>(&'a self, scene: &EditorScene) -> Element<'a, Message> {
+        let program_bar = self.program_bar(scene);
+        let player_widget = self.preview_panel(scene);
+        let source = self.browser.active_source();
+        let transport_panel: Element<'a, Message> = match source {
+            Some(src) => self.source_controls(src),
+            None => self.transport_bar(scene),
+        };
+        let player_widget: Element<'a, Message> = match source.and_then(|src| self.audio_view(src))
+        {
+            Some(audio) => container(audio).width(Fill).height(Fill).clip(true).into(),
+            None => player_widget,
+        };
+        #[cfg(test)]
+        let player_widget: Element<'a, Message> =
+            Element::new(browser::Tagged::<browser::PlayerTag>::new(player_widget));
+        #[cfg(test)]
+        let transport_panel: Element<'a, Message> = Element::new(browser::Tagged::<
+            browser::SourceControlsTag,
+        >::new(transport_panel));
+        let mut center_column = column![program_bar, player_widget, transport_panel];
+        if let Some(banner) = self.match_banner(scene) {
+            center_column = center_column.push(banner);
+        }
+        center_column.into()
+    }
+
+    fn preview_panel<'a>(&'a self, scene: &EditorScene) -> Element<'a, Message> {
+        let needs_redraw = Arc::clone(&scene.needs_redraw);
         let player_background = self
             .tokens
             .viewport_background(self.settings.lock_viewport_neutral)
@@ -115,10 +202,10 @@ impl App {
         let empty_project = source.is_none() && project_is_empty(self.snapshot.project());
         let preview_failure = self.preview_failure();
         let controller = Arc::clone(&self.preview_controller);
-        let c = source.map_or(&self.snapshot.project().canvas, |src| {
+        let canvas_settings = source.map_or(&self.snapshot.project().canvas, |src| {
             &src.snapshot.project().canvas
         });
-        let preview_fps = c.fps;
+        let preview_fps = canvas_settings.fps;
         let last = source.map(browser::Source::last_frame);
         let frame_state = Arc::new(move |playhead_us: TimeUs| -> PlayerFrameState {
             let playhead_us = last.map_or(playhead_us, |end| playhead_us.min(end));
@@ -140,54 +227,13 @@ impl App {
         });
         let player = PlayerProgram::live_state(
             frame_state,
-            Arc::clone(&playhead),
-            Arc::clone(&is_playing),
+            Arc::clone(&scene.transport_playhead),
+            Arc::clone(&scene.is_playing),
             Arc::clone(&needs_redraw),
             self.project_generation,
             player_background,
         );
-        let transport_for_meters = Arc::clone(&self.transport);
-        let meter_generation = Arc::clone(&self.meter_generation);
-        let meters = MetersProgram::new(
-            self.tokens.clone(),
-            Arc::new(move || transport_for_meters.try_meters()),
-            Arc::clone(&is_playing),
-        )
-        .with_generation(Arc::new(move || meter_generation.load(Ordering::Acquire)));
-        let timecode = TimecodeProgram::new(
-            self.tokens.clone(),
-            Arc::clone(&playhead),
-            Arc::clone(&is_playing),
-        );
-
-        let playhead: Arc<dyn Fn() -> TimeUs + Send + Sync> = if self.browser.is_active() {
-            let saved = self.browser.program_playhead();
-            Arc::new(move || saved)
-        } else {
-            playhead
-        };
-        let toolbar = self.toolbar(size);
-        let ruler_program = TimelineProgram::new(
-            Arc::clone(&self.snapshot),
-            self.tokens.clone(),
-            &viewport,
-            Arc::clone(&playhead),
-            Arc::clone(&is_playing),
-            &self.ruler_cache,
-        )
-        .with_tool(self.timeline_tool)
-        .with_selection(&self.selected_clips)
-        .with_proxy_assets(&self.proxy_assets)
-        .with_preview_controller(Arc::clone(&self.preview_controller))
-        .with_redraw_needed(Arc::clone(&needs_redraw))
-        .with_clip_badges(self.settings.appearance.show_clip_badges)
-        .without_bounds_message()
-        .with_mode(TimelineMode::RulerOnly);
-        let ruler_widget: Element<'_, Message> = TimelineWidget::new(ruler_program)
-            .width(Fill)
-            .height(Length::Fixed(crate::timeline::RULER_HEIGHT * scale))
-            .into();
-        let dimensions = (c.width, c.height);
+        let dimensions = (canvas_settings.width, canvas_settings.height);
         let player_widget = shader(player.with_canvas(dimensions, self.native_zoom))
             .width(Fill)
             .height(Fill);
@@ -197,8 +243,8 @@ impl App {
             self.tokens.clone(),
             Arc::clone(&self.snapshot),
             Arc::clone(&self.preview_controller),
-            Arc::clone(&playhead),
-            Arc::clone(&is_playing),
+            Arc::clone(&scene.timeline_playhead),
+            Arc::clone(&scene.is_playing),
             on_gizmo_commit,
         )
         .with_selection(&self.selected_clips)
@@ -212,45 +258,58 @@ impl App {
             .width(Fill)
             .height(Fill);
         if let Some(error) = preview_failure {
-            let tokens = self.tokens.clone();
-            let card_tokens = self.tokens.clone();
-            let error_width = (280.0 * scale).max(80.0);
-            let card = container(
-                column![
-                    canvas(PreviewErrorIcon(&self.tokens))
-                        .width(Length::Fixed(28.0 * scale))
-                        .height(Length::Fixed(24.0 * scale)),
-                    text("Preview unavailable")
-                        .size(style::FONT_CONTROL * scale)
-                        .font(fonts::GEIST)
-                        .color(tokens.ui.text_primary.to_iced()),
-                    container(ElidedText::new(
-                        error,
-                        style::FONT_HUD * scale,
-                        fonts::GEIST_MONO,
-                        tokens.ui.text_secondary.to_iced(),
-                    ))
-                    .width(Length::Fixed(error_width))
-                    .center_x(Length::Fixed(error_width)),
-                ]
-                .spacing(4.0 * scale)
-                .align_x(Alignment::Center),
-            )
-            .padding([10.0 * scale, 14.0 * scale])
-            .style(move |_| container::Style {
-                background: Some(card_tokens.ui.bg_surface.to_iced().scale_alpha(0.92).into()),
-                border: iced::Border {
-                    color: card_tokens.ui.danger.to_iced(),
-                    width: card_tokens.metrics.border_width,
-                    radius: card_tokens.metrics.radius_md.into(),
-                },
-                ..Default::default()
-            });
-            player_widget = player_widget.push(container(card).center(Fill));
+            player_widget = player_widget.push(self.preview_error_overlay(error, scene.scale));
         }
+        let player_widget = iced::widget::stack![player_widget, self.viewport_reporter()];
+        container(player_widget)
+            .width(Fill)
+            .height(Fill)
+            .clip(true)
+            .into()
+    }
+
+    fn preview_error_overlay(&self, error: String, scale: f32) -> Element<'_, Message> {
+        let tokens = self.tokens.clone();
+        let card_tokens = self.tokens.clone();
+        let error_width = (280.0 * scale).max(80.0);
+        let card = container(
+            column![
+                canvas(PreviewErrorIcon(&self.tokens))
+                    .width(Length::Fixed(28.0 * scale))
+                    .height(Length::Fixed(24.0 * scale)),
+                text("Preview unavailable")
+                    .size(style::FONT_CONTROL * scale)
+                    .font(fonts::GEIST)
+                    .color(tokens.ui.text_primary.to_iced()),
+                container(ElidedText::new(
+                    error,
+                    style::FONT_HUD * scale,
+                    fonts::GEIST_MONO,
+                    tokens.ui.text_secondary.to_iced(),
+                ))
+                .width(Length::Fixed(error_width))
+                .center_x(Length::Fixed(error_width)),
+            ]
+            .spacing(4.0 * scale)
+            .align_x(Alignment::Center),
+        )
+        .padding([10.0 * scale, 14.0 * scale])
+        .style(move |_| container::Style {
+            background: Some(card_tokens.ui.bg_surface.to_iced().scale_alpha(0.92).into()),
+            border: iced::Border {
+                color: card_tokens.ui.danger.to_iced(),
+                width: card_tokens.metrics.border_width,
+                radius: card_tokens.metrics.radius_md.into(),
+            },
+            ..Default::default()
+        });
+        container(card).center(Fill).into()
+    }
+
+    fn viewport_reporter(&self) -> Element<'_, Message> {
         let viewport_tracker = Arc::clone(&self.player_viewport);
         let viewport_controller = Arc::clone(&self.preview_controller);
-        let viewport_reporter = iced::widget::responsive(move |size| {
+        iced::widget::responsive(move |size| {
             let width = size.width.max(1.0).round() as u32;
             let height = size.height.max(1.0).round() as u32;
             let changed = if let Ok(mut guard) = viewport_tracker.lock() {
@@ -267,16 +326,14 @@ impl App {
                 viewport_controller.set_viewport_size(width, height);
             }
             space().into()
-        });
-        let player_widget: Element<'_, Message> = container(iced::widget::stack![
-            player_widget,
-            viewport_reporter.width(Fill).height(Fill)
-        ])
+        })
         .width(Fill)
         .height(Fill)
-        .clip(true)
-        .into();
-        let meters_widget = canvas(meters).width(Fill).height(Fill);
+        .into()
+    }
+
+    fn transport_bar(&self, scene: &EditorScene) -> Element<'_, Message> {
+        let scale = scene.scale;
         let playing = self.transport.is_playing();
         let shuttle = self.transport.playback_rate();
         let shuttle_label = if shuttle.numerator() == 0 {
@@ -317,6 +374,11 @@ impl App {
         ]
         .spacing(2. * scale)
         .align_y(Alignment::Center);
+        let timecode = TimecodeProgram::new(
+            self.tokens.clone(),
+            Arc::clone(&scene.transport_playhead),
+            Arc::clone(&scene.is_playing),
+        );
         let transport_row = row![
             transport_group,
             self.divider(),
@@ -327,11 +389,24 @@ impl App {
         ]
         .spacing(5. * scale)
         .align_y(Alignment::Center);
-        let transport_panel = container(transport_row)
+        container(transport_row)
             .center_x(Fill)
             .center_y(32. * scale)
             .clip(true)
-            .style(|_| panel_container(&self.tokens));
+            .style(|_| panel_container(&self.tokens))
+            .into()
+    }
+
+    fn meters_panel(&self, scene: &EditorScene) -> Element<'_, Message> {
+        let transport_for_meters = Arc::clone(&self.transport);
+        let meter_generation = Arc::clone(&self.meter_generation);
+        let meters = MetersProgram::new(
+            self.tokens.clone(),
+            Arc::new(move || transport_for_meters.try_meters()),
+            Arc::clone(&scene.is_playing),
+        )
+        .with_generation(Arc::new(move || meter_generation.load(Ordering::Acquire)));
+        let scale = scene.scale;
         let meter_title = container(
             text("dB")
                 .size(10. * scale)
@@ -340,11 +415,19 @@ impl App {
         )
         .center_x(Fill)
         .center_y(crate::timeline::RULER_HEIGHT * scale);
-        let meters_panel = container(column![meter_title, meters_widget])
-            .width(metrics.meter_width)
-            .height(Fill)
-            .clip(true)
-            .style(|_| panel_container(&self.tokens));
+        container(column![
+            meter_title,
+            canvas(meters).width(Fill).height(Fill)
+        ])
+        .width(scene.metrics.meter_width)
+        .height(Fill)
+        .clip(true)
+        .style(|_| panel_container(&self.tokens))
+        .into()
+    }
+
+    fn timeline_controls(&self, scene: &EditorScene) -> Element<'_, Message> {
+        let scale = scene.scale;
         let tool_button = |tool: TimelineTool| {
             let label = match tool {
                 TimelineTool::Razor => "Razor",
@@ -356,7 +439,7 @@ impl App {
                 Message::SetTimelineTool(tool),
             )
         };
-        let timeline_controls_inner = container(
+        let inner = container(
             row![
                 self.segment(
                     row![
@@ -398,9 +481,13 @@ impl App {
             let tokens = self.tokens.clone();
             move |_theme| panel_container(&tokens)
         });
-        let timeline_controls = menu::right_click_area(0.0, timeline_controls_inner, |point| {
+        menu::right_click_area(0.0, inner, |point| {
             Message::PanelMenu(point, PanelKind::Timeline)
-        });
+        })
+    }
+
+    fn program_bar(&self, scene: &EditorScene) -> Element<'_, Message> {
+        let scale = scene.scale;
         let source_active = self.browser.is_active();
         let fit_target = self.fit_control_target();
         let fit_enabled = fit_target.is_some();
@@ -437,7 +524,7 @@ impl App {
                 mode.full_name(),
             ));
         }
-        let program_bar = container(
+        container(
             row![
                 self.toolbar_toggle(
                     "Source",
@@ -472,73 +559,75 @@ impl App {
         .center_y(28. * scale)
         .width(Fill)
         .clip(true)
-        .style(|_| panel_container(&self.tokens));
-        let transport_panel: Element<'_, Message> = match source {
-            Some(src) => self.source_controls(src),
-            None => transport_panel.into(),
-        };
-        let player_widget: Element<'_, Message> = match source.and_then(|src| self.audio_view(src))
-        {
-            Some(audio) => container(audio).width(Fill).height(Fill).clip(true).into(),
-            None => player_widget,
-        };
-        #[cfg(test)]
-        let player_widget: Element<'_, Message> =
-            Element::new(browser::Tagged::<browser::PlayerTag>::new(player_widget));
-        #[cfg(test)]
-        let transport_panel: Element<'_, Message> = Element::new(browser::Tagged::<
-            browser::SourceControlsTag,
-        >::new(transport_panel));
-        let mut center_column = column![program_bar, player_widget, transport_panel];
-        if let Some(canvas) = self.match_banner.as_ref() {
-            let summary = importing::canvas_summary(canvas);
-            center_column = center_column.push(
-                container(
-                    row![
-                        text(format!("Match canvas to first clip? {summary}"))
-                            .size(style::FONT_HUD * scale)
-                            .font(fonts::GEIST_MONO)
-                            .color(self.tokens.ui.text_primary.to_iced())
-                            .width(Fill),
-                        self.compact_button("Match Canvas", true, Message::MatchFirstClip),
-                        self.compact_button("Keep Current", false, Message::DismissMatchBanner),
-                    ]
-                    .spacing(6.0 * scale)
-                    .align_y(Alignment::Center),
-                )
-                .width(Fill)
-                .padding([4.0 * scale, 6.0 * scale])
-                .style({
-                    let tokens = self.tokens.clone();
-                    move |_| container::Style {
-                        background: Some(tokens.ui.bg_surface.to_iced().into()),
-                        border: iced::Border {
-                            color: tokens.ui.warning.to_iced(),
-                            width: tokens.metrics.border_width,
-                            radius: tokens.metrics.radius_sm.into(),
-                        },
-                        ..container::Style::default()
-                    }
-                }),
-            );
-        }
+        .style(|_| panel_container(&self.tokens))
+        .into()
+    }
+
+    fn match_banner(&self, scene: &EditorScene) -> Option<Element<'_, Message>> {
+        let canvas = self.match_banner.as_ref()?;
+        let scale = scene.scale;
+        let summary = importing::canvas_summary(canvas);
+        Some(
+            container(
+                row![
+                    text(format!("Match canvas to first clip? {summary}"))
+                        .size(style::FONT_HUD * scale)
+                        .font(fonts::GEIST_MONO)
+                        .color(self.tokens.ui.text_primary.to_iced())
+                        .width(Fill),
+                    self.compact_button("Match Canvas", true, Message::MatchFirstClip),
+                    self.compact_button("Keep Current", false, Message::DismissMatchBanner),
+                ]
+                .spacing(6.0 * scale)
+                .align_y(Alignment::Center),
+            )
+            .width(Fill)
+            .padding([4.0 * scale, 6.0 * scale])
+            .style({
+                let tokens = self.tokens.clone();
+                move |_| container::Style {
+                    background: Some(tokens.ui.bg_surface.to_iced().into()),
+                    border: iced::Border {
+                        color: tokens.ui.warning.to_iced(),
+                        width: tokens.metrics.border_width,
+                        radius: tokens.metrics.radius_sm.into(),
+                    },
+                    ..container::Style::default()
+                }
+            })
+            .into(),
+        )
+    }
+
+    fn timeline_top_strip(&self, scene: &EditorScene) -> Element<'_, Message> {
+        let scale = scene.scale;
+        let ruler_program = TimelineProgram::new(
+            Arc::clone(&self.snapshot),
+            self.tokens.clone(),
+            &scene.viewport,
+            Arc::clone(&scene.timeline_playhead),
+            Arc::clone(&scene.is_playing),
+            &self.ruler_cache,
+        )
+        .with_tool(self.timeline_tool)
+        .with_selection(&self.selected_clips)
+        .with_proxy_assets(&self.proxy_assets)
+        .with_preview_controller(Arc::clone(&self.preview_controller))
+        .with_redraw_needed(Arc::clone(&scene.needs_redraw))
+        .with_clip_badges(self.settings.appearance.show_clip_badges)
+        .without_bounds_message()
+        .with_mode(TimelineMode::RulerOnly);
+        let ruler_widget: Element<'_, Message> = TimelineWidget::new(ruler_program)
+            .width(Fill)
+            .height(Length::Fixed(crate::timeline::RULER_HEIGHT * scale))
+            .into();
         let header_width = self.headers_width();
-        let tracks_height = (self
-            .snapshot
-            .project()
-            .timeline
-            .tracks
-            .iter()
-            .map(|track| self.track_height(&track.id))
-            .sum::<f32>()
-            * scale)
-            .max(150. * scale);
         let ruler_height = crate::timeline::RULER_HEIGHT * scale;
         let fixed_header_cell: Element<'_, Message> = container(
             canvas(TimecodeProgram::new(
                 self.tokens.clone(),
-                Arc::clone(&playhead),
-                Arc::clone(&is_playing),
+                Arc::clone(&scene.timeline_playhead),
+                Arc::clone(&scene.is_playing),
             ))
             .width(128. * scale)
             .height(ruler_height),
@@ -549,20 +638,29 @@ impl App {
         .clip(true)
         .style(|_| panel_container(&self.tokens))
         .into();
-        let top_strip: Element<'_, Message> = row![fixed_header_cell, ruler_widget]
+        row![fixed_header_cell, ruler_widget]
             .width(Fill)
             .height(Length::Fixed(ruler_height))
-            .into();
-        let footer: Element<'_, Message> = container(self.headers_footer())
-            .width(Length::Fixed(header_width))
-            .into();
-        let footer_row: Element<'_, Message> =
-            container(row![footer, space::horizontal()].align_y(Alignment::Center))
-                .clip(true)
-                .width(Fill)
-                .style(|_| panel_container(&self.tokens))
-                .into();
-        let tracks_scroll = iced::widget::responsive(move |size| {
+            .into()
+    }
+
+    fn timeline_tracks_scroll<'a>(&'a self, scene: &EditorScene) -> Element<'a, Message> {
+        let scale = scene.scale;
+        let viewport = scene.viewport.clone();
+        let playhead = Arc::clone(&scene.timeline_playhead);
+        let is_playing = Arc::clone(&scene.is_playing);
+        let needs_redraw = Arc::clone(&scene.needs_redraw);
+        let tracks_height = (self
+            .snapshot
+            .project()
+            .timeline
+            .tracks
+            .iter()
+            .map(|track| self.track_height(&track.id))
+            .sum::<f32>()
+            * scale)
+            .max(150. * scale);
+        iced::widget::responsive(move |size| {
             let timeline = TimelineProgram::new(
                 Arc::clone(&self.snapshot),
                 self.tokens.clone(),
@@ -581,7 +679,7 @@ impl App {
             .with_redraw_needed(Arc::clone(&needs_redraw))
             .with_clip_badges(self.settings.appearance.show_clip_badges)
             .with_mode(TimelineMode::TracksOnly);
-            let timeline_widget: Element<'_, Message> = TimelineWidget::new(timeline)
+            let timeline_widget: Element<'a, Message> = TimelineWidget::new(timeline)
                 .width(Fill)
                 .height(Fill)
                 .into();
@@ -619,12 +717,30 @@ impl App {
             .height(Fill)
             .clip(true)
             .into()
-        });
-        let timeline_area: Element<'_, Message> = row![
-            column![top_strip, tracks_scroll, footer_row]
+        })
+        .into()
+    }
+
+    fn timeline_area<'a>(&'a self, scene: &EditorScene) -> Element<'a, Message> {
+        let header_width = self.headers_width();
+        let footer: Element<'_, Message> = container(self.headers_footer())
+            .width(Length::Fixed(header_width))
+            .into();
+        let footer_row: Element<'_, Message> =
+            container(row![footer, space::horizontal()].align_y(Alignment::Center))
                 .clip(true)
                 .width(Fill)
-                .height(Fill),
+                .style(|_| panel_container(&self.tokens))
+                .into();
+        let timeline_area: Element<'_, Message> = row![
+            column![
+                self.timeline_top_strip(scene),
+                self.timeline_tracks_scroll(scene),
+                footer_row
+            ]
+            .clip(true)
+            .width(Fill)
+            .height(Fill),
             container(space())
                 .width(self.tokens.metrics.border_width)
                 .height(Fill)
@@ -632,17 +748,27 @@ impl App {
                     background: Some(self.tokens.ui.border_subtle.to_iced().into()),
                     ..Default::default()
                 }),
-            meters_panel,
+            self.meters_panel(scene),
         ]
         .width(Fill)
-        .height(Length::Fixed(layout.timeline_height_px * scale))
+        .height(Length::Fixed(scene.layout.timeline_height_px * scene.scale))
         .into();
         #[cfg(test)]
-        let timeline_area: Element<'_, Message> = Element::new(browser::Tagged::<
+        let timeline_area: Element<'a, Message> = Element::new(browser::Tagged::<
             browser::TimelineAreaTag,
         >::new(timeline_area));
-        let logical_width = size.width / scale.max(0.01);
-        let logical_height = size.height / scale.max(0.01);
+        timeline_area
+    }
+
+    fn workspace_row<'a>(
+        &'a self,
+        scene: &EditorScene,
+        center_column: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let scale = scene.scale;
+        let layout = &scene.layout;
+        let logical_width = scene.size.width / scale.max(0.01);
+        let logical_height = scene.size.height / scale.max(0.01);
         let (max_left, _, _) = crate::clamp_layout_values(
             logical_width,
             logical_height,
@@ -657,18 +783,11 @@ impl App {
             1_000_000.0,
             layout.timeline_height_px,
         );
-        let (_, _, max_timeline) = crate::clamp_layout_values(
-            logical_width,
-            logical_height,
-            layout.left_width_px,
-            layout.inspector_width_px,
-            1_000_000.0,
-        );
         let mut mid_row = row![].width(Fill).height(Fill).align_y(Alignment::Start);
         if !layout.left_collapsed {
             mid_row = mid_row
                 .push(
-                    container(self.left_panel(&layout))
+                    container(self.left_panel(layout))
                         .clip(true)
                         .width(Length::Fixed(layout.left_width_px * scale))
                         .height(Fill),
@@ -701,12 +820,34 @@ impl App {
                     max_inspector,
                 ))
                 .push(
-                    container(super::inspector::inspector_panel(self, &layout))
+                    container(super::inspector::inspector_panel(self, layout))
                         .clip(true)
                         .width(Length::Fixed(layout.inspector_width_px * scale))
                         .height(Fill),
                 );
         }
+        mid_row.into()
+    }
+
+    fn editor_frame<'a>(
+        &'a self,
+        scene: &EditorScene,
+        mid_row: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let scale = scene.scale;
+        let layout = &scene.layout;
+        let logical_width = scene.size.width / scale.max(0.01);
+        let logical_height = scene.size.height / scale.max(0.01);
+        let (_, _, max_timeline) = crate::clamp_layout_values(
+            logical_width,
+            logical_height,
+            layout.left_width_px,
+            layout.inspector_width_px,
+            1_000_000.0,
+        );
+        let toolbar = self.toolbar(scene.size);
+        let timeline_controls = self.timeline_controls(scene);
+        let timeline_area = self.timeline_area(scene);
         let seam = || space().height(self.tokens.metrics.border_width).width(Fill);
         let mut content = column![toolbar, seam(), mid_row];
         if !layout.timeline_collapsed {
@@ -722,7 +863,7 @@ impl App {
                 .push(seam())
                 .push(timeline_area);
         }
-        let editor = container(content.push(seam()).push(self.status_bar()))
+        container(content.push(seam()).push(self.status_bar()))
             .clip(true)
             .width(Fill)
             .height(Fill)
@@ -730,23 +871,9 @@ impl App {
                 background: Some(self.tokens.ui.border_subtle.to_iced().into()),
                 ..Default::default()
             })
-            .into();
-        let explorer = (!layout.left_collapsed
-            && layout.active_left_tab == crate::LeftTab::Explorer)
-            .then(|| {
-                iced::Point::new(
-                    layout.left_width_px * scale,
-                    (crate::app::top_menu::TOP_MENU_BAR_HEIGHT + panels::PANEL_HEADER_HEIGHT)
-                        * scale
-                        + self.tokens.metrics.border_width,
-                )
-            });
-        let view = self.hud_layer(self.explorer_options_layer(editor, size, explorer));
-        self.hud
-            .store
-            .record_ui(started.elapsed().as_secs_f32() * 1e6);
-        view
+            .into()
     }
+
     pub(crate) fn history_button(&self, msg: Message, enabled: bool) -> Element<'_, Message> {
         let s = self.tokens.ui_scale;
         let color = if enabled {
@@ -772,6 +899,7 @@ impl App {
         .style(|_, st| button_ghost(&self.tokens, st))
         .into()
     }
+
     pub(crate) fn top_menu_button(&self, menu: TopMenu) -> Element<'_, Message> {
         let s = self.tokens.ui_scale;
         let tokens = self.tokens.clone();
@@ -800,6 +928,7 @@ impl App {
             button.into()
         }
     }
+
     pub(crate) fn toolbar_toggle<'a>(
         &'a self,
         label: &'a str,
@@ -819,9 +948,9 @@ impl App {
         .style(move |_, status| style::button_toggle(&self.tokens, active, status))
         .into()
     }
-    pub(crate) fn toolbar(&self, size: iced::Size) -> Element<'_, Message> {
+
+    fn toolbar_title(&self, size: iced::Size, scale: f32) -> Element<'_, Message> {
         let tokens = self.tokens.clone();
-        let scale = tokens.ui_scale;
         let full_title = self.snapshot.project().metadata.name.clone();
         let (status_label, status_color) = match self.save_state() {
             SaveState::Saved => ("Saved", tokens.ui.text_muted.to_iced()),
@@ -833,7 +962,7 @@ impl App {
         } else {
             184.0 * scale
         };
-        let title = button(
+        button(
             container(
                 container(
                     row![
@@ -873,8 +1002,11 @@ impl App {
         .height(Length::Fixed(style::CONTROL_HEIGHT * scale))
         .padding([0., 10. * scale])
         .on_press(Message::OpenProjectSettings)
-        .style(|_, st| button_ghost(&self.tokens, st));
-        let narrow = size.width / scale < 810.;
+        .style(|_, st| button_ghost(&self.tokens, st))
+        .into()
+    }
+
+    fn toolbar_left(&self, scale: f32, narrow: bool) -> Element<'_, Message> {
         let mut left = row![
             self.top_menu_button(TopMenu::File),
             self.top_menu_button(TopMenu::Edit),
@@ -887,6 +1019,11 @@ impl App {
                 .push(self.history_button(Message::Undo, self.can_undo()))
                 .push(self.history_button(Message::Redo, self.can_redo()));
         }
+        left.into()
+    }
+
+    fn toolbar_right(&self, scale: f32, narrow: bool) -> Element<'_, Message> {
+        let tokens = self.tokens.clone();
         let mut right = row![].align_y(Alignment::Center).spacing(5. * scale);
         if !narrow {
             let mut scales = row![].spacing(scale);
@@ -960,6 +1097,15 @@ impl App {
                 true,
                 Message::Settings(SettingsMessage::Open),
             ));
+        right.into()
+    }
+
+    pub(crate) fn toolbar(&self, size: iced::Size) -> Element<'_, Message> {
+        let scale = self.tokens.ui_scale;
+        let narrow = size.width / scale < 810.;
+        let title = self.toolbar_title(size, scale);
+        let left = self.toolbar_left(scale, narrow);
+        let right = self.toolbar_right(scale, narrow);
         container(
             row![
                 container(left).width(Fill).clip(true),
@@ -975,6 +1121,7 @@ impl App {
         .style(|_| panel_container(&self.tokens))
         .into()
     }
+
     pub(crate) fn divider(&self) -> Element<'_, Message> {
         container(space())
             .width(self.tokens.metrics.border_width)
@@ -985,6 +1132,7 @@ impl App {
             })
             .into()
     }
+
     pub(crate) fn theme(&self) -> Theme {
         iced_theme(&self.tokens)
     }

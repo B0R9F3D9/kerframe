@@ -2,6 +2,7 @@ mod ring;
 use crate::app::model::toast::{Toast, ToastKind, ToastLifetime};
 use crate::app::{App, Message, editor_layout_metrics};
 use crate::style;
+use ToastPosition::*;
 use iced::{
     Alignment, Element, Fill, Length, Padding,
     alignment::{Horizontal, Vertical},
@@ -20,43 +21,7 @@ impl App {
             ToastKind::Info => ui.accent,
         }
         .to_iced();
-        let size = CLOSE_SIZE * s;
-        let mut close = stack![].width(size).height(size);
-        if matches!(t.lifetime, ToastLifetime::Timed { .. }) {
-            close = close.push(
-                shader(ring::Ring {
-                    id: t.id,
-                    lifetime: t.lifetime,
-                    color: if self.toast_hover_owner.is_some() {
-                        color.scale_alpha(0.65)
-                    } else {
-                        color
-                    },
-                    track: ui.text_secondary.to_iced().scale_alpha(0.22),
-                })
-                .width(size)
-                .height(size),
-            );
-        }
-        let close = close.push(
-            container(
-                text("×")
-                    .line_height(text::LineHeight::Relative(1.))
-                    .size(15. * s)
-                    .color(ui.text_primary.to_iced()),
-            )
-            .center(size),
-        );
-        let close = button(close)
-            .padding(0)
-            .width(size)
-            .height(size)
-            .on_press(Message::DismissToast(t.id))
-            .style(move |_, status| {
-                let mut style = style::button_ghost(&self.tokens, status);
-                style.border.radius = (size * 0.5).into();
-                style
-            });
+        let close = self.toast_close_button(t, color, s);
         let max = (self.viewport_size.width * 0.36)
             .clamp(280. * s, 460. * s)
             .min(available);
@@ -67,20 +32,7 @@ impl App {
         let badge_width = t.repeats.as_ref().map_or(0., |label| {
             (label.chars().count() as f32 * style::FONT_HUD * 0.65 + 8.) * s
         });
-        let reserved = padding * 2.
-            + if t.repeats.is_some() {
-                badge_width + gap
-            } else {
-                0.
-            }
-            + stripe
-            + gap * 2.
-            + size
-            + if t.action.is_some() {
-                action_width + gap
-            } else {
-                0.
-            };
+        let reserved = Self::toast_reserved(t, s);
         let mut lines = iced::widget::column![
             text(t.message.as_str())
                 .size(style::FONT_CONTROL * s)
@@ -159,6 +111,77 @@ impl App {
                 .on_exit(Message::ToastHover(t.id, false)),
         )
     }
+    fn toast_close_button<'a>(
+        &'a self,
+        t: &'a Toast,
+        color: iced::Color,
+        s: f32,
+    ) -> Element<'a, Message> {
+        let ui = &self.tokens.ui;
+        let size = CLOSE_SIZE * s;
+        let mut close = stack![].width(size).height(size);
+        if matches!(t.lifetime, ToastLifetime::Timed { .. }) {
+            close = close.push(
+                shader(ring::Ring {
+                    id: t.id,
+                    lifetime: t.lifetime,
+                    color: if self.toast_hover_owner.is_some() {
+                        color.scale_alpha(0.65)
+                    } else {
+                        color
+                    },
+                    track: ui.text_secondary.to_iced().scale_alpha(0.22),
+                })
+                .width(size)
+                .height(size),
+            );
+        }
+        let close = close.push(
+            container(
+                text("×")
+                    .line_height(text::LineHeight::Relative(1.))
+                    .size(15. * s)
+                    .color(ui.text_primary.to_iced()),
+            )
+            .center(size),
+        );
+        button(close)
+            .padding(0)
+            .width(size)
+            .height(size)
+            .on_press(Message::DismissToast(t.id))
+            .style(move |_, status| {
+                let mut style = style::button_ghost(&self.tokens, status);
+                style.border.radius = (size * 0.5).into();
+                style
+            })
+            .into()
+    }
+
+    fn toast_reserved(t: &Toast, s: f32) -> f32 {
+        let gap = 8. * s;
+        let padding = 10. * s;
+        let stripe = 3. * s;
+        let action_width = 58. * s;
+        let badge_width = t.repeats.as_ref().map_or(0., |label| {
+            (label.chars().count() as f32 * style::FONT_HUD * 0.65 + 8.) * s
+        });
+        padding * 2.
+            + if t.repeats.is_some() {
+                badge_width + gap
+            } else {
+                0.
+            }
+            + stripe
+            + gap * 2.
+            + CLOSE_SIZE * s
+            + if t.action.is_some() {
+                action_width + gap
+            } else {
+                0.
+            }
+    }
+
     pub(in crate::app) fn toast<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
         let Some(t) = self.notice.as_ref() else {
             return base;
@@ -168,7 +191,6 @@ impl App {
         }
         let s = self.tokens.ui_scale;
 
-        use ToastPosition::*;
         let pos = self.settings.appearance.toast_position;
         let x = match pos {
             TopLeft | BottomLeft => Horizontal::Left,

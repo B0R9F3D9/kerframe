@@ -8,7 +8,10 @@ use crate::app::tests::test_app_with_project;
 use crate::app::{App, EditorOptions, MediaMenuTarget, TopMenu, transport_end_us};
 use crate::settings::Settings;
 use crate::theme::ThemeRegistry;
-use kerframe_core::{AssetMetadata, ClipId, LinkGroupId, TrackId};
+use kerframe_core::{
+    AssetId, AssetMetadata, ClipId, EditSource, LinkGroupId, Track, TrackId, TrackKind,
+    Transaction, Transition, TransitionAlignment, TransitionId, TransitionKind, TransitionParams,
+};
 
 #[cfg(feature = "bench")]
 #[test]
@@ -326,81 +329,83 @@ fn source_video_with_audio_adds_playable_audio_track_and_updates_transport_end()
     Ok(())
 }
 
+fn source_place_scope_app() -> Result<App, Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
+    let old_asset = Asset::new(
+        "old".into(),
+        AssetKind::Video,
+        "old.mp4",
+        "/tmp/old.mp4",
+        AssetMetadata {
+            duration_us: 4_000_000,
+            width: 640,
+            height: 360,
+            audio_streams: vec![kerframe_core::AudioStreamInfo {
+                stream_index: 1,
+                codec: "aac".to_owned(),
+                sample_rate: 48_000,
+                channels: 2,
+                language: None,
+            }],
+            ..Default::default()
+        },
+    );
+    let mut old_v = Clip::new_media(ClipId::from("old_v"), AssetId::from("old"), 0, 0, 1_000_000);
+    old_v.link_group = Some(LinkGroupId::from("g"));
+    let mut old_a = Clip::new_media(ClipId::from("old_a"), AssetId::from("old"), 0, 0, 1_000_000);
+    old_a.audio.stream_index = 1;
+    old_a.link_group = Some(LinkGroupId::from("g"));
+    app.apply_transaction(Transaction::new(
+        "Setup",
+        EditSource::Human,
+        vec![
+            EditCommand::AddAsset { asset: old_asset },
+            EditCommand::AddTrack {
+                track: Track::new(TrackId::from("v1"), TrackKind::Video, "V1"),
+            },
+            EditCommand::AddTrack {
+                track: Track::new(TrackId::from("a1"), TrackKind::Audio, "A1"),
+            },
+            EditCommand::AddClip {
+                track_id: TrackId::from("v1"),
+                clip: Box::new(old_v),
+            },
+            EditCommand::AddClip {
+                track_id: TrackId::from("a1"),
+                clip: Box::new(old_a),
+            },
+        ],
+    ))?;
+    let video = Asset::new(
+        "video".into(),
+        AssetKind::Video,
+        "clip.mp4",
+        "/tmp/clip.mp4",
+        AssetMetadata {
+            duration_us: 2_000_000,
+            width: 640,
+            height: 360,
+            audio_streams: vec![kerframe_core::AudioStreamInfo {
+                stream_index: 1,
+                codec: "aac".to_owned(),
+                sample_rate: 48_000,
+                channels: 2,
+                language: None,
+            }],
+            ..Default::default()
+        },
+    );
+    app.transport.seek(750_000);
+    app.open_source(video);
+    let _ = app.browser_event(Seek(500_000));
+    let _ = app.update(Message::Action(Action::Out));
+    Ok(app)
+}
+
 #[test]
 fn source_place_video_audio_for_all_ripple_scopes() -> Result<(), Box<dyn std::error::Error>> {
-    use kerframe_core::{EditSource, Track, TrackKind, Transaction};
     for (scope_name, scope_clicks) in [("track", 0usize), ("linked", 1usize), ("all", 2usize)] {
-        let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
-        let old_asset = Asset::new(
-            "old".into(),
-            AssetKind::Video,
-            "old.mp4",
-            "/tmp/old.mp4",
-            AssetMetadata {
-                duration_us: 4_000_000,
-                width: 640,
-                height: 360,
-                audio_streams: vec![kerframe_core::AudioStreamInfo {
-                    stream_index: 1,
-                    codec: "aac".to_owned(),
-                    sample_rate: 48_000,
-                    channels: 2,
-                    language: None,
-                }],
-                ..Default::default()
-            },
-        );
-        let mut old_v =
-            Clip::new_media(ClipId::from("old_v"), AssetId::from("old"), 0, 0, 1_000_000);
-        old_v.link_group = Some(LinkGroupId::from("g"));
-        let mut old_a =
-            Clip::new_media(ClipId::from("old_a"), AssetId::from("old"), 0, 0, 1_000_000);
-        old_a.audio.stream_index = 1;
-        old_a.link_group = Some(LinkGroupId::from("g"));
-        app.apply_transaction(Transaction::new(
-            "Setup",
-            EditSource::Human,
-            vec![
-                EditCommand::AddAsset { asset: old_asset },
-                EditCommand::AddTrack {
-                    track: Track::new(TrackId::from("v1"), TrackKind::Video, "V1"),
-                },
-                EditCommand::AddTrack {
-                    track: Track::new(TrackId::from("a1"), TrackKind::Audio, "A1"),
-                },
-                EditCommand::AddClip {
-                    track_id: TrackId::from("v1"),
-                    clip: Box::new(old_v),
-                },
-                EditCommand::AddClip {
-                    track_id: TrackId::from("a1"),
-                    clip: Box::new(old_a),
-                },
-            ],
-        ))?;
-        let video = Asset::new(
-            "video".into(),
-            AssetKind::Video,
-            "clip.mp4",
-            "/tmp/clip.mp4",
-            AssetMetadata {
-                duration_us: 2_000_000,
-                width: 640,
-                height: 360,
-                audio_streams: vec![kerframe_core::AudioStreamInfo {
-                    stream_index: 1,
-                    codec: "aac".to_owned(),
-                    sample_rate: 48_000,
-                    channels: 2,
-                    language: None,
-                }],
-                ..Default::default()
-            },
-        );
-        app.transport.seek(750_000);
-        app.open_source(video);
-        let _ = app.browser_event(Seek(500_000));
-        let _ = app.update(Message::Action(Action::Out));
+        let mut app = source_place_scope_app()?;
         for _ in 0..scope_clicks {
             let _ = app.browser_event(Scope);
         }
@@ -629,15 +634,8 @@ fn source_marks_insert_overwrite_and_history_are_atomic() -> Result<(), Box<dyn 
     Ok(())
 }
 
-#[test]
-fn source_place_across_transition_runs_repair_cascade_atomically()
--> Result<(), Box<dyn std::error::Error>> {
-    use kerframe_core::{
-        AssetId, ClipId, Transition, TransitionAlignment, TransitionId, TransitionKind,
-        TransitionParams,
-    };
-
-    let transition = |id: &str, left: &str, right: &str| Transition {
+fn cross_dissolve(id: &str, left: &str, right: &str) -> Transition {
+    Transition {
         id: TransitionId::from(id),
         left_clip_id: ClipId::from(left),
         right_clip_id: ClipId::from(right),
@@ -645,57 +643,63 @@ fn source_place_across_transition_runs_repair_cascade_atomically()
         duration_us: 200_000,
         alignment: TransitionAlignment::Center,
         params: TransitionParams::CrossDissolve,
-    };
-    let project = || {
-        let mut project = Project::new(CanvasSettings::default());
-        project.insert_asset(Asset::new(
-            "v1".into(),
-            AssetKind::Video,
-            "v1.mp4",
-            "/tmp/v1.mp4",
-            AssetMetadata {
-                duration_us: 5_000_000,
-                width: 640,
-                height: 360,
-                ..Default::default()
-            },
-        ));
-        let mut main = Track::new(TrackId::from("v1"), TrackKind::Video, "V1");
-        main.push_clip(Clip::new_media(
-            ClipId::from("a"),
-            AssetId::from("v1"),
-            0,
-            0,
-            1_000_000,
-        ));
-        main.push_clip(Clip::new_media(
-            ClipId::from("b"),
-            AssetId::from("v1"),
-            1_000_000,
-            1_000_000,
-            1_000_000,
-        ));
-        main.transitions.push(transition("ab", "a", "b"));
-        project.push_track(main);
-        let mut other = Track::new(TrackId::from("v2"), TrackKind::Video, "V2");
-        other.push_clip(Clip::new_media(
-            ClipId::from("c"),
-            AssetId::from("v1"),
-            0,
-            0,
-            1_000_000,
-        ));
-        other.push_clip(Clip::new_media(
-            ClipId::from("d"),
-            AssetId::from("v1"),
-            1_000_000,
-            1_000_000,
-            1_000_000,
-        ));
-        other.transitions.push(transition("cd", "c", "d"));
-        project.push_track(other);
-        project
-    };
+    }
+}
+
+fn transition_repair_project() -> Project {
+    let mut project = Project::new(CanvasSettings::default());
+    project.insert_asset(Asset::new(
+        "v1".into(),
+        AssetKind::Video,
+        "v1.mp4",
+        "/tmp/v1.mp4",
+        AssetMetadata {
+            duration_us: 5_000_000,
+            width: 640,
+            height: 360,
+            ..Default::default()
+        },
+    ));
+    let mut main = Track::new(TrackId::from("v1"), TrackKind::Video, "V1");
+    main.push_clip(Clip::new_media(
+        ClipId::from("a"),
+        AssetId::from("v1"),
+        0,
+        0,
+        1_000_000,
+    ));
+    main.push_clip(Clip::new_media(
+        ClipId::from("b"),
+        AssetId::from("v1"),
+        1_000_000,
+        1_000_000,
+        1_000_000,
+    ));
+    main.transitions.push(cross_dissolve("ab", "a", "b"));
+    project.push_track(main);
+    let mut other = Track::new(TrackId::from("v2"), TrackKind::Video, "V2");
+    other.push_clip(Clip::new_media(
+        ClipId::from("c"),
+        AssetId::from("v1"),
+        0,
+        0,
+        1_000_000,
+    ));
+    other.push_clip(Clip::new_media(
+        ClipId::from("d"),
+        AssetId::from("v1"),
+        1_000_000,
+        1_000_000,
+        1_000_000,
+    ));
+    other.transitions.push(cross_dissolve("cd", "c", "d"));
+    project.push_track(other);
+    project
+}
+
+#[test]
+fn source_place_across_transition_runs_repair_cascade_atomically()
+-> Result<(), Box<dyn std::error::Error>> {
     let source = Asset::new(
         "source".into(),
         AssetKind::Video,
@@ -709,7 +713,7 @@ fn source_place_across_transition_runs_repair_cascade_atomically()
         },
     );
     for insert in [false, true] {
-        let mut app = test_app_with_project(project())?;
+        let mut app = test_app_with_project(transition_repair_project())?;
         app.transport.seek(500_000);
         app.open_source(source.clone());
         let _ = app.browser_event(Seek(700_000));

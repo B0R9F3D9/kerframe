@@ -358,30 +358,11 @@ impl Compositor {
     }
 
     fn acquire_stage_timer(&self, device: &wgpu::Device) -> StageTimer {
-        if let Some(timer) = self
-            .stage_timers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop()
-        {
-            return timer;
-        }
-        let (queries, resolve, read) = create_stage_timer(device);
-        StageTimer {
-            queries,
-            resolve,
-            read,
-        }
+        acquire_stage_timer_from(&self.stage_timers, device)
     }
 
     fn recycle_stage_timer(&self, timer: StageTimer) {
-        let mut pool = self
-            .stage_timers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pool.len() < STAGE_TIMER_POOL_CAP {
-            pool.push(timer);
-        }
+        recycle_stage_timer_to(&self.stage_timers, timer);
     }
 
     /// Whether the active GPU adapter supports direct `texture_storage_2d` NV12 plane writes.
@@ -1243,6 +1224,31 @@ impl Compositor {
                 uv_copy.finish(device, submission)?,
             ])
         })
+    }
+}
+
+fn acquire_stage_timer_from(pool: &Mutex<Vec<StageTimer>>, device: &wgpu::Device) -> StageTimer {
+    if let Some(timer) = pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop()
+    {
+        return timer;
+    }
+    let (queries, resolve, read) = create_stage_timer(device);
+    StageTimer {
+        queries,
+        resolve,
+        read,
+    }
+}
+
+fn recycle_stage_timer_to(pool: &Mutex<Vec<StageTimer>>, timer: StageTimer) {
+    let mut pool = pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pool.len() < STAGE_TIMER_POOL_CAP {
+        pool.push(timer);
     }
 }
 

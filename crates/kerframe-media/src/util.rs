@@ -224,7 +224,7 @@ fn spawn_capture<R: Read + Send + 'static>(mut reader: R, cap: usize, keep_tail:
                         append_capped(&mut output, &chunk[..read], cap, keep_tail);
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
         }

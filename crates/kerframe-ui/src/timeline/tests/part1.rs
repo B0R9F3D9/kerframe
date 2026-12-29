@@ -1,5 +1,7 @@
 //! Test group.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 
 #[test]
@@ -179,100 +181,102 @@ fn timeline_click_drag_release_updates_shared_transport_without_messages()
     let playhead_transport = Arc::clone(&transport);
     let program = TimelineProgram::new(
         snapshot,
-        tokens.clone(),
+        tokens,
         &viewport,
         Arc::new(move || playhead_transport.playhead_us()),
         Arc::new(|| false),
         &cache,
     )
     .with_preview_controller(Arc::clone(&controller));
-    let mut state = Default::default();
+    let mut state = TimelineState::default();
     let bounds = Rectangle {
         x: 0.0,
         y: 0.0,
         width: 800.0,
         height: 240.0,
     };
-    let update_timeline =
-        |state: &mut TimelineState, event: &canvas::Event, cursor: iced::mouse::Cursor| {
-            <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
-                &program, state, event, bounds, cursor,
-            )
-        };
-    let press = canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
-    let action = update_timeline(
+    let action = program_update(
+        &program,
         &mut state,
-        &press,
-        iced::mouse::Cursor::Available(Point::new(400.0, 10.0)),
+        &left_press_event(),
+        bounds,
+        cursor_at(400.0, 10.0),
     )
     .ok_or("press action")?;
-    let (message, _, status) = action.into_inner();
-    assert_eq!(message, None);
-    assert_eq!(status, iced::event::Status::Captured);
+    assert_eq!(action.0, None);
+    assert_eq!(action.2, iced::event::Status::Captured);
     assert_eq!(transport.playhead_us(), 5_000_000);
-    let drag = canvas::Event::Mouse(iced::mouse::Event::CursorMoved {
-        position: Point::new(200.0, 10.0),
-    });
-    let action = update_timeline(
+
+    let action = program_update(
+        &program,
         &mut state,
-        &drag,
-        iced::mouse::Cursor::Available(Point::new(200.0, 10.0)),
+        &cursor_moved_event(200.0, 10.0),
+        bounds,
+        cursor_at(200.0, 10.0),
     )
     .ok_or("drag action")?;
-    let (message, redraw_request, status) = action.into_inner();
-    assert_eq!(message, None, "cursor motion must coalesce locally");
-    assert!(matches!(
-        redraw_request,
-        iced::window::RedrawRequest::NextFrame
-    ));
-    assert_eq!(status, iced::event::Status::Captured);
-    let _ = update_timeline(
+    assert_eq!(action.0, None, "cursor motion must coalesce locally");
+    assert!(matches!(action.1, iced::window::RedrawRequest::NextFrame));
+    assert_eq!(action.2, iced::event::Status::Captured);
+    let _ = program_update(
+        &program,
         &mut state,
         &canvas::Event::Mouse(iced::mouse::Event::CursorLeft),
+        bounds,
         iced::mouse::Cursor::Unavailable,
     );
     assert!(state.pending_cursor.is_some());
-    let redraw_event = canvas::Event::Window(iced::window::Event::RedrawRequested(
-        iced::time::Instant::now(),
-    ));
-    let action = update_timeline(&mut state, &redraw_event, iced::mouse::Cursor::Unavailable)
-        .ok_or("scrub redraw schedules the pending debounce")?;
-    let (message, redraw_request, status) = action.into_inner();
-    assert_eq!(message, None);
-    assert!(matches!(redraw_request, iced::window::RedrawRequest::At(_)));
-    assert_eq!(status, iced::event::Status::Ignored);
-    assert_eq!(transport.playhead_us(), 2_500_000);
-    let release = canvas::Event::Mouse(iced::mouse::Event::ButtonReleased(
-        iced::mouse::Button::Left,
-    ));
-    let action = update_timeline(
+    let action = program_update(
+        &program,
         &mut state,
-        &release,
-        iced::mouse::Cursor::Available(Point::new(600.0, 10.0)),
+        &redraw_now_event(),
+        bounds,
+        iced::mouse::Cursor::Unavailable,
+    )
+    .ok_or("scrub redraw schedules the pending debounce")?;
+    assert_eq!(action.0, None);
+    assert!(matches!(action.1, iced::window::RedrawRequest::At(_)));
+    assert_eq!(action.2, iced::event::Status::Ignored);
+    assert_eq!(transport.playhead_us(), 2_500_000);
+
+    let action = program_update(
+        &program,
+        &mut state,
+        &left_release_event(),
+        bounds,
+        cursor_at(600.0, 10.0),
     )
     .ok_or("release action")?;
-    let (message, _, status) = action.into_inner();
-    assert_eq!(message, None);
-    assert_eq!(status, iced::event::Status::Captured);
+    assert_eq!(action.0, None);
+    assert_eq!(action.2, iced::event::Status::Captured);
     assert_eq!(transport.playhead_us(), 7_500_000);
     assert_eq!(controller.active_edit(), None);
-    let moved = canvas::Event::Mouse(iced::mouse::Event::CursorMoved {
-        position: Point::new(100.0, 10.0),
-    });
     assert!(
-        update_timeline(
+        program_update(
+            &program,
             &mut state,
-            &moved,
-            iced::mouse::Cursor::Available(Point::new(100.0, 10.0)),
+            &cursor_moved_event(100.0, 10.0),
+            bounds,
+            cursor_at(100.0, 10.0),
         )
         .is_none()
     );
+    Ok(())
+}
 
+#[test]
+fn paused_timecode_does_not_schedule_self_sustaining_redraws()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tokens = tokens_for_timeline()?;
+    let bounds = Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 240.0,
+    };
     let timecode = TimecodeProgram::new(tokens, Arc::new(|| 500_000), Arc::new(|| false));
     let mut timecode_state = Default::default();
-    let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
-        iced::time::Instant::now(),
-    ));
+    let redraw = redraw_now_event();
     assert!(
         <TimecodeProgram as canvas::Program<TestAction>>::update(
             &timecode,
@@ -298,11 +302,9 @@ fn timeline_click_drag_release_updates_shared_transport_without_messages()
 }
 
 #[test]
-fn timeline_drag_uses_absolute_x_for_nonzero_origin_clamps_outside_y_and_releases_focus()
+fn timeline_drag_uses_absolute_x_and_clamps_outside_vertical_bounds()
 -> Result<(), Box<dyn std::error::Error>> {
-    use super::TimelineState;
-    let registry = ThemeRegistry::builtin();
-    let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+    let tokens = tokens_for_timeline()?;
     let snapshot = Arc::new(ProjectSnapshot::new(
         1,
         Project::new(CanvasSettings::default()),
@@ -315,7 +317,7 @@ fn timeline_drag_uses_absolute_x_for_nonzero_origin_clamps_outside_y_and_release
     );
     let viewport = TimelineViewport::new(0, 10_000_000, 800.0)?;
     let cache = canvas::Cache::new();
-    let playing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let playing = Arc::new(AtomicBool::new(false));
     let playing_flag = Arc::clone(&playing);
     let playhead_transport = Arc::clone(&transport);
     let program = TimelineProgram::new(
@@ -323,7 +325,7 @@ fn timeline_drag_uses_absolute_x_for_nonzero_origin_clamps_outside_y_and_release
         tokens,
         &viewport,
         Arc::new(move || playhead_transport.playhead_us()),
-        Arc::new(move || playing_flag.load(std::sync::atomic::Ordering::Acquire)),
+        Arc::new(move || playing_flag.load(Ordering::Acquire)),
         &cache,
     )
     .with_preview_controller(controller);
@@ -334,54 +336,31 @@ fn timeline_drag_uses_absolute_x_for_nonzero_origin_clamps_outside_y_and_release
         height: 200.0,
     };
     let mut state = TimelineState::default();
-    let press = canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
-    // Press outside bounds is ignored.
+    let press = left_press_event();
+    let release = left_release_event();
+    let drag_left = cursor_moved_event(-400.0, 999.0);
+    let redraw_event = redraw_now_event();
     assert!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
-            &program,
-            &mut state,
-            &press,
-            bounds,
-            iced::mouse::Cursor::Available(Point::new(50.0, 150.0)),
-        )
-        .is_none()
+        program_update(&program, &mut state, &press, bounds, cursor_at(50.0, 150.0)).is_none(),
+        "press outside bounds is ignored"
     );
-    // Press inside with non-zero origin maps absolute x - bounds.x.
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
-        &program,
-        &mut state,
-        &press,
-        bounds,
-        iced::mouse::Cursor::Available(Point::new(500.0, 60.0)),
-    )
-    .ok_or("inside press action")?;
-    let (message, _, status) = action.into_inner();
-    assert_eq!(message, None);
-    assert_eq!(status, iced::event::Status::Captured);
+    let action = program_update(&program, &mut state, &press, bounds, cursor_at(500.0, 60.0))
+        .ok_or("inside press action")?;
+    assert_eq!(action.0, None);
+    assert_eq!(action.2, iced::event::Status::Captured);
     assert_eq!(transport.playhead_us(), 5_000_000);
-    // Drag far outside the widget vertically and to the left clamps to start.
-    let drag_left = canvas::Event::Mouse(iced::mouse::Event::CursorMoved {
-        position: Point::new(-400.0, 999.0),
-    });
-    let redraw_event = canvas::Event::Window(iced::window::Event::RedrawRequested(
-        iced::time::Instant::now(),
-    ));
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    let action = program_update(
         &program,
         &mut state,
         &drag_left,
         bounds,
-        iced::mouse::Cursor::Available(Point::new(-400.0, 999.0)),
+        cursor_at(-400.0, 999.0),
     )
     .ok_or("drag left action")?;
-    let (message, redraw_request, status) = action.into_inner();
-    assert_eq!(message, None);
-    assert!(matches!(
-        redraw_request,
-        iced::window::RedrawRequest::NextFrame
-    ));
-    assert_eq!(status, iced::event::Status::Captured);
-    let _ = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    assert_eq!(action.0, None);
+    assert!(matches!(action.1, iced::window::RedrawRequest::NextFrame));
+    assert_eq!(action.2, iced::event::Status::Captured);
+    let _ = program_update(
         &program,
         &mut state,
         &redraw_event,
@@ -389,20 +368,16 @@ fn timeline_drag_uses_absolute_x_for_nonzero_origin_clamps_outside_y_and_release
         iced::mouse::Cursor::Unavailable,
     );
     assert_eq!(transport.playhead_us(), 0);
-    // Drag past the right edge, also outside vertical bounds, clamps to end.
-    let drag_right = canvas::Event::Mouse(iced::mouse::Event::CursorMoved {
-        position: Point::new(2_000.0, -100.0),
-    });
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    let action = program_update(
         &program,
         &mut state,
-        &drag_right,
+        &cursor_moved_event(2_000.0, -100.0),
         bounds,
-        iced::mouse::Cursor::Available(Point::new(2_000.0, -100.0)),
+        cursor_at(2_000.0, -100.0),
     )
     .ok_or("drag right action")?;
-    assert_eq!(action.into_inner().0, None);
-    let _ = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    assert_eq!(action.0, None);
+    let _ = program_update(
         &program,
         &mut state,
         &redraw_event,
@@ -410,32 +385,67 @@ fn timeline_drag_uses_absolute_x_for_nonzero_origin_clamps_outside_y_and_release
         iced::mouse::Cursor::Unavailable,
     );
     assert_eq!(transport.playhead_us(), 10_000_000);
-    // Release outside bounds still uses absolute x - bounds.x and ends the drag.
-    let release = canvas::Event::Mouse(iced::mouse::Event::ButtonReleased(
-        iced::mouse::Button::Left,
-    ));
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    let action = program_update(
         &program,
         &mut state,
         &release,
         bounds,
-        iced::mouse::Cursor::Available(Point::new(500.0, 500.0)),
+        cursor_at(500.0, 500.0),
     )
     .ok_or("release action")?;
-    let (message, _, status) = action.into_inner();
-    assert_eq!(message, None);
-    assert_eq!(status, iced::event::Status::Captured);
+    assert_eq!(action.0, None);
+    assert_eq!(action.2, iced::event::Status::Captured);
     assert_eq!(transport.playhead_us(), 5_000_000);
-    // Focus loss cancels an active scrub capture without capturing the window event.
-    let _ = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    Ok(())
+}
+
+#[test]
+fn timeline_drag_releases_focus_and_limits_playback_redraws()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tokens = tokens_for_timeline()?;
+    let snapshot = Arc::new(ProjectSnapshot::new(
+        1,
+        Project::new(CanvasSettings::default()),
+    ));
+    let transport = Arc::new(Transport::new(None, None, 10_000_000));
+    let controller = PreviewController::new(
+        Arc::clone(&snapshot),
+        PreviewScale::Full,
+        Arc::clone(&transport),
+    );
+    let viewport = TimelineViewport::new(0, 10_000_000, 800.0)?;
+    let cache = canvas::Cache::new();
+    let playing = Arc::new(AtomicBool::new(false));
+    let playing_flag = Arc::clone(&playing);
+    let playhead_transport = Arc::clone(&transport);
+    let program = TimelineProgram::new(
+        snapshot,
+        tokens,
+        &viewport,
+        Arc::new(move || playhead_transport.playhead_us()),
+        Arc::new(move || playing_flag.load(Ordering::Acquire)),
+        &cache,
+    )
+    .with_preview_controller(controller);
+    let bounds = Rectangle {
+        x: 100.0,
+        y: 50.0,
+        width: 800.0,
+        height: 200.0,
+    };
+    let mut state = TimelineState::default();
+    let press = left_press_event();
+    let drag_left = cursor_moved_event(-400.0, 999.0);
+    let redraw_event = redraw_now_event();
+    let _ = program_update(
         &program,
         &mut state,
         &press,
         bounds,
-        iced::mouse::Cursor::Available(Point::new(500.0, 150.0)),
+        cursor_at(500.0, 150.0),
     );
     let unfocused = canvas::Event::Window(iced::window::Event::Unfocused);
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    let action = program_update(
         &program,
         &mut state,
         &unfocused,
@@ -443,41 +453,36 @@ fn timeline_drag_uses_absolute_x_for_nonzero_origin_clamps_outside_y_and_release
         iced::mouse::Cursor::Unavailable,
     )
     .ok_or("unfocus action")?;
-    assert_eq!(action.into_inner().2, iced::event::Status::Ignored);
+    assert_eq!(action.2, iced::event::Status::Ignored);
     assert!(!state.scrubbing);
     assert!(state.pending_cursor.is_none());
     assert!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+        program_update(
             &program,
             &mut state,
             &drag_left,
             bounds,
-            iced::mouse::Cursor::Available(Point::new(-400.0, 999.0)),
+            cursor_at(-400.0, 999.0),
         )
         .is_none(),
         "drag must stop after focus loss"
     );
-    // Playback redraw is cadence-limited via request_redraw_at; paused redraw is not
-    // self-sustaining.
-    let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
-        iced::time::Instant::now(),
-    ));
     assert!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+        program_update(
             &program,
             &mut state,
-            &redraw,
+            &redraw_event,
             bounds,
             iced::mouse::Cursor::Unavailable,
         )
         .is_none()
     );
-    playing.store(true, std::sync::atomic::Ordering::Release);
+    playing.store(true, Ordering::Release);
     assert!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+        program_update(
             &program,
             &mut state,
-            &redraw,
+            &redraw_event,
             bounds,
             iced::mouse::Cursor::Unavailable,
         )
@@ -563,7 +568,14 @@ fn timeline_view_normalizes_bounds_and_zooms_around_cursor()
     assert!(minimum.start_us >= 0 && minimum.end_us() <= bound);
     assert_eq!(zoomed.zoom_center(0.5, bound), fitted);
     assert_eq!(fitted.zoom_center(0.5, bound), fitted);
+    Ok(())
+}
 
+#[test]
+fn timeline_view_scrolls_wheels_and_clamps_bounded_views() -> Result<(), Box<dyn std::error::Error>>
+{
+    let bound = 10_000_000;
+    let fitted = TimelineView::fit(bound);
     let mid = TimelineView {
         start_us: 2_000_000,
         span_us: 5_000_000,
@@ -698,7 +710,18 @@ fn hit_testing_handles_origin_scale_ruler_gaps_clips_and_locks()
     assert_eq!(hit(1_000.0, 50.0, 1.0), TimelineHit::Outside);
     assert_eq!(hit(50.0, 300.0, 1.0), TimelineHit::Outside);
     assert_eq!(hit(50.0, 150.0, 1.0), TimelineHit::Empty, "no third track");
+    assert_eq!(timeline_bound_us(&project), DEFAULT_TIMELINE_SPAN_US);
+    Ok(())
+}
 
+#[test]
+fn hit_testing_scales_with_ui_and_pan_offsets() -> Result<(), Box<dyn std::error::Error>> {
+    let project = hit_project(Rational::new(30_000, 1_001));
+    let viewport = TimelineViewport::new(0, 10_000_000, 1_000.0)?;
+    let locked = BTreeSet::new();
+    let hit = |x: f32, y: f32, scale: f32| {
+        hit_test_timeline(&project, &viewport, scale, x, y, 300.0, &locked)
+    };
     let scaled = TimelineGeometry::new(&viewport, 2.0);
     assert_eq!(scaled.ruler_height, 44.0);
     assert_eq!(scaled.track_height, 112.0);
@@ -762,7 +785,13 @@ fn hit_testing_handles_origin_scale_ruler_gaps_clips_and_locks()
             time_us: 4_500_000,
         }
     );
+    Ok(())
+}
 
+#[test]
+fn hit_testing_respects_locked_tracks() -> Result<(), Box<dyn std::error::Error>> {
+    let project = hit_project(Rational::new(30_000, 1_001));
+    let viewport = TimelineViewport::new(0, 10_000_000, 1_000.0)?;
     let mut locked_tracks = BTreeSet::new();
     locked_tracks.insert(TrackId::from("t1"));
     assert_eq!(
@@ -785,7 +814,6 @@ fn hit_testing_handles_origin_scale_ruler_gaps_clips_and_locks()
             time_us: 500_000,
         }
     );
-    assert_eq!(timeline_bound_us(&project), DEFAULT_TIMELINE_SPAN_US);
     Ok(())
 }
 
@@ -873,256 +901,278 @@ fn razor_split_target_rounds_absolutely_and_rejects_edges() -> Result<(), Box<dy
     Ok(())
 }
 
-#[test]
-fn timeline_program_razor_ruler_cursor_and_wheel_use_actual_bounds()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut project = Project::new(CanvasSettings {
-        fps: Rational::new(30, 1),
-        ..CanvasSettings::default()
-    });
-    project.push_track(text_track(
-        "t1",
-        &[("a", 0, 2_000_000), ("b", 2_000_000, 2_000_000)],
-    ));
-    let snapshot = Arc::new(ProjectSnapshot::new(1, project));
-    let tokens = tokens_for_timeline()?;
-    let transport = Arc::new(Transport::new(None, None, 10_000_000));
-    let controller = PreviewController::new(
-        Arc::clone(&snapshot),
-        PreviewScale::Full,
-        Arc::clone(&transport),
-    );
-    let viewport = TimelineViewport::new(0, 10_000_000, 800.0)?;
-    let cache = canvas::Cache::new();
-    let bounds = Rectangle {
+struct ProgramFixture {
+    snapshot: Arc<ProjectSnapshot>,
+    tokens: ThemeTokens,
+    transport: Arc<Transport>,
+    controller: Arc<PreviewController>,
+    viewport: TimelineViewport,
+    cache: canvas::Cache,
+}
+
+impl ProgramFixture {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let mut project = Project::new(CanvasSettings {
+            fps: Rational::new(30, 1),
+            ..CanvasSettings::default()
+        });
+        project.push_track(text_track(
+            "t1",
+            &[("a", 0, 2_000_000), ("b", 2_000_000, 2_000_000)],
+        ));
+        let snapshot = Arc::new(ProjectSnapshot::new(1, project));
+        let tokens = tokens_for_timeline()?;
+        let transport = Arc::new(Transport::new(None, None, 10_000_000));
+        let controller = PreviewController::new(
+            Arc::clone(&snapshot),
+            PreviewScale::Full,
+            Arc::clone(&transport),
+        );
+        let viewport = TimelineViewport::new(0, 10_000_000, 800.0)?;
+        let cache = canvas::Cache::new();
+        Ok(Self {
+            snapshot,
+            tokens,
+            transport,
+            controller,
+            viewport,
+            cache,
+        })
+    }
+
+    fn program_for<'a>(
+        &self,
+        viewport: &'a TimelineViewport,
+        cache: &'a canvas::Cache,
+    ) -> TimelineProgram<'a> {
+        let transport = Arc::clone(&self.transport);
+        TimelineProgram::new(
+            Arc::clone(&self.snapshot),
+            self.tokens.clone(),
+            viewport,
+            Arc::new(move || transport.playhead_us()),
+            Arc::new(|| false),
+            cache,
+        )
+    }
+
+    fn razor(&self) -> TimelineProgram<'_> {
+        self.program_for(&self.viewport, &self.cache)
+            .with_tool(TimelineTool::Razor)
+            .with_preview_controller(Arc::clone(&self.controller))
+    }
+
+    fn scrub(&self) -> TimelineProgram<'_> {
+        self.program_for(&self.viewport, &self.cache)
+            .with_preview_controller(Arc::clone(&self.controller))
+    }
+}
+
+fn fixture_bounds() -> Rectangle {
+    Rectangle {
         x: 40.0,
         y: 30.0,
         width: 800.0,
         height: 200.0,
-    };
-    let cursor = |x: f32, y: f32| iced::mouse::Cursor::Available(Point::new(x, y));
-    let press = canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
-    let release = canvas::Event::Mouse(iced::mouse::Event::ButtonReleased(
-        iced::mouse::Button::Left,
-    ));
+    }
+}
 
-    assert_eq!(timeline_end_us(snapshot.project()), 4_000_000);
-    let playhead_transport = Arc::clone(&transport);
-    let razor = TimelineProgram::new(
-        Arc::clone(&snapshot),
-        tokens.clone(),
-        &viewport,
-        Arc::new(move || playhead_transport.playhead_us()),
-        Arc::new(|| false),
-        &cache,
-    )
-    .with_tool(TimelineTool::Razor)
-    .with_preview_controller(Arc::clone(&controller));
+#[test]
+fn timeline_program_razor_click_and_ruler_use_actual_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = ProgramFixture::new()?;
+    let razor = fixture.razor();
+    let bounds = fixture_bounds();
     let mut state = TimelineState::default();
+    let press = left_press_event();
+    let release = left_release_event();
+    let viewport = &fixture.viewport;
     let inside_x = bounds.x + viewport.time_to_x(1_000_000);
     let inside_y = bounds.y + 50.0;
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    assert_eq!(timeline_end_us(fixture.snapshot.project()), 4_000_000);
+
+    let action = program_update(
         &razor,
         &mut state,
         &press,
         bounds,
-        cursor(inside_x, inside_y),
+        cursor_at(inside_x, inside_y),
     )
     .ok_or("razor press action")?;
-    let (message, _, status) = action.into_inner();
     assert_eq!(
-        message,
+        action.0,
         Some(TestAction::Split {
             clip_id: ClipId::from("a"),
             at_us: 1_000_000
         })
     );
-    assert_eq!(status, iced::event::Status::Captured);
+    assert_eq!(action.2, iced::event::Status::Captured);
     assert!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+        program_update(
             &razor,
             &mut state,
             &release,
             bounds,
-            cursor(inside_x, inside_y),
+            cursor_at(inside_x, inside_y),
         )
         .is_none(),
         "release after razor split must not emit a second cut"
     );
 
     let ruler_y = bounds.y + 10.0;
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    let action = program_update(
         &razor,
         &mut state,
         &press,
         bounds,
-        cursor(inside_x, ruler_y),
+        cursor_at(inside_x, ruler_y),
     )
     .ok_or("ruler press action")?;
-    let (message, _, status) = action.into_inner();
-    assert_eq!(message, None);
-    assert_eq!(status, iced::event::Status::Captured);
-    assert_eq!(transport.playhead_us(), 1_000_000);
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    assert_eq!(action.0, None);
+    assert_eq!(action.2, iced::event::Status::Captured);
+    assert_eq!(fixture.transport.playhead_us(), 1_000_000);
+    let action = program_update(
         &razor,
         &mut state,
         &release,
         bounds,
-        cursor(bounds.x + 160.0, ruler_y),
+        cursor_at(bounds.x + 160.0, ruler_y),
     )
     .ok_or("ruler release action")?;
-    let (message, _, status) = action.into_inner();
-    assert_eq!(message, None);
-    assert_eq!(status, iced::event::Status::Captured);
-    assert_eq!(transport.playhead_us(), 2_000_000);
+    assert_eq!(action.0, None);
+    assert_eq!(action.2, iced::event::Status::Captured);
+    assert_eq!(fixture.transport.playhead_us(), 2_000_000);
 
     let seam_x = bounds.x + viewport.time_to_x(2_000_000);
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    let action = program_update(
         &razor,
         &mut state,
         &press,
         bounds,
-        cursor(seam_x, inside_y),
+        cursor_at(seam_x, inside_y),
     )
     .ok_or("seam press action")?;
-    let (message, _, status) = action.into_inner();
-    assert_eq!(message, None);
-    assert_eq!(status, iced::event::Status::Captured);
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    assert_eq!(action.0, None);
+    assert_eq!(action.2, iced::event::Status::Captured);
+    let action = program_update(
         &razor,
         &mut state,
         &press,
         bounds,
-        cursor(bounds.x + 480.0, inside_y),
+        cursor_at(bounds.x + 480.0, inside_y),
     )
     .ok_or("empty press action")?;
-    assert_eq!(action.into_inner().0, None);
+    assert_eq!(action.0, None);
     assert!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+        program_update(
             &razor,
             &mut state,
             &press,
             bounds,
-            cursor(10.0, inside_y),
+            cursor_at(10.0, inside_y)
         )
         .is_none()
     );
+    Ok(())
+}
 
+#[test]
+fn timeline_program_razor_interaction_shapes_follow_hover() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = ProgramFixture::new()?;
+    let razor = fixture.razor();
+    let scrub = fixture.scrub();
+    let bounds = fixture_bounds();
+    let state = TimelineState::default();
+    let viewport = &fixture.viewport;
+    let inside_x = bounds.x + viewport.time_to_x(1_000_000);
+    let inside_y = bounds.y + 50.0;
+    let seam_x = bounds.x + viewport.time_to_x(2_000_000);
+    let ruler_y = bounds.y + 10.0;
     assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
-            &razor,
-            &state,
-            bounds,
-            cursor(inside_x, inside_y),
-        ),
+        program_interaction(&razor, &state, bounds, cursor_at(inside_x, inside_y)),
         iced::mouse::Interaction::Crosshair
     );
     assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
-            &razor,
-            &state,
-            bounds,
-            cursor(seam_x, inside_y),
-        ),
+        program_interaction(&razor, &state, bounds, cursor_at(seam_x, inside_y)),
         iced::mouse::Interaction::Crosshair
     );
     assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
-            &razor,
-            &state,
-            bounds,
-            cursor(inside_x, ruler_y),
-        ),
+        program_interaction(&razor, &state, bounds, cursor_at(inside_x, ruler_y)),
         iced::mouse::Interaction::ResizingHorizontally
     );
     assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
-            &razor,
-            &state,
-            bounds,
-            cursor(10.0, inside_y),
-        ),
+        program_interaction(&razor, &state, bounds, cursor_at(10.0, inside_y)),
+        iced::mouse::Interaction::None
+    );
+    let overlay = iced::mouse::Cursor::Levitating(Point::new(inside_x, inside_y));
+    assert_eq!(
+        program_interaction(&scrub, &state, bounds, overlay),
+        iced::mouse::Interaction::None
+    );
+    assert_eq!(
+        program_interaction(&razor, &state, bounds, overlay),
+        iced::mouse::Interaction::None
+    );
+    Ok(())
+}
+
+#[test]
+fn timeline_program_scrub_overlay_and_wheel_use_actual_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = ProgramFixture::new()?;
+    let scrub = fixture.scrub();
+    let bounds = fixture_bounds();
+    let state = TimelineState::default();
+    let viewport = &fixture.viewport;
+    let inside_x = bounds.x + viewport.time_to_x(1_000_000);
+    let inside_y = bounds.y + 50.0;
+    let ruler_y = bounds.y + 10.0;
+    let press = left_press_event();
+    let release = left_release_event();
+    let overlay = iced::mouse::Cursor::Levitating(Point::new(inside_x, inside_y));
+    assert_eq!(
+        program_interaction(&scrub, &state, bounds, cursor_at(inside_x, inside_y)),
         iced::mouse::Interaction::None
     );
 
-    let playhead_transport = Arc::clone(&transport);
-    let scrub = TimelineProgram::new(
-        Arc::clone(&snapshot),
-        tokens.clone(),
-        &viewport,
-        Arc::new(move || playhead_transport.playhead_us()),
-        Arc::new(|| false),
-        &cache,
-    )
-    .with_preview_controller(Arc::clone(&controller));
-    let overlay = iced::mouse::Cursor::Levitating(Point::new(inside_x, inside_y));
-    for program in [&scrub, &razor] {
-        assert_eq!(
-            <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
-                program, &state, bounds, overlay,
-            ),
-            iced::mouse::Interaction::None
-        );
-    }
     let mut scrub_state = TimelineState::default();
-    assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
-            &scrub,
-            &scrub_state,
-            bounds,
-            cursor(inside_x, inside_y),
-        ),
-        iced::mouse::Interaction::None
-    );
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    let action = program_update(
         &scrub,
         &mut scrub_state,
         &press,
         bounds,
-        cursor(inside_x, ruler_y),
+        cursor_at(inside_x, ruler_y),
     )
     .ok_or("scrub press action")?;
-    let (message, _, status) = action.into_inner();
-    assert_eq!(message, None);
-    assert_eq!(status, iced::event::Status::Captured);
-    assert_eq!(transport.playhead_us(), 1_000_000);
+    assert_eq!(action.0, None);
+    assert_eq!(action.2, iced::event::Status::Captured);
+    assert_eq!(fixture.transport.playhead_us(), 1_000_000);
     assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
-            &scrub,
-            &scrub_state,
-            bounds,
-            cursor(inside_x, inside_y),
-        ),
+        program_interaction(&scrub, &scrub_state, bounds, cursor_at(inside_x, inside_y)),
         iced::mouse::Interaction::ResizingHorizontally
     );
 
-    let release_action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
-        &scrub,
-        &mut scrub_state,
-        &release,
-        bounds,
-        overlay,
-    )
-    .ok_or("release over overlay")?;
-    let (message, _, status) = release_action.into_inner();
-    assert_eq!(message, None);
-    assert_eq!(status, iced::event::Status::Captured);
-    assert_eq!(transport.playhead_us(), 1_000_000);
+    let release_action = program_update(&scrub, &mut scrub_state, &release, bounds, overlay)
+        .ok_or("release over overlay")?;
+    assert_eq!(release_action.0, None);
+    assert_eq!(release_action.2, iced::event::Status::Captured);
+    assert_eq!(fixture.transport.playhead_us(), 1_000_000);
     assert!(!scrub_state.scrubbing);
 
     let wheel = canvas::Event::Mouse(iced::mouse::Event::WheelScrolled {
         delta: ScrollDelta::Lines { x: 0.0, y: 1.0 },
     });
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    let action = program_update(
         &scrub,
         &mut scrub_state,
         &wheel,
         bounds,
-        cursor(bounds.x + 200.0, inside_y),
+        cursor_at(bounds.x + 200.0, inside_y),
     )
     .ok_or("wheel zoom action")?;
     assert_eq!(
-        action.into_inner().0,
+        action.0,
         Some(TestAction::Wheel {
             delta: ScrollDelta::Lines { x: 0.0, y: 1.0 },
             x: 200.0,
@@ -1131,27 +1181,20 @@ fn timeline_program_razor_ruler_cursor_and_wheel_use_actual_bounds()
     );
 
     let panned_viewport = TimelineViewport::new(1_000_000, 5_000_000, 800.0)?;
-    let panned = TimelineProgram::new(
-        Arc::clone(&snapshot),
-        tokens,
-        &panned_viewport,
-        Arc::new(|| 0),
-        Arc::new(|| false),
-        &cache,
-    );
+    let panned = fixture.program_for(&panned_viewport, &fixture.cache);
     let horizontal = canvas::Event::Mouse(iced::mouse::Event::WheelScrolled {
         delta: ScrollDelta::Pixels { x: -80.0, y: 0.0 },
     });
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    let action = program_update(
         &panned,
         &mut scrub_state,
         &horizontal,
         bounds,
-        cursor(bounds.x + 400.0, inside_y),
+        cursor_at(bounds.x + 400.0, inside_y),
     )
     .ok_or("horizontal wheel action")?;
     assert_eq!(
-        action.into_inner().0,
+        action.0,
         Some(TestAction::Wheel {
             delta: ScrollDelta::Pixels { x: -80.0, y: 0.0 },
             x: 400.0,
@@ -1159,45 +1202,48 @@ fn timeline_program_razor_ruler_cursor_and_wheel_use_actual_bounds()
         })
     );
     assert!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+        program_update(
             &panned,
             &mut scrub_state,
             &horizontal,
             bounds,
-            cursor(10.0, inside_y),
+            cursor_at(10.0, inside_y),
         )
         .is_none(),
         "wheel outside bounds must be ignored"
     );
+    Ok(())
+}
 
+#[test]
+fn timeline_program_locked_razor_is_not_allowed() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = ProgramFixture::new()?;
     let locked_viewport = TimelineViewport::new(0, 10_000_000, 800.0)?;
     let mut locked_tracks = BTreeSet::new();
     locked_tracks.insert(TrackId::from("t1"));
-    let locked_program = TimelineProgram::new(
-        Arc::clone(&snapshot),
-        tokens_for_timeline()?,
-        &locked_viewport,
-        Arc::new(|| 0),
-        Arc::new(|| false),
-        &cache,
-    )
-    .with_tool(TimelineTool::Razor)
-    .with_locked_tracks(&locked_tracks);
-    let action = <TimelineProgram<'_> as canvas::Program<TestAction>>::update(
+    let locked_program = fixture
+        .program_for(&locked_viewport, &fixture.cache)
+        .with_tool(TimelineTool::Razor)
+        .with_locked_tracks(&locked_tracks);
+    let bounds = fixture_bounds();
+    let mut state = TimelineState::default();
+    let inside_x = bounds.x + locked_viewport.time_to_x(1_000_000);
+    let inside_y = bounds.y + 50.0;
+    let action = program_update(
         &locked_program,
         &mut state,
-        &press,
+        &left_press_event(),
         bounds,
-        cursor(inside_x, inside_y),
+        cursor_at(inside_x, inside_y),
     )
     .ok_or("locked press action")?;
-    assert_eq!(action.into_inner().0, None);
+    assert_eq!(action.0, None);
     assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<TestAction>>::mouse_interaction(
+        program_interaction(
             &locked_program,
             &state,
             bounds,
-            cursor(inside_x, inside_y),
+            cursor_at(inside_x, inside_y)
         ),
         iced::mouse::Interaction::NotAllowed
     );

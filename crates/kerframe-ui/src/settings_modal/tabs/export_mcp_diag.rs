@@ -2,11 +2,14 @@ use super::{
     Alignment, F, Fill, M, Page, action, choices, input, path, reset, row, segments, text, toggle,
     unit,
 };
+use crate::mcp_bridge::McpBridgeStatus as Status;
 use kerframe_core::{EncoderSpeed as Speed, ExportPreset as Preset, McpTransport as Transport};
+
 pub(super) fn export(p: &mut Page<'_>) {
     let (a, t) = (p.a, p.t);
     let x = &a.draft.export_defaults;
     let d = p.defaults.export_defaults.clone();
+
     p.group("Defaults");
     p.row(
         "Default preset",
@@ -68,6 +71,7 @@ pub(super) fn export(p: &mut Page<'_>) {
             M::SetExportEncoderSpeed,
         ),
     );
+
     p.group("Custom Templates");
     p.row(
         "Saved presets",
@@ -98,11 +102,11 @@ pub(super) fn export(p: &mut Page<'_>) {
         }
     }
 }
+
 pub(super) fn mcp(p: &mut Page<'_>) {
     let (a, t) = (p.a, p.t);
     let x = &a.draft.mcp;
     let d = p.defaults.mcp.clone();
-    use crate::mcp_bridge::McpBridgeStatus as Status;
     let status = &a.mcp.status;
     let (state, color) = match status {
         Status::Disabled => ("Disabled", t.ui.text_muted),
@@ -110,6 +114,7 @@ pub(super) fn mcp(p: &mut Page<'_>) {
         Status::Error(_) => ("Error", t.ui.danger),
         Status::Socket(_) | Status::Loopback { .. } => ("Running", t.ui.success),
     };
+
     p.group("Bridge Server");
     p.row(
         "Enable MCP bridge",
@@ -148,6 +153,7 @@ pub(super) fn mcp(p: &mut Page<'_>) {
             input(a, t, F::McpLoopbackPort, "", 100.),
         );
     }
+
     p.group("Client Setup");
     if p.matches("Client config", "Endpoint", "config json cursor claude") {
         p.note(&status.description());
@@ -174,6 +180,7 @@ pub(super) fn mcp(p: &mut Page<'_>) {
             false,
         ),
     );
+
     p.group("Recent Commands");
     if p.matches("Recent commands", "", "tools") {
         if a.mcp.recent.is_empty() {
@@ -184,8 +191,10 @@ pub(super) fn mcp(p: &mut Page<'_>) {
         }
     }
 }
+
 pub(super) fn diagnostics(p: &mut Page<'_>) {
     let (a, t) = (p.a, p.t);
+
     p.group("System Summary");
     if p.matches(
         "System summary",
@@ -222,6 +231,7 @@ pub(super) fn diagnostics(p: &mut Page<'_>) {
             .into(),
         );
     }
+
     p.group("Support & Logs");
     p.row(
         "Logs folder",

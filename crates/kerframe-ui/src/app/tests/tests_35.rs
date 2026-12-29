@@ -1,6 +1,8 @@
 //! Task 3.5 UI coverage: linked A/V selection/move/razor/trim, ripple delete/trim and J/L-cut.
 
 use super::*;
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
 use kerframe_core::{ClipId, EditCommand, LinkGroupId, RippleScope, TrimEdge};
 
 fn linked_two_track_project() -> Project {
@@ -105,7 +107,7 @@ fn drive_drag(
     app: &mut App,
     cache: &canvas::Cache,
     bounds: Rectangle,
-    modifiers: Option<iced::keyboard::Modifiers>,
+    modifiers: Option<Modifiers>,
     press: Point,
     end: Point,
 ) -> Result<Option<Message>, Box<dyn std::error::Error>> {
@@ -151,7 +153,7 @@ fn click_at(
     app: &mut App,
     cache: &canvas::Cache,
     bounds: Rectangle,
-    modifiers: Option<iced::keyboard::Modifiers>,
+    modifiers: Option<Modifiers>,
     point: Point,
 ) -> Result<Option<Message>, Box<dyn std::error::Error>> {
     let program = timeline_program(app, cache);
@@ -238,8 +240,6 @@ fn link_unlink_and_shortcuts_toggle_groups() -> Result<(), Box<dyn std::error::E
         None
     );
 
-    use iced::keyboard::key::{Code, Named, Physical};
-    use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
     let shortcut = runtime::update::shortcut;
     let named = |key: Named, modifiers: Modifiers| {
         iced::Event::Keyboard(KeyEvent::KeyPressed {
@@ -581,24 +581,23 @@ fn alt_trim_clamps_against_other_track_collision_and_previews_start_correctly()
     let _ = timeline_redraw(&program, &mut state, bounds, target);
     let preview = app.preview_override().ok_or("ripple preview")?;
     assert_eq!(preview.trim, Some((TrimEdge::End, 1_500_000)));
-    let message = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        target,
-    )
-    .ok_or("alt release")?
-    .0
-    .ok_or("ripple trim commit")?;
+    let message = timeline_release(&program, &mut state, bounds, target)
+        .ok_or("alt release")?
+        .0
+        .ok_or("ripple trim commit")?;
     drop(program);
     let _ = app.update(message);
     assert!(app.action_error().is_none(), "{:?}", app.action_error());
     assert_eq!(clip_starts(&app, "t1"), vec![0, 1_500_000]);
     assert_eq!(clip_starts(&app, "t2"), vec![0, 1_500_000]);
     app.undo()?;
+    Ok(())
+}
 
-    // Alt+Trim(Start) preview keeps the clip at its old start with the new duration.
+#[test]
+fn alt_trim_start_preview_keeps_old_start_and_shifts_following_clip()
+-> Result<(), Box<dyn std::error::Error>> {
+    use iced::keyboard::Modifiers;
     let mut project = Project::new(CanvasSettings {
         fps: Rational::new(30, 1),
         ..CanvasSettings::default()
@@ -652,16 +651,10 @@ fn alt_trim_clamps_against_other_track_collision_and_previews_start_correctly()
         }),
         "following clip ghost must shift left: {preview:?}"
     );
-    let message = timeline_mouse_update(
-        &program,
-        &mut state,
-        &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        bounds,
-        start_target,
-    )
-    .ok_or("alt start release")?
-    .0
-    .ok_or("ripple start commit")?;
+    let message = timeline_release(&program, &mut state, bounds, start_target)
+        .ok_or("alt start release")?
+        .0
+        .ok_or("ripple start commit")?;
     drop(program);
     let _ = app.update(message);
     assert!(app.action_error().is_none(), "{:?}", app.action_error());
@@ -717,7 +710,7 @@ fn clip_context_menu_offers_ripple_delete_and_link_entries()
 }
 
 #[test]
-fn alt_trim_linked_av_pair_shrinks_extends_and_pulls_following_clips()
+fn alt_trim_linked_av_pair_shrinks_and_extends_following_clips()
 -> Result<(), Box<dyn std::error::Error>> {
     use iced::keyboard::Modifiers;
     let mut app = test_app_with_project(ripple_pair_project())?;
@@ -725,8 +718,6 @@ fn alt_trim_linked_av_pair_shrinks_extends_and_pulls_following_clips()
     let cache = canvas::Cache::new();
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
-
-    // Alt+Trim(End) shrink: both video and audio trim to 1.5s and all tracks shift.
     let press = Point::new(
         bounds.x + viewport.time_to_x(2_000_000) - 2.0,
         track_mid_y(&app, bounds, 0),
@@ -755,8 +746,6 @@ fn alt_trim_linked_av_pair_shrinks_extends_and_pulls_following_clips()
     assert_eq!(app.engine.undo_label(), Some("Ripple trim"));
     assert_eq!(app.engine.undo_depth(), 1);
     app.undo()?;
-
-    // Alt+Trim(End) extend: both clips become 2.5s and following clips move right.
     let press = Point::new(
         bounds.x + viewport.time_to_x(2_000_000) - 2.0,
         track_mid_y(&app, bounds, 0),
@@ -771,8 +760,18 @@ fn alt_trim_linked_av_pair_shrinks_extends_and_pulls_following_clips()
     assert_eq!(clip_starts(&app, "a1"), vec![0, 2_500_000]);
     assert_eq!(clip_starts(&app, "t1"), vec![2_500_000]);
     app.undo()?;
+    Ok(())
+}
 
-    // Alt+Trim(Start) shrink: both starts stay 0 and following clips shift left.
+#[test]
+fn alt_trim_start_shrink_and_alt_ctrl_edit_only_audio_track()
+-> Result<(), Box<dyn std::error::Error>> {
+    use iced::keyboard::Modifiers;
+    let mut app = test_app_with_project(ripple_pair_project())?;
+    app.set_timeline_tool(TimelineTool::Move);
+    let cache = canvas::Cache::new();
+    let bounds = widget_bounds();
+    let viewport = app.timeline_view().viewport(bounds.width);
     let press = Point::new(
         bounds.x + viewport.time_to_x(0) + 2.0,
         track_mid_y(&app, bounds, 0),
@@ -790,8 +789,6 @@ fn alt_trim_linked_av_pair_shrinks_extends_and_pulls_following_clips()
     assert_eq!(clip_starts(&app, "a1"), vec![0, 1_500_000]);
     assert_eq!(clip_starts(&app, "t1"), vec![1_500_000]);
     app.undo()?;
-
-    // Alt+Ctrl+Trim edits only the audio clip (TrackOnly ripple, J/L-cut).
     let press = Point::new(
         bounds.x + viewport.time_to_x(2_000_000) - 2.0,
         track_mid_y(&app, bounds, 1),

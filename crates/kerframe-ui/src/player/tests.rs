@@ -1,12 +1,19 @@
 //! Tests for the parent module.
 
-use std::sync::Arc;
+use super::{PlayerFrameState, PlayerPipeline};
+use iced::widget::canvas;
+use iced::widget::shader::{Pipeline, Primitive, Viewport};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use iced::Color;
 use kerframe_audio::{LoudnessReading, PlaybackMeters};
 use kerframe_render::{GpuContext, GpuPreviewImage, PreviewFrame};
 
-use super::{MetersProgram, PlayerPrimitive, PlayerProgram, fit_vertices, meters_changed};
+use super::{
+    MetersProgram, MetersState, PlayerPrimitive, PlayerProgram, fit_vertices, meters_changed,
+    visible_meters,
+};
 use crate::theme::{ThemeOverrides, ThemeRegistry};
 
 fn detached_frame(
@@ -116,14 +123,13 @@ fn player_and_peaks_pipelines_compile_on_headless_device() -> Result<(), Box<dyn
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());
     };
-    use iced::widget::shader::Pipeline;
-    let _player = super::PlayerPipeline::new(
+    let _player = PlayerPipeline::new(
         gpu.device(),
         gpu.queue(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
     );
     let _player_non_srgb =
-        super::PlayerPipeline::new(gpu.device(), gpu.queue(), wgpu::TextureFormat::Rgba8Unorm);
+        PlayerPipeline::new(gpu.device(), gpu.queue(), wgpu::TextureFormat::Rgba8Unorm);
     let _peaks = crate::gpu_primitives::PeaksPipeline::new(
         gpu.device(),
         gpu.queue(),
@@ -144,8 +150,6 @@ fn player_holds_last_texture_while_waiting_and_clears_for_empty_or_new_session()
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());
     };
-    use super::{PlayerFrameState, PlayerPipeline, PlayerPrimitive};
-    use iced::widget::shader::{Pipeline, Primitive, Viewport};
 
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut pipeline = PlayerPipeline::new(gpu.device(), gpu.queue(), format);
@@ -221,17 +225,17 @@ fn player_holds_last_texture_while_waiting_and_clears_for_empty_or_new_session()
 fn player_program_requests_redraw_only_while_playing_or_waiting()
 -> Result<(), Box<dyn std::error::Error>> {
     use iced::widget::shader;
-    let state = Arc::new(|_playhead: kerframe_core::TimeUs| super::PlayerFrameState::Clear);
+    let state = Arc::new(|_playhead: kerframe_core::TimeUs| PlayerFrameState::Clear);
     let playhead: Arc<dyn Fn() -> kerframe_core::TimeUs + Send + Sync> = Arc::new(|| 0);
-    let playing = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let playing = Arc::new(AtomicBool::new(false));
+    let waiting = Arc::new(AtomicBool::new(false));
     let playing_flag = Arc::clone(&playing);
     let waiting_flag = Arc::clone(&waiting);
     let program = PlayerProgram::live_state(
         state,
         playhead,
-        Arc::new(move || playing_flag.load(std::sync::atomic::Ordering::Acquire)),
-        Arc::new(move || waiting_flag.load(std::sync::atomic::Ordering::Acquire)),
+        Arc::new(move || playing_flag.load(Ordering::Acquire)),
+        Arc::new(move || waiting_flag.load(Ordering::Acquire)),
         1,
         Color::BLACK,
     );
@@ -256,7 +260,7 @@ fn player_program_requests_redraw_only_while_playing_or_waiting()
         paused_update.is_none(),
         "paused, up-to-date player must not request redraws (0 FPS idle)"
     );
-    waiting.store(true, std::sync::atomic::Ordering::Release);
+    waiting.store(true, Ordering::Release);
     let waiting_update = <PlayerProgram as shader::Program<()>>::update(
         &program,
         &mut widget_state,
@@ -268,8 +272,8 @@ fn player_program_requests_redraw_only_while_playing_or_waiting()
         waiting_update.is_some(),
         "a pending paused frame keeps redraws scheduled until ready"
     );
-    waiting.store(false, std::sync::atomic::Ordering::Release);
-    playing.store(true, std::sync::atomic::Ordering::Release);
+    waiting.store(false, Ordering::Release);
+    playing.store(true, Ordering::Release);
     let playing_update = <PlayerProgram as shader::Program<()>>::update(
         &program,
         &mut widget_state,
@@ -284,202 +288,234 @@ fn player_program_requests_redraw_only_while_playing_or_waiting()
     Ok(())
 }
 
+struct MetersHarness {
+    program: MetersProgram,
+    state: MetersState,
+    bounds: iced::Rectangle,
+    redraw: canvas::Event,
+    playing: Arc<AtomicBool>,
+    values: Arc<Mutex<Option<PlaybackMeters>>>,
+}
+
+impl MetersHarness {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let registry = ThemeRegistry::builtin();
+        let tokens =
+            registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
+        let playing = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&playing);
+        let values = Arc::new(Mutex::new(Some(PlaybackMeters {
+            vu_left: 0.5,
+            vu_right: 0.25,
+            loudness: LoudnessReading {
+                momentary_lufs: Some(-8.0),
+                short_term_lufs: Some(-10.0),
+                integrated_lufs: Some(-14.0),
+                true_peak_dbtp: Some(-0.5),
+            },
+        })));
+        let source = Arc::clone(&values);
+        let program = MetersProgram::new(
+            tokens,
+            Arc::new(move || *source.lock().unwrap_or_else(PoisonError::into_inner)),
+            Arc::new(move || flag.load(Ordering::Acquire)),
+        );
+        let bounds = iced::Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 105.0,
+        };
+        let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
+            iced::time::Instant::now(),
+        ));
+        Ok(Self {
+            program,
+            state: MetersState::default(),
+            bounds,
+            redraw,
+            playing,
+            values,
+        })
+    }
+
+    fn set_playing(&self, playing: bool) {
+        self.playing.store(playing, Ordering::Release);
+    }
+
+    fn set_values(&self, vu_left: f32, vu_right: f32) {
+        *self.values.lock().unwrap_or_else(PoisonError::into_inner) = Some(PlaybackMeters {
+            vu_left,
+            vu_right,
+            loudness: LoudnessReading {
+                momentary_lufs: Some(-8.0),
+                short_term_lufs: Some(-10.0),
+                integrated_lufs: Some(-14.0),
+                true_peak_dbtp: Some(-0.5),
+            },
+        });
+    }
+
+    fn update(
+        &mut self,
+        event: &canvas::Event,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<canvas::Action<()>> {
+        <MetersProgram as canvas::Program<()>>::update(
+            &self.program,
+            &mut self.state,
+            event,
+            self.bounds,
+            cursor,
+        )
+    }
+
+    fn update_redraw(&mut self) -> Option<canvas::Action<()>> {
+        let redraw = self.redraw.clone();
+        self.update(&redraw, iced::mouse::Cursor::Unavailable)
+    }
+
+    fn visible(&self) -> PlaybackMeters {
+        visible_meters(self.state.last, self.playing.load(Ordering::Acquire))
+    }
+
+    fn interaction(&self, cursor: iced::mouse::Cursor) -> iced::mouse::Interaction {
+        <MetersProgram as canvas::Program<()>>::mouse_interaction(
+            &self.program,
+            &self.state,
+            self.bounds,
+            cursor,
+        )
+    }
+}
+
 #[test]
-fn meters_canvas_does_not_self_redraw_when_paused_but_schedules_in_playback()
+fn meters_canvas_pauses_without_redraw_and_hides_unstable_levels()
 -> Result<(), Box<dyn std::error::Error>> {
-    use super::{MetersProgram, visible_meters};
-    use crate::theme::{ThemeOverrides, ThemeRegistry};
-    use iced::widget::canvas;
-    use std::sync::{Mutex, PoisonError};
-    let registry = ThemeRegistry::builtin();
-    let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &ThemeOverrides::default())?;
-    let playing = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = Arc::clone(&playing);
-    let values = Arc::new(Mutex::new(Some(PlaybackMeters {
-        vu_left: 0.5,
-        vu_right: 0.25,
-        loudness: LoudnessReading {
-            momentary_lufs: Some(-8.0),
-            short_term_lufs: Some(-10.0),
-            integrated_lufs: Some(-14.0),
-            true_peak_dbtp: Some(-0.5),
-        },
-    })));
-    let source = Arc::clone(&values);
-    let meters = MetersProgram::new(
-        tokens,
-        Arc::new(move || *source.lock().unwrap_or_else(PoisonError::into_inner)),
-        Arc::new(move || flag.load(std::sync::atomic::Ordering::Acquire)),
-    );
-    let mut state = super::MetersState::default();
-    let bounds = iced::Rectangle {
-        x: 0.0,
-        y: 0.0,
-        width: 200.0,
-        height: 105.0,
-    };
-    let redraw = canvas::Event::Window(iced::window::Event::RedrawRequested(
-        iced::time::Instant::now(),
-    ));
-    let paused = <MetersProgram as canvas::Program<()>>::update(
-        &meters,
-        &mut state,
-        &redraw,
-        bounds,
-        iced::mouse::Cursor::Unavailable,
-    );
-    assert!(paused.is_none());
-    let visible = visible_meters(state.last, false);
+    let mut harness = MetersHarness::new()?;
+    assert!(harness.update_redraw().is_none());
+    let visible = harness.visible();
     assert_eq!(visible.vu_left, 0.0);
     assert_eq!(visible.vu_right, 0.0);
     assert_eq!(visible.loudness.momentary_lufs, None);
     assert_eq!(visible.loudness.short_term_lufs, None);
     assert_eq!(visible.loudness.integrated_lufs, Some(-14.0));
+    Ok(())
+}
 
-    playing.store(true, std::sync::atomic::Ordering::Release);
-    *values.lock().unwrap_or_else(PoisonError::into_inner) = Some(PlaybackMeters {
-        vu_left: 2.0,
-        vu_right: 0.25,
-        loudness: LoudnessReading {
-            momentary_lufs: Some(-8.0),
-            short_term_lufs: Some(-10.0),
-            integrated_lufs: Some(-14.0),
-            true_peak_dbtp: Some(-0.5),
-        },
-    });
-    assert!(
-        <MetersProgram as canvas::Program<()>>::update(
-            &meters,
-            &mut state,
-            &redraw,
-            bounds,
-            iced::mouse::Cursor::Unavailable,
-        )
-        .is_some()
-    );
-    assert!(state.clipped_left);
-    assert!(!state.clipped_right);
-    let visible = visible_meters(state.last, true);
+#[test]
+fn meters_canvas_redraws_and_latches_clipping_during_playback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut harness = MetersHarness::new()?;
+    harness.set_playing(true);
+    harness.set_values(2.0, 0.25);
+    assert!(harness.update_redraw().is_some());
+    assert!(harness.state.clipped_left);
+    assert!(!harness.state.clipped_right);
+    let visible = harness.visible();
     assert_eq!(visible.vu_left, 2.0);
     assert_eq!(visible.loudness.momentary_lufs, Some(-8.0));
     assert_eq!(visible.loudness.short_term_lufs, Some(-10.0));
     assert_eq!(visible.loudness.integrated_lufs, Some(-14.0));
+    Ok(())
+}
 
-    // Stopping asks for exactly one final redraw, then stays idle while the
-    // stale audio snapshot still holds the last playing VU levels.
-    playing.store(false, std::sync::atomic::Ordering::Release);
-    let final_redraw = <MetersProgram as canvas::Program<()>>::update(
-        &meters,
-        &mut state,
-        &redraw,
-        bounds,
-        iced::mouse::Cursor::Unavailable,
-    );
-    assert!(final_redraw.is_some());
-    assert!(state.clipped_left, "clip latch survives pause/EndOfInput");
+#[test]
+fn meters_canvas_stops_after_one_final_redraw() -> Result<(), Box<dyn std::error::Error>> {
+    let mut harness = MetersHarness::new()?;
+    harness.set_playing(true);
+    harness.set_values(2.0, 0.25);
+    assert!(harness.update_redraw().is_some());
+    harness.set_playing(false);
+    assert!(harness.update_redraw().is_some());
     assert!(
-        <MetersProgram as canvas::Program<()>>::update(
-            &meters,
-            &mut state,
-            &redraw,
-            bounds,
-            iced::mouse::Cursor::Unavailable,
-        )
-        .is_none(),
+        harness.state.clipped_left,
+        "clip latch survives pause/EndOfInput"
+    );
+    assert!(
+        harness.update_redraw().is_none(),
         "paused meters must not keep scheduling redraws"
     );
-    let paused_visible = visible_meters(state.last, false);
+    let paused_visible = harness.visible();
     assert_eq!(paused_visible.vu_left, 0.0);
     assert_eq!(paused_visible.vu_right, 0.0);
     assert_eq!(paused_visible.loudness.momentary_lufs, None);
     assert_eq!(paused_visible.loudness.short_term_lufs, None);
     assert_eq!(paused_visible.loudness.integrated_lufs, Some(-14.0));
-
-    // Clicking the clip LEDs clears the latch and a stale snapshot must not
-    // re-latch it while stopped.
-    let layout = meters.layout(bounds, &state);
-    let left_led = iced::Point::new(layout.left_bar_x + 1.0, layout.top + 1.0);
-    let right_led = iced::Point::new(layout.right_bar_x + 1.0, layout.top + 1.0);
-    let pointer = <MetersProgram as canvas::Program<()>>::mouse_interaction(
-        &meters,
-        &state,
-        bounds,
-        iced::mouse::Cursor::Available(left_led),
-    );
-    assert_eq!(pointer, iced::mouse::Interaction::Pointer);
-    let pointer = <MetersProgram as canvas::Program<()>>::mouse_interaction(
-        &meters,
-        &state,
-        bounds,
-        iced::mouse::Cursor::Available(right_led),
-    );
-    assert_eq!(pointer, iced::mouse::Interaction::Pointer);
-    let pointer = <MetersProgram as canvas::Program<()>>::mouse_interaction(
-        &meters,
-        &state,
-        bounds,
-        iced::mouse::Cursor::Available(iced::Point::new(
-            layout.left_bar_x + 1.0,
-            layout.bars_top + 4.0,
-        )),
-    );
-    assert_eq!(pointer, iced::mouse::Interaction::None);
-    let pointer = <MetersProgram as canvas::Program<()>>::mouse_interaction(
-        &meters,
-        &state,
-        bounds,
-        iced::mouse::Cursor::Unavailable,
-    );
-    assert_eq!(pointer, iced::mouse::Interaction::None);
-
-    let click = canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
-    assert!(
-        <MetersProgram as canvas::Program<()>>::update(
-            &meters,
-            &mut state,
-            &click,
-            bounds,
-            iced::mouse::Cursor::Available(left_led),
-        )
-        .is_some()
-    );
-    assert!(!state.clipped_left);
-    assert!(!state.clipped_right);
-    assert!(
-        <MetersProgram as canvas::Program<()>>::update(
-            &meters,
-            &mut state,
-            &redraw,
-            bounds,
-            iced::mouse::Cursor::Unavailable,
-        )
-        .is_none()
-    );
-    assert!(
-        !state.clipped_left,
-        "old peak must not re-latch after reset while paused"
-    );
-    assert_eq!(
-        visible_meters(state.last, false).loudness.integrated_lufs,
-        Some(-14.0)
-    );
-
-    // Playback still latches a fresh over-0 dBFS peak after reset.
-    playing.store(true, std::sync::atomic::Ordering::Release);
-    assert!(
-        <MetersProgram as canvas::Program<()>>::update(
-            &meters,
-            &mut state,
-            &redraw,
-            bounds,
-            iced::mouse::Cursor::Unavailable,
-        )
-        .is_some()
-    );
-    assert!(state.clipped_left);
     Ok(())
 }
 
+#[test]
+fn meters_canvas_click_clears_clip_latches() -> Result<(), Box<dyn std::error::Error>> {
+    let mut harness = MetersHarness::new()?;
+    harness.set_playing(true);
+    harness.set_values(2.0, 0.25);
+    assert!(harness.update_redraw().is_some());
+    harness.set_playing(false);
+    assert!(harness.update_redraw().is_some());
+
+    let layout = harness.program.layout(harness.bounds, &harness.state);
+    let left_led = iced::Point::new(layout.left_bar_x + 1.0, layout.top + 1.0);
+    let right_led = iced::Point::new(layout.right_bar_x + 1.0, layout.top + 1.0);
+    assert_eq!(
+        harness.interaction(iced::mouse::Cursor::Available(left_led)),
+        iced::mouse::Interaction::Pointer
+    );
+    assert_eq!(
+        harness.interaction(iced::mouse::Cursor::Available(right_led)),
+        iced::mouse::Interaction::Pointer
+    );
+    assert_eq!(
+        harness.interaction(iced::mouse::Cursor::Available(iced::Point::new(
+            layout.left_bar_x + 1.0,
+            layout.bars_top + 4.0,
+        ))),
+        iced::mouse::Interaction::None
+    );
+    assert_eq!(
+        harness.interaction(iced::mouse::Cursor::Unavailable),
+        iced::mouse::Interaction::None
+    );
+
+    let click = canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+    assert!(
+        harness
+            .update(&click, iced::mouse::Cursor::Available(left_led))
+            .is_some()
+    );
+    assert!(!harness.state.clipped_left);
+    assert!(!harness.state.clipped_right);
+    assert!(harness.update_redraw().is_none());
+    assert!(
+        !harness.state.clipped_left,
+        "old peak must not re-latch after reset while paused"
+    );
+    assert_eq!(harness.visible().loudness.integrated_lufs, Some(-14.0));
+    Ok(())
+}
+
+#[test]
+fn meters_canvas_latches_fresh_peak_after_reset_during_playback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut harness = MetersHarness::new()?;
+    harness.set_playing(true);
+    harness.set_values(2.0, 0.25);
+    assert!(harness.update_redraw().is_some());
+    harness.set_playing(false);
+    assert!(harness.update_redraw().is_some());
+    let layout = harness.program.layout(harness.bounds, &harness.state);
+    let left_led = iced::Point::new(layout.left_bar_x + 1.0, layout.top + 1.0);
+    let click = canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+    assert!(
+        harness
+            .update(&click, iced::mouse::Cursor::Available(left_led))
+            .is_some()
+    );
+    harness.set_playing(true);
+    assert!(harness.update_redraw().is_some());
+    assert!(harness.state.clipped_left);
+    Ok(())
+}
 #[test]
 fn compact_meter_layout_keeps_tick_divisions_at_small_heights()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -577,12 +613,12 @@ fn render_player_midpoint(
         slot: 0,
         image: GpuPreviewImage::new_detached(source_view, 2, 1, 0, 1),
     });
-    let primitive = PlayerPrimitive::from_state(super::PlayerFrameState::Frame(frame), background)
-        .with_session(3);
+    let primitive =
+        PlayerPrimitive::from_state(PlayerFrameState::Frame(frame), background).with_session(3);
     render_primitive_pixel(&gpu, &primitive, target_format)
 }
 
-fn render_primitive_pixel<P: iced::widget::shader::Primitive>(
+fn render_primitive_pixel<P: Primitive>(
     gpu: &GpuContext,
     primitive: &P,
     target_format: wgpu::TextureFormat,

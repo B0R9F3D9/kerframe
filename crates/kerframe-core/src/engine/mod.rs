@@ -819,6 +819,24 @@ fn fresh_id<T: From<String>>(base: &str, taken: impl Fn(&T) -> bool) -> T {
     T::from(format!("{base}_overflow"))
 }
 
+type PropertyMerge = (MergeEntity, MergeProperty, MergeOperation);
+
+fn clip_merge_key(clip_id: &ClipId, property: MergeProperty) -> PropertyMerge {
+    (
+        MergeEntity::Clip(clip_id.clone()),
+        property,
+        MergeOperation::Set,
+    )
+}
+
+fn track_merge_key(track_id: &TrackId, property: MergeProperty) -> PropertyMerge {
+    (
+        MergeEntity::Track(track_id.clone()),
+        property,
+        MergeOperation::Set,
+    )
+}
+
 fn derive_merge_key(
     transaction: &Transaction,
     before: &Project,
@@ -828,41 +846,59 @@ fn derive_merge_key(
         return None;
     };
     let (entity, property, operation) = match change {
-        PropertyChange::TransformPosition { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::TransformPosition,
+        PropertyChange::AudioFade { clip_id, .. } => merge_audio_fade(clip_id, before, after)?,
+        PropertyChange::ClipAudioEffects { clip_id, .. } => {
+            merge_clip_audio_effects(clip_id, before, after)?
+        }
+        PropertyChange::TrackAudioEffects { track_id, .. } => {
+            merge_track_audio_effects(track_id, before, after)?
+        }
+        PropertyChange::AudioMaster { .. } => merge_audio_master(before, after)?,
+        PropertyChange::TrackDucking { track_id, .. } => {
+            merge_track_ducking(track_id, before, after)?
+        }
+        PropertyChange::TrackGain { track_id, .. } => {
+            track_merge_key(track_id, MergeProperty::TrackGain)
+        }
+        PropertyChange::TrackName { track_id, .. } => {
+            track_merge_key(track_id, MergeProperty::TrackName)
+        }
+        PropertyChange::ProjectMetadata { .. } => (
+            MergeEntity::ProjectMetadata,
+            MergeProperty::ProjectMetadata,
             MergeOperation::Set,
         ),
-        PropertyChange::TransformScale { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::TransformScale,
-            MergeOperation::Set,
-        ),
-        PropertyChange::TransformRotation { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::TransformRotation,
-            MergeOperation::Set,
-        ),
-        PropertyChange::TransformFit { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::TransformFit,
-            MergeOperation::Set,
-        ),
-        PropertyChange::TransformFlip { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::TransformFlip,
-            MergeOperation::Set,
-        ),
-        PropertyChange::TransformAnchor { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::TransformAnchor,
-            MergeOperation::Set,
-        ),
-        PropertyChange::Opacity { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::Opacity,
-            MergeOperation::Set,
-        ),
+        _ => merge_simple_property(change)?,
+    };
+    Some(MergeKey {
+        source: transaction.source,
+        entity,
+        property,
+        operation,
+    })
+}
+
+fn merge_simple_property(change: &PropertyChange) -> Option<PropertyMerge> {
+    Some(match change {
+        PropertyChange::TransformPosition { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::TransformPosition)
+        }
+        PropertyChange::TransformScale { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::TransformScale)
+        }
+        PropertyChange::TransformRotation { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::TransformRotation)
+        }
+        PropertyChange::TransformFit { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::TransformFit)
+        }
+        PropertyChange::TransformFlip { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::TransformFlip)
+        }
+        PropertyChange::TransformAnchor { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::TransformAnchor)
+        }
+        PropertyChange::Opacity { clip_id, .. } => clip_merge_key(clip_id, MergeProperty::Opacity),
         PropertyChange::VideoFade { clip_id, edge, .. } => (
             MergeEntity::Clip(clip_id.clone()),
             MergeProperty::VideoFade,
@@ -871,213 +907,176 @@ fn derive_merge_key(
                 crate::command::TrimEdge::End => MergeOperation::VideoFadeEnd,
             },
         ),
-        PropertyChange::Crop { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::Crop,
-            MergeOperation::Set,
-        ),
-        PropertyChange::LayerParam { clip_id, param, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::LayerParam(*param),
-            MergeOperation::Set,
-        ),
-        PropertyChange::LayerBorderColor { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::LayerBorderColor,
-            MergeOperation::Set,
-        ),
+        PropertyChange::Crop { clip_id, .. } => clip_merge_key(clip_id, MergeProperty::Crop),
+        PropertyChange::LayerParam { clip_id, param, .. } => {
+            clip_merge_key(clip_id, MergeProperty::LayerParam(*param))
+        }
+        PropertyChange::LayerBorderColor { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::LayerBorderColor)
+        }
         PropertyChange::EffectParam {
             clip_id,
             effect_id,
             param,
             ..
-        } => (
-            MergeEntity::Clip(clip_id.clone()),
+        } => clip_merge_key(
+            clip_id,
             MergeProperty::EffectParam {
                 effect_id: effect_id.clone(),
                 param: *param,
             },
-            MergeOperation::Set,
         ),
         PropertyChange::EffectColorParam {
             clip_id,
             effect_id,
             param,
             ..
-        } => (
-            MergeEntity::Clip(clip_id.clone()),
+        } => clip_merge_key(
+            clip_id,
             MergeProperty::EffectColorParam {
                 effect_id: effect_id.clone(),
                 param: *param,
             },
-            MergeOperation::Set,
         ),
         PropertyChange::EffectKeyColor {
             clip_id, effect_id, ..
-        } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::EffectKeyColor(effect_id.clone()),
-            MergeOperation::Set,
-        ),
-        PropertyChange::AudioVolume { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::AudioVolume,
-            MergeOperation::Set,
-        ),
-        PropertyChange::AudioPan { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::AudioPan,
-            MergeOperation::Set,
-        ),
-        PropertyChange::AudioFade { clip_id, .. } => {
-            let before_fades = before
-                .find_clip(clip_id)
-                .map(|(_, _, clip)| (clip.audio.fade_in_us, clip.audio.fade_out_us));
-            let after_fades = after
-                .find_clip(clip_id)
-                .map(|(_, _, clip)| (clip.audio.fade_in_us, clip.audio.fade_out_us));
-            let operation = match (before_fades, after_fades) {
-                (Some((old_in, old_out)), Some((new_in, new_out))) => {
-                    match (old_in != new_in, old_out != new_out) {
-                        (true, false) => MergeOperation::AudioFadeIn,
-                        (false, true) => MergeOperation::AudioFadeOut,
-                        (true, true) => MergeOperation::AudioFadeBoth,
-                        (false, false) => MergeOperation::AudioFadeNoop,
-                    }
-                }
-                _ => MergeOperation::AudioFadeBoth,
-            };
-            (
-                MergeEntity::Clip(clip_id.clone()),
-                MergeProperty::AudioFade,
-                operation,
-            )
+        } => clip_merge_key(clip_id, MergeProperty::EffectKeyColor(effect_id.clone())),
+        PropertyChange::AudioVolume { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::AudioVolume)
         }
-        PropertyChange::AudioMicroFade { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::AudioMicroFade,
-            MergeOperation::Set,
-        ),
-        PropertyChange::AudioChannelMode { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::AudioChannelMode,
-            MergeOperation::Set,
-        ),
-        PropertyChange::AudioStreamIndex { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::AudioStreamIndex,
-            MergeOperation::Set,
-        ),
-        PropertyChange::AudioTimeStretch { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::AudioTimeStretch,
-            MergeOperation::Set,
-        ),
-        PropertyChange::ClipAudioEffects { clip_id, .. } => {
-            let before = before.find_clip(clip_id)?.2.audio.effects.as_slice();
-            let after = after.find_clip(clip_id)?.2.audio.effects.as_slice();
-            let (index, param) = audio_effect_diff(before, after)?;
-            (
-                MergeEntity::Clip(clip_id.clone()),
-                MergeProperty::AudioEffectParam { index, param },
-                MergeOperation::Set,
-            )
+        PropertyChange::AudioPan { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::AudioPan)
         }
-        PropertyChange::TrackAudioEffects { track_id, .. } => {
-            let before = before.find_track(track_id)?.1.audio_effects.as_slice();
-            let after = after.find_track(track_id)?.1.audio_effects.as_slice();
-            let (index, param) = audio_effect_diff(before, after)?;
-            (
-                MergeEntity::Track(track_id.clone()),
-                MergeProperty::AudioEffectParam { index, param },
-                MergeOperation::Set,
-            )
+        PropertyChange::AudioMicroFade { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::AudioMicroFade)
         }
-        PropertyChange::AudioMaster { .. } => {
-            let before = before.audio_master;
-            let after = after.audio_master;
-            if before.true_peak_dbtp.is_some() != after.true_peak_dbtp.is_some() {
-                return None;
-            }
-            let gain_changed = before.gain_db.to_bits() != after.gain_db.to_bits();
-            let peak_changed =
-                before.true_peak_dbtp.map(f32::to_bits) != after.true_peak_dbtp.map(f32::to_bits);
-            if gain_changed && !peak_changed {
-                (
-                    MergeEntity::ProjectAudio,
-                    MergeProperty::AudioMasterGain,
-                    MergeOperation::Set,
-                )
-            } else if !gain_changed && peak_changed {
-                (
-                    MergeEntity::ProjectAudio,
-                    MergeProperty::AudioMasterTruePeak,
-                    MergeOperation::Set,
-                )
-            } else {
-                return None;
-            }
+        PropertyChange::AudioChannelMode { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::AudioChannelMode)
         }
-        PropertyChange::BlendMode { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::BlendMode,
-            MergeOperation::Set,
-        ),
-        PropertyChange::TextClip { clip_id, .. } => (
-            MergeEntity::Clip(clip_id.clone()),
-            MergeProperty::TextClip,
-            MergeOperation::Set,
-        ),
-        PropertyChange::TrackGain { track_id, .. } => (
-            MergeEntity::Track(track_id.clone()),
-            MergeProperty::TrackGain,
-            MergeOperation::Set,
-        ),
-        PropertyChange::TrackName { track_id, .. } => (
-            MergeEntity::Track(track_id.clone()),
-            MergeProperty::TrackName,
-            MergeOperation::Set,
-        ),
-        PropertyChange::TrackDucking { track_id, .. } => {
-            let before = before.find_track(track_id)?.1.ducking.as_ref()?;
-            let after = after.find_track(track_id)?.1.ducking.as_ref()?;
-            if before.source_track_id != after.source_track_id {
-                return None;
-            }
-            let mut changed = None;
-            let fields = [
-                (before.threshold_db, after.threshold_db),
-                (before.ratio, after.ratio),
-                (before.attack_ms, after.attack_ms),
-                (before.release_ms, after.release_ms),
-            ];
-            for (index, (old, new)) in fields.into_iter().enumerate() {
-                if old.to_bits() != new.to_bits() {
-                    if changed.is_some() {
-                        return None;
-                    }
-                    changed = Some(index as u8);
-                }
-            }
-            (
-                MergeEntity::Track(track_id.clone()),
-                MergeProperty::DuckingParam(changed?),
-                MergeOperation::Set,
-            )
+        PropertyChange::AudioStreamIndex { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::AudioStreamIndex)
         }
-        PropertyChange::ProjectMetadata { .. } => (
-            MergeEntity::ProjectMetadata,
-            MergeProperty::ProjectMetadata,
-            MergeOperation::Set,
-        ),
+        PropertyChange::AudioTimeStretch { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::AudioTimeStretch)
+        }
+        PropertyChange::BlendMode { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::BlendMode)
+        }
+        PropertyChange::TextClip { clip_id, .. } => {
+            clip_merge_key(clip_id, MergeProperty::TextClip)
+        }
         _ => return None,
-    };
-    Some(MergeKey {
-        source: transaction.source,
-        entity,
-        property,
-        operation,
     })
+}
+
+fn merge_audio_fade(clip_id: &ClipId, before: &Project, after: &Project) -> Option<PropertyMerge> {
+    let before_fades = before
+        .find_clip(clip_id)
+        .map(|(_, _, clip)| (clip.audio.fade_in_us, clip.audio.fade_out_us));
+    let after_fades = after
+        .find_clip(clip_id)
+        .map(|(_, _, clip)| (clip.audio.fade_in_us, clip.audio.fade_out_us));
+    let operation = match (before_fades, after_fades) {
+        (Some((old_in, old_out)), Some((new_in, new_out))) => {
+            match (old_in != new_in, old_out != new_out) {
+                (true, false) => MergeOperation::AudioFadeIn,
+                (false, true) => MergeOperation::AudioFadeOut,
+                (true, true) => MergeOperation::AudioFadeBoth,
+                (false, false) => MergeOperation::AudioFadeNoop,
+            }
+        }
+        _ => MergeOperation::AudioFadeBoth,
+    };
+    Some((
+        MergeEntity::Clip(clip_id.clone()),
+        MergeProperty::AudioFade,
+        operation,
+    ))
+}
+
+fn merge_clip_audio_effects(
+    clip_id: &ClipId,
+    before: &Project,
+    after: &Project,
+) -> Option<PropertyMerge> {
+    let before = before.find_clip(clip_id)?.2.audio.effects.as_slice();
+    let after = after.find_clip(clip_id)?.2.audio.effects.as_slice();
+    let (index, param) = audio_effect_diff(before, after)?;
+    Some(clip_merge_key(
+        clip_id,
+        MergeProperty::AudioEffectParam { index, param },
+    ))
+}
+
+fn merge_track_audio_effects(
+    track_id: &TrackId,
+    before: &Project,
+    after: &Project,
+) -> Option<PropertyMerge> {
+    let before = before.find_track(track_id)?.1.audio_effects.as_slice();
+    let after = after.find_track(track_id)?.1.audio_effects.as_slice();
+    let (index, param) = audio_effect_diff(before, after)?;
+    Some(track_merge_key(
+        track_id,
+        MergeProperty::AudioEffectParam { index, param },
+    ))
+}
+
+fn merge_audio_master(before: &Project, after: &Project) -> Option<PropertyMerge> {
+    let before = before.audio_master;
+    let after = after.audio_master;
+    if before.true_peak_dbtp.is_some() != after.true_peak_dbtp.is_some() {
+        return None;
+    }
+    let gain_changed = before.gain_db.to_bits() != after.gain_db.to_bits();
+    let peak_changed =
+        before.true_peak_dbtp.map(f32::to_bits) != after.true_peak_dbtp.map(f32::to_bits);
+    if gain_changed && !peak_changed {
+        Some((
+            MergeEntity::ProjectAudio,
+            MergeProperty::AudioMasterGain,
+            MergeOperation::Set,
+        ))
+    } else if !gain_changed && peak_changed {
+        Some((
+            MergeEntity::ProjectAudio,
+            MergeProperty::AudioMasterTruePeak,
+            MergeOperation::Set,
+        ))
+    } else {
+        None
+    }
+}
+
+fn merge_track_ducking(
+    track_id: &TrackId,
+    before: &Project,
+    after: &Project,
+) -> Option<PropertyMerge> {
+    let before = before.find_track(track_id)?.1.ducking.as_ref()?;
+    let after = after.find_track(track_id)?.1.ducking.as_ref()?;
+    if before.source_track_id != after.source_track_id {
+        return None;
+    }
+    let mut changed = None;
+    let fields = [
+        (before.threshold_db, after.threshold_db),
+        (before.ratio, after.ratio),
+        (before.attack_ms, after.attack_ms),
+        (before.release_ms, after.release_ms),
+    ];
+    for (index, (old, new)) in fields.into_iter().enumerate() {
+        if old.to_bits() != new.to_bits() {
+            if changed.is_some() {
+                return None;
+            }
+            changed = Some(index as u8);
+        }
+    }
+    Some(track_merge_key(
+        track_id,
+        MergeProperty::DuckingParam(changed?),
+    ))
 }
 
 fn audio_effect_diff(

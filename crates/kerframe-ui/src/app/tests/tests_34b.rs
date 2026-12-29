@@ -454,17 +454,16 @@ fn project_settings_apply_and_validation_errors_keep_dialog()
 }
 
 #[test]
-fn layout_toggles_tabs_splitters_and_persistence_stay_outside_project()
+fn layout_toggles_tabs_splitters_persist_without_project_changes()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let layout_path = dir.path().join("ui_layout.json");
     let settings_path = dir.path().join("settings.json");
     let mut app = blank_app();
-    app.enable_persistence_paths(Some(settings_path.clone()), Some(layout_path.clone()));
+    app.enable_persistence_paths(Some(settings_path), Some(layout_path.clone()));
     let revision = app.snapshot().revision();
     assert!(!app.is_project_dirty());
     let undo_depth = app.engine.undo_depth();
-
     let _ = app.update(Message::TogglePanel(PanelKind::Left));
     assert!(app.ui_layout().left_collapsed);
     let _ = app.update(Message::TogglePanel(PanelKind::Inspector));
@@ -480,13 +479,17 @@ fn layout_toggles_tabs_splitters_and_persistence_stay_outside_project()
         SplitterKind::TimelineHeight,
         280.0,
     ));
-    assert_eq!(app.ui_layout().left_width_px, 355.0);
-    assert_eq!(app.ui_layout().inspector_width_px, 300.0);
-    assert_eq!(app.ui_layout().timeline_height_px, 280.0);
+    assert_eq!(
+        (
+            app.ui_layout().left_width_px,
+            app.ui_layout().inspector_width_px,
+            app.ui_layout().timeline_height_px,
+        ),
+        (355.0, 300.0, 280.0)
+    );
     assert_eq!(app.snapshot().revision(), revision);
     assert_eq!(app.engine.undo_depth(), undo_depth);
     assert!(!app.is_project_dirty());
-
     let writer = app.layout_writer.clone().unwrap();
     assert!(writer.wait_idle(Duration::from_secs(2)));
     let persisted = UiLayout::load_from(&layout_path)?;
@@ -496,8 +499,16 @@ fn layout_toggles_tabs_splitters_and_persistence_stay_outside_project()
     assert_eq!(persisted.active_left_tab, LeftTab::Media);
     assert_eq!(persisted.active_inspector_tab, InspectorTab::Audio);
     assert_eq!(persisted.left_width_px, 355.0);
+    Ok(())
+}
 
-    // Rapid changes write the latest snapshot last.
+#[test]
+fn layout_rapid_changes_clamp_and_reset_persist() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let layout_path = dir.path().join("ui_layout.json");
+    let mut app = blank_app();
+    app.enable_persistence_paths(None, Some(layout_path.clone()));
+    let writer = app.layout_writer.clone().unwrap();
     for width in 300..360 {
         let _ = app.update(Message::SplitterCommitted(
             SplitterKind::LeftWidth,
@@ -506,8 +517,6 @@ fn layout_toggles_tabs_splitters_and_persistence_stay_outside_project()
     }
     assert!(writer.wait_idle(Duration::from_secs(2)));
     assert_eq!(UiLayout::load_from(&layout_path)?.left_width_px, 359.0);
-
-    // Viewport clamp cannot push panels past the available window size.
     let _ = app.update(Message::SplitterCommitted(SplitterKind::LeftWidth, 9999.0));
     let _ = app.update(Message::SplitterCommitted(
         SplitterKind::InspectorWidth,
@@ -523,7 +532,6 @@ fn layout_toggles_tabs_splitters_and_persistence_stay_outside_project()
     assert!(layout.timeline_height_px <= 600.0);
     let _ = app.update(Message::WindowResized(iced::Size::new(700.0, 500.0)));
     assert!(app.ui_layout().left_width_px < 9999.0);
-
     let _ = app.update(Message::ResetLayout);
     assert_eq!(app.ui_layout().active_left_tab, LeftTab::Explorer);
     assert!(!app.ui_layout().left_collapsed);
@@ -532,8 +540,16 @@ fn layout_toggles_tabs_splitters_and_persistence_stay_outside_project()
         UiLayout::load_from(&layout_path)?.active_left_tab,
         LeftTab::Explorer
     );
+    Ok(())
+}
 
-    // Theme/policy changes persist settings on the same serialized writer.
+#[test]
+fn theme_and_policy_changes_persist_through_settings_writer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let settings_path = dir.path().join("settings.json");
+    let mut app = blank_app();
+    app.enable_persistence_paths(Some(settings_path.clone()), None);
     let _ = app.update(Message::SetTheme("tokyo-night".to_owned()));
     let _ = app.update(Message::SetMatchFirstClipPolicy(
         MatchFirstClipPolicy::Never,
@@ -570,8 +586,7 @@ fn substring_parsers_handle_srt_and_ass() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[test]
-fn import_subtitles_lut_and_image_in_one_transaction_with_match_banner()
--> Result<(), Box<dyn std::error::Error>> {
+fn import_subtitles_and_lut_assets_are_deduplicated() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let mut settings = Settings::default();
     settings.general.match_first_clip = MatchFirstClipPolicy::Ask;
@@ -581,8 +596,6 @@ fn import_subtitles_lut_and_image_in_one_transaction_with_match_banner()
         None,
         None,
     );
-
-    // Subtitles: one transaction creates the Overlay/Text track and clips.
     let srt_path = dir.path().join("subs.srt");
     std::fs::write(
         &srt_path,
@@ -609,8 +622,6 @@ fn import_subtitles_lut_and_image_in_one_transaction_with_match_banner()
     assert_eq!(app.engine.undo_depth(), 1);
     app.undo()?;
     assert!(app.snapshot().project().timeline.tracks.is_empty());
-
-    // LUT asset import, duplicate reuses the asset.
     let lut_path = dir.path().join("look.cube");
     std::fs::write(&lut_path, "TITLE \"Test\"\nLUT_3D_SIZE 2\n0 0 0\n")?;
     let prepared = prepare_import(&lut_path, None)?;
@@ -639,8 +650,22 @@ fn import_subtitles_lut_and_image_in_one_transaction_with_match_banner()
     assert!(app.action_error().is_none());
     assert_eq!(app.snapshot().revision(), lut_revision);
     assert_eq!(app.snapshot().project().assets.len(), 1);
+    Ok(())
+}
 
-    // PNG image import with Ask shows the match banner and leaves canvas unchanged.
+#[test]
+fn import_image_match_ask_shows_banner_and_reimport_dedups()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut settings = Settings::default();
+    settings.general.match_first_clip = MatchFirstClipPolicy::Ask;
+    let mut app = app_with(
+        Project::new(CanvasSettings::default()),
+        settings,
+        None,
+        None,
+    );
+    let generation = app.project_generation;
     let png_path = dir.path().join("still.png");
     std::fs::write(&png_path, PNG_2X2)?;
     let prepared = prepare_import(&png_path, Some(dir.path()))?;
@@ -652,8 +677,7 @@ fn import_subtitles_lut_and_image_in_one_transaction_with_match_banner()
     assert!(app.action_error().is_none(), "{:?}", app.action_error());
     assert_eq!(app.snapshot().project().canvas.width, 1920);
     let banner = app.match_banner.clone().ok_or("match banner")?;
-    assert_eq!(banner.width, 2);
-    assert_eq!(banner.height, 2);
+    assert_eq!((banner.width, banner.height), (2, 2));
     assert!(canvas_summary(&banner).contains("2×2"));
     let before_rev = app.snapshot().revision();
     let _ = app.update(Message::MatchFirstClip);
@@ -661,17 +685,22 @@ fn import_subtitles_lut_and_image_in_one_transaction_with_match_banner()
     assert_eq!(app.snapshot().revision(), before_rev + 1);
     assert_eq!(app.snapshot().project().canvas.width, 2);
     assert_eq!(app.snapshot().project().canvas.height, 2);
-
-    // Reimporting the same image doesn't duplicate the asset; Always applies SetCanvasSettings
-    // in the same transaction for the first visual clip of a fresh project.
     let before_assets = app.snapshot().project().assets.len();
     let _ = app.update(Message::ImportFinished {
         generation,
-        path: png_path.clone(),
-        result: Ok(prepared.clone()),
+        path: png_path,
+        result: Ok(prepared),
     });
     assert_eq!(app.snapshot().project().assets.len(), before_assets);
+    Ok(())
+}
 
+#[test]
+fn import_image_match_always_and_never_policies() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let png_path = dir.path().join("still.png");
+    std::fs::write(&png_path, PNG_2X2)?;
+    let prepared = prepare_import(&png_path, Some(dir.path()))?;
     let mut settings = Settings::default();
     settings.general.match_first_clip = MatchFirstClipPolicy::Always;
     let mut always_app = app_with(
@@ -690,7 +719,6 @@ fn import_subtitles_lut_and_image_in_one_transaction_with_match_banner()
     assert_eq!(always_app.snapshot().project().canvas.width, 2);
     assert_eq!(always_app.snapshot().project().canvas.height, 2);
     assert_eq!(always_app.engine.undo_depth(), 1);
-
     let mut settings = Settings::default();
     settings.general.match_first_clip = MatchFirstClipPolicy::Never;
     let mut never_app = app_with(
@@ -785,16 +813,13 @@ fn import_video_creates_linked_audio_clips_without_mutating_video_tracks()
     Ok(())
 }
 
-#[test]
-fn import_onto_occupied_v1_a1_creates_new_tracks_without_overwriting()
--> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
+fn occupied_import_app(dir: &std::path::Path) -> Result<App, Box<dyn std::error::Error>> {
     let mut project = Project::new(CanvasSettings::default());
     project.insert_asset(Asset {
         id: AssetId::from("old-video"),
         kind: AssetKind::Video,
         relative_path: "old.mp4".to_owned(),
-        fallback_absolute_path: dir.path().join("old.mp4").to_string_lossy().into_owned(),
+        fallback_absolute_path: dir.join("old.mp4").to_string_lossy().into_owned(),
         status: AssetStatus::Online,
         metadata: AssetMetadata {
             duration_us: 5_000_000,
@@ -807,7 +832,7 @@ fn import_onto_occupied_v1_a1_creates_new_tracks_without_overwriting()
         id: AssetId::from("old-audio"),
         kind: AssetKind::Audio,
         relative_path: "old.wav".to_owned(),
-        fallback_absolute_path: dir.path().join("old.wav").to_string_lossy().into_owned(),
+        fallback_absolute_path: dir.join("old.wav").to_string_lossy().into_owned(),
         status: AssetStatus::Online,
         metadata: AssetMetadata {
             duration_us: 5_000_000,
@@ -839,8 +864,14 @@ fn import_onto_occupied_v1_a1_creates_new_tracks_without_overwriting()
     ));
     project.push_track(video);
     project.push_track(audio);
-    let mut app = app_with(project, Settings::default(), None, None);
+    Ok(app_with(project, Settings::default(), None, None))
+}
 
+#[test]
+fn import_onto_occupied_v1_a1_creates_new_tracks_without_overwriting()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut app = occupied_import_app(dir.path())?;
     let prepared = PreparedImport::Media {
         path: dir.path().join("new.mp4"),
         kind: AssetKind::Video,

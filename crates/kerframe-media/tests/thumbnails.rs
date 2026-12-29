@@ -64,8 +64,35 @@ fn probe_asset(path: &std::path::Path) -> Result<kerframe_core::Asset, Box<dyn E
     Ok(asset)
 }
 
+fn ffmpeg_reference_rgba(video: &std::path::Path, time: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let out = common::ffmpeg_command()
+        .arg("-i")
+        .arg(video)
+        .args([
+            "-ss",
+            time,
+            "-frames:v",
+            "1",
+            "-s",
+            "160x90",
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout.len(), THUMBNAIL_BYTES);
+    Ok(out.stdout)
+}
+
 #[test]
-fn strict_iframe_thumbnails_cache_roundtrip_and_reopen_without_decode() -> TestResult {
+fn strict_iframe_thumbnails_decode_preceding_keyframes_and_cache_tile() -> TestResult {
     let dir = TestDir::new("thumbnails")?;
     let video = dir.join("clip.mp4");
     encode_h264_fixture(&video)?;
@@ -84,35 +111,9 @@ fn strict_iframe_thumbnails_cache_roundtrip_and_reopen_without_decode() -> TestR
     assert_eq!(entry.keyframe_pts_us, entry.tile.pts_us);
     assert_eq!(first.decoded_keyframes, 1);
     assert_eq!(first.cached_keyframes, 0);
-    let reference = |time: &str| -> Result<Vec<u8>, Box<dyn Error>> {
-        let out = common::ffmpeg_command()
-            .arg("-i")
-            .arg(&video)
-            .args([
-                "-ss",
-                time,
-                "-frames:v",
-                "1",
-                "-s",
-                "160x90",
-                "-pix_fmt",
-                "rgba",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ])
-            .output()?;
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(out.stdout.len(), THUMBNAIL_BYTES);
-        Ok(out.stdout)
-    };
     assert_ne!(
-        reference("0")?,
-        reference("0.4")?,
+        ffmpeg_reference_rgba(&video, "0")?,
+        ffmpeg_reference_rgba(&video, "0.4")?,
         "fixture must change within the first GOP"
     );
     let key = decode_thumbnail_tile(&asset, None, 0, 0, None)?;
@@ -144,6 +145,19 @@ fn strict_iframe_thumbnails_cache_roundtrip_and_reopen_without_decode() -> TestR
         tile_path.extension().and_then(|value| value.to_str()),
         Some("tpack")
     );
+    Ok(())
+}
+
+#[test]
+fn strict_iframe_thumbnails_cache_reopen_and_batch_keyframes() -> TestResult {
+    let dir = TestDir::new("thumbnails-reopen")?;
+    let video = dir.join("clip.mp4");
+    encode_h264_fixture(&video)?;
+    let asset = probe_asset(&video)?;
+    let cache = ThumbnailCache::new(dir.join("cache"));
+    let first = decode_thumbnail_tile(&asset, None, 0, 0, Some(cache.clone()))?;
+    assert_eq!(first.decoded_keyframes, 1);
+    assert_eq!(first.entries[0].keyframe_pts_us, 0);
 
     // Reopening with the same cache must read the tile without decoding any keyframe.
     let second = decode_thumbnail_tile(&asset, None, 0, 600_000, Some(cache.clone()))?;
@@ -151,8 +165,11 @@ fn strict_iframe_thumbnails_cache_roundtrip_and_reopen_without_decode() -> TestR
     assert_eq!(second.cached_keyframes, 1);
     assert_eq!(second.entries.len(), 1);
     assert!(second.entries[0].from_cache);
-    assert_eq!(second.entries[0].keyframe_pts_us, entry.keyframe_pts_us);
-    assert_eq!(second.entries[0].tile.rgba, entry.tile.rgba);
+    assert_eq!(
+        second.entries[0].keyframe_pts_us,
+        first.entries[0].keyframe_pts_us
+    );
+    assert_eq!(second.entries[0].tile.rgba, first.entries[0].tile.rgba);
 
     // Multiple targets inside one GOP resolve to the same single keyframe tile.
     let batch = decode_thumbnail_tile(&asset, None, 0, 1_750_000, Some(cache))?;

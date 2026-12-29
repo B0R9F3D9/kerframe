@@ -1041,7 +1041,7 @@ async fn event_stream_wakes_for_silent_end_without_polling_and_ends_cleanly()
 }
 
 #[test]
-fn timeline_view_session_survives_navigation_edits_and_resets_on_project_load()
+fn timeline_view_session_fits_and_persists_seek_and_transport()
 -> Result<(), Box<dyn std::error::Error>> {
     let project = project_with_clips(Rational::new(30, 1), &[("clip", 0, 12_000_000)]);
     let mut app = test_app_with_project(project)?;
@@ -1056,7 +1056,6 @@ fn timeline_view_session_survives_navigation_edits_and_resets_on_project_load()
     assert_eq!(app.timeline_tool(), TimelineTool::Move);
     assert!(!app.can_undo());
     assert!(!app.can_redo());
-
     assert!(app.set_timeline_view(TimelineView {
         start_us: 1_000_000,
         span_us: 3_000_000
@@ -1085,8 +1084,20 @@ fn timeline_view_session_survives_navigation_edits_and_resets_on_project_load()
     assert_eq!(app.timeline_view(), manual);
     let _ = app.update(Message::TogglePlayback);
     assert_eq!(app.timeline_view(), manual);
-    let playhead = app.transport().playhead_us();
+    Ok(())
+}
 
+#[test]
+fn timeline_view_session_persists_edits_undo_redo_and_zoom()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = project_with_clips(Rational::new(30, 1), &[("clip", 0, 12_000_000)]);
+    let mut app = test_app_with_project(project)?;
+    assert!(app.set_timeline_view(TimelineView {
+        start_us: 1_000_000,
+        span_us: 3_000_000
+    }));
+    let manual = app.timeline_view();
+    let playhead = app.transport().playhead_us();
     app.apply_transaction(Transaction::new(
         "add overlay",
         EditSource::Human,
@@ -1106,7 +1117,14 @@ fn timeline_view_session_survives_navigation_edits_and_resets_on_project_load()
     assert!(app.timeline_view().span_us < manual.span_us);
     let _ = app.update(Message::TimelineFit);
     assert_eq!(app.timeline_view(), TimelineView::fit(12_000_000));
+    Ok(())
+}
 
+#[test]
+fn loading_project_resets_timeline_session_and_rejects_invalid_project()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = project_with_clips(Rational::new(30, 1), &[("clip", 0, 12_000_000)]);
+    let mut app = test_app_with_project(project)?;
     assert!(app.set_timeline_view(TimelineView {
         start_us: 1_000_000,
         span_us: 2_000_000
@@ -1178,9 +1196,7 @@ fn dismissing_rejected_cut_only_clears_the_banner() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-#[test]
-fn razor_split_uses_project_frame_grid_once_and_undo_redo_controls()
--> Result<(), Box<dyn std::error::Error>> {
+fn razor_clips_app() -> Result<(App, Rectangle, canvas::Cache), Box<dyn std::error::Error>> {
     let project = project_with_clips(
         Rational::new(30_000, 1_001),
         &[("clip-a", 0, 2_000_000), ("clip-b", 2_000_000, 2_000_000)],
@@ -1193,20 +1209,21 @@ fn razor_split_uses_project_frame_grid_once_and_undo_redo_controls()
         height: 300.0,
     };
     let cache = canvas::Cache::new();
-    let mut state = TimelineState::default();
     let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
     assert_eq!(app.timeline_tool(), TimelineTool::Razor);
+    Ok((app, bounds, cache))
+}
 
+#[test]
+fn razor_split_uses_project_frame_grid_once_and_undo_redo_controls()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, bounds, cache) = razor_clips_app()?;
+    let mut state = TimelineState::default();
     let viewport = app.timeline_view().viewport(bounds.width);
     let point_a = Point::new(bounds.x + viewport.time_to_x(1_000_000), bounds.y + 50.0);
     let program = timeline_program(&app, &cache);
     assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<Message>>::mouse_interaction(
-            &program,
-            &state,
-            bounds,
-            mouse::Cursor::Available(point_a),
-        ),
+        timeline_interaction(&program, &state, bounds, point_a),
         mouse::Interaction::Crosshair
     );
     let (message, status) =
@@ -1234,10 +1251,24 @@ fn razor_split_uses_project_frame_grid_once_and_undo_redo_controls()
     assert_eq!(clips[1].timeline_start, 1_001_000);
     assert_eq!(clips[1].timeline_end(), 2_000_000);
     assert_eq!(clips[2].id, ClipId::from("clip-b"));
+    Ok(())
+}
 
-    let release = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+#[test]
+fn razor_release_and_repeated_press_do_not_make_second_cut()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, bounds, cache) = razor_clips_app()?;
+    let mut state = TimelineState::default();
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let point_a = Point::new(bounds.x + viewport.time_to_x(1_000_000), bounds.y + 50.0);
+    let program = timeline_program(&app, &cache);
+    let (message, _) =
+        timeline_press(&program, &mut state, bounds, point_a).ok_or("razor press")?;
+    if let Some(message) = message {
+        let _ = app.update(message);
+    }
     assert!(
-        timeline_mouse_update(&program, &mut state, &release, bounds, point_a).is_none(),
+        timeline_release(&program, &mut state, bounds, point_a).is_none(),
         "release must not make a second cut"
     );
     assert_eq!(app.snapshot().revision(), 1);
@@ -1250,7 +1281,21 @@ fn razor_split_uses_project_frame_grid_once_and_undo_redo_controls()
     assert_eq!(status, iced::event::Status::Captured);
     assert_eq!(app.snapshot().revision(), 1);
     assert_eq!(app.engine.undo_depth(), 1);
+    Ok(())
+}
 
+#[test]
+fn razor_second_split_adds_cut_to_second_clip() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, bounds, cache) = razor_clips_app()?;
+    let mut state = TimelineState::default();
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let point_a = Point::new(bounds.x + viewport.time_to_x(1_000_000), bounds.y + 50.0);
+    let program = timeline_program(&app, &cache);
+    let (message, _) =
+        timeline_press(&program, &mut state, bounds, point_a).ok_or("razor press")?;
+    if let Some(message) = message {
+        let _ = app.update(message);
+    }
     let point_b = Point::new(bounds.x + viewport.time_to_x(3_000_000), bounds.y + 50.0);
     let program = timeline_program(&app, &cache);
     let (message, _) =
@@ -1268,7 +1313,24 @@ fn razor_split_uses_project_frame_grid_once_and_undo_redo_controls()
     assert_eq!(app.snapshot().revision(), 2);
     assert_eq!(app.engine.undo_depth(), 2);
     assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 4);
+    Ok(())
+}
 
+#[test]
+fn razor_undo_redo_restores_cuts_and_preserves_view_and_playhead()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, _bounds, _cache) = razor_clips_app()?;
+    let _ = app.update(Message::SplitClip {
+        clip_id: ClipId::from("clip-a"),
+        at_us: 1_001_000,
+    });
+    let _ = app.update(Message::SplitClip {
+        clip_id: ClipId::from("clip-b"),
+        at_us: 3_003_000,
+    });
+    assert_eq!(app.snapshot().revision(), 2);
+    assert_eq!(app.engine.undo_depth(), 2);
+    assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 4);
     assert!(app.set_timeline_view(TimelineView {
         start_us: 500_000,
         span_us: 4_000_000
@@ -1277,17 +1339,61 @@ fn razor_split_uses_project_frame_grid_once_and_undo_redo_controls()
     let manual = app.timeline_view();
     let playhead = app.transport().playhead_us();
     let _ = app.update(Message::Undo);
-    assert_eq!(app.snapshot().revision(), 3);
-    assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 3);
-    assert!(app.can_undo());
-    assert!(app.can_redo());
-    assert_eq!(app.timeline_view(), manual);
-    assert_eq!(app.transport().playhead_us(), playhead);
+    assert_eq!(
+        (
+            app.snapshot().revision(),
+            app.snapshot().project().timeline.tracks[0].clips.len(),
+            app.can_undo(),
+            app.can_redo(),
+            app.timeline_view(),
+            app.transport().playhead_us(),
+        ),
+        (3, 3, true, true, manual, playhead)
+    );
+    let _ = app.update(Message::Undo);
+    assert_eq!(
+        (
+            app.snapshot().revision(),
+            app.snapshot().project().timeline.tracks[0].clips.len(),
+            app.can_undo(),
+            app.can_redo(),
+        ),
+        (4, 2, false, true)
+    );
+    let _ = app.update(Message::Redo);
+    let _ = app.update(Message::Redo);
+    assert_eq!(
+        (
+            app.snapshot().revision(),
+            app.snapshot().project().timeline.tracks[0].clips.len(),
+            app.can_undo(),
+            app.can_redo(),
+            app.action_error(),
+            app.timeline_view(),
+            app.transport().playhead_us(),
+        ),
+        (6, 4, true, false, None, manual, playhead)
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_undo_redo_and_invalid_split_preserve_revision() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (mut app, _bounds, _cache) = razor_clips_app()?;
+    let _ = app.update(Message::SplitClip {
+        clip_id: ClipId::from("clip-a"),
+        at_us: 1_001_000,
+    });
+    let _ = app.update(Message::SplitClip {
+        clip_id: ClipId::from("clip-b"),
+        at_us: 3_003_000,
+    });
+    assert_eq!(app.snapshot().revision(), 2);
+    let _ = app.update(Message::Undo);
     let _ = app.update(Message::Undo);
     assert_eq!(app.snapshot().revision(), 4);
-    assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 2);
     assert!(!app.can_undo());
-    assert!(app.can_redo());
     let _ = app.update(Message::Undo);
     assert_eq!(app.snapshot().revision(), 4);
     assert!(
@@ -1295,16 +1401,8 @@ fn razor_split_uses_project_frame_grid_once_and_undo_redo_controls()
             .is_some_and(|error| error.contains("Undo failed"))
     );
     let _ = app.update(Message::Redo);
-    assert_eq!(app.snapshot().revision(), 5);
-    assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 3);
-    assert!(app.can_undo());
-    assert!(app.can_redo());
-    assert!(app.action_error().is_none());
-    assert_eq!(app.timeline_view(), manual);
-    assert_eq!(app.transport().playhead_us(), playhead);
     let _ = app.update(Message::Redo);
     assert_eq!(app.snapshot().revision(), 6);
-    assert_eq!(app.snapshot().project().timeline.tracks[0].clips.len(), 4);
     assert!(!app.can_redo());
     let _ = app.update(Message::Redo);
     assert_eq!(app.snapshot().revision(), 6);
@@ -1327,9 +1425,7 @@ fn razor_split_uses_project_frame_grid_once_and_undo_redo_controls()
     Ok(())
 }
 
-#[test]
-fn razor_hit_testing_rejects_seams_empty_outside_locked_and_keeps_ruler_scrub()
--> Result<(), Box<dyn std::error::Error>> {
+fn razor_hit_app() -> Result<(App, Rectangle, canvas::Cache), Box<dyn std::error::Error>> {
     let mut project = project_with_clips(
         Rational::new(30, 1),
         &[("left", 0, 2_000_000), ("right", 2_000_000, 2_000_000)],
@@ -1343,12 +1439,16 @@ fn razor_hit_testing_rejects_seams_empty_outside_locked_and_keeps_ruler_scrub()
         height: 300.0,
     };
     let cache = canvas::Cache::new();
-    let mut state = TimelineState::default();
     let _ = app.update(Message::SetTimelineTool(TimelineTool::Razor));
+    Ok((app, bounds, cache))
+}
+
+#[test]
+fn razor_rejects_seam_empty_and_outside_presses() -> Result<(), Box<dyn std::error::Error>> {
+    let (app, bounds, cache) = razor_hit_app()?;
+    let mut state = TimelineState::default();
     let viewport = app.timeline_view().viewport(bounds.width);
     let track0_y = bounds.y + 106.0;
-    let track1_y = bounds.y + 50.0;
-
     let seam_x = bounds.x + viewport.time_to_x(2_000_000);
     let program = timeline_program(&app, &cache);
     let (message, status) =
@@ -1376,7 +1476,18 @@ fn razor_hit_testing_rejects_seams_empty_outside_locked_and_keeps_ruler_scrub()
     );
     assert_eq!(app.snapshot().revision(), 0);
     assert_eq!(app.engine.undo_depth(), 0);
+    Ok(())
+}
 
+#[test]
+fn razor_locked_tracks_report_not_allowed_and_block_splits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, bounds, cache) = razor_hit_app()?;
+    let mut state = TimelineState::default();
+    let viewport = app.timeline_view().viewport(bounds.width);
+    let track0_y = bounds.y + 106.0;
+    let track1_y = bounds.y + 50.0;
+    let seam_x = bounds.x + viewport.time_to_x(2_000_000);
     app.set_track_locked(TrackId::from("t1"), true);
     let _ = app.update(Message::SplitClip {
         clip_id: ClipId::from("left"),
@@ -1390,12 +1501,7 @@ fn razor_hit_testing_rejects_seams_empty_outside_locked_and_keeps_ruler_scrub()
     assert_eq!(message, None);
     assert_eq!(status, iced::event::Status::Captured);
     assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<Message>>::mouse_interaction(
-            &program,
-            &state,
-            bounds,
-            mouse::Cursor::Available(left_point),
-        ),
+        timeline_interaction(&program, &state, bounds, left_point),
         mouse::Interaction::NotAllowed
     );
     assert_eq!(app.snapshot().revision(), 1);
@@ -1421,7 +1527,15 @@ fn razor_hit_testing_rejects_seams_empty_outside_locked_and_keeps_ruler_scrub()
         let _ = app.update(message);
     }
     assert_eq!(app.snapshot().revision(), 5);
+    Ok(())
+}
 
+#[test]
+fn razor_and_move_ruler_scrub_track_playhead_without_edit_revision()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, bounds, cache) = razor_hit_app()?;
+    let mut state = TimelineState::default();
+    let viewport = app.timeline_view().viewport(bounds.width);
     let ruler_y = bounds.y + 10.0;
     let program = timeline_program(&app, &cache);
     let ruler_point = Point::new(bounds.x + viewport.time_to_x(1_500_000), ruler_y);
@@ -1430,12 +1544,10 @@ fn razor_hit_testing_rejects_seams_empty_outside_locked_and_keeps_ruler_scrub()
     assert_eq!(message, None);
     assert_eq!(status, iced::event::Status::Captured);
     assert_eq!(app.transport().playhead_us(), 1_500_000);
-    assert_eq!(app.snapshot().revision(), 5);
-    let release = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
-    let (message, status) = timeline_mouse_update(
+    assert_eq!(app.snapshot().revision(), 0);
+    let (message, status) = timeline_release(
         &program,
         &mut state,
-        &release,
         bounds,
         Point::new(bounds.x + viewport.time_to_x(3_000_000), ruler_y),
     )
@@ -1450,12 +1562,7 @@ fn razor_hit_testing_rejects_seams_empty_outside_locked_and_keeps_ruler_scrub()
     let program = timeline_program(&app, &cache);
     let point = Point::new(bounds.x + viewport.time_to_x(500_000), ruler_y);
     assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<Message>>::mouse_interaction(
-            &program,
-            &state,
-            bounds,
-            mouse::Cursor::Available(point),
-        ),
+        timeline_interaction(&program, &state, bounds, point),
         mouse::Interaction::ResizingHorizontally
     );
     let (message, status) =
@@ -1463,14 +1570,9 @@ fn razor_hit_testing_rejects_seams_empty_outside_locked_and_keeps_ruler_scrub()
     assert_eq!(message, None);
     assert_eq!(status, iced::event::Status::Captured);
     assert_eq!(app.transport().playhead_us(), 500_000);
-    assert_eq!(app.snapshot().revision(), 5);
+    assert_eq!(app.snapshot().revision(), 0);
     assert_eq!(
-        <TimelineProgram<'_> as canvas::Program<Message>>::mouse_interaction(
-            &program,
-            &state,
-            bounds,
-            mouse::Cursor::Available(point),
-        ),
+        timeline_interaction(&program, &state, bounds, point),
         mouse::Interaction::ResizingHorizontally
     );
     Ok(())

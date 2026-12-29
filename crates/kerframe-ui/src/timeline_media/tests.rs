@@ -9,15 +9,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kerframe_core::{
-    Asset, AssetId, AssetStatus, CanvasSettings, Clip, ClipId, Project, TimeRemap, Track, TrackId,
-    TrackKind, WaveformStyle,
+    Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, CanvasSettings, Clip, ClipId, Project,
+    TimeRemap, Track, TrackId, TrackKind, WaveformStyle,
 };
 use kerframe_media::{
     AssetFingerprint, PeakBlock, PeaksHeader, PeaksLevel, ThumbnailBatchResult, ThumbnailEntry,
     ThumbnailTile, asset_from_probe, probe_file,
 };
 
-use super::TimelineMediaService;
+use super::{
+    AssetMediaState, PeaksLevelKey, PendingPeak, PendingThumbnail, TimelineGpuFrame,
+    TimelineMediaService, TimelineMediaState,
+};
 use crate::timeline::TimelineViewport;
 
 fn fixture_audio_path() -> PathBuf {
@@ -187,87 +190,75 @@ fn service_starts_empty_and_resets_session() {
     assert_eq!(service.pending_counts(), (0, 0));
 }
 
-#[test]
-fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
-    let Ok(dir) = tempfile::tempdir() else {
-        return;
-    };
-    let Some(video_path) = make_video_fixture(dir.path()) else {
-        return;
-    };
-    let audio_path = fixture_audio_path();
-    if !audio_path.is_file() {
-        return;
+struct RealMediaFixture {
+    _dir: tempfile::TempDir,
+    cache_root: PathBuf,
+    project: Project,
+    snapshot: kerframe_core::ProjectSnapshot,
+    tokens: crate::theme::ThemeTokens,
+    viewport: TimelineViewport,
+    video_path: PathBuf,
+}
+
+impl RealMediaFixture {
+    fn new() -> Option<Self> {
+        let dir = tempfile::tempdir().ok()?;
+        let video_path = make_video_fixture(dir.path())?;
+        let audio_path = fixture_audio_path();
+        if !audio_path.is_file() {
+            return None;
+        }
+        let video_asset = online_asset("video", &video_path)?;
+        let audio_asset = online_asset("audio", &audio_path)?;
+        let audio_stream = audio_asset
+            .metadata
+            .audio_streams
+            .last()
+            .map(|stream| stream.stream_index)
+            .unwrap_or(0);
+        let mut project = Project::new(CanvasSettings::default());
+        project
+            .assets
+            .insert(video_asset.id.clone(), Arc::new(video_asset.clone()));
+        project
+            .assets
+            .insert(audio_asset.id.clone(), Arc::new(audio_asset.clone()));
+        let mut video_track = Track::new(TrackId::from("v1"), TrackKind::Video, "Video");
+        video_track.push_clip(Clip::new_media(
+            ClipId::from("vclip"),
+            video_asset.id,
+            0,
+            0,
+            2_000_000,
+        ));
+        let mut audio_track = Track::new(TrackId::from("a1"), TrackKind::Audio, "Audio");
+        let mut audio_clip =
+            Clip::new_media(ClipId::from("aclip"), audio_asset.id, 0, 0, 3_000_000);
+        audio_clip.audio.stream_index = audio_stream;
+        audio_track.push_clip(audio_clip);
+        project.push_track(video_track);
+        project.push_track(audio_track);
+        let viewport = TimelineViewport::new(0, 3_000_000, 800.0).expect("viewport");
+        let cache_root = dir.path().join("cache");
+        let snapshot = kerframe_core::ProjectSnapshot::new(0, project.clone());
+        let registry = crate::theme::ThemeRegistry::builtin();
+        let tokens = registry
+            .resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())
+            .expect("tokens");
+        Some(Self {
+            _dir: dir,
+            cache_root,
+            project,
+            snapshot,
+            tokens,
+            viewport,
+            video_path,
+        })
     }
-    let Some(video_asset) = online_asset("video", &video_path) else {
-        return;
-    };
-    let Some(audio_asset) = online_asset("audio", &audio_path) else {
-        return;
-    };
-    let audio_stream = audio_asset
-        .metadata
-        .audio_streams
-        .last()
-        .map(|stream| stream.stream_index)
-        .unwrap_or(0);
-    let mut project = Project::new(CanvasSettings::default());
-    project
-        .assets
-        .insert(video_asset.id.clone(), Arc::new(video_asset.clone()));
-    project
-        .assets
-        .insert(audio_asset.id.clone(), Arc::new(audio_asset.clone()));
-    let mut video_track = Track::new(TrackId::from("v1"), TrackKind::Video, "Video");
-    video_track.push_clip(Clip::new_media(
-        ClipId::from("vclip"),
-        video_asset.id,
-        0,
-        0,
-        2_000_000,
-    ));
-    let mut audio_track = Track::new(TrackId::from("a1"), TrackKind::Audio, "Audio");
-    let mut audio_clip = Clip::new_media(ClipId::from("aclip"), audio_asset.id, 0, 0, 3_000_000);
-    audio_clip.audio.stream_index = audio_stream;
-    audio_track.push_clip(audio_clip);
-    project.push_track(video_track);
-    project.push_track(audio_track);
-    let viewport = TimelineViewport::new(0, 3_000_000, 800.0).expect("viewport");
-    let cache_root = dir.path().join("cache");
-    let service = TimelineMediaService::with_cache_root(&cache_root, 1);
-    let deadline = crate::test_support::deadline(Duration::from_secs(30));
-    let snapshot = kerframe_core::ProjectSnapshot::new(0, project.clone());
-    let registry = crate::theme::ThemeRegistry::builtin();
-    let tokens = registry
-        .resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())
-        .expect("tokens");
-    let ready = pump_until(&service, &project, &viewport, &deadline, || {
-        let frame = service.build_gpu_frame(&snapshot, &tokens, &viewport, 800.0, 300.0);
-        frame.peaks.as_ref().is_some_and(|peaks| peaks.count() > 0)
-            && frame
-                .filmstrip
-                .as_ref()
-                .is_some_and(|filmstrip| !filmstrip.tiles().is_empty())
-    });
-    assert!(ready, "visible peaks and filmstrip tiles must arrive");
-    // A 1px resize changes slot durations/targets; cached keyframes already in the atlas must
-    // be drawn immediately without cancelling/restarting thumbnail workers or rereading .tpack.
-    let resized_viewport = TimelineViewport::new(0, 3_000_000, 801.0).expect("resized viewport");
-    service.sync_visible(1, &project, None, &resized_viewport, 801.0, 300.0, 1.0, 1.0);
-    assert_eq!(
-        service.pending_counts().1,
-        0,
-        "resize within cached keyframes must not schedule new thumbnail batches"
-    );
-    let resized = service.build_gpu_frame(&snapshot, &tokens, &resized_viewport, 801.0, 300.0);
-    assert!(
-        resized
-            .filmstrip
-            .as_ref()
-            .is_some_and(|filmstrip| !filmstrip.tiles().is_empty()),
-        "filmstrip stays visible after resize"
-    );
-    let tiles: Vec<PathBuf> = std::fs::read_dir(cache_root.join("thumbnails"))
+}
+
+fn tpack_paths(cache_root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(cache_root.join("thumbnails"))
         .map(|entries| {
             entries
                 .flatten()
@@ -275,35 +266,64 @@ fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
                 .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("tpack"))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn filmstrip_ready(frame: &TimelineGpuFrame) -> bool {
+    frame
+        .filmstrip
+        .as_ref()
+        .is_some_and(|filmstrip| !filmstrip.tiles().is_empty())
+}
+
+#[test]
+fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
+    let Some(fixture) = RealMediaFixture::new() else {
+        return;
+    };
+    let cache_root = &fixture.cache_root;
+    let project = &fixture.project;
+    let snapshot = &fixture.snapshot;
+    let tokens = &fixture.tokens;
+    let viewport = &fixture.viewport;
+    let service = TimelineMediaService::with_cache_root(cache_root, 1);
+    let deadline = crate::test_support::deadline(Duration::from_secs(30));
+    let ready = pump_until(&service, project, viewport, &deadline, || {
+        let frame = service.build_gpu_frame(snapshot, tokens, viewport, 800.0, 300.0);
+        frame.peaks.as_ref().is_some_and(|peaks| peaks.count() > 0) && filmstrip_ready(&frame)
+    });
+    assert!(ready, "visible peaks and filmstrip tiles must arrive");
+    // A 1px resize changes slot durations/targets; cached keyframes already in the atlas must
+    // be drawn immediately without cancelling/restarting thumbnail workers or rereading .tpack.
+    let resized_viewport = TimelineViewport::new(0, 3_000_000, 801.0).expect("resized viewport");
+    service.sync_visible(1, project, None, &resized_viewport, 801.0, 300.0, 1.0, 1.0);
+    assert_eq!(
+        service.pending_counts().1,
+        0,
+        "resize within cached keyframes must not schedule new thumbnail batches"
+    );
+    let resized = service.build_gpu_frame(snapshot, tokens, &resized_viewport, 801.0, 300.0);
+    assert!(
+        filmstrip_ready(&resized),
+        "filmstrip stays visible after resize"
+    );
+    let tiles = tpack_paths(cache_root);
     assert!(!tiles.is_empty(), ".tpack cache files must be written");
 
     // Project switch with the same clip/asset IDs resets the in-memory state and forces a
     // fresh fingerprint discovery/load; stale results cannot populate the new session.
-    let service_b = TimelineMediaService::with_cache_root(&cache_root, 2);
+    let service_b = TimelineMediaService::with_cache_root(cache_root, 2);
     service_b.reset_project(2);
     let deadline = crate::test_support::deadline(Duration::from_secs(30));
-    let ready_b = pump_until(&service_b, &project, &viewport, &deadline, || {
-        let frame = service_b.build_gpu_frame(&snapshot, &tokens, &viewport, 800.0, 300.0);
-        frame
-            .filmstrip
-            .as_ref()
-            .is_some_and(|filmstrip| !filmstrip.tiles().is_empty())
+    let ready_b = pump_until(&service_b, project, viewport, &deadline, || {
+        let frame = service_b.build_gpu_frame(snapshot, tokens, viewport, 800.0, 300.0);
+        filmstrip_ready(&frame)
     });
     assert!(
         ready_b,
         "reopen project should reuse .tpack without failing"
     );
-    let tpack_count_after_reopen = std::fs::read_dir(cache_root.join("thumbnails"))
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    entry.path().extension().and_then(|value| value.to_str()) == Some("tpack")
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let tpack_count_after_reopen = tpack_paths(cache_root).len();
     assert_eq!(
         tpack_count_after_reopen,
         tiles.len(),
@@ -312,8 +332,8 @@ fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
 
     // Replacing the source file under the same AssetId invalidates the cached fingerprint
     // and requests new `.tpack` tiles instead of reusing the old source's tiles.
-    let replacement_path = dir.path().join("timeline-video-replacement.mp4");
-    std::fs::copy(&video_path, &replacement_path).expect("copy video fixture");
+    let replacement_path = fixture._dir.path().join("timeline-video-replacement.mp4");
+    std::fs::copy(&fixture.video_path, &replacement_path).expect("copy video fixture");
     let Some(replacement_asset) = online_asset("video", &replacement_path) else {
         return;
     };
@@ -323,27 +343,15 @@ fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
         .insert(replacement_asset.id.clone(), Arc::new(replacement_asset));
     let replaced_snapshot = kerframe_core::ProjectSnapshot::new(1, replaced.clone());
     let deadline = crate::test_support::deadline(Duration::from_secs(30));
-    let ready_replaced = pump_until(&service_b, &replaced, &viewport, &deadline, || {
-        let frame = service_b.build_gpu_frame(&replaced_snapshot, &tokens, &viewport, 800.0, 300.0);
-        frame
-            .filmstrip
-            .as_ref()
-            .is_some_and(|filmstrip| !filmstrip.tiles().is_empty())
+    let ready_replaced = pump_until(&service_b, &replaced, viewport, &deadline, || {
+        let frame = service_b.build_gpu_frame(&replaced_snapshot, tokens, viewport, 800.0, 300.0);
+        filmstrip_ready(&frame)
     });
     assert!(
         ready_replaced,
         "replacement source must invalidate old tiles"
     );
-    let tpack_count_after_replace = std::fs::read_dir(cache_root.join("thumbnails"))
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    entry.path().extension().and_then(|value| value.to_str()) == Some("tpack")
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let tpack_count_after_replace = tpack_paths(cache_root).len();
     assert!(
         tpack_count_after_replace > tiles.len(),
         "new fingerprint must produce a fresh .tpack key"
@@ -358,7 +366,7 @@ fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
         missing_assets.insert(id.clone(), Arc::new(asset));
     }
     missing.assets = missing_assets;
-    service_b.sync_visible(2, &missing, None, &viewport, 800.0, 300.0, 1.0, 1.0);
+    service_b.sync_visible(2, &missing, None, viewport, 800.0, 300.0, 1.0, 1.0);
     assert_eq!(service_b.pending_counts(), (0, 0));
 }
 
@@ -511,86 +519,107 @@ fn prune_acked_tile_updates_drops_snapshot_tile_copies_after_upload() {
     assert!(state.atlas_snapshot.tiles.is_empty());
 }
 
+struct TenTrackFixture {
+    snapshot: kerframe_core::ProjectSnapshot,
+    tokens: crate::theme::ThemeTokens,
+    service: TimelineMediaService,
+}
+
+impl TenTrackFixture {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let asset_id = AssetId::from("tone");
+        let mut project = Project::new(CanvasSettings::default());
+        let mut asset = Asset::new(
+            asset_id.clone(),
+            AssetKind::Audio,
+            "tone.wav",
+            "",
+            AssetMetadata {
+                duration_us: 12_000_000,
+                ..AssetMetadata::default()
+            },
+        );
+        asset.status = AssetStatus::Online;
+        project.assets.insert(asset_id.clone(), Arc::new(asset));
+        for index in 0..10usize {
+            let mut track = Track::new(
+                TrackId::from(format!("a{index}")),
+                TrackKind::Audio,
+                format!("Audio {index}"),
+            );
+            track.push_clip(Clip::new_media(
+                ClipId::from(format!("clip-{index}")),
+                asset_id.clone(),
+                0,
+                0,
+                12_000_000,
+            ));
+            project.push_track(track);
+        }
+        let snapshot = kerframe_core::ProjectSnapshot::new(1, project);
+        let registry = crate::theme::ThemeRegistry::builtin();
+        let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())?;
+        let service = TimelineMediaService::new();
+        {
+            let mut state = service.inner.state.lock().map_err(|_| "state poisoned")?;
+            state.session = 1;
+            let mut asset_state = AssetMediaState::new(1);
+            asset_state.fingerprint = Some(AssetFingerprint(42));
+            let blocks: Vec<PeakBlock> = (0..1200)
+                .map(|index| {
+                    let bar = index as i16;
+                    PeakBlock::new(-(bar % 7) * 3000, (bar % 5) * 4000)
+                })
+                .collect();
+            asset_state.peaks.insert(
+                PeaksLevelKey {
+                    stream_index: 0,
+                    step_ms: super::TIMELINE_PEAK_STEP_MS,
+                    desired_level: 0,
+                },
+                Arc::new(PeaksLevel {
+                    asset_fingerprint: AssetFingerprint(42),
+                    header: PeaksHeader {
+                        version: 1,
+                        header_size: 72,
+                        step_ms: super::TIMELINE_PEAK_STEP_MS,
+                        count: 1200,
+                        level_count: 1,
+                        channels: 2,
+                        sample_rate: 48_000,
+                        path_hash: [0; 8],
+                        file_size: 1,
+                        mtime_ns: 0,
+                        dev: 0,
+                        ino: 0,
+                        total_samples: 576_000,
+                    },
+                    level: 0,
+                    blocks,
+                }),
+            );
+            state.states.insert(asset_id, asset_state);
+        }
+        Ok(Self {
+            snapshot,
+            tokens,
+            service,
+        })
+    }
+
+    fn frame(&self, viewport: &TimelineViewport) -> Arc<TimelineGpuFrame> {
+        self.service
+            .build_gpu_frame(&self.snapshot, &self.tokens, viewport, 1200.0, 600.0)
+    }
+}
+
 #[test]
 fn ten_zoomed_audio_tracks_emit_one_bounded_instanced_peak_frame()
 -> Result<(), Box<dyn std::error::Error>> {
-    use super::{AssetMediaState, PeaksLevelKey};
-    use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata};
-    use kerframe_media::{AssetFingerprint, PeakBlock, PeaksHeader, PeaksLevel};
-
-    let asset_id = AssetId::from("tone");
-    let mut project = Project::new(CanvasSettings::default());
-    let mut asset = Asset::new(
-        asset_id.clone(),
-        AssetKind::Audio,
-        "tone.wav",
-        "",
-        AssetMetadata {
-            duration_us: 12_000_000,
-            ..AssetMetadata::default()
-        },
-    );
-    asset.status = AssetStatus::Online;
-    project.assets.insert(asset_id.clone(), Arc::new(asset));
-    for index in 0..10usize {
-        let mut track = Track::new(
-            TrackId::from(format!("a{index}")),
-            TrackKind::Audio,
-            format!("Audio {index}"),
-        );
-        track.push_clip(Clip::new_media(
-            ClipId::from(format!("clip-{index}")),
-            asset_id.clone(),
-            0,
-            0,
-            12_000_000,
-        ));
-        project.push_track(track);
-    }
-    let snapshot = kerframe_core::ProjectSnapshot::new(1, project);
-    let registry = crate::theme::ThemeRegistry::builtin();
-    let tokens = registry.resolve(crate::theme::DEFAULT_THEME_ID, &Default::default())?;
-    let service = TimelineMediaService::new();
-    {
-        let mut state = service.inner.state.lock().map_err(|_| "state poisoned")?;
-        state.session = 1;
-        let mut asset_state = AssetMediaState::new(1);
-        asset_state.fingerprint = Some(AssetFingerprint(42));
-        let blocks: Vec<PeakBlock> = (0..1200)
-            .map(|index| PeakBlock::new(-(index % 7) as i16 * 3000, (index % 5) as i16 * 4000))
-            .collect();
-        asset_state.peaks.insert(
-            PeaksLevelKey {
-                stream_index: 0,
-                step_ms: super::TIMELINE_PEAK_STEP_MS,
-                desired_level: 0,
-            },
-            Arc::new(PeaksLevel {
-                asset_fingerprint: AssetFingerprint(42),
-                header: PeaksHeader {
-                    version: 1,
-                    header_size: 72,
-                    step_ms: super::TIMELINE_PEAK_STEP_MS,
-                    count: 1200,
-                    level_count: 1,
-                    channels: 2,
-                    sample_rate: 48_000,
-                    path_hash: [0; 8],
-                    file_size: 1,
-                    mtime_ns: 0,
-                    dev: 0,
-                    ino: 0,
-                    total_samples: 576_000,
-                },
-                level: 0,
-                blocks,
-            }),
-        );
-        state.states.insert(asset_id, asset_state);
-    }
+    let fixture = TenTrackFixture::new()?;
     // Zoom to the full 12s clip over 1200px: 1200 10ms bars per track, 10 tracks.
     let viewport = TimelineViewport::new(0, 12_000_000, 1200.0)?;
-    let frame = service.build_gpu_frame(&snapshot, &tokens, &viewport, 1200.0, 600.0);
+    let frame = fixture.frame(&viewport);
     let peaks = frame.peaks.as_ref().ok_or("peaks primitive")?;
     assert_eq!(peaks.count(), 12_000);
     assert_eq!(peaks.bars().len(), 12_000);
@@ -601,17 +630,23 @@ fn ten_zoomed_audio_tracks_emit_one_bounded_instanced_peak_frame()
             && bar.rect[2] <= 1.001),
         "instanced bars stay inside clip/viewport bounds"
     );
-    let cached = service.build_gpu_frame(&snapshot, &tokens, &viewport, 1200.0, 600.0);
+    let cached = fixture.frame(&viewport);
     assert!(
         Arc::ptr_eq(&frame, &cached),
         "unchanged zoom/viewport reuses the cached GPU frame without re-encoding"
     );
-    let mut recolored = tokens.clone();
+    let mut recolored = fixture.tokens.clone();
     recolored.nle.waveform_fill.a ^= 1;
-    let changed = service.build_gpu_frame(&snapshot, &recolored, &viewport, 1200.0, 600.0);
+    let changed =
+        fixture
+            .service
+            .build_gpu_frame(&fixture.snapshot, &recolored, &viewport, 1200.0, 600.0);
     assert!(!Arc::ptr_eq(&frame, &changed));
-    service.set_waveform_style(WaveformStyle::Rectified);
-    let rectified = service.build_gpu_frame(&snapshot, &recolored, &viewport, 1200.0, 600.0);
+    fixture.service.set_waveform_style(WaveformStyle::Rectified);
+    let rectified =
+        fixture
+            .service
+            .build_gpu_frame(&fixture.snapshot, &recolored, &viewport, 1200.0, 600.0);
     assert!(
         !Arc::ptr_eq(&changed, &rectified),
         "waveform style change invalidates the cached GPU frame"
@@ -623,12 +658,22 @@ fn ten_zoomed_audio_tracks_emit_one_bounded_instanced_peak_frame()
             .map(crate::gpu_primitives::PeaksPrimitive::style),
         Some(WaveformStyle::Rectified)
     );
-    let rectified_cached = service.build_gpu_frame(&snapshot, &recolored, &viewport, 1200.0, 600.0);
+    let rectified_cached =
+        fixture
+            .service
+            .build_gpu_frame(&fixture.snapshot, &recolored, &viewport, 1200.0, 600.0);
     assert!(Arc::ptr_eq(&rectified, &rectified_cached));
-    service.set_waveform_style(WaveformStyle::Bipolar);
+    Ok(())
+}
+
+#[test]
+fn zoomed_audio_peak_frame_tracks_bar_count_and_track_height_changes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = TenTrackFixture::new()?;
+    fixture.service.set_waveform_style(WaveformStyle::Bipolar);
     // Zoomed in to 1s over 1200px: only 100 source bars per track are encoded (1000 total).
     let zoomed = TimelineViewport::new(0, 1_000_000, 1200.0)?;
-    let frame = service.build_gpu_frame(&snapshot, &tokens, &zoomed, 1200.0, 600.0);
+    let frame = fixture.frame(&zoomed);
     assert_eq!(
         frame
             .peaks
@@ -639,19 +684,18 @@ fn ten_zoomed_audio_tracks_emit_one_bounded_instanced_peak_frame()
     // Track height changes must invalidate the GPU frame even when canvas bounds, zoom and
     // project revision stay identical.
     let taller = zoomed.with_track_heights(vec![84.0; 10]);
-    let taller_frame = service.build_gpu_frame(&snapshot, &tokens, &taller, 1200.0, 600.0);
+    let taller_frame = fixture.frame(&taller);
     assert!(
         !Arc::ptr_eq(&frame, &taller_frame),
         "changed per-track heights must rebuild the cached peaks/filmstrip frame"
     );
-    let taller_cached = service.build_gpu_frame(&snapshot, &tokens, &taller, 1200.0, 600.0);
+    let taller_cached = fixture.frame(&taller);
     assert!(
         Arc::ptr_eq(&taller_frame, &taller_cached),
         "unchanged per-track heights must reuse the cached frame"
     );
     let even_taller = zoomed.with_track_heights(vec![140.0; 10]);
-    let even_taller_frame =
-        service.build_gpu_frame(&snapshot, &tokens, &even_taller, 1200.0, 600.0);
+    let even_taller_frame = fixture.frame(&even_taller);
     assert!(
         !Arc::ptr_eq(&taller_frame, &even_taller_frame),
         "different per-track heights at the same bounds must not reuse the cached frame"
@@ -660,11 +704,8 @@ fn ten_zoomed_audio_tracks_emit_one_bounded_instanced_peak_frame()
 }
 
 #[test]
-fn stale_session_generation_and_fingerprint_results_are_discarded()
+fn stale_thumbnail_session_generation_and_fingerprint_results_are_discarded()
 -> Result<(), Box<dyn std::error::Error>> {
-    use super::{
-        AssetMediaState, PeaksLevelKey, PendingPeak, PendingThumbnail, TimelineMediaState,
-    };
     let asset_id = AssetId::from("asset");
     let fingerprint = AssetFingerprint(10);
     let tile = Arc::new(ThumbnailTile {
@@ -754,9 +795,16 @@ fn stale_session_generation_and_fingerprint_results_are_discarded()
         replaced.generation, 3,
         "fingerprint mismatch bumps generation"
     );
-    assert!(!state.wanted_thumbnails.contains(&(asset_id.clone(), 0)));
+    assert!(!state.wanted_thumbnails.contains(&(asset_id, 0)));
+    Ok(())
+}
 
-    // Peaks follow the same session/generation guards.
+#[test]
+fn stale_peak_session_generation_and_fingerprint_results_are_discarded()
+-> Result<(), Box<dyn std::error::Error>> {
+    let asset_id = AssetId::from("asset");
+    let fingerprint = AssetFingerprint(10);
+    let old = AssetFingerprint(9);
     let key = PeaksLevelKey {
         stream_index: 0,
         step_ms: 10,

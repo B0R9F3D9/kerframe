@@ -3,6 +3,7 @@ use super::{
     F, Fill, M, Page, Theme, View, action, container, pick, reset, row, segments, style, text,
     toggle,
 };
+use kerframe_core::ToastPosition::*;
 use kerframe_core::WaveformStyle;
 fn title(id: &str) -> String {
     id.split('-')
@@ -20,6 +21,12 @@ fn title(id: &str) -> String {
         .join(" ")
 }
 pub(super) fn view(p: &mut Page<'_>) {
+    theme_section(p);
+    typography_section(p);
+    timeline_section(p);
+}
+
+fn theme_section(p: &mut Page<'_>) {
     let (a, t) = (p.a, p.t);
     let x = &a.draft.appearance;
     let d = p.defaults.appearance.clone();
@@ -57,7 +64,6 @@ pub(super) fn view(p: &mut Page<'_>) {
         ),
         toggle(t, a.draft.lock_viewport_neutral, M::SetLockViewportNeutral),
     );
-    use kerframe_core::ToastPosition::*;
     let positions = [
         TopLeft,
         TopCenter,
@@ -94,6 +100,10 @@ pub(super) fn view(p: &mut Page<'_>) {
             240.,
         ),
     );
+}
+
+fn typography_section(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
     p.group("Typography & Density");
     p.field(
         "UI scale",
@@ -149,6 +159,12 @@ pub(super) fn view(p: &mut Page<'_>) {
         F::BaseFontSize,
         numeric_stepper(a, t, F::BaseFontSize, "px"),
     );
+}
+
+fn timeline_section(p: &mut Page<'_>) {
+    let (a, t) = (p.a, p.t);
+    let x = &a.draft.appearance;
+    let d = p.defaults.appearance.clone();
     p.group("Timeline Display");
     p.row(
         "Filmstrip thumbnails",
@@ -202,6 +218,7 @@ pub(super) fn view(p: &mut Page<'_>) {
         }
     }
 }
+
 fn button_chip<'a>(t: &'a Theme, id: &'a str) -> View<'a> {
     iced::widget::button(container(text(format!("{id}  ×")).size(12. * t.ui_scale)).center_y(Fill))
         .height(28. * t.ui_scale)

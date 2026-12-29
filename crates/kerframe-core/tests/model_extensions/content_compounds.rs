@@ -1,7 +1,15 @@
 use super::support::*;
 
+fn clip_assets() -> Vec<Asset> {
+    vec![video_asset("v1", 10_000_000), audio_asset("a1", 10_000_000)]
+}
+
+fn compound_assets() -> Vec<Asset> {
+    vec![video_asset("v1", 10_000_000)]
+}
+
 #[test]
-fn clip_content_serde_and_track_compatibility() {
+fn clip_content_serde_roundtrip() {
     let adjustment = Clip::new_adjustment(ClipId::from("adj"), 0, 1_000_000);
     let json = serde_json::to_value(&adjustment).unwrap();
     assert_eq!(json["content"]["kind"], "adjustment");
@@ -28,14 +36,15 @@ fn clip_content_serde_and_track_compatibility() {
         serde_json::json!({"kind": "compound", "compound_id": "c1"})
     );
     assert_eq!(serde_json::from_value::<Clip>(json).unwrap(), compound);
+}
 
-    // Media compatibility.
-    let assets = || vec![video_asset("v1", 10_000_000), audio_asset("a1", 10_000_000)];
+#[test]
+fn media_clips_match_track_kinds() {
     assert!(
         simple_project(
             media_clip("m", "v1", 0, 0, 1_000_000),
             TrackKind::Video,
-            assets()
+            clip_assets()
         )
         .validate()
         .is_ok()
@@ -44,7 +53,7 @@ fn clip_content_serde_and_track_compatibility() {
         simple_project(
             media_clip("m", "v1", 0, 0, 1_000_000),
             TrackKind::Audio,
-            assets()
+            clip_assets()
         )
         .validate()
         .is_err()
@@ -53,7 +62,7 @@ fn clip_content_serde_and_track_compatibility() {
         simple_project(
             media_clip("m", "a1", 0, 0, 1_000_000),
             TrackKind::Audio,
-            assets()
+            clip_assets()
         )
         .validate()
         .is_ok()
@@ -62,56 +71,69 @@ fn clip_content_serde_and_track_compatibility() {
         simple_project(
             media_clip("m", "a1", 0, 0, 1_000_000),
             TrackKind::Video,
-            assets()
+            clip_assets()
         )
         .validate()
         .is_err()
     );
+}
 
-    // Text and adjustment compatibility.
+#[test]
+fn text_and_adjustment_track_compatibility() {
+    let adjustment = Clip::new_adjustment(ClipId::from("adj"), 0, 1_000_000);
     assert!(
         simple_project(
             text_clip("txt", 0, 1_000_000),
             TrackKind::OverlayText,
-            assets()
+            clip_assets()
         )
         .validate()
         .is_ok()
     );
     assert!(
-        simple_project(text_clip("txt", 0, 1_000_000), TrackKind::Video, assets())
-            .validate()
-            .is_err()
+        simple_project(
+            text_clip("txt", 0, 1_000_000),
+            TrackKind::Video,
+            clip_assets()
+        )
+        .validate()
+        .is_err()
     );
     assert!(
-        simple_project(text_clip("txt", 0, 1_000_000), TrackKind::Audio, assets())
-            .validate()
-            .is_err()
+        simple_project(
+            text_clip("txt", 0, 1_000_000),
+            TrackKind::Audio,
+            clip_assets()
+        )
+        .validate()
+        .is_err()
     );
     assert!(
-        simple_project(adjustment.clone(), TrackKind::Video, assets())
+        simple_project(adjustment.clone(), TrackKind::Video, clip_assets())
             .validate()
             .is_ok()
     );
     assert!(
-        simple_project(adjustment.clone(), TrackKind::OverlayText, assets())
+        simple_project(adjustment.clone(), TrackKind::OverlayText, clip_assets())
             .validate()
             .is_ok()
     );
     assert!(
-        simple_project(adjustment.clone(), TrackKind::Audio, assets())
+        simple_project(adjustment.clone(), TrackKind::Audio, clip_assets())
             .validate()
             .is_err()
     );
     let mut nonzero_adjustment = adjustment;
     nonzero_adjustment.source_in = 1;
     assert!(
-        simple_project(nonzero_adjustment, TrackKind::Video, assets())
+        simple_project(nonzero_adjustment, TrackKind::Video, clip_assets())
             .validate()
             .is_err()
     );
+}
 
-    // Compound compatibility and reference checks.
+#[test]
+fn compound_track_compatibility_and_missing_reference() {
     let compound_timeline = || {
         (
             CompoundId::from("c1"),
@@ -124,7 +146,7 @@ fn clip_content_serde_and_track_compatibility() {
     let cmp = Clip::new_compound(ClipId::from("cmp"), CompoundId::from("c1"), 0, 0, 2_000_000);
     assert!(
         project_with_tracks(
-            assets(),
+            clip_assets(),
             vec![track_with("v", TrackKind::Video, vec![cmp.clone()])],
             [compound_timeline()]
         )
@@ -133,7 +155,7 @@ fn clip_content_serde_and_track_compatibility() {
     );
     assert!(
         project_with_tracks(
-            assets(),
+            clip_assets(),
             vec![track_with("a", TrackKind::Audio, vec![cmp.clone()])],
             [compound_timeline()]
         )
@@ -142,7 +164,7 @@ fn clip_content_serde_and_track_compatibility() {
     );
     assert!(
         project_with_tracks(
-            assets(),
+            clip_assets(),
             vec![track_with("txt", TrackKind::OverlayText, vec![cmp.clone()])],
             [compound_timeline()]
         )
@@ -151,26 +173,29 @@ fn clip_content_serde_and_track_compatibility() {
     );
     assert!(
         project_with_tracks(
-            assets(),
+            clip_assets(),
             vec![track_with("v", TrackKind::Video, vec![cmp])],
             []
         )
         .validate()
         .is_err()
     );
+}
 
+#[test]
+fn link_group_and_freeze_frame_validation() {
     // Link groups reject empty identifiers.
     let group = LinkGroupId::from("");
     let mut linked = media_clip("m", "v1", 0, 0, 1_000_000);
     linked.link_group = Some(group);
     assert!(
-        simple_project(linked, TrackKind::Video, assets())
+        simple_project(linked, TrackKind::Video, clip_assets())
             .validate()
             .is_err()
     );
     let mut linked = media_clip("m", "v1", 0, 0, 1_000_000);
     linked.link_group = Some(LinkGroupId::from("g1"));
-    let project = simple_project(linked, TrackKind::Video, assets());
+    let project = simple_project(linked, TrackKind::Video, clip_assets());
     assert!(project.validate().is_ok());
     let json = serde_json::to_value(&project).unwrap();
     assert_eq!(
@@ -182,15 +207,14 @@ fn clip_content_serde_and_track_compatibility() {
     let mut frozen_text = text_clip("txt", 0, 1_000_000);
     frozen_text.time_remap = TimeRemap::FreezeFrame { source_time_us: 0 };
     assert!(
-        simple_project(frozen_text, TrackKind::OverlayText, assets())
+        simple_project(frozen_text, TrackKind::OverlayText, clip_assets())
             .validate()
             .is_err()
     );
 }
 
 #[test]
-fn compounds_dag_depth_bounds_and_references() {
-    let assets = || vec![video_asset("v1", 10_000_000)];
+fn compound_source_bounds_and_cycles_rejected() {
     let inner = || {
         (
             CompoundId::from("c1"),
@@ -203,7 +227,7 @@ fn compounds_dag_depth_bounds_and_references() {
     let top = Clip::new_compound(ClipId::from("cmp"), CompoundId::from("c1"), 0, 0, 2_000_000);
     assert!(
         project_with_tracks(
-            assets(),
+            compound_assets(),
             vec![track_with("v", TrackKind::Video, vec![top])],
             [inner()]
         )
@@ -221,7 +245,7 @@ fn compounds_dag_depth_bounds_and_references() {
     );
     assert!(
         project_with_tracks(
-            assets(),
+            compound_assets(),
             vec![track_with("v", TrackKind::Video, vec![excessive])],
             [inner()]
         )
@@ -238,7 +262,7 @@ fn compounds_dag_depth_bounds_and_references() {
         1_000_000,
     );
     let project = project_with_tracks(
-        assets(),
+        compound_assets(),
         vec![],
         [(
             CompoundId::from("c1"),
@@ -249,7 +273,7 @@ fn compounds_dag_depth_bounds_and_references() {
     let a_to_b = Clip::new_compound(ClipId::from("a"), CompoundId::from("c2"), 0, 0, 1_000_000);
     let b_to_a = Clip::new_compound(ClipId::from("b"), CompoundId::from("c1"), 0, 0, 1_000_000);
     let project = project_with_tracks(
-        assets(),
+        compound_assets(),
         vec![],
         [
             (CompoundId::from("c1"), timeline_with("t-c1", vec![a_to_b])),
@@ -257,15 +281,18 @@ fn compounds_dag_depth_bounds_and_references() {
         ],
     );
     assert!(project.validate().is_err());
+}
 
+#[test]
+fn compound_depth_bounds_and_duplicate_ids() {
     // Depth 8 is allowed, depth 9 is rejected.
-    assert!(chain_project(assets(), 8).validate().is_ok());
-    assert!(chain_project(assets(), 9).validate().is_err());
+    assert!(chain_project(compound_assets(), 8).validate().is_ok());
+    assert!(chain_project(compound_assets(), 9).validate().is_err());
 
     // Duplicate track/clip/effect IDs across nested timelines are rejected.
     let duplicate_clip = media_clip("dup", "v1", 0, 0, 1_000_000);
     let project = project_with_tracks(
-        assets(),
+        compound_assets(),
         vec![track_with(
             "v",
             TrackKind::Video,
@@ -289,7 +316,7 @@ fn compounds_dag_depth_bounds_and_references() {
         .effects
         .push(Effect::new(EffectId::from("fx"), EffectKind::color_grade()));
     let project = project_with_tracks(
-        assets(),
+        compound_assets(),
         vec![track_with("v", TrackKind::Video, vec![effect_clip])],
         [(
             CompoundId::from("c1"),
@@ -300,12 +327,25 @@ fn compounds_dag_depth_bounds_and_references() {
         project.validate().unwrap_err(),
         CoreError::DuplicateId { kind: "effect", .. }
     ));
+}
+
+#[test]
+fn compound_asset_reference_and_missing_compound_rejected() {
+    let inner = || {
+        (
+            CompoundId::from("c1"),
+            timeline_with(
+                "inner",
+                vec![media_clip("inner-clip", "v1", 0, 0, 2_000_000)],
+            ),
+        )
+    };
 
     // RemoveAsset sees references inside compounds.
     let compound_clip =
         Clip::new_compound(ClipId::from("cmp"), CompoundId::from("c1"), 0, 0, 2_000_000);
     let project = project_with_tracks(
-        assets(),
+        compound_assets(),
         vec![track_with("v", TrackKind::Video, vec![compound_clip])],
         [inner()],
     );
@@ -323,7 +363,7 @@ fn compounds_dag_depth_bounds_and_references() {
 
     // Missing compound references are rejected at load time.
     let project = project_with_tracks(
-        assets(),
+        compound_assets(),
         vec![track_with(
             "v",
             TrackKind::Video,
@@ -341,7 +381,7 @@ fn compounds_dag_depth_bounds_and_references() {
 }
 
 #[test]
-fn color_grade_triples_legacy_scalars_and_keyframes() {
+fn color_grade_defaults_and_legacy_scalar_deserialization() {
     let EffectKind::ColorGrade {
         lift, gamma, gain, ..
     } = EffectKind::color_grade()
@@ -391,12 +431,14 @@ fn color_grade_triples_legacy_scalars_and_keyframes() {
     };
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[1].value, [0.2; 3]);
+}
 
-    let assets = || vec![video_asset("v1", 10_000_000)];
+#[test]
+fn color_grade_validation_ranges() {
     let grade = |kind: EffectKind| {
         let mut clip = media_clip("m", "v1", 0, 0, 1_000_000);
         clip.effects.push(Effect::new(EffectId::from("fx"), kind));
-        simple_project(clip, TrackKind::Video, assets()).validate()
+        simple_project(clip, TrackKind::Video, compound_assets()).validate()
     };
     let with_lift = |lift: Animated<[f32; 3]>| EffectKind::ColorGrade {
         exposure: Animated::Static(0.0),
@@ -435,7 +477,10 @@ fn color_grade_triples_legacy_scalars_and_keyframes() {
     assert!(grade(gain_grade(4.0)).is_ok());
     assert!(grade(gain_grade(-0.01)).is_err());
     assert!(grade(gain_grade(4.01)).is_err());
+}
 
+#[test]
+fn color_grade_property_change_accepts_triples_and_rejects_invalid() {
     // SetProperty accepts color triples through EffectColorParam and rejects scalar/wrong params.
     let mut property_project = Project::new(CanvasSettings::default());
     property_project.insert_asset(video_asset("v1", 10_000_000));
@@ -514,8 +559,10 @@ fn color_grade_triples_legacy_scalars_and_keyframes() {
         serde_json::from_str::<PropertyChange>(&json).unwrap(),
         roundtrip
     );
+}
 
-    // Color keyframes via the generic command and animated color value.
+#[test]
+fn color_grade_keyframes_add_remove_and_convert_to_static() {
     let mut project = Project::new(CanvasSettings::default());
     project.insert_asset(video_asset("v1", 10_000_000));
     let mut clip = media_clip("m", "v1", 0, 0, 1_000_000);
@@ -595,7 +642,19 @@ fn color_grade_triples_legacy_scalars_and_keyframes() {
             .unwrap(),
         &Animated::Static([0.3, 0.4, 0.5])
     );
+}
 
+#[test]
+fn color_grade_keyframe_rejects_scalar_value() {
+    let mut project = Project::new(CanvasSettings::default());
+    project.insert_asset(video_asset("v1", 10_000_000));
+    let mut clip = media_clip("m", "v1", 0, 0, 1_000_000);
+    clip.effects
+        .push(Effect::new(EffectId::from("fx"), EffectKind::color_grade()));
+    let mut track = track_with("v", TrackKind::Video, vec![clip]);
+    track.transitions.clear();
+    project.timeline.tracks.push(Arc::new(track));
+    let mut engine = ProjectEngine::new(project).unwrap();
     let wrong_type = EditCommand::AddKeyframe {
         clip_id: ClipId::from("m"),
         property: AnimatedProperty::EffectParam {
