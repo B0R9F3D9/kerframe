@@ -1,4 +1,12 @@
-//! MCP server and async `McpHost` boundary (Phase 5). Depends only on `kerframe-core`;
-//! all host operations are delegated through `McpHost` implemented in `kerframe-cli`.
-
+//! Live editor MCP protocol and local transports.
 #![forbid(unsafe_code)]
+
+mod error;
+mod host;
+mod server;
+mod transport;
+
+pub use error::McpError;
+pub use host::{HostProjectSnapshot, McpHost};
+pub use server::McpCommandLogEntry;
+pub use transport::{McpServerHandle, McpServerStatus, start_server};
