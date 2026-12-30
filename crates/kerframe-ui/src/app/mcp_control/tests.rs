@@ -477,7 +477,9 @@ fn json_cues_use_requested_overlay_and_reject_incompatible_tracks()
         1
     );
 
+    assert_eq!(app.agent_clips.len(), 1);
     request(&mut app, edit(imported.revision))??;
+    assert!(app.agent_clips.is_empty());
     let base = app.snapshot();
     let rejected = request(&mut app, |reply| Request::Import {
         base: Arc::clone(&base),
@@ -488,5 +490,83 @@ fn json_cues_use_requested_overlay_and_reject_incompatible_tracks()
 
     assert!(matches!(rejected, Err(UiControlError::Core(_))));
     assert!(Arc::ptr_eq(&app.snapshot(), &base));
+    Ok(())
+}
+
+#[test]
+fn agent_outline_follows_committed_clips_and_ignores_stale_input()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(move_test_project())?;
+    let move_to = |time| {
+        Transaction::new(
+            "move",
+            EditSource::Human,
+            vec![EditCommand::MoveClip {
+                clip_id: "a".into(),
+                target_track_id: "t1".into(),
+                timeline_start: time,
+            }],
+        )
+    };
+
+    let first = request(&mut app, |reply| Request::ApplyTransaction {
+        tx: move_to(0),
+        expected_revision: None,
+        reply,
+    })??;
+    let rejected = request(&mut app, edit(first.revision + 1))?;
+    let _ = app.update(Message::Frame);
+    let _ = app.update(Message::TransportStatus);
+
+    assert!(matches!(
+        rejected,
+        Err(UiControlError::RevisionMismatch { .. })
+    ));
+    assert_eq!(app.agent_clips.len(), 1);
+    assert!(app.agent_clips.contains(&ClipId::from("a")));
+    assert!(app.selected_clips.is_empty());
+
+    let second = request(&mut app, |reply| Request::ApplyTransaction {
+        tx: move_to(500_000),
+        expected_revision: Some(first.revision),
+        reply,
+    })??;
+    let _ = app.update(Message::DismissAgentHighlight(first.revision));
+
+    assert!(app.agent_clips.contains(&ClipId::from("a")));
+
+    let _ = app.update(Message::DismissAgentHighlight(second.revision));
+
+    assert!(app.agent_clips.is_empty());
+    assert!(Arc::ptr_eq(&app.snapshot(), &second.snapshot));
+
+    app.undo()?;
+    assert_eq!(
+        app.snapshot()
+            .find_clip(&"a".into())
+            .ok_or("clip a")?
+            .2
+            .timeline_start,
+        0
+    );
+    app.redo()?;
+    assert!(app.agent_clips.is_empty());
+
+    request(&mut app, |reply| Request::ApplyTransaction {
+        tx: move_to(0),
+        expected_revision: None,
+        reply,
+    })??;
+    app.apply_transaction(move_to(1_000_000))?;
+    assert!(app.agent_clips.is_empty());
+
+    request(&mut app, |reply| Request::ApplyTransaction {
+        tx: move_to(0),
+        expected_revision: None,
+        reply,
+    })??;
+    app.load_project(move_test_project())?;
+
+    assert!(app.agent_clips.is_empty());
     Ok(())
 }

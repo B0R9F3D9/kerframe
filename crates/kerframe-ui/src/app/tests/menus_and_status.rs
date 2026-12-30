@@ -2,6 +2,7 @@ use super::*;
 use iced::advanced::layout;
 use iced::advanced::widget::Tree;
 use kerframe_design::widgets::menu;
+use kerframe_session::control::{McpBridgeStatus, UiEvent};
 use std::any::Any;
 use std::marker::PhantomData;
 
@@ -135,7 +136,12 @@ fn history_panel_renders_ui_and_mcp_bracketed_badges_across_undo()
         );
         Ok(probe.texts.into_iter().map(|(text, _)| text).collect())
     };
+    app.mcp_event(UiEvent::Status {
+        generation: 1,
+        status: McpBridgeStatus::Socket("local".into()),
+    });
     let labels = collect_labels(&app)?;
+    assert!(labels.iter().any(|text| text == "MCP ipc ●"), "{labels:?}");
     assert!(labels.iter().any(|text| text == "[UI]"), "{labels:?}");
     assert!(labels.iter().any(|text| text == "[MCP]"), "{labels:?}");
     assert!(labels.iter().any(|text| text == "human edit"), "{labels:?}");

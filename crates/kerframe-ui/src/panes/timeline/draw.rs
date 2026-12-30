@@ -40,6 +40,26 @@ pub(crate) fn timeline_label(text: &str, width: f32, scale: f32) -> Option<Strin
     (!label.is_empty()).then_some(label)
 }
 
+pub(crate) fn agent_outline(frame: &mut canvas::Frame, rect: Rectangle, tokens: &ThemeTokens) {
+    // iced_wgpu applies line dashes to paths only.
+    let outline = canvas::Path::rectangle(
+        Point::new(rect.x + 0.5, rect.y + 0.5),
+        Size::new((rect.width - 1.0).max(0.0), (rect.height - 1.0).max(0.0)),
+    );
+    frame.stroke(
+        &outline,
+        canvas::Stroke {
+            line_dash: canvas::LineDash {
+                segments: &[4.0, 3.0],
+                offset: 0,
+            },
+            ..canvas::Stroke::default()
+                .with_width(1.0)
+                .with_color(tokens.nle.agent_highlight.to_iced())
+        },
+    );
+}
+
 pub(crate) fn draw_clip_frame(
     frame: &mut canvas::Frame,
     rect: Rectangle,

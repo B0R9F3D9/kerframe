@@ -46,6 +46,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     Mcp(Delivery),
+    DismissAgentHighlight(u64),
     OpenMcp,
     ToggleTelemetry,
     ToggleJobs,

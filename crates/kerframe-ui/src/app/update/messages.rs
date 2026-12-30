@@ -67,7 +67,7 @@ impl App {
     pub(crate) fn handle_shell(&mut self, message: Message, was_renaming: bool) -> Task<Message> {
         match message {
             Message::ExportModal(message) => self.export_modal_message(message),
-            Message::Mcp(_) => Task::none(),
+            Message::Mcp(_) | Message::DismissAgentHighlight(_) => Task::none(),
             Message::OpenMcp => {
                 let task = self.open_settings_modal(false);
                 if let Some(modal) = &mut self.settings_modal {

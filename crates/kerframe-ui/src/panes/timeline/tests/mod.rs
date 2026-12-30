@@ -522,5 +522,27 @@ fn foreground_shades_locked_media_and_refreshes_markers_and_selection()
     program.set_selection(Some(ClipId::from("clip-0")));
     let selected = render(&program);
     assert_ne!(pixel(&marked, 119), pixel(&selected, 119));
+
+    let ids = BTreeSet::from([ClipId::from("clip-0")]);
+    let color = program.tokens.nle.agent_highlight;
+    let highlighted = program.with_agent_highlight(&ids);
+    foreground.clear();
+    let pixels = render(&highlighted);
+
+    let is_highlight = |pixel: &[u8]| pixel[..3] == [color.r, color.g, color.b];
+    let dashes = pixels.as_chunks::<{ 240 * 4 }>().0.iter().any(|row| {
+        let line = &row.as_chunks::<4>().0[10..110];
+        let count = line.iter().filter(|pixel| is_highlight(*pixel)).count();
+        let transitions = line
+            .windows(2)
+            .filter(|pair| is_highlight(&pair[0]) != is_highlight(&pair[1]))
+            .count();
+        (40..70).contains(&count) && transitions >= 20
+    });
+    assert!(
+        dashes,
+        "missing dashed theme-colored outline on selected clip"
+    );
+    assert_eq!(pixel(&pixels, 180), pixel(&selected, 180));
     Ok(())
 }

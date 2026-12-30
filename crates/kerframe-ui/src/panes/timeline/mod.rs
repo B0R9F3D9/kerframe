@@ -124,6 +124,7 @@ pub struct TimelineProgram<'a> {
     snapshot: Arc<ProjectSnapshot>,
     tokens: ThemeTokens,
     viewport: TimelineViewport,
+    agent_clips: Option<&'a BTreeSet<ClipId>>,
     selected: BTreeSet<ClipId>,
     tool: TimelineTool,
     locked_tracks: BTreeSet<TrackId>,
@@ -142,6 +143,12 @@ pub struct TimelineProgram<'a> {
 }
 
 impl<'a> TimelineProgram<'a> {
+    #[must_use]
+    pub(crate) fn with_agent_highlight(mut self, clips: &'a BTreeSet<ClipId>) -> Self {
+        self.agent_clips = Some(clips);
+        self
+    }
+
     #[must_use]
     pub fn new(
         snapshot: Arc<ProjectSnapshot>,
@@ -164,6 +171,7 @@ impl<'a> TimelineProgram<'a> {
             snapshot,
             tokens,
             viewport,
+            agent_clips: None,
             selected: BTreeSet::new(),
             tool: TimelineTool::Move,
             proxy_assets: BTreeSet::new(),

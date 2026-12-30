@@ -219,6 +219,9 @@ impl<'a> TimelineProgram<'a> {
                             frame.fill_text(badge);
                         }
                     }
+                    if self.agent_clips.is_some_and(|ids| ids.contains(&clip.id)) {
+                        draw::agent_outline(frame, rect, tokens);
+                    }
                     let Some(name) = timeline_label(
                         clip.id.as_str(),
                         (rect_width - 8.0 * scale).max(0.0),
